@@ -54,8 +54,9 @@ impl Agents {
 }
 
 /// What every agent is told about the session it runs in, in sections that depend on what the session is for
-/// (`SessionRole`). `subagents` says whether the agent has built-in subagents of its own, as Claude Code does.
-fn session_prompt(context: &AgentContext, subagents: bool) -> String {
+/// (`SessionRole`). `subagents` says whether the agent has built-in subagents of its own, as Claude Code does, and
+/// `memory` whether it has a memory server, as Claude Code does through the memini plugin.
+fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
     let role = &context.session.role;
     let acts = role.acts();
     // Whether it may start sub-sessions of its own (#495): every top-level session may, a sub-session only when its
@@ -94,6 +95,7 @@ fn session_prompt(context: &AgentContext, subagents: bool) -> String {
     if acts {
         prompt.push_str(OUTWARD);
         prompt.push_str(ASYNC);
+        prompt.push_str(&short_sessions(context, memory));
         if matches!(role, SessionRole::Work) {
             prompt.push_str(HIGHLIGHT);
         }
@@ -243,6 +245,59 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     know.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
     it, so the user finds it in their list.\n";
+
+/// Working in short sessions (#532): a long context re-reads itself on every call, so what the next session needs is
+/// written down rather than kept in context. Each part goes only to a session that has its tools.
+fn short_sessions(context: &AgentContext, memory: bool) -> String {
+    let session = &context.session;
+    let history = crate::capabilities::holds(session, &crate::capabilities::Part::History);
+    let tracks = crate::work::agent::granted(session)
+        .iter()
+        .any(|(_, level)| *level >= crate::work::agent::Level::Track);
+    let mut text = String::from(
+        "\n# Short sessions\n\
+         Every call re-reads the whole context, cached or not, so a long session costs more with each step. Take one \
+         batch of work (an issue, or a few small related ones, through to their pull requests) and once it's done, \
+         stop rather than take on the next thing: the next batch starts in a fresh session, from what this one wrote \
+         down. Aim to stay under about 200k tokens of context; from there on the user is shown how full it is and \
+         told to start afresh.\n",
+    );
+    if history {
+        text.push_str(&format!(
+            "- Earlier sessions' histories can be searched: `sessions_search` finds what was said or decided, each \
+             hit with its session id and `seq`, and `sessions_read` reads around a hit. Use them to pick up where an \
+             earlier session left off, and to read back what compaction dropped from this one. A `session:seq` \
+             pointer (a session's id and a seq in it) is how a note points into a history; this session's id is \
+             `{}`.\n",
+            session.session_id
+        ));
+    }
+    if tracks || memory {
+        text.push_str("- Before you end, write down what the next session needs:\n");
+    }
+    if tracks {
+        text.push_str(
+            "  - the work graph: items done or linked to what completes them, your link removed from any you leave \
+             unfinished, and new work added as items, with the reason for their rank in the description;\n",
+        );
+    }
+    if memory {
+        text.push_str(
+            "  - memory: decisions and their reasons, conventions, what went wrong and why",
+        );
+        text.push_str(if history {
+            ", each with a `session:seq` pointer to where it was discussed, so the next session can read the \
+             discussion behind it;\n"
+        } else {
+            ";\n"
+        });
+        text.push_str(
+            "  - a handoff (`/handoff`) for work that's half done: what state it's in, what's next, which branches \
+             and proposals are open. Finished work, or work its item fully describes, needs none.\n",
+        );
+    }
+    text
+}
 
 /// When to use `highlight` (#439): only for a session the user talks to; a sub-session's report goes to its parent.
 const HIGHLIGHT: &str = "\n# Highlighting for the user\n\
@@ -490,7 +545,7 @@ impl AgentAdapter for ClaudeCode {
 
         let mcp_servers = mcp_servers(context);
         let meta = json!({"claudeCode": {"options": {"plugins": plugins, "disallowedTools": DISALLOWED_TOOLS}}});
-        let system_prompt = json!({"mode": "append", "content": [{"type": "text", "text": session_prompt(context, true)}]});
+        let system_prompt = json!({"mode": "append", "content": [{"type": "text", "text": session_prompt(context, true, context.memory.is_some())}]});
         let session_params =
             json!({"mcpServers": mcp_servers, "systemPrompt": system_prompt, "_meta": meta});
 
@@ -562,7 +617,7 @@ impl AgentAdapter for Codex {
 
     fn launch(&self, context: &AgentContext) -> AgentLaunch {
         let home = format!("{}/.codex", context.workdir);
-        let mut instructions = session_prompt(context, false);
+        let mut instructions = session_prompt(context, false, false);
         if let Some(extra) = &context.instructions {
             instructions = format!("{extra}\n\n{instructions}");
         }
@@ -693,7 +748,7 @@ mod tests {
 
     #[test]
     fn each_kind_of_session_is_told_what_it_needs() {
-        let work = session_prompt(&with_repo(context(), "rw"), true);
+        let work = session_prompt(&with_repo(context(), "rw"), true, false);
         for part in [
             "# Messages from sloppod",
             "never",
@@ -722,7 +777,10 @@ mod tests {
         );
 
         // Codex has no built-in subagents to steer.
-        assert!(!session_prompt(&with_repo(context(), "rw"), false).contains("built-in subagents"));
+        assert!(
+            !session_prompt(&with_repo(context(), "rw"), false, false)
+                .contains("built-in subagents")
+        );
 
         // A sub-session doesn't start its own unless its parent allowed it (#495): it asks the parent instead.
         let mut sub = with_repo(context(), "rw");
@@ -732,7 +790,7 @@ mod tests {
         sub.session
             .grants
             .retain(|g| g.capability != capability::SUBSESSIONS);
-        let sub = session_prompt(&sub, true);
+        let sub = session_prompt(&sub, true, false);
         assert!(sub.contains("Another session (`p-1`) started you"));
         assert!(sub.contains("report_done") && sub.contains("message_session"));
         assert!(
@@ -753,13 +811,13 @@ mod tests {
         allowed.session.role = SessionRole::SubSession {
             parent: "p-1".into(),
         };
-        let allowed = session_prompt(&allowed, true);
+        let allowed = session_prompt(&allowed, true, false);
         assert!(allowed.contains("spawn_session"));
         assert!(allowed.contains("rarely") && allowed.contains("name a `model`"));
 
         let mut review = with_repo(context(), "ro");
         review.session.role = SessionRole::Review;
-        let review = session_prompt(&review, true);
+        let review = session_prompt(&review, true, false);
         assert!(review.contains("A read-only copy of o/r"));
         assert!(review.contains("# Messages from sloppod"));
         assert!(review.contains("review round") && review.contains("`submit_review`"));
@@ -781,11 +839,56 @@ mod tests {
         }
 
         // A work session whose repository is read only still acts: it can ask for write access and propose.
-        let read_only_work = session_prompt(&with_repo(context(), "ro"), true);
+        let read_only_work = session_prompt(&with_repo(context(), "ro"), true, false);
         assert!(read_only_work.contains("for write access, call the `request_repository` tool"));
         assert!(
             read_only_work.contains("propose_pull_request") && read_only_work.contains("ask_user")
         );
+    }
+
+    #[test]
+    fn short_sessions_are_taught_with_the_tools_the_session_has() {
+        // Without history, memory or a work grant it's only told to end once a batch is done (#532).
+        let bare = session_prompt(&context(), true, false);
+        assert!(bare.contains("# Short sessions") && bare.contains("200k"));
+        for absent in [
+            "sessions_search",
+            "session:seq",
+            "Before you end",
+            "work graph",
+            "/handoff",
+        ] {
+            assert!(!bare.contains(absent), "bare: {absent}");
+        }
+
+        let mut full = context();
+        full.session.grants.extend([
+            sloppod_contracts::Grant::new(capability::HISTORY, json!({})),
+            sloppod_contracts::Grant::new(
+                capability::WORK,
+                json!({"graph": "01a1884e-ca1a-770f-8498-75c36cdd9497", "name": "g", "level": "track"}),
+            ),
+        ]);
+        let full = session_prompt(&full, true, true);
+        assert!(full.contains("`sessions_search`") && full.contains("`sessions_read`"));
+        assert!(full.contains("this session's id is `s`"));
+        assert!(full.contains("Before you end") && full.contains("the work graph"));
+        assert!(full.contains("each with a `session:seq` pointer") && full.contains("/handoff"));
+
+        // A work grant that can only read the graph can't keep it current; memory without history has no pointers.
+        let mut reads = context();
+        reads.session.grants.push(sloppod_contracts::Grant::new(
+            capability::WORK,
+            json!({"graph": "01a1884e-ca1a-770f-8498-75c36cdd9497", "name": "g", "level": "read"}),
+        ));
+        assert!(!session_prompt(&reads, true, false).contains("the work graph"));
+        let memory = session_prompt(&context(), true, true);
+        assert!(memory.contains("memory: decisions") && !memory.contains("session:seq"));
+
+        // A reviewer doesn't act, so it isn't told.
+        let mut review = context();
+        review.session.role = SessionRole::Review;
+        assert!(!session_prompt(&review, true, true).contains("# Short sessions"));
     }
 
     #[test]
