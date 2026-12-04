@@ -39,6 +39,9 @@ pub struct Seen {
     pub mergeable: String,
     /// The last settled check state: `SUCCESS`, `FAILURE` or `ERROR`.
     pub checks: String,
+    /// The commit the settled checks ran on; empty in what was seen before it was kept.
+    #[serde(default)]
+    pub checked: String,
     /// The checks that failed, when they did.
     pub failing: Vec<String>,
     /// Reviews and comments, together.
@@ -47,7 +50,7 @@ pub struct Seen {
 
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
     pullRequest(number: $number) { state mergeable reviews { totalCount } comments { totalCount } \
-    reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { statusCheckRollup { state \
+    reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid statusCheckRollup { state \
     contexts(first: 100) { nodes { __typename ... on CheckRun { name conclusion } \
     ... on StatusContext { context state } } } } } } } } } }";
 
@@ -59,7 +62,10 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         _ => previous.mergeable.clone(),
     };
     let rollup = &pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
-    let (checks, failing) = match rollup["state"].as_str() {
+    let commit = pull["commits"]["nodes"][0]["commit"]["oid"]
+        .as_str()
+        .unwrap_or_default();
+    let (checks, checked, failing) = match rollup["state"].as_str() {
         Some(state @ ("SUCCESS" | "FAILURE" | "ERROR")) => {
             let failing = rollup["contexts"]["nodes"]
                 .as_array()
@@ -81,16 +87,21 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
                         .then(|| check["context"].as_str().unwrap_or("?").to_owned()),
                 })
                 .collect();
-            (state.to_owned(), failing)
+            (state.to_owned(), commit.to_owned(), failing)
         }
         // Pending or expected: not settled yet.
-        _ => (previous.checks.clone(), previous.failing.clone()),
+        _ => (
+            previous.checks.clone(),
+            previous.checked.clone(),
+            previous.failing.clone(),
+        ),
     };
     let count = |field: &str| pull[field]["totalCount"].as_u64().unwrap_or(0);
     Seen {
         state: pull["state"].as_str().unwrap_or("OPEN").to_owned(),
         mergeable,
         checks,
+        checked,
         failing,
         // A reply in an existing thread adds a comment to it, not a thread.
         feedback: count("reviews")
@@ -106,6 +117,25 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
 
 fn failed(checks: &str) -> bool {
     matches!(checks, "FAILURE" | "ERROR")
+}
+
+/// How a pull request's checks settled since it was last seen, if they did: `passed`, `failed`, or `flaky` for
+/// passing on the commit they had failed on. A re-run that ends as the last one did isn't told apart from no run.
+fn settled(before: Option<&Seen>, now: &Seen) -> Option<&'static str> {
+    let before = before.cloned().unwrap_or_default();
+    let same_commit = now.checked == before.checked;
+    // Seen before the commit was kept: the same checks are those it saw.
+    let unchanged = now.checks == before.checks && (same_commit || before.checked.is_empty());
+    if now.checks.is_empty() || unchanged {
+        return None;
+    }
+    Some(if failed(&now.checks) {
+        "failed"
+    } else if same_commit && failed(&before.checks) {
+        "flaky"
+    } else {
+        "passed"
+    })
 }
 
 /// A change in a pull request to tell its session of.
@@ -307,6 +337,28 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
         )
         .await?;
     }
+    // Recorded once saved, so a restart doesn't record them twice.
+    if let Some(result) = settled(before.as_ref(), &now) {
+        state.events.emit(
+            pull.session_id,
+            crate::events::checks(&pull.repo, pull.number, result),
+        );
+    }
+    if now.state != "OPEN"
+        && before
+            .as_ref()
+            .is_none_or(|before| before.state != now.state)
+    {
+        state.events.emit(
+            pull.session_id,
+            crate::events::pull_request_ended(
+                &pull.repo,
+                pull.number,
+                now.state == "MERGED",
+                chrono::Utc::now() - pull.proposed_at,
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -321,6 +373,7 @@ mod tests {
             state: "OPEN".into(),
             mergeable: mergeable.into(),
             checks: checks.into(),
+            checked: String::new(),
             failing: Vec::new(),
             feedback,
         }
@@ -353,6 +406,49 @@ mod tests {
         let mut running = pull.clone();
         running["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = json!("PENDING");
         assert_eq!(observe(Some(&now), &running).checks, "FAILURE");
+    }
+
+    #[test]
+    fn checks_settle_as_passed_failed_or_flaky() {
+        let on = |checks: &str, commit: &str| Seen {
+            checked: commit.into(),
+            ..seen(checks, "MERGEABLE", 0)
+        };
+        // Not settled yet, at first sight or since.
+        assert_eq!(settled(None, &on("", "")), None);
+        assert_eq!(settled(None, &on("SUCCESS", "a")), Some("passed"));
+        assert_eq!(
+            settled(Some(&on("SUCCESS", "a")), &on("SUCCESS", "a")),
+            None
+        );
+        // A new commit's checks settle, whether or not they end as the last ones did.
+        assert_eq!(
+            settled(Some(&on("SUCCESS", "a")), &on("SUCCESS", "b")),
+            Some("passed")
+        );
+        assert_eq!(
+            settled(Some(&on("SUCCESS", "a")), &on("FAILURE", "b")),
+            Some("failed")
+        );
+        assert_eq!(
+            settled(Some(&on("FAILURE", "b")), &on("ERROR", "c")),
+            Some("failed")
+        );
+        // Passing on the commit they failed on is flaky; on a new one, a fix.
+        assert_eq!(
+            settled(Some(&on("FAILURE", "b")), &on("SUCCESS", "b")),
+            Some("flaky")
+        );
+        assert_eq!(
+            settled(Some(&on("FAILURE", "b")), &on("SUCCESS", "c")),
+            Some("passed")
+        );
+        // What was seen before the commit was kept is the same checks, unless they changed.
+        assert_eq!(settled(Some(&on("SUCCESS", "")), &on("SUCCESS", "a")), None);
+        assert_eq!(
+            settled(Some(&on("FAILURE", "")), &on("SUCCESS", "a")),
+            Some("passed")
+        );
     }
 
     #[test]

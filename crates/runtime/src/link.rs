@@ -860,6 +860,10 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         &format!("The agent {how}; it's started again."),
                     )
                     .await;
+                    state.events.emit(
+                        session_id,
+                        crate::events::restarted("agent", "agent_exited"),
+                    );
                 }
             }
             FromSupervisor::Error { message } => {
@@ -886,6 +890,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     state.placement.clone(),
                     state.db.clone(),
                     state.hub.clone(),
+                    state.events.clone(),
                     crate::storage::Growth::settings(&state.config),
                     session_id,
                     report,

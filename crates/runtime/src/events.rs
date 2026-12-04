@@ -1,0 +1,562 @@
+//! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
+//! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
+//! their volumes. Each is an OTel log event to where the deployment collects logs, carrying the attributes of the
+//! session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
+//! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
+//! already, so nothing here is stored twice.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use opentelemetry::logs::{AnyValue, LogRecord, Logger, LoggerProvider, Severity};
+use opentelemetry::metrics::{Counter, Histogram, MeterProvider};
+use opentelemetry::{KeyValue, Value};
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use serde_json::Value as Json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::db;
+use crate::telemetry::Signal;
+
+/// The session attributes that have few values, which the count carries too. The session's id, parent and work items
+/// stay in the log event.
+const COUNTED: [&str; 4] = [
+    "sloppod.session.owner",
+    "sloppod.session.kind",
+    "sloppod.agent",
+    "sloppod.model",
+];
+
+/// One thing that happened to a session.
+#[derive(Debug, Clone)]
+pub struct Event {
+    name: &'static str,
+    /// Attributes with few values, on the count as well as the event.
+    labels: Vec<KeyValue>,
+    /// The rest, on the event only.
+    details: Vec<KeyValue>,
+    /// How long what it ends took, recorded in `sloppod.event.duration` too.
+    seconds: Option<f64>,
+}
+
+impl Event {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            labels: Vec::new(),
+            details: Vec::new(),
+            seconds: None,
+        }
+    }
+
+    fn label(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+        self.labels.push(KeyValue::new(key, value));
+        self
+    }
+
+    fn detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+        self.details.push(KeyValue::new(key, value));
+        self
+    }
+
+    fn took(mut self, took: chrono::Duration) -> Self {
+        self.seconds = Some(took.num_milliseconds().max(0) as f64 / 1000.0);
+        self
+    }
+}
+
+/// A work session's turn-end judgement (ADR 26): `ok` is whether its last message stands, `None` when the judgement
+/// failed; `nudged`, whether a notice went out for it.
+pub fn judged(ok: Option<bool>, nudged: bool, sub_session_task: bool) -> Event {
+    let verdict = match ok {
+        Some(true) => "ok",
+        Some(false) => "nothing_running",
+        None => "failed",
+    };
+    Event::new("sloppod.turn_end.judged")
+        .label("sloppod.judgement.verdict", verdict)
+        .label("sloppod.judgement.nudged", nudged)
+        .detail("sloppod.judgement.sub_session_task", sub_session_task)
+}
+
+/// How the agent answered a turn-end notice: whether the turn that answered it left commands running.
+pub fn answered(started: bool) -> Event {
+    Event::new("sloppod.turn_end.answered").label(
+        "sloppod.judgement.answer",
+        if started {
+            "started"
+        } else {
+            "nothing_started"
+        },
+    )
+}
+
+/// A proposal made, and whether it goes to review first.
+pub fn proposal_made(id: Uuid, kind: &str, reviewed: bool) -> Event {
+    Event::new("sloppod.proposal.made")
+        .label("sloppod.proposal.kind", kind.to_owned())
+        .label("sloppod.proposal.reviewed", reviewed)
+        .detail("sloppod.proposal.id", id.to_string())
+}
+
+/// A review round's verdict (`pass`, `changes`, or `stalled` for one given up on), with its findings by severity.
+pub fn proposal_reviewed(
+    id: Uuid,
+    kind: &str,
+    round: i32,
+    verdict: &str,
+    findings: &[Json],
+) -> Event {
+    let count = |severity: &str| {
+        findings
+            .iter()
+            .filter(|f| f["severity"] == severity)
+            .count() as i64
+    };
+    Event::new("sloppod.proposal.reviewed")
+        .label("sloppod.proposal.kind", kind.to_owned())
+        .label("sloppod.review.verdict", verdict.to_owned())
+        .label("sloppod.review.round", i64::from(round))
+        .detail("sloppod.proposal.id", id.to_string())
+        .detail("sloppod.review.findings.p0", count("p0"))
+        .detail("sloppod.review.findings.p1", count("p1"))
+        .detail("sloppod.review.findings.p2", count("p2"))
+}
+
+/// A proposal decided, by whom (`user`, `standing_approval` or `sloppod`), `took` after it was made.
+pub fn proposal_decided(
+    id: Uuid,
+    kind: &str,
+    approved: bool,
+    decided_by: &str,
+    took: chrono::Duration,
+) -> Event {
+    let by = if decided_by == "sloppod" {
+        "sloppod"
+    } else if decided_by.starts_with("standing-approval:") {
+        "standing_approval"
+    } else {
+        "user"
+    };
+    Event::new("sloppod.proposal.decided")
+        .label("sloppod.proposal.kind", kind.to_owned())
+        .label(
+            "sloppod.proposal.decision",
+            if approved { "approved" } else { "rejected" },
+        )
+        .label("sloppod.proposal.decided_by", by)
+        .detail("sloppod.proposal.id", id.to_string())
+        .took(took)
+}
+
+/// An approved proposal carried out, or failing to be.
+pub fn proposal_carried_out(id: Uuid, kind: &str, ok: bool) -> Event {
+    Event::new("sloppod.proposal.carried_out")
+        .label("sloppod.proposal.kind", kind.to_owned())
+        .label(
+            "sloppod.proposal.outcome",
+            if ok { "executed" } else { "failed" },
+        )
+        .detail("sloppod.proposal.id", id.to_string())
+}
+
+/// A pull request's checks settled: `passed`, `failed`, or `flaky` for passing on the commit they failed on.
+pub fn checks(repo: &str, number: i64, result: &'static str) -> Event {
+    Event::new("sloppod.pull_request.checks")
+        .label("sloppod.checks.result", result)
+        .label("sloppod.repo", repo.to_owned())
+        .detail("sloppod.pull_request.number", number)
+}
+
+/// A pull request merged or closed, `took` after it was proposed.
+pub fn pull_request_ended(repo: &str, number: i64, merged: bool, took: chrono::Duration) -> Event {
+    let name = if merged {
+        "sloppod.pull_request.merged"
+    } else {
+        "sloppod.pull_request.closed"
+    };
+    Event::new(name)
+        .label("sloppod.repo", repo.to_owned())
+        .detail("sloppod.pull_request.number", number)
+        .took(took)
+}
+
+/// A sub-session reported its task done, `took` after it was spawned: how its review ended (`pass`, `changes`,
+/// `stalled` or `none`) after how many rounds, and whether it has commits to hand over.
+pub fn sub_session_reported(
+    verdict: &str,
+    rounds: usize,
+    has_commits: bool,
+    took: chrono::Duration,
+) -> Event {
+    Event::new("sloppod.sub_session.reported")
+        .label("sloppod.review.verdict", verdict.to_owned())
+        .label("sloppod.report.has_commits", has_commits)
+        .detail("sloppod.review.rounds", rounds as i64)
+        .took(took)
+}
+
+/// A session parked: its pod ended.
+pub fn parked(why: &'static str) -> Event {
+    Event::new("sloppod.session.parked").label("sloppod.park.why", why)
+}
+
+/// A parked session woken; `news` when it's for news it has to act on, to park again once it has.
+pub fn woken(why: &str, news: bool) -> Event {
+    Event::new("sloppod.session.woken")
+        .label("sloppod.wake.why", why.to_owned())
+        .label("sloppod.wake.news", news)
+}
+
+/// A session's agent or pod started again: `what` is `agent` or `pod`.
+pub fn restarted(what: &'static str, why: &'static str) -> Event {
+    Event::new("sloppod.session.restarted")
+        .label("sloppod.restart.what", what)
+        .label("sloppod.restart.why", why)
+}
+
+/// A session's pod the cluster can't place, now long enough to say so: `short_of` the resources it waits for room
+/// of, none when it waits for something else, said in `reason`.
+pub fn unschedulable(short_of: &[String], reason: String) -> Event {
+    Event::new("sloppod.session.unschedulable")
+        .label("sloppod.room.short_of", short_of.join(","))
+        .detail("sloppod.room.reason", reason)
+}
+
+/// A session's workspace volume grown, in bytes.
+pub fn volume_grown(from: u64, to: u64) -> Event {
+    Event::new("sloppod.session.volume_grown")
+        .detail("sloppod.volume.from", from as i64)
+        .detail("sloppod.volume.to", to as i64)
+}
+
+/// Where events go: nowhere when the deployment collects neither logs nor metrics. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct Events(Option<Arc<Sink>>);
+
+struct Sink {
+    db: PgPool,
+    logger: Option<SdkLogger>,
+    count: Option<Counter<u64>>,
+    duration: Option<Histogram<f64>>,
+    /// Held so their export goes on.
+    _providers: (Option<SdkLoggerProvider>, Option<SdkMeterProvider>),
+}
+
+impl Events {
+    /// Events to the deployment's logs, and counts on `meters`, the runtime's meter provider.
+    pub fn new(db: PgPool, config: &Config, meters: Option<SdkMeterProvider>) -> Self {
+        Self::with(db, logger_provider(config), meters)
+    }
+
+    fn with(db: PgPool, logs: Option<SdkLoggerProvider>, meters: Option<SdkMeterProvider>) -> Self {
+        if logs.is_none() && meters.is_none() {
+            return Self(None);
+        }
+        let meter = meters.as_ref().map(|provider| provider.meter("sloppod"));
+        Self(Some(Arc::new(Sink {
+            db,
+            logger: logs.as_ref().map(|provider| provider.logger("sloppod")),
+            count: meter.as_ref().map(|meter| {
+                meter
+                    .u64_counter("sloppod.events")
+                    .with_description("What happened to sessions, by event name")
+                    .with_unit("{event}")
+                    .build()
+            }),
+            duration: meter.as_ref().map(|meter| {
+                meter
+                    .f64_histogram("sloppod.event.duration")
+                    .with_description(
+                        "How long what an event ends took: a proposal to its decision or merge, a sub-session to its report",
+                    )
+                    .with_unit("s")
+                    .build()
+            }),
+            _providers: (logs, meters),
+        })))
+    }
+
+    /// Records `event` about session `session`, in the background: reading the session's attributes takes a query.
+    pub fn emit(&self, session: Uuid, event: Event) {
+        let Some(sink) = self.0.clone() else {
+            return;
+        };
+        tokio::spawn(async move { sink.record(session, event).await });
+    }
+
+    #[cfg(test)]
+    async fn record(&self, session: Uuid, event: Event) {
+        if let Some(sink) = &self.0 {
+            sink.record(session, event).await;
+        }
+    }
+}
+
+impl Sink {
+    async fn record(&self, session: Uuid, event: Event) {
+        let attributes = match db::get_session(&self.db, session).await {
+            Ok(Some(row)) => {
+                let work_items: Vec<Uuid> = crate::work::agent::linked(&self.db, &row.context())
+                    .await
+                    .into_iter()
+                    .map(|(id, ..)| id)
+                    .collect();
+                crate::telemetry::resource(&row, &work_items)
+                    .into_iter()
+                    .filter(|(key, _)| key.starts_with("sloppod."))
+                    .collect()
+            }
+            Ok(None) => vec![("sloppod.session.id".to_owned(), session.to_string())],
+            Err(e) => {
+                tracing::warn!(%session, error = %e, "reading a session for an event about it");
+                vec![("sloppod.session.id".to_owned(), session.to_string())]
+            }
+        };
+        self.write(&attributes, event);
+    }
+
+    fn write(&self, session: &[(String, String)], event: Event) {
+        if let Some(logger) = &self.logger {
+            let mut record = logger.create_log_record();
+            record.set_event_name(event.name);
+            record.set_timestamp(SystemTime::now());
+            record.set_severity_number(Severity::Info);
+            record.set_severity_text("INFO");
+            record.set_body(AnyValue::from(event.name));
+            for (key, value) in session {
+                record.add_attribute(key.clone(), value.clone());
+            }
+            for kv in event.labels.iter().chain(&event.details) {
+                record.add_attribute(kv.key.clone(), any(&kv.value));
+            }
+            if let Some(seconds) = event.seconds {
+                record.add_attribute("sloppod.event.seconds", seconds);
+            }
+            logger.emit(record);
+        }
+        let mut labels = vec![KeyValue::new("event.name", event.name)];
+        labels.extend(
+            session
+                .iter()
+                .filter(|(key, _)| COUNTED.contains(&key.as_str()))
+                .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
+        );
+        labels.extend(event.labels);
+        if let Some(count) = &self.count {
+            count.add(1, &labels);
+        }
+        if let (Some(duration), Some(seconds)) = (&self.duration, event.seconds) {
+            duration.record(seconds, &labels);
+        }
+    }
+}
+
+fn any(value: &Value) -> AnyValue {
+    match value {
+        Value::Bool(b) => AnyValue::Boolean(*b),
+        Value::I64(i) => AnyValue::Int(*i),
+        Value::F64(f) => AnyValue::Double(*f),
+        other => AnyValue::from(other.to_string()),
+    }
+}
+
+/// The runtime's logger provider, when the deployment collects logs.
+fn logger_provider(config: &Config) -> Option<SdkLoggerProvider> {
+    let url = Signal::Logs.upstream(&config.otlp)?;
+    let exporter = match opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .with_endpoint(url)
+        .with_timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(e) => {
+            tracing::warn!(error = %e, "the runtime's events are off: building their exporter");
+            return None;
+        }
+    };
+    Some(
+        SdkLoggerProvider::builder()
+            .with_resource(crate::metrics::resource(config))
+            .with_batch_exporter(exporter)
+            .build(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use opentelemetry_sdk::logs::InMemoryLogExporter;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
+    use sloppod_protocol::api::{ReviewPolicy, SessionKind};
+
+    use super::*;
+    use crate::db::NewSessionRow;
+
+    /// Each event's name and attributes, as they were exported.
+    fn exported(exporter: &InMemoryLogExporter) -> Vec<(String, HashMap<String, String>)> {
+        exporter
+            .get_emitted_logs()
+            .unwrap()
+            .into_iter()
+            .map(|log| {
+                let attributes = log
+                    .record
+                    .attributes_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            AnyValue::String(s) => s.to_string(),
+                            AnyValue::Boolean(b) => b.to_string(),
+                            AnyValue::Int(i) => i.to_string(),
+                            AnyValue::Double(d) => d.to_string(),
+                            other => format!("{other:?}"),
+                        };
+                        (key.to_string(), value)
+                    })
+                    .collect();
+                (
+                    log.record.event_name().unwrap_or_default().to_owned(),
+                    attributes,
+                )
+            })
+            .collect()
+    }
+
+    /// Each count of `sloppod.events`, by its attributes.
+    fn counted(exporter: &InMemoryMetricExporter) -> Vec<(HashMap<String, String>, u64)> {
+        let mut counts = Vec::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics().filter(|m| m.name() == "sloppod.events") {
+                    let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                        panic!("sloppod.events isn't a sum");
+                    };
+                    for point in sum.data_points() {
+                        let attributes = point
+                            .attributes()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect();
+                        counts.push((attributes, point.value()));
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_judgement_and_a_decision_come_out_with_the_sessions_attributes(db: PgPool) {
+        let session = Uuid::now_v7();
+        db::insert_session(
+            &db,
+            NewSessionRow {
+                id: session,
+                owner: "dev",
+                title: "test",
+                custom_title: false,
+                pending_prompt: "",
+                agent: "claude-code",
+                kind: SessionKind::Work,
+                review: ReviewPolicy::Off,
+                model: Some("claude-opus"),
+                repo: None,
+                grants: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let (graph, item) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
+            .bind(graph)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into work_items (id, graph_id, title, rank) values ($1, $2, 'the item', 1)",
+        )
+        .bind(item)
+        .bind(graph)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'completes')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(item)
+        .bind(session.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let logs = InMemoryLogExporter::default();
+        let metrics = InMemoryMetricExporter::default();
+        let logger_provider = SdkLoggerProvider::builder()
+            .with_simple_exporter(logs.clone())
+            .build();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+            .build();
+        let events = Events::with(db, Some(logger_provider), Some(meter_provider.clone()));
+
+        events
+            .record(session, judged(Some(false), true, false))
+            .await;
+        let proposal = Uuid::now_v7();
+        events
+            .record(
+                session,
+                proposal_decided(
+                    proposal,
+                    "github.pr.create",
+                    true,
+                    "standing-approval:x",
+                    chrono::Duration::seconds(90),
+                ),
+            )
+            .await;
+
+        let exported = exported(&logs);
+        let names: Vec<&str> = exported.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["sloppod.turn_end.judged", "sloppod.proposal.decided"]
+        );
+        for (_, attributes) in &exported {
+            assert_eq!(attributes["sloppod.session.id"], session.to_string());
+            assert_eq!(attributes["sloppod.session.owner"], "dev");
+            assert_eq!(attributes["sloppod.session.kind"], "work");
+            assert_eq!(attributes["sloppod.agent"], "claude-code");
+            assert_eq!(attributes["sloppod.model"], "claude-opus");
+            assert_eq!(attributes["sloppod.work_items"], item.to_string());
+        }
+        let (_, judgement) = &exported[0];
+        assert_eq!(judgement["sloppod.judgement.verdict"], "nothing_running");
+        assert_eq!(judgement["sloppod.judgement.nudged"], "true");
+        let (_, decision) = &exported[1];
+        assert_eq!(decision["sloppod.proposal.id"], proposal.to_string());
+        assert_eq!(decision["sloppod.proposal.decision"], "approved");
+        assert_eq!(decision["sloppod.proposal.decided_by"], "standing_approval");
+        assert_eq!(decision["sloppod.event.seconds"], "90");
+
+        // Counted by what has few values: not the session's id or its work items.
+        meter_provider.force_flush().unwrap();
+        let counted = counted(&metrics);
+        let decided = counted
+            .iter()
+            .find(|(attributes, _)| attributes["event.name"] == "sloppod.proposal.decided")
+            .expect("the decision is counted");
+        assert_eq!(decided.1, 1);
+        assert_eq!(decided.0["sloppod.session.owner"], "dev");
+        assert_eq!(decided.0["sloppod.proposal.kind"], "github.pr.create");
+        assert!(!decided.0.contains_key("sloppod.session.id"));
+        assert!(!decided.0.contains_key("sloppod.work_items"));
+    }
+}

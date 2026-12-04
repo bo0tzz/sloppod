@@ -13,7 +13,7 @@ use sloppod_protocol::api::{Phase, ProposalStatus, ReviewPolicy, SessionKind};
 use uuid::Uuid;
 
 use crate::link::AgentConn;
-use crate::{AppState, db, lifecycle};
+use crate::{AppState, db, events, lifecycle};
 use sloppod_protocol::link::COMMANDS_EVERY;
 
 const MODEL: &str = "claude-haiku-5-5";
@@ -193,7 +193,7 @@ pub async fn park_idle(state: &AppState) {
     for session in sessions {
         if session.phase() != Phase::Parked
             && state.inference.idle(session.id)
-            && let Err(e) = lifecycle::park(state, &session).await
+            && let Err(e) = lifecycle::park(state, &session, "idle_utility").await
         {
             tracing::info!(session = %session.id, error = %e, "not parking a utility session now");
         }
@@ -210,10 +210,17 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     let Ok(Some(session)) = db::get_session(&state.db, id).await else {
         return;
     };
-    if session.kind != SessionKind::Work || state.hub.commands(id).await != Some(0) {
+    if session.kind != SessionKind::Work {
         return;
     }
+    // The turn that answers a notice isn't judged; how it answered is recorded, once a report covers its end.
     if state.inference.nudged.lock().unwrap().remove(&id) {
+        tokio::time::sleep(COMMANDS_EVERY + Duration::from_secs(2)).await;
+        let started = state.hub.commands(id).await.is_some_and(|n| n > 0);
+        state.events.emit(id, events::answered(started));
+        return;
+    }
+    if state.hub.commands(id).await != Some(0) {
         return;
     }
     // The turn being checked; a judgement that comes back after the session moved on is about the past.
@@ -233,18 +240,22 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     let Some(message) = last_agent_message(state, id).await else {
         return;
     };
-    let prompt = match unreported_task(state, &session).await {
-        Some(task) => sub_session_turn_end_prompt(&task, &message, &in_flight),
+    let task = unreported_task(state, &session).await;
+    let prompt = match &task {
+        Some(task) => sub_session_turn_end_prompt(task, &message, &in_flight),
         None => turn_end_prompt(&message, &in_flight),
     };
+    let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
     let Ok(verdict) = state
         .inference
         .judge(state, &session.owner, "turn-end", &prompt)
         .await
     else {
+        state.events.emit(id, judged(None, false));
         return;
     };
     if verdict["ok"] != false {
+        state.events.emit(id, judged(Some(true), false));
         return;
     }
     let reason = verdict["reason"].as_str().unwrap_or(
@@ -259,6 +270,7 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     if !sent {
         state.inference.nudged.lock().unwrap().remove(&id);
     }
+    state.events.emit(id, judged(Some(false), sent));
 }
 
 /// What goes on for a session outside its own commands (#429): its sub-sessions and what each is doing, its proposals

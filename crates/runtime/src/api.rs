@@ -1007,7 +1007,7 @@ async fn restore_session(
 /// Parks a session for deletion, cancelling its turn first if it's in one.
 async fn park_ending_turn(state: &AppState, session: &db::SessionRow) -> ApiResult<()> {
     for attempt in 0..30 {
-        match lifecycle::park(state, session).await {
+        match lifecycle::park(state, session, "deleted").await {
             // A stopped session, e.g. one whose pod never started, has nothing to park.
             Ok(()) | Err(ParkError::Stopped) => return Ok(()),
             Err(ParkError::InTurn) => {
@@ -1033,7 +1033,7 @@ async fn park_session(
     let session = db::owned_session(&state.db, id, &user)
         .await?
         .ok_or_else(not_found)?;
-    lifecycle::park(&state, &session)
+    lifecycle::park(&state, &session, "user")
         .await
         .map_err(park_error)?;
     let session = db::get_session(&state.db, id)

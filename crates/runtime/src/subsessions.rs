@@ -448,7 +448,7 @@ pub async fn park(state: &AppState, parent: Uuid, arguments: &Value) -> Result<S
         .ok_or("give the session's `id`")?;
     let child = parkable(&state.db, parent, id).await?;
     let direct = child.parent_id == Some(parent);
-    match lifecycle::park(state, &child).await {
+    match lifecycle::park(state, &child, "parent").await {
         Ok(()) if direct => Ok("Parked. A message wakes it.".into()),
         Ok(()) => Ok(
             "Parked. A message from its parent wakes it; message that session to have it wake the child.".into(),
@@ -515,7 +515,7 @@ pub async fn park_finished(state: &AppState) {
         if !finished(&proposals) {
             continue;
         }
-        match lifecycle::park_quiet(state, &session).await {
+        match lifecycle::park_quiet(state, &session, "sub_session_finished").await {
             Ok(true) => tracing::info!(session = %session.id, "parked a finished sub-session"),
             Ok(false) => {}
             Err(e) => {
