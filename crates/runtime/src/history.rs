@@ -22,6 +22,9 @@ pub const READ: &str = "sessions_read";
 
 /// The longest a read answers with, in characters: about what a model reads comfortably in one go.
 const READ_CAP: usize = 40_000;
+/// How many sessions `sessions_list` answers with by default, and at most.
+const LIST_PAGE: usize = 30;
+const LIST_MAX: usize = 100;
 /// The longest a tool call's output is shown in a read.
 const TOOL_OUTPUT_CAP: usize = 600;
 /// How many events a read fetches at a time.
@@ -950,14 +953,13 @@ pub fn tools(others: bool) -> Vec<Value> {
     vec![
         json!({
             "name": LIST,
-            "description": format!("List the sessions whose history you can read: {scope}. Each has its id, title, repository, when it was last active, its parent, its last seq and the work items it's linked to. Use it to find an earlier session by what it was about."),
-            "inputSchema": {
+            "description": format!("List the sessions whose history you can read, newest first, a line each: {scope}. Each has its id, title, repository, when it was last active, its parent, its last seq and the work items it's linked to. Use it to find an earlier session by what it was about. A long list comes a page at a time, and says how to read on."),
+            "inputSchema": crate::paging::schema(json!({
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string", "description": "owner/name: only sessions on this repository"},
-                    "limit": {"type": "integer", "description": "How many, newest first; default 30, at most 100"},
                 },
-            },
+            }), LIST_PAGE, LIST_MAX),
         }),
         json!({
             "name": SEARCH,
@@ -1025,7 +1027,7 @@ async fn list(
     reader: &SessionRow,
     arguments: &Value,
 ) -> sqlx::Result<Result<String, String>> {
-    let limit = arguments["limit"].as_i64().unwrap_or(30).clamp(1, 100) as usize;
+    let window = crate::paging::Window::of(arguments, LIST_PAGE, LIST_MAX);
     let repo = arguments["repo"]
         .as_str()
         .map(str::trim)
@@ -1034,13 +1036,13 @@ async fn list(
     let past = exposed(db, &all).await?;
     let repos_of =
         |s: &SessionRow| repos_of(s, past.get(&s.id).map_or(&[][..], |e| e.repos.as_slice()));
-    let sessions: Vec<&SessionRow> = all
+    let matching: Vec<&SessionRow> = all
         .iter()
         .filter(|s| repo.is_none_or(|wanted| repos_of(s).iter().any(|r| same_repo(r, wanted))))
-        .take(limit)
         .collect();
+    let sessions = &matching[window.range(matching.len())];
     if sessions.is_empty() {
-        return Ok(Ok("No sessions.".into()));
+        return Ok(Ok(window.footer(matching.len(), "No sessions.")));
     }
     let ids: Vec<Uuid> = sessions.iter().map(|s| s.id).collect();
     let texts: Vec<String> = ids.iter().map(Uuid::to_string).collect();
@@ -1074,7 +1076,7 @@ async fn list(
         }
     }
     let mut out = String::new();
-    for s in sessions {
+    for &s in sessions {
         let children = all.iter().filter(|c| c.parent_id == Some(s.id)).count();
         out.push_str(&format!("{} \"{}\"", s.id, s.title));
         let repos = repos_of(s);
@@ -1100,6 +1102,7 @@ async fn list(
         }
         out.push('\n');
     }
+    out.push_str(&window.footer(matching.len(), "No sessions."));
     Ok(Ok(out))
 }
 

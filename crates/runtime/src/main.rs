@@ -29,6 +29,7 @@ mod mcp;
 mod memini;
 mod memory;
 mod origin;
+mod paging;
 mod placement;
 mod pods;
 mod policies;

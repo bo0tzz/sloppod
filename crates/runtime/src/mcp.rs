@@ -785,7 +785,7 @@ async fn call(state: &AppState, session: Uuid, params: &Value) -> Value {
         "get_proposal" => get_proposal(state, session, &arguments).await,
         "withdraw_proposal" => withdraw_proposal(state, session, &arguments).await,
         "spawn_session" => subsessions::spawn(state, session, &arguments).await,
-        "list_sessions" => subsessions::list(state, session).await,
+        "list_sessions" => subsessions::list(state, session, &arguments).await,
         "message_session" => subsessions::message(state, session, &arguments).await,
         "park_session" => subsessions::park(state, session, &arguments).await,
         history::LIST | history::SEARCH | history::READ => {
@@ -932,11 +932,35 @@ async fn get_proposal(
         None => None,
     };
     match proposal {
-        Some(p) if p.session_id == session => {
-            Ok(serde_json::to_string_pretty(&p.to_api()).unwrap_or_default())
-        }
+        Some(p) if p.session_id == session => Ok(proposal_text(&p.to_api())),
         _ => Err("no such proposal".into()),
     }
+}
+
+/// A proposal as `get_proposal` tells it: where it stands and how it went, without the payload the agent wrote itself.
+fn proposal_text(p: &sloppod_protocol::api::Proposal) -> String {
+    let mut out = format!("Proposal {} ({}): {}", p.id, p.kind, p.status.as_str());
+    if let Some(summary) = &p.summary {
+        out.push_str(&format!(", {summary}"));
+    }
+    out.push_str(&format!("\nMade {}", p.created_at));
+    if let Some(at) = &p.decided_at {
+        out.push_str(&format!(", decided {at}"));
+        if let Some(by) = &p.decided_by {
+            out.push_str(&format!(" by {by}"));
+        }
+    }
+    out.push('\n');
+    if let Some(reason) = &p.reason {
+        out.push_str(&format!("Reason: {reason}\n"));
+    }
+    if let Some(error) = &p.error {
+        out.push_str(&format!("Error: {error}\n"));
+    }
+    if let Some(result) = &p.result {
+        out.push_str(&format!("Result: {result}\n"));
+    }
+    out
 }
 
 async fn withdraw_proposal(
@@ -1117,6 +1141,34 @@ mod tests {
         assert_eq!(highlight_tool()["name"], HIGHLIGHT);
         assert_eq!(retract_highlight_tool()["name"], RETRACT_HIGHLIGHT);
         assert_eq!(withdraw_question_tool()["name"], WITHDRAW_QUESTION);
+    }
+
+    /// `get_proposal` says where a proposal stands as text, without echoing the payload the agent wrote (#552).
+    #[test]
+    fn a_proposal_is_told_as_text_without_its_payload() {
+        let id = Uuid::from_u128(1);
+        let proposal = sloppod_protocol::api::Proposal {
+            id,
+            session_id: Uuid::nil(),
+            kind: "github.pr.create".into(),
+            status: ProposalStatus::Executed,
+            payload: json!({"body": "a long body the agent wrote"}),
+            result: Some(json!({"url": "https://github.com/o/r/pull/1"})),
+            error: None,
+            reason: None,
+            created_at: "2026-12-04T20:00:00Z".into(),
+            decided_at: Some("2026-12-04T21:00:00Z".into()),
+            decided_by: Some("dev".into()),
+            review_session_id: None,
+            summary: Some("Open a pull request on o/r".into()),
+        };
+        assert_eq!(
+            proposal_text(&proposal),
+            format!(
+                "Proposal {id} (github.pr.create): executed, Open a pull request on o/r\nMade 2026-12-04T20:00:00Z, \
+                 decided 2026-12-04T21:00:00Z by dev\nResult: {{\"url\":\"https://github.com/o/r/pull/1\"}}\n"
+            )
+        );
     }
 
     #[test]
