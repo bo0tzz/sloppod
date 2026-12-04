@@ -60,3 +60,5 @@ Subscription accounts are limited by a five-hour window and a weekly one ([Anthr
 - Open: a scheduled start ("from 22:00, until 07:40"); work for autopilot when nothing ready is marked unattended (reviews, flaky-test hunts, docs).
 
 It's built in steps: settings, runs, slots and the standing approval first, with a fixed number of sessions and a hard end; then wrapping up; then pacing from the gauges; then the suggestion.
+
+2026-12-05: sessions' own exports reach the same VictoriaMetrics, and their resource attributes aren't checked (ADR 17), so a session could write series that look like the runtime's quota gauges and skew a run's pacing. Pacing has to read gauges a session can't write before it's built: the runtime stamping or filtering what sessions forward, or its own metrics going to a URL sessions don't reach.
