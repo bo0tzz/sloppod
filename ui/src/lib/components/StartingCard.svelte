@@ -96,7 +96,7 @@
     </Text>
   </div>
   <Field label="Title">
-    <Input value={title} placeholder="Taken from the first message" autocomplete="off" oninput={(event) => onTitle(event.currentTarget.value)} />
+    <Input value={title} placeholder="Named by the agent once it knows the task" autocomplete="off" oninput={(event) => onTitle(event.currentTarget.value)} />
   </Field>
 
   <div class="flex flex-col gap-2" data-testid="starting-repos">
