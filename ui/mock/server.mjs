@@ -1055,10 +1055,11 @@ async function agentScript(session, turn, prompt) {
         changes: [
           { item: moving.id, title: moving.title, action: 'move', parent_id: parent.id, after: null },
           { item: dropping.id, title: dropping.title, action: 'drop' },
+          { item: parent.id, title: parent.title, action: 'mark_unattended', description: parent.description },
         ],
         reason: 'The parser comes first now, and the old exporter is superseded.',
       },
-      summary: `2 changes to the work graph ${graph.name}`,
+      summary: `3 changes to the work graph ${graph.name}`,
       created_at: now(),
     };
     proposals.set(proposal.id, proposal);

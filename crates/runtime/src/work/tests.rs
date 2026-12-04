@@ -499,7 +499,7 @@ async fn a_changed_description_clears_the_unattended_mark(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let item = add(&db, graph, "fix", None).await;
     assert!(!item.unattended);
-    let marked = set_unattended(&db, DEV, item.id, true).await.unwrap();
+    let marked = mark_as_described(&db, DEV, item.id, "").await.unwrap();
     assert!(marked.unattended);
     let edit = |title: Option<&str>, description: Option<&str>, unattended| ItemEdit {
         title: title.map(Into::into),

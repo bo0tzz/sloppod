@@ -518,7 +518,17 @@
             </div>
             <ul class="flex flex-col gap-1 text-sm">
               {#each plan as change, index (index)}
-                <li data-testid="plan-change">{planChangeText(change, planTitles)}</li>
+                <li data-testid="plan-change">
+                  {planChangeText(change, planTitles)}
+                  {#if change.action === 'mark_unattended'}
+                    <span class="text-muted text-xs">
+                      Its description, as you approve it (<a class="underline" href="/work/{shown.payload.graph}">open the graph</a>):
+                    </span>
+                    <p class="bg-light-100 mt-1 rounded-xl p-3 whitespace-pre-wrap" data-testid="plan-change-description">
+                      {change.description || 'No description.'}
+                    </p>
+                  {/if}
+                </li>
               {/each}
             </ul>
           </div>

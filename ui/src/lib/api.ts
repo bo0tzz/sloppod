@@ -291,6 +291,8 @@ export type WorkPlanChange = {
   parent_id?: string | null;
   /** For a move: the sibling it goes after, `null` for first, left out for last. */
   after?: string | null;
+  /** For a mark: the description it approves, as it was proposed; a mark is refused once that has changed. */
+  description?: string;
 };
 
 /** A pre-approved proposal pattern: matching proposals are approved as they're made. */

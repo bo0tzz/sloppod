@@ -606,6 +606,10 @@ impl ProposalKind for WorkPlan {
                 })?;
             let mut prepared =
                 json!({"item": item.id, "title": item.title, "action": change["action"]});
+            // A mark approves the description as it is now, which the user reads in the proposal.
+            if action == Change::MarkUnattended {
+                prepared["description"] = json!(item.description);
+            }
             if action == Change::Move {
                 for key in ["parent_id", "after"] {
                     if let Some(value) = change.get(key) {
@@ -688,7 +692,10 @@ impl ProposalKind for WorkPlan {
                     Change::Drop => super::move_state(&self.db, actor, item, State::Dropped).await,
                     Change::Reopen => super::move_state(&self.db, actor, item, State::Open).await,
                     Change::MarkUnattended => {
-                        super::set_unattended(&self.db, actor, item, true).await
+                        let described = change["description"]
+                            .as_str()
+                            .ok_or("the mark names no description to approve")?;
+                        super::mark_as_described(&self.db, actor, item, described).await
                     }
                 };
                 result.map(|_| ()).map_err(work_error)
@@ -1094,6 +1101,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(asked["unattended"], false);
+        // A mark approves the description it was proposed for: one changed since is refused, and stays unmarked.
+        assert_eq!(mark["changes"][0]["description"], "");
+        let stale = plan.execute(&planner, Uuid::now_v7(), &mark).await;
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("description has changed")
+        );
+        assert!(
+            !super::super::item(&db, "dev", id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unattended
+        );
     }
 
     #[test]

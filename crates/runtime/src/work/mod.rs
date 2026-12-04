@@ -751,11 +751,26 @@ pub async fn edit_item(
     item_after(db, actor.user, id).await
 }
 
-/// Marks an item ready to run unattended, or clears that (#542).
-pub async fn set_unattended(db: &PgPool, actor: Actor<'_>, id: Uuid, to: bool) -> WorkResult<Item> {
+/// Marks an item ready to run unattended as its description was when the mark was approved: one changed since is
+/// refused, since the approval was of that description.
+pub async fn mark_as_described(
+    db: &PgPool,
+    actor: Actor<'_>,
+    id: Uuid,
+    description: &str,
+) -> WorkResult<Item> {
     let mut tx = db.begin().await?;
     let graph = lock_item_graph(&mut tx, actor.user, id).await?;
-    mark_unattended(&mut tx, actor, graph, id, to).await?;
+    let now: String = sqlx::query_scalar("select description from work_items where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if now != description {
+        return conflict(
+            "its description has changed since the mark was proposed; propose it again for the description as it is",
+        );
+    }
+    mark_unattended(&mut tx, actor, graph, id, true).await?;
     tx.commit().await?;
     item_after(db, actor.user, id).await
 }
