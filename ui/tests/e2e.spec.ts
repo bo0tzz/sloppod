@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { expect, test, type Page, type WebSocket as PageSocket, type WebSocketRoute } from '@playwright/test';
+import { expect, test, type Page, type WebSocket as PageSocket, type WebSocketRoute } from './fixtures';
 import type { Proposal } from '../src/lib/api.ts';
 
 const FINAL = /Done\. The tests pass/;
@@ -2258,6 +2258,8 @@ test('switching back keeps the reader’s place in history they had read into', 
 });
 
 test('switching back to a session that grew by more than a page keeps the whole conversation', { tag: '@scroll' }, async ({ page }) => {
+  // Over two thousand messages to render: alone on a CI runner it takes half the timeout, beside three other workers more.
+  test.slow();
   const { long, backoff, open } = await twoSessionsOpen(page);
   await open(long).click();
   await expect(page.getByText('The end.')).toBeVisible();
@@ -3077,7 +3079,7 @@ test('stopping the turn cancels its question', async ({ page }) => {
 });
 
 test('a question asked with ask_user outlives the turn and a stop', async ({ page }) => {
-  await createSession(page, 'Use ask_user about the backoff');
+  await createSession(page, 'Use ask_user about the backoff, and keep working');
   await expect(questionCard(page)).toBeVisible();
   await expect(phase(page)).toHaveAttribute('data-phase', 'working');
   await page.getByRole('button', { name: 'Stop' }).click();
@@ -5795,7 +5797,7 @@ test('an idle session with a proposal or a question waiting shows it is waiting 
   await expect(row.getByTestId('phase')).toHaveText('Idle');
 
   // An ask_user question, which outlives the turn.
-  await createSession(page, 'Use ask_user about the retry budget');
+  await createSession(page, 'Use ask_user about the retry budget, and keep working');
   await expect(phase(page)).toHaveAttribute('data-phase', 'working');
   await page.getByRole('button', { name: 'Stop' }).click();
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');

@@ -692,6 +692,8 @@ async function agentScript(session, turn, prompt) {
       update(askId, { status: 'completed' });
     }
     await say("I've asked you about the backoff; I'll carry on meanwhile.");
+    // "and keep working" keeps the turn going for about 20 seconds, so a test can stop it however busy the machine is.
+    if (/keep working/i.test(prompt)) await say(Array.from({ length: 2400 }, (_, i) => `word${i}`).join(' '));
     await step(4);
     await say('Done with the parts that don\'t depend on your answer.');
     return;
@@ -3298,5 +3300,6 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 server.listen(Number(args.port), () => {
-  console.log(`mock sloppod runtime on http://localhost:${args.port}${args.static ? ` serving ${args.static}` : ''}`);
+  // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
+  console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);
 });
