@@ -237,7 +237,10 @@ impl Conn {
                 // A model the user picked that needs the agent started again is moved onto first (#461), for a new
                 // message: one sent again is answered as before, and moves nothing.
                 let moved = match hub.is_new_prompt(session, &params).await {
-                    Ok(true) => crate::endpoint::apply_pending(&self.state, session).await,
+                    Ok(true) => {
+                        crate::sent_links::sent(&self.state, session, &params["prompt"]).await;
+                        crate::endpoint::apply_pending(&self.state, session).await
+                    }
                     Ok(false) => Ok(()),
                     Err(e) => Err(e),
                 };
@@ -246,7 +249,10 @@ impl Conn {
                     Err(e) => Err(e),
                 }
             }
-            ("_session/steering", Some(session)) => hub.steer(session, params).await,
+            ("_session/steering", Some(session)) => {
+                crate::sent_links::sent(&self.state, session, &params["prompt"]).await;
+                hub.steer(session, params).await
+            }
             ("_sloppod/steer_queued", Some(session)) => hub.steer_queued(session, params).await,
             ("_sloppod/remove_queued", Some(session)) => hub.remove_queued(session, params).await,
             ("session/set_config_option", Some(session)) => {

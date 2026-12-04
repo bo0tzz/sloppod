@@ -12,6 +12,8 @@ use kube::api::{
 use serde_json::{Value, json};
 use sloppod_contracts::{EgressSpec, Enforcer, Error, Manifest, Result};
 
+use std::sync::Arc;
+
 use crate::tls::Ca;
 
 /// The shared CiliumEnvoyConfig: the upstream and authorizer clusters, and the listeners' certificate.
@@ -36,6 +38,7 @@ pub struct Cilium {
     runtime_labels: Vec<(String, String)>,
     runtime_port: u16,
     cluster_domain: String,
+    ca: Arc<Ca>,
 }
 
 fn api(client: &kube::Client, namespace: &str, kind: &str, plural: &str) -> Api<DynamicObject> {
@@ -58,6 +61,7 @@ impl Cilium {
         runtime_labels: Vec<(String, String)>,
         runtime_port: u16,
         cluster_domain: &str,
+        ca: Arc<Ca>,
     ) -> Self {
         Self {
             namespace: namespace.to_owned(),
@@ -71,6 +75,7 @@ impl Cilium {
             runtime_labels,
             runtime_port,
             cluster_domain: cluster_domain.to_owned(),
+            ca,
         }
     }
 
@@ -79,12 +84,11 @@ impl Cilium {
     /// original destination by.
     pub async fn install_listener(
         &self,
-        ca: &Ca,
         hosts: &[String],
         authz: SocketAddr,
         trusted_ca: &str,
     ) -> anyhow::Result<()> {
-        let (cert, key) = ca.issue(hosts)?;
+        let (cert, key) = self.ca.issue(hosts)?;
         let config = shared_config(&cert, &key, authz, trusted_ca);
         self.envoy_configs
             .patch(
@@ -160,9 +164,15 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
     })
 }
 
-/// A session's CiliumEnvoyConfig: one listener, terminating TLS with the shared certificate.
-fn session_config(namespace: &str, session_id: &str) -> Value {
-    json!({
+/// A session's CiliumEnvoyConfig: one listener, terminating TLS with the shared certificate, or with `own`, a
+/// certificate of the session's own as (cert, key) PEM, for a session the shared one doesn't cover all the hosts of:
+/// those of links the user sent it (#507).
+fn session_config(namespace: &str, session_id: &str, own: Option<(String, String)>) -> Value {
+    let certificate = match &own {
+        Some(_) => format!("{namespace}/{}/{CERT}", listener_name(session_id)),
+        None => shared(namespace, CERT),
+    };
+    let mut config = json!({
         "apiVersion": "cilium.io/v2",
         "kind": "CiliumEnvoyConfig",
         "metadata": {
@@ -181,7 +191,7 @@ fn session_config(namespace: &str, session_id: &str) -> Value {
                         "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
                         "common_tls_context": {
                             "alpn_protocols": ["http/1.1"],
-                            "tls_certificate_sds_secret_configs": [{"name": shared(namespace, CERT)}],
+                            "tls_certificate_sds_secret_configs": [{"name": certificate}],
                         },
                     },
                 },
@@ -191,6 +201,25 @@ fn session_config(namespace: &str, session_id: &str) -> Value {
                 }],
             }],
         }]},
+    });
+    if let Some((cert, key)) = own {
+        config["spec"]["resources"]
+            .as_array_mut()
+            .expect("the config's resources")
+            .push(certificate_secret(&cert, &key));
+    }
+    config
+}
+
+/// A listener certificate, as (cert, key) PEM, served to listeners over SDS by the name [`CERT`].
+fn certificate_secret(cert: &str, key: &str) -> Value {
+    json!({
+        "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret",
+        "name": CERT,
+        "tls_certificate": {
+            "certificate_chain": {"inline_string": cert},
+            "private_key": {"inline_string": key},
+        },
     })
 }
 
@@ -204,14 +233,7 @@ fn shared_config(cert: &str, key: &str, authz: SocketAddr, trusted_ca: &str) -> 
             "annotations": {"cec.cilium.io/use-original-source-address": "false"},
         },
         "spec": {"resources": [
-            {
-                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret",
-                "name": CERT,
-                "tls_certificate": {
-                    "certificate_chain": {"inline_string": cert},
-                    "private_key": {"inline_string": key},
-                },
-            },
+            certificate_secret(cert, key),
             {
                 "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
                 "name": "sloppod-upstream",
@@ -280,6 +302,7 @@ fn dns_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
         .intercepted_hosts
         .iter()
         .chain(&egress.direct_hosts)
+        .chain(&egress.linked_hosts)
         .map(|h| fqdn_selector(h))
         .chain([json!({"matchPattern": format!("**.{cluster_domain}")})])
         .collect()
@@ -345,12 +368,19 @@ impl Enforcer for Cilium {
     }
 
     async fn apply(&self, egress: &EgressSpec) -> Result<()> {
+        // The shared certificate covers every policy's hosts, but not those of links the user sent (#507).
+        let own = if egress.linked_hosts.is_empty() {
+            None
+        } else {
+            let hosts = [egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat();
+            Some(self.ca.issue(&hosts).map_err(err)?)
+        };
         // The listener first, so the policy that redirects to it never points at nothing.
         self.envoy_configs
             .patch(
                 &listener_name(&egress.session_id),
                 &PatchParams::apply("sloppod").force(),
-                &Patch::Apply(&session_config(&self.namespace, &egress.session_id)),
+                &Patch::Apply(&session_config(&self.namespace, &egress.session_id, own)),
             )
             .await
             .map_err(err)?;
@@ -370,7 +400,7 @@ impl Enforcer for Cilium {
                 "toPorts": [{"ports": [{"port": self.runtime_port.to_string(), "protocol": "TCP"}]}],
             }),
             json!({
-                "toFQDNs": fqdns(&egress.intercepted_hosts),
+                "toFQDNs": fqdns(&[egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat()),
                 "toPorts": [{
                     "ports": [{"port": "443", "protocol": "TCP"}],
                     "listener": {
@@ -483,12 +513,14 @@ mod tests {
             pod_labels: Default::default(),
             intercepted_hosts: vec!["api.anthropic.com".into()],
             direct_hosts: vec!["crates.io".into()],
+            linked_hosts: vec!["example.com".into()],
         };
         assert_eq!(
             dns_rules(&egress, "cluster.local"),
             vec![
                 json!({"matchName": "api.anthropic.com"}),
                 json!({"matchName": "crates.io"}),
+                json!({"matchName": "example.com"}),
                 json!({"matchPattern": "**.cluster.local"}),
             ]
         );
@@ -496,7 +528,7 @@ mod tests {
 
     #[test]
     fn a_session_listener_names_its_session_and_uses_the_shared_parts() {
-        let config = session_config("slop", "s1");
+        let config = session_config("slop", "s1", None);
         assert_eq!(config["metadata"]["name"], "sloppod-egress-s1");
         let chain = &config["spec"]["resources"][0]["filter_chains"][0];
         assert_eq!(
@@ -520,6 +552,22 @@ mod tests {
         assert_eq!(
             manager["http_filters"][0]["typed_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
             "slop/sloppod-egress/sloppod-authz"
+        );
+    }
+
+    #[test]
+    fn a_session_with_links_terminates_tls_with_its_own_certificate() {
+        let config = session_config("slop", "s1", Some(("cert".into(), "key".into())));
+        let resources = config["spec"]["resources"].as_array().unwrap();
+        assert_eq!(
+            resources[0]["filter_chains"][0]["transport_socket"]["typed_config"]["common_tls_context"]
+                ["tls_certificate_sds_secret_configs"][0]["name"],
+            "slop/sloppod-egress-s1/sloppod-egress-cert"
+        );
+        assert_eq!(resources[1]["name"], "sloppod-egress-cert");
+        assert_eq!(
+            resources[1]["tls_certificate"]["certificate_chain"]["inline_string"],
+            "cert"
         );
     }
 

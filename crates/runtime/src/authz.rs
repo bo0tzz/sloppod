@@ -1,7 +1,7 @@
 //! The per-request authorizer: Envoy's `ext_authz` gRPC API (ADR 11).
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use envoy_types::ext_authz::v3::pb::{
     Authorization, AuthorizationServer, CheckRequest, CheckResponse, HeaderAppendAction,
@@ -13,7 +13,7 @@ use envoy_types::ext_authz::v3::{
 use sloppod_contracts::{Decision, HttpRequest, header_ops};
 use tonic::{Request, Response, Status};
 
-use crate::{AppState, db};
+use crate::{AppState, db, sent_links};
 
 pub struct Authorizer {
     state: AppState,
@@ -103,9 +103,6 @@ impl Authorizer {
                 );
             }
         };
-        let Some(policy) = self.state.policies.for_host(&host) else {
-            return deny(&format!("sloppod: no request policy for {host}.\n"));
-        };
         let headers: BTreeMap<String, String> = http
             .headers
             .iter()
@@ -128,16 +125,50 @@ impl Authorizer {
             body_truncated,
         };
         let context = session.context();
-        let decision = match policy.decide(&context, &request).await {
-            Ok(decision) => decision,
+        // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
+        let held = self.state.policies.hosts_for(&context).contains(&host);
+        let links = if held {
+            Ok(Vec::new())
+        } else {
+            db::live_links(&self.state.db, session_id, &host).await
+        };
+        let links = match links {
+            Ok(targets) => targets
+                .into_iter()
+                .map(|target| sent_links::Link {
+                    host: host.clone(),
+                    target,
+                })
+                .collect::<Vec<_>>(),
             Err(e) => {
-                tracing::error!(session = %session_id, %host, error = %e, "request policy failed");
+                tracing::error!(session = %session_id, %host, error = %e, "loading the links the user sent");
                 return deny_with(
                     503,
-                    &format!("sloppod: the {host} policy failed: {e}\n"),
+                    "sloppod: couldn't load the session's links; try again.\n",
                     None,
                 );
             }
+        };
+        let decision = if let Some(decision) =
+            sent_links::decide(&links, &request, destination(&check))
+        {
+            decision
+        } else if let Some(policy) = self.state.policies.for_host(&host) {
+            match policy.decide(&context, &request).await {
+                Ok(decision) => decision,
+                Err(e) => {
+                    tracing::error!(session = %session_id, %host, error = %e, "request policy failed");
+                    return deny_with(
+                        503,
+                        &format!("sloppod: the {host} policy failed: {e}\n"),
+                        None,
+                    );
+                }
+            }
+        } else if !links.is_empty() {
+            sent_links::refusal(&request)
+        } else {
+            return deny(&format!("sloppod: no request policy for {host}.\n"));
         };
         match decision {
             Decision::Allow {
@@ -181,5 +212,23 @@ impl Authorization for Authorizer {
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
         Ok(Response::new(self.decide(request.into_inner()).await))
+    }
+}
+
+/// The address the request was on its way to, as the listener saw the connection: the session's original
+/// destination, which Cilium redirected to the listener.
+fn destination(check: &CheckRequest) -> Option<IpAddr> {
+    let address = check
+        .attributes
+        .as_ref()?
+        .destination
+        .as_ref()?
+        .address
+        .as_ref()?;
+    match address.address.as_ref()? {
+        envoy_types::pb::envoy::config::core::v3::address::Address::SocketAddress(socket) => {
+            socket.address.parse().ok()
+        }
+        _ => None,
     }
 }

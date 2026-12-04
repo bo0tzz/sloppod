@@ -40,6 +40,7 @@ mod quota;
 mod rebases;
 mod reviews;
 mod room;
+mod sent_links;
 mod session;
 #[cfg(test)]
 mod session_tests;
@@ -104,7 +105,7 @@ pub struct Inner {
     pub inference_reach: proxy::Reach,
     /// Model answers streaming through the runtime, which a stopping runtime lets finish.
     pub inference_streams: Arc<endpoint::Streams>,
-    pub ca: tls::Ca,
+    pub ca: Arc<tls::Ca>,
     pub authz_addr: SocketAddr,
     pub agents: adapter::Agents,
     pub instructions: Option<String>,
@@ -147,7 +148,6 @@ impl Inner {
     pub async fn install_listener(&self) -> anyhow::Result<()> {
         self.cilium
             .install_listener(
-                &self.ca,
                 &self.policies.hosts(),
                 self.authz_addr,
                 &self.config.envoy_trusted_ca,
@@ -238,7 +238,9 @@ async fn main() -> anyhow::Result<()> {
     agents.register(Arc::new(adapter::ClaudeCode));
     agents.register(Arc::new(adapter::Codex));
 
-    let ca = tls::Ca::load_or_create(kube.clone(), &config.namespace, &config.ca_secret).await?;
+    let ca = Arc::new(
+        tls::Ca::load_or_create(kube.clone(), &config.namespace, &config.ca_secret).await?,
+    );
     let service: Service = Api::namespaced(kube.clone(), &config.namespace)
         .get(&config.service)
         .await
@@ -253,6 +255,7 @@ async fn main() -> anyhow::Result<()> {
         config.runtime_labels(),
         config.sessions_listen.port(),
         &config.cluster_domain,
+        ca.clone(),
     ));
     let authz_addr = SocketAddr::new(cluster_ip.parse()?, config.authz_listen.port());
 

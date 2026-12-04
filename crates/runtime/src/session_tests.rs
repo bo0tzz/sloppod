@@ -3670,8 +3670,13 @@ impl Harness {
     fn apply_egress(&self, enforcer: &Arc<GatedEnforcer>) -> JoinHandle<bool> {
         let (hub, enforcer, id) = (self.hub.clone(), enforcer.clone(), self.id);
         tokio::spawn(async move {
-            hub.apply_egress(id, &*enforcer, |row| {
-                crate::lifecycle::egress_spec(row, Vec::new(), &["crates.io".to_owned()])
+            hub.apply_egress(id, &*enforcer, |row| async move {
+                Ok(crate::lifecycle::egress_spec(
+                    &row,
+                    Vec::new(),
+                    &["crates.io".to_owned()],
+                    Vec::new(),
+                ))
             })
             .await
             .unwrap()

@@ -3244,3 +3244,60 @@ async fn the_models_offered_come_from_a_session_on_the_agent_s_own(db: PgPool) {
         Some(json!({"configOptions": "own"}))
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_link_stays_open_until_it_expires(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let other = session(&db, "dev").await;
+    let link = |host: &str, target: &str| (host.to_owned(), target.to_owned());
+    db::add_links(
+        &db,
+        s,
+        &[link("example.com", "/a"), link("docs.example", "/b")],
+        Utc::now() + Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    db::add_links(
+        &db,
+        s,
+        &[link("old.example", "/c")],
+        Utc::now() - Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::linked_hosts(&db, s).await.unwrap(),
+        ["docs.example", "example.com"]
+    );
+    assert_eq!(db::live_links(&db, s, "example.com").await.unwrap(), ["/a"]);
+    assert!(
+        db::live_links(&db, s, "old.example")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db::linked_hosts(&db, other).await.unwrap().is_empty());
+
+    // Sent again, an expired link opens again; an earlier expiry never shortens a later one.
+    db::add_links(
+        &db,
+        s,
+        &[link("old.example", "/c")],
+        Utc::now() + Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    db::add_links(
+        &db,
+        s,
+        &[link("example.com", "/a")],
+        Utc::now() - Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::linked_hosts(&db, s).await.unwrap(),
+        ["docs.example", "example.com", "old.example"]
+    );
+}
