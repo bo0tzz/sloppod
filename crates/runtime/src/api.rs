@@ -810,17 +810,19 @@ async fn create_session(
                 }
                 None => derive_repo(prompt, &repos),
             };
-            let defaults = crate::starting::defaults(&state, &user).await?;
-            let grants = crate::starting::grants(
-                &defaults,
-                new.capabilities.as_deref(),
-                repo.as_deref(),
-                id,
-            )
-            .map_err(bad_request)?;
+            let offered = crate::starting::offered(&state, &user).await?;
+            let grants =
+                crate::starting::grants(&offered, new.capabilities.as_deref(), repo.as_deref(), id)
+                    .map_err(bad_request)?;
             (grants, repo)
         }
     };
+    // Its agent's own model access, which isn't on by default for every agent (codex's).
+    let mut grants = grants;
+    let inference = adapter.inference_capability();
+    if !on_endpoint && !grants.iter().any(|g| g.capability == inference) {
+        grants.push(Grant::new(&inference, json!({})));
+    }
     let review = db::user_review(&state.db, &user).await?;
     let custom = new
         .title

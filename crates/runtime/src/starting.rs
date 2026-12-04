@@ -16,41 +16,53 @@ use crate::work::WorkGraph;
 use crate::work::agent::{grant_of, graph_param};
 use crate::{AppState, api, proposals};
 
-/// The capabilities a new session gets unless the user leaves some out. Every session has model access and the
+/// The built-ins a new session can start with, given what the owner has. Every session has model access and the
 /// read-only utilities (`ALWAYS`), which aren't chosen; memory comes with the owner's memini, as before.
-pub async fn defaults(state: &AppState, owner: &str) -> anyhow::Result<Vec<&'static str>> {
+pub async fn offered(state: &AppState, owner: &str) -> anyhow::Result<Vec<&'static str>> {
     let chatgpt = state.credentials.has_default(owner, CHATGPT).await?;
     Ok(crate::capabilities::offered(|kind| {
         kind == CHATGPT && chatgpt
     }))
 }
 
-/// A new session's grants: model access, the `chosen` capabilities (all of `defaults` when not given; only ever
-/// some of them), and write access to its repository, which needs GitHub, so it brings it.
+/// Those of `offered` a session starts with unless the user leaves them out.
+fn on_by_default(offered: &[&'static str]) -> Vec<&'static str> {
+    offered
+        .iter()
+        .copied()
+        .filter(|c| crate::capabilities::on_by_default(c))
+        .collect()
+}
+
+/// A new session's grants: model access, the `chosen` capabilities (those of `offered` on by default when not given;
+/// only ever some of `offered`), and write access to its repository, which needs GitHub, so it brings it.
 pub fn grants(
-    defaults: &[&'static str],
+    offered: &[&'static str],
     chosen: Option<&[String]>,
     repo: Option<&str>,
     session: Uuid,
 ) -> Result<Vec<Grant>, String> {
     if let Some(unknown) = chosen.into_iter().flatten().find(|c| {
-        !defaults.contains(&c.as_str()) && !crate::capabilities::always().any(|a| a == c.as_str())
+        !offered.contains(&c.as_str()) && !crate::capabilities::always().any(|a| a == c.as_str())
     }) {
         return Err(format!(
             "a new session can start with {}, not {unknown}",
-            defaults.join(", ")
+            offered.join(", ")
         ));
     }
     let wanted = |capability: &str| {
-        chosen.is_none_or(|chosen| chosen.iter().any(|c| c == capability))
-            || (capability == capability::GITHUB && repo.is_some())
+        let chosen = match chosen {
+            Some(chosen) => chosen.iter().any(|c| c == capability),
+            None => crate::capabilities::on_by_default(capability),
+        };
+        chosen || (capability == capability::GITHUB && repo.is_some())
     };
     // What every session has (model access, and read-only utilities like docs), whatever it starts with.
     let mut grants: Vec<Grant> = crate::capabilities::always()
         .map(|c| Grant::new(c, json!({})))
         .collect();
     grants.extend(
-        defaults
+        offered
             .iter()
             .filter(|capability| wanted(capability))
             .map(|capability| Grant::new(capability, json!({}))),
@@ -64,20 +76,31 @@ pub fn grants(
     Ok(grants)
 }
 
-/// What a suggestion is made of: `{repo, capabilities, source}`, `source` saying whether a judgement made it
-/// (`judgement`) or it's what matching the message's words gives (`match`).
-fn suggestion(repo: Option<String>, capabilities: Vec<&str>, source: &str) -> Value {
-    json!({"repo": repo, "capabilities": capabilities, "source": source})
+/// What a suggestion is made of: `{repo, capabilities, offered, source}`, `offered` being everything the user can
+/// choose from and `source` saying whether a judgement made it (`judgement`) or it's what matching the message's words
+/// gives (`match`).
+fn suggestion(
+    repo: Option<String>,
+    capabilities: Vec<&str>,
+    offered: &[&'static str],
+    source: &str,
+) -> Value {
+    json!({"repo": repo, "capabilities": capabilities, "offered": offered, "source": source})
 }
 
-/// What matching gives, without a model: a repository the message names, everything.
-fn matched(prompt: &str, repos: &[String], defaults: &[&'static str]) -> Value {
-    suggestion(api::derive_repo(prompt, repos), defaults.to_vec(), "match")
+/// What matching gives, without a model: a repository the message names, everything on by default.
+fn matched(prompt: &str, repos: &[String], offered: &[&'static str]) -> Value {
+    suggestion(
+        api::derive_repo(prompt, repos),
+        on_by_default(offered),
+        offered,
+        "match",
+    )
 }
 
 /// A judgement's answer, held to what can be: a repository the user's GitHub App reaches (or none), capabilities
-/// from the defaults. Whatever doesn't fit falls back to what matching gives.
-fn checked(answer: &Value, prompt: &str, repos: &[String], defaults: &[&'static str]) -> Value {
+/// from those on by default. Whatever doesn't fit falls back to what matching gives.
+fn checked(answer: &Value, prompt: &str, repos: &[String], offered: &[&'static str]) -> Value {
     let repo = match &answer["repo"] {
         Value::Null => None,
         Value::String(wanted) => find_repo(repos, wanted)
@@ -85,19 +108,19 @@ fn checked(answer: &Value, prompt: &str, repos: &[String], defaults: &[&'static 
             .or_else(|| api::derive_repo(prompt, repos)),
         _ => api::derive_repo(prompt, repos),
     };
+    let defaults = on_by_default(offered);
     let capabilities = match answer["capabilities"].as_array() {
         Some(chosen) => defaults
-            .iter()
-            .copied()
+            .into_iter()
             .filter(|d| chosen.iter().any(|c| c.as_str() == Some(d)))
             .collect(),
-        None => defaults.to_vec(),
+        None => defaults,
     };
-    suggestion(repo, capabilities, "judgement")
+    suggestion(repo, capabilities, offered, "judgement")
 }
 
-fn prompt_for(prompt: &str, repos: &[String], defaults: &[&'static str]) -> String {
-    let capabilities: Vec<String> = defaults
+fn prompt_for(prompt: &str, repos: &[String], offered: &[&'static str]) -> String {
+    let capabilities: Vec<String> = on_by_default(offered)
         .iter()
         .map(|c| {
             format!(
@@ -163,29 +186,32 @@ pub async fn suggest(
 ) -> anyhow::Result<Value> {
     if quick {
         let repos = api::accessible_repos(state, owner).await;
-        return Ok(matched(prompt, &repos, &defaults(state, owner).await?));
+        return Ok(matched(prompt, &repos, &offered(state, owner).await?));
     }
     // Every draft counts as the newest when it arrives, a short one too, before anything that could reorder them.
     let (asked, lock) = state.suggestions.ask(owner);
     let repos = api::accessible_repos(state, owner).await;
-    let defaults = defaults(state, owner).await?;
-    let fallback = matched(prompt, &repos, &defaults);
+    let offered = offered(state, owner).await?;
+    let fallback = matched(prompt, &repos, &offered);
     let prompt = prompt.trim();
     if prompt.chars().count() < MIN_LENGTH {
-        state.inference.warm(state, owner).await;
+        // Not waited for: waking the utility session, or a judgement it's busy with, can take a minute, and the
+        // new-session page shows its card once this answers.
+        let (state, owner) = (state.clone(), owner.to_owned());
+        tokio::spawn(async move { state.inference.warm(&state, &owner).await });
         return Ok(fallback);
     }
     let _one_at_a_time = lock.lock().await;
     if !state.suggestions.newest(owner, asked) {
         return Ok(fallback);
     }
-    let question = prompt_for(prompt, &repos, &defaults);
+    let question = prompt_for(prompt, &repos, &offered);
     match state
         .inference
         .judge(state, owner, "starting set", &question)
         .await
     {
-        Ok(answer) => Ok(checked(&answer, prompt, &repos, &defaults)),
+        Ok(answer) => Ok(checked(&answer, prompt, &repos, &offered)),
         Err(_) => Ok(fallback),
     }
 }
@@ -220,7 +246,7 @@ pub async fn from_grants(
     wanted: &[StartingGrant],
     session: Uuid,
 ) -> anyhow::Result<Result<(Vec<Grant>, Option<String>), String>> {
-    let offered = defaults(state, owner).await?;
+    let offered = offered(state, owner).await?;
     let app_repos = api::accessible_repos(state, owner).await;
     let tokens = state.credentials.github_users(owner).await?;
     let definitions = crate::definitions::list(&state.db, owner).await?;
@@ -338,7 +364,7 @@ fn build(
 mod tests {
     use super::*;
 
-    const DEFAULTS: &[&str] = &[capability::GITHUB, capability::PACKAGES];
+    const OFFERED: &[&str] = &[capability::GITHUB, capability::PACKAGES, capability::CODEX];
 
     fn repos() -> Vec<String> {
         vec!["bo0tzz/sloppod".into(), "bo0tzz/dotfiles".into()]
@@ -379,32 +405,29 @@ mod tests {
             text,
             "Work on \"Tidy the parser\".\n\nThe work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
         );
-        assert_eq!(matched(&text, &repos(), DEFAULTS)["repo"], "bo0tzz/sloppod");
+        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/sloppod");
     }
 
     #[test]
     fn a_judgement_is_held_to_what_can_be() {
-        let answer = json!({"repo": "BO0TZZ/sloppod", "capabilities": ["packages", "kube"]});
-        let fitted = checked(&answer, "the CI cache is broken", &repos(), DEFAULTS);
+        let answer =
+            json!({"repo": "BO0TZZ/sloppod", "capabilities": ["packages", "kube", "codex"]});
+        let fitted = checked(&answer, "the CI cache is broken", &repos(), OFFERED);
         assert_eq!(fitted["repo"], "bo0tzz/sloppod", "GitHub's spelling of it");
         assert_eq!(
             fitted["capabilities"],
             json!(["packages"]),
-            "only from the defaults"
+            "only from those on by default"
         );
+        assert_eq!(fitted["offered"], json!(OFFERED));
         assert_eq!(fitted["source"], "judgement");
 
-        let none = checked(
-            &json!({"repo": null}),
-            "What's a monad?",
-            &repos(),
-            DEFAULTS,
-        );
+        let none = checked(&json!({"repo": null}), "What's a monad?", &repos(), OFFERED);
         assert_eq!(none["repo"], Value::Null);
         assert_eq!(
             none["capabilities"],
-            json!(DEFAULTS),
-            "all, when it doesn't say"
+            json!(["github", "packages"]),
+            "all on by default, when it doesn't say"
         );
 
         // A repository it made up falls back to what the message names.
@@ -412,7 +435,7 @@ mod tests {
             &json!({"repo": "evil/repo"}),
             "tidy up dotfiles",
             &repos(),
-            DEFAULTS,
+            OFFERED,
         );
         assert_eq!(made_up["repo"], "bo0tzz/dotfiles");
     }
@@ -473,7 +496,7 @@ mod tests {
         };
         let graphs = [plan];
         let build =
-            |wanted: &[StartingGrant]| build(wanted, DEFAULTS, &app, &tokens, &defs, &graphs, id);
+            |wanted: &[StartingGrant]| build(wanted, OFFERED, &app, &tokens, &defs, &graphs, id);
         let names = |grants: &[Grant]| {
             grants
                 .iter()
@@ -598,25 +621,31 @@ mod tests {
             grants.into_iter().map(|g| g.capability).collect()
         };
         assert_eq!(
-            capabilities(grants(DEFAULTS, None, None, id).unwrap()),
-            ["model", "docs", "subsessions", "github", "packages"]
+            capabilities(grants(OFFERED, None, None, id).unwrap()),
+            ["model", "docs", "subsessions", "github", "packages"],
+            "codex only when chosen"
+        );
+        let codex = ["codex".to_owned()];
+        assert_eq!(
+            capabilities(grants(OFFERED, Some(&codex), None, id).unwrap()),
+            ["model", "docs", "subsessions", "codex"]
         );
         // Model access, docs and the ability to spawn come whatever's chosen, even nothing.
         assert_eq!(
-            capabilities(grants(DEFAULTS, Some(&[]), None, id).unwrap()),
+            capabilities(grants(OFFERED, Some(&[]), None, id).unwrap()),
             ["model", "docs", "subsessions"]
         );
         let packages = ["packages".to_owned()];
         assert_eq!(
-            capabilities(grants(DEFAULTS, Some(&packages), None, id).unwrap()),
+            capabilities(grants(OFFERED, Some(&packages), None, id).unwrap()),
             ["model", "docs", "subsessions", "packages"]
         );
         // A repository needs GitHub, so it comes along.
         assert_eq!(
-            capabilities(grants(DEFAULTS, Some(&packages), Some("o/r"), id).unwrap()),
+            capabilities(grants(OFFERED, Some(&packages), Some("o/r"), id).unwrap()),
             ["model", "docs", "subsessions", "github", "packages", "repo"]
         );
         let more = ["memory".to_owned()];
-        assert!(grants(DEFAULTS, Some(&more), None, id).is_err());
+        assert!(grants(OFFERED, Some(&more), None, id).is_err());
     }
 }

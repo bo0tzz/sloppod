@@ -1570,9 +1570,13 @@ function broadcastProposal(proposal) {
 const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ? REPOS : []);
 
 /** An `owner/name` the user can access, or a bare name that matches exactly one of them. */
-/** What a new session can start with besides model access, memory and the repository: the runtime's `starting::defaults`. */
+/** What a new session can start with besides model access, memory and the repository: the runtime's `starting::offered`. */
 // Model access and docs come with every session, so they aren't chosen.
 const startingCapabilities = () => ['github', 'packages', 'history', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
+/** Those a session has unless the user leaves them out: codex only when chosen. */
+const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
+/** A suggestion, as `starting::suggestion` makes it. */
+const suggestion = (repo, capabilities, source) => ({ repo, capabilities, offered: startingCapabilities(), source });
 
 /** How long a suggestion takes, so a test can see the pending hint and a later suggestion overtaking an edit. */
 const suggestDelay = 60;
@@ -2141,13 +2145,13 @@ async function handleApi(req, res, url) {
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
         prompt = [prompt, '', `The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
       }
-      if (body.quick) return json(res, 200, { repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
+      if (body.quick) return json(res, 200, suggestion(deriveRepo(prompt), onByDefault(), 'match'));
       await sleep(suggestDelay);
       // A prompt with "question:" gets what a judgement would give for one: no repository, and packages alone.
       if (/question:/i.test(prompt)) {
-        return json(res, 200, { repo: null, capabilities: ['packages'], source: 'judgement' });
+        return json(res, 200, suggestion(null, ['packages'], 'judgement'));
       }
-      return json(res, 200, { repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
+      return json(res, 200, suggestion(deriveRepo(prompt), onByDefault(), 'match'));
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
