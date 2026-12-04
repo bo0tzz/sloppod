@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { Badge } from '@immich/ui';
+  import { Badge, IconButton } from '@immich/ui';
+  import { mdiPlayCircleOutline } from '@mdi/js';
   import type { WorkItem } from '#lib/api.ts';
   import { linkHref, linkLabel, stateColor, waitingOn } from '#lib/work.ts';
 
   /**
    * One item in a list: its title (which opens it), its state, whether it may run unattended, what it waits on now and what
-   * it links to. In the ready list (`ready`), an item not marked to run unattended is one to look at first.
+   * it links to, and while it's open, a way to start a session for it. In the ready list (`ready`), an item not marked to
+   * run unattended is one to look at first.
    */
   let {
     item,
@@ -30,6 +32,20 @@
       <Badge color="success" size="tiny" shape="round" class="shrink-0" data-testid="work-unattended">unattended</Badge>
     {:else if ready}
       <Badge color="warning" size="tiny" shape="round" class="shrink-0" data-testid="work-to-look-at">to look at</Badge>
+    {/if}
+    {#if item.state === 'open'}
+      <IconButton
+        href="/new?item={encodeURIComponent(item.id)}"
+        icon={mdiPlayCircleOutline}
+        aria-label="Start a session for {item.title}"
+        title="Start a session for it"
+        size="tiny"
+        shape="round"
+        variant="ghost"
+        color="secondary"
+        class="shrink-0"
+        data-testid="work-start"
+      />
     {/if}
   </div>
   {#if waiting.length > 0 || item.links.length > 0}

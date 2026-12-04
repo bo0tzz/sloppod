@@ -530,6 +530,7 @@ export const api = {
   createWorkGraph: (name: string) => call<WorkGraph>('POST', '/work/graphs', { name }),
   getWorkGraph: (id: string) => call<WorkGraph & { items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(id)}`),
   workFrontier: (id: string) => call<WorkItem[]>('GET', `/work/graphs/${encodeURIComponent(id)}/frontier`),
+  getWorkItem: (id: string) => call<WorkItem>('GET', `/work/items/${encodeURIComponent(id)}`),
   /** `after`: the sibling it goes right after; `null` for first, left out for last. */
   addWorkItem: (graph: string, item: { title: string; description?: string; parent_id?: string | null; after?: string | null }) =>
     call<WorkItem>('POST', `/work/graphs/${encodeURIComponent(graph)}/items`, item),

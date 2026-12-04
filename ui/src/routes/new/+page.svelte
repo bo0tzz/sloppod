@@ -1,5 +1,6 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { page } from '$app/state';
   import { Button, IconButton, Text } from '@immich/ui';
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
@@ -99,10 +100,20 @@
 
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
-    api.listRepos().then(
+    const listed = api.listRepos().then(
       (list) => (repos = list),
       () => {},
     );
+    // Opened for an item from its graph: it's picked as a ready one would be, once the repositories it may link are known.
+    const wanted = page.url.searchParams.get('item');
+    if (wanted) {
+      void Promise.all([api.getWorkItem(wanted), listed]).then(
+        ([found]) => {
+          if (found.state === 'open' && !item) pick(found, text.trim() === '');
+        },
+        () => {},
+      );
+    }
     // What the card can add beyond the suggestion; without them it offers the App's repositories and built-ins alone.
     api.listCapabilities().then(
       (list) => (own = list.map((definition) => ({ name: definition.name, description: definition.description }))),
@@ -165,10 +176,10 @@
     (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
 
   /** Starts the draft for a ready item: a line asking for it (the agent reads the item itself), its graph, and the
-   * repository of the issue or pull request it links, where the GitHub App reaches it. */
-  function pick(picked: WorkItem) {
+   * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
+  function pick(picked: WorkItem, draft = true) {
     item = picked;
-    text = pickedDraft = `Work on "${picked.title}".`;
+    if (draft) text = pickedDraft = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
     const linked = picked.links
       .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')

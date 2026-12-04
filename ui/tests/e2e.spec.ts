@@ -6274,6 +6274,53 @@ test('a new session can be started for a ready work item, which it claims', asyn
   await expect(page.getByTestId('new-ready').getByRole('button', { name: title })).toHaveCount(0);
 });
 
+test('a session can be started for any open item from its graph', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Rename the flags ${Math.random().toString(36).slice(2, 8)}`;
+  // Last in the graph, so not among the few ready ones the new-session page offers itself.
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  await page.request.post(`/api/v1/work/items/${item.id}/links`, {
+    data: { kind: 'issue', target: 'bo0tzz/memini#12', role: 'completes' },
+  });
+
+  await page.goto(`/work/${graph}`);
+  await page.getByTestId('work-ready').getByRole('link', { name: `Start a session for ${title}` }).click();
+  await expect(page).toHaveURL(new RegExp(`/new\\?item=${item.id}$`));
+  await expect(page.getByTestId('new-work-item')).toContainText(title);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(`Work on "${title}".`);
+  const card = page.getByTestId('starting-card');
+  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/memini');
+
+  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const claimed = await (await page.request.get(`/api/v1/work/items/${item.id}`)).json();
+  expect(claimed.state).toBe('active');
+  expect(claimed.links).toContainEqual(expect.objectContaining({ kind: 'session', target: page.url().split('/').pop(), role: 'completes' }));
+
+  // Claimed, it can't be started again from the graph.
+  await page.goto(`/work/${graph}`);
+  await expect(page.getByRole('link', { name: `Start a session for ${title}` })).toHaveCount(0);
+});
+
+test('a draft typed while the item it was opened for loads is kept', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Trim the logs ${Math.random().toString(36).slice(2, 8)}`;
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  await page.route(`**/api/v1/work/items/${item.id}`, async (route) => {
+    await released;
+    await route.continue();
+  });
+
+  await page.goto(`/new?item=${item.id}`);
+  const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  await prompt.fill('Only the noisy ones');
+  release();
+  await expect(page.getByTestId('new-work-item')).toContainText(title);
+  await expect(prompt).toHaveValue('Only the noisy ones');
+});
+
 test("an item's repository goes with it when another item is picked instead", async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const add = async (title: string) =>

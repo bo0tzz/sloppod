@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Alert, Badge, Button, Checkbox, Field, IconButton, Input, ModalBody, Select, Text, Textarea } from '@immich/ui';
-  import { mdiArrowDown, mdiArrowUp, mdiClose, mdiFileTreeOutline } from '@mdi/js';
+  import { mdiArrowDown, mdiArrowUp, mdiClose, mdiFileTreeOutline, mdiPlayCircleOutline } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
@@ -154,6 +154,11 @@
             <IconButton icon={mdiArrowUp} aria-label="Move up" size="small" variant="ghost" shape="round" disabled={busy} onclick={() => shift(-1)} />
             <IconButton icon={mdiArrowDown} aria-label="Move down" size="small" variant="ghost" shape="round" disabled={busy} onclick={() => shift(1)} />
           </div>
+          {#if item.state === 'open'}
+            <Button href="/new?item={encodeURIComponent(itemId)}" leadingIcon={mdiPlayCircleOutline} size="small" shape="round">
+              Start a session
+            </Button>
+          {/if}
         </section>
 
         <section class="flex flex-col gap-2" data-testid="work-links">
