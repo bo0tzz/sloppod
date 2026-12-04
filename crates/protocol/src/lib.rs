@@ -233,6 +233,9 @@ pub mod api {
         /// until the owner verifies it (`POST /sessions/{id}/history/verify`, #506).
         #[serde(default)]
         pub history_unverified: bool,
+        /// Its tags, labels to find it by (ADR 31), in the order they were added.
+        #[serde(default)]
+        pub tags: Vec<SessionTag>,
         /// What waits on the user in the session, so a list of sessions can say which need them (#368).
         #[serde(default)]
         pub waiting: Waiting,
@@ -258,6 +261,13 @@ pub mod api {
         /// The session it's for, of any kind, deleted ones included; absent when the database doesn't know it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session: Option<Session>,
+    }
+
+    /// A tag on a session (ADR 31).
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct SessionTag {
+        pub id: Uuid,
+        pub name: String,
     }
 
     /// A session's workspace volume: bytes used and its size, and when its supervisor said so.

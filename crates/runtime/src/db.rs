@@ -69,6 +69,8 @@ pub struct SessionRow {
     /// Where a copy of its workspace that was given up on stands (#478): `dropping` while what the copy left is
     /// still in the cluster, `placing` while a fresh workspace is brought up; null when nothing is pending.
     pub workspace_copy_stage: Option<String>,
+    /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
+    tags: Value,
 }
 
 impl SessionRow {
@@ -105,6 +107,7 @@ impl SessionRow {
             history_unverified: false,
             workspace_copied_from: None,
             workspace_copy_stage: None,
+            tags: Value::Array(Vec::new()),
         }
     }
 
@@ -195,6 +198,7 @@ impl SessionRow {
             },
             volume_kept: self.volume_kept,
             history_unverified: self.history_unverified,
+            tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
         }
     }
@@ -222,7 +226,9 @@ const SESSION_COLUMNS: &str = "id, owner, title, phase, agent, kind, review, age
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
      '[]'::jsonb) as grants, \
-     exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified";
+     exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified, \
+     coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) order by st.added_at, t.name) \
+     from session_tags st join tags t on t.id = st.tag_id where st.session_id = sessions.id), '[]'::jsonb) as tags";
 
 pub struct NewSessionRow<'a> {
     pub id: Uuid,
