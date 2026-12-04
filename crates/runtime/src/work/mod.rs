@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod api;
 pub mod rules;
+mod text;
 
 use std::collections::HashMap;
 

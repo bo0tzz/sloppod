@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::rules::{LinkKind, LinkStatus, Role, State};
+use super::text;
 use super::{Actor, ItemEdit, ItemMove, NewItem, NewLink, WorkError};
 
 /// What a `work` grant lets a session do with its graph (ADR 30), each level including the ones before it.
@@ -152,24 +153,9 @@ async fn in_graph(
     }
 }
 
-/// An item as an agent reads it: what it needs to plan, without the timestamps.
-fn brief(item: &super::Item, with_description: bool) -> Value {
-    let mut brief = json!({
-        "id": item.id,
-        "title": item.title,
-        "state": item.state,
-        "unattended": item.unattended,
-        "parent_id": item.parent_id,
-        "blocked_by": item.blocked_by,
-        "links": item.links.iter().map(|l| json!({
-            "id": l.id, "kind": l.kind, "target": l.target, "role": l.role, "status": l.status,
-        })).collect::<Vec<_>>(),
-    });
-    if with_description {
-        brief["description"] = json!(item.description);
-    }
-    brief
-}
+/// How many lines `list_work`'s `graph` and `frontier` views answer with by default, and at most.
+const LIST_PAGE: usize = 100;
+const LIST_MAX: usize = 500;
 
 pub const LIST: &str = "list_work";
 pub const UPDATE: &str = "update_work";
@@ -191,18 +177,21 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
     let tools = [
         json!({
             "name": LIST,
-            "description": "Read the work graph this session is granted (ADR 30): its items, what blocks what and \
-                what each links to. `view: \"frontier\"` lists what's ready to start, in order; read it after your \
-                context was compacted rather than relying on memory. `view: \"item\"` shows one item with its \
-                description and history.",
-            "inputSchema": {
+            "description": "Read the work graph this session is granted (ADR 30), as text. `view: \"graph\"` lists \
+                its items that aren't done or dropped as a tree, a line each: id, [state], title, links and what \
+                still blocks it. `view: \"frontier\"` lists what's ready to start, in order; read it after your \
+                context was compacted rather than relying on memory. `view: \"item\"` shows one item in full: its \
+                description, parts, links with their ids (for `unlink` and `link_status`) and history. Long lists \
+                come a page at a time, and say how to read on.",
+            "inputSchema": crate::paging::schema(json!({
                 "type": "object",
                 "properties": {
                     "graph": {"type": "string", "description": "The graph's id; defaults to the only one granted"},
                     "view": {"type": "string", "enum": ["graph", "frontier", "item"], "default": "graph"},
                     "item": {"type": "string", "description": "The item's id, for `view: \"item\"`"},
+                    "closed": {"type": "boolean", "default": false, "description": "For `view: \"graph\"`: also list done and dropped items"},
                 },
-            },
+            }), LIST_PAGE, LIST_MAX),
         }),
         json!({
             "name": UPDATE,
@@ -262,7 +251,7 @@ pub async fn call(
     };
     let item = || uuid_arg(arguments, "item");
     let text = |key: &str| arguments[key].as_str().map(str::to_owned);
-    let done = |item: super::Item| Ok(brief(&item, false).to_string());
+    let done = |item: super::Item| Ok(format!("Done: {}", text::line(&item, &Default::default())));
     match arguments["action"].as_str().unwrap_or_default() {
         "add_item" => {
             let parent_id = match arguments["parent_id"].as_str() {
@@ -337,7 +326,7 @@ pub async fn call(
             let link = super::add_link(db, actor, item.id, &NewLink { kind, target, role })
                 .await
                 .map_err(work_error)?;
-            Ok(json!(link).to_string())
+            Ok(format!("Linked (link {}): {}", link.id, text::link(&link)))
         }
         action @ ("unlink" | "link_status") => {
             let link = uuid_arg(arguments, "link")?;
@@ -357,7 +346,7 @@ pub async fn call(
             let link = super::set_link_status(db, actor, link, status)
                 .await
                 .map_err(work_error)?;
-            Ok(json!(link).to_string())
+            Ok(format!("Link {} is now: {}", link.id, text::link(&link)))
         }
         other => Err(format!("{other:?} isn't one of update_work's actions")),
     }
@@ -380,15 +369,18 @@ async fn list(
     graph: Uuid,
     arguments: &Value,
 ) -> std::result::Result<String, String> {
-    let found = |items: Option<Vec<super::Item>>| items.ok_or("that graph is gone".to_owned());
+    let all = super::graph_items(db, owner, graph)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("that graph is gone")?;
+    let window = crate::paging::Window::of(arguments, LIST_PAGE, LIST_MAX);
     match arguments["view"].as_str().unwrap_or("graph") {
         "frontier" => {
-            let ready = found(
-                super::frontier(db, owner, graph)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            )?;
-            Ok(json!(ready.iter().map(|i| brief(i, false)).collect::<Vec<_>>()).to_string())
+            let ready = super::frontier(db, owner, graph)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("that graph is gone")?;
+            Ok(window.page(&text::frontier(&ready, &all), "Nothing is ready to start."))
         }
         "item" => {
             let item = in_graph(db, owner, graph, uuid_arg(arguments, "item")?).await?;
@@ -396,20 +388,16 @@ async fn list(
                 .await
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
-            let mut view = brief(&item, true);
-            view["history"] = json!(history.iter().map(|e| json!({
-                "kind": e.kind, "actor": e.actor, "session_id": e.session_id, "automatic": e.automatic,
-                "before": e.before, "after": e.after, "at": e.at,
-            })).collect::<Vec<_>>());
-            Ok(view.to_string())
+            Ok(text::item(&item, &all, &history))
         }
         "graph" => {
-            let items = found(
-                super::graph_items(db, owner, graph)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            )?;
-            Ok(json!(items.iter().map(|i| brief(i, false)).collect::<Vec<_>>()).to_string())
+            let closed = arguments["closed"].as_bool().unwrap_or(false);
+            let empty = if closed {
+                "The graph has no items."
+            } else {
+                "No items that aren't done or dropped; `closed: true` lists those too."
+            };
+            Ok(window.page(&text::graph(&all, closed), empty))
         }
         other => Err(format!("{other:?} isn't a view: graph, frontier or item")),
     }
@@ -737,14 +725,18 @@ mod tests {
         session(vec![grant])
     }
 
+    /// What `update_work` answered, with the first id in it (the item's, or the link's) as `id`.
     async fn update(
         db: &PgPool,
         session: &SessionContext,
         arguments: Value,
     ) -> std::result::Result<Value, String> {
-        call(db, session, UPDATE, &arguments)
-            .await
-            .map(|text| serde_json::from_str(&text).unwrap_or(Value::Null))
+        call(db, session, UPDATE, &arguments).await.map(|text| {
+            let id = text
+                .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+                .find(|word| word.parse::<Uuid>().is_ok());
+            json!({"id": id, "text": text})
+        })
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -798,7 +790,7 @@ mod tests {
         let listed = call(&db, &reader, LIST, &json!({"view": "frontier"}))
             .await
             .unwrap();
-        assert!(listed.contains("\"fix\""), "{listed}");
+        assert!(listed.contains("] fix\n"), "{listed}");
 
         // Tracking: a link to this session makes it active; done by hand isn't allowed while a completing link
         // decides, but is once it's related only.
@@ -824,7 +816,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(finished["status"], "finished");
+        assert!(
+            finished["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("pull_request o/r#1 (finished)"),
+            "{finished}"
+        );
         assert_eq!(
             super::super::item(&db, "dev", fix_id.parse().unwrap())
                 .await
@@ -932,9 +930,7 @@ mod tests {
         let ready = call(&db, &planner, LIST, &json!({"view": "frontier"}))
             .await
             .unwrap();
-        let ready: Vec<Value> = serde_json::from_str(&ready).unwrap();
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0]["title"], "second");
+        assert_eq!(ready, format!("{second} [open] second\n"));
         // Its changes are recorded as the session's.
         let history = super::super::item_history(&db, "dev", first.parse().unwrap())
             .await
@@ -1100,7 +1096,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(asked["unattended"], false);
+        assert!(
+            !asked["text"].as_str().unwrap().contains("unattended"),
+            "{asked}"
+        );
         // A mark approves the description it was proposed for: one changed since is refused, and stays unmarked.
         assert_eq!(mark["changes"][0]["description"], "");
         let stale = plan.execute(&planner, Uuid::now_v7(), &mark).await;

@@ -312,27 +312,48 @@ pub(crate) fn doing(phase: Phase, commands: Option<usize>, unschedulable: Option
     }
 }
 
-/// `list_sessions`: the session's whole subtree, and how each is doing.
-pub async fn list(state: &AppState, parent: Uuid) -> Result<String, String> {
+/// How many sub-sessions `list_sessions` answers with by default, and at most.
+const LIST_PAGE: usize = 50;
+const LIST_MAX: usize = 200;
+
+/// `list_sessions`: the session's whole subtree, and how each is doing, a line each.
+pub async fn list(state: &AppState, parent: Uuid, arguments: &Value) -> Result<String, String> {
     let descendants = db::descendants(&state.db, parent)
         .await
         .map_err(|e| e.to_string())?;
-    let mut listed = Vec::new();
+    let mut lines = Vec::new();
     for child in &descendants {
         let api = state.hub.session_api(child).await;
-        listed.push(listed_session(child, &api));
+        lines.push(listed_session(child, &api, parent));
     }
-    Ok(Value::Array(listed).to_string())
+    Ok(crate::paging::Window::of(arguments, LIST_PAGE, LIST_MAX).page(&lines, "No sub-sessions."))
 }
 
-/// One entry of `list_sessions`: what the session is, whose it is, and what it's doing.
-fn listed_session(child: &db::SessionRow, api: &Session) -> Value {
-    json!({
-        "id": child.id, "parent_id": child.parent_id, "title": child.title, "phase": child.phase,
-        "model": child.model, "repo": api.repo, "branch": api.branch,
-        "doing": doing(api.phase, api.commands, api.unschedulable.as_deref()),
-        "commands": api.commands, "command_lines": api.command_lines,
-    })
+/// One line of `list_sessions`: what the session is, whose it is (when it isn't the caller's own child), and what it's
+/// doing.
+fn listed_session(child: &db::SessionRow, api: &Session, caller: Uuid) -> String {
+    let mut line = format!(
+        "{} \"{}\" [{}]: {}",
+        child.id,
+        child.title,
+        child.phase,
+        doing(api.phase, api.commands, api.unschedulable.as_deref())
+    );
+    if let Some(model) = &child.model {
+        line.push_str(&format!("; model {model}"));
+    }
+    match (&api.repo, &api.branch) {
+        (Some(repo), Some(branch)) => line.push_str(&format!("; on {repo} {branch}")),
+        (Some(repo), None) => line.push_str(&format!("; on {repo}")),
+        _ => {}
+    }
+    if let Some(parent) = child.parent_id.filter(|p| *p != caller) {
+        line.push_str(&format!("; sub-session of {parent}"));
+    }
+    if !api.command_lines.is_empty() {
+        line.push_str(&format!("; running: {}", api.command_lines.join(" | ")));
+    }
+    line
 }
 
 /// `message_session`: a message from `from` to its parent or one of its children, delivered as a notice. A parked
@@ -556,8 +577,8 @@ pub fn tools(endpoint_models: &[String], may_spawn: bool) -> Vec<Value> {
         }),
         json!({
             "name": "list_sessions",
-            "description": "Your whole subtree of sub-sessions, at any depth: each one's id, `parent_id`, title, phase, model, repository and branch, and what it's doing (`doing`): an idle one with commands running (`commands`, their `command_lines`) is waiting on them, not done.",
-            "inputSchema": {"type": "object", "properties": {}},
+            "description": "Your whole subtree of sub-sessions, at any depth, a line each: id, title, [phase], what it's doing, its model, repository and branch, the session it's a sub-session of when that isn't you, and the commands it's running. An idle one with commands running is waiting on them, not done. A long list comes a page at a time, and says how to read on.",
+            "inputSchema": crate::paging::schema(json!({"type": "object", "properties": {}}), LIST_PAGE, LIST_MAX),
         }),
     ]);
     tools
@@ -799,10 +820,16 @@ mod tests {
         let mut row = db::SessionRow::for_test(Uuid::new_v4(), "dev");
         row.parent_id = Some(parent);
         row.model = Some("sonnet".into());
-        let listed = listed_session(&row, &row.to_api());
-        assert_eq!(listed["parent_id"], json!(parent));
-        assert_eq!(listed["model"], "sonnet");
-        assert_eq!(listed["id"], json!(row.id));
+        let listed = listed_session(&row, &row.to_api(), Uuid::new_v4());
+        assert!(listed.starts_with(&row.id.to_string()), "{listed}");
+        assert!(listed.contains("; model sonnet"), "{listed}");
+        assert!(
+            listed.contains(&format!("; sub-session of {parent}")),
+            "{listed}"
+        );
+        // The caller's own children don't repeat whose they are.
+        let own = listed_session(&row, &row.to_api(), parent);
+        assert!(!own.contains("sub-session of"), "{own}");
     }
 
     /// The tool is offered only to a session holding the ability (#495).
