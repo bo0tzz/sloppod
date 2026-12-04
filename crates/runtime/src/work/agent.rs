@@ -403,6 +403,18 @@ async fn list(
     }
 }
 
+/// How a session takes an item, so that several working from one graph don't take the same one: the session link is
+/// the claim, since it makes the item active and the frontier leaves active items out.
+const TAKING: &str = "To take an item, take the frontier's first and link this session to it before starting \
+    (`update_work`, `action: \"link\"`, `kind: \"session\"`). That makes it active, which takes it off the frontier, so \
+    other sessions working from the graph leave it alone; an item that's already active is someone else's. If you stop \
+    without finishing it, set your link `abandoned` (`link_status`) so it's free again.\n";
+
+/// The order on the frontier is the user's; a session that thinks the first item shouldn't go next says so as a
+/// proposal rather than quietly working on another.
+const SKIPPING: &str = "If the frontier's first item shouldn't go next (it waits on a conversation, say), propose \
+    moving it (`propose_work_plan`) with the reason rather than skipping past it: the order is the user's.\n";
+
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
 pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
@@ -440,6 +452,13 @@ pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
              than going by memory.\n",
             grants.join(", ")
         ));
+        let best = granted(session).into_iter().map(|(_, level)| level).max();
+        if best >= Some(Level::Track) {
+            text.push_str(TAKING);
+        }
+        if best == Some(Level::Plan) {
+            text.push_str(SKIPPING);
+        }
     }
     if !linked.is_empty() {
         text.push_str("This session is linked to these items:\n");
@@ -1030,6 +1049,19 @@ mod tests {
             "{told}"
         );
         assert!(!told.contains("stage 2"));
+        // How to take an item from the level that can link one; how not to skip one only from the level that can
+        // propose a move.
+        assert!(told.contains("link this session to it") && !told.contains("propose_work_plan"));
+        let planner = prompt(&db, &granted_at(&db, graph, "plan").await)
+            .await
+            .unwrap();
+        assert!(
+            planner.contains("link this session to it") && planner.contains("propose_work_plan")
+        );
+        let reader = prompt(&db, &granted_at(&db, graph, "read").await)
+            .await
+            .unwrap();
+        assert!(!reader.contains("link this session to it"), "{reader}");
         // Linked (here directly, since the session isn't a real one), it's told the item.
         sqlx::query(
             "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'related')",
