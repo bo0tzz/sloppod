@@ -6247,23 +6247,21 @@ test('a new session can be started for a ready work item, which it claims', asyn
   expect(linked.status()).toBe(201);
 
   await openNewSession(page);
-  // Picking it asks for matching only: the item says what the session is about, so it isn't judged.
+  // Picking it starts the session at once, matched only: the item says what the session is about, so it isn't judged.
   const judged: string[] = [];
   page.on('request', (request) => {
     const body = request.url().endsWith('/sessions/suggest') ? request.postDataJSON() : null;
     if (body && body.prompt !== '' && !body.quick) judged.push(body.prompt);
   });
+  const posted = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/api/v1/sessions'));
   await page.getByTestId('new-ready').getByRole('button', { name: title }).click();
-  await expect(page.getByTestId('new-work-item')).toContainText(title);
-  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(`Work on "${title}".`);
-  const card = page.getByTestId('starting-card');
-  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
-  await expect(card.getByTestId('starting-graph').getByRole('checkbox', { name: 'work: sloppod' })).toBeChecked();
-  await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
-  expect(judged).toEqual([]);
-
-  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+  const sent = (await posted).postDataJSON();
+  expect(sent.prompt).toBe(`Work on "${title}".`);
+  expect(sent.work_item).toBe(item.id);
+  expect(sent.grants).toContainEqual({ capability: 'repo', params: { repo: 'bo0tzz/sloppod' } });
+  expect(sent.grants).toContainEqual({ capability: 'work', params: { graph, level: 'plan' } });
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  expect(judged).toEqual([]);
   const session = page.url().split('/').pop();
   const claimed = await (await page.request.get(`/api/v1/work/items/${item.id}`)).json();
   expect(claimed.state).toBe('active');
@@ -6332,16 +6330,11 @@ test("an item's repository goes with it when another item is picked instead", as
   });
   const without = await add(`Think about naming ${suffix}`);
 
-  await openNewSession(page);
+  await page.goto(`/new?item=${withRepo.id}`);
   const repo = page.getByTestId('starting-card').getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' });
-  await page.getByTestId('new-ready').getByRole('button', { name: withRepo.title }).click();
   await expect(repo).toHaveValue('bo0tzz/memini');
   await page.getByRole('button', { name: 'Not for this item' }).click();
   await page.getByTestId('new-ready').getByRole('button', { name: without.title }).click();
-  await expect(page.getByTestId('new-work-item')).toContainText(without.title);
-  await expect(repo).toHaveCount(0);
-
-  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
   const session = await (await page.request.get(`/api/v1/sessions/${page.url().split('/').pop()}`)).json();
   expect(session.repo).toBeNull();
