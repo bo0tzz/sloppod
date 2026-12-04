@@ -734,12 +734,18 @@ fn listed(
 }
 
 /// Every tool as sessions are given it, for telemetry to name its version (#564): a work session's with every grant
-/// that adds or words one, a sub-session's with none, and a reviewer's, each once.
+/// that adds or words one, a sub-session's with none, and a reviewer's, without endpoint models and with one, each
+/// once.
 pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
     let sessions = crate::texts::sample_sessions();
     let mut tools: Vec<String> = sessions
         .iter()
-        .flat_map(|(kind, context)| listed(proposals, *kind, context, false, &[]))
+        .flat_map(|(kind, context)| {
+            // Without endpoint models and with one, which `spawn_session` words differently.
+            [Vec::new(), vec!["model (endpoint)".to_owned()]]
+                .into_iter()
+                .flat_map(|models| listed(proposals, *kind, context, false, &models))
+        })
         .map(|tool| tool.to_string())
         .collect();
     tools.sort();

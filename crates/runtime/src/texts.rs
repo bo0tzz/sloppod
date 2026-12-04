@@ -86,7 +86,7 @@ fn hash(texts: &[String]) -> String {
 }
 
 /// Sessions with stand-in values whose texts are hashed: a work session with every grant that adds to or words what
-/// it's told, a sub-session with none of them, and a reviewer.
+/// it's told, a sub-session with none of them, one that may start its own, and a reviewer.
 pub(crate) fn sample_sessions() -> Vec<(SessionKind, SessionContext)> {
     let repo = |access: &str| {
         Grant::new(
@@ -130,6 +130,15 @@ pub(crate) fn sample_sessions() -> Vec<(SessionKind, SessionContext)> {
             ),
         ),
         (
+            SessionKind::Work,
+            session(
+                SessionRole::SubSession {
+                    parent: "parent".into(),
+                },
+                vec![repo("rw"), Grant::new(capability::SUBSESSIONS, json!({}))],
+            ),
+        ),
+        (
             SessionKind::Review,
             session(SessionRole::Review, vec![repo("ro")]),
         ),
@@ -155,6 +164,8 @@ mod tests {
         let prompts = crate::adapter::prompt_texts().join("\n");
         for part in [
             "# You're a sub-session",
+            "You can start sub-sessions of your own",
+            "If your work should be split, ask your parent",
             "# Highlighting for the user",
             "# Work items",
             "# Short sessions",
@@ -186,6 +197,7 @@ mod tests {
                 "the tool samples lack {tool}"
             );
         }
+        assert!(tools.contains("The user's own endpoints serve these"));
         let judge = crate::inference::judge_texts().join("\n");
         assert!(judge.contains("You check a sub-session's message"));
         assert!(judge.contains("- Sub-session \"title\": doing."));
