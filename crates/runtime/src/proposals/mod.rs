@@ -691,6 +691,7 @@ pub async fn decide(
     state.hub.broadcast_proposal(&row.to_api());
     let summary = kind.summary(&payload);
     if status == ProposalStatus::Rejected {
+        crate::work::follow::proposal_moved(&state.db, id).await;
         let reason = row
             .reason
             .as_deref()
@@ -832,6 +833,7 @@ async fn carry_out(
     .await;
     let proposal = finished.to_api();
     state.hub.broadcast_proposal(&proposal);
+    crate::work::follow::proposal_moved(&state.db, id).await;
     if proposal.status == ProposalStatus::Executed
         && let Some(result) = &proposal.result
         && let Err(e) = crate::work::follow::executed(

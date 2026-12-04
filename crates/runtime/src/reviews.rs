@@ -1090,6 +1090,7 @@ pub async fn abandon(state: &AppState, session: Uuid) -> anyhow::Result<()> {
         let reason = Some("its session was deleted");
         if let Some(row) = db::withdraw_proposal(&state.db, proposal.id, session, reason).await? {
             state.hub.broadcast_proposal(&row.to_api());
+            crate::work::follow::proposal_moved(&state.db, row.id).await;
         }
         if let Some(review) = proposal.review_session_id {
             end(state, review);
