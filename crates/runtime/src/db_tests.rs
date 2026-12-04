@@ -3359,3 +3359,45 @@ async fn a_session_woken_for_news_settles_once_quiet_with_nothing_for_the_user(d
     db::set_phase(&db, s, Phase::Working).await.unwrap();
     assert!(settled(db.clone()).await.is_empty());
 }
+
+#[sqlx::test]
+async fn the_agents_name_outranks_its_adapters_title_and_a_chosen_one_outranks_both(db: PgPool) {
+    let title = |id| {
+        let db = db.clone();
+        async move { db::get_session(&db, id).await.unwrap().unwrap().title }
+    };
+
+    let s = session(&db, "dev").await;
+    assert!(db::set_auto_title(&db, s, "Adapter's").await.unwrap());
+    assert!(db::set_agent_title(&db, s, "Agent's").await.unwrap());
+    assert!(!db::set_auto_title(&db, s, "Adapter's again").await.unwrap());
+    assert_eq!(title(s).await, "Agent's");
+    // The agent can rename it when the work turns into something else.
+    assert!(db::set_agent_title(&db, s, "Agent's second").await.unwrap());
+    assert_eq!(title(s).await, "Agent's second");
+
+    let chosen = Uuid::now_v7();
+    db::insert_session(
+        &db,
+        NewSessionRow {
+            id: chosen,
+            owner: "dev",
+            title: "The user's",
+            custom_title: true,
+            pending_prompt: "",
+            agent: "claude-code",
+            kind: SessionKind::Work,
+            review: ReviewPolicy::Off,
+            model: None,
+            repo: None,
+            grants: &[],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!db::set_agent_title(&db, chosen, "Agent's").await.unwrap());
+    assert!(!db::set_auto_title(&db, chosen, "Adapter's").await.unwrap());
+    let row = db::get_session(&db, chosen).await.unwrap().unwrap();
+    assert_eq!(row.title, "The user's");
+    assert!(row.custom_title);
+}

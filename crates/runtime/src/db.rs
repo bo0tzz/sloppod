@@ -24,6 +24,8 @@ pub struct SessionRow {
     pub id: Uuid,
     pub owner: String,
     pub title: String,
+    /// Whether a person or a parent session chose the title: the agent doesn't name the session then.
+    pub custom_title: bool,
     pub phase: String,
     /// The agent the session runs, e.g. `claude-code`.
     pub agent: String,
@@ -84,6 +86,7 @@ impl SessionRow {
             id,
             owner: owner.to_owned(),
             title: String::new(),
+            custom_title: false,
             phase: "starting".to_owned(),
             agent: "claude-code".to_owned(),
             kind: SessionKind::Work,
@@ -233,7 +236,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -629,10 +632,25 @@ pub async fn clear_agent_status(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Sets the agent's automatic title, unless the person chose one; returns whether it changed.
+/// Sets the agent adapter's automatic title, unless the person chose one or the agent named the session itself; returns
+/// whether it changed.
 pub async fn set_auto_title(db: &PgPool, id: Uuid, title: &str) -> sqlx::Result<bool> {
     let result = sqlx::query(
-        "update sessions set title = $2, updated_at = now() where id = $1 and not custom_title and title <> $2",
+        "update sessions set title = $2, updated_at = now() \
+         where id = $1 and not custom_title and not agent_named and title <> $2",
+    )
+    .bind(id)
+    .bind(title)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Sets the title the agent named its session with (`name_session`), unless the person chose one; returns whether the
+/// session took it.
+pub async fn set_agent_title(db: &PgPool, id: Uuid, title: &str) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "update sessions set title = $2, agent_named = true, updated_at = now() where id = $1 and not custom_title",
     )
     .bind(id)
     .bind(title)
