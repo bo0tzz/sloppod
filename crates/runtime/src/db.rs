@@ -58,6 +58,9 @@ pub struct SessionRow {
     pub disk_used: Option<i64>,
     pub disk_size: Option<i64>,
     pub disk_seen_at: Option<DateTime<Utc>>,
+    /// How many tokens of its context are used, of how many, as its agent last said (#508).
+    pub context_used: Option<i64>,
+    pub context_size: Option<i64>,
     /// Whether the user keeps a stopped session's volume rather than have it removed a while after it stopped.
     pub volume_kept: bool,
     /// Whether it existed before its repositories were tracked and its owner hasn't verified its history, which is closed to
@@ -103,6 +106,8 @@ impl SessionRow {
             disk_used: None,
             disk_size: None,
             disk_seen_at: None,
+            context_used: None,
+            context_size: None,
             volume_kept: false,
             history_unverified: false,
             workspace_copied_from: None,
@@ -196,6 +201,13 @@ impl SessionRow {
                 }),
                 _ => None,
             },
+            context: match (self.context_used, self.context_size) {
+                (Some(used), Some(size)) => Some(api::Context {
+                    used: used.max(0) as u64,
+                    size: size.max(0) as u64,
+                }),
+                _ => None,
+            },
             volume_kept: self.volume_kept,
             history_unverified: self.history_unverified,
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
@@ -221,7 +233,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, volume_kept, workspace_copied_from, workspace_copy_stage, \
+const SESSION_COLUMNS: &str = "id, owner, title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -647,6 +659,24 @@ pub async fn set_disk(db: &PgPool, id: Uuid, used: u64, size: u64) -> sqlx::Resu
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// Keeps how full the session's context is, as its agent says (#508); says whether that changed what was kept.
+pub async fn set_context(db: &PgPool, id: Uuid, used: u64, size: u64) -> sqlx::Result<bool> {
+    let (used, size) = (
+        i64::try_from(used).unwrap_or(i64::MAX),
+        i64::try_from(size).unwrap_or(i64::MAX),
+    );
+    sqlx::query(
+        "update sessions set context_used = $2, context_size = $3 where id = $1 \
+         and (context_used is distinct from $2 or context_size is distinct from $3)",
+    )
+    .bind(id)
+    .bind(used)
+    .bind(size)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected() > 0)
 }
 
 /// Whether the session has been told its workspace volume is full and can't grow any more (#479).

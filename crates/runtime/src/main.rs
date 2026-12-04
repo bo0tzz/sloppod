@@ -323,7 +323,10 @@ async fn main() -> anyhow::Result<()> {
         let attached = state
             .credentials
             .attached(&id.to_string(), credentials::CLAUDE);
-        Box::pin(async move { quota::seen(&state, id, update, at, attached).await })
+        Box::pin(async move {
+            link::keep_context(&state.db, &state.hub, id, &update).await;
+            quota::seen(&state, id, update, at, attached).await
+        })
     }));
     let limited = state.clone();
     state.hub.set_limit_hit(Arc::new(move |id| {

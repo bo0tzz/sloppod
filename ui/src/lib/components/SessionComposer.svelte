@@ -2,6 +2,7 @@
   import { Button, IconButton, Select, toastManager } from '@immich/ui';
   import { mdiClose, mdiImagePlus, mdiPencilOutline, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
   import { configSelectOptions } from '#lib/presentation.ts';
+  import { CONTEXT_FULL, tokens } from '#lib/format.ts';
   import { api } from '#lib/api.ts';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
   import { queuedText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
@@ -44,6 +45,12 @@
       : phase === 'disconnected'
         ? 'The agent is reconnecting; messages are queued.'
         : null,
+  );
+  // Past it, every message re-reads a long context: a fresh session is cheaper for the next task (#508).
+  const contextHint = $derived(
+    (view.session?.context?.used ?? 0) >= CONTEXT_FULL
+      ? `This session's context is at ${tokens(view.session?.context?.used ?? 0)} tokens, and every message re-reads all of it. Start a fresh session for the next task.`
+      : null,
   );
   const canSend = $derived(!blockedReason && attaching === 0 && (text.trim().length > 0 || images.length > 0));
 
@@ -322,7 +329,7 @@
   onRecall={editLastQueued}
   onFiles={view.imagesSupported ? addImages : undefined}
   attachments={images.length > 0 || attaching > 0 ? attachments : undefined}
-  notice={blockedReason || queuedHint ? notice : undefined}
+  notice={blockedReason || queuedHint || contextHint ? notice : undefined}
 >
   {#snippet leading()}
     {#if view.imagesSupported}
@@ -366,7 +373,7 @@
 </Composer>
 
 {#snippet notice()}
-  <span class="text-muted" data-testid="composer-hint">{blockedReason ?? queuedHint}</span>
+  <span class="text-muted" data-testid="composer-hint">{blockedReason ?? queuedHint ?? contextHint}</span>
 {/snippet}
 
 {#snippet attachments()}

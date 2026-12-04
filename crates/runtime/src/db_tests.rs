@@ -2844,6 +2844,25 @@ async fn a_sessions_disk_use_is_kept_while_it_is_parked(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sessions_context_use_is_kept_and_says_when_it_changed(db: PgPool) {
+    let id = session(&db, "dev").await;
+    let context = |db: PgPool| async move {
+        db::get_session(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .context
+    };
+    assert!(context(db.clone()).await.is_none());
+    assert!(db::set_context(&db, id, 41_000, 1_000_000).await.unwrap());
+    assert!(!db::set_context(&db, id, 41_000, 1_000_000).await.unwrap());
+    assert!(db::set_context(&db, id, 412_000, 1_000_000).await.unwrap());
+    let kept = context(db.clone()).await.unwrap();
+    assert_eq!((kept.used, kept.size), (412_000, 1_000_000));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_users_read_position_only_moves_forward(db: PgPool) {
     let s = session(&db, "dev").await;
     let other = session(&db, "dev").await;

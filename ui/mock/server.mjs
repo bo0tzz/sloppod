@@ -101,6 +101,11 @@ class MockSession {
     this.log.push(params);
     this.data.active_at = now();
     for (const conn of this.subscribers) conn.notify('session/update', params);
+    // Like the runtime, it keeps how full the context is with the session (#508).
+    if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && typeof update.size === 'number') {
+      this.data.context = { used: update.used, size: update.size };
+      this.push();
+    }
   }
 
   setPhase(phase) {
