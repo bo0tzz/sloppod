@@ -5,6 +5,7 @@
    * which of them it can push to (`writable`, absent on a credential added before the runtime kept it). */
   export type TokenChoice = { id: string; label: string; repositories: string[]; writable?: string[]; more: boolean };
   export type OwnCapability = { name: string; description: string };
+  export type GraphChoice = { id: string; name: string };
 </script>
 
 <script lang="ts">
@@ -21,6 +22,8 @@
     offered,
     own,
     ownChosen,
+    graphs = [],
+    graphsChosen = [],
     tokens,
     repos,
     pending,
@@ -32,6 +35,7 @@
     onIdentity,
     onCapability,
     onOwn,
+    onGraph = () => {},
   }: {
     title: string;
     rows: RepoRow[];
@@ -41,6 +45,9 @@
     offered: string[];
     own: OwnCapability[];
     ownChosen: string[];
+    /** The user's work graphs; the session plans in those chosen (ADR 30). */
+    graphs?: GraphChoice[];
+    graphsChosen?: string[];
     tokens: TokenChoice[];
     /** What the GitHub App reaches. */
     repos: string[];
@@ -53,6 +60,7 @@
     onIdentity: (id: number, credential: string | null) => void;
     onCapability: (capability: string, on: boolean) => void;
     onOwn: (name: string, on: boolean) => void;
+    onGraph?: (id: string, on: boolean) => void;
   } = $props();
 
   const APP = 'app';
@@ -146,7 +154,7 @@
     </div>
   </div>
 
-  {#if offered.length > 0 || own.length > 0}
+  {#if offered.length > 0 || own.length > 0 || graphs.length > 0}
     <div class="flex flex-col gap-1">
       <Text size="small" class="font-medium">Access</Text>
       <div class="flex flex-col gap-2">
@@ -179,6 +187,21 @@
               {#if definition.description}
                 <span class="text-muted text-xs" data-testid="capability-description">{definition.description}</span>
               {/if}
+            </span>
+          </label>
+        {/each}
+        {#each graphs as graph (graph.id)}
+          {@const description = `Read the work graph ${graph.name}, track work in it, and propose plan changes`}
+          <label class="flex items-center gap-2 text-sm" data-testid="starting-graph" title={description}>
+            <Checkbox
+              size="tiny"
+              checked={graphsChosen.includes(graph.id)}
+              aria-label="work: {graph.name}"
+              onCheckedChange={(on) => onGraph(graph.id, on)}
+            />
+            <span class="flex flex-col">
+              work: {graph.name}
+              <span class="text-muted text-xs" data-testid="capability-description">{description}</span>
             </span>
           </label>
         {/each}

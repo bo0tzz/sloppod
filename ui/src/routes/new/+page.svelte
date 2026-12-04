@@ -4,7 +4,7 @@
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet } from '#lib/api.ts';
+  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph } from '#lib/api.ts';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import Composer from '#lib/components/Composer.svelte';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
@@ -37,6 +37,10 @@
   let own = $state<OwnCapability[]>([]);
   let ownChosen = $state<string[]>([]);
   let tokens = $state<TokenChoice[]>([]);
+  /** The user's work graphs, and those the session starts with a grant of. With only one, a session plans in it unless
+   * the user leaves it out, so a fresh session can pick up from the work graph (#510). */
+  let graphs = $state<WorkGraph[]>([]);
+  let graphsChosen = $state<string[]>([]);
   let nextRow = 0;
   const touched = { title: false, repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
@@ -110,6 +114,13 @@
           })),
       () => {},
     );
+    api.listWorkGraphs().then(
+      (list) => {
+        graphs = list;
+        if (list.length === 1) graphsChosen = [list[0].id];
+      },
+      () => {},
+    );
     // Once with the empty draft, which also warms the runtime up for the first real one.
     void suggest('');
     return () => clearTimeout(timer);
@@ -135,12 +146,15 @@
   const toggleOwn = (name: string, on: boolean) =>
     (ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name));
 
+  const toggleGraph = (id: string, on: boolean) =>
+    (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
+
   function changeRow(id: number, change: Partial<RepoRow>) {
     touched.repos = true;
     rows = rows.map((row) => (row.id === id ? { ...row, ...change } : row));
   }
 
-  /** The grants a starting set comes to: its repositories, then the built-ins and own capabilities chosen. */
+  /** The grants a starting set comes to: its repositories, then the built-ins, own capabilities and work graphs chosen. */
   function startingGrants(repoRows: RepoRow[], builtIns: string[]): StartingGrant[] {
     return [
       ...repoRows
@@ -152,6 +166,7 @@
         })),
       ...builtIns.map((capability) => ({ capability })),
       ...ownChosen.map((capability) => ({ capability })),
+      ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: 'plan' } })),
     ];
   }
 
@@ -162,12 +177,11 @@
     error = null;
     try {
       // A suggestion for an earlier draft isn't sent for this one: the suggestion for it is waited for, so what the
-      // user didn't change follows their message. If it doesn't come, only what they set themselves is sent, and
-      // the session starts as it always did for the rest.
+      // user didn't change follows their message.
       // What's sent comes from the suggestion for this prompt, not from the card, which the user may have kept typing
       // into meanwhile and which then shows the suggestion for a later one.
       // It's waited for briefly: a judgement can take a minute when the runtime's utility session is cold, and
-      // starting the session shouldn't. Past that, the runtime derives what the user didn't set, as before.
+      // starting the session shouldn't.
       let set = fresh ? shown : null;
       if (!fresh) {
         clearTimeout(timer);
@@ -175,10 +189,12 @@
           suggest(prompt),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), SEND_WAITS_AT_MOST)),
         ]);
+        // Too slow: what matching gives for this prompt fills in what the user didn't set, as the runtime would.
+        set ??= await api.suggestSession(prompt, true).catch(() => null);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
-      // suggestion, no grants are sent and the runtime derives the starting set as it always did.
-      const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0;
+      // suggestion (not even matching's), no grants are sent and the runtime derives the starting set itself.
+      const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
       const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
@@ -226,6 +242,8 @@
             {offered}
             {own}
             {ownChosen}
+            {graphs}
+            {graphsChosen}
             {tokens}
             {repos}
             {pending}
@@ -246,6 +264,7 @@
             onIdentity={(id, credential) => changeRow(id, { credential, repo: '' })}
             onCapability={toggle}
             onOwn={toggleOwn}
+            onGraph={toggleGraph}
           />
         </div>
       {/if}

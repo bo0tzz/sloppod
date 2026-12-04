@@ -836,6 +836,9 @@ async fn create_session(
 #[derive(Deserialize)]
 struct Draft {
     prompt: String,
+    /// What matching gives, at once, without waiting for a judgement: for a client that couldn't wait for one.
+    #[serde(default)]
+    quick: bool,
 }
 
 /// The starting set suggested for a first message as it's written (#232): `{title, repo, capabilities, source}`.
@@ -845,7 +848,7 @@ async fn suggest_session(
     Json(draft): Json<Draft>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
-        crate::starting::suggest(&state, &user, &draft.prompt).await?,
+        crate::starting::suggest(&state, &user, &draft.prompt, draft.quick).await?,
     ))
 }
 

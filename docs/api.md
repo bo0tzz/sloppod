@@ -13,7 +13,7 @@ All bodies are JSON. Errors are `{"error": "<message>"}` with a 4xx/5xx status.
 ```
 GET    /api/v1/sessions             -> Session[]   (most recently active first)
 POST   /api/v1/sessions             -> Session     body: NewSession
-POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt}; the starting set suggested for a first message as it's written (#232)
+POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, quick?}; the starting set suggested for a first message as it's written (#232); with `quick`, what matching gives, at once and without a judgement
 GET    /api/v1/sessions/{id}        -> Session
 DELETE /api/v1/sessions/{id}        -> 204         parks the session (cancelling its turn) and marks it deleted, and its sub-sessions at any depth with it, including any restored below one already deleted; restorable for 7 days, then purged with its pod, volume and keys
 GET    /api/v1/sessions/deleted     -> Session[]   deleted sessions not purged yet, most recently deleted first
@@ -114,8 +114,8 @@ type NewSession = {
 
 // One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository.
 type StartingGrant = {
-  capability: string;    // one of the built-ins offered (github, packages, codex with a ChatGPT login), "repo", or one of the user's own capabilities by name
-  params?: { repo?: string }; // for "repo": which repository
+  capability: string;    // one of the built-ins offered (github, packages, codex with a ChatGPT login), "repo", "work", or one of the user's own capabilities by name
+  params?: { repo?: string; graph?: string; level?: "read" | "track" | "plan" }; // for "repo": which repository; for "work": which of the user's work graphs, by id, and the level ("track" if absent)
   credential?: string;   // for "repo" only: one of the user's github-user tokens that reaches it, to act as them there; else the GitHub App, which must reach it
 };
 
