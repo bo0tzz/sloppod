@@ -342,8 +342,15 @@ async fn main() -> anyhow::Result<()> {
     state.hub.set_turn_ended(Arc::new(move |id| {
         let state = checker.clone();
         Box::pin(async move {
-            // First: the judgement waits for a report on the agent's commands, and may take a model call.
-            lifecycle::restart_if_due(&state, id).await;
+            // Once a report on the agent's commands covers the turn's end, which a restart waits for.
+            let restart = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(
+                    sloppod_protocol::link::COMMANDS_EVERY + std::time::Duration::from_secs(3),
+                )
+                .await;
+                lifecycle::restart_if_due(&restart, id).await;
+            });
             inference::check_turn_end(&state, id).await
         })
     }));

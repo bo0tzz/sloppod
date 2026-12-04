@@ -1309,6 +1309,7 @@ async fn a_prompt_during_a_pod_replacement_waits_for_the_new_agent() {
 #[tokio::test]
 async fn a_quiet_agent_is_restarted_and_a_prompt_meanwhile_waits_for_it() {
     let mut h = Harness::ready().await;
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
     assert!(h.hub.restart_agent(h.id).await.unwrap());
     let mut asked = false;
     while let Ok(message) = h.to_agent.try_recv() {
@@ -1330,6 +1331,34 @@ async fn a_quiet_agent_is_restarted_and_a_prompt_meanwhile_waits_for_it() {
     assert_eq!(prompt_text(&request), ["Meanwhile"]);
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     prompt.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_is_restarted_only_once_a_report_on_its_commands_covers_its_last_turn() {
+    let mut h = Harness::ready().await;
+    // Its commands aren't known yet.
+    assert!(!h.hub.restart_agent(h.id).await.unwrap());
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+
+    // A turn that ends now may have started a command the last report, of none, missed.
+    let turn = h.prompt("Start something in the background");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    assert!(!h.hub.restart_agent(h.id).await.unwrap());
+
+    // It had: the next report says so.
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["sleep 600".into()])
+        .await;
+    let later =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(30);
+    h.hub.set_now(later);
+    assert!(!h.hub.restart_agent(h.id).await.unwrap());
+
+    // Once it ends, and with the turn long enough ago, the agent is restarted.
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert!(h.hub.restart_agent(h.id).await.unwrap());
 }
 
 #[tokio::test]
