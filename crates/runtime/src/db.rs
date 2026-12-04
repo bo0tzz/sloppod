@@ -1540,7 +1540,6 @@ pub async fn approved_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     .await
 }
 
-/// Stacks that were set to merge themselves; the watch on each ends at its first check once it has merged.
 /// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
 pub async fn pull_fingerprint(
     db: &PgPool,
@@ -1558,6 +1557,7 @@ pub async fn pull_fingerprint(
     .await
 }
 
+/// Stacks that were set to merge themselves; the watch on each ends at its first check once it has merged.
 pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals where kind = 'github.stack.create' and status = 'executed' \
@@ -1565,6 +1565,30 @@ pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     )))
     .fetch_all(db)
     .await
+}
+
+/// Pull requests approved to merge themselves but opened onto another branch, still waiting to be on the default
+/// branch (#531).
+pub async fn pulls_waiting_to_merge(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals where kind = 'github.pr.create' and status = 'executed' \
+         and (result->>'auto_merge_waits')::boolean"
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// Records that a pull request no longer waits to merge, and whether it was set to.
+pub async fn stop_waiting_to_merge(db: &PgPool, id: Uuid, auto_merge: bool) -> sqlx::Result<()> {
+    sqlx::query(
+        "update proposals set result = result || jsonb_build_object('auto_merge_waits', false, 'auto_merge', $2) \
+         where id = $1",
+    )
+    .bind(id)
+    .bind(auto_merge)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Withdraws one of the session's pending proposals; `None` if it isn't one.

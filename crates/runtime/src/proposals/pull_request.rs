@@ -45,9 +45,11 @@ impl ProposalKind for PullRequest {
                           (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
                           commits first, and don't push more to the branch before it's approved: new commits \
                           make the approved proposal fail to open, and you'd propose it again. A human reviews \
-                          the title, body and diff; once approved, sloppod opens the PR. If `base` is another \
-                          branch whose pull request merges meanwhile, this one follows it by itself, and you're \
-                          told: don't withdraw it for that. Returns the proposal's id; check it with get_proposal."
+                          the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
+                          other go through propose_stack instead. If `base` is another branch whose pull request \
+                          merges meanwhile, this one follows it by itself, and you're told: don't withdraw it for \
+                          that. A PR onto another branch doesn't merge by itself until that branch has merged and \
+                          it's on the default branch. Returns the proposal's id; check it with get_proposal."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -101,10 +103,8 @@ impl ProposalKind for PullRequest {
         let Some(title) = title else {
             return Err(Error::new("a title is required"));
         };
-        let base = match arguments["base"].as_str() {
-            Some(base) => base.to_owned(),
-            None => app.default_branch(repo).await.map_err(err)?,
-        };
+        let default = app.default_branch(repo).await.map_err(err)?;
+        let base = arguments["base"].as_str().unwrap_or(&default).to_owned();
         let base = super::current_base(&app, session, repo, base).await?;
         let comparison = app.compare(repo, &base, head).await.map_err(err)?;
         if comparison.ahead_by == 0 {
@@ -115,6 +115,7 @@ impl ProposalKind for PullRequest {
         Ok(json!({
             "repo": repo,
             "base": base,
+            "default_branch": default,
             "head": head,
             "head_sha": comparison.head_sha,
             "title": title,
@@ -122,6 +123,18 @@ impl ProposalKind for PullRequest {
             "draft": arguments["draft"].as_bool().unwrap_or(false),
             "auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false),
         }))
+    }
+
+    fn proposed_note(&self, payload: &Value) -> Option<String> {
+        let base = payload["base"].as_str()?;
+        let default = payload["default_branch"].as_str()?;
+        (base != default).then(|| {
+            format!(
+                "It's onto `{base}`, not `{default}`: once open, it won't merge by itself until `{base}` has merged \
+                 and GitHub has moved it onto `{default}`. Changes that build on each other go through \
+                 propose_stack, which merges them together."
+            )
+        })
     }
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
@@ -195,6 +208,36 @@ impl ProposalKind for PullRequest {
             return Ok(result);
         }
         let url = result["url"].as_str().unwrap_or_default().to_owned();
+        let base = payload["base"].as_str().unwrap_or_default();
+        // What a later push is compared with, to keep auto-merge on through a rebase (#106), and what's compared
+        // once a pull request onto another branch is on the default branch (#531).
+        match app.diff_to(repo, base, reviewed).await {
+            Ok(diff) => {
+                if let Some(fingerprint) = crate::rebases::fingerprint(&diff) {
+                    result["fingerprint"] = json!(fingerprint);
+                }
+            }
+            Err(e) => tracing::warn!(%repo, error = %e, "fingerprinting a pull request"),
+        }
+        // Set to merge into another branch, it could merge just after that branch did, before GitHub moves it onto
+        // the default branch, and be lost on the deleted branch (#531). Not knowing the default branch, it waits too.
+        let onto_default = match app.default_branch(repo).await {
+            Ok(default) => default == base,
+            Err(e) => {
+                tracing::warn!(%repo, error = %e, "reading the default branch");
+                false
+            }
+        };
+        if !onto_default {
+            result["auto_merge"] = json!(false);
+            result["auto_merge_waits"] = json!(true);
+            result["message"] = json!(format!(
+                "{url} is open onto `{base}`, and isn't set to merge yet: once `{base}` has merged and GitHub has \
+                 moved it onto the default branch, sloppod sets it to merge once its checks pass, if its change is \
+                 still the one that was reviewed, and tells you."
+            ));
+            return Ok(result);
+        }
         let message = match app
             .enable_auto_merge(
                 repo,
@@ -205,16 +248,6 @@ impl ProposalKind for PullRequest {
         {
             Ok(()) => {
                 result["auto_merge"] = json!(true);
-                // What a later push is compared with, to keep auto-merge on through a rebase (#106).
-                let base = payload["base"].as_str().unwrap_or_default();
-                match app.diff_to(repo, base, reviewed).await {
-                    Ok(diff) => {
-                        if let Some(fingerprint) = crate::rebases::fingerprint(&diff) {
-                            result["fingerprint"] = json!(fingerprint);
-                        }
-                    }
-                    Err(e) => tracing::warn!(%repo, error = %e, "fingerprinting a pull request"),
-                }
                 format!("{url} is open and merges once its required checks pass.")
             }
             Err(e) => {
@@ -735,6 +768,78 @@ async fn follow_base(
     }))
 }
 
+/// Where an open pull request onto another branch, which was approved to merge itself, stands (#531).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Landing {
+    /// Still onto another branch.
+    Waiting,
+    /// Merged, closed, or set to merge by someone else: nothing left to do.
+    Gone,
+    /// On the default branch with the change that was reviewed, and now set to merge. `note` says what moved, and
+    /// `merged_in` whether that took a merge into the session's branch, which it has to pull.
+    Merging { note: String, merged_in: bool },
+    /// On the default branch, but auto-merge stays off: `note` says what moved, and `why` why it stays off.
+    Off { note: String, why: String },
+}
+
+/// Sets pull request `number`, opened from `payload` onto another branch, to merge once GitHub has moved it onto the
+/// default branch, if its change is still the one reviewed: `reviewed`, the fingerprint of its diff as opened. Its
+/// old base is followed as an undecided proposal's is, so after a squash the default branch is merged into its head.
+pub(crate) async fn land(
+    app: &GitHubApp,
+    repo: &str,
+    number: u64,
+    payload: &Value,
+    reviewed: Option<&str>,
+) -> Result<Landing> {
+    let pull = app.pull(repo, number).await.map_err(err)?;
+    if pull["state"] != "open" || !pull["auto_merge"].is_null() {
+        return Ok(Landing::Gone);
+    }
+    let default = app.default_branch(repo).await.map_err(err)?;
+    if pull["base"]["ref"] != default.as_str() {
+        return Ok(Landing::Waiting);
+    }
+    let field = |key: &str| payload[key].as_str().unwrap_or_default();
+    let current = pull["head"]["sha"].as_str().unwrap_or_default();
+    let followed = follow_base(app, repo, field("base"), field("head"), field("head_sha")).await?;
+    let (note, same_change, tip) = match followed {
+        Some(followed) if followed.base == default => {
+            (followed.note, followed.same_change, followed.head_sha)
+        }
+        // Moved onto it by hand, say, with its old base still there.
+        _ => {
+            let diff = app.diff_to(repo, &default, current).await.map_err(err)?;
+            let same =
+                reviewed.is_some() && crate::rebases::fingerprint(&diff).as_deref() == reviewed;
+            (
+                format!("it's now onto `{default}`"),
+                same,
+                current.to_owned(),
+            )
+        }
+    };
+    if !same_change {
+        return Ok(Landing::Off {
+            note,
+            why: "the change it makes isn't the one that was reviewed".into(),
+        });
+    }
+    match app
+        .enable_auto_merge(repo, pull["node_id"].as_str().unwrap_or_default(), &tip)
+        .await
+    {
+        Ok(()) => Ok(Landing::Merging {
+            note,
+            merged_in: tip != current,
+        }),
+        Err(e) => Ok(Landing::Off {
+            note,
+            why: format!("it couldn't be set to merge ({e:#})"),
+        }),
+    }
+}
+
 fn edit_pull_request(payload: &Value, edits: &Value) -> Result<Value> {
     let mut payload = payload.clone();
     for field in ["title", "body"] {
@@ -865,6 +970,8 @@ mod tests {
             diffs: HashMap<String, String>,
             conflicts: bool,
             writes: Mutex<Vec<String>>,
+            /// The open pull request from `sloppod/a-two`, #8, by its number.
+            open: Value,
         }
 
         type Shared = State<Arc<Fake>>;
@@ -964,6 +1071,28 @@ mod tests {
             (StatusCode::CREATED, Json(json!({"sha": "m1"}))).into_response()
         }
 
+        async fn repository() -> Json<Value> {
+            Json(json!({"default_branch": "main", "allow_rebase_merge": true}))
+        }
+
+        async fn open(State(fake): Shared) -> Json<Value> {
+            Json(fake.open.clone())
+        }
+
+        async fn graphql(State(fake): Shared, Json(body): Json<Value>) -> Json<Value> {
+            assert!(
+                body["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("enablePullRequestAutoMerge")
+            );
+            fake.writes.lock().unwrap().push(format!(
+                "auto-merge {}",
+                body["variables"]["head"].as_str().unwrap()
+            ));
+            Json(json!({"data": {}}))
+        }
+
         fn fake(squashed: bool) -> Fake {
             let mut fake = Fake {
                 merged: vec![json!({
@@ -998,6 +1127,9 @@ mod tests {
                 .route("/repos/{owner}/{name}/pulls", get(pulls))
                 .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
                 .route("/repos/{owner}/{name}/merges", post(merge))
+                .route("/repos/{owner}/{name}", get(repository))
+                .route("/repos/{owner}/{name}/pulls/{number}", get(open))
+                .route("/graphql", post(graphql))
                 .with_state(fake.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let api = format!("http://{}", listener.local_addr().unwrap());
@@ -1106,6 +1238,115 @@ mod tests {
             })
             .await;
             assert!(follow(&app).await.is_none());
+        }
+
+        /// #8, from `sloppod/a-two` at `b1`, opened onto `sloppod/a-one` and now onto `base`.
+        fn opened(base: &str) -> Value {
+            json!({"state": "open", "node_id": "PR8", "auto_merge": null,
+                   "base": {"ref": base}, "head": {"ref": "sloppod/a-two", "sha": "b1"}})
+        }
+
+        async fn landing(fake: Fake) -> (Arc<Fake>, Landing) {
+            let payload = json!({"repo": "o/r", "base": "sloppod/a-one", "head": "sloppod/a-two", "head_sha": "b1"});
+            let reviewed = crate::rebases::fingerprint(TWO).unwrap();
+            let (fake, app) = github(fake).await;
+            let landing = land(&app, "o/r", 8, &payload, Some(&reviewed))
+                .await
+                .unwrap();
+            (fake, landing)
+        }
+
+        #[tokio::test]
+        async fn a_pull_request_onto_another_branch_waits_until_it_is_on_the_default_branch() {
+            let (seen, landed) = landing(Fake {
+                open: opened("sloppod/a-one"),
+                ..fake(false)
+            })
+            .await;
+            assert_eq!(landed, Landing::Waiting);
+            assert!(seen.writes.lock().unwrap().is_empty());
+
+            let mut closed = opened("main");
+            closed["state"] = json!("closed");
+            let (seen, landed) = landing(Fake {
+                open: closed,
+                ..fake(false)
+            })
+            .await;
+            assert_eq!(landed, Landing::Gone);
+            assert!(seen.writes.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn on_the_default_branch_it_is_set_to_merge_at_its_head() {
+            let (seen, landed) = landing(Fake {
+                open: opened("main"),
+                ..fake(false)
+            })
+            .await;
+            assert!(
+                matches!(
+                    landed,
+                    Landing::Merging {
+                        merged_in: false,
+                        ..
+                    }
+                ),
+                "{landed:?}"
+            );
+            assert_eq!(*seen.writes.lock().unwrap(), ["auto-merge b1"]);
+        }
+
+        #[tokio::test]
+        async fn after_a_squash_it_is_set_to_merge_once_the_default_branch_is_merged_in() {
+            let (seen, landed) = landing(Fake {
+                open: opened("main"),
+                ..fake(true)
+            })
+            .await;
+            assert!(
+                matches!(
+                    landed,
+                    Landing::Merging {
+                        merged_in: true,
+                        ..
+                    }
+                ),
+                "{landed:?}"
+            );
+            assert_eq!(
+                *seen.writes.lock().unwrap(),
+                ["merge main into sloppod/a-two", "auto-merge m1"]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_change_that_is_not_the_one_reviewed_is_not_set_to_merge() {
+            let (seen, landed) = landing(Fake {
+                open: opened("main"),
+                conflicts: true,
+                ..fake(true)
+            })
+            .await;
+            assert!(matches!(landed, Landing::Off { .. }), "{landed:?}");
+            assert_eq!(
+                *seen.writes.lock().unwrap(),
+                ["merge main into sloppod/a-two"]
+            );
+
+            // Moved onto the default branch by hand, with its old base still there and its change on top.
+            let by_hand = Fake {
+                open: opened("main"),
+                ..fake(true)
+            };
+            by_hand
+                .branches
+                .lock()
+                .unwrap()
+                .insert("sloppod/a-one".into(), "a1".into());
+            let (seen, landed) = landing(by_hand).await;
+            assert!(matches!(landed, Landing::Off { .. }), "{landed:?}");
+            assert!(seen.writes.lock().unwrap().is_empty());
         }
     }
 }
