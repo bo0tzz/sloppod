@@ -641,24 +641,17 @@ base_url = "https://chatgpt.com/backend-api/codex"
 wire_api = "responses"
 experimental_bearer_token = "sloppod-placeholder"
 "#;
-/// Codex's config, with its OpenTelemetry (#487) when the deployment collects any: events as its logs, each collected
-/// signal to its endpoint, and prompts left out of its events.
+/// Codex's config, with its OpenTelemetry (#487) when the deployment collects metrics: metrics only. Its log events
+/// (`codex.tool_result`) carry tool arguments and output whatever `log_user_prompt` says, and its spans may too, so its
+/// logs and traces stay off until they can leave content out.
 fn codex_config(telemetry: Option<&TelemetryContext>) -> String {
-    let Some(telemetry) = telemetry else {
+    let Some(endpoint) = telemetry.and_then(|t| t.metrics.as_deref()) else {
         return CODEX_CONFIG.to_owned();
     };
-    let exporter = |endpoint: &Option<String>| match endpoint {
-        Some(endpoint) => format!(
-            "{{ otlp-http = {{ endpoint = {}, protocol = \"binary\" }} }}",
-            toml_string(endpoint)
-        ),
-        None => "\"none\"".to_owned(),
-    };
     format!(
-        "{CODEX_CONFIG}\n[otel]\nlog_user_prompt = false\nexporter = {}\ntrace_exporter = {}\nmetrics_exporter = {}\n",
-        exporter(&telemetry.logs),
-        exporter(&telemetry.traces),
-        exporter(&telemetry.metrics),
+        "{CODEX_CONFIG}\n[otel]\nlog_user_prompt = false\nexporter = \"none\"\ntrace_exporter = \"none\"\n\
+         metrics_exporter = {{ otlp-http = {{ endpoint = {}, protocol = \"binary\" }} }}\n",
+        toml_string(endpoint)
     )
 }
 
@@ -1201,17 +1194,23 @@ mod tests {
     }
 
     #[test]
-    fn codex_exports_the_collected_signals_without_prompts() {
+    fn codex_exports_only_its_metrics() {
         let launch = Codex.launch(&with_telemetry(context()));
         let config = &launch.files[0].content;
         assert!(config.starts_with(CODEX_CONFIG));
         assert!(config.contains("\n[otel]\nlog_user_prompt = false\n"));
-        assert!(config.contains(
-            "\nexporter = { otlp-http = { endpoint = \"http://127.0.0.1:7071/otlp/v1/logs\", protocol = \"binary\" } }\n"
-        ));
+        // Its log events and spans carry tool arguments and output.
+        assert!(config.contains("\nexporter = \"none\"\n"));
         assert!(config.contains("\ntrace_exporter = \"none\"\n"));
+        assert!(config.contains(
+            "\nmetrics_exporter = { otlp-http = { endpoint = \"http://127.0.0.1:7071/otlp/v1/metrics\", protocol = \"binary\" } }\n"
+        ));
         let env: HashMap<_, _> = launch.env.into_iter().collect();
         assert!(env.contains_key("OTEL_RESOURCE_ATTRIBUTES"));
+
+        let mut logs_only = with_telemetry(context());
+        logs_only.telemetry.as_mut().unwrap().metrics = None;
+        assert_eq!(Codex.launch(&logs_only).files[0].content, CODEX_CONFIG);
     }
 
     #[test]
