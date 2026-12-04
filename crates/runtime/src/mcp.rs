@@ -951,11 +951,7 @@ async fn withdraw_proposal(
         .filter(|r| !r.is_empty());
     match db::withdraw_proposal(&state.db, id, session, reason).await {
         Ok(Some(row)) => {
-            state.hub.broadcast_proposal(&row.to_api());
-            crate::work::follow::proposal_moved(&state.db, id).await;
-            if let Some(review) = row.review_session_id {
-                reviews::finish(state, review);
-            }
+            proposals::withdrawn(state, &row).await;
             Ok(format!("Proposal {id} is withdrawn."))
         }
         Ok(None) => Err(

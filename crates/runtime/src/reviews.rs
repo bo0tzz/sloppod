@@ -966,6 +966,9 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .filter(|r| !r.is_empty());
     let context = author.context();
     let kind_ref = kind.as_ref();
+    // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
+    let conflict = std::sync::Mutex::new(None);
+    let conflict_ref = &conflict;
     // Under the proposal's lock, and only while it still has changes requested: following a base that merged meanwhile
     // (#141) can write to GitHub (a merge commit on its branch), which a proposal withdrawn meanwhile mustn't get.
     let locked = db::follow_while_undecided(&state.db, id, |current| async move {
@@ -980,7 +983,14 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .await
             .map_err(|e| anyhow::anyhow!(e.0))?
         {
-            Some((payload, followed)) => (payload, Some(followed.note)),
+            Some((payload, followed)) => {
+                if let Some(found) = followed.conflict {
+                    let base = payload["base"].as_str().unwrap_or_default().to_owned();
+                    *conflict_ref.lock().unwrap() = Some((base, found));
+                    return Ok(None);
+                }
+                (payload, Some(followed.note))
+            }
             None => (
                 crate::proposals::prepared(kind_ref, &context, edited)
                     .await
@@ -1000,6 +1010,14 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     })
     .await
     .map_err(|e| e.to_string())?;
+    if let Some((base, found)) = conflict.into_inner().unwrap() {
+        // Told in the reply, not as news on top of it.
+        return match crate::proposals::withdraw_for_conflict(state, id, &base, found).await {
+            Ok(Some(notice)) => Ok(notice),
+            Ok(None) => Err("the proposal changed meanwhile".into()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
     let Some((row, _, (subject, moved))) = locked else {
         return Err("the proposal changed meanwhile".into());
     };

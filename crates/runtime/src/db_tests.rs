@@ -2194,7 +2194,7 @@ async fn a_session_s_turns_start_at_messages_not_steered_in(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn finds_proposals_waiting_on_a_decision_or_their_author(db: PgPool) {
+async fn finds_proposals_waiting_on_a_decision_their_author_or_a_review(db: PgPool) {
     let s = session(&db, "dev").await;
     let mut ids = Vec::new();
     for status in [
@@ -2227,7 +2227,7 @@ async fn finds_proposals_waiting_on_a_decision_or_their_author(db: PgPool) {
         .iter()
         .map(|p| p.id)
         .collect();
-    assert_eq!(found, &ids[..2]);
+    assert_eq!(found, &ids[..3]);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -3110,6 +3110,123 @@ async fn a_proposal_is_followed_only_while_undecided_and_a_withdrawal_waits_for_
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_conflicting_proposal_is_withdrawn_by_sloppod_unless_decided_first(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let proposal = |status: ProposalStatus| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(&db, s, "github.pr.create", status, &json!({"base": "main"}))
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let conflicting = |ran: Arc<AtomicBool>| {
+        move |_row: db::ProposalRow| async move {
+            ran.store(true, Ordering::SeqCst);
+            Ok(Some("`sloppod/a` conflicts with `main` in `f`".to_owned()))
+        }
+    };
+
+    // Undecided, in review or not: withdrawn, with the conflict as the reason.
+    for status in [
+        ProposalStatus::Pending,
+        ProposalStatus::InReview,
+        ProposalStatus::ChangesRequested,
+    ] {
+        let id = proposal(status).await;
+        let ran = Arc::new(AtomicBool::new(false));
+        let row = db::withdraw_while_undecided(&db, id, conflicting(ran))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.status, row.reason.as_deref(), row.decided_by.as_deref()),
+            (
+                ProposalStatus::Withdrawn,
+                Some("`sloppod/a` conflicts with `main` in `f`"),
+                Some("sloppod")
+            ),
+            "{status:?}"
+        );
+    }
+
+    // One that merges cleanly is left alone.
+    let clean = proposal(ProposalStatus::Pending).await;
+    let left = db::withdraw_while_undecided(&db, clean, |_row| async { Ok(None) })
+        .await
+        .unwrap();
+    assert!(left.is_none());
+    let row = db::get_proposal(&db, clean).await.unwrap().unwrap();
+    assert_eq!(row.status, ProposalStatus::Pending);
+
+    // Decided first: the decision stands, and the check doesn't run.
+    db::decide_proposal(
+        &db,
+        clean,
+        ProposalStatus::Approved,
+        &row.payload,
+        None,
+        "dev",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ran = Arc::new(AtomicBool::new(false));
+    assert!(
+        db::withdraw_while_undecided(&db, clean, conflicting(ran.clone()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!ran.load(Ordering::SeqCst));
+    assert_eq!(
+        db::get_proposal(&db, clean).await.unwrap().unwrap().status,
+        ProposalStatus::Approved
+    );
+
+    // A decision that comes while the check runs waits for it, and finds nothing left to decide if it conflicts.
+    let id = proposal(ProposalStatus::Pending).await;
+    let (started, mut start) = tokio::sync::mpsc::channel::<()>(1);
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let checking = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db::withdraw_while_undecided(&db, id, move |_row| async move {
+                started.send(()).await.unwrap();
+                finished.await.unwrap();
+                Ok(Some("`sloppod/a` conflicts with `main`".to_owned()))
+            })
+            .await
+        }
+    });
+    start.recv().await.unwrap();
+    let deciding = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db::decide_proposal(
+                &db,
+                id,
+                ProposalStatus::Approved,
+                &json!({"base": "main"}),
+                None,
+                "dev",
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!deciding.is_finished(), "the decision waits for the check");
+    finish.send(()).unwrap();
+    checking.await.unwrap().unwrap().unwrap();
+    assert!(deciding.await.unwrap().unwrap().is_none());
+    assert_eq!(
+        db::get_proposal(&db, id).await.unwrap().unwrap().status,
+        ProposalStatus::Withdrawn
     );
 }
 

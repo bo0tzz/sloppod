@@ -2479,11 +2479,49 @@ where
     Ok(Some((moved, was, done)))
 }
 
-/// Proposals out of review and waiting on a decision or on their author, of sessions that aren't deleted: what may
-/// have to follow what moved under it (#141).
+/// Withdraws an undecided proposal (in review or not) for a reason `check` finds under its row's lock (#535), as
+/// sloppod: a decision or withdrawal meanwhile waits for it, and one made first leaves it as it is, `check` unrun.
+/// `check` returning `None` changes nothing.
+pub async fn withdraw_while_undecided<F, Fut>(
+    db: &PgPool,
+    id: Uuid,
+    check: F,
+) -> anyhow::Result<Option<ProposalRow>>
+where
+    F: FnOnce(ProposalRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<String>>>,
+{
+    let mut tx = db.begin().await?;
+    let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals where id = $1 \
+         and status in ('pending', 'in_review', 'changes_requested') for update"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Some(reason) = check(row).await? else {
+        return Ok(None);
+    };
+    let withdrawn: ProposalRow = sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'withdrawn', reason = $2, decided_by = 'sloppod', decided_at = now() \
+         where id = $1 returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(reason)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(withdrawn))
+}
+
+/// Proposals waiting on a decision or on their author, in review or not, of sessions that aren't deleted: what may
+/// have to follow what moved under it (#141), or come to conflict with it (#535).
 pub async fn undecided_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {PROPOSAL_COLUMNS} from proposals p where status in ('pending', 'changes_requested') \
+        "select {PROPOSAL_COLUMNS} from proposals p where status in ('pending', 'in_review', 'changes_requested') \
          and exists (select 1 from sessions s where s.id = p.session_id and s.deleted_at is null) \
          order by created_at"
     )))

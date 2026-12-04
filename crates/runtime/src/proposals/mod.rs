@@ -267,6 +267,9 @@ pub async fn follow_undecided(state: AppState) {
             if let Err(e) = follow(&state, &proposal).await {
                 tracing::debug!(proposal = %proposal.id, error = %e, "following what moved under a proposal");
             }
+            if let Err(e) = withdraw_if_conflicting(&state, &proposal).await {
+                tracing::debug!(proposal = %proposal.id, error = %e, "checking a proposal for conflicts");
+            }
         }
     }
 }
@@ -284,6 +287,9 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
     // branch), which a proposal withdrawn meanwhile mustn't get.
     let context = session.context();
     let kind_ref = kind.as_ref();
+    // A base it moved onto that doesn't merge with it: it's withdrawn instead (#535).
+    let conflict = std::sync::Mutex::new(None);
+    let conflict_ref = &conflict;
     let followed_up = db::follow_while_undecided(&state.db, proposal.id, |current| async move {
         let Some((payload, followed)) = followed(kind_ref, &context, &current.payload)
             .await
@@ -291,6 +297,11 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         else {
             return Ok(None);
         };
+        if let Some(found) = followed.conflict {
+            let base = payload["base"].as_str().unwrap_or_default().to_owned();
+            *conflict_ref.lock().unwrap() = Some((base, found));
+            return Ok(None);
+        }
         let subject = kind_ref.review_subject(&payload);
         let reviewed = !db::reviews(&state.db, current.id).await?.is_empty();
         let again = subject.is_some()
@@ -304,6 +315,12 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         Ok(Some((to, payload, (followed, subject.filter(|_| again)))))
     })
     .await?;
+    if let Some((base, found)) = conflict.into_inner().unwrap() {
+        if let Some(notice) = withdraw_for_conflict(state, proposal.id, &base, found).await? {
+            state.hub.notify(proposal.session_id, notice).await;
+        }
+        return Ok(());
+    }
     let Some((row, was, (followed, again))) = followed_up else {
         // Decided, withdrawn or sent to another round meanwhile, or nothing moved.
         return Ok(());
@@ -346,6 +363,81 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         }
     }
     Ok(())
+}
+
+/// Withdraws an undecided proposal whose change no longer merges cleanly into what it's proposed onto (#535): approved,
+/// it would open already conflicting, and the resolution, unreviewed, would need merging by hand. Checked under the
+/// proposal's lock, so a decision made at the same moment wins.
+pub(crate) async fn withdraw_if_conflicting(
+    state: &AppState,
+    proposal: &db::ProposalRow,
+) -> anyhow::Result<()> {
+    let Some(kind) = state.proposals.get(&proposal.kind).cloned() else {
+        return Ok(());
+    };
+    let Some(session) = db::get_session(&state.db, proposal.session_id).await? else {
+        return Ok(());
+    };
+    let context = session.context();
+    let withdrawn = db::withdraw_while_undecided(&state.db, proposal.id, |current| async move {
+        kind.conflict(&context, &current.payload)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.0))
+    })
+    .await?;
+    if let Some(row) = withdrawn {
+        let base = row.payload["base"].as_str().unwrap_or_default();
+        let notice = withdrawn_for_conflict(state, &row, base).await;
+        state.hub.notify(row.session_id, notice).await;
+    }
+    Ok(())
+}
+
+/// Withdraws undecided proposal `id` for `conflict`, found while following what moved under it onto `base`; what to
+/// tell its session, if it was still undecided.
+pub(crate) async fn withdraw_for_conflict(
+    state: &AppState,
+    id: Uuid,
+    base: &str,
+    conflict: String,
+) -> anyhow::Result<Option<String>> {
+    let withdrawn =
+        db::withdraw_while_undecided(&state.db, id, |_| async move { Ok(Some(conflict)) }).await?;
+    Ok(match withdrawn {
+        Some(row) => Some(withdrawn_for_conflict(state, &row, base).await),
+        None => None,
+    })
+}
+
+/// What follows a withdrawal for a conflict with `base`, and what to tell the session.
+async fn withdrawn_for_conflict(state: &AppState, row: &db::ProposalRow, base: &str) -> String {
+    withdrawn(state, row).await;
+    let summary = state
+        .proposals
+        .get(&row.kind)
+        .map_or_else(|| row.kind.clone(), |kind| kind.summary(&row.payload));
+    let conflict = row.reason.as_deref().unwrap_or_default();
+    conflict_notice(row.id, &summary, base, conflict)
+}
+
+/// What a session is told when its proposal was withdrawn for conflicting with `base`: plainly that it's gone, so it
+/// doesn't wait on it, and what to do instead.
+fn conflict_notice(id: Uuid, summary: &str, base: &str, conflict: &str) -> String {
+    format!(
+        "sloppod: your proposal {id} ({summary}) was withdrawn: {conflict}, so it couldn't open cleanly. It's gone, and \
+         nothing waits on it. Merge `{base}` into your branch, resolve the conflict, push, and propose it again (onto \
+         `{base}`); the resolution is reviewed with the rest of the change."
+    )
+}
+
+/// What follows a proposal's withdrawal, by its session or by sloppod: the UI hears, the work items linking it move,
+/// and its reviewer, if it had one, is done.
+pub(crate) async fn withdrawn(state: &AppState, row: &db::ProposalRow) {
+    state.hub.broadcast_proposal(&row.to_api());
+    crate::work::follow::proposal_moved(&state.db, row.id).await;
+    if let Some(review) = row.review_session_id {
+        reviews::finish(state, review);
+    }
 }
 
 /// Whether a proposal that moved by itself goes through review again: one that was reviewed and waits for the user, if
@@ -1329,6 +1421,28 @@ mod tests {
         assert!(!reviewed_again(Pending, false, false));
         // The author's next request_review takes it.
         assert!(!reviewed_again(ChangesRequested, false, true));
+    }
+
+    #[test]
+    fn a_session_hears_its_conflicting_proposal_is_gone_and_what_to_do() {
+        let notice = conflict_notice(
+            Uuid::nil(),
+            "pull request \"Fix\"",
+            "main",
+            "`sloppod/a` conflicts with `main` in `src/lib.rs`",
+        );
+        assert!(
+            notice.contains("was withdrawn: `sloppod/a` conflicts with `main` in `src/lib.rs`"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("It's gone, and nothing waits on it"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("Merge `main` into your branch") && notice.contains("propose it again"),
+            "{notice}"
+        );
     }
 
     #[test]
