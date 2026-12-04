@@ -50,3 +50,26 @@ export async function attach(file: File): Promise<Attachment> {
 }
 
 export const attachmentSrc = (image: Attachment) => `data:${image.mimeType};base64,${image.data}`;
+
+/**
+ * Whether an image may be shown: only one that's inline. Loading any other URL, even this site's, makes the browser
+ * send a request the content's author chose; for anything an agent wrote, that's a way out of the pod's egress.
+ */
+export function inlineImage(src: string): boolean {
+  try {
+    const { protocol } = new URL(src);
+    return protocol === "data:" || protocol === "blob:";
+  } catch {
+    return false;
+  }
+}
+
+/** What an ACP image block shows: its data, or its URI only when that's inline; null for one to show as a link. */
+export function imageBlockSrc(block: {
+  data?: string;
+  mimeType?: string;
+  uri?: string | null;
+}): string | null {
+  if (block.data) return `data:${block.mimeType};base64,${block.data}`;
+  return block.uri && inlineImage(block.uri) ? block.uri : null;
+}

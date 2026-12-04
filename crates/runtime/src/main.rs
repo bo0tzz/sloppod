@@ -5,6 +5,7 @@ mod authz;
 mod capabilities;
 mod config;
 mod credentials;
+mod csp;
 mod db;
 #[cfg(test)]
 mod db_tests;
@@ -65,7 +66,6 @@ use kube::api::Api;
 use sloppod_contracts::{Enforcer, PlacementBackend};
 use sloppod_protocol::api::Phase;
 use sqlx::PgPool;
-use tower_http::services::{ServeDir, ServeFile};
 
 use crate::capabilities::{Part, Provider};
 use crate::config::Config;
@@ -419,8 +419,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone()));
-    let ui =
-        ServeDir::new(&config.ui_dir).fallback(ServeFile::new(config.ui_dir.join("index.html")));
+    let ui = csp::ui(&config.ui_dir);
     let app = Router::new()
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))

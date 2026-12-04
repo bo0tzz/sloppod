@@ -3,6 +3,7 @@
   import { mdiFileOutline } from '@mdi/js';
   import type { ToolCallContent, ToolCallLocation } from '#lib/acp/types.ts';
   import { diffTexts } from '#lib/diff.ts';
+  import { imageBlockSrc } from '#lib/images.ts';
   import { hasInput } from '#lib/presentation.ts';
   import DiffView from './DiffView.svelte';
 
@@ -64,7 +65,12 @@
         <pre class="tool-output" data-testid="tool-output">{output}</pre>
       {/if}
     {:else if block.content.type === 'image'}
-      <img src={block.content.uri ?? `data:${block.content.mimeType};base64,${block.content.data}`} alt="" class="max-h-80 rounded-lg" />
+      {@const src = imageBlockSrc(block.content)}
+      {#if src}
+        <img {src} alt="" class="max-h-80 rounded-lg" />
+      {:else if block.content.uri}
+        <a href={block.content.uri} target="_blank" rel="noopener noreferrer" class="text-primary text-sm underline">{block.content.uri}</a>
+      {/if}
     {:else if block.content.type === 'resource_link'}
       <a href={block.content.uri} target="_blank" rel="noopener noreferrer" class="text-primary text-sm underline">{block.content.name}</a>
     {:else if block.content.type === 'resource' && block.content.resource.text !== undefined}

@@ -1,0 +1,102 @@
+//! The UI's `Content-Security-Policy`, a second line behind the markdown sanitizer (`ui/src/lib/markdown.ts`): what an
+//! agent writes is rendered in the user's browser, so the page itself refuses remote images, other origins' scripts,
+//! forms that post elsewhere and framing, even if a tag slips through.
+//!
+//! Scripts are allowed by hash rather than `'unsafe-inline'`. The built `index.html` has inline scripts (the theme
+//! class and SvelteKit's bootstrap) whose content changes with each build, so the hashes are read from the file being
+//! served. Styles need `'unsafe-inline'`: the component library and Svelte write `style` attributes.
+
+use std::path::Path;
+
+use axum::Router;
+use axum::http::header::{CONTENT_SECURITY_POLICY, HeaderValue};
+use axum::middleware::map_response;
+use axum::response::Response;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
+use tower_http::services::{ServeDir, ServeFile};
+
+/// The UI's static files, every response carrying the policy.
+pub fn ui(dir: &Path) -> Router {
+    let policy = HeaderValue::from_str(&policy(
+        &std::fs::read_to_string(dir.join("index.html")).unwrap_or_default(),
+    ))
+    .expect("the policy is ASCII");
+    let files = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
+    Router::new()
+        .fallback_service(files)
+        .layer(map_response(move |mut response: Response| {
+            let policy = policy.clone();
+            async move {
+                response
+                    .headers_mut()
+                    .insert(CONTENT_SECURITY_POLICY, policy);
+                response
+            }
+        }))
+}
+
+fn policy(index_html: &str) -> String {
+    let hashes: String = inline_scripts(index_html)
+        .map(|script| format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(script))))
+        .collect();
+    format!(
+        "default-src 'self'; script-src 'self'{hashes}; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+         base-uri 'self'; object-src 'none'"
+    )
+}
+
+/// The contents of the `<script>` elements without a `src`, exactly as the browser hashes them.
+fn inline_scripts(html: &str) -> impl Iterator<Item = &str> {
+    html.split("<script").skip(1).filter_map(|rest| {
+        let (attributes, rest) = rest.split_once('>')?;
+        if attributes.contains("src=") {
+            return None;
+        }
+        rest.split_once("</script>").map(|(body, _)| body)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_scripts_are_allowed_by_hash() {
+        let html = "<script>a()</script><script src=\"/x.js\"></script><script type=\"module\">b()</script>";
+        let policy = policy(html);
+        let hash = |s: &str| format!("'sha256-{}'", STANDARD.encode(Sha256::digest(s)));
+        assert!(policy.contains(&hash("a()")));
+        assert!(policy.contains(&hash("b()")));
+        assert_eq!(policy.matches("sha256-").count(), 2);
+        assert!(!policy.contains("script-src 'self' 'unsafe-inline'"));
+    }
+
+    #[tokio::test]
+    async fn ui_responses_carry_the_policy() {
+        let dir = std::env::temp_dir().join(format!("sloppod-csp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<script>boot()</script>").unwrap();
+        std::fs::write(dir.join("icon.svg"), "<svg/>").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = ui(&dir);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        // A file, a route the single page app handles, and a missing file all fall to the same policy.
+        for path in ["/icon.svg", "/sessions/abc", "/"] {
+            let response = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+            let csp = response
+                .headers()
+                .get("content-security-policy")
+                .unwrap_or_else(|| panic!("{path} has no policy"))
+                .to_str()
+                .unwrap();
+            assert!(csp.contains("img-src 'self' data: blob:"), "{csp}");
+            assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+            assert!(csp.contains("sha256-"), "{csp}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
