@@ -289,6 +289,22 @@ type QuotaWindow = {
 };
 ```
 
+**History** ([#543](https://github.com/bo0tzz/sloppod/issues/543)): every report is also kept in the credential's history, as it came (only the windows it covers, as they were then), with the sessions in a turn on the credential at the time: those whose requests it was last attached to. That's kept in memory, so the sessions are left out for reports in the first turns after a runtime restart. A report that says the same as the one before it (whether it's refused, its reset, and every window's utilization, reset and status) is dropped, whatever sessions are running. Reports are kept for 30 days. It's there to measure how fast sessions fill a window, and how many run at once. `since` (RFC 3339) leaves out older reports; without it, all are returned, oldest first. `404` for a credential that isn't the user's.
+
+```
+GET /api/v1/quotas/{credential_id}/history?since=<time> -> QuotaReport[]
+```
+
+```ts
+type QuotaReport = {
+  observed_at: string;
+  limited: boolean;
+  resets_at: string | null;
+  windows: QuotaWindow[];  // as reported: a window whose reset has passed since still shows what it said then
+  sessions: string[];      // ids of the sessions in a turn on the credential when it came
+};
+```
+
 **Spend** ([#461](https://github.com/bo0tzz/sloppod/issues/461)): what sessions on endpoint models have spent, as the endpoints say. An endpoint like LiteLLM prices every call and keeps each key's spend and budget, which the key itself reads (`GET /key/info`), so the runtime reads it every five minutes, for each key a session not stopped or purged uses, the way it reads a ChatGPT login's limits, and once more before a key goes (the session stops or is purged, or moves off the endpoint), and keeps each key's latest. A session on a LiteLLM operator model has a key of its own per proxy, so its spend is its own: the sum of its keys', if it moved between proxies or came back to one (each key minted is kept apart); an endpoint credential's one key serves every session on it, so its spend is the credential's. An endpoint without key info (one that isn't LiteLLM) has none to show. A session's figure stays after it stops; the user's total is the sum over every key their sessions used. When a figure changes, every `/acp` connection of the owner gets `_sloppod/spend` (below), for the UI to read it again. The user's `session_budget` setting is set as `maxBudget` on each new session's virtual key (and on a move to another of a proxy's models), which LiteLLM enforces: a session past it is refused by LiteLLM, and its turn fails with LiteLLM's error, as other endpoint refusals do.
 
 ```

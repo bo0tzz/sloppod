@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sloppod_protocol::api::{Quota, QuotaStatus, QuotaWindow};
+use sloppod_protocol::api::{Quota, QuotaReport, QuotaStatus, QuotaWindow};
 use sqlx::PgPool;
 use sqlx::types::Json;
 use tokio::sync::broadcast;
@@ -364,9 +364,18 @@ fn merge(mut state: State, observation: &Observation) -> State {
     state
 }
 
+/// How long the history of reports is kept.
+pub const HISTORY_KEPT: Duration = Duration::days(30);
+
 /// Keeps what a report says of a credential's limits, merged with what's kept under the row's lock, so concurrent
-/// reports can't undo each other.
-pub async fn store(db: &PgPool, credential: Uuid, observation: &Observation) -> sqlx::Result<()> {
+/// reports can't undo each other. The report goes into the credential's history too, with `sessions`, the ones in a
+/// turn on it when it came, unless it says what the report before it said.
+pub async fn store(
+    db: &PgPool,
+    credential: Uuid,
+    observation: &Observation,
+    sessions: &[Uuid],
+) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     // An empty row older than any report, so a credential's first two reports lock the same row too.
     sqlx::query(
@@ -395,7 +404,103 @@ pub async fn store(db: &PgPool, credential: Uuid, observation: &Observation) -> 
     .bind(state.observed_at)
     .execute(&mut *tx)
     .await?;
+    let before: Option<ReportRow> = sqlx::query_as(
+        "select observed_at, limited, resets_at, windows, sessions from quota_history \
+         where credential_id = $1 and observed_at <= $2 order by observed_at desc limit 1",
+    )
+    .bind(credential)
+    .bind(observation.observed_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let repeat = before.is_some_and(|before| {
+        before.limited == observation.limited
+            && before.resets_at == observation.resets_at
+            && before.windows.0 == observation.windows
+    });
+    if !repeat {
+        sqlx::query(
+            "insert into quota_history (credential_id, observed_at, limited, resets_at, windows, sessions) \
+             values ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(credential)
+        .bind(observation.observed_at)
+        .bind(observation.limited)
+        .bind(observation.resets_at)
+        .bind(Json(&observation.windows))
+        .bind(sessions)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await
+}
+
+#[derive(sqlx::FromRow)]
+struct ReportRow {
+    observed_at: DateTime<Utc>,
+    limited: bool,
+    resets_at: Option<DateTime<Utc>>,
+    windows: Json<BTreeMap<String, Window>>,
+    sessions: Vec<Uuid>,
+}
+
+impl ReportRow {
+    fn into_report(self) -> QuotaReport {
+        QuotaReport {
+            observed_at: self.observed_at.to_rfc3339(),
+            limited: self.limited,
+            resets_at: self.resets_at.map(|at| at.to_rfc3339()),
+            windows: self
+                .windows
+                .0
+                .into_iter()
+                .map(|(window, w)| QuotaWindow {
+                    window,
+                    utilization: w.utilization,
+                    resets_at: w.resets_at.map(|at| at.to_rfc3339()),
+                    status: w.status,
+                })
+                .collect(),
+            sessions: self.sessions,
+        }
+    }
+}
+
+/// The reports kept of an owner's credential since `since`, oldest first; `None` if it isn't theirs.
+pub async fn history(
+    db: &PgPool,
+    owner: &str,
+    credential: Uuid,
+    since: DateTime<Utc>,
+) -> sqlx::Result<Option<Vec<QuotaReport>>> {
+    let owned: Option<(Uuid,)> =
+        sqlx::query_as("select id from credentials where id = $1 and owner = $2")
+            .bind(credential)
+            .bind(owner)
+            .fetch_optional(db)
+            .await?;
+    if owned.is_none() {
+        return Ok(None);
+    }
+    let rows: Vec<ReportRow> = sqlx::query_as(
+        "select observed_at, limited, resets_at, windows, sessions from quota_history \
+         where credential_id = $1 and observed_at >= $2 order by observed_at",
+    )
+    .bind(credential)
+    .bind(since)
+    .fetch_all(db)
+    .await?;
+    Ok(Some(rows.into_iter().map(ReportRow::into_report).collect()))
+}
+
+/// Forgets reports older than [`HISTORY_KEPT`].
+pub async fn purge_history(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<u64> {
+    Ok(
+        sqlx::query("delete from quota_history where observed_at < $1")
+            .bind(now - HISTORY_KEPT)
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
 }
 
 #[derive(sqlx::FromRow)]
@@ -553,8 +658,23 @@ pub async fn announce(state: &AppState, credential: &CredentialRow) {
     }
 }
 
+/// The sessions in a turn on a credential now: those whose requests it was last attached to (#252).
+async fn in_turn_on(state: &AppState, credential: Uuid) -> Vec<Uuid> {
+    let mut sessions = Vec::new();
+    for session in state.credentials.attached_to(credential) {
+        if let Ok(id) = session.parse()
+            && state.hub.turn_running(id).await
+        {
+            sessions.push(id);
+        }
+    }
+    sessions.sort();
+    sessions
+}
+
 async fn record(state: &AppState, credential: Uuid, owner: &str, observation: Observation) {
-    if let Err(e) = store(&state.db, credential, &observation).await {
+    let sessions = in_turn_on(state, credential).await;
+    if let Err(e) = store(&state.db, credential, &observation, &sessions).await {
         tracing::warn!(%credential, error = %e, "keeping a credential's quota");
         return;
     }

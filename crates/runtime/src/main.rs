@@ -370,6 +370,9 @@ async fn main() -> anyhow::Result<()> {
                 every.tick().await;
                 lifecycle::purge_deleted(&state).await;
                 storage::purge_stopped(&state).await;
+                if let Err(e) = quota::purge_history(&state.db, chrono::Utc::now()).await {
+                    tracing::warn!(error = %e, "forgetting old usage reports");
+                }
                 storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
             }

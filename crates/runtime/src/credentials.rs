@@ -602,6 +602,17 @@ impl Credentials {
             .copied()
     }
 
+    /// The sessions whose requests an account was last attached to, of whichever kind.
+    pub fn attached_to(&self, credential: Uuid) -> Vec<String> {
+        self.attached
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, id)| **id == credential)
+            .map(|((session, _), _)| session.clone())
+            .collect()
+    }
+
     /// The account a session last used for a kind: the one last attached to its requests, if it's still there,
     /// otherwise the one it would use now.
     pub async fn used(
@@ -1139,7 +1150,7 @@ mod tests {
             resets_at: Some(Utc::now() + chrono::Duration::hours(1)),
             windows: Default::default(),
         };
-        crate::quota::store(&db, account.id, &observation)
+        crate::quota::store(&db, account.id, &observation, &[])
             .await
             .unwrap();
         let quotas = crate::quota::list(&db, "dev", Utc::now()).await.unwrap();
@@ -1188,7 +1199,9 @@ mod tests {
                 resets_at: Some(Utc::now() + chrono::Duration::minutes(minutes)),
                 windows: Default::default(),
             };
-            crate::quota::store(&db, id, &observation).await.unwrap();
+            crate::quota::store(&db, id, &observation, &[])
+                .await
+                .unwrap();
         };
         assert_eq!(used().await, "Work");
         limit(work.id, 60).await;
@@ -1203,7 +1216,7 @@ mod tests {
             resets_at: Some(Utc::now() - chrono::Duration::minutes(1)),
             windows: Default::default(),
         };
-        crate::quota::store(&db, work.id, &over).await.unwrap();
+        crate::quota::store(&db, work.id, &over, &[]).await.unwrap();
         assert_eq!(used().await, "Work");
         assert!(
             !crate::quota::is_limited(&db, work.id, Utc::now())
@@ -1245,7 +1258,9 @@ mod tests {
             resets_at: Some(Utc::now() + chrono::Duration::hours(1)),
             windows: Default::default(),
         };
-        crate::quota::store(&db, work.id, &rejected).await.unwrap();
+        crate::quota::store(&db, work.id, &rejected, &[])
+            .await
+            .unwrap();
         assert_eq!(
             name(credentials.used(&session, CLAUDE).await.unwrap()).as_deref(),
             Some("Work")
@@ -1305,7 +1320,7 @@ mod tests {
             resets_at: None,
             windows: Default::default(),
         };
-        crate::quota::store(&db, work.id, &reported(10))
+        crate::quota::store(&db, work.id, &reported(10), &[])
             .await
             .unwrap();
         assert_eq!(used().await, "Personal");
@@ -1313,7 +1328,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        crate::quota::store(&db, work.id, &reported(31))
+        crate::quota::store(&db, work.id, &reported(31), &[])
             .await
             .unwrap();
         assert_eq!(used().await, "Work");
@@ -1341,14 +1356,18 @@ mod tests {
             resets_at: None,
             windows: Default::default(),
         };
-        crate::quota::store(&db, work.id, &unknown).await.unwrap();
+        crate::quota::store(&db, work.id, &unknown, &[])
+            .await
+            .unwrap();
         let known = crate::quota::Observation {
             observed_at: now,
             limited: true,
             resets_at: Some(now + chrono::Duration::hours(5)),
             windows: Default::default(),
         };
-        crate::quota::store(&db, personal.id, &known).await.unwrap();
+        crate::quota::store(&db, personal.id, &known, &[])
+            .await
+            .unwrap();
         let lasts = crate::limits::lasts(&credentials, &db, CLAUDE, &session, now).await;
         // Within the database's microseconds of Work's probe deadline, not Personal's reset.
         let Some(crate::limits::Lasts::Until(until)) = lasts else {

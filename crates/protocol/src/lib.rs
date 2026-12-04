@@ -436,6 +436,17 @@ pub mod api {
         pub status: QuotaStatus,
     }
 
+    /// One usage report in a credential's history (#543): its windows as reported, not as they read now.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct QuotaReport {
+        pub observed_at: String,
+        pub limited: bool,
+        pub resets_at: Option<String>,
+        pub windows: Vec<QuotaWindow>,
+        /// The sessions in a turn on the credential when it came.
+        pub sessions: Vec<Uuid>,
+    }
+
     /// What sessions on endpoint models have spent, as the endpoints last said (#461): every key's, and their sum.
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     pub struct Spend {

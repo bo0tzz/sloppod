@@ -66,6 +66,7 @@ pub fn routes() -> Router<AppState> {
         .route("/capabilities/{id}", delete(delete_definition))
         .route("/credentials/{id}/default", post(default_credential))
         .route("/quotas", get(list_quotas))
+        .route("/quotas/{id}/history", get(quota_history))
         .route("/spend", get(get_spend))
         .route(
             "/standing-approvals",
@@ -1290,6 +1291,25 @@ async fn list_quotas(
     Ok(Json(
         quota::list(&state.db, &user, chrono::Utc::now()).await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The usage reports kept of one of the user's credentials (#543), by default all of them.
+async fn quota_history(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Query(query): Query<HistoryQuery>,
+) -> ApiResult<impl IntoResponse> {
+    let since = query.since.unwrap_or(chrono::DateTime::UNIX_EPOCH);
+    let reports = quota::history(&state.db, &user, id, since)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(reports))
 }
 
 /// What the user's sessions on endpoint models have spent (#461).

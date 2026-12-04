@@ -1185,7 +1185,7 @@ async fn a_failed_turn_s_limit_never_hides_a_reported_reset(db: PgPool) {
     };
     // Stored before the failure is kept: the guess doesn't replace it.
     let first = credential(&db, "dev", "claude").await;
-    quota::store(&db, first, &report).await.unwrap();
+    quota::store(&db, first, &report, &[]).await.unwrap();
     assert!(!quota::mark_limited(&db, first, failed_at).await.unwrap());
     let kept = reset(quota::for_credential(&db, first, failed_at).await.unwrap());
     assert!(kept > failed_at + Duration::hours(4), "{kept}");
@@ -1194,7 +1194,7 @@ async fn a_failed_turn_s_limit_never_hides_a_reported_reset(db: PgPool) {
     assert!(quota::mark_limited(&db, second, failed_at).await.unwrap());
     let guessed = reset(quota::for_credential(&db, second, failed_at).await.unwrap());
     assert!(guessed < failed_at + Duration::hours(1), "{guessed}");
-    quota::store(&db, second, &report).await.unwrap();
+    quota::store(&db, second, &report, &[]).await.unwrap();
     let kept = reset(quota::for_credential(&db, second, failed_at).await.unwrap());
     assert!(kept > failed_at + Duration::hours(4), "{kept}");
 }
@@ -1220,7 +1220,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         ]
         .into(),
     };
-    quota::store(&db, claude, &both).await.unwrap();
+    quota::store(&db, claude, &both, &[]).await.unwrap();
     let reset_at = Utc::now() + Duration::hours(1);
     let refused = Observation {
         observed_at: first + Duration::minutes(5),
@@ -1228,7 +1228,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         resets_at: Some(reset_at),
         windows: [("five_hour".to_owned(), window(1.0, QuotaStatus::Rejected))].into(),
     };
-    quota::store(&db, claude, &refused).await.unwrap();
+    quota::store(&db, claude, &refused, &[]).await.unwrap();
     // A report from between the two that arrives late changes nothing they both had.
     let late = Observation {
         observed_at: first + Duration::minutes(1),
@@ -1236,7 +1236,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         resets_at: None,
         windows: [("five_hour".to_owned(), window(0.6, QuotaStatus::Allowed))].into(),
     };
-    quota::store(&db, claude, &late).await.unwrap();
+    quota::store(&db, claude, &late, &[]).await.unwrap();
 
     let quotas = quota::list(&db, "dev", Utc::now()).await.unwrap();
     assert_eq!(quotas.len(), 1);
@@ -1283,6 +1283,92 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
             .unwrap()
             .is_empty()
     );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_a_month(
+    db: PgPool,
+) {
+    use crate::quota::{self, Observation, Window};
+    use sloppod_protocol::api::QuotaStatus;
+    let claude = credential(&db, "dev", "claude").await;
+    let resets_at = Utc::now() + Duration::hours(3);
+    let report = |observed_at, utilization: f64| Observation {
+        observed_at,
+        limited: false,
+        resets_at: None,
+        windows: [(
+            "five_hour".to_owned(),
+            Window {
+                utilization: Some(utilization),
+                resets_at: Some(resets_at),
+                status: QuotaStatus::Allowed,
+            },
+        )]
+        .into(),
+    };
+    let now = Utc::now();
+    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+    let old = now - Duration::days(31);
+    quota::store(&db, claude, &report(old, 0.1), &[])
+        .await
+        .unwrap();
+    quota::store(
+        &db,
+        claude,
+        &report(now - Duration::minutes(10), 0.2),
+        &[one],
+    )
+    .await
+    .unwrap();
+    // The same again, with another session in a turn: nothing changed, so nothing's kept.
+    quota::store(
+        &db,
+        claude,
+        &report(now - Duration::minutes(5), 0.2),
+        &[one, two],
+    )
+    .await
+    .unwrap();
+    quota::store(&db, claude, &report(now, 0.3), &[one, two])
+        .await
+        .unwrap();
+
+    let all = quota::history(&db, "dev", claude, DateTime::UNIX_EPOCH)
+        .await
+        .unwrap()
+        .unwrap();
+    let kept: Vec<_> = all
+        .iter()
+        .map(|r| (r.windows[0].utilization, r.sessions.clone()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (Some(0.1), vec![]),
+            (Some(0.2), vec![one]),
+            (Some(0.3), vec![one, two]),
+        ]
+    );
+    let recent = quota::history(&db, "dev", claude, now - Duration::minutes(10))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recent.len(), 2);
+    // Only its owner reads it.
+    assert_eq!(
+        quota::history(&db, "someone", claude, DateTime::UNIX_EPOCH)
+            .await
+            .unwrap(),
+        None
+    );
+
+    assert_eq!(quota::purge_history(&db, now).await.unwrap(), 1);
+    let left = quota::history(&db, "dev", claude, DateTime::UNIX_EPOCH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(left, recent);
 }
 
 #[sqlx::test]
@@ -2296,8 +2382,8 @@ async fn every_reported_quota_is_listed_with_its_owner(db: PgPool) {
         resets_at: None,
         windows: Default::default(),
     };
-    quota::store(&db, ours, &report).await.unwrap();
-    quota::store(&db, theirs, &report).await.unwrap();
+    quota::store(&db, ours, &report, &[]).await.unwrap();
+    quota::store(&db, theirs, &report, &[]).await.unwrap();
     let mut all: Vec<_> = quota::all(&db, Utc::now())
         .await
         .unwrap()
