@@ -1193,6 +1193,36 @@ async fn a_turn_that_ends_after_its_agent_retired_hands_nothing_on_to_it() {
 }
 
 #[tokio::test]
+async fn a_replaced_links_updates_are_neither_recorded_nor_hold_notices() {
+    let mut h = Harness::ready().await;
+    let old = h.agent.clone();
+    h.replace_agent().await;
+    let turn = h.prompt("First");
+    let turn_request = h.next().await;
+
+    // The old link, half-open, still says a tool call started.
+    from_agent(&h.hub, h.id, &old, tool_update("tool_call", "pending")).await;
+    assert!(
+        !h.store
+            .updates(h.id)
+            .iter()
+            .any(|u| u["toolCallId"] == "t1"),
+        "not recorded"
+    );
+
+    // Nothing runs on the current link, so a notice goes straight in.
+    h.hub
+        .notify(h.id, "sloppod: your proposal was approved.".into())
+        .await;
+    let steering = h.next().await;
+    assert_eq!(steering["method"], "_session/steering");
+    h.respond(&steering, json!({"outcome": "injected"})).await;
+    h.respond(&turn_request, json!({"stopReason": "end_turn"}))
+        .await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn running_commands_are_known_from_the_current_agent_only() {
     let h = Harness::ready().await;
     assert_eq!(
