@@ -1297,6 +1297,7 @@ mod restart_tests {
                 namespace: "dev".into(),
             }),
             work: None,
+            telemetry: None,
         };
         let endpoint = |name: &str, url: &str| Endpoint {
             name: name.into(),
