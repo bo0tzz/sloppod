@@ -244,13 +244,17 @@ const ASYNC: &str = "\n# Working asynchronously\n\
 
 /// When to use `highlight` (#439): only for a session the user talks to; a sub-session's report goes to its parent.
 const HIGHLIGHT: &str = "\n# Highlighting for the user\n\
-    Use `highlight` for what the user would want to find again without reading the whole conversation:\n\
-    - the answer to something they asked, including \"it's done\" with the link;\n\
-    - something they have to do that isn't a decision: merge by hand, re-run a job, add a credential;\n\
-    - a finding with serious consequences they didn't ask about: a security hole, data at risk.\n\
+    A highlight is for what would otherwise get lost: something the user will want to find again that scrolling the \
+    chat wouldn't easily turn up. Each one costs them too: the session waits on them until they mark it seen. So:\n\
+    - something they have to do that isn't a decision and that nothing else shows them: merge by hand, re-run a job, \
+    add a credential;\n\
+    - a finding with serious consequences they didn't ask about: a security hole, data at risk;\n\
+    - the answer to something they asked, when other work has buried it or will. In a session about one thing, your \
+    last reply is the answer; don't highlight it.\n\
     \n\
-    Don't highlight progress, plans, what you're about to do, or anything already in a proposal or a question, since \
-    those show by themselves. A decision goes through `ask_user`, never a question in a reply.\n\
+    A proposal or a question already waits in their list until they act on it, so don't highlight one, not even to \
+    say the work is done and ready for review. Don't highlight progress, plans or a summary of finished work either: \
+    those go in your reply. A decision goes through `ask_user`, never a question in a reply.\n\
     \n\
     A highlight is read out of context, in the session's \"for you\" list. Say what it answers (\"Your question about \
     mise tools: …\"), lead with the conclusion, keep it to a few lines, and link what it refers to. The details stay in \
@@ -705,6 +709,8 @@ mod tests {
         assert!(!work.contains("# You're a sub-session"));
         assert!(
             work.contains("# Highlighting for the user")
+                && work.contains("Each one costs them too")
+                && work.contains("not even to say the work is done")
                 && work.contains("never a question in a reply")
                 && work.contains(
                     "like a message of yours, so don't also write its content in a reply"
