@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sloppod_contracts::{
     AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, NeededCredential, RepoGrant,
-    SessionRole, capability,
+    SessionRole, TelemetryContext, capability,
 };
 use sloppod_protocol::link::RUNTIME_INFO;
 
@@ -523,6 +523,9 @@ impl AgentAdapter for ClaudeCode {
             ]);
             plugins.push(json!({"type": "local", "path": MEMINI_PLUGIN}));
         }
+        if let Some(telemetry) = &context.telemetry {
+            env.extend(claude_code_telemetry(telemetry));
+        }
 
         let mut files = vec![AgentFile {
             path: format!("{config_dir}/settings.json"),
@@ -576,6 +579,46 @@ impl AgentAdapter for ClaudeCode {
     }
 }
 
+/// Claude Code's own OpenTelemetry (#487), each collected signal to its endpoint. Its traces are still a beta. Prompt,
+/// response and tool-input capture keep their defaults, which are off.
+fn claude_code_telemetry(telemetry: &TelemetryContext) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("CLAUDE_CODE_ENABLE_TELEMETRY".to_owned(), "1".to_owned()),
+        (
+            "OTEL_EXPORTER_OTLP_PROTOCOL".to_owned(),
+            "http/protobuf".to_owned(),
+        ),
+        (
+            "OTEL_RESOURCE_ATTRIBUTES".to_owned(),
+            telemetry.resource_attributes(),
+        ),
+    ];
+    for (signal, endpoint) in [
+        ("METRICS", &telemetry.metrics),
+        ("LOGS", &telemetry.logs),
+        ("TRACES", &telemetry.traces),
+    ] {
+        let exporter = format!("OTEL_{signal}_EXPORTER");
+        match endpoint {
+            Some(endpoint) => env.extend([
+                (exporter, "otlp".to_owned()),
+                (
+                    format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT"),
+                    endpoint.clone(),
+                ),
+            ]),
+            None => env.push((exporter, "none".to_owned())),
+        }
+    }
+    if telemetry.traces.is_some() {
+        env.push((
+            "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA".to_owned(),
+            "1".to_owned(),
+        ));
+    }
+    env
+}
+
 /// The MCP servers every agent gets: sloppod's own tools, and those of its grants, which the runtime serves to it.
 fn mcp_servers(context: &AgentContext) -> Value {
     let mut servers =
@@ -598,6 +641,25 @@ base_url = "https://chatgpt.com/backend-api/codex"
 wire_api = "responses"
 experimental_bearer_token = "sloppod-placeholder"
 "#;
+/// Codex's config, with its OpenTelemetry (#487) when the deployment collects metrics: metrics only. Its log events
+/// (`codex.tool_result`) carry tool arguments and output whatever `log_user_prompt` says, and its spans may too, so its
+/// logs and traces stay off until they can leave content out.
+fn codex_config(telemetry: Option<&TelemetryContext>) -> String {
+    let Some(endpoint) = telemetry.and_then(|t| t.metrics.as_deref()) else {
+        return CODEX_CONFIG.to_owned();
+    };
+    format!(
+        "{CODEX_CONFIG}\n[otel]\nlog_user_prompt = false\nexporter = \"none\"\ntrace_exporter = \"none\"\n\
+         metrics_exporter = {{ otlp-http = {{ endpoint = {}, protocol = \"binary\" }} }}\n",
+        toml_string(endpoint)
+    )
+}
+
+/// A TOML basic string: JSON's escapes are TOML's.
+fn toml_string(s: &str) -> String {
+    Value::String(s.to_owned()).to_string()
+}
+
 /// No sandbox or approvals inside the pod: like Claude Code's auto mode, the pod and its grants are the boundary.
 const CODEX_MODE: &str = "agent-full-access";
 
@@ -630,7 +692,7 @@ impl AgentAdapter for Codex {
         let files = vec![
             AgentFile {
                 path: format!("{home}/config.toml"),
-                content: CODEX_CONFIG.to_owned(),
+                content: codex_config(context.telemetry.as_ref()),
                 overwrite: true,
             },
             AgentFile {
@@ -639,14 +701,21 @@ impl AgentAdapter for Codex {
                 overwrite: true,
             },
         ];
+        let mut env = vec![
+            ("CODEX_HOME".to_owned(), home.clone()),
+            ("INITIAL_AGENT_MODE".to_owned(), CODEX_MODE.to_owned()),
+            ("NO_BROWSER".to_owned(), "1".to_owned()),
+        ];
+        if let Some(telemetry) = &context.telemetry {
+            env.push((
+                "OTEL_RESOURCE_ATTRIBUTES".to_owned(),
+                telemetry.resource_attributes(),
+            ));
+        }
         let session_params = json!({"mcpServers": mcp_servers(context)});
         AgentLaunch {
             command: vec!["codex-acp".to_owned()],
-            env: vec![
-                ("CODEX_HOME".to_owned(), home.clone()),
-                ("INITIAL_AGENT_MODE".to_owned(), CODEX_MODE.to_owned()),
-                ("NO_BROWSER".to_owned(), "1".to_owned()),
-            ],
+            env,
             files,
             // Codex keeps its threads in SQLite under its home, on the session volume, not as transcript files.
             transcript_dir: format!("{home}/sessions"),
@@ -704,6 +773,7 @@ mod tests {
             inference: None,
             memory: None,
             work: None,
+            telemetry: None,
         }
     }
 
@@ -1077,5 +1147,81 @@ mod tests {
             env.contains_key("CLAUDE_CODE_OAUTH_TOKEN") && !env.contains_key("ANTHROPIC_BASE_URL")
         );
         assert!(!env.contains_key("CLAUDE_CODE_AUTO_MODE_SERVER"));
+    }
+
+    fn with_telemetry(mut context: AgentContext) -> AgentContext {
+        context.telemetry = Some(TelemetryContext {
+            metrics: Some("http://127.0.0.1:7071/otlp/v1/metrics".into()),
+            logs: Some("http://127.0.0.1:7071/otlp/v1/logs".into()),
+            traces: None,
+            resource: vec![
+                ("sloppod.session.id".into(), "s".into()),
+                ("sloppod.session.owner".into(), "Jo Doe, Esq=1".into()),
+            ],
+        });
+        context
+    }
+
+    #[test]
+    fn claude_code_exports_the_collected_signals_without_content() {
+        let launch = ClaudeCode.launch(&with_telemetry(context()));
+        let env: HashMap<_, _> = launch.env.into_iter().collect();
+        assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+        assert_eq!(env["OTEL_METRICS_EXPORTER"], "otlp");
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
+            "http://127.0.0.1:7071/otlp/v1/metrics"
+        );
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"],
+            "http://127.0.0.1:7071/otlp/v1/logs"
+        );
+        assert_eq!(env["OTEL_TRACES_EXPORTER"], "none");
+        assert!(!env.contains_key("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"));
+        assert_eq!(
+            env["OTEL_RESOURCE_ATTRIBUTES"],
+            "sloppod.session.id=s,sloppod.session.owner=Jo%20Doe%2C%20Esq%3D1"
+        );
+        for content in [
+            "OTEL_LOG_USER_PROMPTS",
+            "OTEL_LOG_ASSISTANT_RESPONSES",
+            "OTEL_LOG_TOOL_DETAILS",
+            "OTEL_LOG_TOOL_CONTENT",
+            "OTEL_LOG_RAW_API_BODIES",
+        ] {
+            assert!(!env.contains_key(content), "{content}");
+        }
+    }
+
+    #[test]
+    fn codex_exports_only_its_metrics() {
+        let launch = Codex.launch(&with_telemetry(context()));
+        let config = &launch.files[0].content;
+        assert!(config.starts_with(CODEX_CONFIG));
+        assert!(config.contains("\n[otel]\nlog_user_prompt = false\n"));
+        // Its log events and spans carry tool arguments and output.
+        assert!(config.contains("\nexporter = \"none\"\n"));
+        assert!(config.contains("\ntrace_exporter = \"none\"\n"));
+        assert!(config.contains(
+            "\nmetrics_exporter = { otlp-http = { endpoint = \"http://127.0.0.1:7071/otlp/v1/metrics\", protocol = \"binary\" } }\n"
+        ));
+        let env: HashMap<_, _> = launch.env.into_iter().collect();
+        assert!(env.contains_key("OTEL_RESOURCE_ATTRIBUTES"));
+
+        let mut logs_only = with_telemetry(context());
+        logs_only.telemetry.as_mut().unwrap().metrics = None;
+        assert_eq!(Codex.launch(&logs_only).files[0].content, CODEX_CONFIG);
+    }
+
+    #[test]
+    fn agents_collect_nothing_without_endpoints() {
+        let env: HashMap<_, _> = ClaudeCode.launch(&context()).env.into_iter().collect();
+        assert!(
+            !env.keys()
+                .any(|k| k.starts_with("OTEL_") || k == "CLAUDE_CODE_ENABLE_TELEMETRY")
+        );
+        let launch = Codex.launch(&context());
+        assert_eq!(launch.files[0].content, CODEX_CONFIG);
+        assert!(!launch.env.iter().any(|(k, _)| k.starts_with("OTEL_")));
     }
 }

@@ -160,6 +160,9 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_UI_DIR", default_value = "/usr/share/sloppod/ui")]
     pub ui_dir: PathBuf,
 
+    #[command(flatten)]
+    pub otlp: Otlp,
+
     /// CA bundle inside Cilium's Envoy for verifying real upstreams.
     #[arg(
         long,
@@ -167,6 +170,21 @@ pub struct Config {
         default_value = "/etc/ssl/certs/ca-certificates.crt"
     )]
     pub envoy_trusted_ca: String,
+}
+
+/// Where sessions' agents export their OpenTelemetry metrics, logs and traces (#487): an OTLP/HTTP URL for each, e.g.
+/// VictoriaMetrics' `http://vm:8428/opentelemetry/v1/metrics`. Agents send to the runtime's sessions port, which
+/// forwards to these. Unset or empty, that signal isn't collected.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct Otlp {
+    #[arg(long = "otlp-metrics", env = "SLOPPOD_OTLP_METRICS")]
+    pub metrics: Option<String>,
+
+    #[arg(long = "otlp-logs", env = "SLOPPOD_OTLP_LOGS")]
+    pub logs: Option<String>,
+
+    #[arg(long = "otlp-traces", env = "SLOPPOD_OTLP_TRACES")]
+    pub traces: Option<String>,
 }
 
 impl Config {

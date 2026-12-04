@@ -114,6 +114,18 @@ spec:
             - name: SLOPPOD_MEMINI_NAMESPACE_PREFIX
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.telemetry.otlp.metrics }}
+            - name: SLOPPOD_OTLP_METRICS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.telemetry.otlp.logs }}
+            - name: SLOPPOD_OTLP_LOGS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.telemetry.otlp.traces }}
+            - name: SLOPPOD_OTLP_TRACES
+              value: {{ . | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
