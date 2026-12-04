@@ -56,7 +56,10 @@
   // Only told apart by a heading when there's more than one group; a long working group can be folded away.
   const FOLDABLE = 5;
   let workingFolded = $state(false);
-  const parked = $derived(roots.filter((session) => !isRunning(session)));
+  const stopped = $derived(roots.filter((session) => !isRunning(session)));
+  // Settled ones, whose pull requests have all landed (#509), are done rather than put aside, so they're kept apart.
+  const parked = $derived(stopped.filter((session) => !session.settled_at));
+  const done = $derived(stopped.filter((session) => session.settled_at));
 
   let container = $state<HTMLElement>();
 
@@ -167,7 +170,7 @@
     {/if}
   {:else}
     <li>
-      <Text color="muted" size="small" class="px-3 py-6 text-center">{parked.length ? 'No running sessions.' : 'No sessions yet.'}</Text>
+      <Text color="muted" size="small" class="px-3 py-6 text-center">{stopped.length ? 'No running sessions.' : 'No sessions yet.'}</Text>
     </li>
   {/each}
 </ul>
@@ -176,6 +179,16 @@
     <Text size="tiny" color="muted" fontWeight="semi-bold" class={compact ? 'px-3 py-1' : ''}>Parked</Text>
     <ul class="flex flex-col {compact ? 'gap-0.5' : 'gap-2'}">
       {#each parked as session (session.id)}
+        {@render row(session)}
+      {/each}
+    </ul>
+  </section>
+{/if}
+{#if done.length > 0}
+  <section class="flex flex-col {compact ? 'px-2 pb-2' : 'mt-6 gap-2'}" data-testid="done-sessions">
+    <Text size="tiny" color="muted" fontWeight="semi-bold" class={compact ? 'px-3 py-1' : ''}>Done</Text>
+    <ul class="flex flex-col {compact ? 'gap-0.5' : 'gap-2'}">
+      {#each done as session (session.id)}
         {@render row(session)}
       {/each}
     </ul>

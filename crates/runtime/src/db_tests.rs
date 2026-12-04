@@ -3518,3 +3518,134 @@ async fn the_agents_name_outranks_its_adapters_title_and_a_chosen_one_outranks_b
     assert_eq!(row.title, "The user's");
     assert!(row.custom_title);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_work_session_settles_once_its_pull_requests_have_landed_and_it_is_quiet(db: PgPool) {
+    let settled = |db: PgPool| async move {
+        db::settled_after_pulls(&db, Utc::now() + Duration::minutes(1))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    let opened = |db: PgPool, session: Uuid, number: i64| async move {
+        let proposal = db::insert_proposal(
+            &db,
+            session,
+            "github.pr.create",
+            ProposalStatus::Pending,
+            &json!({"repo": "O/R"}),
+        )
+        .await
+        .unwrap();
+        sqlx::query("update proposals set status = 'executed', result = $2 where id = $1")
+            .bind(proposal.id)
+            .bind(json!({"number": number}))
+            .execute(&db)
+            .await
+            .unwrap();
+    };
+    let seen = |db: PgPool, session: Uuid, number: i64, state: &'static str| async move {
+        db::save_pull_watch(&db, "o/r", number, session, &json!({"state": state}))
+            .await
+            .unwrap();
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    assert!(
+        settled(db.clone()).await.is_empty(),
+        "it opened no pull request"
+    );
+
+    opened(db.clone(), s, 1).await;
+    assert!(settled(db.clone()).await.is_empty(), "not seen yet");
+    seen(db.clone(), s, 1, "OPEN").await;
+    assert!(settled(db.clone()).await.is_empty(), "still open");
+    seen(db.clone(), s, 1, "MERGED").await;
+    assert_eq!(settled(db.clone()).await, [s]);
+    assert!(
+        db::settled_after_pulls(&db, Utc::now() - Duration::minutes(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "not quiet for long enough"
+    );
+
+    // Every one of them has to have landed; closed counts.
+    opened(db.clone(), s, 2).await;
+    seen(db.clone(), s, 2, "OPEN").await;
+    assert!(settled(db.clone()).await.is_empty());
+    seen(db.clone(), s, 2, "CLOSED").await;
+    assert_eq!(settled(db.clone()).await, [s]);
+
+    // A proposal on its way, or anything waiting on the user, keeps it up.
+    let next = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({"repo": "o/r"}),
+    )
+    .await
+    .unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "a proposal in review");
+    for status in ["changes_requested", "pending", "approved"] {
+        sqlx::query("update proposals set status = $2 where id = $1")
+            .bind(next.id)
+            .bind(status)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(settled(db.clone()).await.is_empty(), "a proposal {status}");
+    }
+    sqlx::query("update proposals set status = 'withdrawn' where id = $1")
+        .bind(next.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+    let highlight = db::insert_highlight(&db, s, "Merged").await.unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "an open highlight");
+    db::mark_highlight_seen(&db, s, highlight.id).await.unwrap();
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "an open question");
+    db::forget_question(&db, question).await.unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+
+    // Only idle ones.
+    db::set_phase(&db, s, Phase::Working).await.unwrap();
+    assert!(settled(db.clone()).await.is_empty());
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+
+    // Sub-sessions keep their own rule (#284).
+    let child = session(&db, "dev").await;
+    db::set_parent(&db, child, s).await.unwrap();
+    db::set_phase(&db, child, Phase::Idle).await.unwrap();
+    opened(db.clone(), child, 3).await;
+    seen(db.clone(), child, 3, "MERGED").await;
+    assert_eq!(settled(db.clone()).await, [s]);
+
+    // Settling holds while it's parked; any other phase clears it, and a park that didn't happen takes it back.
+    let settled_at =
+        |db: PgPool| async move { db::get_session(&db, s).await.unwrap().unwrap().settled_at };
+    db::set_settled(&db, s, true).await.unwrap();
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    assert!(settled_at(db.clone()).await.is_some());
+    db::set_settled(&db, s, false).await.unwrap();
+    assert!(
+        settled_at(db.clone()).await.is_some(),
+        "parked, so it stays"
+    );
+    db::set_phase(&db, s, Phase::Starting).await.unwrap();
+    assert!(settled_at(db.clone()).await.is_none(), "woken");
+    db::set_settled(&db, s, true).await.unwrap();
+    db::set_settled(&db, s, false).await.unwrap();
+    assert!(
+        settled_at(db.clone()).await.is_none(),
+        "the park didn't happen"
+    );
+}

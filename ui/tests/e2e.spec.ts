@@ -4025,6 +4025,25 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await expect(parked).toHaveCount(0);
 });
 
+test('a settled session shows under Done, and a message wakes it back into the list', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Land my pull request in sloppod');
+  await finishTurn(page);
+  await page.request.post(`/_mock/settle?session=${id}`);
+  await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
+  const done = page.getByTestId('done-sessions');
+  await expect(done.getByTestId('session-row').filter({ hasText: 'Land my pull' })).toBeVisible();
+  await expect(page.getByTestId('parked-sessions').getByTestId('session-row').filter({ hasText: 'Land my pull' })).toHaveCount(0);
+  await expect(page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Land my pull' })).toHaveCount(0);
+
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('One more thing');
+  await box.press('Enter');
+  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  await expect(done.getByTestId('session-row').filter({ hasText: 'Land my pull' })).toHaveCount(0);
+  await expect(page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Land my pull' })).toBeVisible();
+});
+
 test('wakes a parked session from the session menu', async ({ page }) => {
   await createSession(page, 'Park and wake me in sloppod');
   await finishTurn(page);

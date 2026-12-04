@@ -74,6 +74,9 @@ pub struct SessionRow {
     /// Where a copy of its workspace that was given up on stands (#478): `dropping` while what the copy left is
     /// still in the cluster, `placing` while a fresh workspace is brought up; null when nothing is pending.
     pub workspace_copy_stage: Option<String>,
+    /// When it settled (#509): parked once every pull request it opened had merged or closed. Any change of phase
+    /// clears it.
+    pub settled_at: Option<DateTime<Utc>>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
 }
@@ -115,6 +118,7 @@ impl SessionRow {
             history_unverified: false,
             workspace_copied_from: None,
             workspace_copy_stage: None,
+            settled_at: None,
             tags: Value::Array(Vec::new()),
         }
     }
@@ -213,6 +217,7 @@ impl SessionRow {
             },
             volume_kept: self.volume_kept,
             history_unverified: self.history_unverified,
+            settled_at: self.settled_at.map(|d| d.to_rfc3339()),
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
         }
@@ -236,7 +241,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -455,24 +460,27 @@ pub struct WatchedPull {
     pub observed: Option<Value>,
 }
 
+/// The pull requests the runtime opened, as `(session_id, repo, number)`: from executed pull request and stack
+/// proposals.
+const OPENED_PULLS: &str = "\
+    select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number \
+    from proposals p where p.kind = 'github.pr.create' and p.status = 'executed' and p.result ? 'number' \
+    union \
+    select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint \
+    from proposals p, jsonb_array_elements(p.result->'pull_requests') pull \
+    where p.kind = 'github.stack.create' and p.status = 'executed' and pull ? 'number'";
+
 /// The open pull requests the runtime opened, from executed pull request and stack proposals, of sessions that
 /// aren't stopped or deleted. One last seen merged or closed isn't watched any more.
 pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
-    sqlx::query_as(
-        "with opened as ( \
-           select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number \
-           from proposals p where p.kind = 'github.pr.create' and p.status = 'executed' and p.result ? 'number' \
-           union \
-           select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint \
-           from proposals p, jsonb_array_elements(p.result->'pull_requests') pull \
-           where p.kind = 'github.stack.create' and p.status = 'executed' and pull ? 'number' \
-         ) \
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with opened as ({OPENED_PULLS}) \
          select o.session_id, s.owner, o.repo, o.number, w.observed from opened o \
          join sessions s on s.id = o.session_id \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
          where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
-         order by o.repo, o.number",
-    )
+         order by o.repo, o.number"
+    )))
     .fetch_all(db)
     .await
 }
@@ -548,21 +556,70 @@ pub async fn set_woken_for_news(db: &PgPool, session: Uuid, woken: bool) -> sqlx
     Ok(())
 }
 
+/// Nothing in the session waits on the user: no proposal pending their decision, no open highlight, no question
+/// unanswered.
+fn nothing_for_the_user() -> String {
+    format!(
+        "not exists (select 1 from proposals p where p.session_id = sessions.id and p.status = 'pending') \
+         and not exists (select 1 from highlights where session_id = sessions.id {OPEN_HIGHLIGHT}) \
+         and not exists (select 1 from session_questions q where q.session_id = sessions.id)"
+    )
+}
+
 /// The work sessions woken by news (#539) that are idle now and have been quiet since `quiet_since`, with nothing
-/// waiting on the user: no proposal pending their decision, no open highlight.
+/// waiting on the user.
 pub async fn settled_after_news(
     db: &PgPool,
     quiet_since: DateTime<Utc>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where woken_for_news and kind = 'work' and phase = 'idle' \
-           and deleted_at is null and active_at <= $1 \
-           and not exists (select 1 from proposals p where p.session_id = sessions.id and p.status = 'pending') \
-           and not exists (select 1 from highlights where session_id = sessions.id {OPEN_HIGHLIGHT})"
+           and deleted_at is null and active_at <= $1 and {}",
+        nothing_for_the_user()
     )))
     .bind(quiet_since)
     .fetch_all(db)
     .await
+}
+
+/// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request and
+/// every one of them was last seen merged or closed, nothing of theirs is on its way to becoming another (in review,
+/// sent back, pending or approved), they're idle and have been quiet since `quiet_since`, and nothing waits on the
+/// user.
+pub async fn settled_after_pulls(
+    db: &PgPool,
+    quiet_since: DateTime<Utc>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with opened as ({OPENED_PULLS}) \
+         select {SESSION_COLUMNS} from sessions where kind = 'work' and parent_id is null and phase = 'idle' \
+           and deleted_at is null and active_at <= $1 \
+           and exists (select 1 from opened o where o.session_id = sessions.id) \
+           and not exists (select 1 from opened o \
+             left join pull_watches w on w.repo = o.repo and w.number = o.number \
+             where o.session_id = sessions.id and coalesce(w.observed->>'state', 'OPEN') = 'OPEN') \
+           and not exists (select 1 from proposals p where p.session_id = sessions.id \
+             and p.status in ('in_review', 'changes_requested', 'approved')) \
+           and {}",
+        nothing_for_the_user()
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// Notes that the session settled (#509), or that the park meant to follow didn't happen: cleared again unless it's
+/// parked.
+pub async fn set_settled(db: &PgPool, session: Uuid, settled: bool) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set settled_at = case when $2 then now() else null end \
+         where id = $1 and ($2 or phase <> 'parked')",
+    )
+    .bind(session)
+    .bind(settled)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
@@ -590,7 +647,8 @@ pub async fn owned_session(db: &PgPool, id: Uuid, owner: &str) -> sqlx::Result<O
 pub async fn set_phase(db: &PgPool, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
     let stopped = phase == Phase::Stopped;
     sqlx::query_as(AssertSqlSafe(format!(
-        "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end \
+        "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end, \
+         settled_at = case when $2 = 'parked' then settled_at end \
          where id = $1 and (phase <> 'stopped' or $3) returning {SESSION_COLUMNS}"
     )))
     .bind(id)

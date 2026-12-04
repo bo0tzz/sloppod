@@ -115,6 +115,8 @@ class MockSession {
 
   setPhase(phase) {
     this.data.phase = phase;
+    // As in the runtime: settling (#509) holds only while it's parked.
+    if (phase !== 'parked') delete this.data.settled_at;
     this.broadcast();
   }
 
@@ -3218,6 +3220,14 @@ const server = http.createServer(async (req, res) => {
       const session = sessions.get(url.searchParams.get('session') ?? '');
       if (!session) return json(res, 404, { error: 'session not found' });
       session.setPhase(url.searchParams.get('phase') ?? 'idle');
+      return json(res, 200, session.data);
+    }
+    // Settles a session (#509), as the runtime does once every pull request it opened has merged or closed.
+    if (url.pathname === '/_mock/settle' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      session.data.settled_at = now();
+      session.setPhase('parked');
       return json(res, 200, session.data);
     }
     if (url.pathname === '/_mock/fail-history' && req.method === 'POST') {

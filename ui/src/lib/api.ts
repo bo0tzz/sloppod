@@ -33,6 +33,8 @@ export type Session = {
   volume_kept?: boolean;
   /** From before repositories were tracked, so other sessions can't read its history until the user verifies it (#506). */
   history_unverified?: boolean;
+  /** When it settled, while it's parked for that: its pull requests had all merged or closed and it went quiet (#509). */
+  settled_at?: string;
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
   /** The session that spawned it, for a sub-session. */
