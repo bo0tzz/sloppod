@@ -54,6 +54,7 @@ mod store;
 mod subsessions;
 mod tags;
 mod telemetry;
+mod texts;
 mod tls;
 mod traces;
 mod users;
@@ -130,6 +131,8 @@ pub struct Inner {
     pub events: events::Events,
     /// The runtime's traces (#487).
     pub traces: traces::Traces,
+    /// The version of each text agents are given, for telemetry to name (#564).
+    pub texts: Arc<texts::Texts>,
 }
 
 #[derive(Clone)]
@@ -286,7 +289,8 @@ async fn main() -> anyhow::Result<()> {
         .flatten()
         .collect();
     let meters = metrics::provider(&config);
-    let events = events::Events::new(db.clone(), &config, meters.clone());
+    let texts = Arc::new(texts::Texts::new(&proposals, config.version.clone()));
+    let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -317,6 +321,7 @@ async fn main() -> anyhow::Result<()> {
         quotas: quota::Quotas::new()?,
         spending: Default::default(),
         events,
+        texts,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();

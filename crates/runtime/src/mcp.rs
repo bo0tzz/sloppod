@@ -14,11 +14,12 @@ use futures::{Stream, StreamExt};
 use opentelemetry::KeyValue;
 use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
-use sloppod_contracts::SessionRole;
+use sloppod_contracts::{SessionContext, SessionRole};
 use sloppod_protocol::api::{ProposalStatus, SessionKind};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::proposals::ProposalKinds;
 use crate::{AppState, db, history, proposals, reviews, subsessions, work};
 
 /// Every protocol version the endpoint serves, newest first. The first is the stateless era (2026-07-28: every request
@@ -601,18 +602,43 @@ fn highlight_offered(role: &SessionRole) -> bool {
 }
 
 async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
-    let kind = row.kind;
-    let context = row.context();
+    // The user's endpoint models a child can run on (#461), by the names `spawn_session` takes.
+    let models: Vec<String> = match row.kind {
+        SessionKind::Work => state
+            .providers
+            .offered(&row.owner)
+            .await
+            .into_iter()
+            .map(|m| m.name)
+            .collect(),
+        _ => Vec::new(),
+    };
+    listed(
+        &state.proposals,
+        row.kind,
+        &row.context(),
+        row.custom_title,
+        &models,
+    )
+}
+
+/// The tools a session of `kind` gets, given the endpoint models `spawn_session` names.
+fn listed(
+    proposals: &ProposalKinds,
+    kind: SessionKind,
+    context: &SessionContext,
+    custom_title: bool,
+    models: &[String],
+) -> Vec<Value> {
     match kind {
         SessionKind::Review => return review_tools(),
         SessionKind::Utility => return Vec::new(),
         SessionKind::Work => {}
     }
-    let mut tools: Vec<Value> = state
-        .proposals
+    let mut tools: Vec<Value> = proposals
         .tools()
         .into_iter()
-        .filter(|t| work::agent::shown(&context, &t.name))
+        .filter(|t| work::agent::shown(context, &t.name))
         .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.input_schema}))
         .collect();
     tools.push(list_grants());
@@ -672,12 +698,12 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
     }));
     // Only a session the user talks to: a sub-session's report goes to its parent, which highlights what they need
     // (ADR 27).
-    if highlight_offered(&row.role()) {
+    if highlight_offered(&context.role) {
         tools.push(highlight_tool());
         tools.push(retract_highlight_tool());
     }
     // A title someone chose stays theirs.
-    if !row.custom_title {
+    if !custom_title {
         tools.push(name_session_tool());
     }
     tools.push(withdraw_question_tool());
@@ -694,26 +720,30 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
             "required": ["id"],
         },
     }));
-    if kind == SessionKind::Work {
-        // The user's endpoint models a child can run on (#461), by the names `spawn_session` takes.
-        let models: Vec<String> = state
-            .providers
-            .offered(&row.owner)
-            .await
-            .into_iter()
-            .map(|m| m.name)
-            .collect();
-        tools.extend(subsessions::tools(
-            &models,
-            crate::capabilities::holds(&context, &crate::capabilities::Part::Spawn),
-        ));
-    }
+    tools.extend(subsessions::tools(
+        models,
+        crate::capabilities::holds(context, &crate::capabilities::Part::Spawn),
+    ));
     // A session always has its own history to read; the others' need the grant (#506).
     tools.extend(history::tools(crate::capabilities::holds(
-        &context,
+        context,
         &crate::capabilities::Part::History,
     )));
-    tools.extend(work::agent::tools(&context));
+    tools.extend(work::agent::tools(context));
+    tools
+}
+
+/// Every tool as sessions are given it, for telemetry to name its version (#564): a work session's with every grant
+/// that adds or words one, a sub-session's with none, and a reviewer's, each once.
+pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
+    let sessions = crate::texts::sample_sessions();
+    let mut tools: Vec<String> = sessions
+        .iter()
+        .flat_map(|(kind, context)| listed(proposals, *kind, context, false, &[]))
+        .map(|tool| tool.to_string())
+        .collect();
+    tools.sort();
+    tools.dedup();
     tools
 }
 

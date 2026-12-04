@@ -438,7 +438,14 @@ pub async fn linked(
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
 pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
-    let linked = linked(db, session).await;
+    prompt_for(session, linked(db, session).await)
+}
+
+/// [`prompt`], given the items the session is linked to.
+pub fn prompt_for(
+    session: &SessionContext,
+    linked: Vec<(Uuid, String, String, bool, String)>,
+) -> Option<String> {
     let grants: Vec<String> = session
         .grants
         .iter()
