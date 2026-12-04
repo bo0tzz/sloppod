@@ -2728,6 +2728,26 @@ test('a slow suggestion doesn\'t hold up starting the session', async ({ page })
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
 });
 
+test('a suggestion that comes after sending gave up on it doesn\'t replace what was sent', async ({ page }) => {
+  const prompt = 'question: how does the library behave?';
+  await delaySuggestion(page, prompt, 5000);
+  // Starting the session fails, so the card stays in view when the judgement comes.
+  await page.route('**/api/v1/sessions', (route) =>
+    route.request().method() === 'POST' ? route.fulfill({ status: 500, json: { error: 'boom' } }) : route.continue(),
+  );
+  await openNewSession(page);
+  const card = page.getByTestId('starting-card');
+  await expect(card).toBeVisible();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill(prompt);
+  await box.press('Enter');
+  await expect(page.getByText('boom')).toBeVisible({ timeout: 8000 });
+  await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
+  await page.waitForResponse((response) => response.url().endsWith('/sessions/suggest') && !response.request().postDataJSON().quick);
+  await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
+  await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
+});
+
 test('a slow suggestion still gives the repository when only the work graph was changed', async ({ page }) => {
   await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 60_000);
   await openNewSession(page);

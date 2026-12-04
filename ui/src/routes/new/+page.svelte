@@ -60,16 +60,7 @@
       (set) => {
         if (prompt === '') offered = set.capabilities;
         else if (offered.length === 0) loadOffered();
-        if (mine === generation) {
-          pending = false;
-          fresh = true;
-          suggested = true;
-          shown = set;
-          source = set.source;
-          if (!touched.title) title = set.title;
-          if (!touched.repos) rows = suggestedRows(set.repo);
-          if (!touched.capabilities) capabilities = set.capabilities;
-        }
+        if (mine === generation) show(set);
         return set;
       },
       () => {
@@ -77,6 +68,17 @@
         return null;
       },
     );
+  }
+
+  function show(set: StartingSet) {
+    pending = false;
+    fresh = true;
+    suggested = true;
+    shown = set;
+    source = set.source;
+    if (!touched.title) title = set.title;
+    if (!touched.repos) rows = suggestedRows(set.repo);
+    if (!touched.capabilities) capabilities = set.capabilities;
   }
 
   /** Asks again what can be chosen, after the empty draft's answer didn't arrive. */
@@ -185,12 +187,22 @@
       let set = fresh ? shown : null;
       if (!fresh) {
         clearTimeout(timer);
+        const mine = generation;
         set = await Promise.race([
           suggest(prompt),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), SEND_WAITS_AT_MOST)),
         ]);
         // Too slow: what matching gives for this prompt fills in what the user didn't set, as the runtime would.
-        set ??= await api.suggestSession(prompt, true).catch(() => null);
+        if (!set) {
+          set = await api.suggestSession(prompt, true).catch(() => null);
+          // The judgement still on its way isn't what's sent, so the card doesn't take it if it comes late: it shows
+          // what is, unless the draft has changed since.
+          if (mine === generation) {
+            generation++;
+            if (set) show(set);
+            else pending = false;
+          }
+        }
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion (not even matching's), no grants are sent and the runtime derives the starting set itself.
