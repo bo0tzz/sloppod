@@ -602,14 +602,13 @@ impl Credentials {
             .copied()
     }
 
-    /// The sessions whose requests an account was last attached to, of whichever kind.
-    pub fn attached_to(&self, credential: Uuid) -> Vec<String> {
+    /// Every session with the account last attached to its requests, of whichever kind.
+    pub fn attachments(&self) -> Vec<(String, Uuid)> {
         self.attached
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, id)| **id == credential)
-            .map(|((session, _), _)| session.clone())
+            .map(|((session, _), id)| (session.clone(), *id))
             .collect()
     }
 

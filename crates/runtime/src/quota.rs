@@ -1,7 +1,7 @@
 //! What's left of each inference credential's usage limits (#140). Claude Code reports a Claude subscription's in its
 //! sessions' `usage_update`s; a ChatGPT login's are read from ChatGPT, since codex-acp doesn't report them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -404,39 +404,18 @@ pub async fn store(
     .bind(state.observed_at)
     .execute(&mut *tx)
     .await?;
-    let before: Option<ReportRow> = sqlx::query_as(
-        "select observed_at, limited, resets_at, windows, sessions from quota_history \
-         where credential_id = $1 and observed_at <= $2 order by observed_at desc limit 1",
-    )
-    .bind(credential)
-    .bind(observation.observed_at)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let repeat = before.is_some_and(|before| {
-        before.limited == observation.limited
-            && before.resets_at == observation.resets_at
-            && before.windows.0 == observation.windows
-    });
-    if !repeat {
-        sqlx::query(
-            "insert into quota_history (credential_id, observed_at, limited, resets_at, windows, sessions) \
-             values ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(credential)
-        .bind(observation.observed_at)
-        .bind(observation.limited)
-        .bind(observation.resets_at)
-        .bind(Json(&observation.windows))
-        .bind(sessions)
-        .execute(&mut *tx)
-        .await?;
-    }
+    keep_in_history(&mut tx, credential, observation, sessions).await?;
     tx.commit().await
 }
 
+const REPORT_COLUMNS: &str =
+    "id, observed_at, last_observed_at, limited, resets_at, windows, sessions";
+
 #[derive(sqlx::FromRow)]
 struct ReportRow {
+    id: i64,
     observed_at: DateTime<Utc>,
+    last_observed_at: DateTime<Utc>,
     limited: bool,
     resets_at: Option<DateTime<Utc>>,
     windows: Json<BTreeMap<String, Window>>,
@@ -444,9 +423,16 @@ struct ReportRow {
 }
 
 impl ReportRow {
+    fn says(&self, observation: &Observation) -> bool {
+        self.limited == observation.limited
+            && self.resets_at == observation.resets_at
+            && self.windows.0 == observation.windows
+    }
+
     fn into_report(self) -> QuotaReport {
         QuotaReport {
             observed_at: self.observed_at.to_rfc3339(),
+            last_observed_at: self.last_observed_at.to_rfc3339(),
             limited: self.limited,
             resets_at: self.resets_at.map(|at| at.to_rfc3339()),
             windows: self
@@ -465,6 +451,112 @@ impl ReportRow {
     }
 }
 
+/// Keeps a report in its credential's history. Each row is a run of reports that said the same, from when the first
+/// of them came to when the last did, so a repeat only moves its run's end. Reports can arrive out of order: one
+/// that came between two of a run's reports splits the run around it, and one that says what the run after it says
+/// starts that run earlier.
+async fn keep_in_history(
+    tx: &mut sqlx::PgConnection,
+    credential: Uuid,
+    observation: &Observation,
+    sessions: &[Uuid],
+) -> sqlx::Result<()> {
+    let at = observation.observed_at;
+    let before: Option<ReportRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {REPORT_COLUMNS} from quota_history where credential_id = $1 and observed_at <= $2 \
+         order by observed_at desc, id desc limit 1"
+    )))
+    .bind(credential)
+    .bind(at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(before) = &before
+        && before.says(observation)
+    {
+        sqlx::query(
+            "update quota_history set last_observed_at = greatest(last_observed_at, $2) where id = $1",
+        )
+        .bind(before.id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        return Ok(());
+    }
+    let insert = |from: DateTime<Utc>,
+                  to: DateTime<Utc>,
+                  limited: bool,
+                  resets_at: Option<DateTime<Utc>>,
+                  windows: Json<&BTreeMap<String, Window>>,
+                  sessions: &[Uuid]| {
+        sqlx::query(
+            "insert into quota_history \
+             (credential_id, observed_at, last_observed_at, limited, resets_at, windows, sessions) \
+             values ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(credential)
+        .bind(from)
+        .bind(to)
+        .bind(limited)
+        .bind(resets_at)
+        .bind(windows)
+        .bind(sessions.to_vec())
+    };
+    match before {
+        // It came from inside the run before it: the run stops where it was reported last before this one, which
+        // isn't kept, so at its start, and carries on after it from where it was last reported.
+        Some(before) if before.last_observed_at > at => {
+            sqlx::query("update quota_history set last_observed_at = observed_at where id = $1")
+                .bind(before.id)
+                .execute(&mut *tx)
+                .await?;
+            insert(
+                before.last_observed_at,
+                before.last_observed_at,
+                before.limited,
+                before.resets_at,
+                Json(&before.windows.0),
+                &before.sessions,
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        _ => {
+            let after: Option<ReportRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "select {REPORT_COLUMNS} from quota_history where credential_id = $1 and observed_at > $2 \
+                 order by observed_at, id limit 1"
+            )))
+            .bind(credential)
+            .bind(at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(after) = after
+                && after.says(observation)
+            {
+                sqlx::query(
+                    "update quota_history set observed_at = $2, sessions = $3 where id = $1",
+                )
+                .bind(after.id)
+                .bind(at)
+                .bind(sessions)
+                .execute(&mut *tx)
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+    insert(
+        at,
+        at,
+        observation.limited,
+        observation.resets_at,
+        Json(&observation.windows),
+        sessions,
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// The reports kept of an owner's credential since `since`, oldest first; `None` if it isn't theirs.
 pub async fn history(
     db: &PgPool,
@@ -481,10 +573,10 @@ pub async fn history(
     if owned.is_none() {
         return Ok(None);
     }
-    let rows: Vec<ReportRow> = sqlx::query_as(
-        "select observed_at, limited, resets_at, windows, sessions from quota_history \
-         where credential_id = $1 and observed_at >= $2 order by observed_at",
-    )
+    let rows: Vec<ReportRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {REPORT_COLUMNS} from quota_history where credential_id = $1 and last_observed_at >= $2 \
+         order by observed_at, id"
+    )))
     .bind(credential)
     .bind(since)
     .fetch_all(db)
@@ -495,7 +587,7 @@ pub async fn history(
 /// Forgets reports older than [`HISTORY_KEPT`].
 pub async fn purge_history(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<u64> {
     Ok(
-        sqlx::query("delete from quota_history where observed_at < $1")
+        sqlx::query("delete from quota_history where last_observed_at < $1")
             .bind(now - HISTORY_KEPT)
             .execute(db)
             .await?
@@ -658,23 +750,42 @@ pub async fn announce(state: &AppState, credential: &CredentialRow) {
     }
 }
 
-/// The sessions in a turn on a credential now: those whose requests it was last attached to (#252).
-async fn in_turn_on(state: &AppState, credential: Uuid) -> Vec<Uuid> {
-    let mut sessions = Vec::new();
-    for session in state.credentials.attached_to(credential) {
-        if let Ok(id) = session.parse()
-            && state.hub.turn_running(id).await
-        {
-            sessions.push(id);
+/// The sessions in a turn, by the account last attached to their requests (#252), as they were at one moment.
+pub struct Running(HashMap<Uuid, Vec<Uuid>>);
+
+impl Running {
+    /// Who's in a turn now, of the sessions other than `reporting`, which is counted as in one whatever it says.
+    pub async fn now(state: &AppState, reporting: Option<Uuid>) -> Self {
+        let mut running: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for (session, credential) in state.credentials.attachments() {
+            let Ok(id) = session.parse::<Uuid>() else {
+                continue;
+            };
+            if Some(id) != reporting && state.hub.turn_running(id).await {
+                running.entry(credential).or_default().push(id);
+            }
         }
+        Self(running)
     }
-    sessions.sort();
-    sessions
+
+    /// The sessions on `credential`, with `reporting`, whose report is about it.
+    fn on(&self, credential: Uuid, reporting: Option<Uuid>) -> Vec<Uuid> {
+        let mut sessions = self.0.get(&credential).cloned().unwrap_or_default();
+        sessions.extend(reporting);
+        sessions.sort();
+        sessions.dedup();
+        sessions
+    }
 }
 
-async fn record(state: &AppState, credential: Uuid, owner: &str, observation: Observation) {
-    let sessions = in_turn_on(state, credential).await;
-    if let Err(e) = store(&state.db, credential, &observation, &sessions).await {
+async fn record(
+    state: &AppState,
+    credential: Uuid,
+    owner: &str,
+    observation: Observation,
+    sessions: &[Uuid],
+) {
+    if let Err(e) = store(&state.db, credential, &observation, sessions).await {
         tracing::warn!(%credential, error = %e, "keeping a credential's quota");
         return;
     }
@@ -684,15 +795,17 @@ async fn record(state: &AppState, credential: Uuid, owner: &str, observation: Ob
 }
 
 /// A `usage_update` from a session's agent: Claude Code's carry the rate limits of the Claude subscription the
-/// session used: `attached`, the one last attached to its requests when it came (ADR 29, #252), and `at`, when it
-/// came, are both taken before anything here waits.
+/// session used: `attached`, the one last attached to its requests when it came (ADR 29, #252), `at`, when it came,
+/// and `running`, the sessions in a turn then, are all taken before anything here waits.
 pub async fn seen(
     state: &AppState,
     session: Uuid,
     update: Value,
     at: DateTime<Utc>,
     attached: Option<Uuid>,
+    running: Running,
 ) {
+    let reporting = session;
     let Some(observation) = from_claude(&update["_meta"]["_claude/rateLimit"], at) else {
         return;
     };
@@ -716,7 +829,17 @@ pub async fn seen(
         .used_as_of(&session, CLAUDE, attached)
         .await
     {
-        Ok(Some(credential)) => record(state, credential.id, &credential.owner, observation).await,
+        Ok(Some(credential)) => {
+            let sessions = running.on(credential.id, Some(reporting));
+            record(
+                state,
+                credential.id,
+                &credential.owner,
+                observation,
+                &sessions,
+            )
+            .await
+        }
         Ok(None) => {}
         Err(e) => {
             tracing::warn!(session = %session.session_id, error = %e, "finding the Claude credential a session used")
@@ -760,8 +883,12 @@ async fn read_chatgpt_of(state: &AppState, login: &CredentialRow) -> anyhow::Res
         .error_for_status()?
         .json()
         .await?;
-    match from_codex(&usage, Utc::now()) {
-        Ok(Some(observation)) => record(state, login.id, &login.owner, observation).await,
+    let (at, running) = (Utc::now(), Running::now(state, None).await);
+    match from_codex(&usage, at) {
+        Ok(Some(observation)) => {
+            let sessions = running.on(login.id, None);
+            record(state, login.id, &login.owner, observation, &sessions).await
+        }
         Ok(None) => {}
         Err(e) => anyhow::bail!("ChatGPT's report wasn't as expected, so it's ignored: {e}"),
     }

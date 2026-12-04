@@ -1307,7 +1307,7 @@ async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_
         )]
         .into(),
     };
-    let now = Utc::now();
+    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
     let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
     let old = now - Duration::days(31);
     quota::store(&db, claude, &report(old, 0.1), &[])
@@ -1321,7 +1321,7 @@ async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_
     )
     .await
     .unwrap();
-    // The same again, with another session in a turn: nothing changed, so nothing's kept.
+    // The same again, with another session in a turn: nothing changed, so it only moves the run's end.
     quota::store(
         &db,
         claude,
@@ -1350,6 +1350,13 @@ async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_
             (Some(0.3), vec![one, two]),
         ]
     );
+    assert_eq!(
+        (
+            all[1].observed_at.parse::<DateTime<Utc>>().unwrap(),
+            all[1].last_observed_at.parse::<DateTime<Utc>>().unwrap()
+        ),
+        (now - Duration::minutes(10), now - Duration::minutes(5))
+    );
     let recent = quota::history(&db, "dev", claude, now - Duration::minutes(10))
         .await
         .unwrap()
@@ -1369,6 +1376,67 @@ async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_
         .unwrap()
         .unwrap();
     assert_eq!(left, recent);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_report_that_arrives_late_keeps_the_history_in_the_order_they_came(db: PgPool) {
+    use crate::quota::{self, Observation, Window};
+    use sloppod_protocol::api::QuotaStatus;
+    let report = |observed_at, utilization: f64| Observation {
+        observed_at,
+        limited: false,
+        resets_at: None,
+        windows: [(
+            "five_hour".to_owned(),
+            Window {
+                utilization: Some(utilization),
+                resets_at: None,
+                status: QuotaStatus::Allowed,
+            },
+        )]
+        .into(),
+    };
+    let t = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+    let (t1, t2, t3) = (t, t + Duration::minutes(1), t + Duration::minutes(2));
+    let runs = |db: PgPool, credential| async move {
+        quota::history(&db, "dev", credential, DateTime::UNIX_EPOCH)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.windows[0].utilization.unwrap(),
+                    r.observed_at.parse::<DateTime<Utc>>().unwrap(),
+                    r.last_observed_at.parse::<DateTime<Utc>>().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A, A, then the B from between them: the run of A is split around it.
+    let split = credential(&db, "dev", "claude").await;
+    for (at, utilization) in [(t1, 0.1), (t3, 0.1), (t2, 0.2)] {
+        quota::store(&db, split, &report(at, utilization), &[])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        runs(db.clone(), split).await,
+        [(0.1, t1, t1), (0.2, t2, t2), (0.1, t3, t3)]
+    );
+
+    // A, B, then the B from between them: the run of B starts earlier.
+    let earlier = credential(&db, "dev", "chatgpt").await;
+    for (at, utilization) in [(t1, 0.1), (t3, 0.2), (t2, 0.2)] {
+        quota::store(&db, earlier, &report(at, utilization), &[])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        runs(db.clone(), earlier).await,
+        [(0.1, t1, t1), (0.2, t2, t3)]
+    );
 }
 
 #[sqlx::test]

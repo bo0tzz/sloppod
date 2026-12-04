@@ -326,8 +326,10 @@ async fn main() -> anyhow::Result<()> {
             .credentials
             .attached(&id.to_string(), credentials::CLAUDE);
         Box::pin(async move {
+            // Before anything waits on the database, so it's who was in a turn when the report came.
+            let running = quota::Running::now(&state, Some(id)).await;
             link::keep_context(&state.db, &state.hub, id, &update, at).await;
-            quota::seen(&state, id, update, at, attached).await
+            quota::seen(&state, id, update, at, attached, running).await
         })
     }));
     let limited = state.clone();
