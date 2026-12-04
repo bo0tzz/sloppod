@@ -1,4 +1,4 @@
-//! A new session's starting set (ADR 2): its title, repository and capabilities, suggested from the first message
+//! A new session's starting set (ADR 2): its repository and capabilities, suggested from the first message
 //! while the user writes it (#232), edited by them, and checked when the session is created.
 
 use std::collections::HashMap;
@@ -64,31 +64,20 @@ pub fn grants(
     Ok(grants)
 }
 
-/// What a suggestion is made of: `{title, repo, capabilities, source}`, `source` saying whether a judgement made it
+/// What a suggestion is made of: `{repo, capabilities, source}`, `source` saying whether a judgement made it
 /// (`judgement`) or it's what matching the message's words gives (`match`).
-fn suggestion(title: String, repo: Option<String>, capabilities: Vec<&str>, source: &str) -> Value {
-    json!({"title": title, "repo": repo, "capabilities": capabilities, "source": source})
+fn suggestion(repo: Option<String>, capabilities: Vec<&str>, source: &str) -> Value {
+    json!({"repo": repo, "capabilities": capabilities, "source": source})
 }
 
-/// What matching gives, without a model: the first line as the title, a repository the message names, everything.
+/// What matching gives, without a model: a repository the message names, everything.
 fn matched(prompt: &str, repos: &[String], defaults: &[&'static str]) -> Value {
-    suggestion(
-        api::default_title(prompt),
-        api::derive_repo(prompt, repos),
-        defaults.to_vec(),
-        "match",
-    )
+    suggestion(api::derive_repo(prompt, repos), defaults.to_vec(), "match")
 }
 
 /// A judgement's answer, held to what can be: a repository the user's GitHub App reaches (or none), capabilities
-/// from the defaults, and a title of a line. Whatever doesn't fit falls back to what matching gives.
+/// from the defaults. Whatever doesn't fit falls back to what matching gives.
 fn checked(answer: &Value, prompt: &str, repos: &[String], defaults: &[&'static str]) -> Value {
-    let title = answer["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && !t.contains('\n'))
-        .map(api::default_title)
-        .unwrap_or_else(|| api::default_title(prompt));
     let repo = match &answer["repo"] {
         Value::Null => None,
         Value::String(wanted) => find_repo(repos, wanted)
@@ -104,7 +93,7 @@ fn checked(answer: &Value, prompt: &str, repos: &[String], defaults: &[&'static 
             .collect(),
         None => defaults.to_vec(),
     };
-    suggestion(title, repo, capabilities, "judgement")
+    suggestion(repo, capabilities, "judgement")
 }
 
 fn prompt_for(prompt: &str, repos: &[String], defaults: &[&'static str]) -> String {
@@ -120,8 +109,7 @@ fn prompt_for(prompt: &str, repos: &[String], defaults: &[&'static str]) -> Stri
     let listed: Vec<&str> = repos.iter().take(200).map(String::as_str).collect();
     format!(
         "A user is writing the first message of a coding agent's session. Suggest how the session should start. \
-         Answer with JSON only: {{\"title\": string, \"repo\": string or null, \"capabilities\": [string]}}.\n\
-         - title: a few words naming the task, in the message's language, not a sentence.\n\
+         Answer with JSON only: {{\"repo\": string or null, \"capabilities\": [string]}}.\n\
          - repo: the repository the task is about, exactly as listed below, or null if it's about none of them \
          (a question, or work outside these).\n\
          - capabilities: those the task needs, from the list below. Leave out what it clearly won't use, e.g. \
@@ -336,9 +324,8 @@ mod tests {
 
     #[test]
     fn a_judgement_is_held_to_what_can_be() {
-        let answer = json!({"title": "Fix the CI cache", "repo": "BO0TZZ/sloppod", "capabilities": ["packages", "kube"]});
+        let answer = json!({"repo": "BO0TZZ/sloppod", "capabilities": ["packages", "kube"]});
         let fitted = checked(&answer, "the CI cache is broken", &repos(), DEFAULTS);
-        assert_eq!(fitted["title"], "Fix the CI cache");
         assert_eq!(fitted["repo"], "bo0tzz/sloppod", "GitHub's spelling of it");
         assert_eq!(
             fitted["capabilities"],
@@ -348,13 +335,12 @@ mod tests {
         assert_eq!(fitted["source"], "judgement");
 
         let none = checked(
-            &json!({"title": "", "repo": null}),
+            &json!({"repo": null}),
             "What's a monad?",
             &repos(),
             DEFAULTS,
         );
         assert_eq!(none["repo"], Value::Null);
-        assert_eq!(none["title"], "What's a monad?");
         assert_eq!(
             none["capabilities"],
             json!(DEFAULTS),

@@ -42,7 +42,7 @@
   let graphs = $state<WorkGraph[]>([]);
   let graphsChosen = $state<string[]>([]);
   let nextRow = 0;
-  const touched = { title: false, repos: false, capabilities: false };
+  const touched = { repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
   /** Advances with every change to the draft, so an answer to an earlier one is dropped, debounce or not. */
   let generation = 0;
@@ -66,7 +66,6 @@
           suggested = true;
           shown = set;
           source = set.source;
-          if (!touched.title) title = set.title;
           if (!touched.repos) rows = suggestedRows(set.repo);
           if (!touched.capabilities) capabilities = set.capabilities;
         }
@@ -199,7 +198,7 @@
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
         prompt,
-        title: touched.title ? title.trim() || undefined : set?.title,
+        title: title.trim() || undefined,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
       });
       sessions.upsert(session);
@@ -248,10 +247,7 @@
             {repos}
             {pending}
             source={text.trim() === '' ? null : source}
-            onTitle={(value) => {
-              touched.title = true;
-              title = value;
-            }}
+            onTitle={(value) => (title = value)}
             onAddRepo={() => {
               touched.repos = true;
               rows = [...rows, { id: nextRow++, repo: '', credential: null }];

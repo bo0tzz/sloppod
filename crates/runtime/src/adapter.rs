@@ -238,7 +238,9 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     - Before saying something waits on the user, check it still does, e.g. a pull request's state: things get \
     merged fast.\n\
     - Keep updates short: what changed, what waits on the user, with links to act on. Leave out what they already \
-    know.\n";
+    know.\n\
+    - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
+    it, so the user finds it in their list.\n";
 
 /// When to use `highlight` (#439): only for a session the user talks to; a sub-session's report goes to its parent.
 const HIGHLIGHT: &str = "\n# Highlighting for the user\n\

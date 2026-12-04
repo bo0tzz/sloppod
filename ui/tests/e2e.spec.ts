@@ -2517,8 +2517,9 @@ test('the new-session page suggests a starting set, and sends the one the user e
 
   const box = page.getByRole('textbox', { name: 'Prompt' });
   await box.fill('Fix the build in bo0tzz/sloppod');
+  // The agent names the session once it knows the task, so the title is left to the user.
   const title = card.getByRole('textbox', { name: 'Title' });
-  await expect(title).toHaveValue('Fix the build in bo0tzz/sloppod');
+  await expect(title).toHaveValue('');
   await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
   await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
   // The rows' own "Repository" labels say what they are: no "Repositories" heading above them (#292).
@@ -2683,9 +2684,7 @@ test('an answer for an earlier draft never replaces the card for a later one', a
   await page.waitForTimeout(1500);
   await box.fill('question: how does the library behave?');
   await earlier;
-  await expect(card.getByRole('textbox', { name: 'Title' })).not.toHaveValue('Fix the build in bo0tzz/sloppod');
   await expect(card.getByTestId('starting-source')).toHaveText('Suggested by the model');
-  await expect(card.getByRole('textbox', { name: 'Title' })).toHaveValue('question: how does the library behave?');
   await expect(card.getByTestId('starting-repo')).toHaveCount(0);
 });
 
@@ -2694,7 +2693,10 @@ test('sending before the suggestion for the message is in uses that suggestion',
   await expect(page.getByTestId('starting-card')).toBeVisible();
   const box = page.getByRole('textbox', { name: 'Prompt' });
   await box.fill('Fix the build in bo0tzz/sloppod');
+  const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
   await box.press('Enter');
+  // No title of the user's: the agent names the session once it knows the task.
+  expect((await created).postDataJSON().title).toBeUndefined();
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
   await expect(page.getByTestId('session-title')).toHaveText('Fix the build in bo0tzz/sloppod');

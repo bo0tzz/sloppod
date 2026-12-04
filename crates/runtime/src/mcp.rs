@@ -570,6 +570,7 @@ fn review_tools() -> Vec<Value> {
 const HIGHLIGHT: &str = "highlight";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
+const NAME_SESSION: &str = "name_session";
 
 /// Whether a session has `highlight`: only one the user talks to, so not a sub-session, whose report reaches its
 /// parent (ADR 27), nor a reviewer.
@@ -652,6 +653,10 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
     if highlight_offered(&row.role()) {
         tools.push(highlight_tool());
         tools.push(retract_highlight_tool());
+    }
+    // A title someone chose stays theirs.
+    if !row.custom_title {
+        tools.push(name_session_tool());
     }
     tools.push(withdraw_question_tool());
     tools.push(json!({
@@ -737,6 +742,23 @@ fn withdraw_question_tool() -> Value {
     })
 }
 
+/// How long a session's name may be, in characters: it's read in the session list.
+const NAME_LIMIT: usize = 80;
+
+fn name_session_tool() -> Value {
+    json!({
+        "name": NAME_SESSION,
+        "description": "Name this session for the user's session list. Call it once you've established what the session is about, which is rarely from the first message alone: after you've looked around and know the task. Call it again if the work turns into something else. A few words naming the task, in the user's language, not a sentence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "The name, one line, under 80 characters"},
+            },
+            "required": ["title"],
+        },
+    })
+}
+
 fn text(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
@@ -758,6 +780,7 @@ async fn call(state: &AppState, session: Uuid, params: &Value) -> Value {
         HIGHLIGHT => highlight(state, session, &arguments).await,
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
+        NAME_SESSION => name_session(state, session, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
         "withdraw_proposal" => withdraw_proposal(state, session, &arguments).await,
@@ -800,6 +823,31 @@ async fn highlight(state: &AppState, session: Uuid, arguments: &Value) -> Result
         "Highlighted (highlight {}). It stays in the user's list until they mark it seen; nothing waits on it.",
         row.id
     ))
+}
+
+async fn name_session(
+    state: &AppState,
+    session: Uuid,
+    arguments: &Value,
+) -> Result<String, String> {
+    let title = arguments["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("give the session's `title`")?;
+    if title.contains('\n') || title.chars().count() > NAME_LIMIT {
+        return Err(format!(
+            "keep the name to one line under {NAME_LIMIT} characters"
+        ));
+    }
+    if !db::set_agent_title(&state.db, session, title)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("this session's title was chosen for it, so it keeps that one".into());
+    }
+    state.hub.broadcast_session(session).await;
+    Ok(format!("The session is named \"{title}\"."))
 }
 
 async fn ask_user(state: &AppState, session: Uuid, arguments: &Value) -> Result<String, String> {

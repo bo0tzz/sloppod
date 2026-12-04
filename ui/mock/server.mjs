@@ -1607,7 +1607,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting }) 
   const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
-    title: title ?? '',
+    title: title ?? defaultTitle(prompt),
     repo: sessionRepo,
     branch,
     grants: [
@@ -2134,13 +2134,13 @@ async function handleApi(req, res, url) {
     if (parts.length === 2 && parts[1] === 'suggest' && method === 'POST') {
       const body = await readBody(req);
       const prompt = typeof body.prompt === 'string' ? body.prompt : '';
-      if (body.quick) return json(res, 200, { title: defaultTitle(prompt), repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
+      if (body.quick) return json(res, 200, { repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
       await sleep(suggestDelay);
       // A prompt with "question:" gets what a judgement would give for one: no repository, and packages alone.
       if (/question:/i.test(prompt)) {
-        return json(res, 200, { title: defaultTitle(prompt), repo: null, capabilities: ['packages'], source: 'judgement' });
+        return json(res, 200, { repo: null, capabilities: ['packages'], source: 'judgement' });
       }
-      return json(res, 200, { title: defaultTitle(prompt), repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
+      return json(res, 200, { repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);

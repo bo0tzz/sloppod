@@ -134,7 +134,6 @@ export type StartingGrant = {
 
 /** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. */
 export type StartingSet = {
-  title: string;
   repo: string | null;
   capabilities: string[];
   /** A judgement made it, or matching the message's words did (the fallback). */
