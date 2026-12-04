@@ -391,6 +391,9 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
   /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */
   async function autopilotRoute(graph, rest) {
     const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'] };
+    for (const run of autopilotRuns) {
+      if (!run.stopped_at && Date.parse(run.ends_at) <= Date.now()) Object.assign(run, { stopped_at: run.ends_at, stop_reason: 'ended' });
+    }
     const runs = autopilotRuns.filter((r) => r.graph_id === graph).sort((a, b) => b.started_at.localeCompare(a.started_at));
     if (!rest && method === 'GET') {
       return [200, { settings, run: runs.find((r) => !r.stopped_at) ?? null, runs: runs.filter((r) => r.stopped_at) }];

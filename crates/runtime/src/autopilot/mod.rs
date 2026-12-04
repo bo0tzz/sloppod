@@ -460,9 +460,16 @@ async fn hold(
     Ok(before)
 }
 
-/// Gives a session a run took over back to the run it was held to before, as a wake that failed leaves it: held, so
-/// the run picks it again at its next pass. Unless something else took it meanwhile, e.g. the owner waking it.
-async fn unhold(db: &PgPool, run: Uuid, session: Uuid, before: Option<Uuid>) -> sqlx::Result<()> {
+/// Gives a session a run took over back to the run it was held to before, with the model grants it had then
+/// (`models`, as [`hand_over`] gives them), as a wake that failed leaves it: held, so the run picks it again at its
+/// next pass. Unless something else took it meanwhile, e.g. the owner waking it.
+async fn unhold(
+    db: &PgPool,
+    run: Uuid,
+    session: Uuid,
+    before: Option<Uuid>,
+    models: &[(Uuid, Value)],
+) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
     let given_back =
         sqlx::query("update sessions set autopilot_run = $3 where id = $1 and autopilot_run = $2")
@@ -478,22 +485,30 @@ async fn unhold(db: &PgPool, run: Uuid, session: Uuid, before: Option<Uuid>) -> 
             .bind(session)
             .execute(&mut *tx)
             .await?;
+        for (grant, params) in models {
+            sqlx::query("update session_grants set params = $3 where id = $2 and session_id = $1")
+                .bind(session)
+                .bind(grant)
+                .bind(params)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     tx.commit().await
 }
 
 /// Moves a held session's model grant onto the account of the run that takes it over, so it spends what the owner
-/// handed over to that run. Only between Claude accounts, which [`pick`] keeps it to.
-async fn hand_over(db: &PgPool, session: Uuid, account: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "update session_grants set params = jsonb_set(params, '{credentials}', $2) \
-         where session_id = $1 and capability = 'model'",
+/// handed over to that run. Only between Claude accounts, which [`pick`] keeps it to. Gives the grants as they were.
+async fn hand_over(db: &PgPool, session: Uuid, account: Uuid) -> sqlx::Result<Vec<(Uuid, Value)>> {
+    sqlx::query_as(
+        "update session_grants g set params = jsonb_set(g.params, '{credentials}', $2) \
+         from session_grants old where old.id = g.id and g.session_id = $1 and g.capability = 'model' \
+         returning g.id, old.params",
     )
     .bind(session)
     .bind(json!([account.to_string()]))
-    .execute(db)
-    .await?;
-    Ok(())
+    .fetch_all(db)
+    .await
 }
 
 /// Makes a session just started by a run the run's: it's held to it, and its pull requests and stacks are approved
@@ -556,7 +571,7 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         "select s.id, r.account from sessions s join autopilot_runs r on r.id = s.autopilot_run \
          where r.graph_id = $1 and r.stopped_at is not null and s.phase = 'parked' and s.deleted_at is null \
-           and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
+           and s.settled_at is null and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
              and exists (select 1 from credentials c where c.id = $2 and c.kind = 'claude'))) \
          order by s.created_at limit 1",
     )
@@ -796,9 +811,11 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
                 account,
             } => {
                 let before = hold(&state.db, run.id, id, None, true).await?;
-                if account != run.account {
-                    hand_over(&state.db, id, run.account).await?;
-                }
+                let models = if account == run.account {
+                    Vec::new()
+                } else {
+                    hand_over(&state.db, id, run.account).await?
+                };
                 let Some(session) = db::get_session(&state.db, id).await? else {
                     continue;
                 };
@@ -807,7 +824,7 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
                     lifecycle::wake(state, &session, "an autopilot run took it over").await
                 {
                     tracing::warn!(session = %id, run = %run.id, error = %e, "waking a held session");
-                    unhold(&state.db, run.id, id, before).await?;
+                    unhold(&state.db, run.id, id, before, &models).await?;
                     return Ok(());
                 }
             }
@@ -870,9 +887,24 @@ async fn park_held(state: &AppState) {
     }
 }
 
+/// Lets go of the sessions held to a run that settled by the lifecycle's own sweep (`park_settled`), which parks one
+/// whose work has landed before the controller does: settled, it's done, and no run takes it over.
+pub async fn release_settled(db: &PgPool) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "update sessions set autopilot_run = null \
+         where autopilot_run is not null and phase = 'parked' and settled_at is not null",
+    )
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
 /// Settles the parked sessions of runs whose work has landed (ADR 25): their item's link finishes, which lets the
 /// item be done, and a held one is let go.
 async fn settle_landed(state: &AppState) {
+    if let Err(e) = release_settled(&state.db).await {
+        tracing::warn!(error = %e, "letting go of settled autopilot sessions");
+    }
     let landed = match db::landed_in_runs(&state.db).await {
         Ok(landed) => landed,
         Err(e) => {

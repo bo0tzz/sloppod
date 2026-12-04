@@ -429,20 +429,29 @@ async fn a_run_takes_over_only_what_it_can_move_onto_its_account(db: PgPool) {
         panic!("nothing to wake");
     };
     assert_eq!((session, account), (on_work, work));
-    hand_over(&db, on_work, personal).await.unwrap();
-    let grants = db::get_session(&db, on_work)
-        .await
-        .unwrap()
-        .unwrap()
-        .grants();
-    let model = grants.iter().find(|g| g.capability == "model").unwrap();
-    assert_eq!(model.params["credentials"], json!([personal.to_string()]));
-
-    // A wake that failed leaves it held as it was, to be picked again.
+    let model_accounts = async || {
+        let grants = db::get_session(&db, on_work)
+            .await
+            .unwrap()
+            .unwrap()
+            .grants();
+        grants
+            .iter()
+            .find(|g| g.capability == "model")
+            .unwrap()
+            .params["credentials"]
+            .clone()
+    };
     let before = hold(&db, run.id, on_work, None, true).await.unwrap();
+    let models = hand_over(&db, on_work, personal).await.unwrap();
+    assert_eq!(model_accounts().await, json!([personal.to_string()]));
+
+    // A wake that failed leaves it held as it was, on its own account, to be picked again: a later run on that
+    // account doesn't move it, and must find it there.
     assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
-    unhold(&db, run.id, on_work, before).await.unwrap();
+    unhold(&db, run.id, on_work, before, &models).await.unwrap();
     assert!(held(&db, on_work).await.unwrap());
+    assert_eq!(model_accounts().await, json!([work.to_string()]));
     assert!(run_sessions(&db, run.id).await.unwrap().is_empty());
     assert!(
         matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == on_work)
@@ -455,7 +464,7 @@ async fn a_run_takes_over_only_what_it_can_move_onto_its_account(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    unhold(&db, run.id, on_work, before).await.unwrap();
+    unhold(&db, run.id, on_work, before, &[]).await.unwrap();
     assert!(!held(&db, on_work).await.unwrap());
 
     // On the endpoint again, the one held from it.
@@ -483,4 +492,28 @@ async fn a_run_stops_going_once_stopped_or_past_its_end(db: PgPool) {
     assert!(!still_going(&db, run.id).await.unwrap());
     let stopped = new_run(&db, graph, true).await;
     assert!(!still_going(&db, stopped.id).await.unwrap());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_that_settled_by_itself_is_let_go_and_not_taken_over(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let account = Uuid::now_v7();
+    let earlier = new_run_on(&db, graph, false, account).await;
+    let id = session(&db, "parked").await;
+    adopt(&db, "dev", id, &start(&earlier), None).await.unwrap();
+    // The lifecycle's sweep settled it before the controller came to it.
+    sqlx::query("update sessions set settled_at = now() where id = $1")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+        .bind(earlier.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let run = new_run_on(&db, graph, false, account).await;
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
+    assert_eq!(release_settled(&db).await.unwrap(), 1);
+    assert!(!held(&db, id).await.unwrap());
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
-  import { api, type Autopilot, type AutopilotRun, type Credential, type Settings } from '#lib/api.ts';
+  import { onMount } from 'svelte';
+  import { api, type Autopilot, type AutopilotRun, type Credential, type Settings, type StartingGrant } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
@@ -18,6 +19,8 @@
   let slots = $state('2');
   let model = $state('');
   let extra = $state('');
+  /** Extra grants with parameters (a repository, a graph, a token), set through the API: kept as they are. */
+  let structured = $state<StartingGrant[]>([]);
   let excluded = $state('');
   let endsAt = $state('');
 
@@ -33,7 +36,12 @@
     account = s.account ?? '';
     slots = String(s.slots);
     model = s.model ?? '';
-    extra = s.grants.map((g) => g.capability).join(', ');
+    const plain = (g: StartingGrant) => !g.params && !g.credential;
+    extra = s.grants
+      .filter(plain)
+      .map((g) => g.capability)
+      .join(', ');
+    structured = s.grants.filter((g) => !plain(g));
     excluded = s.excluded_paths.join(', ');
   }
 
@@ -51,6 +59,25 @@
 
   $effect(() => {
     if (graphId) void load();
+  });
+
+  /** How often the run is looked at again while the page is open: the runtime starts, parks and ends its sessions. */
+  const REFRESH_MS = 15_000;
+
+  /** The run going and past runs as they are now, leaving the settings form as the user may be editing it. */
+  async function refresh() {
+    if (!autopilot || busy) return;
+    try {
+      const now = await api.getAutopilot(graphId);
+      if (autopilot) autopilot = { ...autopilot, run: now.run, runs: now.runs };
+    } catch {
+      // The next refresh tries again.
+    }
+  }
+
+  onMount(() => {
+    const timer = setInterval(() => void refresh(), REFRESH_MS);
+    return () => clearInterval(timer);
   });
 
   /** The end a new run defaults to: tomorrow morning at 07:00. */
@@ -84,7 +111,7 @@
         account: account || null,
         slots: Number(slots),
         model: model.trim() || null,
-        grants: list(extra).map((capability) => ({ capability })),
+        grants: [...structured, ...list(extra).map((capability) => ({ capability }))],
         excluded_paths: list(excluded),
       }),
     );
@@ -185,6 +212,11 @@
       <div class="min-w-48 grow">
         <Field label="Also grant" description="Capabilities each session starts with beyond its item's, by name.">
           <Input bind:value={extra} placeholder="packages" />
+          {#if structured.length > 0}
+            <Text size="small" color="muted" data-testid="autopilot-structured-grants">
+              And, as set through the API: {structured.map((g) => [g.capability, g.params?.repo ?? g.params?.graph].filter(Boolean).join(' ')).join(', ')}
+            </Text>
+          {/if}
         </Field>
       </div>
       <div class="min-w-48 grow">
