@@ -226,6 +226,9 @@ pub mod api {
         /// How much of the session's workspace volume is used, as its supervisor last said; kept while it's parked (#455).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub disk: Option<Disk>,
+        /// How full the session's context is, in tokens, as its agent last said; kept while it's parked (#508).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub context: Option<Context>,
         /// Whether the user keeps the volume of a stopped session, which is otherwise removed a week after it stopped.
         #[serde(default)]
         pub volume_kept: bool,
@@ -276,6 +279,13 @@ pub mod api {
         pub used: u64,
         pub size: u64,
         pub seen_at: String,
+    }
+
+    /// A session's context: tokens used, and how many it holds.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Context {
+        pub used: u64,
+        pub size: u64,
     }
 
     /// What a session has open for the user to answer.

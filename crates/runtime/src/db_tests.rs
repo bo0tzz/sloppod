@@ -2844,6 +2844,52 @@ async fn a_sessions_disk_use_is_kept_while_it_is_parked(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sessions_context_use_is_kept_and_says_when_it_changed(db: PgPool) {
+    let id = session(&db, "dev").await;
+    let context = |db: PgPool| async move {
+        db::get_session(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .context
+    };
+    let at = |secs: i64| chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap();
+    assert!(context(db.clone()).await.is_none());
+    assert!(
+        db::set_context(&db, id, 41_000, 1_000_000, at(0))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::set_context(&db, id, 41_000, 1_000_000, at(1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::set_context(&db, id, 412_000, 1_000_000, at(2))
+            .await
+            .unwrap()
+    );
+    let kept = context(db.clone()).await.unwrap();
+    assert_eq!((kept.used, kept.size), (412_000, 1_000_000));
+
+    // After compaction it's lower, and a report that came in before that but is kept after it doesn't undo it.
+    assert!(
+        db::set_context(&db, id, 30_000, 1_000_000, at(4))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::set_context(&db, id, 420_000, 1_000_000, at(3))
+            .await
+            .unwrap()
+    );
+    let kept = context(db.clone()).await.unwrap();
+    assert_eq!((kept.used, kept.size), (30_000, 1_000_000));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_users_read_position_only_moves_forward(db: PgPool) {
     let s = session(&db, "dev").await;
     let other = session(&db, "dev").await;

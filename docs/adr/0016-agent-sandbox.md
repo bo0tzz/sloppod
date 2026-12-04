@@ -14,7 +14,7 @@ Each session needs a pod with stable identity and storage that survives parking.
 
 ## Decision Outcome
 
-Proposed option: **agent-sandbox**. It was at v1.0.8 on 2026-10-22, released weekly, and is a SIG Apps project.
+Chosen option: **agent-sandbox**. It was at v1.0.8 on 2026-10-22, released weekly, and is a SIG Apps project.
 
 How it maps to our needs:
 
@@ -38,3 +38,5 @@ Before accepting, check against the current release:
 ## More Information
 
 Milestone 1, 2026-10-26, agent-sandbox v1.0.8 on kind: a plain `Sandbox` per session (no template, claim or warm pool) works with config pushed after start by the supervisor. Each `volumeClaimTemplates` entry is mounted as a pod volume named after the template, and its PVC (`<template>-<sandbox>`) outlives the pod. Deleting the pod makes the controller create a new one with the same PVC, and the session resumes from its working tree and transcript. Claims, warm pools, suspend and the `Unmanaged` network policy setting are still unchecked.
+
+2026-12-04: of what milestone 1 left unchecked, suspend is how parking works ([ADR 5](0005-park-and-wake.md), 2026-10-27): parking sets the Sandbox's `operatingMode` to `Suspended`, and waking sets it back to `Running`. Sessions still use a plain `Sandbox`, with no template, claim or warm pool (warm pools are [#225](https://github.com/bo0tzz/sloppod/issues/225)), so the `Unmanaged` network policy setting is still unchecked.

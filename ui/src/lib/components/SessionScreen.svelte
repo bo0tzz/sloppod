@@ -28,7 +28,7 @@
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
   import { api, type Proposal } from '#lib/api.ts';
-  import { absoluteTime, bytes, clockTime, countdown } from '#lib/format.ts';
+  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, tokens } from '#lib/format.ts';
   import { toolTitle } from '#lib/presentation.ts';
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
@@ -836,6 +836,15 @@
               data-testid="session-disk"
             >
               {bytes(session.disk.used)}
+            </span>
+          {/if}
+          {#if session.context}
+            <span
+              class="hidden shrink-0 text-xs sm:inline {session.context.used >= CONTEXT_FULL ? 'text-warning' : 'text-muted'}"
+              title="{tokens(session.context.used)} of {tokens(session.context.size)} tokens of context used"
+              data-testid="session-context"
+            >
+              {tokens(session.context.used)} / {tokens(session.context.size)}
             </span>
           {/if}
         {/if}

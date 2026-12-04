@@ -2,7 +2,7 @@
   import { Icon, Text } from '@immich/ui';
   import { mdiSourceBranch, mdiTimerSandComplete } from '@mdi/js';
   import type { Session } from '#lib/api.ts';
-  import { absoluteTime, bytes, clockTime, timeAgo } from '#lib/format.ts';
+  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, timeAgo, tokens } from '#lib/format.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
   import TagFilter from './TagFilter.svelte';
@@ -114,6 +114,10 @@
         {#if session.disk}
           <span aria-hidden="true">·</span>
           <span class="shrink-0" title="{bytes(session.disk.used)} of {bytes(session.disk.size)} of its volume used" data-testid="session-disk">{bytes(session.disk.used)}</span>
+        {/if}
+        {#if session.context && session.context.used >= CONTEXT_FULL}
+          <span aria-hidden="true">·</span>
+          <span class="shrink-0" title="{tokens(session.context.used)} of {tokens(session.context.size)} tokens of context used" data-testid="session-context">{tokens(session.context.used)} context</span>
         {/if}
         {#if session.parent_id && session.model}
           <span aria-hidden="true">·</span>

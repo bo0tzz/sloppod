@@ -33,3 +33,5 @@ Chosen option: **mirrors served by the runtime**.
 - Bad: the runtime operates a git server and keeps mirrors fresh.
 
 The shared-volume option was rejected because a pod's mounts are fixed at start, so grant changes wouldn't apply mid-session. Alternates also tie checkouts to the mirror's objects, so the mirror couldn't be garbage-collected safely.
+
+2026-12-04: mirrors aren't built yet ([#73](https://github.com/bo0tzz/sloppod/issues/73)). The supervisor makes a full clone of each granted repository from GitHub, through the authorizer, into the session's workspace volume, which is the part of this that is built. Work-in-progress snapshots aren't built either; the volume is what keeps uncommitted work.

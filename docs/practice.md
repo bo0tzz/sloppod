@@ -17,6 +17,19 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 - **Decide what you can:** within agreed work, make the design calls yourself, say what you decided in the PR, and move on. Ask only what only the user can answer.
 - **A way in needs a way out:** a tool or feature that puts something in front of the user, or starts something, comes with a way to take it back or stop it, and a way to see that it happened. Check for it before building the way in: highlights and questions got `retract_highlight` and `withdraw_question` only after shipping without (#444), and a stopped turn had no way to carry on until it got a button (#406). The principle is in [ADR 4](adr/0004-asynchronous-interaction.md) (the 2026-11-06 note).
 
+## Short sessions
+
+A session takes one batch of work and ends when it's done; the next batch starts a fresh session ([#510](https://github.com/bo0tzz/sloppod/issues/510)). Every call re-reads the whole context, cached or not: the coordinating session that ran from 2026-10-29 to 2026-12-04 averaged 550k tokens a call, and about 80% of what it cost was re-reading its own history. That holds for the coordinator as much as for the sessions it briefs.
+
+- **Aim under 200k of context.** Past that, finish what's in hand and end rather than take on the next thing. The session header shows how full the context is, and past 200k the session list marks it and the composer says to start afresh ([#508](https://github.com/bo0tzz/sloppod/issues/508)).
+- **A batch is what one brief would cover:** an issue, or a few small related ones, through to their pull requests merging. A coordinating session's batch is a group in the graph, or a day's worth.
+- **Start from what's written down,** not from an older session's context: the frontier (`list_work`), the item's description and links, memory (`memory_briefing`, and any handoff it points to), and earlier sessions' histories (`sessions_search`, then `sessions_read` from the `seq` it finds) for what was said or decided but not written down. A fresh session needs a `work` grant on the graph to do this; the new-session card offers it.
+- **Before ending, write down what the next session needs:**
+  - the work graph: items done or linked to what completes them, the session's link removed from anything left unfinished, and new work added as items, with the reason for their rank in the description;
+  - memory: decisions and their reasons, conventions, what went wrong and why, each with a `session:seq` pointer (this session's id and the `seq` where it was discussed) so the next session can read the discussion behind it with `sessions_read`;
+  - a handoff (memini's `/handoff`) for work that's half done: what state it's in, what's next, which branches and proposals are open. Work that's finished, or fully described by its item, needs none.
+- **End cleanly:** park the sub-sessions it started once their work is merged or handed on, and say in the last message what's still waiting on the user, with links.
+
 ## Talking to the user
 
 - **Decisions needed from the user go through `ask_user`**, not prose in a reply, where they scroll away and can't be told apart from a status update.
