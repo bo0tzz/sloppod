@@ -1,6 +1,6 @@
 # 30. Work is tracked in sloppod as a graph of items
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-10-29
 
 ## Context and Problem Statement

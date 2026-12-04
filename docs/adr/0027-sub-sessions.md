@@ -1,6 +1,6 @@
 # 27. Sessions fan out work to sub-sessions
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-10-28
 
 ## Context and Problem Statement

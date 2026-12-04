@@ -1,6 +1,6 @@
 # 28. Sessions act as their owner only through grants the owner controls
 
-- Status: Proposed
+- Status: Accepted; its mechanism is superseded by [ADR 29](0029-grants-name-their-credential.md)
 - Date: 2026-10-28
 
 ## Context and Problem Statement

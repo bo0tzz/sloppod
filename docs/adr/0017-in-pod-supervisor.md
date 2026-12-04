@@ -14,7 +14,7 @@ The agent adapter speaks ACP over stdio inside the session pod. The runtime need
 
 ## Decision Outcome
 
-Proposed option: **an in-pod supervisor**. It is part of the runtime codebase and runs as the pod's entrypoint. It:
+Chosen option: **an in-pod supervisor**. It is part of the runtime codebase and runs as the pod's entrypoint. It:
 
 1. Connects outward to the runtime over WebSocket, authenticated with a session-scoped identity, and reconnects with backoff.
 2. Fetches the session config: instructions, settings, the transcript blob, the checkout spec and the tool set.

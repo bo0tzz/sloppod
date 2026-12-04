@@ -1,5 +1,7 @@
 # MVP: dogfooding
 
+> **Done.** sloppod has been developed from inside sloppod since the end of October 2026. This page is the record of that first milestone and isn't kept up to date: its "MVP version" column is what the MVP built, and much of its "Later" column has been built since. What's built now is in each ADR's dated notes under More Information, and what's next is in sloppod's work graph ([practice](practice.md)).
+
 The first milestone is moving sloppod's own development into sloppod. The MVP is whatever that takes, and nothing more: every later feature gets built from inside sloppod.
 
 ## Done when
