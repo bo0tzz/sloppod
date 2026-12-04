@@ -952,17 +952,25 @@ pub(crate) async fn keep_disk(
 }
 
 /// Keeps how full a session's context is, from a `usage_update` its agent sent (`used` and `size`, in tokens, #508), and
-/// tells the UIs when that changed.
-pub(crate) async fn keep_context(db: &sqlx::PgPool, hub: &Arc<Hub>, id: Uuid, update: &Value) {
+/// tells the UIs when that changed. `at` is when it came in, taken before anything waits: the hook is called in the
+/// order the updates arrive.
+pub(crate) async fn keep_context(
+    db: &sqlx::PgPool,
+    hub: &Arc<Hub>,
+    id: Uuid,
+    update: &Value,
+    at: chrono::DateTime<chrono::Utc>,
+) {
     let (Some(used), Some(size)) = (update["used"].as_u64(), update["size"].as_u64()) else {
         return;
     };
-    match db::set_context(db, id, used, size).await {
+    match db::set_context(db, id, used, size, at).await {
         Ok(true) => hub.broadcast_session(id).await,
         Ok(false) => {}
         Err(e) => tracing::warn!(session = %id, error = %e, "keeping a session's context use"),
     }
 }
+
 /// Tells the agent which of its commands its pod's ending cut off.
 fn shutdown_notice(running: &[sloppod_protocol::link::RunningProcess]) -> String {
     let mut notice = "sloppod: your session's pod was stopped (to be replaced, parked, or moved) while these of your \

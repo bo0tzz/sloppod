@@ -324,7 +324,7 @@ async fn main() -> anyhow::Result<()> {
             .credentials
             .attached(&id.to_string(), credentials::CLAUDE);
         Box::pin(async move {
-            link::keep_context(&state.db, &state.hub, id, &update).await;
+            link::keep_context(&state.db, &state.hub, id, &update, at).await;
             quota::seen(&state, id, update, at, attached).await
         })
     }));

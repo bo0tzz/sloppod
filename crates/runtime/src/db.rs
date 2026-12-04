@@ -661,22 +661,44 @@ pub async fn set_disk(db: &PgPool, id: Uuid, used: u64, size: u64) -> sqlx::Resu
     .map(|_| ())
 }
 
-/// Keeps how full the session's context is, as its agent says (#508); says whether that changed what was kept.
-pub async fn set_context(db: &PgPool, id: Uuid, used: u64, size: u64) -> sqlx::Result<bool> {
+/// Keeps how full the session's context is, as its agent said at `at` (#508); says whether that changed what was kept. A
+/// report from before the one kept changes nothing, so one that was slow to get here can't undo a newer one.
+pub async fn set_context(
+    db: &PgPool,
+    id: Uuid,
+    used: u64,
+    size: u64,
+    at: DateTime<Utc>,
+) -> sqlx::Result<bool> {
     let (used, size) = (
         i64::try_from(used).unwrap_or(i64::MAX),
         i64::try_from(size).unwrap_or(i64::MAX),
     );
+    let mut tx = db.begin().await?;
+    type Kept = (Option<i64>, Option<i64>, Option<DateTime<Utc>>);
+    let kept: Option<Kept> = sqlx::query_as(
+        "select context_used, context_size, context_seen_at from sessions where id = $1 for update",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((kept_used, kept_size, seen_at)) = kept else {
+        return Ok(false);
+    };
+    if seen_at.is_some_and(|seen_at| seen_at > at) {
+        return Ok(false);
+    }
     sqlx::query(
-        "update sessions set context_used = $2, context_size = $3 where id = $1 \
-         and (context_used is distinct from $2 or context_size is distinct from $3)",
+        "update sessions set context_used = $2, context_size = $3, context_seen_at = $4 where id = $1",
     )
     .bind(id)
     .bind(used)
     .bind(size)
-    .execute(db)
-    .await
-    .map(|done| done.rows_affected() > 0)
+    .bind(at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((kept_used, kept_size) != (Some(used), Some(size)))
 }
 
 /// Whether the session has been told its workspace volume is full and can't grow any more (#479).
