@@ -1357,6 +1357,71 @@ fn reviewer_repo(author: &SessionContext, subject: &ReviewSubject) -> Grant {
     }
     Grant::new(capability::REPO, params)
 }
+
+/// What a reviewer is told, for telemetry to name its version (#564): its standing instructions, and each kind of
+/// round's prompt in the ways it can be worded, for stand-in values.
+pub(crate) fn review_texts() -> Vec<String> {
+    let subject = |describes_change, whole| ReviewSubject {
+        repo: "owner/repo".into(),
+        base: "base".into(),
+        head: "head".into(),
+        head_sha: "head_sha".into(),
+        title: "title".into(),
+        body: "body".into(),
+        describes_change,
+        whole,
+    };
+    let previous = |verdict: &str| db::ReviewRow {
+        round: 1,
+        head_sha: "previous_sha".into(),
+        replies: None,
+        verdict: Some(verdict.into()),
+        summary: Some("summary".into()),
+        findings: json!([{
+            "id": "1.1", "severity": "p1", "category": "correctness", "title": "title", "explanation": "explanation",
+            "path": "path", "line": 1, "suggested_fix": "fix",
+        }]),
+        resolved: json!([]),
+        created_at: DateTime::UNIX_EPOCH,
+        finished_at: None,
+        paused_seconds: 0,
+        paused_since: None,
+    };
+    let carried = CarriedOver {
+        reviewer: Uuid::nil(),
+        sha: "sha".into(),
+        head: "passed".into(),
+    };
+    let mut texts = vec![INSTRUCTIONS.to_owned()];
+    for subject in [
+        subject(true, false),
+        subject(false, false),
+        subject(false, true),
+    ] {
+        texts.push(first_round_prompt(&subject));
+        texts.push(carried_over_prompt(&subject, &carried));
+        texts.push(replacement_prompt(
+            &subject,
+            &previous("changes"),
+            Some("moved"),
+        ));
+        for (verdict, replies, moved) in [
+            ("changes", None, None),
+            ("changes", Some("replies"), Some("moved")),
+            ("pass", None, None),
+        ] {
+            texts.push(next_round_prompt(
+                &subject,
+                2,
+                &previous(verdict),
+                replies,
+                moved,
+            ));
+        }
+    }
+    texts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

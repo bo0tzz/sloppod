@@ -584,7 +584,13 @@ pub async fn agent_context(
         .into_iter()
         .map(|(id, ..)| id)
         .collect();
-    let telemetry = crate::telemetry::context(&state.config.otlp, session, &work_items, &endpoints);
+    let telemetry = crate::telemetry::context(
+        &state.config.otlp,
+        session,
+        &work_items,
+        &state.texts,
+        &endpoints,
+    );
     let namespace = crate::capabilities::grant_with(&context, &crate::capabilities::Part::Memory)
         .and_then(|g| g.param("namespace"))
         .map(str::to_owned);
