@@ -289,7 +289,7 @@ type QuotaWindow = {
 };
 ```
 
-**History** ([#543](https://github.com/bo0tzz/sloppod/issues/543)): every report is also kept in the credential's history, as it came (only the windows it covers, as they were then), as runs of reports that said the same thing (whether it's refused, its reset, and every window's utilization, reset and status): a report that repeats the one before it only moves its run's `last_observed_at`. Each run has the sessions in a turn on the credential when its first report came, taken as the report arrives: the session that sent it, and those whose requests the credential was last attached to. Which account a session was last attached to is kept in memory, so after a runtime restart only the reporting session is known until the others make requests again. Reports can arrive out of order: one from inside a run splits it around itself (the run's first part then ends at its start, since the reports in between aren't kept), and one that says what the run after it says starts that run earlier. Runs are kept for 30 days after their last report. It's there to measure how fast sessions fill a window, and how many run at once. `since` (RFC 3339) leaves out runs that ended before it; without it, all are returned, oldest first. `404` for a credential that isn't the user's.
+**History** ([#543](https://github.com/bo0tzz/sloppod/issues/543)): every report is also kept in the credential's history, as it came (only the windows it covers, as they were then), with the sessions in a turn on the credential when it came, taken as it arrives: the session that sent it, and those whose requests the credential was last attached to. Which account a session was last attached to is kept in memory, so after a runtime restart only the reporting session is known until the others make requests again. A report that says the same as the one observed before it (whether it's refused, its reset, and every window's utilization, reset and status) is left out of what's returned, whatever sessions are running, and dropped from the database by the hourly purge once it's 10 minutes old: reports can arrive out of order, and a late one that changed something in between needs the repeat still there. Reports are kept for 30 days. It's there to measure how fast sessions fill a window, and how many run at once. `since` (RFC 3339) leaves out older reports; without it, all are returned, oldest first. `404` for a credential that isn't the user's.
 
 ```
 GET /api/v1/quotas/{credential_id}/history?since=<time> -> QuotaReport[]
@@ -297,12 +297,11 @@ GET /api/v1/quotas/{credential_id}/history?since=<time> -> QuotaReport[]
 
 ```ts
 type QuotaReport = {
-  observed_at: string;      // when the first report of the run came
-  last_observed_at: string; // when the last did
+  observed_at: string;
   limited: boolean;
   resets_at: string | null;
-  windows: QuotaWindow[];   // as reported: a window whose reset has passed since still shows what it said then
-  sessions: string[];       // ids of the sessions in a turn on the credential when the first came
+  windows: QuotaWindow[];  // as reported: a window whose reset has passed since still shows what it said then
+  sessions: string[];      // ids of the sessions in a turn on the credential when it came
 };
 ```
 

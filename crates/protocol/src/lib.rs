@@ -436,18 +436,14 @@ pub mod api {
         pub status: QuotaStatus,
     }
 
-    /// A run of usage reports in a credential's history that said the same (#543): its windows as reported, not as
-    /// they read now.
+    /// A usage report in a credential's history (#543): its windows as reported, not as they read now.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct QuotaReport {
-        /// When the first of the run came.
         pub observed_at: String,
-        /// When the last of the run came.
-        pub last_observed_at: String,
         pub limited: bool,
         pub resets_at: Option<String>,
         pub windows: Vec<QuotaWindow>,
-        /// The sessions in a turn on the credential when the first of the run came.
+        /// The sessions in a turn on the credential when it came.
         pub sessions: Vec<Uuid>,
     }
 

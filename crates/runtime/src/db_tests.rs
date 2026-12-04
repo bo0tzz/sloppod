@@ -1285,104 +1285,10 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_a_month(
-    db: PgPool,
-) {
-    use crate::quota::{self, Observation, Window};
+fn five_hour_report(observed_at: DateTime<Utc>, utilization: f64) -> crate::quota::Observation {
+    use crate::quota::{Observation, Window};
     use sloppod_protocol::api::QuotaStatus;
-    let claude = credential(&db, "dev", "claude").await;
-    let resets_at = Utc::now() + Duration::hours(3);
-    let report = |observed_at, utilization: f64| Observation {
-        observed_at,
-        limited: false,
-        resets_at: None,
-        windows: [(
-            "five_hour".to_owned(),
-            Window {
-                utilization: Some(utilization),
-                resets_at: Some(resets_at),
-                status: QuotaStatus::Allowed,
-            },
-        )]
-        .into(),
-    };
-    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
-    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
-    let old = now - Duration::days(31);
-    quota::store(&db, claude, &report(old, 0.1), &[])
-        .await
-        .unwrap();
-    quota::store(
-        &db,
-        claude,
-        &report(now - Duration::minutes(10), 0.2),
-        &[one],
-    )
-    .await
-    .unwrap();
-    // The same again, with another session in a turn: nothing changed, so it only moves the run's end.
-    quota::store(
-        &db,
-        claude,
-        &report(now - Duration::minutes(5), 0.2),
-        &[one, two],
-    )
-    .await
-    .unwrap();
-    quota::store(&db, claude, &report(now, 0.3), &[one, two])
-        .await
-        .unwrap();
-
-    let all = quota::history(&db, "dev", claude, DateTime::UNIX_EPOCH)
-        .await
-        .unwrap()
-        .unwrap();
-    let kept: Vec<_> = all
-        .iter()
-        .map(|r| (r.windows[0].utilization, r.sessions.clone()))
-        .collect();
-    assert_eq!(
-        kept,
-        [
-            (Some(0.1), vec![]),
-            (Some(0.2), vec![one]),
-            (Some(0.3), vec![one, two]),
-        ]
-    );
-    assert_eq!(
-        (
-            all[1].observed_at.parse::<DateTime<Utc>>().unwrap(),
-            all[1].last_observed_at.parse::<DateTime<Utc>>().unwrap()
-        ),
-        (now - Duration::minutes(10), now - Duration::minutes(5))
-    );
-    let recent = quota::history(&db, "dev", claude, now - Duration::minutes(10))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recent.len(), 2);
-    // Only its owner reads it.
-    assert_eq!(
-        quota::history(&db, "someone", claude, DateTime::UNIX_EPOCH)
-            .await
-            .unwrap(),
-        None
-    );
-
-    assert_eq!(quota::purge_history(&db, now).await.unwrap(), 1);
-    let left = quota::history(&db, "dev", claude, DateTime::UNIX_EPOCH)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(left, recent);
-}
-
-#[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_report_that_arrives_late_keeps_the_history_in_the_order_they_came(db: PgPool) {
-    use crate::quota::{self, Observation, Window};
-    use sloppod_protocol::api::QuotaStatus;
-    let report = |observed_at, utilization: f64| Observation {
+    Observation {
         observed_at,
         limited: false,
         resets_at: None,
@@ -1395,47 +1301,125 @@ async fn a_report_that_arrives_late_keeps_the_history_in_the_order_they_came(db:
             },
         )]
         .into(),
-    };
-    let t = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
-    let (t1, t2, t3) = (t, t + Duration::minutes(1), t + Duration::minutes(2));
-    let runs = |db: PgPool, credential| async move {
-        quota::history(&db, "dev", credential, DateTime::UNIX_EPOCH)
-            .await
-            .unwrap()
-            .unwrap()
-            .into_iter()
-            .map(|r| {
-                (
-                    r.windows[0].utilization.unwrap(),
-                    r.observed_at.parse::<DateTime<Utc>>().unwrap(),
-                    r.last_observed_at.parse::<DateTime<Utc>>().unwrap(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
+    }
+}
 
-    // A, A, then the B from between them: the run of A is split around it.
-    let split = credential(&db, "dev", "claude").await;
-    for (at, utilization) in [(t1, 0.1), (t3, 0.1), (t2, 0.2)] {
-        quota::store(&db, split, &report(at, utilization), &[])
+/// A credential's history as (utilization, observed_at, sessions).
+async fn usage_history(
+    db: &PgPool,
+    credential: Uuid,
+    since: DateTime<Utc>,
+) -> Vec<(f64, DateTime<Utc>, Vec<Uuid>)> {
+    crate::quota::history(db, "dev", credential, since)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.windows[0].utilization.unwrap(),
+                r.observed_at.parse().unwrap(),
+                r.sessions,
+            )
+        })
+        .collect()
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_credential_s_reports_are_kept_unless_they_repeat_and_forgotten_after_a_month(
+    db: PgPool,
+) {
+    use crate::quota;
+    let claude = credential(&db, "dev", "claude").await;
+    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+    let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+    let (old, earlier, repeat) = (
+        now - Duration::days(31),
+        now - Duration::minutes(20),
+        now - Duration::minutes(15),
+    );
+    for (at, utilization, sessions) in [
+        (old, 0.1, vec![]),
+        (earlier, 0.2, vec![one]),
+        // The same again, with another session in a turn: nothing changed.
+        (repeat, 0.2, vec![one, two]),
+        (now, 0.3, vec![one, two]),
+    ] {
+        quota::store(&db, claude, &five_hour_report(at, utilization), &sessions)
             .await
             .unwrap();
     }
+    let changes = [
+        (0.1, old, vec![]),
+        (0.2, earlier, vec![one]),
+        (0.3, now, vec![one, two]),
+    ];
     assert_eq!(
-        runs(db.clone(), split).await,
-        [(0.1, t1, t1), (0.2, t2, t2), (0.1, t3, t3)]
+        usage_history(&db, claude, DateTime::UNIX_EPOCH).await,
+        changes
+    );
+    assert_eq!(usage_history(&db, claude, earlier).await, changes[1..]);
+    // Only its owner reads it.
+    assert_eq!(
+        quota::history(&db, "someone", claude, DateTime::UNIX_EPOCH)
+            .await
+            .unwrap(),
+        None
     );
 
-    // A, B, then the B from between them: the run of B starts earlier.
-    let earlier = credential(&db, "dev", "chatgpt").await;
-    for (at, utilization) in [(t1, 0.1), (t3, 0.2), (t2, 0.2)] {
-        quota::store(&db, earlier, &report(at, utilization), &[])
+    // The month-old report goes, and so does the repeat, settled by now.
+    assert_eq!(quota::purge_history(&db, now).await.unwrap(), 2);
+    let (kept,): (i64,) =
+        sqlx::query_as("select count(*) from quota_history where credential_id = $1")
+            .bind(claude)
+            .fetch_one(&db)
             .await
             .unwrap();
-    }
+    assert_eq!(kept, 2);
     assert_eq!(
-        runs(db.clone(), earlier).await,
-        [(0.1, t1, t1), (0.2, t2, t3)]
+        usage_history(&db, claude, DateTime::UNIX_EPOCH).await,
+        changes[1..]
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn reports_that_arrive_late_keep_the_history_in_the_order_they_were_observed(db: PgPool) {
+    use crate::quota;
+    let claude = credential(&db, "dev", "claude").await;
+    let t = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0) - Duration::hours(1);
+    let at = |minutes| t + Duration::minutes(minutes);
+    let sessions: Vec<Uuid> = (0..5).map(|_| Uuid::now_v7()).collect();
+    // A at 1, 3 and 5 arrive first, then the B from 2 and the B from 4, each with the sessions running as it came.
+    for (minute, utilization, i) in [
+        (1, 0.1, 0),
+        (3, 0.1, 2),
+        (5, 0.1, 4),
+        (2, 0.2, 1),
+        (4, 0.2, 3),
+    ] {
+        quota::store(
+            &db,
+            claude,
+            &five_hour_report(at(minute), utilization),
+            &[sessions[i]],
+        )
+        .await
+        .unwrap();
+    }
+    let expected: Vec<_> = [(1, 0.1), (2, 0.2), (3, 0.1), (4, 0.2), (5, 0.1)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (minute, utilization))| (utilization, at(minute), vec![sessions[i]]))
+        .collect();
+    assert_eq!(
+        usage_history(&db, claude, DateTime::UNIX_EPOCH).await,
+        expected
+    );
+    // Nothing in it repeats, so settling it drops nothing.
+    assert_eq!(quota::purge_history(&db, Utc::now()).await.unwrap(), 0);
+    assert_eq!(
+        usage_history(&db, claude, DateTime::UNIX_EPOCH).await,
+        expected
     );
 }
 
