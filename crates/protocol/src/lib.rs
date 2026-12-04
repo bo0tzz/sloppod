@@ -229,6 +229,10 @@ pub mod api {
         /// Whether the user keeps the volume of a stopped session, which is otherwise removed a week after it stopped.
         #[serde(default)]
         pub volume_kept: bool,
+        /// Whether the session is from before its repositories were tracked and its history is closed to other sessions
+        /// until the owner verifies it (`POST /sessions/{id}/history/verify`, #506).
+        #[serde(default)]
+        pub history_unverified: bool,
         /// What waits on the user in the session, so a list of sessions can say which need them (#368).
         #[serde(default)]
         pub waiting: Waiting,

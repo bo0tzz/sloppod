@@ -907,7 +907,11 @@ async fn verify_history(
             "its history isn't waiting to be verified".into(),
         ));
     }
-    Ok(StatusCode::NO_CONTENT)
+    state.hub.broadcast_session(id).await;
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
 }
 
 /// Brings a deleted session back, parked; waking it is a separate step.

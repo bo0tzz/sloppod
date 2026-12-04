@@ -503,6 +503,32 @@ test('a message taken back is not sent again when the connection drops before th
   await expect(userMessages(page).filter({ hasText: 'Take me back' })).toHaveCount(0);
 });
 
+test("a session from before repositories were tracked can be opened to the user's other sessions", async ({ page }) => {
+  const id = await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  // A new session has nothing to verify.
+  await expect(page.getByRole('menuitem', { name: 'Let other sessions read this one' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  await page.request.post(`/_mock/unverify-history?session=${id}`);
+  await page.reload();
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Let other sessions read this one' }).click();
+  // It says what's being agreed to, and declining changes nothing.
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('search and read its history, including anything pasted or read in it');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Let other sessions read this one' })).toBeVisible();
+  await page.getByRole('menuitem', { name: 'Let other sessions read this one' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Let them read it' }).click();
+
+  // Once done, the item is gone.
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Let other sessions read this one' })).toHaveCount(0);
+});
+
 test('a queued message with more than text can be removed but not edited', async ({ page }) => {
   const sessionId = await createSession(page, 'Edit my queue in sloppod');
   await expect(permissionCard(page)).toBeVisible();

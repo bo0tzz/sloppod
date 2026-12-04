@@ -60,6 +60,9 @@ pub struct SessionRow {
     pub disk_seen_at: Option<DateTime<Utc>>,
     /// Whether the user keeps a stopped session's volume rather than have it removed a while after it stopped.
     pub volume_kept: bool,
+    /// Whether it existed before its repositories were tracked and its owner hasn't verified its history, which is closed to
+    /// other sessions until they do (#506).
+    pub history_unverified: bool,
     /// The session whose workspace volume this session's started as a copy of (#478), until the copy has been taken
     /// over; null for a workspace of its own.
     pub workspace_copied_from: Option<Uuid>,
@@ -99,6 +102,7 @@ impl SessionRow {
             disk_size: None,
             disk_seen_at: None,
             volume_kept: false,
+            history_unverified: false,
             workspace_copied_from: None,
             workspace_copy_stage: None,
         }
@@ -190,6 +194,7 @@ impl SessionRow {
                 _ => None,
             },
             volume_kept: self.volume_kept,
+            history_unverified: self.history_unverified,
             read_seq: None,
         }
     }
@@ -216,7 +221,8 @@ const SESSION_COLUMNS: &str = "id, owner, title, phase, agent, kind, review, age
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
-     '[]'::jsonb) as grants";
+     '[]'::jsonb) as grants, \
+     exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified";
 
 pub struct NewSessionRow<'a> {
     pub id: Uuid,

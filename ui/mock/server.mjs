@@ -2149,6 +2149,12 @@ async function handleApi(req, res, url) {
       if (Date.now() < slowSessionsUntil) await sleep(slowSessionsUntil - Date.now());
       return json(res, 200, session.data);
     }
+    if (parts.length === 4 && parts[2] === 'history' && parts[3] === 'verify' && method === 'POST') {
+      if (!session.data.history_unverified) return json(res, 409, { error: "its history isn't waiting to be verified" });
+      session.data.history_unverified = false;
+      session.broadcast();
+      return json(res, 200, session.data);
+    }
     if (parts.length === 3 && parts[2] === 'volume' && method === 'PUT') {
       const body = await readBody(req);
       session.data.volume_kept = body.kept === true;
@@ -2903,6 +2909,14 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/drop-next-prompt' && req.method === 'POST') {
       dropNextPrompt = url.searchParams.get('when') === 'after' ? 'after' : 'before';
       return json(res, 200, { dropNextPrompt });
+    }
+    if (url.pathname === '/_mock/unverify-history' && req.method === 'POST') {
+      // A session from before its repositories were tracked (#506).
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'no such session' });
+      session.data.history_unverified = true;
+      session.broadcast();
+      return json(res, 200, {});
     }
     if (url.pathname === '/_mock/queue-image' && req.method === 'POST') {
       // A message with an image waiting behind the running turn, as another client could send.

@@ -21,7 +21,7 @@ POST   /api/v1/sessions/{id}/restore -> Session    brings a deleted session back
 POST   /api/v1/sessions/{id}/park   -> Session     ends its pod and keeps its volume, transcript, branch, grants and keys; 409 during a turn
 POST   /api/v1/sessions/{id}/wake   -> Session     brings a parked session back (no-op otherwise); a message sent to it does too
 POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string}; grants write access to another repository and tells the agent (no-op if it has it); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below)
-POST   /api/v1/sessions/{id}/history/verify -> 204; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
+POST   /api/v1/sessions/{id}/history/verify -> Session; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
 POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), or one of the user's own capabilities by name (below); 409 if the session has it
 PATCH  /api/v1/sessions/{id}/grants/{grant} -> Session  body: {expires_at?: string | null, narrow?: true, credentials?: string[]}; changes when it runs out (null: never), narrows it (a repository it can push to becomes read only), or, for a `model` or `codex` grant, sets the accounts it acts with, in order (below)
 DELETE /api/v1/sessions/{id}/grants/{grant} -> Session  revokes it
@@ -155,6 +155,7 @@ type Session = {
   unschedulable?: string; // why the cluster can't place the session's pod, once it has been unschedulable for 20 s (#454): "waiting for room (insufficient memory)" when it's short of resources, otherwise the scheduler's own message (a taint, a volume that can't attach, a quota). Absent while a pod is merely being placed. Kept live and pushed as `_sloppod/session` when it changes
   disk?: { used: number; size: number; seen_at: string }; // its workspace volume's use and size in bytes, as its supervisor last said (every 5 minutes), and when; kept while it's parked (#455)
   volume_kept: boolean; // whether the user keeps the volume of a stopped session, otherwise removed a week after it stopped
+  history_unverified: boolean; // a session from before migration 0048 whose history is closed to other sessions until the owner verifies it with `POST /sessions/{id}/history/verify` (#506); the web UI offers it in the session menu
 };
 
 // What the session may do (ADR 2). Capabilities so far: "model", "github" (read: public data, plus the "repo"

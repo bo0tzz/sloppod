@@ -29,6 +29,8 @@ export type Session = {
   disk?: { used: number; size: number; seen_at: string };
   /** Whether the user keeps a stopped session's volume, otherwise removed a week after it stopped. */
   volume_kept?: boolean;
+  /** From before repositories were tracked, so other sessions can't read its history until the user verifies it (#506). */
+  history_unverified?: boolean;
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
   /** The session that spawned it, for a sub-session. */
@@ -486,6 +488,8 @@ export const api = {
   parkSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/park`, {}),
   /** Every session volume the cluster holds that the user should see (#455): their sessions', and unknown ones. */
   getStorage: () => call<Storage>('GET', '/storage'),
+  /** The user's word that a session's history may be read by their other sessions on the same repositories (#506). */
+  verifyHistory: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/history/verify`, {}),
   setVolumeKept: (id: string, kept: boolean) =>
     call<Session>('PUT', `/sessions/${encodeURIComponent(id)}/volume`, { kept }),
   wakeSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/wake`, {}),
