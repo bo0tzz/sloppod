@@ -962,21 +962,35 @@ pub async fn append_event(
     id: Uuid,
     payload: &Value,
 ) -> sqlx::Result<(i64, DateTime<Utc>)> {
+    // The event and its search index are stored together, so a stop between them can't leave the event unindexed.
+    let mut tx = db.begin().await?;
     let (seq, at): (i64, DateTime<Utc>) = sqlx::query_as(
         "insert into session_events (session_id, payload) values ($1, $2) returning seq, created_at",
     )
     .bind(id)
     .bind(payload)
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query("update sessions set updated_at = now(), active_at = now() where id = $1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
-    // What's searched is derived from the log: a failure to index it costs a search hit, not the event.
-    if let Err(e) = crate::history::index(db, id, seq, payload).await {
-        tracing::warn!(session = %id, seq, error = %e, "indexing an event for search");
+    // What's searched is derived from the log: an index that fails costs the event a place in search, not the event
+    // its place in the log. The failure is kept to be tried again (`history::reconcile`).
+    let mut indexing = sqlx::Acquire::begin(&mut *tx).await?;
+    match crate::history::index(&mut indexing, id, seq, payload).await {
+        Ok(()) => indexing.commit().await?,
+        Err(e) => {
+            tracing::warn!(session = %id, seq, error = %e, "indexing an event for search; it will be tried again");
+            indexing.rollback().await?;
+            sqlx::query("insert into session_text_gaps (session_id, seq) values ($1, $2) on conflict do nothing")
+                .bind(id)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
+    tx.commit().await?;
     Ok((seq, at))
 }
 

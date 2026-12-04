@@ -273,7 +273,12 @@ async fn open_row(
 /// separate events, so a chunk joins the row of the event before it when that was a chunk of the same message: a
 /// search then finds phrases that span chunks, and a hit's `seq` is where the message starts. The rows are built as the
 /// log is written, rather than generated from it, because the log has no one row per message to generate from.
-pub async fn index(db: &PgPool, session: Uuid, seq: i64, payload: &Value) -> sqlx::Result<()> {
+pub async fn index(
+    db: &mut sqlx::PgConnection,
+    session: Uuid,
+    seq: i64,
+    payload: &Value,
+) -> sqlx::Result<()> {
     let Some(piece) = piece(payload) else {
         return Ok(());
     };
@@ -283,10 +288,10 @@ pub async fn index(db: &PgPool, session: Uuid, seq: i64, payload: &Value) -> sql
         )
         .bind(session)
         .bind(seq)
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await?;
         if let Some(previous) = previous
-            && let Some((first, open)) = open_row(db, session, previous).await?
+            && let Some((first, open)) = open_row(&mut *db, session, previous).await?
             && joins(&open, &piece)
         {
             sqlx::query(
@@ -296,7 +301,7 @@ pub async fn index(db: &PgPool, session: Uuid, seq: i64, payload: &Value) -> sql
             .bind(first)
             .bind(format!("{}{}", piece.separator(), piece.text))
             .bind(seq)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
             return Ok(());
         }
@@ -516,6 +521,7 @@ pub async fn backfill(db: PgPool) {
         }
     };
     if sessions.is_empty() {
+        reconcile_logged(&db).await;
         return;
     }
     tracing::info!(
@@ -544,19 +550,108 @@ pub async fn backfill(db: PgPool) {
         seconds = started.elapsed().as_secs(),
         "indexed the histories of earlier sessions for search"
     );
+    reconcile_logged(&db).await;
 }
 
-/// How many of these sessions' histories aren't fully indexed yet.
+/// How many of these sessions' histories aren't fully indexed yet: the backfill hasn't got to the end of them, or an
+/// event of theirs is waiting to be indexed again.
 async fn unindexed(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<i64> {
     if !REGISTERED.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(ids.len() as i64);
     }
     sqlx::query_scalar(
-        "select count(*) from session_text_backfill where session_id = any($1) and done_to < upto",
+        "select count(*) from (select session_id from session_text_backfill where session_id = any($1) and done_to < upto \
+         union select session_id from session_text_gaps where session_id = any($1)) behind",
     )
     .bind(ids)
     .fetch_one(db)
     .await
+}
+
+/// Indexes what the index is missing after the backfill: events whose indexing failed when they were stored
+/// (`session_text_gaps`), and the events after the last that a session's rows reach, which a runtime that stopped
+/// between storing and indexing them, or an older one that doesn't index, left out. Safe to run again.
+pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
+    let mut indexed = 0;
+    let gaps: Vec<(Uuid, i64)> =
+        sqlx::query_as("select session_id, seq from session_text_gaps order by session_id, seq")
+            .fetch_all(db)
+            .await?;
+    for (session, seq) in gaps {
+        let mut tx = db.begin().await?;
+        let payload: Option<Value> = sqlx::query_scalar(
+            "select payload from session_events where session_id = $1 and seq = $2",
+        )
+        .bind(session)
+        .bind(seq)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let covered: bool = sqlx::query_scalar(
+            "select exists(select 1 from session_text where session_id = $1 and seq <= $2 and last_seq >= $2)",
+        )
+        .bind(session)
+        .bind(seq)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(payload) = payload
+            && !covered
+        {
+            index(&mut tx, session, seq, &payload).await?;
+            indexed += 1;
+        }
+        sqlx::query("delete from session_text_gaps where session_id = $1 and seq = $2")
+            .bind(session)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    // Sessions whose rows stop short of their last event, whose backfill (if any) is done.
+    let behind: Vec<(Uuid, i64)> = sqlx::query_as(
+        "select t.session_id, max(t.last_seq) from session_text t \
+         left join session_text_backfill b on b.session_id = t.session_id \
+         where b.session_id is null or b.done_to >= b.upto \
+         group by t.session_id \
+         having max(t.last_seq) < (select max(e.seq) from session_events e where e.session_id = t.session_id)",
+    )
+    .fetch_all(db)
+    .await?;
+    for (session, mut after) in behind {
+        loop {
+            let mut tx = db.begin().await?;
+            let events = sqlx::query(
+                "select seq, payload from session_events where session_id = $1 and seq > $2 order by seq limit $3",
+            )
+            .bind(session)
+            .bind(after)
+            .bind(BACKFILL_BATCH)
+            .fetch_all(&mut *tx)
+            .await?;
+            for event in &events {
+                index(&mut tx, session, event.get(0), &event.get::<Value, _>(1)).await?;
+                indexed += 1;
+                after = event.get(0);
+            }
+            tx.commit().await?;
+            if (events.len() as i64) < BACKFILL_BATCH {
+                break;
+            }
+        }
+    }
+    Ok(indexed)
+}
+
+async fn reconcile_logged(db: &PgPool) {
+    match reconcile(db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            events = n,
+            "indexed events that had been left out of the search index"
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, "indexing events that had been left out of the search index")
+        }
+    }
 }
 
 // ---- Rendering ---------------------------------------------------------------------------------------------------
@@ -2058,6 +2153,84 @@ mod db_tests {
         assert_eq!(bodies(live.id).await, ["indexed live"]);
     }
 
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn events_left_out_of_the_index_are_found_again_after_a_restart(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        say(&db, &me, "agent", "first indexed").await;
+        register(&db).await.unwrap();
+        // Stored, then the runtime stopped before indexing it, after an event that was indexed.
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "usage_update"}))
+            .await
+            .unwrap();
+        sqlx::query("insert into session_events (session_id, payload) values ($1, $2)")
+            .bind(me.id)
+            .bind(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "stranded words"}}))
+            .execute(&db)
+            .await
+            .unwrap();
+        let search = |q: &'static str| {
+            let (db, me) = (db.clone(), me.clone());
+            async move { ask(&db, &me, SEARCH, json!({"query": q})).await.unwrap() }
+        };
+        assert!(search("stranded").await.starts_with("No matches"));
+        // The next start's pass finds it, once.
+        backfill(db.clone()).await;
+        assert!(search("stranded").await.contains("**stranded** words"));
+        backfill(db.clone()).await;
+        let rows: i64 =
+            sqlx::query_scalar("select count(*) from session_text where body like '%stranded%'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn an_event_whose_indexing_failed_is_kept_to_be_indexed_again(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        say(&db, &me, "agent", "fine").await;
+        register(&db).await.unwrap();
+        // The index is unreachable for a moment: the event is stored all the same, and noted.
+        sqlx::query("alter table session_text rename to session_text_away")
+            .execute(&db)
+            .await
+            .unwrap();
+        let seq = say(&db, &me, "user", "gap words").await;
+        sqlx::query("alter table session_text_away rename to session_text")
+            .execute(&db)
+            .await
+            .unwrap();
+        let gaps: Vec<i64> =
+            sqlx::query_scalar("select seq from session_text_gaps where session_id = $1")
+                .bind(me.id)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(gaps, [seq]);
+        let behind = ask(&db, &me, SEARCH, json!({"query": "gap"}))
+            .await
+            .unwrap();
+        assert!(
+            behind.contains("1 of the 1 sessions searched aren't indexed yet"),
+            "{behind}"
+        );
+        assert!(
+            ask(&db, &me, READ, json!({}))
+                .await
+                .unwrap()
+                .contains("gap words")
+        );
+
+        assert_eq!(reconcile(&db).await.unwrap(), 1);
+        let found = ask(&db, &me, SEARCH, json!({"query": "gap"}))
+            .await
+            .unwrap();
+        assert!(
+            found.contains("**gap** words") && !found.contains("indexed yet"),
+            "{found}"
+        );
+        assert_eq!(reconcile(&db).await.unwrap(), 0);
+    }
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_search_says_when_sessions_are_not_indexed_yet(db: PgPool) {
         let me = make(&db, "alice", "me", None, vec![]).await;

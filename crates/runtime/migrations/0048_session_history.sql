@@ -66,6 +66,14 @@ create table session_text_backfill (
     done_to bigint not null default 0
 );
 
+
+-- Events whose indexing failed when they were stored, to be tried again by the runtime (`history::reconcile`).
+create table session_text_gaps (
+    session_id uuid not null references sessions on delete cascade,
+    seq bigint not null,
+    primary key (session_id, seq)
+);
+
 -- Sessions that existed before this migration may have held repositories whose grants were revoked or ran out before
 -- `session_repos` existed, and their histories still hold what was read there. That can't be reconstructed, so such a
 -- history is closed to other sessions until its owner verifies its boundary (`POST /sessions/{id}/history/verify`);
