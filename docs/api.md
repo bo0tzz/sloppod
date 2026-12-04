@@ -114,8 +114,8 @@ type NewSession = {
 
 // One grant of a starting set (ADR 2, ADR 29). "model" and "docs" always come, and "github" with a repository.
 type StartingGrant = {
-  capability: string;    // one of the built-ins offered (github, packages, codex with a ChatGPT login), "repo", or one of the user's own capabilities by name
-  params?: { repo?: string }; // for "repo": which repository
+  capability: string;    // one of the built-ins offered (github, packages, codex with a ChatGPT login), "repo", "work", or one of the user's own capabilities by name
+  params?: { repo?: string; graph?: string; level?: "read" | "track" | "plan" }; // for "repo": which repository; for "work": which of the user's work graphs, by id, and the level ("track" if absent)
   credential?: string;   // for "repo" only: one of the user's github-user tokens that reaches it, to act as them there; else the GitHub App, which must reach it
 };
 

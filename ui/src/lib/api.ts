@@ -110,7 +110,8 @@ export type NewSession = {
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
   capability: string;
-  params?: { repo?: string };
+  /** For `repo`, which repository; for `work`, which of the user's graphs, by id, and at which level (`track` if not given). */
+  params?: { repo?: string; graph?: string; level?: 'read' | 'track' | 'plan' };
   /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
   credential?: string;
 };

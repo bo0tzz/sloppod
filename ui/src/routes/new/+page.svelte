@@ -4,7 +4,7 @@
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet } from '#lib/api.ts';
+  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph } from '#lib/api.ts';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import Composer from '#lib/components/Composer.svelte';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
@@ -37,8 +37,12 @@
   let own = $state<OwnCapability[]>([]);
   let ownChosen = $state<string[]>([]);
   let tokens = $state<TokenChoice[]>([]);
+  /** The user's work graphs, and those the session starts with a grant of. With only one, a session plans in it unless
+   * the user leaves it out, so a fresh session can pick up from the work graph (#510). */
+  let graphs = $state<WorkGraph[]>([]);
+  let graphsChosen = $state<string[]>([]);
   let nextRow = 0;
-  const touched = { title: false, repos: false, capabilities: false };
+  const touched = { title: false, repos: false, capabilities: false, graphs: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
   /** Advances with every change to the draft, so an answer to an earlier one is dropped, debounce or not. */
   let generation = 0;
@@ -110,6 +114,13 @@
           })),
       () => {},
     );
+    api.listWorkGraphs().then(
+      (list) => {
+        graphs = list;
+        if (list.length === 1) graphsChosen = [list[0].id];
+      },
+      () => {},
+    );
     // Once with the empty draft, which also warms the runtime up for the first real one.
     void suggest('');
     return () => clearTimeout(timer);
@@ -135,12 +146,17 @@
   const toggleOwn = (name: string, on: boolean) =>
     (ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name));
 
+  function toggleGraph(id: string, on: boolean) {
+    touched.graphs = true;
+    graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id);
+  }
+
   function changeRow(id: number, change: Partial<RepoRow>) {
     touched.repos = true;
     rows = rows.map((row) => (row.id === id ? { ...row, ...change } : row));
   }
 
-  /** The grants a starting set comes to: its repositories, then the built-ins and own capabilities chosen. */
+  /** The grants a starting set comes to: its repositories, then the built-ins, own capabilities and work graphs chosen. */
   function startingGrants(repoRows: RepoRow[], builtIns: string[]): StartingGrant[] {
     return [
       ...repoRows
@@ -152,6 +168,7 @@
         })),
       ...builtIns.map((capability) => ({ capability })),
       ...ownChosen.map((capability) => ({ capability })),
+      ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: 'plan' } })),
     ];
   }
 
@@ -177,8 +194,9 @@
         ]);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
-      // suggestion, no grants are sent and the runtime derives the starting set as it always did.
-      const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0;
+      // suggestion, no grants are sent and the runtime derives the starting set as it always did: without a work graph,
+      // unless the user chose one, since grants are what carry it.
+      const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || touched.graphs;
       const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
@@ -226,6 +244,8 @@
             {offered}
             {own}
             {ownChosen}
+            {graphs}
+            {graphsChosen}
             {tokens}
             {repos}
             {pending}
@@ -246,6 +266,7 @@
             onIdentity={(id, credential) => changeRow(id, { credential, repo: '' })}
             onCapability={toggle}
             onOwn={toggleOwn}
+            onGraph={toggleGraph}
           />
         </div>
       {/if}

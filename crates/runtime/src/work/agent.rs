@@ -62,18 +62,27 @@ pub fn granted(session: &SessionContext) -> Vec<(Uuid, Level)> {
 
 /// A grant of one of the owner's graphs at `level`, for `POST /sessions/{id}/grants`.
 pub async fn grant(db: &PgPool, owner: &str, params: &Value) -> std::result::Result<Grant, String> {
-    let graph: Uuid = params["graph"]
+    let graph = super::graph(db, owner, graph_param(params)?)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("that isn't one of your work graphs")?;
+    grant_of(&graph, params)
+}
+
+/// The graph a work grant's `params` name.
+pub fn graph_param(params: &Value) -> std::result::Result<Uuid, String> {
+    params["graph"]
         .as_str()
         .and_then(|g| g.parse().ok())
-        .ok_or("a work grant names its `graph` by id")?;
+        .ok_or_else(|| "a work grant names its `graph` by id".into())
+}
+
+/// A grant of `graph`, one of the owner's, at the level `params` ask for, `track` by default.
+pub fn grant_of(graph: &super::WorkGraph, params: &Value) -> std::result::Result<Grant, String> {
     let level = match params["level"].as_str() {
         None => Level::Track,
         Some(level) => Level::parse(level).ok_or("`level` is read, track or plan")?,
     };
-    let graph = super::graph(db, owner, graph)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("that isn't one of your work graphs")?;
     Ok(Grant::new(
         capability::WORK,
         json!({"graph": graph.id, "name": graph.name, "level": level.as_str()}),

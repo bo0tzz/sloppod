@@ -418,6 +418,13 @@ function buildStartingGrants(wanted, id) {
       if (token) actAsToken(grant, token);
       grants.push(grant);
       repo ??= found;
+    } else if (name === 'work') {
+      const graph = workGraphs.find((g) => g.id === want.params?.graph);
+      if (!graph) return { error: "that isn't one of your work graphs" };
+      const level = want.params.level ?? 'track';
+      if (!['read', 'track', 'plan'].includes(level)) return { error: '`level` is read, track or plan' };
+      if (grants.some((g) => g.capability === 'work' && g.params.graph === graph.id)) return { error: `the work graph ${graph.name} is in the starting set twice` };
+      grants.push(newGrant('work', { graph: graph.id, name: graph.name, level }, workDescription(graph, level)));
     } else if (has(name)) {
       // Asked for twice: once is enough.
     } else if (startingCapabilities().includes(name)) {
@@ -425,7 +432,7 @@ function buildStartingGrants(wanted, id) {
     } else {
       const definition = definitions.find((d) => d.name === name);
       if (!definition) {
-        return { error: `a new session can start with ${startingCapabilities().join(', ')}, a repository, or one of your own capabilities, not ${name}` };
+        return { error: `a new session can start with ${startingCapabilities().join(', ')}, a repository, a work graph, or one of your own capabilities, not ${name}` };
       }
       grants.push(newGrant(name, { definition: definition.id, description: definition.description }, definition.description));
     }

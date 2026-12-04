@@ -2595,6 +2595,24 @@ test("the card starts a session with one of the user's own capabilities, and wit
   }
 });
 
+test('with one work graph, a new session plans in it unless it is left out', async ({ page }) => {
+  for (const keep of [true, false]) {
+    await openNewSession(page);
+    const card = page.getByTestId('starting-card');
+    const graph = card.getByTestId('starting-graph').getByRole('checkbox', { name: 'work: sloppod' });
+    await expect(graph).toBeChecked();
+    if (!keep) await graph.click();
+    await page.getByRole('textbox', { name: 'Prompt' }).fill(`Pick up the next item (${keep})`);
+    await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+    await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+    await page.getByRole('button', { name: 'Session actions' }).click();
+    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    const work = page.getByTestId('grants').getByTestId('grant-work');
+    if (keep) await expect(work).toContainText('propose plan changes');
+    else await expect(work).toHaveCount(0);
+  }
+});
+
 test('the card filters a repository row as you type', async ({ page }) => {
   await openNewSession(page);
   const card = page.getByTestId('starting-card');
@@ -4235,6 +4253,9 @@ test('grants a session one of the work graphs at a level', async ({ page }) => {
   await page.getByRole('button', { name: 'Session actions' }).click();
   await page.getByRole('menuitem', { name: 'Grants' }).click();
   const grants = page.getByTestId('grants');
+  // With the one graph there is, it started with it; revoked, it can be granted again at a level.
+  await grants.getByTestId('grant-work').getByRole('button', { name: 'Revoke' }).click();
+  await expect(grants.getByTestId('grant-work')).toHaveCount(0);
   const add = grants.getByTestId('add-grant');
   await add.getByRole('combobox', { name: 'Grant' }).click();
   await page.getByRole('option', { name: 'work' }).click();

@@ -12,6 +12,8 @@ use sloppod_protocol::api::StartingGrant;
 
 use crate::credentials::{CHATGPT, CredentialRow, token_reaches};
 use crate::definitions::Definition;
+use crate::work::WorkGraph;
+use crate::work::agent::{grant_of, graph_param};
 use crate::{AppState, api, proposals};
 
 /// The capabilities a new session gets unless the user leaves some out. Every session has model access and the
@@ -202,18 +204,20 @@ pub async fn from_grants(
     let app_repos = api::accessible_repos(state, owner).await;
     let tokens = state.credentials.github_users(owner).await?;
     let definitions = crate::definitions::list(&state.db, owner).await?;
+    let graphs = crate::work::list_graphs(&state.db, owner).await?;
     Ok(build(
         wanted,
         &offered,
         &app_repos,
         &tokens,
         &definitions,
+        &graphs,
         session,
     ))
 }
 
 /// [`from_grants`], given what the owner has: the built-ins offered them, the repositories their GitHub App reaches,
-/// their GitHub tokens and their own capabilities. Only a repository names a credential, and only one of the owner's
+/// their GitHub tokens, their own capabilities and their work graphs. Only a repository names a credential, and only one of the owner's
 /// tokens that reaches it; a person's credential is never in a starting set unless the owner chose it (ADR 29).
 fn build(
     wanted: &[StartingGrant],
@@ -221,6 +225,7 @@ fn build(
     app_repos: &[String],
     tokens: &[CredentialRow],
     definitions: &[Definition],
+    graphs: &[WorkGraph],
     session: Uuid,
 ) -> Result<(Vec<Grant>, Option<String>), String> {
     let mut grants: Vec<Grant> = crate::capabilities::always()
@@ -273,13 +278,29 @@ fn build(
                 grants.push(Grant::new(capability::REPO, params));
                 repo.get_or_insert(found);
             }
+            capability::WORK => {
+                let id = graph_param(&want.params)?;
+                let graph = graphs
+                    .iter()
+                    .find(|graph| graph.id == id)
+                    .ok_or("that isn't one of your work graphs")?;
+                if grants.iter().any(|g| {
+                    g.capability == capability::WORK && g.param("graph") == Some(&id.to_string())
+                }) {
+                    return Err(format!(
+                        "the work graph {} is in the starting set twice",
+                        graph.name
+                    ));
+                }
+                grants.push(grant_of(graph, &want.params)?);
+            }
             name if has(&grants, name) => {}
             name if offered.contains(&name) => grants.push(Grant::new(name, json!({}))),
             name => match definitions.iter().find(|d| d.name == name) {
                 Some(definition) => grants.push(crate::definitions::grant(definition)),
                 None => {
                     return Err(format!(
-                        "a new session can start with {}, a repository, or one of your own capabilities, not {name}",
+                        "a new session can start with {}, a repository, a work graph, or one of your own capabilities, not {name}",
                         offered.join(", ")
                     ));
                 }
@@ -389,7 +410,14 @@ mod tests {
             created_at: chrono::Utc::now(),
         };
         let defs = [logs];
-        let build = |wanted: &[StartingGrant]| build(wanted, DEFAULTS, &app, &tokens, &defs, id);
+        let plan = WorkGraph {
+            id: Uuid::from_u128(7),
+            name: "sloppod".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let graphs = [plan];
+        let build =
+            |wanted: &[StartingGrant]| build(wanted, DEFAULTS, &app, &tokens, &defs, &graphs, id);
         let names = |grants: &[Grant]| {
             grants
                 .iter()
@@ -434,6 +462,16 @@ mod tests {
         );
         assert_eq!(grants[3].param("credential"), None);
 
+        // One of the owner's work graphs, at the level asked for, or `track`.
+        let graph = Uuid::from_u128(7).to_string();
+        let (grants, _) =
+            build(&[want("work", json!({"graph": graph, "level": "plan"}), None)]).unwrap();
+        assert_eq!(names(&grants), ["model", "docs", "subsessions", "work"]);
+        assert_eq!(grants[3].param("name"), Some("sloppod"));
+        assert_eq!(grants[3].param("level"), Some("plan"));
+        let (grants, _) = build(&[want("work", json!({"graph": graph}), None)]).unwrap();
+        assert_eq!(grants[3].param("level"), Some("track"));
+
         for (wanted, why) in [
             (
                 vec![want("repo", json!({"repo": "bo0tzz/private"}), None)],
@@ -453,6 +491,37 @@ mod tests {
             ),
             (vec![want("repo", json!({}), None)], "params.repo"),
             (vec![want("memory", json!({}), None)], "not memory"),
+            (
+                vec![want(
+                    "work",
+                    json!({"graph": Uuid::from_u128(8).to_string()}),
+                    None,
+                )],
+                "isn't one of your work graphs",
+            ),
+            (
+                vec![want(
+                    "work",
+                    json!({"graph": Uuid::from_u128(7).to_string(), "level": "boss"}),
+                    None,
+                )],
+                "read, track or plan",
+            ),
+            (
+                vec![
+                    want(
+                        "work",
+                        json!({"graph": Uuid::from_u128(7).to_string()}),
+                        None,
+                    ),
+                    want(
+                        "work",
+                        json!({"graph": Uuid::from_u128(7).to_string(), "level": "plan"}),
+                        None,
+                    ),
+                ],
+                "twice",
+            ),
             (
                 vec![
                     want("repo", json!({"repo": "bo0tzz/sloppod"}), None),
