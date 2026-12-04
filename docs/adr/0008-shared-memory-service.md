@@ -55,4 +55,4 @@ memini server behaviour (v0.7.37 source), which the decisions above rely on:
 - `POST /v1/handshake` resolves the namespace from what the client reports (pin, then `MEMINI_NAMESPACE`, then declared, then derived from the git remote, then key default) and ignores the header. It also returns the behaviour settings.
 - The MCP `memory_recall` tool takes only `scope` (`project`, `full` or `everywhere`), no namespace list.
 
-2026-12-04: namespaces follow a session's tags rather than projects ([ADR 31](0031-tags.md)): it uses its first tag's namespace (reading the other tags' waits for memini to accept a read set per session). Without one it writes to a holding namespace of its own, `<home>/unsorted/<session id>`, rather than a shared `<home>/unsorted`, so its memories can be moved when it's tagged.
+2026-12-04: projects became tags ([ADR 31](0031-tags.md)), which don't carry a namespace, so the namespace stays the repository's (or `<home>/unsorted`). The project rules above are for when tags bring memory, which ADR 31 leaves for later.
