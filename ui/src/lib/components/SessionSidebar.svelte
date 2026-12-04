@@ -2,7 +2,8 @@
   import { Icon, IconButton } from '@immich/ui';
   import { mdiChevronDown, mdiChevronRight, mdiClose } from '@mdi/js';
   import type { Snippet } from 'svelte';
-  import type { WorkDone } from '#lib/api.ts';
+  import type { Session, WorkDone } from '#lib/api.ts';
+  import SessionTags from './SessionTags.svelte';
   import WorkDoneList from './WorkDoneList.svelte';
 
   let {
@@ -11,6 +12,8 @@
     snoozed,
     snoozedCount,
     workDone,
+    session,
+    onSessionChange,
     docked,
     onClose,
   }: {
@@ -21,6 +24,8 @@
     snoozed: Snippet;
     snoozedCount: number;
     workDone: WorkDone[];
+    session: Session | null;
+    onSessionChange: (session: Session) => void;
     /** Beside the chat; otherwise over it, on a narrow screen. */
     docked: boolean;
     onClose: () => void;
@@ -65,6 +70,9 @@
         </div>
       {/if}
     </section>
+  {/if}
+  {#if session?.kind === 'work'}
+    <div class="border-t pt-3"><SessionTags {session} onChange={onSessionChange} /></div>
   {/if}
   <section class="mt-auto flex flex-col gap-2 border-t pt-3" aria-label="Work done">
     <h2 class="text-sm font-semibold">Work done</h2>

@@ -3834,13 +3834,21 @@ test('the sidebar folds away on narrow screens', async ({ page }) => {
   await createSession(page, 'Fold the sidebar away in sloppod');
   await expect(sidebar).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Show sessions' }).click();
+  // It slides open, and its header's buttons sit still until it's wide enough for them, then move: clicked before it's
+  // open, a click lands where a button was, not where it is.
+  const show = async () => {
+    await page.getByRole('button', { name: 'Show sessions' }).click();
+    await sidebar.evaluate((nav) =>
+      Promise.allSettled(nav.ownerDocument.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished)),
+    );
+  };
+  await show();
   await expect(sidebar.getByTestId('session-row').filter({ hasText: 'Fold the sidebar away' })).toBeVisible();
   // Picking a session folds it away again.
   await sidebar.locator('[data-testid="session-row"]:not([aria-current])').first().click();
   await expect(sidebar).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Show sessions' }).click();
+  await show();
   await sidebar.getByRole('button', { name: 'Hide sessions' }).click();
   await expect(sidebar).toHaveCount(0);
 
@@ -6044,3 +6052,113 @@ async function expectInert(page: Page) {
     await expect(markdown.locator(selector), selector).toHaveCount(0);
   }
 }
+
+test('sessions are tagged with their repository, and the list narrows to tags (ADR 31)', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  const tagged = await createSession(page, 'Tag me with the repository of sloppod');
+  const untagged = await createSession(page, 'Leave me without any tag at all');
+  const session = await (await page.request.get(`/api/v1/sessions/${tagged}`)).json();
+  expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
+
+  await page.goto('/');
+  const list = page.getByTestId('session-list');
+  const row = (id: string) => list.locator(`a[href="/sessions/${id}"]`);
+  await expect(row(tagged)).toBeVisible();
+  await expect(row(untagged)).toBeVisible();
+  // The repository's tag isn't repeated under the repository.
+  await expect(row(tagged).getByTestId('session-tag')).toHaveCount(0);
+
+  const filter = page.getByTestId('tag-filter');
+  await filter.getByRole('button', { name: 'Untagged' }).click();
+  await expect(filter.getByRole('button', { name: 'Untagged' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(row(untagged)).toBeVisible();
+  await expect(row(tagged)).toBeHidden();
+
+  // More than one tag shows the sessions carrying any of them; it lasts across a reload.
+  await filter.getByRole('button', { name: 'bo0tzz/sloppod' }).click();
+  await page.reload();
+  await expect(row(untagged)).toBeVisible();
+  await expect(row(tagged)).toBeVisible();
+  await filter.getByRole('button', { name: 'Untagged' }).click();
+  await expect(row(untagged)).toBeHidden();
+  await expect(row(tagged)).toBeVisible();
+
+  await filter.getByRole('button', { name: 'Show all' }).click();
+  await expect(row(untagged)).toBeVisible();
+});
+
+test("a session's tags are added and taken off in its details (ADR 31)", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  const id = await createSession(page, 'Add a label to this one in sloppod');
+  const editor = page.getByTestId('side-panel').getByTestId('session-tags-editor');
+  await expect(editor.getByTestId('session-tag')).toHaveText(['bo0tzz/sloppod']);
+
+  const name = `ui-${Date.now()}`;
+  const field = editor.getByRole('combobox', { name: 'Add a tag' });
+  await field.fill(name);
+  await field.press('Enter');
+  await expect(editor.getByTestId('session-tag')).toHaveText(['bo0tzz/sloppod', name]);
+  await expect(field).toHaveValue('');
+  // The session list shows it.
+  const row = page.getByTestId('sidebar').locator(`a[href="/sessions/${id}"]`);
+  await expect(row.getByTestId('session-tag')).toHaveText([name]);
+
+  // The sidebar's list narrows to it too.
+  const filter = page.getByTestId('sidebar').getByTestId('tag-filter');
+  await filter.getByRole('button', { name: 'Tags' }).click();
+  await filter.getByRole('button', { name }).click();
+  await expect(page.getByTestId('sidebar').getByTestId('session-row')).toHaveCount(1);
+
+  await editor.getByRole('button', { name: `Remove the tag ${name}` }).click();
+  await expect(editor.getByTestId('session-tag')).toHaveText(['bo0tzz/sloppod']);
+  await expect(row.getByTestId('session-tag')).toHaveCount(0);
+  const session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
+});
+
+test('Settings lists the tags, and adds, renames, merges and deletes them (ADR 31)', async ({ page }) => {
+  const suffix = Date.now();
+  const id = await createSession(page, 'Something to tag for the settings');
+  await page.request.post(`/api/v1/sessions/${id}/tags`, { data: { name: `homelab-${suffix}` } });
+
+  await page.goto('/settings');
+  const section = page.getByTestId('tags-section');
+  const tag = (name: string) => section.getByTestId('tag').filter({ has: page.getByTestId('tag-name').getByText(name, { exact: true }) });
+  await expect(tag(`homelab-${suffix}`)).toContainText('1 session');
+
+  // A new tag, with a rule; unused, it's folded away under the rest.
+  await section.getByRole('button', { name: 'Add tag' }).click();
+  const form = section.getByTestId('tag-form');
+  await form.getByLabel('Name').fill(`immich-${suffix}`);
+  await form.getByLabel('Repositories').fill('immich-app/*');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(form).toBeHidden();
+  await expect(tag(`immich-${suffix}`)).toBeHidden();
+  await section.getByRole('button', { name: /^Show \d+ unused$/ }).click();
+  await expect(tag(`immich-${suffix}`)).toContainText('immich-app/*');
+
+  // Renamed.
+  await tag(`homelab-${suffix}`).getByRole('button', { name: `Edit homelab-${suffix}` }).click();
+  await form.getByLabel('Name').fill(`home-${suffix}`);
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(tag(`home-${suffix}`)).toBeVisible();
+  let session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual([`home-${suffix}`]);
+
+  // Merged: the other tag gains its session and rules.
+  await tag(`home-${suffix}`).getByRole('button', { name: `Merge home-${suffix} into another tag` }).click();
+  await section.getByTestId('tag-merge').getByRole('combobox').click();
+  await page.getByRole('option', { name: `immich-${suffix}` }).click();
+  await section.getByTestId('tag-merge').getByRole('button', { name: 'Merge' }).click();
+  await expect(tag(`home-${suffix}`)).toHaveCount(0);
+  await expect(tag(`immich-${suffix}`)).toContainText('1 session');
+  session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual([`immich-${suffix}`]);
+
+  // Deleted, after asking.
+  await tag(`immich-${suffix}`).getByRole('button', { name: `Delete immich-${suffix}` }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+  await expect(tag(`immich-${suffix}`)).toHaveCount(0);
+  session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags).toEqual([]);
+});
