@@ -364,6 +364,7 @@ mod tests {
             description: "All of it.".into(),
             state: "open".into(),
             rank: 1.0,
+            unattended: false,
             created_at: now,
             updated_at: now,
             links: vec![

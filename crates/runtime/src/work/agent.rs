@@ -158,6 +158,7 @@ fn brief(item: &super::Item, with_description: bool) -> Value {
         "id": item.id,
         "title": item.title,
         "state": item.state,
+        "unattended": item.unattended,
         "parent_id": item.parent_id,
         "blocked_by": item.blocked_by,
         "links": item.links.iter().map(|l| json!({
@@ -206,7 +207,8 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
         json!({
             "name": UPDATE,
             "description": "Track work in the graph, applied at once and recorded in the item's history, which the \
-                user can undo: add an item (`add_item`, last among its siblings), edit one (`edit_item`), move it \
+                user can undo: add an item (`add_item`, last among its siblings), edit one (`edit_item`; changing \
+                the description clears the item's `unattended` mark), move it \
                 between open, active and done (`set_state`), say one blocks another (`block`, `unblock`), and link \
                 an issue, pull request, session or proposal (`link`, with `role` completes or related; a session \
                 link defaults to this session) or change or remove a link (`link_status`, `unlink`). An item is \
@@ -288,6 +290,7 @@ pub async fn call(
             let edit = ItemEdit {
                 title: text("title"),
                 description: text("description"),
+                unattended: None,
             };
             done(
                 super::edit_item(db, actor, item.id, &edit)
@@ -420,11 +423,17 @@ const TAKING: &str = "When you work on an item, link this session to it before s
     without finishing it, remove your link (`unlink`) so it's free again: a session link's status follows the session, \
     so one set `abandoned` is open again while this session runs.\n";
 
+/// How a session hands back an item the user cleared to run without them (#542) when it turns out to need them.
+const HANDING_BACK: &str = "An item marked `unattended` is one the user has cleared to run without them: its \
+    description says what done looks like, and they may not be there to answer. If one you work on needs a decision \
+    only they can make, don't guess and don't hold it waiting: write the question into its description (`edit_item`, \
+    which clears the mark), unlink this session from it, and leave it.\n";
+
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
 pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
-    let linked: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "select i.id, i.title, i.state, g.name from work_links l join work_items i on i.id = l.item_id \
+    let linked: Vec<(Uuid, String, String, bool, String)> = sqlx::query_as(
+        "select i.id, i.title, i.state, i.unattended, g.name from work_links l join work_items i on i.id = l.item_id \
          join work_graphs g on g.id = i.graph_id \
          where l.kind = 'session' and l.target = $1 and g.owner = $2 order by g.name, i.rank",
     )
@@ -462,12 +471,14 @@ pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
             .any(|(_, level)| *level >= Level::Track)
         {
             text.push_str(TAKING);
+            text.push_str(HANDING_BACK);
         }
     }
     if !linked.is_empty() {
         text.push_str("This session is linked to these items:\n");
-        for (id, title, state, graph) in linked {
-            text.push_str(&format!("- {title} ({state}, in `{graph}`, {id})\n"));
+        for (id, title, state, unattended, graph) in linked {
+            let mark = if unattended { ", unattended" } else { "" };
+            text.push_str(&format!("- {title} ({state}{mark}, in `{graph}`, {id})\n"));
         }
         if !grants.is_empty() {
             text.push_str(
@@ -498,6 +509,8 @@ enum Change {
     Move,
     Drop,
     Reopen,
+    /// Marks it ready to run unattended (#542), which only the owner decides.
+    MarkUnattended,
 }
 
 #[async_trait]
@@ -514,6 +527,15 @@ impl ProposalKind for WorkPlan {
         payload["graph"].as_str().map(str::to_owned)
     }
 
+    /// Marking an item to run unattended approves running it without the owner, so only they decide it.
+    fn standing_approves(&self, payload: &Value) -> bool {
+        !payload["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|change| change["action"] == "mark_unattended")
+    }
+
     fn summary(&self, payload: &Value) -> String {
         let changes = payload["changes"].as_array().map_or(0, Vec::len);
         format!(
@@ -528,8 +550,10 @@ impl ProposalKind for WorkPlan {
             name: PROPOSE_PLAN.into(),
             description: "Propose plan changes to the work graph: move an item (`move`: under another item with \
                           `parent_id`, null for the top level, and after a sibling with `after`, null for first), \
-                          drop one (`drop`), or reopen a dropped one (`reopen`). The user approves them, or a \
-                          standing approval for this session does; you're told when it's decided."
+                          drop one (`drop`), reopen a dropped one (`reopen`), or mark one ready to run unattended \
+                          (`mark_unattended`: its description says what done looks like, and nothing in it waits on \
+                          the user). The user approves them, or a standing approval for this session does, except a \
+                          mark, which the user always decides; you're told when it's decided."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -542,7 +566,7 @@ impl ProposalKind for WorkPlan {
                             "type": "object",
                             "properties": {
                                 "item": {"type": "string"},
-                                "action": {"type": "string", "enum": ["move", "drop", "reopen"]},
+                                "action": {"type": "string", "enum": ["move", "drop", "reopen", "mark_unattended"]},
                                 "parent_id": {"type": ["string", "null"]},
                                 "after": {"type": ["string", "null"]},
                             },
@@ -576,8 +600,10 @@ impl ProposalKind for WorkPlan {
             let item = in_graph(&self.db, &session.owner, graph, item)
                 .await
                 .map_err(Error::new)?;
-            let action: Change = serde_json::from_value(change["action"].clone())
-                .map_err(|_| Error::new("a change's `action` is move, drop or reopen"))?;
+            let action: Change =
+                serde_json::from_value(change["action"].clone()).map_err(|_| {
+                    Error::new("a change's `action` is move, drop, reopen or mark_unattended")
+                })?;
             let mut prepared =
                 json!({"item": item.id, "title": item.title, "action": change["action"]});
             if action == Change::Move {
@@ -661,6 +687,9 @@ impl ProposalKind for WorkPlan {
                     }
                     Change::Drop => super::move_state(&self.db, actor, item, State::Dropped).await,
                     Change::Reopen => super::move_state(&self.db, actor, item, State::Open).await,
+                    Change::MarkUnattended => {
+                        super::set_unattended(&self.db, actor, item, true).await
+                    }
                 };
                 result.map(|_| ()).map_err(work_error)
             }
@@ -1027,6 +1056,46 @@ mod tests {
             "dropped"
         );
     }
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn only_the_user_approves_marking_an_item_unattended(db: PgPool) {
+        let graph = super::super::create_graph(&db, "dev", "g")
+            .await
+            .unwrap()
+            .id;
+        let planner = granted_at(&db, graph, "plan").await;
+        let item = update(&db, &planner, json!({"action": "add_item", "title": "x"}))
+            .await
+            .unwrap();
+        let plan = WorkPlan::new(db.clone());
+        let propose = |action: &str| {
+            plan.prepare(
+                &planner,
+                json!({"changes": [{"item": item["id"], "action": action}], "reason": "r"}),
+            )
+        };
+        let mark = propose("mark_unattended").await.unwrap();
+        assert!(!plan.standing_approves(&mark));
+        assert!(plan.standing_approves(&propose("drop").await.unwrap()));
+        plan.execute(&planner, Uuid::now_v7(), &mark).await.unwrap();
+        let id = item["id"].as_str().unwrap().parse().unwrap();
+        assert!(
+            super::super::item(&db, "dev", id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unattended
+        );
+        // Handing it back: a new description clears the mark.
+        let asked = update(
+            &db,
+            &planner,
+            json!({"action": "edit_item", "item": id.to_string(), "description": "which API?"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked["unattended"], false);
+    }
+
     #[test]
     fn a_sub_session_tracks_at_most() {
         let mut plan = Grant::new(capability::WORK, json!({"graph": "g", "level": "plan"}));
@@ -1060,6 +1129,7 @@ mod tests {
         assert!(!told.contains("stage 2"));
         // How to claim what it works on, from the level that can link an item.
         assert!(told.contains("link this session to it"), "{told}");
+        assert!(told.contains("marked `unattended`"), "{told}");
         let reader = prompt(&db, &granted_at(&db, graph, "read").await)
             .await
             .unwrap();

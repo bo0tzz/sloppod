@@ -183,6 +183,8 @@ export type WorkItem = {
   description: string;
   state: WorkState;
   rank: number;
+  /** Whether you marked it ready to run unattended (#542): its description says what done looks like, and nothing in it waits on you. */
+  unattended: boolean;
   links: WorkLink[];
   /** The items it blocks. */
   blocks: string[];
@@ -284,7 +286,7 @@ export type Proposal = {
 export type WorkPlanChange = {
   item: string;
   title: string;
-  action: 'move' | 'drop' | 'reopen';
+  action: 'move' | 'drop' | 'reopen' | 'mark_unattended';
   /** For a move: the new parent, `null` for the top level, left out to stay. */
   parent_id?: string | null;
   /** For a move: the sibling it goes after, `null` for first, left out for last. */
@@ -527,7 +529,8 @@ export const api = {
   /** `after`: the sibling it goes right after; `null` for first, left out for last. */
   addWorkItem: (graph: string, item: { title: string; description?: string; parent_id?: string | null; after?: string | null }) =>
     call<WorkItem>('POST', `/work/graphs/${encodeURIComponent(graph)}/items`, item),
-  editWorkItem: (id: string, edit: { title?: string; description?: string }) =>
+  /** Changing the description clears `unattended` unless the same edit sets it. */
+  editWorkItem: (id: string, edit: { title?: string; description?: string; unattended?: boolean }) =>
     call<WorkItem>('PATCH', `/work/items/${encodeURIComponent(id)}`, edit),
   setWorkState: (id: string, state: WorkState) => call<WorkItem>('POST', `/work/items/${encodeURIComponent(id)}/state`, { state }),
   /** Reparents and reranks: `parent_id` `null` for the top level, left out to stay; `after` as for `addWorkItem`. */

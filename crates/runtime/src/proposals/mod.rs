@@ -583,7 +583,7 @@ async fn apply_standing_approval(
     kind: &dyn ProposalKind,
     proposal: Proposal,
 ) -> anyhow::Result<Proposal> {
-    if !kind.standing_approvable() {
+    if !kind.standing_approvable() || !kind.standing_approves(&proposal.payload) {
         return Ok(proposal);
     }
     let standing = db::matching_standing_approval(

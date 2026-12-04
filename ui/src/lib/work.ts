@@ -85,6 +85,8 @@ export function describeEvent(event: WorkEvent, titleOf: (id: unknown) => string
       return `unlinked ${linkLabel(before as Pick<WorkLink, 'kind' | 'target'>)}`;
     case 'link_status':
       return `a link went ${before.status} → ${after.status}`;
+    case 'unattended':
+      return after.unattended ? 'marked it ready to run unattended' : 'cleared its unattended mark';
     case 'rename':
       return `renamed the graph to ${after.name}`;
     default:

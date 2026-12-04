@@ -5526,6 +5526,31 @@ test('a work graph shows what is ready first, then the rest by state, and its st
   await expect(tests).toHaveAttribute('style', /padding-inline-start: 1\.25rem/);
 });
 
+test('an item marked to run unattended says so in the ready list, and editing can clear it', async ({ page }) => {
+  await workGraph(page, ['Bump deps', 'Pick an API']);
+  const row = (title: string) => workItemIn(page, 'work-ready', title);
+  await expect(row('Bump deps').getByTestId('work-to-look-at')).toBeVisible();
+
+  const item = await openWorkItem(page, 'Bump deps');
+  await item.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
+  await expect(item.getByTestId('work-history')).toContainText('marked it ready to run unattended');
+  await page.keyboard.press('Escape');
+  await expect(row('Bump deps').getByTestId('work-unattended')).toBeVisible();
+  await expect(row('Bump deps').getByTestId('work-to-look-at')).toHaveCount(0);
+  await expect(row('Pick an API').getByTestId('work-to-look-at')).toBeVisible();
+
+  // Editing, the box starts ticked: unticked, the save clears it.
+  const again = await openWorkItem(page, 'Bump deps');
+  await again.getByRole('button', { name: 'Edit' }).click();
+  await again.getByRole('textbox', { name: 'Description' }).fill('Which major versions?');
+  await again.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
+  await again.getByRole('button', { name: 'Save' }).click();
+  await expect(again.getByTestId('work-history')).toContainText('cleared its unattended mark');
+  await expect(again.getByRole('checkbox', { name: 'Ready to run unattended' })).not.toBeChecked();
+  await page.keyboard.press('Escape');
+  await expect(row('Bump deps').getByTestId('work-to-look-at')).toBeVisible();
+});
+
 test("an item's detail links, changes and undoes from its history", async ({ page }) => {
   await workGraph(page, ['Fix the build']);
   const detail = await openWorkItem(page, 'Fix the build');

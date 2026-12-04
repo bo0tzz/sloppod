@@ -101,7 +101,7 @@
         <section class="flex flex-col gap-1" data-testid="work-ready">
           <Heading tag="h2" size="tiny">Ready</Heading>
           {#each ready as item (item.id)}
-            <WorkItemRow {item} {items} onOpen={open} />
+            <WorkItemRow {item} {items} ready onOpen={open} />
           {:else}
             <Text size="small" color="muted">Nothing is ready to start.</Text>
           {/each}

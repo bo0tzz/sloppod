@@ -79,7 +79,8 @@ async fn graphs_are_their_owners_own(db: PgPool) {
             item.id,
             &ItemEdit {
                 title: Some("x".into()),
-                description: None
+                description: None,
+                unattended: None,
             }
         )
         .await,
@@ -233,6 +234,7 @@ async fn changes_are_recorded_and_undone_by_their_inverse(db: PgPool) {
     let edit = |title: &str| ItemEdit {
         title: Some(title.into()),
         description: None,
+        unattended: None,
     };
     edit_item(&db, DEV, item.id, &edit("better")).await.unwrap();
     let history = item_history(&db, "dev", item.id).await.unwrap().unwrap();
@@ -490,4 +492,57 @@ async fn a_session_started_for_an_item_claims_it_once(db: PgPool) {
         claim(&db, DEV, theirs.id, second).await,
         Err(WorkError::NotFound)
     ));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_changed_description_clears_the_unattended_mark(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    let item = add(&db, graph, "fix", None).await;
+    assert!(!item.unattended);
+    let marked = set_unattended(&db, DEV, item.id, true).await.unwrap();
+    assert!(marked.unattended);
+    let edit = |title: Option<&str>, description: Option<&str>, unattended| ItemEdit {
+        title: title.map(Into::into),
+        description: description.map(Into::into),
+        unattended,
+    };
+    // A new title leaves it; a new description clears it, unless the same edit marks it again.
+    let renamed = edit_item(&db, DEV, item.id, &edit(Some("fix it"), None, None))
+        .await
+        .unwrap();
+    assert!(renamed.unattended);
+    let described = edit_item(
+        &db,
+        DEV,
+        item.id,
+        &edit(None, Some("done is green CI"), Some(true)),
+    )
+    .await
+    .unwrap();
+    assert!(described.unattended);
+    let asked = edit_item(&db, DEV, item.id, &edit(None, Some("which API?"), None))
+        .await
+        .unwrap();
+    assert!(!asked.unattended);
+    let history = item_history(&db, "dev", item.id).await.unwrap().unwrap();
+    assert_eq!(
+        history.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        ["create", "unattended", "edit", "edit", "edit", "unattended"]
+    );
+
+    // Undoing the clear marks it again; undoing an edit that changes the description clears it.
+    let cleared = history.last().unwrap();
+    undo(&db, DEV, cleared.id).await.unwrap();
+    assert!(
+        super::item(&db, "dev", item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .unattended
+    );
+    let question = &history[4];
+    undo(&db, DEV, question.id).await.unwrap();
+    let back = super::item(&db, "dev", item.id).await.unwrap().unwrap();
+    assert_eq!(back.description, "done is green CI");
+    assert!(!back.unattended);
 }
