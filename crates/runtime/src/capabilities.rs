@@ -14,6 +14,8 @@ pub enum Start {
     Always,
     /// Offered, and on unless left out.
     Offered,
+    /// Offered, but off unless chosen.
+    Optional,
     /// Not in a starting set as such: it comes another way (a repository chosen, the owner's memini).
     Not,
 }
@@ -133,7 +135,8 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: capability::CODEX,
         grantable: true,
-        start: Start::Offered,
+        // It spends the owner's ChatGPT quota, so a session has it only when they choose it.
+        start: Start::Optional,
         always_inherited: true,
         needs: Some(CHATGPT),
         parts: &[Part::Model(Provider::ChatGpt)],
@@ -239,9 +242,14 @@ pub fn always() -> impl Iterator<Item = &'static str> {
 pub fn offered(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
     BUILTINS
         .iter()
-        .filter(|b| b.start == Start::Offered && b.needs.is_none_or(&has))
+        .filter(|b| matches!(b.start, Start::Offered | Start::Optional) && b.needs.is_none_or(&has))
         .map(|b| b.name)
         .collect()
+}
+
+/// Whether an offered built-in is on in a starting set unless the user leaves it out.
+pub fn on_by_default(name: &str) -> bool {
+    builtin(name).is_some_and(|b| b.start == Start::Offered)
 }
 
 #[cfg(test)]

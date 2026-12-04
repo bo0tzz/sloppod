@@ -13,7 +13,7 @@ All bodies are JSON. Errors are `{"error": "<message>"}` with a 4xx/5xx status.
 ```
 GET    /api/v1/sessions             -> Session[]   (most recently active first)
 POST   /api/v1/sessions             -> Session     body: NewSession
-POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, quick?, work_item?}; the starting set suggested for a first message as it's written (#232); with `quick`, what matching gives, at once and without a judgement; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too
+POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, quick?, work_item?}; the starting set suggested for a first message as it's written (#232); with `quick`, what matching gives, at once and without a judgement, as is the answer for a draft too short to judge; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too
 GET    /api/v1/sessions/{id}        -> Session
 DELETE /api/v1/sessions/{id}        -> 204         parks the session (cancelling its turn) and marks it deleted, and its sub-sessions at any depth with it, including any restored below one already deleted; restorable for 7 days, then purged with its pod, volume and keys
 GET    /api/v1/sessions/deleted     -> Session[]   deleted sessions not purged yet, most recently deleted first
@@ -107,7 +107,7 @@ type NewSession = {
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
-  capabilities?: string[]; // what it starts with, from "github", "packages" and, with a ChatGPT login, "codex"; all of them when absent. Model access and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
+  capabilities?: string[]; // what it starts with, from "github", "packages", "history" and, with a ChatGPT login, "codex"; all but "codex" when absent. Model access (the agent's own: "codex" for Codex) and "docs" always come, memory with the user's memini, and "github" with a repository. 400 for anything else
   model?: string;        // instead of the user's default model
   grants?: StartingGrant[]; // the starting set as grants, instead of repo and capabilities (400 if both): see below
   work_item?: string;    // one of the user's work items (ADR 30) the session is for; needs grants (400 without). 400 if it isn't theirs, 409 unless it's open. A `work` grant of its graph is added at "track" if grants has none, and the session is linked to it ("completes") as it's created, which makes it active, so it's claimed before the agent is up
@@ -124,7 +124,8 @@ type StartingGrant = {
 // card says with POST /api/v1/sessions, which checks it again.
 type StartingSet = {
   repo: string | null;   // one the user's GitHub App reaches, as GitHub spells it, or none
-  capabilities: string[];
+  capabilities: string[]; // those suggested, from those on by default (not "codex")
+  offered: string[];     // the built-ins the user can choose from
   source: "judgement" | "match"; // a judgement (ADR 26) made it, or matching the message's words did (the fallback)
 };
 

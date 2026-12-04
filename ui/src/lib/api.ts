@@ -138,6 +138,8 @@ export type StartingGrant = {
 export type StartingSet = {
   repo: string | null;
   capabilities: string[];
+  /** The built-ins the user can choose from, those suggested among them. */
+  offered: string[];
   /** A judgement made it, or matching the message's words did (the fallback). */
   source: 'judgement' | 'match';
 };

@@ -21,7 +21,7 @@
   const SUGGEST_AFTER = 800;
   /** How long sending waits for the suggestion for the message being sent. */
   const SEND_WAITS_AT_MOST = 3000;
-  /** What can be chosen at all: the capabilities suggested for an empty draft, whichever draft is current. */
+  /** What can be chosen at all, from whichever answer came last. */
   let offered = $state<string[]>([]);
   let suggested = $state(false);
   /** The suggestion shown was made for the draft as it is now. */
@@ -48,6 +48,9 @@
   /** The repository of the issue or pull request the item links, which the card takes over the suggestion's. It's the
    * item's, not the user's: another item, or none, gives it up again. */
   let itemRepo: string | null = null;
+  /** The draft picking the item wrote. Until the user changes it, what's suggested is matched from the item, not
+   * judged: the item already says what the session is about. */
+  let pickedDraft: string | null = null;
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { repos: false, capabilities: false };
@@ -64,10 +67,16 @@
   function suggest(prompt: string): Promise<StartingSet | null> {
     const mine = generation;
     pending = true;
-    return api.suggestSession(prompt, false, item?.id).then(
+    return api.suggestSession(prompt, matchOnly(prompt), item?.id).then(
       (set) => {
-        if (prompt === '') offered = set.capabilities;
-        else if (offered.length === 0) loadOffered();
+        offered = set.offered;
+        if (mine !== generation && !suggested) {
+          // An answer for an earlier draft still brings up the card, so the user can edit it while the one for
+          // theirs is on its way.
+          suggested = true;
+          if (!touched.repos) rows = suggestedRows(itemRepo);
+          if (!touched.capabilities) capabilities = set.capabilities;
+        }
         if (mine === generation) {
           pending = false;
           fresh = true;
@@ -86,13 +95,7 @@
     );
   }
 
-  /** Asks again what can be chosen, after the empty draft's answer didn't arrive. */
-  function loadOffered() {
-    api.suggestSession('').then(
-      (set) => (offered = set.capabilities),
-      () => {},
-    );
-  }
+  const matchOnly = (prompt: string) => item !== null && prompt === pickedDraft;
 
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
@@ -147,7 +150,7 @@
     fresh = false;
     pending = true;
     clearTimeout(timer);
-    timer = setTimeout(() => void suggest(prompt), SUGGEST_AFTER);
+    timer = setTimeout(() => void suggest(prompt), matchOnly(prompt) ? 0 : SUGGEST_AFTER);
   });
 
   function toggle(capability: string, on: boolean) {
@@ -165,7 +168,7 @@
    * repository of the issue or pull request it links, where the GitHub App reaches it. */
   function pick(picked: WorkItem) {
     item = picked;
-    text = `Work on "${picked.title}".`;
+    text = pickedDraft = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
     const linked = picked.links
       .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
@@ -179,6 +182,7 @@
   function unpick() {
     item = null;
     itemRepo = null;
+    pickedDraft = null;
     if (!touched.repos) rows = [];
   }
 

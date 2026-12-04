@@ -2671,6 +2671,41 @@ test('what can be chosen comes from the empty draft, however late it answers', a
   await expect(card.getByTestId('capability-packages').getByRole('checkbox')).toBeChecked();
 });
 
+test('the card shows while the suggestion for a draft typed before the empty one answered is on its way', async ({ page }) => {
+  await page.route('**/api/v1/sessions/suggest', async (route) => {
+    const { prompt } = route.request().postDataJSON();
+    await new Promise((resolve) => setTimeout(resolve, prompt === '' ? 1000 : 60_000));
+    await route.continue().catch(() => {});
+  });
+  await openNewSession(page);
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Fix the build in bo0tzz/sloppod');
+  const card = page.getByTestId('starting-card');
+  await expect(card).toBeVisible({ timeout: 3000 });
+  await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
+});
+
+test('codex is offered in the card, but off unless chosen', async ({ page }) => {
+  const login = await addCredential(page, 'chatgpt', 'Starting');
+  try {
+    await openNewSession(page);
+    const card = page.getByTestId('starting-card');
+    const codex = card.getByTestId('capability-codex').getByRole('checkbox');
+    await expect(codex).not.toBeChecked();
+    await expect(card.getByTestId('capability-packages').getByRole('checkbox')).toBeChecked();
+    await codex.click();
+    const box = page.getByRole('textbox', { name: 'Prompt' });
+    await box.fill('Fix the build in bo0tzz/sloppod');
+    await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
+    await expect(codex).toBeChecked();
+    const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+    await box.press('Enter');
+    const grants: { capability: string }[] = (await created).postDataJSON().grants;
+    expect(grants.map((grant) => grant.capability)).toContain('codex');
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${login}`);
+  }
+});
+
 test('an answer for an earlier draft never replaces the card for a later one', async ({ page }) => {
   await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 2000);
   await openNewSession(page);
@@ -6180,12 +6215,20 @@ test('a new session can be started for a ready work item, which it claims', asyn
   expect(linked.status()).toBe(201);
 
   await openNewSession(page);
+  // Picking it asks for matching only: the item says what the session is about, so it isn't judged.
+  const judged: string[] = [];
+  page.on('request', (request) => {
+    const body = request.url().endsWith('/sessions/suggest') ? request.postDataJSON() : null;
+    if (body && body.prompt !== '' && !body.quick) judged.push(body.prompt);
+  });
   await page.getByTestId('new-ready').getByRole('button', { name: title }).click();
   await expect(page.getByTestId('new-work-item')).toContainText(title);
   await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(`Work on "${title}".`);
   const card = page.getByTestId('starting-card');
   await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
   await expect(card.getByTestId('starting-graph').getByRole('checkbox', { name: 'work: sloppod' })).toBeChecked();
+  await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
+  expect(judged).toEqual([]);
 
   await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
