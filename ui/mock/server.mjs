@@ -340,6 +340,7 @@ const grantable = {
   docs: 'Library documentation, through Context7.',
   codex: "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.",
   subsessions: "Start sub-sessions of its own (`spawn_session`), each with its own pod and at most this session's grants.",
+  history: "Search and read the user's other sessions' histories (`sessions_search`, `sessions_read`), on the repositories this session holds. Its own history it can always read.",
 };
 
 
@@ -1543,7 +1544,7 @@ const availableRepos = () => (credentials.some((c) => c.kind === 'github-app') ?
 /** An `owner/name` the user can access, or a bare name that matches exactly one of them. */
 /** What a new session can start with besides model access, memory and the repository: the runtime's `starting::defaults`. */
 // Model access and docs come with every session, so they aren't chosen.
-const startingCapabilities = () => ['github', 'packages', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
+const startingCapabilities = () => ['github', 'packages', 'history', ...(credentials.some((c) => c.kind === 'chatgpt') ? ['codex'] : [])];
 
 /** How long a suggestion takes, so a test can see the pending hint and a later suggestion overtaking an edit. */
 const suggestDelay = 60;
@@ -1575,7 +1576,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting }) 
   const sessionRepo = starting ? starting.repo : repo === undefined ? deriveRepo(prompt) : repo;
   const branch = sessionRepo ? `sloppod/${id.slice(0, 8)}` : null;
   // Like the runtime: the chosen capabilities, and GitHub too when there's a repository, which needs it.
-  const chosen = (capability) => (capabilities ?? ['github', 'packages']).includes(capability) || (capability === 'github' && sessionRepo);
+  const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
     title: title ?? '',
@@ -1588,7 +1589,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting }) 
             newGrant('model', {}, grantable.model),
             newGrant('docs', {}, grantable.docs),
             newGrant('subsessions', {}, grantable.subsessions),
-            ...['github', 'packages', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
+            ...['github', 'packages', 'history', 'codex'].filter(chosen).map((capability) => newGrant(capability, {}, grantable[capability])),
           ]),
       ...(sessionRepo && !starting
         ? [

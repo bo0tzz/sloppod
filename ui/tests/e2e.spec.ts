@@ -4190,6 +4190,20 @@ test('grants the ability to start sub-sessions, revokes it, and grants it again'
   await expect(grants.getByTestId('grant-subsessions')).toContainText('Start sub-sessions');
 });
 
+test("grants reading the user's other sessions' histories, revokes it, and grants it again", async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  // A new session starts with it.
+  await expect(grants.getByTestId('grant-history')).toContainText("other sessions' histories");
+  await grants.getByTestId('grant-history').getByRole('button', { name: 'Revoke' }).click();
+  await expect(grants.getByTestId('grant-history')).toHaveCount(0);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'history' }).click();
+  await add.getByRole('button', { name: 'Grant' }).click();
+  await expect(grants.getByTestId('grant-history')).toContainText("other sessions' histories");
+});
+
 test('grants a session one of the work graphs at a level', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
   await page.getByRole('button', { name: 'Session actions' }).click();

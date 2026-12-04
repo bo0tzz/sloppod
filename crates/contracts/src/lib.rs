@@ -236,6 +236,10 @@ pub mod capability {
     /// Starting sub-sessions of its own (ADR 27, #495). Every top-level session has it; a sub-session only when its
     /// parent allowed it.
     pub const SUBSESSIONS: &str = "subsessions";
+    /// Searching and reading the histories of the owner's other sessions (ADR 2, #506), on the repositories the
+    /// reading session itself holds. A session's own history needs no grant. Work sessions have it by default; a
+    /// sub-session only when its parent passed it on; reviewers and the runtime's own model calls never.
+    pub const HISTORY: &str = "history";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of

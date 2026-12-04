@@ -81,6 +81,9 @@ pub fn describe(grant: &Grant) -> String {
         capability::SUBSESSIONS => "Start sub-sessions of its own (`spawn_session`), each with its own pod and at most \
                    this session's grants."
             .into(),
+        capability::HISTORY => "Search and read the user's other sessions' histories (`sessions_search`, `sessions_read`), on the \
+                   repositories this session holds. Its own history it can always read."
+            .into(),
         capability::MEMORY => match grant.param("namespace") {
             Some(namespace) => format!("Long-term memory (memini), in the namespace {namespace}."),
             None => "Long-term memory (memini).".into(),

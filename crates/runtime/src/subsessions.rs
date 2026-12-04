@@ -63,6 +63,11 @@ fn child_grants(
         if capability == capability::SUBSESSIONS {
             return may_spawn || keep.is_some_and(|keep| keep.iter().any(|k| k == capability));
         }
+        // Reading other sessions' histories reaches what the user pasted and what was read in their repositories, so
+        // only a parent that names it passes it on (#506), and only if it holds it itself.
+        if capability == capability::HISTORY {
+            return keep.is_some_and(|keep| keep.iter().any(|k| k == capability));
+        }
         crate::capabilities::always_inherited(capability)
             || keep.is_none_or(|keep| keep.iter().any(|k| k == capability))
     };
@@ -516,7 +521,7 @@ pub fn tools(endpoint_models: &[String], may_spawn: bool) -> Vec<Value> {
                     "task": {"type": "string", "description": "Its first message: what to do, with the context it needs; it doesn't see your conversation"},
                     "title": {"type": "string"},
                     "repo": {"type": "string", "description": "owner/name, one you have; defaults to yours"},
-                    "grants": {"type": "array", "items": {"type": "string"}, "description": "The capabilities to give it, of yours (e.g. [\"github\", \"repo\", \"docs\"]); defaults to all of yours. Model access always stays"},
+                    "grants": {"type": "array", "items": {"type": "string"}, "description": "The capabilities to give it, of yours (e.g. [\"github\", \"repo\", \"docs\"]); defaults to all of yours except `subsessions` and `history`, which a child gets only when named here. Model access always stays"},
                     "agent": {"type": "string", "description": "claude-code or codex; defaults to yours"},
                     "model": {"type": "string", "description": model},
                     "workspace": {"type": "string", "enum": ["copy", "fresh"], "description": "Where its workspace starts. \"copy\": a copy of your volume — your checkout, tools, dependencies and caches — so it starts quickly, with your uncommitted work left out and your keys and agent state cleared. Pick it for related work on the same repository, which is the default there. \"fresh\": an empty volume, which it clones the repository into and installs tools in; the default for another repository, for an independent task, or to keep a mess of yours out of it (your caches, its own mess)"},
@@ -742,6 +747,47 @@ mod tests {
         // A parent that doesn't hold it can't pass it on.
         let without = [grant(capability::MODEL, json!({}))];
         assert_eq!(names(child_grants(&without, None, child, true)), ["model"]);
+    }
+
+    /// A child reads other sessions' histories only when its parent names the grant (#506), and only if the parent holds
+    /// it: not when the parent keeps all of its grants, and `may_spawn` has nothing to do with it.
+    #[test]
+    fn a_child_reads_histories_only_when_its_parent_passes_it_on() {
+        let parent = [
+            grant(capability::MODEL, json!({})),
+            grant(capability::HISTORY, json!({})),
+            grant(capability::DOCS, json!({})),
+        ];
+        let child = Uuid::new_v4();
+        let names =
+            |grants: Vec<Grant>| grants.into_iter().map(|g| g.capability).collect::<Vec<_>>();
+        assert_eq!(
+            names(child_grants(&parent, None, child, false)),
+            ["model", "docs"]
+        );
+        assert_eq!(
+            names(child_grants(&parent, None, child, true)),
+            ["model", "docs"]
+        );
+        assert_eq!(
+            names(child_grants(
+                &parent,
+                Some(&["history".to_owned()]),
+                child,
+                false
+            )),
+            ["model", "history"]
+        );
+        let without = [grant(capability::MODEL, json!({}))];
+        assert_eq!(
+            names(child_grants(
+                &without,
+                Some(&["history".to_owned()]),
+                child,
+                false
+            )),
+            ["model"]
+        );
     }
 
     /// A listed session says whose it is and which model it runs, so a parent can see and park its grandchildren

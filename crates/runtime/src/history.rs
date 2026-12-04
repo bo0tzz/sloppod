@@ -1,0 +1,1250 @@
+//! Sessions' histories as tools (#506): `sessions_list`, `sessions_search` and `sessions_read` over `session_events`,
+//! the append-only log, so a session can look up what an earlier one, or it itself before compaction, said or decided.
+//!
+//! A history holds whatever came up in the session: what the user pasted, what was read in a private repository. So
+//! who may read whose is decided in one place, [`may_read`], and every tool gets its sessions from [`readable`].
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sloppod_contracts::{capability, same_repo};
+use sloppod_protocol::api::SessionKind;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::capabilities::{self, Part};
+use crate::db::{self, SessionRow};
+
+pub const LIST: &str = "sessions_list";
+pub const SEARCH: &str = "sessions_search";
+pub const READ: &str = "sessions_read";
+
+/// The longest a read answers with, in characters: about what a model reads comfortably in one go.
+const READ_CAP: usize = 40_000;
+/// The longest a tool call's output is shown in a read.
+const TOOL_OUTPUT_CAP: usize = 600;
+/// How many events a read fetches at a time.
+const PAGE: i64 = 500;
+/// A row of the index stops growing past this, so one long message doesn't become one enormous row.
+const ROW_CAP: i32 = 100_000;
+
+// ---- Who may read what -----------------------------------------------------------------------------------------
+
+/// Whether `reader` may read `target`'s history (ADR 2, #506). The one place this is decided:
+/// - a work session (a sub-session too) always reads its own;
+/// - nothing else is readable to a reviewer or the runtime's own model calls, whatever they hold;
+/// - another session's is readable with the `history` grant, if it's the same owner's live work session, and every
+///   repository it's on is one the reader holds a repository grant of. A session on no repository isn't readable:
+///   there's nothing the reader's repositories cover.
+///
+/// It reads the grants the rows carry, so a caller that has just loaded them decides from the grants as they are.
+pub fn may_read(reader: &SessionRow, target: &SessionRow) -> bool {
+    if reader.kind != SessionKind::Work {
+        return false;
+    }
+    if reader.id == target.id {
+        return true;
+    }
+    if reader.owner != target.owner
+        || target.kind != SessionKind::Work
+        || target.deleted_at.is_some()
+    {
+        return false;
+    }
+    let context = reader.context();
+    if !capabilities::holds(&context, &Part::History) {
+        return false;
+    }
+    let held = repos(&reader.grants());
+    let theirs = repos_of(target);
+    !theirs.is_empty()
+        && theirs
+            .iter()
+            .all(|repo| held.iter().any(|held| same_repo(held, repo)))
+}
+
+/// The repositories a session's grants name.
+fn repos(grants: &[sloppod_contracts::Grant]) -> Vec<String> {
+    grants
+        .iter()
+        .filter(|g| g.capability == capability::REPO)
+        .filter_map(|g| g.param("repo").map(str::to_owned))
+        .collect()
+}
+
+/// The repositories a session is on: its own, and every one it holds a grant of.
+fn repos_of(session: &SessionRow) -> Vec<String> {
+    let mut repos = repos(&session.grants());
+    if let Some(repo) = &session.repo
+        && !repos.iter().any(|r| same_repo(r, repo))
+    {
+        repos.push(repo.clone());
+    }
+    repos
+}
+
+/// The sessions `reader` may read, newest activity first: its own, and the others [`may_read`] lets it, with `only`
+/// narrowing to one. Deleted sessions, and those below a deleted one, are never in it.
+pub async fn readable(
+    db: &PgPool,
+    reader: &SessionRow,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    if reader.kind != SessionKind::Work {
+        return Ok(Vec::new());
+    }
+    Ok(db::live_work_sessions(db, &reader.owner, only)
+        .await?
+        .into_iter()
+        .filter(|target| may_read(reader, target))
+        .collect())
+}
+
+// ---- What a history says ------------------------------------------------------------------------------------------
+
+/// One thing a person reads in a transcript: a message, a notice, a tool call's title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// `user`, `agent`, `notice` (also a notice to the agent) or `tool`.
+    pub role: &'static str,
+    /// What chunks must share to be one message: a user message's id; empty for the agent's. None never merges.
+    pub block: Option<String>,
+    pub text: String,
+}
+
+impl Piece {
+    fn separator(&self) -> &'static str {
+        if self.role == "agent" { "" } else { "\n" }
+    }
+}
+
+/// What an event says as text, if it says any: the same rows migration 0048 backfills.
+pub fn piece(payload: &Value) -> Option<Piece> {
+    let update = payload["sessionUpdate"].as_str()?;
+    let chunk = || {
+        payload["content"]["text"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    };
+    let user_block = || Some(payload["messageId"].as_str().unwrap_or_default().to_owned());
+    let (role, block, text) = match update {
+        "user_message_chunk" => {
+            let notice = payload["_meta"]["sloppod"]["notice"] == true;
+            (
+                if notice { "notice" } else { "user" },
+                user_block(),
+                chunk()?,
+            )
+        }
+        "agent_message_chunk" => ("agent", Some(String::new()), chunk()?),
+        "notice" => {
+            let part = |name: &str| payload[name].as_str().filter(|t| !t.is_empty());
+            let text = [part("title"), part("description")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(": ");
+            ("notice", None, Some(text).filter(|t| !t.is_empty())?)
+        }
+        "tool_call" => (
+            "tool",
+            None,
+            payload["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())?
+                .to_owned(),
+        ),
+        _ => return None,
+    };
+    Some(Piece { role, block, text })
+}
+
+/// Adds the event just stored as `seq` to the session's search index, `session_text`. Chunks of one message are
+/// separate events, so a chunk joins the row of the event before it when that was a chunk of the same message: a
+/// search then finds phrases that span chunks, and a hit's `seq` is where the message starts. The rows are built as the
+/// log is written, rather than generated from it, because the log has no one row per message to generate from.
+pub async fn index(db: &PgPool, session: Uuid, seq: i64, payload: &Value) -> sqlx::Result<()> {
+    let Some(piece) = piece(payload) else {
+        return Ok(());
+    };
+    if let Some(block) = &piece.block {
+        let joined = sqlx::query(
+            "with prev as (select max(seq) as s from session_events where session_id = $1 and seq < $2) \
+             update session_text t set body = t.body || $5, last_seq = $2 from prev \
+             where t.session_id = $1 and t.last_seq = prev.s and t.role = $3 and t.block = $4 \
+             and length(t.body) < $6",
+        )
+        .bind(session)
+        .bind(seq)
+        .bind(piece.role)
+        .bind(block)
+        .bind(format!("{}{}", piece.separator(), piece.text))
+        .bind(ROW_CAP)
+        .execute(db)
+        .await?;
+        if joined.rows_affected() > 0 {
+            return Ok(());
+        }
+    }
+    sqlx::query(
+        "insert into session_text (session_id, seq, last_seq, role, block, body) values ($1, $2, $2, $3, $4, $5)",
+    )
+    .bind(session)
+    .bind(seq)
+    .bind(piece.role)
+    .bind(&piece.block)
+    .bind(&piece.text)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// ---- Rendering ---------------------------------------------------------------------------------------------------
+
+/// One entry of a rendered transcript.
+struct Entry {
+    seq: i64,
+    at: DateTime<Utc>,
+    role: &'static str,
+    block: Option<String>,
+    text: String,
+    /// For a tool call: its status and what it printed, as the updates in range say.
+    status: Option<String>,
+    output: Vec<String>,
+}
+
+/// Events folded into what a person reads: chunks of a message into the message, a tool call and its updates into one
+/// line. Thoughts, plans, usage and the like are left out.
+#[derive(Default)]
+struct Transcript {
+    entries: Vec<Entry>,
+    tools: HashMap<String, usize>,
+    /// The entry the event just before this one added to or made, if it was a piece: the next chunk may join it.
+    tail: Option<usize>,
+}
+
+impl Transcript {
+    fn push(&mut self, seq: i64, at: DateTime<Utc>, payload: &Value) {
+        let previous = self.tail.take();
+        if let Some(piece) = piece(payload) {
+            let joins = previous.filter(|&i| {
+                let last = &self.entries[i];
+                piece.block.is_some() && last.role == piece.role && last.block == piece.block
+            });
+            let index = match joins {
+                Some(i) => {
+                    let separator = piece.separator();
+                    self.entries[i].text.push_str(separator);
+                    self.entries[i].text.push_str(&piece.text);
+                    i
+                }
+                None => {
+                    self.entries.push(Entry {
+                        seq,
+                        at,
+                        role: piece.role,
+                        block: piece.block,
+                        text: piece.text,
+                        status: payload["status"].as_str().map(str::to_owned),
+                        output: tool_output(payload),
+                    });
+                    self.entries.len() - 1
+                }
+            };
+            if piece.role == "tool"
+                && let Some(id) = payload["toolCallId"].as_str()
+            {
+                self.tools.insert(id.to_owned(), index);
+            }
+            self.tail = Some(index);
+            return;
+        }
+        if payload["sessionUpdate"] == "tool_call_update" {
+            let known = payload["toolCallId"]
+                .as_str()
+                .and_then(|id| self.tools.get(id))
+                .copied();
+            match known {
+                Some(i) => {
+                    let entry = &mut self.entries[i];
+                    if let Some(status) = payload["status"].as_str() {
+                        entry.status = Some(status.to_owned());
+                    }
+                    if let Some(title) = payload["title"].as_str().filter(|t| !t.is_empty()) {
+                        entry.text = title.to_owned();
+                    }
+                    entry.output.extend(tool_output(payload));
+                }
+                // The call is before the range read: the update stands for it.
+                None => {
+                    let title = payload["title"]
+                        .as_str()
+                        .unwrap_or("a tool call from before this range");
+                    self.entries.push(Entry {
+                        seq,
+                        at,
+                        role: "tool",
+                        block: None,
+                        text: title.to_owned(),
+                        status: payload["status"].as_str().map(str::to_owned),
+                        output: tool_output(payload),
+                    });
+                    if let Some(id) = payload["toolCallId"].as_str() {
+                        self.tools.insert(id.to_owned(), self.entries.len() - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// How much text the entries hold so far, to know when a read has enough.
+    fn size(&self) -> usize {
+        self.entries.iter().map(|e| e.text.len()).sum()
+    }
+}
+
+/// The text a tool call printed, as ACP's `content` says it.
+fn tool_output(payload: &Value) -> Vec<String> {
+    payload["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["content"]["text"].as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The first `max` characters of `text`, with how many it left out.
+fn cut(text: &str, max: usize) -> (&str, usize) {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => (&text[..at], text[at..].chars().count()),
+        None => (text, 0),
+    }
+}
+
+impl Entry {
+    fn render(&self) -> String {
+        let (text, left) = cut(&self.text, READ_CAP);
+        let mut out = format!("#{} {}: {}", self.seq, self.role, text);
+        if left > 0 {
+            out.push_str(&format!(
+                " […{left} more characters, cut at the size limit of one read]"
+            ));
+        }
+        if let Some(status) = &self.status {
+            out.push_str(&format!(" ({status})"));
+        }
+        for output in &self.output {
+            let (shown, left) = cut(output.trim_end(), TOOL_OUTPUT_CAP);
+            out.push_str("\n    output: ");
+            out.push_str(&shown.replace('\n', "\n    "));
+            if left > 0 {
+                out.push_str(&format!(" […{left} more characters]"));
+            }
+        }
+        out
+    }
+}
+
+/// The entries as text, as many as fit in `cap` characters (at least the first), with where the next read starts when
+/// some didn't.
+fn render(entries: &[Entry], cap: usize) -> (String, Option<i64>) {
+    let mut out = String::new();
+    let mut day = None;
+    for (i, entry) in entries.iter().enumerate() {
+        let line = entry.render();
+        if i > 0 && out.len() + line.len() > cap {
+            return (out, Some(entry.seq));
+        }
+        let this_day = entry.at.date_naive();
+        if day != Some(this_day) {
+            out.push_str(&format!("--- {} ---\n", this_day));
+            day = Some(this_day);
+        }
+        out.push_str(&line);
+        out.push_str("\n\n");
+    }
+    (out, None)
+}
+
+/// Where a read of a session's events from `from` to `to` (inclusive) ends up: the text, and the seq to carry on from
+/// if it was cut.
+async fn read_events(
+    db: &PgPool,
+    session: Uuid,
+    from: i64,
+    to: i64,
+) -> sqlx::Result<(Vec<Entry>, Option<i64>)> {
+    let mut transcript = Transcript::default();
+    let mut next = from;
+    loop {
+        let rows = sqlx::query(
+            "select seq, created_at, payload from session_events where session_id = $1 and seq >= $2 and seq <= $3 \
+             order by seq limit $4",
+        )
+        .bind(session)
+        .bind(next)
+        .bind(to)
+        .bind(PAGE)
+        .fetch_all(db)
+        .await?;
+        let full = rows.len() as i64 == PAGE;
+        for row in &rows {
+            transcript.push(row.get(0), row.get(1), &row.get::<Value, _>(2));
+            next = row.get::<i64, _>(0) + 1;
+        }
+        if !full {
+            return Ok((transcript.entries, None));
+        }
+        if transcript.size() > READ_CAP {
+            // The last entry may go on in the events not read: leave it for the next read, whole.
+            let mut entries = transcript.entries;
+            if entries.len() > 1 {
+                let last = entries.pop().expect("more than one");
+                return Ok((entries, Some(last.seq)));
+            }
+            return Ok((entries, Some(next)));
+        }
+    }
+}
+
+// ---- The tools ---------------------------------------------------------------------------------------------------
+
+/// The tools, for a session that `others` (holds the `history` grant): its own history is always there to search and
+/// read.
+pub fn tools(others: bool) -> Vec<Value> {
+    let scope = if others {
+        "this session's history and the user's other sessions' on the repositories you hold"
+    } else {
+        "this session's history only (you don't hold the `history` grant for the user's other sessions)"
+    };
+    vec![
+        json!({
+            "name": LIST,
+            "description": format!("List the sessions whose history you can read: {scope}. Each has its id, title, repository, when it was last active, its parent, its last seq and the work items it's linked to. Use it to find an earlier session by what it was about."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "owner/name: only sessions on this repository"},
+                    "limit": {"type": "integer", "description": "How many, newest first; default 30, at most 100"},
+                },
+            },
+        }),
+        json!({
+            "name": SEARCH,
+            "description": format!("Search what was said and done in {scope}: messages, notices and tool call titles, best matches first, each with its session id and seq. Use it to find what an earlier session said or decided and why, or what was said in this one before compaction dropped it. Words match by stem; quote a phrase to match it exactly, put - before a word to leave it out. Then `sessions_read` around a hit's seq."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "session": {"type": "string", "description": "A session id: search only that one"},
+                    "limit": {"type": "integer", "description": "Default 10, at most 25"},
+                },
+                "required": ["query"],
+            },
+        }),
+        json!({
+            "name": READ,
+            "description": "Read a stretch of a session's history as text, word for word: messages, notices and tool calls with their status. Long tool output is cut short and the answer says where a long read was cut, and what `from_seq` carries on. Use it to see around a `sessions_search` hit, or to read back what this session said before compaction. Without `from_seq` it starts at the beginning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "The session's id; default this session"},
+                    "from_seq": {"type": "integer", "description": "The first seq to read; default the beginning"},
+                    "to_seq": {"type": "integer", "description": "The last seq to read; default the end"},
+                },
+            },
+        }),
+    ]
+}
+
+pub async fn call(
+    db: &PgPool,
+    reader: &SessionRow,
+    name: &str,
+    arguments: &Value,
+) -> Result<String, String> {
+    let failed = |e: sqlx::Error| format!("couldn't read the histories: {e}");
+    match name {
+        LIST => list(db, reader, arguments).await.map_err(failed)?,
+        SEARCH => search(db, reader, arguments).await.map_err(failed)?,
+        READ => read(db, reader, arguments).await.map_err(failed)?,
+        _ => Err(format!("{name} isn't a history tool")),
+    }
+}
+
+fn session_arg(arguments: &Value) -> Result<Option<Uuid>, String> {
+    match arguments["session"].as_str().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(id) => id
+            .parse()
+            .map(Some)
+            .map_err(|_| "`session` is a session's id".to_owned()),
+    }
+}
+
+/// What a session that can't be read looks like: the same whether it doesn't exist or isn't the reader's to read.
+const NO_SUCH: &str = "no such session, or its history isn't yours to read";
+
+fn when(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M").to_string()
+}
+
+async fn list(
+    db: &PgPool,
+    reader: &SessionRow,
+    arguments: &Value,
+) -> sqlx::Result<Result<String, String>> {
+    let limit = arguments["limit"].as_i64().unwrap_or(30).clamp(1, 100) as usize;
+    let repo = arguments["repo"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    let all = readable(db, reader, None).await?;
+    let sessions: Vec<&SessionRow> = all
+        .iter()
+        .filter(|s| repo.is_none_or(|wanted| repos_of(s).iter().any(|r| same_repo(r, wanted))))
+        .take(limit)
+        .collect();
+    if sessions.is_empty() {
+        return Ok(Ok("No sessions.".into()));
+    }
+    let ids: Vec<Uuid> = sessions.iter().map(|s| s.id).collect();
+    let texts: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    let last: HashMap<Uuid, i64> = sqlx::query(
+        "select session_id, max(seq) from session_events where session_id = any($1) group by session_id",
+    )
+    .bind(&ids)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect();
+    // The work items a session is linked to, from the graphs the reader holds.
+    let graphs: HashSet<String> = reader
+        .grants()
+        .iter()
+        .filter(|g| g.capability == capability::WORK)
+        .filter_map(|g| g.param("graph").map(str::to_owned))
+        .collect();
+    let mut items: HashMap<String, Vec<String>> = HashMap::new();
+    for row in sqlx::query(
+        "select l.target, i.title, i.graph_id::text from work_links l join work_items i on i.id = l.item_id \
+         where l.kind = 'session' and l.target = any($1) order by i.created_at",
+    )
+    .bind(&texts)
+    .fetch_all(db)
+    .await?
+    {
+        if graphs.contains(&row.get::<String, _>(2)) {
+            items.entry(row.get(0)).or_default().push(row.get(1));
+        }
+    }
+    let mut out = String::new();
+    for s in sessions {
+        let children = all.iter().filter(|c| c.parent_id == Some(s.id)).count();
+        out.push_str(&format!("{} \"{}\"", s.id, s.title));
+        let repos = repos_of(s);
+        if !repos.is_empty() {
+            out.push_str(&format!(" on {}", repos.join(", ")));
+        }
+        out.push_str(&format!(
+            ", active {}, events up to #{}",
+            when(s.active_at),
+            last.get(&s.id).copied().unwrap_or(0)
+        ));
+        if let Some(parent) = s.parent_id {
+            out.push_str(&format!(", sub-session of {parent}"));
+        }
+        if children > 0 {
+            out.push_str(&format!(", {children} sub-sessions"));
+        }
+        if s.id == reader.id {
+            out.push_str(" (this session)");
+        }
+        if let Some(titles) = items.get(&s.id.to_string()) {
+            out.push_str(&format!(", work: {}", titles.join("; ")));
+        }
+        out.push('\n');
+    }
+    Ok(Ok(out))
+}
+
+async fn search(
+    db: &PgPool,
+    reader: &SessionRow,
+    arguments: &Value,
+) -> sqlx::Result<Result<String, String>> {
+    let Some(query) = arguments["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    else {
+        return Ok(Err("give the `query` to search for".into()));
+    };
+    let only = match session_arg(arguments) {
+        Ok(only) => only,
+        Err(e) => return Ok(Err(e)),
+    };
+    let limit = arguments["limit"].as_i64().unwrap_or(10).clamp(1, 25);
+    let sessions = readable(db, reader, only).await?;
+    if sessions.is_empty() {
+        return Ok(Err(NO_SUCH.into()));
+    }
+    let ids: Vec<Uuid> = sessions.iter().map(|s| s.id).collect();
+    let rows = sqlx::query(
+        "select x.session_id, x.seq, x.role, e.created_at, \
+                ts_headline('english', x.body, x.q, 'MaxFragments=1, MaxWords=40, MinWords=15, StartSel=**, StopSel=**') \
+         from (select t.session_id, t.seq, t.role, t.body, q.q, ts_rank_cd(t.tsv, q.q, 1) as rank \
+               from session_text t, (select websearch_to_tsquery('english', $1) as q) q \
+               where t.session_id = any($2) and t.tsv @@ q.q \
+               order by rank desc, t.seq desc limit $3) x \
+         join session_events e on e.seq = x.seq \
+         order by x.rank desc, x.seq desc",
+    )
+    .bind(query)
+    .bind(&ids)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Ok(format!("No matches for \"{query}\".")));
+    }
+    let titles: HashMap<Uuid, &str> = sessions.iter().map(|s| (s.id, s.title.as_str())).collect();
+    let mut out = format!("{} matches for \"{query}\", best first:\n\n", rows.len());
+    for row in rows {
+        let session: Uuid = row.get(0);
+        let snippet: String = row.get(4);
+        out.push_str(&format!(
+            "session {session} \"{}\", #{} {} ({}): {}\n\n",
+            titles.get(&session).copied().unwrap_or_default(),
+            row.get::<i64, _>(1),
+            row.get::<String, _>(2),
+            when(row.get(3)),
+            snippet.split_whitespace().collect::<Vec<_>>().join(" "),
+        ));
+    }
+    Ok(Ok(out))
+}
+
+async fn read(
+    db: &PgPool,
+    reader: &SessionRow,
+    arguments: &Value,
+) -> sqlx::Result<Result<String, String>> {
+    let id = match session_arg(arguments) {
+        Ok(id) => id.unwrap_or(reader.id),
+        Err(e) => return Ok(Err(e)),
+    };
+    let Some(target) = readable(db, reader, Some(id)).await?.into_iter().next() else {
+        return Ok(Err(NO_SUCH.into()));
+    };
+    let last: i64 = sqlx::query_scalar(
+        "select coalesce(max(seq), 0) from session_events where session_id = $1",
+    )
+    .bind(target.id)
+    .fetch_one(db)
+    .await?;
+    let from = arguments["from_seq"].as_i64().unwrap_or(1).max(1);
+    let to = arguments["to_seq"].as_i64().unwrap_or(i64::MAX);
+    let (entries, resume) = read_events(db, target.id, from, to).await?;
+    let heading = format!(
+        "Session {} \"{}\", its events end at #{last}.\n\n",
+        target.id, target.title
+    );
+    if entries.is_empty() {
+        return Ok(Ok(format!(
+            "{heading}Nothing to read from #{from}{}.",
+            if to == i64::MAX {
+                String::new()
+            } else {
+                format!(" to #{to}")
+            }
+        )));
+    }
+    let (text, cut_at) = render(&entries, READ_CAP);
+    let mut out = format!("{heading}{text}");
+    if let Some(next) = cut_at.or(resume) {
+        out.push_str(&format!(
+            "Cut at the size limit of one read: carry on with from_seq={next}.\n"
+        ));
+    }
+    Ok(Ok(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sloppod_contracts::Grant;
+
+    fn row(owner: &str) -> SessionRow {
+        SessionRow::for_test(Uuid::new_v4(), owner)
+    }
+
+    fn grants(names: &[(&str, Value)]) -> Vec<Grant> {
+        names
+            .iter()
+            .map(|(c, p)| Grant::new(c, p.clone()))
+            .collect()
+    }
+
+    fn repo(name: &str) -> (&'static str, Value) {
+        ("repo", json!({"repo": name, "access": "rw", "branch": "b"}))
+    }
+
+    fn with(owner: &str, held: &[(&str, Value)]) -> SessionRow {
+        let mut row = row(owner);
+        row.set_grants(&grants(held));
+        row
+    }
+
+    #[test]
+    fn a_session_always_reads_its_own() {
+        let mine = with("alice", &[]);
+        assert!(may_read(&mine, &mine));
+    }
+
+    #[test]
+    fn another_sessions_history_needs_the_grant_and_its_repositories() {
+        let history = ("history", json!({}));
+        let reader = with("alice", &[history.clone(), repo("a/one"), repo("a/two")]);
+        let on = |owner: &str, repos: &[&str]| {
+            let held: Vec<_> = repos.iter().map(|r| repo(r)).collect();
+            with(owner, &held)
+        };
+        // A repository the reader holds, in either spelling.
+        assert!(may_read(&reader, &on("alice", &["a/one"])));
+        assert!(may_read(&reader, &on("alice", &["A/One"])));
+        assert!(may_read(&reader, &on("alice", &["a/one", "a/two"])));
+        // One it doesn't hold, or one it holds and one it doesn't.
+        assert!(!may_read(&reader, &on("alice", &["a/three"])));
+        assert!(!may_read(&reader, &on("alice", &["a/one", "a/three"])));
+        // On no repository: nothing the reader's cover.
+        assert!(!may_read(&reader, &on("alice", &[])));
+        // The repository named on the row counts too.
+        let mut named = on("alice", &[]);
+        named.repo = Some("a/three".into());
+        assert!(!may_read(&reader, &named));
+        named.repo = Some("a/one".into());
+        assert!(may_read(&reader, &named));
+        // Another owner's, whatever the repository.
+        assert!(!may_read(&reader, &on("bob", &["a/one"])));
+        // Without the grant, even a session on the reader's own repository.
+        let without = with("alice", &[repo("a/one")]);
+        assert!(!may_read(&without, &on("alice", &["a/one"])));
+        // A grant of history alone covers no repository.
+        let none = with("alice", &[history]);
+        assert!(!may_read(&none, &on("alice", &["a/one"])));
+        // Deleted sessions are left out.
+        let mut deleted = on("alice", &["a/one"]);
+        deleted.deleted_at = Some(Utc::now());
+        assert!(!may_read(&reader, &deleted));
+    }
+
+    #[test]
+    fn reviewers_and_utility_sessions_read_nothing_not_even_their_own() {
+        let held = [("history", json!({})), repo("a/one")];
+        for kind in [SessionKind::Review, SessionKind::Utility] {
+            let mut reader = with("alice", &held);
+            reader.kind = kind;
+            let other = with("alice", &[repo("a/one")]);
+            assert!(!may_read(&reader, &other));
+            assert!(!may_read(&reader, &reader));
+        }
+        // Nor is a reviewer's or utility session's history readable.
+        let reader = with("alice", &held);
+        for kind in [SessionKind::Review, SessionKind::Utility] {
+            let mut target = with("alice", &[repo("a/one")]);
+            target.kind = kind;
+            assert!(!may_read(&reader, &target));
+        }
+    }
+
+    #[test]
+    fn what_is_said_is_what_a_person_reads() {
+        let chunk = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        assert_eq!(piece(&chunk("hi")).unwrap().text, "hi");
+        assert_eq!(piece(&chunk("")), None);
+        assert_eq!(
+            piece(&chunk(" ")).unwrap().text,
+            " ",
+            "a chunk may be a space"
+        );
+        assert_eq!(
+            piece(
+                &json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}})
+            ),
+            None
+        );
+        assert_eq!(piece(&json!({"sessionUpdate": "usage_update"})), None);
+        let notice = piece(
+            &json!({"sessionUpdate": "notice", "title": "Stopped", "description": "by the user"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (notice.role, notice.text.as_str()),
+            ("notice", "Stopped: by the user")
+        );
+        let told = piece(&json!({"sessionUpdate": "user_message_chunk", "messageId": "m", "content": {"type": "text", "text": "sloppod: x"}, "_meta": {"sloppod": {"notice": true}}})).unwrap();
+        assert_eq!(told.role, "notice");
+        let tool = piece(&json!({"sessionUpdate": "tool_call", "title": "Read a.rs"})).unwrap();
+        assert_eq!((tool.role, tool.block), ("tool", None));
+    }
+
+    #[test]
+    fn a_transcript_joins_chunks_and_follows_tool_calls() {
+        let at = Utc::now();
+        let mut t = Transcript::default();
+        let agent = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        let user = |id: &str, text: &str| json!({"sessionUpdate": "user_message_chunk", "messageId": id, "content": {"type": "text", "text": text}});
+        t.push(1, at, &user("m1", "Fix the"));
+        t.push(2, at, &user("m1", "build."));
+        t.push(3, at, &user("m2", "Another."));
+        t.push(4, at, &agent("On "));
+        t.push(5, at, &agent("it."));
+        t.push(6, at, &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run tests", "status": "pending"}));
+        t.push(7, at, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "ok\n".repeat(1000)}}]}));
+        // Something between two chunks ends the message.
+        t.push(8, at, &agent("A"));
+        t.push(9, at, &json!({"sessionUpdate": "usage_update"}));
+        t.push(10, at, &agent("B"));
+        let texts: Vec<_> = t
+            .entries
+            .iter()
+            .map(|e| (e.seq, e.role, e.text.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (1, "user", "Fix the\nbuild."),
+                (3, "user", "Another."),
+                (4, "agent", "On it."),
+                (6, "tool", "Run tests"),
+                (8, "agent", "A"),
+                (10, "agent", "B"),
+            ]
+        );
+        let (text, cut_at) = render(&t.entries, READ_CAP);
+        assert_eq!(cut_at, None);
+        assert!(text.contains("#6 tool: Run tests (completed)\n    output: ok\n    ok"));
+        assert!(
+            text.contains("more characters]"),
+            "long tool output is cut short"
+        );
+        assert!(text.contains("#4 agent: On it."));
+        // A read that won't fit says where to carry on.
+        let (small, cut_at) = render(&t.entries, 30);
+        assert!(small.contains("#1 user"));
+        assert_eq!(cut_at, Some(3));
+    }
+}
+
+#[cfg(test)]
+mod db_tests {
+    use sloppod_contracts::Grant;
+    use sloppod_protocol::api::ReviewPolicy;
+
+    use super::*;
+    use crate::db::NewSessionRow;
+
+    async fn make(
+        db: &PgPool,
+        owner: &str,
+        title: &str,
+        repo: Option<&str>,
+        mut grants: Vec<Grant>,
+    ) -> SessionRow {
+        let id = Uuid::now_v7();
+        if let Some(repo) = repo {
+            grants.push(Grant::new(
+                "repo",
+                json!({"repo": repo, "access": "rw", "branch": "b"}),
+            ));
+        }
+        db::insert_session(
+            db,
+            NewSessionRow {
+                id,
+                owner,
+                title,
+                custom_title: true,
+                pending_prompt: "",
+                agent: "claude-code",
+                kind: SessionKind::Work,
+                review: ReviewPolicy::Off,
+                model: None,
+                repo,
+                grants: &grants,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn history() -> Grant {
+        Grant::new("history", json!({}))
+    }
+
+    async fn say(db: &PgPool, session: &SessionRow, role: &str, text: &str) -> i64 {
+        let update = match role {
+            "user" => {
+                json!({"sessionUpdate": "user_message_chunk", "messageId": "m", "content": {"type": "text", "text": text}})
+            }
+            _ => {
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+            }
+        };
+        db::append_event(db, session.id, &update).await.unwrap().0
+    }
+
+    async fn ask(
+        db: &PgPool,
+        reader: &SessionRow,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
+        // As the tool call does: the reader as its row is then.
+        let fresh = db::get_session(db, reader.id).await.unwrap().unwrap();
+        call(db, &fresh, tool, &arguments).await
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn search_finds_phrases_that_span_chunks_and_names_where_they_start(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        say(&db, &me, "user", "Why did we pick").await;
+        let start = say(&db, &me, "agent", "Postgres full-text").await;
+        say(&db, &me, "agent", " search over a separate table").await;
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "usage_update"}))
+            .await
+            .unwrap();
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read the migrations file"})).await.unwrap();
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "secretthought"}})).await.unwrap();
+
+        let found = ask(&db, &me, SEARCH, json!({"query": "\"full-text search\""}))
+            .await
+            .unwrap();
+        assert!(found.contains(&format!("#{start} agent")), "{found}");
+        assert!(
+            found.contains("**Postgres full-text search**")
+                || found.contains("**full-text search**")
+                || found.contains("**full**"),
+            "{found}"
+        );
+        // Tool call titles and stems; thoughts aren't indexed.
+        assert!(
+            ask(&db, &me, SEARCH, json!({"query": "migrations"}))
+                .await
+                .unwrap()
+                .contains("tool")
+        );
+        assert!(
+            ask(&db, &me, SEARCH, json!({"query": "tables"}))
+                .await
+                .unwrap()
+                .contains("separate")
+        );
+        assert!(
+            ask(&db, &me, SEARCH, json!({"query": "secretthought"}))
+                .await
+                .unwrap()
+                .starts_with("No matches")
+        );
+        assert!(ask(&db, &me, SEARCH, json!({"query": "  "})).await.is_err());
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn sessions_read_only_what_the_rule_lets_them(db: PgPool) {
+        let repo = Some("a/one");
+        let reader = make(&db, "alice", "reader", repo, vec![history()]).await;
+        let same = make(&db, "alice", "same repo", repo, vec![]).await;
+        let other_repo = make(&db, "alice", "other repo", Some("a/two"), vec![]).await;
+        let bare = make(&db, "alice", "no repo", None, vec![]).await;
+        let bobs = make(&db, "bob", "bobs", repo, vec![]).await;
+        let deleted = make(&db, "alice", "deleted", repo, vec![]).await;
+        let below = make(&db, "alice", "below a deleted one", repo, vec![]).await;
+        db::set_parent(&db, below.id, deleted.id).await.unwrap();
+        let ungranted = make(&db, "alice", "ungranted", repo, vec![]).await;
+        for s in [
+            &reader,
+            &same,
+            &other_repo,
+            &bare,
+            &bobs,
+            &deleted,
+            &below,
+            &ungranted,
+        ] {
+            say(&db, s, "agent", &format!("zebra in {}", s.title)).await;
+        }
+        db::mark_deleted(&db, deleted.id).await.unwrap();
+
+        let found = ask(&db, &reader, SEARCH, json!({"query": "zebra"}))
+            .await
+            .unwrap();
+        for readable in ["in reader", "in same repo", "in ungranted"] {
+            assert!(found.contains(readable), "{found}");
+        }
+        for hidden in [
+            "other repo",
+            "no repo",
+            "bobs",
+            "deleted",
+            "below a deleted one",
+        ] {
+            assert!(!found.contains(hidden), "{hidden}: {found}");
+        }
+        let listed = ask(&db, &reader, LIST, json!({})).await.unwrap();
+        assert_eq!(listed.lines().count(), 3, "{listed}");
+        assert!(listed.contains("(this session)"));
+        assert!(
+            ask(&db, &reader, LIST, json!({"repo": "A/TWO"}))
+                .await
+                .unwrap()
+                .starts_with("No sessions")
+        );
+
+        // Reading is refused the same way whether the session exists or not.
+        for target in [
+            other_repo.id,
+            bare.id,
+            bobs.id,
+            deleted.id,
+            below.id,
+            Uuid::new_v4(),
+        ] {
+            let refused = ask(&db, &reader, READ, json!({"session": target.to_string()})).await;
+            assert_eq!(refused, Err(NO_SUCH.to_owned()), "{target}");
+            let searched = ask(
+                &db,
+                &reader,
+                SEARCH,
+                json!({"query": "zebra", "session": target.to_string()}),
+            )
+            .await;
+            assert_eq!(searched, Err(NO_SUCH.to_owned()), "{target}");
+        }
+        assert!(
+            ask(&db, &reader, READ, json!({"session": same.id.to_string()}))
+                .await
+                .unwrap()
+                .contains("zebra in same repo")
+        );
+
+        // Without the grant, a session has only its own history, whatever repository it's on.
+        let alone = ask(&db, &same, SEARCH, json!({"query": "zebra"}))
+            .await
+            .unwrap();
+        assert!(
+            alone.contains("in same repo")
+                && !alone.contains("in reader")
+                && !alone.contains("in ungranted"),
+            "{alone}"
+        );
+        assert_eq!(
+            ask(&db, &same, READ, json!({"session": reader.id.to_string()})).await,
+            Err(NO_SUCH.to_owned())
+        );
+        assert!(
+            ask(&db, &same, READ, json!({}))
+                .await
+                .unwrap()
+                .contains("zebra in same repo")
+        );
+
+        // The decision is the grants' as they are then: revoked, it's gone at once.
+        sqlx::query("delete from session_grants where session_id = $1 and capability = 'history'")
+            .bind(reader.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            ask(&db, &reader, READ, json!({"session": same.id.to_string()})).await,
+            Err(NO_SUCH.to_owned())
+        );
+        assert!(
+            ask(&db, &reader, READ, json!({}))
+                .await
+                .unwrap()
+                .contains("zebra in reader")
+        );
+
+        // Reviewers and utility sessions read nothing, not even their own.
+        for kind in ["review", "utility"] {
+            sqlx::query("update sessions set kind = $2 where id = $1")
+                .bind(reader.id)
+                .bind(kind)
+                .execute(&db)
+                .await
+                .unwrap();
+            assert!(ask(&db, &reader, READ, json!({})).await.is_err());
+            assert!(
+                ask(&db, &reader, SEARCH, json!({"query": "zebra"}))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                readable(
+                    &db,
+                    &db::get_session(&db, reader.id).await.unwrap().unwrap(),
+                    None
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+        }
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_read_is_a_verbatim_range_that_says_when_it_cut(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let first = say(&db, &me, "user", "Start here").await;
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run it", "status": "pending"})).await.unwrap();
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(2000)}}]})).await.unwrap();
+        let reply = say(&db, &me, "agent", "Done.").await;
+
+        let all = ask(&db, &me, READ, json!({})).await.unwrap();
+        assert!(all.contains(&format!("#{first} user: Start here")), "{all}");
+        assert!(
+            all.contains("Run it (completed)") && all.contains("1400 more characters"),
+            "{all}"
+        );
+        assert!(!all.contains("Cut at"));
+        let tail = ask(&db, &me, READ, json!({"from_seq": reply, "to_seq": reply}))
+            .await
+            .unwrap();
+        assert!(tail.contains("Done.") && !tail.contains("Start here"));
+        assert!(
+            ask(&db, &me, READ, json!({"from_seq": reply + 1}))
+                .await
+                .unwrap()
+                .contains("Nothing to read")
+        );
+
+        // Past the size of one read it stops at a whole message, and says where to go on.
+        for i in 0..8 {
+            say(&db, &me, "user", &format!("{i} {}", "word ".repeat(2000))).await;
+            db::append_event(&db, me.id, &json!({"sessionUpdate": "usage_update"}))
+                .await
+                .unwrap();
+        }
+        let big = ask(&db, &me, READ, json!({"from_seq": reply + 1}))
+            .await
+            .unwrap();
+        let next: i64 = big
+            .rsplit("from_seq=")
+            .next()
+            .unwrap()
+            .trim()
+            .trim_end_matches('.')
+            .parse()
+            .unwrap();
+        assert!(big.contains("Cut at the size limit"), "{big}");
+        let rest = ask(&db, &me, READ, json!({"from_seq": next}))
+            .await
+            .unwrap();
+        assert!(rest.contains(&format!("#{next} user: ")), "{rest}");
+        assert!(rest.contains("#11 user: 3 "), "{rest}");
+        let last = ask(&db, &me, READ, json!({"from_seq": 17})).await.unwrap();
+        assert!(
+            last.contains("7 word") && !last.contains("Cut at"),
+            "{last}"
+        );
+    }
+
+    /// The index the runtime builds as it stores events is the one migration 0048 backfills from them.
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn the_backfill_builds_the_rows_the_runtime_does(db: PgPool) {
+        let a = make(&db, "alice", "a", None, vec![]).await;
+        let b = make(&db, "alice", "b", None, vec![]).await;
+        let events = [
+            json!({"sessionUpdate": "user_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "one"}}),
+            json!({"sessionUpdate": "user_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "two"}}),
+            json!({"sessionUpdate": "user_message_chunk", "messageId": "m2", "content": {"type": "text", "text": "three"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "He"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "llo "}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": ""}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "there"}}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read x"}),
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}}),
+            json!({"sessionUpdate": "notice", "severity": "info", "title": "Stopped", "description": "by you"}),
+            json!({"sessionUpdate": "user_message_chunk", "messageId": "n", "content": {"type": "text", "text": "told"}, "_meta": {"sloppod": {"notice": true}}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "x"}}),
+            json!({"sessionUpdate": "usage_update"}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "y"}}),
+        ];
+        // Interleaved, so the sessions' events aren't next to each other in seq.
+        for event in &events {
+            for s in [&a, &b] {
+                db::append_event(&db, s.id, event).await.unwrap();
+            }
+        }
+        let rows = |db: &PgPool| {
+            let db = db.clone();
+            async move {
+                sqlx::query("select session_id, seq, last_seq, role, block, body from session_text order by session_id, seq")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.get::<Uuid, _>(0), r.get::<i64, _>(1), r.get::<i64, _>(2), r.get::<String, _>(3), r.get::<Option<String>, _>(4), r.get::<String, _>(5)))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let live = rows(&db).await;
+        assert_eq!(live.iter().filter(|r| r.0 == a.id).count(), 9, "{live:?}");
+        assert!(
+            live.iter().any(|r| r.5 == "Hello there" || r.5 == "Hello "),
+            "{live:?}"
+        );
+        assert!(live.iter().any(|r| r.5 == "one\ntwo"));
+        sqlx::query("truncate session_text")
+            .execute(&db)
+            .await
+            .unwrap();
+        // Only the part of the migration that builds the table's rows.
+        let migration = include_str!("../migrations/0048_session_history.sql");
+        let backfill = &migration[migration.find("insert into session_text").unwrap()..];
+        sqlx::raw_sql(backfill).execute(&db).await.unwrap();
+        assert_eq!(rows(&db).await, live);
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn the_grant_is_backfilled_for_top_level_sessions_only(db: PgPool) {
+        let top = make(&db, "alice", "top", None, vec![]).await;
+        let child = make(&db, "alice", "child", None, vec![]).await;
+        db::set_parent(&db, child.id, top.id).await.unwrap();
+        let deleted = make(&db, "alice", "deleted", None, vec![]).await;
+        db::mark_deleted(&db, deleted.id).await.unwrap();
+        let review = make(&db, "alice", "review", None, vec![]).await;
+        sqlx::query("update sessions set kind = 'review' where id = $1")
+            .bind(review.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let migration = include_str!("../migrations/0048_session_history.sql");
+        sqlx::raw_sql(&migration[..migration.find("-- The text of a session").unwrap()])
+            .execute(&db)
+            .await
+            .unwrap();
+        let has = |id: Uuid| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("select count(*) from session_grants where session_id = $1 and capability = 'history'")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(has(top.id).await, 1);
+        for id in [child.id, deleted.id, review.id] {
+            assert_eq!(has(id).await, 0);
+        }
+    }
+}

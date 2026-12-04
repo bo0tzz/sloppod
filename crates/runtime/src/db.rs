@@ -342,6 +342,28 @@ pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Session
     .await
 }
 
+/// The owner's work sessions that are live: not deleted, and not below a deleted one (restoring a sub-session leaves its
+/// deleted parent deleted). `only` narrows it to one session. What a session may read of the others' histories starts
+/// from this list (`history::readable`).
+pub async fn live_work_sessions(
+    db: &PgPool,
+    owner: &str,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with recursive up as (select id as root, id, parent_id, deleted_at from sessions \
+           where owner = $1 and kind = 'work' \
+           union all select up.root, p.id, p.parent_id, p.deleted_at from sessions p join up on p.id = up.parent_id) \
+         select {SESSION_COLUMNS} from sessions where owner = $1 and kind = 'work' \
+         and ($2::uuid is null or id = $2) \
+         and id not in (select root from up where deleted_at is not null) order by active_at desc"
+    )))
+    .bind(owner)
+    .bind(only)
+    .fetch_all(db)
+    .await
+}
+
 /// The owner's sessions that are deleted but not purged yet, most recently deleted first.
 pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -945,6 +967,10 @@ pub async fn append_event(
         .bind(id)
         .execute(db)
         .await?;
+    // What's searched is derived from the log: a failure to index it costs a search hit, not the event.
+    if let Err(e) = crate::history::index(db, id, seq, payload).await {
+        tracing::warn!(session = %id, seq, error = %e, "indexing an event for search");
+    }
     Ok((seq, at))
 }
 

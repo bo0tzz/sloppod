@@ -17,6 +17,7 @@ mod enforcer;
 mod github;
 mod grants;
 mod highlights;
+mod history;
 mod identity;
 mod inference;
 mod lifecycle;

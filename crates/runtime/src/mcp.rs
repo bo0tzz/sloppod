@@ -17,7 +17,7 @@ use sloppod_protocol::api::{ProposalStatus, SessionKind};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::{AppState, db, proposals, reviews, subsessions, work};
+use crate::{AppState, db, history, proposals, reviews, subsessions, work};
 
 /// Every protocol version the endpoint serves, newest first. The first is the stateless era (2026-07-28: every request
 /// carries its version and client capabilities in `_meta`); the others are the era of `initialize`.
@@ -677,6 +677,11 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
             crate::capabilities::holds(&context, &crate::capabilities::Part::Spawn),
         ));
     }
+    // A session always has its own history to read; the others' need the grant (#506).
+    tools.extend(history::tools(crate::capabilities::holds(
+        &context,
+        &crate::capabilities::Part::History,
+    )));
     tools.extend(work::agent::tools(&context));
     tools
 }
@@ -756,6 +761,9 @@ async fn call(state: &AppState, session: Uuid, params: &Value) -> Value {
         "list_sessions" => subsessions::list(state, session).await,
         "message_session" => subsessions::message(state, session, &arguments).await,
         "park_session" => subsessions::park(state, session, &arguments).await,
+        history::LIST | history::SEARCH | history::READ => {
+            history::call(&state.db, &row, name, &arguments).await
+        }
         work::agent::LIST | work::agent::UPDATE => {
             work::agent::call(&state.db, &row.context(), name, &arguments).await
         }
@@ -963,6 +971,24 @@ fn grant_list(grants: &[sloppod_protocol::api::Grant], role: &SessionRole) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reviewers never read histories (#506); a work session always has the tools, for its own.
+    #[test]
+    fn a_reviewer_has_no_history_tools() {
+        let names = |tools: Vec<Value>| {
+            tools
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        for tool in [history::LIST, history::SEARCH, history::READ] {
+            assert!(!names(review_tools()).contains(&tool.to_owned()), "{tool}");
+            assert!(
+                names(history::tools(false)).contains(&tool.to_owned()),
+                "{tool}"
+            );
+        }
+    }
 
     #[test]
     fn an_agent_hears_when_its_tools_change_from_what_it_was_given() {
