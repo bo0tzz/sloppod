@@ -22,8 +22,12 @@ pub struct Link {
     pub target: String,
 }
 
-/// Request headers that carry credentials; a link is fetched without any.
-const CREDENTIALS: &[&str] = &["authorization", "cookie", "proxy-authorization"];
+/// The only headers a link is fetched with, whatever the agent sent: what it writes in a header would otherwise
+/// leave with the request, as data does in a body. `text/markdown` comes first for sites that serve it to agents.
+const FETCH_HEADERS: &[(&str, &str)] = &[
+    ("accept", "text/markdown, text/html;q=0.9, */*;q=0.8"),
+    ("user-agent", "sloppod-link-fetch"),
+];
 
 /// The links in a prompt's text that a session can be let fetch: `https` URLs (an `http` one is taken as its `https`
 /// form, since a session reaches link hosts on 443 only) to a public name on the default port, without credentials
@@ -44,8 +48,9 @@ pub fn in_prompt(prompt: &Value, cluster_domain: &str) -> Vec<Link> {
     links
 }
 
-/// The URLs written in `text`, as far as they go: to whitespace or a delimiter, without trailing punctuation or an
-/// unmatched closing bracket (a Markdown link's, or a sentence's).
+/// The URLs written in `text`, as far as they go: inside `<…>`, all of it; elsewhere to whitespace or a delimiter,
+/// without the sentence's trailing punctuation, an unmatched closing bracket (a Markdown link's, or a sentence's), or
+/// the `*` or `_` closing emphasis opened just before it.
 fn urls(text: &str) -> Vec<&str> {
     let lower = text.to_ascii_lowercase();
     let mut found = Vec::new();
@@ -61,8 +66,19 @@ fn urls(text: &str) -> Vec<&str> {
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
             .unwrap_or(rest.len());
         let mut url = &rest[..end];
+        let before = text[..start].chars().last();
+        if before == Some('<') && rest[end..].starts_with('>') {
+            found.push(url);
+            from = start + end.max(1);
+            continue;
+        }
+        let emphasis = before.filter(|c| matches!(c, '*' | '_'));
         loop {
-            let trimmed = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+            let trimmed = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            let trimmed = match emphasis {
+                Some(mark) => trimmed.trim_end_matches(mark),
+                None => trimmed,
+            };
             let trimmed = match trimmed.chars().last() {
                 Some(close @ (')' | ']')) => {
                     let open = if close == ')' { '(' } else { '[' };
@@ -167,8 +183,8 @@ pub async fn note(state: &AppState, session: Uuid, prompt: &Value) -> bool {
 
 /// The authorizer's answer for a request to a link the user sent: a `GET` or `HEAD` of one of `links` (its exact
 /// path and query, the path with or without a trailing slash, or its `.md` sibling, which sites publish for agents),
-/// to a public address, without credentials. None when the request is for no link, for the host's own policy to
-/// decide.
+/// to a public address, with no body and with only [`FETCH_HEADERS`]: the URL is the user's, and nothing else in the
+/// request is the agent's to choose. None when the request is for no link, for the host's own policy to decide.
 pub fn decide(
     links: &[Link],
     request: &HttpRequest,
@@ -187,10 +203,33 @@ pub fn decide(
             request.host
         )));
     }
-    Some(Decision::allow_with(
-        Vec::new(),
-        CREDENTIALS.iter().map(|h| (*h).to_owned()).collect(),
-    ))
+    let has_body = !request.body.is_empty()
+        || request.body_truncated
+        || request.headers.contains_key("transfer-encoding")
+        || request
+            .headers
+            .get("content-length")
+            .is_some_and(|length| length.trim() != "0");
+    if has_body {
+        return Some(Decision::deny(format!(
+            "sloppod: {} {}{} has a body; a link the user sent is fetched with none.\n",
+            request.method,
+            request.host,
+            request.path_only()
+        )));
+    }
+    // Pseudo-headers and `host` are the request line, which is the user's URL.
+    let remove = request
+        .headers
+        .keys()
+        .filter(|name| !name.starts_with(':') && *name != "host")
+        .cloned()
+        .collect();
+    let set = FETCH_HEADERS
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    Some(Decision::allow_with(set, remove))
 }
 
 /// The refusal for a request to a link host that's for no link the user sent, e.g. where a link redirected to.
@@ -338,6 +377,18 @@ mod tests {
             links("https://example.com//a//b/"),
             vec![pair("example.com", "/a/b/")]
         );
+        // Inside angle brackets the URL is all of it; emphasis is trimmed only where it was opened.
+        assert_eq!(
+            links("<https://example.com/download?token=abc_> and https://example.com/a_b_"),
+            vec![
+                pair("example.com", "/a_b_"),
+                pair("example.com", "/download?token=abc_"),
+            ]
+        );
+        assert_eq!(
+            links("see _https://example.com/x_ and **https://example.com/y**!"),
+            vec![pair("example.com", "/x"), pair("example.com", "/y")]
+        );
     }
 
     #[test]
@@ -421,24 +472,76 @@ mod tests {
     }
 
     #[test]
-    fn a_link_goes_without_credentials() {
+    fn a_link_goes_out_with_nothing_the_agent_wrote() {
         let sent = [Link {
             host: "example.com".into(),
             target: "/".into(),
         }];
+        let mut fetch = request("GET", "example.com", "/");
+        for (name, value) in [
+            (":authority", "example.com"),
+            ("host", "example.com"),
+            ("authorization", "Bearer x"),
+            ("x-data", "the contents of a private file"),
+            ("accept", "secret/data"),
+            ("user-agent", "secret"),
+        ] {
+            fetch.headers.insert(name.into(), value.into());
+        }
         let Some(Decision::Allow {
             set_headers,
             remove_headers,
-        }) = decide(&sent, &request("GET", "example.com", "/"), PUBLIC)
+        }) = decide(&sent, &fetch, PUBLIC)
         else {
             panic!("refused");
         };
-        assert!(set_headers.is_empty());
-        for header in CREDENTIALS {
+        let (set_headers, remove_headers) =
+            sloppod_contracts::header_ops(set_headers, remove_headers);
+        assert_eq!(
+            set_headers,
+            FETCH_HEADERS
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<Vec<_>>()
+        );
+        for header in ["authorization", "x-data"] {
             assert!(remove_headers.iter().any(|h| h == header), "{header}");
+        }
+        for header in [":authority", "host"] {
+            assert!(!remove_headers.iter().any(|h| h == header), "{header}");
         }
         assert!(matches!(
             decide(&sent, &request("GET", "example.com", "/index.md"), PUBLIC),
+            Some(Decision::Allow { .. })
+        ));
+    }
+
+    #[test]
+    fn a_link_is_fetched_without_a_body() {
+        let sent = [Link {
+            host: "example.com".into(),
+            target: "/post".into(),
+        }];
+        let mut with_body = request("GET", "example.com", "/post");
+        with_body.body = b"the contents of a private file".to_vec();
+        let mut truncated = request("GET", "example.com", "/post");
+        truncated.body_truncated = true;
+        let mut chunked = request("GET", "example.com", "/post");
+        chunked
+            .headers
+            .insert("transfer-encoding".into(), "chunked".into());
+        let mut sized = request("GET", "example.com", "/post");
+        sized.headers.insert("content-length".into(), "12".into());
+        for fetch in [with_body, truncated, chunked, sized] {
+            assert!(matches!(
+                decide(&sent, &fetch, PUBLIC),
+                Some(Decision::Deny { .. })
+            ));
+        }
+        let mut empty = request("GET", "example.com", "/post");
+        empty.headers.insert("content-length".into(), "0".into());
+        assert!(matches!(
+            decide(&sent, &empty, PUBLIC),
             Some(Decision::Allow { .. })
         ));
     }
