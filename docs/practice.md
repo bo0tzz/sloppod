@@ -19,7 +19,7 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 
 ## Short sessions
 
-A session takes one batch of work and ends when it's done; the next batch starts a fresh session ([#510](https://github.com/bo0tzz/sloppod/issues/510)). The session prompt teaches the general part to every session, on any repository ([#532](https://github.com/bo0tzz/sloppod/issues/532)): that every call re-reads the whole context, to aim under 200k and end once a batch is done, the history tools and `session:seq` pointers, and what to write down before ending (the work graph, memory, a handoff), each with the tools the session has. What's specific to working on sloppod:
+A session takes one batch of work and ends when it's done; the next batch starts a fresh session ([#510](https://github.com/bo0tzz/sloppod/issues/510)). The session prompt teaches the general part to every session, on any repository ([#532](https://github.com/bo0tzz/sloppod/issues/532)): to end once a batch is done, since every call re-reads the whole context, the history tools and `session:seq` pointers, and what to write down before ending (the work graph, memory, a handoff), each with the tools the session has. What's specific to working on sloppod:
 
 - **It's what costs most.** The coordinating session that ran from 2026-10-29 to 2026-12-04 averaged 550k tokens a call, and about 80% of what it cost was re-reading its own history. That holds for the coordinator as much as for the sessions it briefs.
 - **A batch is what one brief would cover:** an issue, or a few small related ones, through to their pull requests merging. A coordinating session's batch is a group in the graph, or a day's worth.

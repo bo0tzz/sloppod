@@ -256,11 +256,10 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
         .any(|(_, level)| *level >= crate::work::agent::Level::Track);
     let mut text = String::from(
         "\n# Short sessions\n\
-         Every call re-reads the whole context, cached or not, so a long session costs more with each step. Take one \
-         batch of work (an issue, or a few small related ones, through to their pull requests) and once it's done, \
-         stop rather than take on the next thing: the next batch starts in a fresh session, from what this one wrote \
-         down. Aim to stay under about 200k tokens of context; from there on the user is shown how full it is and \
-         told to start afresh.\n",
+         A session takes one batch of work (an issue, or a few small related ones, through to their pull requests) \
+         and ends once that's done, rather than taking on the next thing: the next batch starts in a fresh session, \
+         from what this one wrote down, since every call re-reads the whole context. That's about where to stop, not \
+         how much to do: give the batch the care it needs.\n",
     );
     if history {
         text.push_str(&format!(
@@ -850,7 +849,7 @@ mod tests {
     fn short_sessions_are_taught_with_the_tools_the_session_has() {
         // Without history, memory or a work grant it's only told to end once a batch is done (#532).
         let bare = session_prompt(&context(), true, false);
-        assert!(bare.contains("# Short sessions") && bare.contains("200k"));
+        assert!(bare.contains("# Short sessions") && bare.contains("ends once that's done"));
         for absent in [
             "sessions_search",
             "session:seq",
