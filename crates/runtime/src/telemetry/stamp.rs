@@ -41,8 +41,26 @@ fn reserved(key: &str) -> bool {
     stamped(key) || label(key) == "service_name"
 }
 
+/// Whether any key this attribute becomes is `reserved`: stores flatten a key/value list into dotted keys
+/// (`sloppod: {session: {id: …}}` lands as `sloppod.session.id`), so the nested keys count, also inside arrays.
+fn claims(key: &str, value: Option<&AnyValue>) -> bool {
+    if reserved(key) {
+        return true;
+    }
+    match value.and_then(|v| v.value.as_ref()) {
+        Some(any_value::Value::KvlistValue(list)) => list
+            .values
+            .iter()
+            .any(|kv| claims(&format!("{key}.{}", kv.key), kv.value.as_ref())),
+        Some(any_value::Value::ArrayValue(array)) => {
+            array.values.iter().any(|value| claims(key, Some(value)))
+        }
+        _ => false,
+    }
+}
+
 fn strip(attributes: &mut Vec<KeyValue>) {
-    attributes.retain(|kv| !reserved(&kv.key));
+    attributes.retain(|kv| !claims(&kv.key, kv.value.as_ref()));
 }
 
 fn string(key: &str, value: &str) -> KeyValue {
@@ -61,7 +79,7 @@ fn stamp_resource(resource: &mut Option<Resource>, session: &[(String, String)],
     let resource = resource.get_or_insert_with(Resource::default);
     resource
         .attributes
-        .retain(|kv| !stamped(&kv.key) && (kv.key == "service.name" || !reserved(&kv.key)));
+        .retain(|kv| kv.key == "service.name" || !claims(&kv.key, kv.value.as_ref()));
     for kv in &mut resource.attributes {
         if kv.key == "service.name" {
             let claims_runtime = match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
@@ -174,7 +192,7 @@ pub(super) fn stamp(
 
 #[cfg(test)]
 mod tests {
-    use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
+    use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValueList};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::metrics::v1::{
         Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
@@ -206,6 +224,16 @@ mod tests {
     }
 
     /// What an agent passing itself off as another session, and as the runtime, would send.
+    fn list(key: &str, values: Vec<KeyValue>) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::KvlistValue(KeyValueList { values })),
+            }),
+            key_strindex: 0,
+        }
+    }
+
     fn forged() -> Vec<KeyValue> {
         vec![
             string("service.name", "sloppod-runtime"),
@@ -213,6 +241,15 @@ mod tests {
             string("sloppod.session.id", "theirs"),
             string("sloppod_session_owner", "someone"),
             string("Service-Name", "sloppod-runtime"),
+            // What a store flattens to `sloppod.session.id`, `sloppod.credential.id` and `service.name`.
+            list(
+                "sloppod",
+                vec![
+                    list("session", vec![string("id", "theirs")]),
+                    string("credential.id", "theirs"),
+                ],
+            ),
+            list("service", vec![string("name", "sloppod-runtime")]),
             string("host.name", "pod"),
         ]
     }
@@ -282,6 +319,25 @@ mod tests {
             attributes(&gauge.data_points[0].attributes),
             [("type".to_owned(), "input".to_owned())]
         );
+    }
+
+    #[test]
+    fn nested_attributes_go_only_when_they_flatten_to_a_reserved_key() {
+        let mut attributes = vec![
+            list("http", vec![string("method", "GET")]),
+            list("sloppod", vec![string("session.id", "theirs")]),
+            list("service", vec![string("version", "1")]),
+            list("service", vec![list("name", vec![])]),
+        ];
+        strip(&mut attributes);
+        let keys: Vec<_> = attributes.iter().map(|kv| kv.key.as_str()).collect();
+        assert_eq!(keys, ["http", "service"]);
+        let Some(any_value::Value::KvlistValue(list)) =
+            attributes[1].value.as_ref().and_then(|v| v.value.as_ref())
+        else {
+            panic!("not a list");
+        };
+        assert_eq!(list.values[0].key, "version");
     }
 
     #[test]
