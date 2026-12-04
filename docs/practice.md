@@ -30,7 +30,6 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 The parent session manages, and sub-sessions ([ADR 27](adr/0027-sub-sessions.md)) do the work. The parent writes briefs, integrates, keeps the backlog and talks to the user. It codes only what can't be briefed faster than done, and even small changes go to an idle sub-session. Research and design (studying another project, reading a paper, working out an issue's design) are the parent's own work, not a sub-session's: their result is a judgement the parent has to stand behind.
 
 - **Name the model.** `spawn_session` takes one; don't rely on the default. Well-specified building goes to a cheaper model (DeepSeek through the LiteLLM endpoint, or Sonnet); harder or security-critical work to a bigger one. Leave `may_spawn` off: a child asks the parent when its work should split.
-- **Before `workspace: "copy"`, run `sync`.** The copy is a clone of the parent's volume taken while it runs, and misses what isn't flushed yet, such as a fresh `git fetch`'s objects (#512).
 
 - **One sub-session per issue.** A finished one can be reused for a follow-up in the same area: its volume keeps the checkout and build caches warm. Spawn a fresh one if its context looks muddled.
 - **Add sub-sessions slowly,** and talk the layout through with the user before a new batch.

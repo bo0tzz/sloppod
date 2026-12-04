@@ -276,6 +276,9 @@ pub async fn place(state: &AppState, session: &db::SessionRow) -> anyhow::Result
     // A sub-session whose workspace starts as a copy of its parent's (#478): the parent's volume has to be there to
     // copy, and a copy that can't be made is forgotten rather than pretended.
     let copy = clone_from(state, session).await;
+    if let Some(parent) = copy {
+        flush_before_copy(state, session.id, parent).await;
+    }
     state
         .placement
         .ensure(&PlacementSpec {
@@ -310,6 +313,37 @@ async fn clone_from(state: &AppState, session: &db::SessionRow) -> Option<Uuid> 
         session.workspace_copied_from,
     )
     .await
+}
+
+/// How long the parent's pod gets to write its workspace out before the copy is taken anyway.
+const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Has a running parent write what it holds of its workspace to disk before the volume is cloned for `child` (#512).
+/// The clone is of the disk, not of the parent pod's page cache, and git doesn't sync what it writes, so a fetch made
+/// just before would otherwise be missing from the copy. Only when the child's volume isn't there yet, since that's
+/// when the clone is taken; a parent that isn't running has nothing unwritten. A flush that fails is logged and the
+/// copy goes ahead: the child's supervisor mends a copy that's missing objects.
+async fn flush_before_copy(state: &AppState, child: Uuid, parent: Uuid) {
+    match state.placement.volume(&child.to_string()).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return,
+        Err(e) => {
+            tracing::warn!(session = %child, error = %e, "reading the volume of a copied workspace");
+        }
+    }
+    let Some(agent) = state.hub.agent(parent).await else {
+        return;
+    };
+    let command = ["sync", "-f", WORKDIR].map(str::to_owned).to_vec();
+    match agent
+        .run(command, Vec::new(), String::new(), FLUSH_TIMEOUT)
+        .await
+    {
+        Ok(_) => tracing::info!(session = %child, %parent, "flushed the workspace to copy"),
+        Err(e) => {
+            tracing::warn!(session = %child, %parent, error = %e, "flushing the workspace to copy")
+        }
+    }
 }
 
 /// [`clone_from`]'s work, on the parts it needs, so a test can place a session with a backend that copies workspaces

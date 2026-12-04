@@ -858,8 +858,7 @@ async fn prepare(
                 },
             )
             .await;
-            run_cmd(&env, &home, "git", &["clone", &repo.clone_url, &repo.path]).await?;
-            check_out_session_branch(&env, repo, false).await?;
+            clone_checkout(&env, &home, repo).await?;
         } else if launch.workspace_copied {
             let _ = send(
                 sink,
@@ -868,7 +867,24 @@ async fn prepare(
                 },
             )
             .await;
-            reset_copied_checkout(&env, repo).await?;
+            let repaired = match take_over_copied_checkout(&env, &home, repo).await? {
+                TakenOver::AsIs => None,
+                TakenOver::Repaired => Some(
+                    "the copied checkout was missing objects; dropped its remote-tracking refs and fetched again",
+                ),
+                TakenOver::Recloned => Some(
+                    "the copied checkout was missing objects; cloned the repository afresh instead",
+                ),
+            };
+            if let Some(message) = repaired {
+                let _ = send(
+                    sink,
+                    &FromSupervisor::Status {
+                        message: message.into(),
+                    },
+                )
+                .await;
+            }
         }
         if let Some(commit) = &repo.commit {
             // The commit itself, which the branch may have moved away from since; the branch if the remote won't
@@ -924,6 +940,96 @@ async fn prepare(
         }
     }
     Ok(env)
+}
+
+/// Clones the session's repository into its path and puts it on the session's branch.
+async fn clone_checkout(env: &[(String, String)], home: &str, repo: &Repo) -> anyhow::Result<()> {
+    run_cmd(env, home, "git", &["clone", &repo.clone_url, &repo.path]).await?;
+    check_out_session_branch(env, repo, false).await
+}
+
+/// What taking over a copied checkout took.
+#[derive(Debug, PartialEq, Eq)]
+enum TakenOver {
+    AsIs,
+    /// Its remote-tracking refs pointed at objects it didn't have; they were dropped.
+    Repaired,
+    /// It was missing more than that, so it was replaced with a fresh clone, without the caches.
+    Recloned,
+}
+
+/// [`reset_copied_checkout`], mending the copy when it's damaged (#512). A volume cloned while the other session ran
+/// holds what had reached its disk, not what was still in that pod's page cache, so the objects of a fetch made just
+/// before can be missing while the refs to them are there. Remote-tracking refs are dropped, since a fetch brings
+/// them back; a checkout that's still not whole after that is cloned afresh. A failure that isn't damage (the origin
+/// unreachable, say) is returned as it is, and the checkout is left alone.
+async fn take_over_copied_checkout(
+    env: &[(String, String)],
+    home: &str,
+    repo: &Repo,
+) -> anyhow::Result<TakenOver> {
+    let Err(e) = reset_copied_checkout(env, repo).await else {
+        return Ok(TakenOver::AsIs);
+    };
+    if is_whole(env, repo).await {
+        return Err(e);
+    }
+    tracing::warn!(
+        error = format!("{e:#}"),
+        "the copied checkout is missing objects; repairing it"
+    );
+    let repaired = async {
+        let refs = git_output(
+            env,
+            &repo.path,
+            &["for-each-ref", "--format=%(refname)", "refs/remotes"],
+        )
+        .await?;
+        for name in refs.lines() {
+            run_cmd(
+                env,
+                &repo.path,
+                "git",
+                &["update-ref", "--no-deref", "-d", name],
+            )
+            .await?;
+        }
+        if !is_whole(env, repo).await {
+            bail!("it's still missing objects without its remote-tracking refs");
+        }
+        reset_copied_checkout(env, repo).await
+    }
+    .await;
+    match repaired {
+        Ok(()) => Ok(TakenOver::Repaired),
+        Err(e) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "repairing the copied checkout; cloning afresh"
+            );
+            std::fs::remove_dir_all(&repo.path)
+                .with_context(|| format!("removing {}", repo.path))?;
+            clone_checkout(env, home, repo).await?;
+            Ok(TakenOver::Recloned)
+        }
+    }
+}
+
+/// Whether every object the checkout's refs, reflogs and index reach is there.
+async fn is_whole(env: &[(String, String)], repo: &Repo) -> bool {
+    run_cmd(
+        env,
+        &repo.path,
+        "git",
+        &[
+            "fsck",
+            "--connectivity-only",
+            "--no-dangling",
+            "--no-progress",
+        ],
+    )
+    .await
+    .is_ok()
 }
 
 /// Puts the checkout on the session's branch: the branch itself if the origin has it, else a new one from `from` if
@@ -1545,6 +1651,70 @@ mod copied_workspace_tests {
             "refs/heads/sloppod/child"
         );
         assert_eq!(out(&env, &repo, &["remote"]).await.trim(), "origin");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Removes the loose object `rev` names, as a copy taken before it reached the disk would lack it.
+    async fn lose(env: &[(String, String)], repo: &Path, rev: &str) {
+        let id = out(env, repo, &["rev-parse", rev]).await;
+        let id = id.trim();
+        std::fs::remove_file(repo.join(".git/objects").join(&id[..2]).join(&id[2..])).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_copy_missing_what_a_fetch_brought_drops_its_remote_refs_and_carries_on() {
+        let root = scratch("copied-missing-remote");
+        let (origin, repo, env) = parent_checkout(&root).await;
+        git(&env, &origin, &["checkout", "-q", "feature"]).await;
+        git(&env, &origin, &["commit", "--allow-empty", "-m", "later"]).await;
+        git(&env, &repo, &["fetch", "origin"]).await;
+        lose(&env, &repo, "origin/feature").await;
+        // A fetch that brings nothing doesn't check what it has, so the default branch moves on meanwhile.
+        git(&env, &origin, &["checkout", "-q", "main"]).await;
+        git(&env, &origin, &["commit", "--allow-empty", "-m", "since"]).await;
+        let spec = repo_for(&origin, &repo, "sloppod/child", None);
+        assert!(reset_copied_checkout(&env, &spec).await.is_err());
+
+        let taken = take_over_copied_checkout(&env, root.to_str().unwrap(), &spec).await;
+
+        assert_eq!(taken.unwrap(), TakenOver::Repaired);
+        assert_eq!(
+            out(&env, &repo, &["branch", "--show-current"]).await.trim(),
+            "sloppod/child"
+        );
+        assert!(repo.join("cache/object").exists());
+        assert!(is_whole(&env, &spec).await);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_copy_missing_its_own_commits_is_cloned_afresh() {
+        let root = scratch("copied-missing-own");
+        let (origin, repo, env) = parent_checkout(&root).await;
+        lose(&env, &repo, "sloppod/parent").await;
+        let spec = repo_for(&origin, &repo, "sloppod/child", None);
+
+        let taken = take_over_copied_checkout(&env, root.to_str().unwrap(), &spec).await;
+
+        assert_eq!(taken.unwrap(), TakenOver::Recloned);
+        assert_eq!(
+            out(&env, &repo, &["branch", "--show-current"]).await.trim(),
+            "sloppod/child"
+        );
+        assert!(!repo.join("cache").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_whole_copy_that_cant_reach_its_origin_is_left_as_it_is() {
+        let root = scratch("copied-unreachable");
+        let (_, repo, env) = parent_checkout(&root).await;
+        let spec = repo_for(&root.join("gone"), &repo, "sloppod/child", None);
+
+        let taken = take_over_copied_checkout(&env, root.to_str().unwrap(), &spec).await;
+
+        assert!(taken.is_err());
+        assert!(repo.join("cache/object").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
