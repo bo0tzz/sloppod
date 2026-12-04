@@ -17,8 +17,12 @@ ARG CARGO_BUILD_JOBS=4
 COPY --from=plan /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY . .
-RUN cargo build --release --locked -p sloppod-runtime -p sloppod-supervisor \
-    && mkdir /out && cp target/release/sloppod target/release/sloppod-supervisor /out/
+RUN cargo build --release --locked -p sloppod-runtime -p sloppod-supervisor -p sloppod-cli \
+    && mkdir /out && cp target/release/sloppod target/release/sloppod-supervisor target/release/sloppodctl /out/
+
+# sloppodctl alone, for dev/e2e.sh in CI (`--target cli --output type=local,dest=<dir>`).
+FROM scratch AS cli
+COPY --from=build /out/sloppodctl /sloppodctl
 
 FROM node:24.22.1-trixie-slim AS ui
 WORKDIR /ui

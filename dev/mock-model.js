@@ -1,0 +1,174 @@
+// A scripted Anthropic Messages server for dev/e2e.sh (#477): sessions run Claude Code on it as an endpoint model, so
+// the end-to-end tests make no real model calls. Plain Node, no dependencies: it runs from the session image.
+//
+// The script is in the user's message: `e2e:{"tools": [[name, input], ...], "say": "..."}:e2e`. The answers to it
+// call each tool in turn, then say `say`, with `{result}` replaced by the last tool's result and `{prompts}` by how
+// many scripted messages the conversation holds (one after another, it shows the conversation was kept). With
+// `"hold": true`, the first answer to the script is held until `POST /e2e/release`; `GET /e2e/held` says how many
+// answers are held. A tool is
+// named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
+// Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
+// that nothing is blocked.
+
+const http = require("node:http");
+
+const MARKER = /e2e:(\{[\s\S]*\}):e2e/;
+
+function texts(content) {
+  if (typeof content === "string") return [content];
+  return (content || []).filter((b) => b.type === "text").map((b) => b.text);
+}
+
+function resultText(block) {
+  return texts(block.content).join("\n").trim();
+}
+
+function scriptOf(message) {
+  if (message.role !== "user") return null;
+  for (const text of texts(message.content)) {
+    const match = MARKER.exec(text);
+    if (match) {
+      try {
+        return JSON.parse(match[1]);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/// What to answer: `{text}` or `{tool: {name, input}}`.
+function answer(body) {
+  const messages = body.messages || [];
+  // The classifier's prompt says which verdict format it wants; both mean "allow".
+  const asked = JSON.stringify([body.system || "", messages.length ? messages[messages.length - 1].content : ""]);
+  if (asked.includes("security monitor for autonomous")) {
+    return { text: asked.includes("<severity>") ? "<severity>0</severity>" : "<block>no</block>" };
+  }
+  let start = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (scriptOf(messages[i])) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return { text: "ok" };
+  const script = scriptOf(messages[start]);
+  const steps = script.tools || [];
+  const tools = body.tools || [];
+  let called = 0;
+  let searched = false;
+  let result = "";
+  for (const message of messages.slice(start + 1)) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block.type === "tool_use") {
+        searched = block.name === "ToolSearch";
+        if (!searched) called++;
+      }
+      if (block.type === "tool_result") result = resultText(block);
+    }
+  }
+  const reply = pick(script, steps.length > called && steps[called], tools, searched, result, messages);
+  // Only the script's first answer in the conversation itself, not a side request carrying the same message.
+  if (script.hold && start === messages.length - 1 && tools.length) reply.hold = true;
+  return reply;
+}
+
+function pick(script, step, tools, searched, result, messages) {
+  if (step) {
+    const [wanted, input] = step;
+    const known = tools.find((t) => t.name === wanted || t.name.endsWith(`__${wanted}`));
+    if (known) return { tool: { name: known.name, input } };
+    const full = wanted.includes("__") ? wanted : `mcp__sloppod__${wanted}`;
+    // A deferred tool is loaded first.
+    if (tools.some((t) => t.name === "ToolSearch") && !searched) {
+      return { tool: { name: "ToolSearch", input: { query: `select:${full}`, max_results: 5 } } };
+    }
+    return { tool: { name: full, input } };
+  }
+  const prompts = messages.filter((m) => scriptOf(m)).length;
+  const say = (script.say || "done").replaceAll("{result}", result).replaceAll("{prompts}", String(prompts));
+  return { text: say };
+}
+
+let count = 0;
+/// Answers held back, each a function that sends it.
+let held = [];
+
+function message(body, reply) {
+  const id = `msg_mock_${++count}`;
+  const content = reply.tool
+    ? [{ type: "tool_use", id: `toolu_mock_${count}`, name: reply.tool.name, input: reply.tool.input }]
+    : [{ type: "text", text: reply.text }];
+  return {
+    id,
+    type: "message",
+    role: "assistant",
+    model: body.model || "mock",
+    content,
+    stop_reason: reply.tool ? "tool_use" : "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 10, output_tokens: 5 },
+  };
+}
+
+function stream(res, msg) {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  const send = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+  send("message_start", { message: { ...msg, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } });
+  msg.content.forEach((block, index) => {
+    if (block.type === "text") {
+      send("content_block_start", { index, content_block: { type: "text", text: "" } });
+      send("content_block_delta", { index, delta: { type: "text_delta", text: block.text } });
+    } else {
+      send("content_block_start", { index, content_block: { ...block, input: {} } });
+      send("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
+    }
+    send("content_block_stop", { index });
+  });
+  send("message_delta", { delta: { stop_reason: msg.stop_reason, stop_sequence: null }, usage: { output_tokens: 5 } });
+  send("message_stop", {});
+  res.end();
+}
+
+http
+  .createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const path = req.url.split("?")[0];
+      if (path === "/e2e/held" || path === "/e2e/release") {
+        if (path === "/e2e/release" && req.method === "POST") {
+          held.forEach((send) => send());
+          held = [];
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ held: held.length }));
+      }
+      let body = {};
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+      } catch {}
+      if (req.method === "POST" && path === "/v1/messages/count_tokens") {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ input_tokens: Math.ceil(JSON.stringify(body).length / 4) }));
+      }
+      if (req.method !== "POST" || path !== "/v1/messages") {
+        res.writeHead(404, { "content-type": "application/json" });
+        return res.end(JSON.stringify({ type: "error", error: { type: "not_found_error", message: path } }));
+      }
+      if (process.env.MOCK_DEBUG) console.log(JSON.stringify(body));
+      const reply = answer(body);
+      console.log(JSON.stringify({ tools: (body.tools || []).length, reply }));
+      const msg = message(body, reply);
+      const send = () => {
+        if (body.stream) return stream(res, msg);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(msg));
+      };
+      reply.hold ? held.push(send) : send();
+    });
+  })
+  .listen(Number(process.env.PORT || 8000), () => console.log("mock model listening"));

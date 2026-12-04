@@ -26,6 +26,10 @@ run = "dev/deploy.sh"
 description = "End-to-end smoke test against a port-forwarded dev runtime"
 run = ["cargo build -p sloppod-cli", "dev/smoke.sh"]
 
+[tasks."dev:e2e"]
+description = "End-to-end tests on the kind dev cluster, against a scripted model"
+run = ["cargo build -p sloppod-cli", "dev/e2e.sh"]
+
 [tasks.check]
 description = "Format check, lints and tests"
 run = [

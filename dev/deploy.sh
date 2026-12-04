@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Builds both images, loads them into the kind cluster from up.sh and (re)deploys the chart with dev/values.yaml.
+# With SLOPPOD_DEV_BUILT set, the images are taken as already built and tagged `:dev` (CI builds them with its cache).
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -14,7 +15,7 @@ export HELM_CACHE_HOME=$state/helm/cache HELM_CONFIG_HOME=$state/helm/config HEL
 build=$(git -C "$root" rev-parse HEAD)
 for target in runtime session; do
   image=ghcr.io/bo0tzz/sloppod$([[ $target == session ]] && echo -session || true):dev
-  docker build --target "$target" --build-arg "SLOPPOD_BUILD=$build" -t "$image" -f "$root/Containerfile" "$root"
+  [[ -n ${SLOPPOD_DEV_BUILT:-} ]] || docker build --target "$target" --build-arg "SLOPPOD_BUILD=$build" -t "$image" -f "$root/Containerfile" "$root"
   kind load docker-image --name "$name" "$image"
 done
 
