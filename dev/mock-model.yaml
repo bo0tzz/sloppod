@@ -1,0 +1,36 @@
+# The scripted model for dev/e2e.sh: dev/mock-model.js (in the ConfigMap e2e.sh makes from it), run with the session
+# image's Node, which the cluster has already.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-model
+spec:
+  selector:
+    matchLabels: {app: mock-model}
+  template:
+    metadata:
+      labels: {app: mock-model}
+    spec:
+      containers:
+        - name: mock-model
+          image: ghcr.io/bo0tzz/sloppod-session:dev
+          imagePullPolicy: Never
+          command: [node, /mock/mock-model.js]
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            tcpSocket: {port: 8000}
+          volumeMounts:
+            - {name: script, mountPath: /mock}
+      volumes:
+        - name: script
+          configMap: {name: mock-model}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-model
+spec:
+  selector: {app: mock-model}
+  ports:
+    - port: 8000
