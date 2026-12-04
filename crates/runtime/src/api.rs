@@ -905,7 +905,10 @@ async fn suggest_session(
             let item = crate::work::item(&state.db, &user, id)
                 .await?
                 .ok_or_else(|| bad_request("that isn't one of your work items"))?;
-            crate::starting::with_item(&draft.prompt, &item)
+            let graph = crate::work::graph_items(&state.db, &user, item.graph_id)
+                .await?
+                .unwrap_or_default();
+            crate::starting::with_item(&draft.prompt, &item, &graph)
         }
         None => draft.prompt,
     };

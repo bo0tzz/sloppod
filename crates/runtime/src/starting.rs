@@ -217,25 +217,46 @@ pub async fn suggest(
 }
 
 /// What a starting set is suggested from for a session started for a work item (ADR 30): the draft, then the item's
-/// title, description and the repositories of the issues and pull requests it links, which the draft only names.
-pub fn with_item(draft: &str, item: &crate::work::Item) -> String {
+/// title, description and the repositories it's about, which the draft only names: those of the issues and pull
+/// requests it links; for an item that links none, its nearest ancestor's that does; failing that, the graph's, if all
+/// its items link the one repository. `graph` is all the items of the item's graph.
+pub fn with_item(draft: &str, item: &crate::work::Item, graph: &[crate::work::Item]) -> String {
     let mut text = format!("{draft}\n\nThe work item: {}\n", item.title);
     if !item.description.trim().is_empty() {
         text.push_str(&format!("{}\n", item.description.trim()));
     }
-    let mut repos: Vec<&str> = Vec::new();
-    for link in &item.links {
-        if (link.kind == "issue" || link.kind == "pull_request")
-            && let Some((repo, _)) = link.target.split_once('#')
-            && !repos.contains(&repo)
-        {
-            repos.push(repo);
+    let mut repos = linked_repos(std::slice::from_ref(item));
+    let mut parent = item.parent_id;
+    while repos.is_empty()
+        && let Some(above) = parent.and_then(|id| graph.iter().find(|i| i.id == id))
+    {
+        repos = linked_repos(std::slice::from_ref(above));
+        parent = above.parent_id;
+    }
+    if repos.is_empty() {
+        repos = linked_repos(graph);
+        if repos.len() > 1 {
+            repos.clear();
         }
     }
     for repo in repos {
         text.push_str(&format!("Repository: {repo}\n"));
     }
     text
+}
+
+/// The repositories of the issues and pull requests `items` link, each once.
+fn linked_repos(items: &[crate::work::Item]) -> Vec<&str> {
+    let mut repos: Vec<&str> = Vec::new();
+    for link in items.iter().flat_map(|item| &item.links) {
+        if (link.kind == "issue" || link.kind == "pull_request")
+            && let Some((repo, _)) = link.target.split_once('#')
+            && !repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+        {
+            repos.push(repo);
+        }
+    }
+    repos
 }
 
 /// A starting set given as grants, checked and made into a new session's grants, with the repository it's about (the
@@ -382,10 +403,10 @@ mod tests {
             status: "open".into(),
             created_at: now,
         };
-        let item = crate::work::Item {
-            id: Uuid::nil(),
+        let item = |id: u128, parent: Option<u128>, links| crate::work::Item {
+            id: Uuid::from_u128(id),
             graph_id: Uuid::nil(),
-            parent_id: None,
+            parent_id: parent.map(Uuid::from_u128),
             title: "Tidy the parser".into(),
             description: "All of it.".into(),
             state: "open".into(),
@@ -393,20 +414,41 @@ mod tests {
             unattended: false,
             created_at: now,
             updated_at: now,
-            links: vec![
+            links,
+            blocks: vec![],
+            blocked_by: vec![],
+        };
+        let linked = item(
+            1,
+            None,
+            vec![
                 link("session", "0192f000-0000-7000-8000-000000000001"),
                 link("issue", "bo0tzz/sloppod#12"),
                 link("pull_request", "bo0tzz/sloppod#13"),
             ],
-            blocks: vec![],
-            blocked_by: vec![],
-        };
-        let text = with_item("Work on \"Tidy the parser\".", &item);
+        );
+        let text = with_item("Work on \"Tidy the parser\".", &linked, &[]);
         assert_eq!(
             text,
             "Work on \"Tidy the parser\".\n\nThe work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
         );
         assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/sloppod");
+
+        // An item that links nothing is about its nearest ancestor's repository that links one, past one that doesn't.
+        let parent = item(2, Some(3), vec![]);
+        let grandparent = item(3, None, vec![link("issue", "bo0tzz/dotfiles#4")]);
+        let bare = item(4, Some(2), vec![]);
+        let graph = [linked.clone(), parent.clone(), grandparent, bare.clone()];
+        let text = with_item("Go.", &bare, &graph);
+        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/dotfiles");
+
+        // With none up the tree, the graph's, if all its items link the one repository.
+        let unparented = item(5, None, vec![]);
+        let one = [linked.clone(), parent.clone(), unparented.clone()];
+        let text = with_item("Go.", &unparented, &one);
+        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/sloppod");
+        let text = with_item("Go.", &unparented, &graph);
+        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], Value::Null);
     }
 
     #[test]
