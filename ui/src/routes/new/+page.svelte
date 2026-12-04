@@ -1,5 +1,6 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
+  import { page } from '$app/state';
   import { Button, IconButton, Text } from '@immich/ui';
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
@@ -99,10 +100,20 @@
 
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
-    api.listRepos().then(
+    const listed = api.listRepos().then(
       (list) => (repos = list),
       () => {},
     );
+    // Opened for an item from its graph: it's picked as a ready one would be, once the repositories it may link are known.
+    const wanted = page.url.searchParams.get('item');
+    if (wanted) {
+      void Promise.all([api.getWorkItem(wanted), listed]).then(
+        ([found]) => {
+          if (found.state === 'open' && !item) pick(found);
+        },
+        () => {},
+      );
+    }
     // What the card can add beyond the suggestion; without them it offers the App's repositories and built-ins alone.
     api.listCapabilities().then(
       (list) => (own = list.map((definition) => ({ name: definition.name, description: definition.description }))),

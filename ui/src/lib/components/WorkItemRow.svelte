@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { Badge } from '@immich/ui';
+  import { Badge, IconButton } from '@immich/ui';
+  import { mdiPlayCircleOutline } from '@mdi/js';
   import type { WorkItem } from '#lib/api.ts';
   import { linkHref, linkLabel, stateColor, waitingOn } from '#lib/work.ts';
 
-  /** One item in a list: its title (which opens it), its state, what it waits on now and what it links to. */
+  /** One item in a list: its title (which opens it), its state, what it waits on now and what it links to, and while
+   * it's open, a way to start a session for it. */
   let {
     item,
     items,
@@ -22,6 +24,20 @@
       {item.title}
     </button>
     <Badge color={stateColor[item.state]} size="tiny" shape="round" class="shrink-0" data-testid="work-state">{item.state}</Badge>
+    {#if item.state === 'open'}
+      <IconButton
+        href="/new?item={encodeURIComponent(item.id)}"
+        icon={mdiPlayCircleOutline}
+        aria-label="Start a session for {item.title}"
+        title="Start a session for it"
+        size="tiny"
+        shape="round"
+        variant="ghost"
+        color="secondary"
+        class="shrink-0"
+        data-testid="work-start"
+      />
+    {/if}
   </div>
   {#if waiting.length > 0 || item.links.length > 0}
     <div class="text-muted flex flex-wrap gap-x-3 gap-y-1 text-xs">
