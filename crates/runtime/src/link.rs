@@ -1100,7 +1100,7 @@ pub(crate) async fn from_agent(
         if message.get("id").is_some() {
             hub.on_agent_request(session_id, agent, message).await;
         } else {
-            hub.on_agent_notification(session_id, message).await;
+            hub.on_agent_notification(session_id, agent, message).await;
         }
     } else {
         agent.handle_response(&message);

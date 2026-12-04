@@ -1556,9 +1556,20 @@ impl Hub {
         self.resolve_permissions(id, resolved);
     }
 
-    pub async fn on_agent_notification(self: &Arc<Self>, id: Uuid, message: Value) {
+    /// Handles a notification from the agent on `agent`. One from a link since replaced is stale, from an agent the
+    /// session no longer runs on, and is dropped (#57).
+    pub async fn on_agent_notification(
+        self: &Arc<Self>,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        message: Value,
+    ) {
+        let live = self.live(id);
         // A URL elicitation the server has finished with, which the agent passes on as it heard (#481).
         if message["method"] == "elicitation/complete" {
+            if !live.state.lock().await.runs_on(agent) {
+                return;
+            }
             self.completed_elicitation(id, &message["params"]).await;
             return;
         }
@@ -1566,11 +1577,10 @@ impl Hub {
             tracing::debug!(session = %id, method = %message["method"], "ignoring agent notification");
             return;
         }
-        let live = self.live(id);
         let update = message["params"]["update"].clone();
         {
             let mut state = live.state.lock().await;
-            if state.loading {
+            if state.loading || !state.runs_on(agent) {
                 return;
             }
             self.heard_from_agent(id);
