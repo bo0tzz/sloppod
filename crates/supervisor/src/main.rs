@@ -1,6 +1,7 @@
 //! The session pod's entrypoint (ADR 17): connects outward to the runtime, prepares the pod and bridges the
 //! agent's ACP stdio over the link.
 
+mod endpoints;
 mod guard;
 mod proxy;
 mod shutdown;
@@ -107,6 +108,8 @@ struct Agent {
     /// The agent's environment and working directory, for commands the runtime runs beside it.
     env: Vec<(String, String)>,
     cwd: String,
+    /// Whether the endpoints the agent started without, as they didn't answer, answer now.
+    late: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Agent {
@@ -254,6 +257,7 @@ async fn run(
             agent: agent.as_ref().and_then(Agent::running),
             local_proxy: LOCAL_PROXY_UP.load(std::sync::atomic::Ordering::SeqCst),
             fetch_transcript: true,
+            restart: true,
         },
     )
     .await?;
@@ -316,11 +320,14 @@ async fn run(
         LinkEnded,
         AgentExited,
         Terminate,
+        Restart,
     }
     let mut ping = tokio::time::interval(sloppod_protocol::link::COMMANDS_EVERY);
     let mut disk = tokio::time::interval(sloppod_protocol::link::DISK_EVERY);
     // What the runtime was last told about the agent's commands; a new link starts out telling it.
     let mut commands_told = None;
+    // Whether this link was told that the endpoints the agent started without answer now.
+    let mut late_told = false;
     // Results of commands the runtime asked to run, sent back on this link.
     let (results_tx, mut results) =
         tokio::sync::mpsc::unbounded_channel::<(u64, Result<String, String>)>();
@@ -383,6 +390,7 @@ async fn run(
                                 let _ = results.send((id, result));
                             });
                         }
+                        Ok(ToSupervisor::Restart) => break Event::Restart,
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
@@ -421,6 +429,12 @@ async fn run(
                 if let Some((used, size)) = disk_use(&args.workdir).await
                     && send(&mut sink, &FromSupervisor::Disk { used, size }).await.is_err()
                 {
+                    break Event::LinkEnded;
+                }
+            }
+            up = late_up(a.late.as_mut()), if !late_told => {
+                late_told = true;
+                if up && send(&mut sink, &FromSupervisor::EndpointsUp).await.is_err() {
                     break Event::LinkEnded;
                 }
             }
@@ -473,9 +487,25 @@ async fn run(
             }
             Ending::Terminate
         }
+        // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.
+        Event::Restart => {
+            tracing::info!("restarting the agent");
+            let mut a = agent.take().expect("an agent is running");
+            stop(&mut a.child).await;
+            sync_transcript(&a.transcript_dir, &mut a.synced, &mut sink).await;
+            Ending::Reconnect
+        }
     };
     let _ = tokio::time::timeout(Duration::from_secs(10), sink.close()).await;
     Ok(ending)
+}
+
+/// Whether the endpoints an agent started without answer now; never, for one that started with them all.
+async fn late_up(late: Option<&mut tokio::sync::watch::Receiver<bool>>) -> bool {
+    match late {
+        Some(late) => late.wait_for(|up| *up).await.is_ok(),
+        None => std::future::pending().await,
+    }
 }
 
 /// Prepares the pod and starts the agent; the link stays read meanwhile, so the runtime sees it's alive.
@@ -488,6 +518,15 @@ async fn launch_agent(
     let prepared = tokio::select! {
         prepared = prepare(args, launch, sink) => prepared,
         _ = closed(stream) => bail!("link closed while preparing the pod"),
+    };
+    let client = endpoints::client();
+    let missing = if prepared.is_ok() {
+        tokio::select! {
+            missing = wait_for_endpoints(&client, &launch.wait_for, sink) => missing,
+            _ = closed(stream) => bail!("link closed while waiting for the agent's endpoints"),
+        }
+    } else {
+        Vec::new()
     };
     let mut agent_env = Vec::new();
     let spawned = prepared.and_then(|env| {
@@ -541,7 +580,49 @@ async fn launch_agent(
         helpers: None,
         env: agent_env,
         cwd: launch.cwd.clone(),
+        late: (!missing.is_empty())
+            .then(|| endpoints::watch(client, missing, endpoints::WATCH_EVERY)),
     })
+}
+
+/// Waits up to [`endpoints::WAIT`] for the agent's endpoints to answer, saying what it waits for; the ones that
+/// still don't.
+async fn wait_for_endpoints(
+    client: &reqwest::Client,
+    wanted: &[sloppod_protocol::link::Endpoint],
+    sink: &mut Sink,
+) -> Vec<sloppod_protocol::link::Endpoint> {
+    let until = tokio::time::Instant::now() + endpoints::WAIT;
+    let mut told = false;
+    loop {
+        let missing = endpoints::down(client, wanted).await;
+        if missing.is_empty() {
+            return missing;
+        }
+        if tokio::time::Instant::now() >= until {
+            let names = endpoints::names(&missing);
+            tracing::warn!(endpoints = %names, "starting the agent without endpoints that don't answer");
+            let _ = send(
+                sink,
+                &FromSupervisor::Status {
+                    message: format!("{names} didn't answer; the agent starts without them, and is restarted once they do"),
+                },
+            )
+            .await;
+            return missing;
+        }
+        if !told {
+            told = true;
+            let _ = send(
+                sink,
+                &FromSupervisor::Status {
+                    message: format!("waiting for {} to answer", endpoints::names(&missing)),
+                },
+            )
+            .await;
+        }
+        tokio::time::sleep(endpoints::WAIT_EVERY).await;
+    }
 }
 
 /// Runs a command the runtime asked for, apart from the agent; what it printed, or why it failed.

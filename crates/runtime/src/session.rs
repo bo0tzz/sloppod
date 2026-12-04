@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{EgressSpec, Enforcer};
 use sloppod_protocol::api::{Phase, Proposal};
-use sloppod_protocol::link::RunningAgent;
+use sloppod_protocol::link::{COMMANDS_EVERY, RunningAgent};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use uuid::Uuid;
 
@@ -255,6 +255,8 @@ struct LiveState {
     /// saw, so no turn's end is missed between its looks.
     turns_ended: u64,
     last_turn: Option<TurnEnd>,
+    /// When the last of them ended.
+    last_turn_at: Option<DateTime<Utc>>,
     /// The session hit its usage limit: nothing starts a turn by itself until then, when it carries on (#251).
     limited_until: Option<DateTime<Utc>>,
     /// What the session is told when its wait ends, if not [`LIMIT_RESET_NOTICE`]: that it carries on with another
@@ -2913,6 +2915,7 @@ impl Hub {
             }
             state.turns_ended += 1;
             state.last_turn = Some(end.clone());
+            state.last_turn_at = Some(now);
             let until = match end {
                 TurnEnd::Limited => match next {
                     // Another account isn't limited: the wait ends at once, and the session carries on with it.
@@ -3206,6 +3209,38 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
+        self.when_quiet(id, false, |_| replace()).await
+    }
+
+    /// Restarts a quiet session's agent in its pod (#323), as [`Hub::replace_pod`] replaces the pod: what comes in
+    /// meanwhile waits for the agent's next start, which the supervisor's next link launches. Says whether it did.
+    /// Stopping the agent would end its commands, so it waits until a report on them is known to be from after the
+    /// last turn ended: the supervisor reports a change every [`COMMANDS_EVERY`], so a command started in the turn's
+    /// last seconds may not be in the last report yet.
+    pub async fn restart_agent(self: &Arc<Self>, id: Uuid) -> anyhow::Result<bool> {
+        self.when_quiet(id, true, |agent| async move {
+            let Some(agent) = agent else {
+                anyhow::bail!("the session has no agent");
+            };
+            agent.restart();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Runs `f` with the session's agent once it has stopped getting work, if the session is quiet; see
+    /// [`Hub::replace_pod`]. `settled`: only once the agent's commands are known, none are running, and the last turn
+    /// ended long enough ago for that to count ([`Hub::restart_agent`]).
+    async fn when_quiet<F, Fut>(
+        self: &Arc<Self>,
+        id: Uuid,
+        settled: bool,
+        f: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnOnce(Option<Arc<AgentConn>>) -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
         let idle = self
@@ -3222,12 +3257,17 @@ impl Hub {
                 || asks_for_agent(&state.queue)
                 || !state.permissions.is_empty()
                 || live.running_commands().is_some_and(|running| running > 0);
-            if busy || state.agent_session_id.is_none() {
+            let unsettled = settled
+                && (live.running_commands() != Some(0)
+                    || state
+                        .last_turn_at
+                        .is_some_and(|at| self.now() - at < settle_after()));
+            if busy || unsettled || state.agent_session_id.is_none() {
                 return Ok(false);
             }
             (state.agent.clone(), state.agent_session_id.take())
         };
-        if let Err(e) = replace().await {
+        if let Err(e) = f(agent.clone()).await {
             self.unpark(id, agent, agent_session_id).await;
             return Err(e);
         }
@@ -3524,6 +3564,11 @@ fn eliciting_server(tools: &HashMap<String, Option<String>>, params: &Value) -> 
     let mut servers = tools.values().flatten();
     let only = servers.next()?;
     servers.next().is_none().then(|| only.clone())
+}
+
+/// How long after a turn ends a report on the agent's commands is sure to cover it.
+fn settle_after() -> chrono::TimeDelta {
+    chrono::TimeDelta::from_std(COMMANDS_EVERY).unwrap_or_default() + chrono::TimeDelta::seconds(2)
 }
 
 #[cfg(test)]
