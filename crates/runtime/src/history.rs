@@ -579,6 +579,7 @@ pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
             .await?;
     for (session, seq) in gaps {
         let mut tx = db.begin().await?;
+        lock(&mut tx, session).await?;
         let payload: Option<Value> = sqlx::query_scalar(
             "select payload from session_events where session_id = $1 and seq = $2",
         )
@@ -586,15 +587,8 @@ pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
         .bind(seq)
         .fetch_optional(&mut *tx)
         .await?;
-        let covered: bool = sqlx::query_scalar(
-            "select exists(select 1 from session_text where session_id = $1 and seq <= $2 and last_seq >= $2)",
-        )
-        .bind(session)
-        .bind(seq)
-        .fetch_one(&mut *tx)
-        .await?;
         if let Some(payload) = payload
-            && !covered
+            && !covered(&mut tx, session, seq).await?
         {
             index(&mut tx, session, seq, &payload).await?;
             indexed += 1;
@@ -616,31 +610,63 @@ pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
     )
     .fetch_all(db)
     .await?;
-    for (session, mut after) in behind {
-        loop {
-            let mut tx = db.begin().await?;
-            let events = sqlx::query(
-                "select seq, payload from session_events where session_id = $1 and seq > $2 order by seq limit $3",
-            )
-            .bind(session)
-            .bind(after)
-            .bind(BACKFILL_BATCH)
-            .fetch_all(&mut *tx)
-            .await?;
-            for event in &events {
-                index(&mut tx, session, event.get(0), &event.get::<Value, _>(1)).await?;
-                indexed += 1;
-                after = event.get(0);
-            }
-            tx.commit().await?;
-            if (events.len() as i64) < BACKFILL_BATCH {
-                break;
-            }
-        }
+    for (session, after) in behind {
+        indexed += recover_tail(db, session, after).await?;
     }
     Ok(indexed)
 }
 
+/// Indexes a session's events after `after` that no row covers yet. Under the session's lock, the one a live append
+/// takes too, so an event stored and indexed while this runs is seen as covered and not indexed twice.
+async fn recover_tail(db: &PgPool, session: Uuid, mut after: i64) -> sqlx::Result<u64> {
+    let mut indexed = 0;
+    loop {
+        let mut tx = db.begin().await?;
+        lock(&mut tx, session).await?;
+        let events = sqlx::query(
+            "select seq, payload from session_events where session_id = $1 and seq > $2 order by seq limit $3",
+        )
+        .bind(session)
+        .bind(after)
+        .bind(BACKFILL_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+        for event in &events {
+            let seq: i64 = event.get(0);
+            let payload: Value = event.get(1);
+            if piece(&payload).is_some() && !covered(&mut tx, session, seq).await? {
+                index(&mut tx, session, seq, &payload).await?;
+                indexed += 1;
+            }
+            after = seq;
+        }
+        tx.commit().await?;
+        if (events.len() as i64) < BACKFILL_BATCH {
+            return Ok(indexed);
+        }
+    }
+}
+
+/// Whether a row of the session's index covers the event.
+async fn covered(db: &mut sqlx::PgConnection, session: Uuid, seq: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists(select 1 from session_text where session_id = $1 and seq <= $2 and last_seq >= $2)",
+    )
+    .bind(session)
+    .bind(seq)
+    .fetch_one(db)
+    .await
+}
+
+/// Takes the session's indexing lock until the transaction ends: what stores and indexes an event, and what indexes
+/// events left out, don't run at once for one session.
+pub async fn lock(db: &mut sqlx::PgConnection, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(session.to_string())
+        .execute(db)
+        .await
+        .map(|_| ())
+}
 async fn reconcile_logged(db: &PgPool) {
     match reconcile(db).await {
         Ok(0) => {}
@@ -2185,6 +2211,41 @@ mod db_tests {
         assert_eq!(rows, 1);
     }
 
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn recovering_a_tail_does_not_index_again_what_was_indexed_meanwhile(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let agent = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        db::append_event(&db, me.id, &agent("one")).await.unwrap();
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "usage_update"}))
+            .await
+            .unwrap();
+        // The pass found the session's rows stopping at the first event. Before it recovers from there, the live
+        // writer stores and indexes two chunks that merge into one row.
+        db::append_event(&db, me.id, &agent("two ")).await.unwrap();
+        db::append_event(&db, me.id, &agent("three")).await.unwrap();
+        let rows = || {
+            let db = db.clone();
+            async move {
+                sqlx::query("select seq, last_seq, body from session_text order by seq")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get::<i64, _>(0),
+                            r.get::<i64, _>(1),
+                            r.get::<String, _>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let before = rows().await;
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert_eq!(recover_tail(&db, me.id, before[0].1).await.unwrap(), 0);
+        assert_eq!(rows().await, before);
+    }
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn an_event_whose_indexing_failed_is_kept_to_be_indexed_again(db: PgPool) {
         let me = make(&db, "alice", "me", None, vec![]).await;

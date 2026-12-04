@@ -975,6 +975,7 @@ pub async fn append_event(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    crate::history::lock(&mut tx, id).await?;
     // What's searched is derived from the log: an index that fails costs the event a place in search, not the event
     // its place in the log. The failure is kept to be tried again (`history::reconcile`).
     let mut indexing = sqlx::Acquire::begin(&mut *tx).await?;
