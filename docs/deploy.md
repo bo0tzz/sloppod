@@ -144,31 +144,6 @@ spec:
 
 Sessions reach the proxy's Service (`main.ai.svc.cluster.local:4000` here) through the runtime, so the runtime pod needs to reach it; a session's own egress doesn't change. A model is offered as soon as the operator would bind it to a proxy, and isn't any more once it wouldn't. Each session's spend, from its key's `/key/info`, shows next to the usage meters with the user's total, and a budget per session set in Settings (Defaults for new sessions) is set as each new key's `maxBudget`, which LiteLLM enforces.
 
-**LiteLLM's spans in the turn's trace.** With its `otel` callback, the proxy traces each request it serves and takes the `traceparent` the runtime sends on requests through `/inference` as their parent, so its spans land in the session's turn ([Telemetry](#telemetry)). Point its OTLP/HTTP exporter at VictoriaTraces:
-
-```yaml
-apiVersion: litellm.home-operations.com/v1alpha1
-kind: LiteLLMProxy
-metadata:
-  name: main
-  namespace: ai
-spec:
-  # ...as above, and:
-  callbacks:
-    callbacks: [otel]
-  env:
-    - name: OTEL_EXPORTER
-      value: otlp_http
-    - name: OTEL_ENDPOINT
-      value: http://victoria-traces.monitoring.svc:10428/insert/opentelemetry/v1/traces
-    - name: OTEL_SERVICE_NAME
-      value: litellm
-    - name: OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
-      value: NO_CONTENT
-```
-
-LiteLLM keeps an endpoint that already ends in `/v1/traces` as it is, so the full VictoriaTraces path works. Its spans carry each request's messages and the model's answer unless told not to, by `NO_CONTENT` here or `litellm_settings.turn_off_message_logging`; sloppod keeps prompts and responses out of what sessions export, so leave it set. Nothing changes on sloppod's side: a proxy without the callback is just missing from the trace.
-
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):
@@ -232,27 +207,7 @@ Postgres keeps proposals, reviews and transcripts already; these aren't stored t
 
 With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`. A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt. What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`. Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict. A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
-An agent's own traces join through its requests. The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start. Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked. A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its `otel` callback land in the turn's trace ([above](#with-the-litellm-operator)).
-
-### The Victoria stack
-
-VictoriaMetrics, VictoriaLogs and VictoriaTraces each run as one binary, and VictoriaMetrics' [Helm charts](https://github.com/VictoriaMetrics/helm-charts) have a `-single` chart for each. Naming each server after its release gives the Service names used above:
-
-```sh
-helm repo add vm https://victoriametrics.github.io/helm-charts/
-helm install victoria-metrics vm/victoria-metrics-single -n monitoring --create-namespace \
-  --set server.fullnameOverride=victoria-metrics --set server.retentionPeriod=90d
-helm install victoria-logs vm/victoria-logs-single -n monitoring \
-  --set server.fullnameOverride=victoria-logs --set server.retentionPeriod=30d
-helm install victoria-traces vm/victoria-traces-single -n monitoring \
-  --set server.fullnameOverride=victoria-traces --set server.retentionPeriod=14d
-```
-
-With Flux, that's a `HelmRepository` for `https://victoriametrics.github.io/helm-charts/` and a `HelmRelease` for each chart with those values. Each takes OTLP/HTTP on its own port (8428, 9428 and 10428), so no OpenTelemetry Collector is needed in between. The retention periods are examples; each keeps its data on a volume of its own (`server.persistentVolume`).
-
-Leave VictoriaMetrics' OpenTelemetry naming flags (`-opentelemetry.usePrometheusNaming` and the like) off. It then stores metric names and attributes as they're sent, which is how they're named here and what anything querying them (autopilot, dashboards) expects; resource attributes become labels too. In MetricsQL a name with dots is quoted: `{"sloppod.quota.utilization", "sloppod.quota.window"="five_hour"}`.
-
-Grafana reads them through VictoriaMetrics' datasource plugins (`victoriametrics-metrics-datasource`, `victoriametrics-logs-datasource`) and its built-in Jaeger datasource, which VictoriaTraces answers at `http://victoria-traces.monitoring.svc:10428/select/jaeger`.
+An agent's own traces join through its requests. The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start. Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked. A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its [`otel` callback](https://docs.litellm.ai/docs/observability/opentelemetry_integration) land in the turn's trace. LiteLLM records prompts and responses on its spans by default; set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=NO_CONTENT` to keep them out.
 
 ## Exposing the UI
 
