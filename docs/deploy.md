@@ -180,6 +180,15 @@ A signal left empty isn't collected, and with none set the agents export nothing
 
 Everything a session exports carries resource attributes naming it: `sloppod.session.id`, `.owner`, `.kind` (`work`, `sub-session`, `review` or `utility`), `.parent` for a sub-session, `sloppod.agent`, `sloppod.model` when the session names one, and `sloppod.work_items`, the work items it was linked to when its agent started, separated by `|`. Prompts, responses and tool input aren't exported: Claude Code's `OTEL_LOG_*` content switches stay at their defaults, which are off, and Codex's `log_user_prompt` is `false`.
 
+The runtime exports metrics of its own to the same `metrics` URL, as `service.name` `sloppod-runtime`, every minute. Each account with usage limits (a Claude account, a ChatGPT login) whose quota has been reported has, with `sloppod.credential.id`, `.kind` and `.owner` as attributes:
+
+- `sloppod.quota.utilization`: how much of each window it has used, from 0 to 1, by `sloppod.quota.window` (`five_hour`, `seven_day`, or whatever else its provider reports), as its provider last said;
+- `sloppod.quota.resets_at`: when each window starts over, in seconds since the epoch;
+- `sloppod.quota.limited`: `1` while its provider refuses it, `0` otherwise;
+- `sloppod.quota.sessions_in_turn`: how many sessions are in a turn on it.
+
+They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does. Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads them back to pace itself, through `telemetry.metricsQuery`, a Prometheus-compatible query API such as VictoriaMetrics' own (`http://victoria-metrics.monitoring.svc:8428`); without it, autopilot is unavailable.
+
 ## Exposing the UI
 
 The runtime has **no authentication of its own**. Every request acts as the user named in the `X-Forwarded-User` header (`auth.userHeader`), so put sloppod behind an authenticating proxy that sets it and strips it from client requests; with Envoy Gateway, an OIDC `SecurityPolicy` whose `jwt.claimToHeaders` maps `preferred_username` to that header. Users only see their own sessions and credentials ([ADR 23](adr/0023-users-and-ownership.md)). The UI needs WebSockets (`/acp`). From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.

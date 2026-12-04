@@ -28,6 +28,7 @@ mod litellm;
 mod mcp;
 mod memini;
 mod memory;
+mod metrics;
 mod origin;
 mod paging;
 mod placement;
@@ -406,6 +407,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
+    metrics::start(&state);
     {
         let state = state.clone();
         tokio::spawn(async move {

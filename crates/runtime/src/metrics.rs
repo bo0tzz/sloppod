@@ -1,0 +1,329 @@
+//! The runtime's own metrics (#487), exported over OTLP to where the deployment collects metrics, the same URL
+//! sessions' agents export theirs to. For now each usage-limited account's quota: how much of each window it has
+//! used and when that resets, whether its provider refuses it now, and how many sessions are in a turn on it. Graph
+//! autopilot (#543) reads its per-session rate back from these, rather than the runtime keeping a history of its own.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Meter, MeterProvider};
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
+use sloppod_protocol::api::Quota;
+use uuid::Uuid;
+
+use crate::{AppState, db};
+
+/// How often what the gauges say is read again. The exporter sends every minute.
+const REFRESH: Duration = Duration::from_secs(30);
+
+/// One value of a gauge, with its attributes.
+#[derive(Debug, Clone, PartialEq)]
+struct Reading {
+    attributes: Vec<KeyValue>,
+    value: f64,
+}
+
+/// What the quota gauges say, as last read.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Readings {
+    utilization: Vec<Reading>,
+    resets_at: Vec<Reading>,
+    limited: Vec<Reading>,
+    in_turn: Vec<Reading>,
+}
+
+/// Starts the runtime's metrics when the deployment collects metrics; otherwise does nothing.
+pub fn start(state: &AppState) {
+    let Some(url) = state
+        .config
+        .otlp
+        .metrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    else {
+        return;
+    };
+    let exporter = match opentelemetry_otlp::MetricExporter::builder()
+        .with_http()
+        .with_endpoint(url)
+        .with_timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(exporter) => exporter,
+        Err(e) => {
+            tracing::warn!(error = %e, "the runtime's metrics are off: building their exporter");
+            return;
+        }
+    };
+    let mut resource = Resource::builder()
+        .with_service_name("sloppod-runtime")
+        .with_attribute(KeyValue::new("service.namespace", "sloppod"));
+    if let Some(version) = &state.config.version {
+        resource = resource.with_attribute(KeyValue::new("service.version", version.clone()));
+    }
+    let provider = SdkMeterProvider::builder()
+        .with_resource(resource.build())
+        .with_periodic_exporter(exporter)
+        .build();
+    let readings = Arc::new(Mutex::new(Readings::default()));
+    register(&provider.meter("sloppod"), readings.clone());
+    let state = state.clone();
+    tokio::spawn(async move {
+        // Held here: dropping the provider would stop the export.
+        let _provider = provider;
+        let mut every = tokio::time::interval(REFRESH);
+        loop {
+            every.tick().await;
+            match read(&state).await {
+                Ok(read) => *readings.lock().unwrap() = read,
+                Err(e) => tracing::warn!(error = %e, "reading the quotas for their gauges"),
+            }
+        }
+    });
+}
+
+/// The quota gauges, each observing what `readings` last said.
+fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
+    let gauge = |name: &'static str,
+                 description: &'static str,
+                 unit: &'static str,
+                 pick: fn(&Readings) -> &Vec<Reading>| {
+        let readings = readings.clone();
+        meter
+            .f64_observable_gauge(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                for reading in pick(&readings.lock().unwrap()) {
+                    observer.observe(reading.value, &reading.attributes);
+                }
+            })
+            .build()
+    };
+    gauge(
+        "sloppod.quota.utilization",
+        "How much of a usage window an account has used, as its provider last said, from 0 to 1",
+        "1",
+        |r| &r.utilization,
+    );
+    gauge(
+        "sloppod.quota.resets_at",
+        "When an account's usage window starts over, in seconds since the epoch",
+        "s",
+        |r| &r.resets_at,
+    );
+    gauge(
+        "sloppod.quota.limited",
+        "Whether an account's provider refuses its requests now: 1 if so, 0 if not",
+        "1",
+        |r| &r.limited,
+    );
+    gauge(
+        "sloppod.quota.sessions_in_turn",
+        "How many sessions are in a turn on an account",
+        "{session}",
+        |r| &r.in_turn,
+    );
+}
+
+/// What the gauges say now: every reported quota, as it stands, and the sessions in a turn on each account.
+async fn read(state: &AppState) -> anyhow::Result<Readings> {
+    let quotas = crate::quota::all(&state.db, Utc::now()).await?;
+    let mut in_turn: HashMap<Uuid, u64> = HashMap::new();
+    for session in db::active_sessions(&state.db).await? {
+        if session.phase != "working"
+            || crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default())
+                .is_some()
+        {
+            continue;
+        }
+        let Some(agent) = state.agents.get(&session.agent) else {
+            continue;
+        };
+        let kind = agent.credential().kind;
+        if let Some(credential) = state.credentials.used(&session.context(), &kind).await? {
+            *in_turn.entry(credential.id).or_default() += 1;
+        }
+    }
+    Ok(readings(&quotas, &in_turn))
+}
+
+/// The gauges' values from each owner's quotas and the number of sessions in a turn on each account. An account
+/// with none in a turn says 0, so a series doesn't just stop.
+fn readings(quotas: &[(String, Quota)], in_turn: &HashMap<Uuid, u64>) -> Readings {
+    let mut readings = Readings::default();
+    for (owner, quota) in quotas {
+        let account = vec![
+            KeyValue::new("sloppod.credential.id", quota.credential_id.to_string()),
+            KeyValue::new("sloppod.credential.kind", quota.kind.clone()),
+            KeyValue::new("sloppod.credential.owner", owner.clone()),
+        ];
+        for window in &quota.windows {
+            let mut attributes = account.clone();
+            attributes.push(KeyValue::new("sloppod.quota.window", window.window.clone()));
+            if let Some(utilization) = window.utilization {
+                readings.utilization.push(Reading {
+                    attributes: attributes.clone(),
+                    value: utilization,
+                });
+            }
+            if let Some(resets_at) = window.resets_at.as_deref().and_then(epoch_seconds) {
+                readings.resets_at.push(Reading {
+                    attributes,
+                    value: resets_at,
+                });
+            }
+        }
+        readings.limited.push(Reading {
+            attributes: account.clone(),
+            value: if quota.limited { 1.0 } else { 0.0 },
+        });
+        readings.in_turn.push(Reading {
+            attributes: account,
+            value: in_turn.get(&quota.credential_id).copied().unwrap_or(0) as f64,
+        });
+    }
+    readings
+}
+
+fn epoch_seconds(at: &str) -> Option<f64> {
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|at| at.timestamp() as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
+    use sloppod_protocol::api::QuotaStatus;
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::quota::{self, Observation, Window};
+
+    /// A gauge's values, as (attributes, value).
+    type Points = Vec<(HashMap<String, String>, f64)>;
+
+    /// Every value each gauge exported, by gauge.
+    fn exported(exporter: &InMemoryMetricExporter) -> HashMap<String, Points> {
+        let mut gauges = HashMap::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let AggregatedMetrics::F64(MetricData::Gauge(gauge)) = metric.data() else {
+                        panic!("{} isn't a gauge", metric.name());
+                    };
+                    let values = gauge
+                        .data_points()
+                        .map(|point| {
+                            let attributes = point
+                                .attributes()
+                                .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                                .collect();
+                            (attributes, point.value())
+                        })
+                        .collect();
+                    gauges.insert(metric.name().to_owned(), values);
+                }
+            }
+        }
+        gauges
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_usage_report_sets_the_quota_gauges(db: PgPool) {
+        let credential = Uuid::now_v7();
+        sqlx::query(
+            "insert into credentials (id, owner, kind, name, secret, is_default) \
+             values ($1, 'dev', 'claude', 'mine', '\\x00', true)",
+        )
+        .bind(credential)
+        .execute(&db)
+        .await
+        .unwrap();
+        let resets_at = Utc::now() + Duration::hours(3);
+        let report = Observation {
+            observed_at: Utc::now(),
+            limited: false,
+            resets_at: None,
+            windows: [
+                (
+                    "five_hour".to_owned(),
+                    Window {
+                        utilization: Some(0.4),
+                        resets_at: Some(resets_at),
+                        status: QuotaStatus::Allowed,
+                    },
+                ),
+                (
+                    "seven_day".to_owned(),
+                    Window {
+                        utilization: Some(0.9),
+                        resets_at: None,
+                        status: QuotaStatus::Warning,
+                    },
+                ),
+            ]
+            .into(),
+        };
+        quota::store(&db, credential, &report).await.unwrap();
+
+        let quotas = quota::all(&db, Utc::now()).await.unwrap();
+        let in_turn = HashMap::from([(credential, 2)]);
+        let read = Arc::new(Mutex::new(readings(&quotas, &in_turn)));
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        register(&provider.meter("sloppod"), read);
+        provider.force_flush().unwrap();
+        let gauges = exported(&exporter);
+
+        let account = |window: Option<&str>| {
+            let mut attributes = HashMap::from([
+                ("sloppod.credential.id".to_owned(), credential.to_string()),
+                ("sloppod.credential.kind".to_owned(), "claude".to_owned()),
+                ("sloppod.credential.owner".to_owned(), "dev".to_owned()),
+            ]);
+            if let Some(window) = window {
+                attributes.insert("sloppod.quota.window".to_owned(), window.to_owned());
+            }
+            attributes
+        };
+        let mut utilization = gauges["sloppod.quota.utilization"].clone();
+        utilization.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(
+            utilization,
+            [
+                (account(Some("five_hour")), 0.4),
+                (account(Some("seven_day")), 0.9)
+            ]
+        );
+        assert_eq!(
+            gauges["sloppod.quota.resets_at"],
+            [(account(Some("five_hour")), resets_at.timestamp() as f64)]
+        );
+        assert_eq!(gauges["sloppod.quota.limited"], [(account(None), 0.0)]);
+        assert_eq!(
+            gauges["sloppod.quota.sessions_in_turn"],
+            [(account(None), 2.0)]
+        );
+
+        // Refused now: the provider says so, and the gauge follows.
+        quota::mark_limited(&db, credential, Utc::now())
+            .await
+            .unwrap();
+        let quotas = quota::all(&db, Utc::now()).await.unwrap();
+        let limited = readings(&quotas, &HashMap::new());
+        assert_eq!(limited.limited[0].value, 1.0);
+        assert_eq!(limited.in_turn[0].value, 0.0);
+    }
+}
