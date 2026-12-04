@@ -412,8 +412,15 @@ fn cut(text: &str, max: usize) -> (&str, usize) {
 }
 
 impl Entry {
-    fn render(&self) -> String {
-        let (text, left) = cut(&self.text, READ_CAP);
+    /// The entry as text, from character `skip` of its text. When the text is cut at the size limit of one read, the
+    /// character it carries on from.
+    fn render(&self, skip: usize) -> (String, Option<usize>) {
+        let from = self
+            .text
+            .char_indices()
+            .nth(skip)
+            .map_or(self.text.len(), |(at, _)| at);
+        let (text, left) = cut(&self.text[from..], READ_CAP);
         let mut out = format!("#{} {}: {}", self.seq, self.role, text);
         if left > 0 {
             out.push_str(&format!(
@@ -430,19 +437,24 @@ impl Entry {
                 out.push_str(&format!(" […{} more characters]", output.left));
             }
         }
-        out
+        (out, (left > 0).then(|| skip + READ_CAP))
     }
 }
 
-/// The entries as text, as many as fit in `cap` characters (at least the first), with where the next read starts when
-/// some didn't.
-fn render(entries: &[Entry], cap: usize) -> (String, Option<i64>) {
+/// Where a cut read carries on: the seq of an entry, and the character of its text.
+type Resume = (i64, usize);
+
+/// The entries as text, as many as fit in `cap` characters, with where the next read starts when some didn't. The
+/// first entry is shown from character `offset` of its text, and is cut at the limit if it's longer: the read then
+/// carries on in the same message, at the character it stopped. Any other entry that doesn't fit whole is left for the
+/// next read to start with.
+fn render(entries: &[Entry], cap: usize, offset: usize) -> (String, Option<Resume>) {
     let mut out = String::new();
     let mut day = None;
     for (i, entry) in entries.iter().enumerate() {
-        let line = entry.render();
-        if i > 0 && out.len() + line.len() > cap {
-            return (out, Some(entry.seq));
+        let (line, cut_at) = entry.render(if i == 0 { offset } else { 0 });
+        if i > 0 && (cut_at.is_some() || out.len() + line.len() > cap) {
+            return (out, Some((entry.seq, 0)));
         }
         let this_day = entry.at.date_naive();
         if day != Some(this_day) {
@@ -451,18 +463,22 @@ fn render(entries: &[Entry], cap: usize) -> (String, Option<i64>) {
         }
         out.push_str(&line);
         out.push_str("\n\n");
+        if let Some(at) = cut_at {
+            return (out, Some((entry.seq, at)));
+        }
     }
     (out, None)
 }
 
-/// Where a read of a session's events from `from` to `to` (inclusive) ends up: the text, and the seq to carry on from
-/// if it was cut.
+/// The entries of a read of a session's events from `from` to `to` (inclusive), enough of them to fill a read when
+/// `offset` characters of the first are skipped, and where to carry on if the last was left out whole.
 async fn read_events(
     db: &PgPool,
     session: Uuid,
     from: i64,
     to: i64,
-) -> sqlx::Result<(Vec<Entry>, Option<i64>)> {
+    offset: usize,
+) -> sqlx::Result<(Vec<Entry>, Option<Resume>)> {
     let mut transcript = Transcript::default();
     let mut next = from;
     loop {
@@ -485,13 +501,15 @@ async fn read_events(
             return Ok((transcript.entries, None));
         }
         if transcript.size() > READ_CAP {
-            // The last entry may go on in the events not read: leave it for the next read, whole.
-            let mut entries = transcript.entries;
-            if entries.len() > 1 {
-                let last = entries.pop().expect("more than one");
-                return Ok((entries, Some(last.seq)));
+            if transcript.entries.len() > 1 {
+                // The last entry may go on in the events not read: leave it for the next read, whole.
+                let last = transcript.entries.pop().expect("more than one");
+                return Ok((transcript.entries, Some((last.seq, 0))));
             }
-            return Ok((entries, Some(next)));
+            // One message that may go on: read until it's long enough that this read ends inside it.
+            if transcript.entries[0].text.chars().count() > offset + READ_CAP {
+                return Ok((transcript.entries, None));
+            }
         }
     }
 }
@@ -533,13 +551,14 @@ pub fn tools(others: bool) -> Vec<Value> {
         }),
         json!({
             "name": READ,
-            "description": "Read a stretch of a session's history as text, word for word: messages, notices and tool calls with their status. Long tool output is cut short and the answer says where a long read was cut, and what `from_seq` carries on. Use it to see around a `sessions_search` hit, or to read back what this session said before compaction. Without `from_seq` it starts at the beginning.",
+            "description": "Read a stretch of a session's history as text, word for word: messages, notices and tool calls with their status. Long tool output is cut short and the answer says where a long read was cut, and what `from_seq` (and `offset`, inside one long message) carries on. Use it to see around a `sessions_search` hit, or to read back what this session said before compaction. Without `from_seq` it starts at the beginning.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": {"type": "string", "description": "The session's id; default this session"},
                     "from_seq": {"type": "integer", "description": "The first seq to read; default the beginning"},
                     "to_seq": {"type": "integer", "description": "The last seq to read; default the end"},
+                    "offset": {"type": "integer", "description": "Characters of the first message to skip: where a read that cut a long message says to carry on; default 0"},
                 },
             },
         }),
@@ -738,7 +757,8 @@ async fn read(
     .await?;
     let from = arguments["from_seq"].as_i64().unwrap_or(1).max(1);
     let to = arguments["to_seq"].as_i64().unwrap_or(i64::MAX);
-    let (entries, resume) = read_events(db, target.id, from, to).await?;
+    let offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
+    let (entries, resume) = read_events(db, target.id, from, to, offset).await?;
     let heading = format!(
         "Session {} \"{}\", its events end at #{last}.\n\n",
         target.id, target.title
@@ -753,11 +773,16 @@ async fn read(
             }
         )));
     }
-    let (text, cut_at) = render(&entries, READ_CAP);
+    let (text, cut_at) = render(&entries, READ_CAP, offset);
     let mut out = format!("{heading}{text}");
-    if let Some(next) = cut_at.or(resume) {
+    if let Some((next, at)) = cut_at.or(resume) {
+        let within = if at > 0 {
+            format!(", offset={at}")
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "Cut at the size limit of one read: carry on with from_seq={next}.\n"
+            "Cut at the size limit of one read: carry on with from_seq={next}{within}.\n"
         ));
     }
     Ok(Ok(out))
@@ -927,7 +952,7 @@ mod tests {
             at,
             &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "content": []}),
         );
-        assert!(!t.entries[0].render().contains("output:"));
+        assert!(!t.entries[0].render(0).0.contains("output:"));
 
         // Any number of blocks come to no more than one block's worth, and what's left out is counted.
         let many: Vec<Value> = (0..5000).map(|_| block(&"y".repeat(500))).collect();
@@ -942,7 +967,7 @@ mod tests {
             output.left + output.text.chars().filter(|c| *c == 'y').count(),
             5000 * 500
         );
-        assert!(t.entries[0].render().len() < TOOL_OUTPUT_CAP + 200);
+        assert!(t.entries[0].render(0).0.len() < TOOL_OUTPUT_CAP + 200);
         assert!(t.size() < TOOL_OUTPUT_CAP + 100);
     }
     #[test]
@@ -1010,7 +1035,7 @@ mod tests {
                 (10, "agent", "B"),
             ]
         );
-        let (text, cut_at) = render(&t.entries, READ_CAP);
+        let (text, cut_at) = render(&t.entries, READ_CAP, 0);
         assert_eq!(cut_at, None);
         assert!(text.contains("#6 tool: Run tests (completed)\n    output: ok\n    ok"));
         assert!(
@@ -1019,9 +1044,9 @@ mod tests {
         );
         assert!(text.contains("#4 agent: On it."));
         // A read that won't fit says where to carry on.
-        let (small, cut_at) = render(&t.entries, 30);
+        let (small, cut_at) = render(&t.entries, 30, 0);
         assert!(small.contains("#1 user"));
-        assert_eq!(cut_at, Some(3));
+        assert_eq!(cut_at, Some((3, 0)));
     }
 }
 
@@ -1410,6 +1435,53 @@ mod db_tests {
         assert!(verify(&db, old.id).await.unwrap());
         assert!(!verify(&db, old.id).await.unwrap());
         assert!(ask(&db, &reader, READ, target(&old)).await.is_ok());
+    }
+
+    /// Reads a session from the start following every "carry on with", and gives what all the reads said.
+    async fn read_all(db: &PgPool, me: &SessionRow) -> String {
+        let mut all = String::new();
+        let mut arguments = json!({});
+        for _ in 0..50 {
+            let text = ask(db, me, READ, arguments.clone()).await.unwrap();
+            all.push_str(&text);
+            let Some(rest) = text
+                .rsplit("carry on with from_seq=")
+                .next()
+                .filter(|_| text.contains("Cut at"))
+            else {
+                return all;
+            };
+            let rest = rest.trim().trim_end_matches('.');
+            let (seq, offset) = rest.split_once(", offset=").unwrap_or((rest, "0"));
+            arguments = json!({"from_seq": seq.parse::<i64>().unwrap(), "offset": offset.parse::<u64>().unwrap()});
+        }
+        panic!("a read never ended");
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_message_longer_than_a_read_is_read_in_pieces_without_losing_any(db: PgPool) {
+        let words =
+            |from: usize, to: usize| (from..to).map(|i| format!("t{i:05}__")).collect::<String>();
+        // One event of 70,000 characters, and a message after it.
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        say(&db, &me, "user", &words(0, 10_000)).await;
+        say(&db, &me, "agent", "after it").await;
+        let all = read_all(&db, &me).await;
+        for i in (0..10_000).step_by(1) {
+            assert!(all.contains(&format!("t{i:05}__")), "t{i:05} lost");
+        }
+        assert!(all.contains("after it"));
+        assert!(all.matches("t00000__").count() == 1, "read again");
+
+        // The same, streamed in 96-character chunks over more than a page of events.
+        let long = make(&db, "alice", "long", None, vec![]).await;
+        for i in 0..1_500 {
+            say(&db, &long, "agent", &words(i * 12, i * 12 + 12)).await;
+        }
+        let all = read_all(&db, &long).await;
+        for i in 0..1_500 * 12 {
+            assert!(all.contains(&format!("t{i:05}__")), "t{i:05} lost");
+        }
     }
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_read_is_a_verbatim_range_that_says_when_it_cut(db: PgPool) {
