@@ -466,10 +466,10 @@ export function planChanges(proposal: Proposal): WorkPlanChange[] {
 
 /** What a plan does, counted: "move 1 item, drop 2". */
 export function planCounts(changes: WorkPlanChange[]): string {
-  const counted = (['move', 'drop', 'reopen'] as const)
+  const counted = (['move', 'drop', 'reopen', 'mark_unattended'] as const)
     .map((action) => [action, changes.filter((c) => c.action === action).length] as const)
     .filter(([, count]) => count > 0);
-  return counted.map(([action, count], i) => `${action} ${count}${i === 0 ? ` item${count === 1 ? '' : 's'}` : ''}`).join(', ');
+  return counted.map(([action, count], i) => `${action === 'mark_unattended' ? 'mark unattended' : action} ${count}${i === 0 ? ` item${count === 1 ? '' : 's'}` : ''}`).join(', ');
 }
 
 /** One change of a plan in words. `titles` names the items a move points at, by id. */
@@ -477,6 +477,7 @@ export function planChangeText(change: WorkPlanChange, titles: Map<string, strin
   const quoted = `“${change.title}”`;
   if (change.action === 'drop') return `Drop ${quoted}`;
   if (change.action === 'reopen') return `Reopen ${quoted}`;
+  if (change.action === 'mark_unattended') return `Mark ${quoted} ready to run unattended`;
   const named = (id: string) => `“${titles.get(id) ?? 'an item'}”`;
   const parent = change.parent_id === undefined ? undefined : change.parent_id === null ? 'the top level' : named(change.parent_id);
   let where: string;

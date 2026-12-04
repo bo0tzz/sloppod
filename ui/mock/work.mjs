@@ -90,6 +90,13 @@ function record(graph, item, actor, kind, before, after, undoes = null, automati
   return event;
 }
 
+function setMark(graph, id, actor, to) {
+  const item = items.get(id);
+  if (item.unattended === to) return;
+  record(graph, id, actor, 'unattended', { unattended: item.unattended }, { unattended: to });
+  item.unattended = to;
+}
+
 function setState(id, state, byRules) {
   const item = items.get(id);
   item.state = state;
@@ -239,6 +246,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
           description: String(body.description ?? '').trim(),
           state: 'open',
           rank: place(id, parent, null, 'after' in body ? body.after : undefined),
+          unattended: false,
           by_rules: false,
           created_at: now(),
           updated_at: now(),
@@ -265,6 +273,8 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
             Object.assign(item, after, { updated_at: now() });
             record(graph, id, actor, 'edit', before, after);
           }
+          // A new description clears the mark unless the same edit sets it.
+          setMark(graph, id, actor, body.unattended ?? (item.unattended && before.description === after.description));
           return [200, view(item)];
         }
         return;
@@ -371,6 +381,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
     let kind = event.kind;
     let [before, after] = [event.after, event.before];
     const touched = [];
+    let clearsMark = false;
     switch (event.kind) {
       case 'rename': {
         const g = workGraphs.find((x) => x.id === graph);
@@ -388,7 +399,12 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
         break;
       case 'edit':
         if (!same({ title: item.title, description: item.description }, before)) throw changed();
+        clearsMark = item.description !== after.description;
         Object.assign(item, after);
+        break;
+      case 'unattended':
+        if (item.unattended !== before.unattended) throw changed();
+        item.unattended = after.unattended;
         break;
       case 'state':
         if (item.state !== before.state) throw changed();
@@ -434,6 +450,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
         throw [409, `a ${event.kind} change can't be undone`];
     }
     const inverse = record(graph, event.item_id, actor, kind, before, after, event.id);
+    if (clearsMark) setMark(graph, event.item_id, actor, false);
     settleFrom(graph, actor, touched);
     return inverse;
   }

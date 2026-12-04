@@ -4,14 +4,18 @@
   import type { WorkItem } from '#lib/api.ts';
   import { linkHref, linkLabel, stateColor, waitingOn } from '#lib/work.ts';
 
-  /** One item in a list: its title (which opens it), its state, what it waits on now and what it links to, and while
-   * it's open, a way to start a session for it. */
+  /**
+   * One item in a list: its title (which opens it), its state, whether it may run unattended, what it waits on now and what
+   * it links to, and while it's open, a way to start a session for it. In the ready list (`ready`), an item not marked to
+   * run unattended is one to look at first.
+   */
   let {
     item,
     items,
     depth = 0,
+    ready = false,
     onOpen,
-  }: { item: WorkItem; items: WorkItem[]; depth?: number; onOpen: (item: WorkItem) => void } = $props();
+  }: { item: WorkItem; items: WorkItem[]; depth?: number; ready?: boolean; onOpen: (item: WorkItem) => void } = $props();
 
   const waiting = $derived(
     waitingOn(item, items).map(({ blocker, through }) => (through ? `${blocker.title} (through ${through.title})` : blocker.title)),
@@ -24,6 +28,11 @@
       {item.title}
     </button>
     <Badge color={stateColor[item.state]} size="tiny" shape="round" class="shrink-0" data-testid="work-state">{item.state}</Badge>
+    {#if item.unattended}
+      <Badge color="success" size="tiny" shape="round" class="shrink-0" data-testid="work-unattended">unattended</Badge>
+    {:else if ready}
+      <Badge color="warning" size="tiny" shape="round" class="shrink-0" data-testid="work-to-look-at">to look at</Badge>
+    {/if}
     {#if item.state === 'open'}
       <IconButton
         href="/new?item={encodeURIComponent(item.id)}"

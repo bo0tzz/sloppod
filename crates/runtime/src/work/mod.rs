@@ -63,6 +63,8 @@ pub struct Item {
     pub description: String,
     pub state: String,
     pub rank: f64,
+    /// Whether the owner has marked it ready to run unattended (#542).
+    pub unattended: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// What it links to.
@@ -125,6 +127,9 @@ pub struct NewItem {
 pub struct ItemEdit {
     pub title: Option<String>,
     pub description: Option<String>,
+    /// Marks it ready to run unattended, or clears that. Changing the description clears it unless this sets it again.
+    #[serde(default)]
+    pub unattended: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -573,7 +578,7 @@ async fn place(
 /// The items of a graph, or just `only`, each with its links and edges.
 async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec<Item>> {
     let mut items: Vec<Item> = sqlx::query_as(
-        "select id, graph_id, parent_id, title, description, state, rank, created_at, updated_at \
+        "select id, graph_id, parent_id, title, description, state, rank, unattended, created_at, updated_at \
          from work_items where graph_id = $1 and ($2::uuid is null or id = $2) order by rank, id",
     )
     .bind(graph)
@@ -715,8 +720,8 @@ pub async fn edit_item(
     }
     let mut tx = db.begin().await?;
     let graph = lock_item_graph(&mut tx, actor.user, id).await?;
-    let (title, description): (String, String) =
-        sqlx::query_as("select title, description from work_items where id = $1")
+    let (title, description, unattended): (String, String, bool) =
+        sqlx::query_as("select title, description, unattended from work_items where id = $1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
@@ -733,14 +738,75 @@ pub async fn edit_item(
             graph,
             Some(id),
             "edit",
-            Some(before),
-            Some(after),
+            Some(before.clone()),
+            Some(after.clone()),
             None,
         )
         .await?;
     }
+    let described = before["description"] != after["description"];
+    let mark = edit.unattended.unwrap_or(unattended && !described);
+    mark_unattended(&mut tx, actor, graph, id, mark).await?;
     tx.commit().await?;
     item_after(db, actor.user, id).await
+}
+
+/// Marks an item ready to run unattended as its description was when the mark was approved: one changed since is
+/// refused, since the approval was of that description.
+pub async fn mark_as_described(
+    db: &PgPool,
+    actor: Actor<'_>,
+    id: Uuid,
+    description: &str,
+) -> WorkResult<Item> {
+    let mut tx = db.begin().await?;
+    let graph = lock_item_graph(&mut tx, actor.user, id).await?;
+    let now: String = sqlx::query_scalar("select description from work_items where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if now != description {
+        return conflict(
+            "its description has changed since the mark was proposed; propose it again for the description as it is",
+        );
+    }
+    mark_unattended(&mut tx, actor, graph, id, true).await?;
+    tx.commit().await?;
+    item_after(db, actor.user, id).await
+}
+
+/// Sets the mark, recording the change if it is one.
+async fn mark_unattended(
+    tx: &mut PgConnection,
+    actor: Actor<'_>,
+    graph: Uuid,
+    id: Uuid,
+    to: bool,
+) -> sqlx::Result<()> {
+    let was: bool = sqlx::query_scalar("select unattended from work_items where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if was == to {
+        return Ok(());
+    }
+    sqlx::query("update work_items set unattended = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    record(
+        tx,
+        actor,
+        graph,
+        Some(id),
+        "unattended",
+        Some(json!({"unattended": was})),
+        Some(json!({"unattended": to})),
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn write_text(tx: &mut PgConnection, id: Uuid, text: &Value) -> sqlx::Result<()> {
@@ -1191,6 +1257,7 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
     let mut kind = event.kind.as_str();
     let (mut before, mut after) = (event.after.clone(), event.before.clone());
     let mut touched = Vec::new();
+    let mut clears_mark = false;
     match kind {
         "rename" => {
             let name: String = sqlx::query_scalar("select name from work_graphs where id = $1")
@@ -1233,6 +1300,25 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
                 return changed_since();
             }
             write_text(&mut tx, current.id, after.as_ref().unwrap_or(&Value::Null)).await?;
+            clears_mark = after.as_ref().map(|a| &a["description"]) != Some(&json!(description));
+        }
+        "unattended" => {
+            let Some(current) = current else {
+                return Err(WorkError::NotFound);
+            };
+            let marked: bool =
+                sqlx::query_scalar("select unattended from work_items where id = $1")
+                    .bind(current.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if before != Some(json!({"unattended": marked})) {
+                return changed_since();
+            }
+            sqlx::query("update work_items set unattended = $2, updated_at = now() where id = $1")
+                .bind(current.id)
+                .bind(after.as_ref().and_then(|a| a["unattended"].as_bool()) == Some(true))
+                .execute(&mut *tx)
+                .await?;
         }
         "state" => {
             let Some(current) = current else {
@@ -1373,6 +1459,9 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
         _ => return conflict(format!("a {} change can't be undone", event.kind)),
     }
     let inverse = record(&mut tx, actor, graph, item, kind, before, after, Some(id)).await?;
+    if let (true, Some(item)) = (clears_mark, item) {
+        mark_unattended(&mut tx, actor, graph, item, false).await?;
+    }
     settle(&mut tx, actor, graph, &touched).await?;
     tx.commit().await?;
     Ok(inverse)

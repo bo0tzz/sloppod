@@ -862,6 +862,11 @@ pub trait ProposalKind: Send + Sync {
     fn standing_approvable(&self) -> bool {
         true
     }
+    /// Whether a standing approval may approve this proposal, for a kind where that depends on the change: one that
+    /// says no waits for a person, though its kind is approvable.
+    fn standing_approves(&self, _payload: &Value) -> bool {
+        true
+    }
     /// Whether a later proposal of the same change can carry its review over (#247), like a sub-session's report,
     /// whose branch its parent then proposes: its reviewer is kept, parked, once it passes, instead of deleted.
     fn reviewed_again(&self) -> bool {

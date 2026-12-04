@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Badge, Button, Field, IconButton, Input, ModalBody, Select, Text, Textarea } from '@immich/ui';
+  import { Alert, Badge, Button, Checkbox, Field, IconButton, Input, ModalBody, Select, Text, Textarea } from '@immich/ui';
   import { mdiArrowDown, mdiArrowUp, mdiClose, mdiFileTreeOutline, mdiPlayCircleOutline } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
@@ -26,6 +26,7 @@
   let editing = $state(false);
   let title = $state('');
   let description = $state('');
+  let unattended = $state(false);
   let blocker = $state<string>();
   let linkKind = $state<WorkLinkKind>('issue');
   let linkTarget = $state('');
@@ -62,11 +63,12 @@
     if (!item) return;
     title = item.title;
     description = item.description;
+    unattended = item.unattended;
     editing = true;
   }
 
   async function save() {
-    if (await act(() => api.editWorkItem(itemId, { title, description }))) editing = false;
+    if (await act(() => api.editWorkItem(itemId, { title, description, unattended }))) editing = false;
   }
 
   // Where what a link points at stands; set here until the runtime follows it (ADR 30, stage 3).
@@ -103,12 +105,26 @@
           {#if editing}
             <Field label="Title"><Input bind:value={title} /></Field>
             <Field label="Description"><Textarea bind:value={description} /></Field>
+            <label class="flex items-center gap-2 text-sm">
+              <Checkbox bind:checked={unattended} aria-label="Ready to run unattended" size="tiny" />
+              Ready to run unattended: the description says what done looks like, and nothing in it waits on you
+            </label>
             <div class="flex gap-2">
               <Button size="small" shape="round" disabled={busy || !title.trim()} onclick={save}>Save</Button>
               <Button size="small" shape="round" variant="ghost" onclick={() => (editing = false)}>Cancel</Button>
             </div>
           {:else}
             <Text size="small" class="whitespace-pre-wrap">{item.description || 'No description.'}</Text>
+            <label class="flex items-center gap-2 text-sm">
+              <Checkbox
+                checked={item.unattended}
+                disabled={busy}
+                aria-label="Ready to run unattended"
+                size="tiny"
+                onCheckedChange={(on) => void act(() => api.editWorkItem(itemId, { unattended: on }))}
+              />
+              Ready to run unattended
+            </label>
             <div>
               <Button size="tiny" shape="round" variant="ghost" onclick={startEditing}>Edit</Button>
             </div>
