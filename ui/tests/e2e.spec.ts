@@ -6164,3 +6164,35 @@ test('Settings lists the tags, and adds, renames, merges and deletes them (ADR 3
   session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
   expect(session.tags).toEqual([]);
 });
+
+test('a new session can be started for a ready work item, which it claims', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Tidy the parser ${Math.random().toString(36).slice(2, 8)}`;
+  const created = await page.request.post(`/api/v1/work/graphs/${graph}/items`, {
+    data: { title, description: 'All of it.', after: null },
+  });
+  const item = await created.json();
+  const linked = await page.request.post(`/api/v1/work/items/${item.id}/links`, {
+    data: { kind: 'issue', target: 'bo0tzz/sloppod#9001', role: 'completes' },
+  });
+  expect(linked.status()).toBe(201);
+
+  await openNewSession(page);
+  await page.getByTestId('new-ready').getByRole('button', { name: title }).click();
+  await expect(page.getByTestId('new-work-item')).toContainText(title);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(`Work on "${title}".`);
+  const card = page.getByTestId('starting-card');
+  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-graph').getByRole('checkbox', { name: 'work: sloppod' })).toBeChecked();
+
+  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const session = page.url().split('/').pop();
+  const claimed = await (await page.request.get(`/api/v1/work/items/${item.id}`)).json();
+  expect(claimed.state).toBe('active');
+  expect(claimed.links).toContainEqual(expect.objectContaining({ kind: 'session', target: session, role: 'completes' }));
+
+  // Claimed, it isn't offered again.
+  await openNewSession(page);
+  await expect(page.getByTestId('new-ready').getByRole('button', { name: title })).toHaveCount(0);
+});

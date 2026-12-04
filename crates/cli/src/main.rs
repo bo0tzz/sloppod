@@ -145,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
                 capabilities: None,
                 model: None,
                 grants: None,
+                work_item: None,
             };
             let session: Session = serde_json::from_value(
                 check(

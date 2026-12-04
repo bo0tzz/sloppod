@@ -121,6 +121,8 @@ export type NewSession = {
   grants?: StartingGrant[];
   /** Instead of the user's default model. */
   model?: string;
+  /** The work item it's for: linked from the start, which claims it, with a `work` grant of its graph. Needs `grants`. */
+  work_item?: string;
 };
 
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
@@ -496,7 +498,9 @@ export const api = {
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
   /** With `quick`, what matching gives, at once and without a judgement. */
-  suggestSession: (prompt: string, quick = false) => call<StartingSet>('POST', '/sessions/suggest', { prompt, quick }),
+  /** With `workItem`, what's suggested follows that item too. */
+  suggestSession: (prompt: string, quick = false, workItem?: string) =>
+    call<StartingSet>('POST', '/sessions/suggest', { prompt, quick, ...(workItem ? { work_item: workItem } : {}) }),
   listCapabilities: () => call<Definition[]>('GET', '/capabilities'),
   createCapability: (body: NewDefinition) => call<Definition>('POST', '/capabilities', body),
   deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),

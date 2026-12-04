@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { handleWork, itemsOf, workGraphs } from './work.mjs';
+import { handleWork, itemsOf, linkNewSession, workGraphs, workItem } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -2133,7 +2133,14 @@ async function handleApi(req, res, url) {
     if (parts.length === 1 && method === 'GET') return json(res, 200, sortedSessions());
     if (parts.length === 2 && parts[1] === 'suggest' && method === 'POST') {
       const body = await readBody(req);
-      const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      let prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      if (body.work_item) {
+        const item = workItem(body.work_item);
+        if (!item) return json(res, 400, { error: "that isn't one of your work items" });
+        // As `starting::with_item`: the item's title, description and the repositories it links.
+        const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
+        prompt = [prompt, '', `The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
+      }
       if (body.quick) return json(res, 200, { title: defaultTitle(prompt), repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
       await sleep(suggestDelay);
       // A prompt with "question:" gets what a judgement would give for one: no repository, and packages alone.
@@ -2152,19 +2159,30 @@ async function handleApi(req, res, url) {
         return json(res, 409, { error: 'no Claude account configured' });
       }
       let starting;
+      const item = body.work_item ? workItem(body.work_item) : undefined;
+      if (body.work_item) {
+        if (body.grants === undefined) return json(res, 400, { error: 'a session for a work item gives its starting set as grants' });
+        if (!item) return json(res, 400, { error: "that isn't one of your work items" });
+        if (item.state !== 'open') return json(res, 409, { error: `that item is ${item.state}, not open` });
+      }
       if (body.grants !== undefined) {
         if (body.repo !== undefined || body.capabilities !== undefined) {
           return json(res, 400, { error: 'give the starting set as grants, or as repo and capabilities, not both' });
         }
         if (!Array.isArray(body.grants)) return json(res, 400, { error: 'grants is a list' });
         const id = randomUUID();
-        starting = buildStartingGrants(body.grants, id);
+        const wanted = [...body.grants];
+        if (item && !wanted.some((g) => g.capability === 'work' && g.params?.graph === item.graph_id)) {
+          wanted.push({ capability: 'work', params: { graph: item.graph_id, level: 'track' } });
+        }
+        starting = buildStartingGrants(wanted, id);
         if (starting.error) return json(res, 400, { error: starting.error });
         starting.id = id;
       }
       const unknown = (body.capabilities ?? []).find((c) => !startingCapabilities().includes(c));
       if (unknown) return json(res, 400, { error: `a new session can start with ${startingCapabilities().join(', ')}, not ${unknown}` });
       const session = createSession({ ...body, starting });
+      if (item) linkNewSession(item.id, session.data.id, req.headers['x-forwarded-user'] ?? 'bo0tzz');
       if (typeof body.model === 'string' && body.model) session.data.model = body.model;
       startAgent(session, startupDelay(body.prompt));
       if (/failing start/i.test(body.prompt)) failStart(session);
