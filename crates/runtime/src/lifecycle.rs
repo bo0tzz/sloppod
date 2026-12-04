@@ -853,13 +853,32 @@ pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Re
     if session.phase() != sloppod_protocol::api::Phase::Parked || session.deleted_at.is_some() {
         return Ok(());
     }
-    if session.parent_id.is_some()
-        && db::running_in_tree(&state.db, id).await? >= crate::subsessions::MAX_RUNNING
-    {
-        tracing::info!(session = %id, "not waking a sub-session for news: its tree runs as many as it may");
-        return Ok(());
+    if session.parent_id.is_none() {
+        return wake_for_news(state, &session, "news it has to act on").await;
     }
-    wake_for_news(state, &session, "news it has to act on").await
+    let woke = within_tree_limit(&state.db, id, || {
+        wake_for_news(state, &session, "news it has to act on")
+    })
+    .await?;
+    if !woke {
+        tracing::info!(session = %id, "not waking a sub-session for news: its tree runs as many as it may");
+    }
+    Ok(())
+}
+
+/// Runs `wake` for sub-session `id` if its tree runs fewer than ADR 27 allows, and says whether it did. Under the lock
+/// that spawning and messaging sub-sessions take, so two wakes can't both take the tree's last place.
+async fn within_tree_limit<F, Fut>(db: &sqlx::PgPool, id: Uuid, wake: F) -> anyhow::Result<bool>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let _spawning = crate::subsessions::SPAWNING.lock().await;
+    if db::running_in_tree(db, id).await? >= crate::subsessions::MAX_RUNNING {
+        return Ok(false);
+    }
+    wake().await?;
+    Ok(true)
 }
 
 /// The user wrote to the session: it's theirs again, not one woken for news (#539) to park once it's dealt with it.
@@ -1541,5 +1560,68 @@ mod tests {
         assert_eq!(spec(&[]), (vec![], vec![]));
         // The listeners' certificate still covers every policy's hosts.
         assert_eq!(policies.hosts().len(), 4);
+    }
+
+    /// Two news wakes for a tree with one place left (ADR 27) take turns, so only one of them wakes its child (#539).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn news_wakes_take_a_trees_last_place_one_at_a_time(db: sqlx::PgPool) {
+        use sloppod_protocol::api::Phase;
+        let session = |phase: Phase| {
+            let db = db.clone();
+            async move {
+                let id = uuid::Uuid::now_v7();
+                crate::db::insert_session(
+                    &db,
+                    crate::db::NewSessionRow {
+                        id,
+                        owner: "dev",
+                        title: "test",
+                        custom_title: false,
+                        pending_prompt: "",
+                        agent: "claude-code",
+                        kind: sloppod_protocol::api::SessionKind::Work,
+                        review: sloppod_protocol::api::ReviewPolicy::Off,
+                        model: None,
+                        repo: None,
+                        grants: &[],
+                    },
+                )
+                .await
+                .unwrap();
+                crate::db::set_phase(&db, id, phase).await.unwrap();
+                id
+            }
+        };
+        let root = session(Phase::Idle).await;
+        for _ in 0..crate::subsessions::MAX_RUNNING - 1 {
+            let child = session(Phase::Idle).await;
+            crate::db::set_parent(&db, child, root).await.unwrap();
+        }
+        let mut parked = Vec::new();
+        for _ in 0..2 {
+            let child = session(Phase::Parked).await;
+            crate::db::set_parent(&db, child, root).await.unwrap();
+            parked.push(child);
+        }
+
+        // Each wake looks first and only then starts its child, a moment later, as placing one does.
+        let wake = |id: uuid::Uuid| {
+            let db = db.clone();
+            async move {
+                super::within_tree_limit(&db, id, || async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    crate::db::set_phase(&db, id, Phase::Starting).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let (a, b) = tokio::join!(wake(parked[0]), wake(parked[1]));
+        assert!(a ^ b, "exactly one of them woke its child: {a}, {b}");
+        assert_eq!(
+            crate::db::running_in_tree(&db, root).await.unwrap(),
+            crate::subsessions::MAX_RUNNING
+        );
     }
 }
