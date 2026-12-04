@@ -180,7 +180,8 @@ pub struct Config {
 
 /// Where sessions' agents export their OpenTelemetry metrics, logs and traces (#487): an OTLP/HTTP URL for each, e.g.
 /// VictoriaMetrics' `http://vm:8428/opentelemetry/v1/metrics`. Agents send to the runtime's sessions port, which
-/// forwards to these. Unset or empty, that signal isn't collected.
+/// forwards to these; the runtime sends its own metrics and events there too. Unset or empty, that signal isn't
+/// collected.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct Otlp {
     #[arg(long = "otlp-metrics", env = "SLOPPOD_OTLP_METRICS")]

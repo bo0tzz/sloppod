@@ -457,16 +457,19 @@ pub struct WatchedPull {
     pub owner: String,
     pub repo: String,
     pub number: i64,
+    /// When the proposal that opened it was made.
+    pub proposed_at: DateTime<Utc>,
     pub observed: Option<Value>,
 }
 
-/// The pull requests the runtime opened, as `(session_id, repo, number)`: from executed pull request and stack
-/// proposals.
+/// The pull requests the runtime opened, as `(session_id, repo, number, proposed_at)`: from executed pull request and
+/// stack proposals.
 const OPENED_PULLS: &str = "\
-    select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number \
+    select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number, \
+      p.created_at as proposed_at \
     from proposals p where p.kind = 'github.pr.create' and p.status = 'executed' and p.result ? 'number' \
     union \
-    select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint \
+    select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint, p.created_at \
     from proposals p, jsonb_array_elements(p.result->'pull_requests') pull \
     where p.kind = 'github.stack.create' and p.status = 'executed' and pull ? 'number'";
 
@@ -475,7 +478,7 @@ const OPENED_PULLS: &str = "\
 pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with opened as ({OPENED_PULLS}) \
-         select o.session_id, s.owner, o.repo, o.number, w.observed from opened o \
+         select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed from opened o \
          join sessions s on s.id = o.session_id \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
          where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \

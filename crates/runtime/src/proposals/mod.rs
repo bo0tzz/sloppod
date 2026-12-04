@@ -22,7 +22,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::github::{GitHubApp, StackWatch};
-use crate::{AppState, db, lifecycle, reviews};
+use crate::{AppState, db, events, lifecycle, reviews};
 
 pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
@@ -591,6 +591,10 @@ pub async fn propose(
         .map_err(|e| e.to_string())?;
     let proposal = row.to_api();
     state.hub.broadcast_proposal(&proposal);
+    state.events.emit(
+        session_id,
+        events::proposal_made(row.id, &row.kind, subject.is_some()),
+    );
     let Some(subject) = subject else {
         return settle(state, &session, kind.as_ref(), proposal, None)
             .await
@@ -781,6 +785,16 @@ pub async fn decide(
         return Err(DecideError::Decided);
     };
     state.hub.broadcast_proposal(&row.to_api());
+    state.events.emit(
+        row.session_id,
+        events::proposal_decided(
+            id,
+            &row.kind,
+            status == ProposalStatus::Approved,
+            decided_by,
+            row.decided_at.unwrap_or_else(chrono::Utc::now) - row.created_at,
+        ),
+    );
     let summary = kind.summary(&payload);
     if status == ProposalStatus::Rejected {
         crate::work::follow::proposal_moved(&state.db, id).await;
@@ -925,6 +939,28 @@ async fn carry_out(
     .await;
     let proposal = finished.to_api();
     state.hub.broadcast_proposal(&proposal);
+    let executed = proposal.status == ProposalStatus::Executed;
+    state.events.emit(
+        session_id,
+        events::proposal_carried_out(id, &proposal.kind, executed),
+    );
+    if executed && proposal.kind == REPORT {
+        let rounds = db::reviews(&state.db, id)
+            .await
+            .map(|rounds| rounds.len())
+            .unwrap_or_default();
+        state.events.emit(
+            session_id,
+            events::sub_session_reported(
+                proposal.payload["review"]["verdict"]
+                    .as_str()
+                    .unwrap_or("none"),
+                rounds,
+                proposal.payload["head_sha"].is_string(),
+                chrono::Utc::now() - session.created_at,
+            ),
+        );
+    }
     crate::work::follow::proposal_moved(&state.db, id).await;
     if proposal.status == ProposalStatus::Executed
         && let Some(result) = &proposal.result

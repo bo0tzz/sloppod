@@ -184,6 +184,27 @@ The runtime exports metrics of its own to the same `metrics` URL, as `service.na
 
 They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does. Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads them back to pace itself, through `telemetry.metricsQuery`, a Prometheus-compatible query API such as VictoriaMetrics' own (`http://victoria-metrics.monitoring.svc:8428`); without it, autopilot is unavailable.
 
+The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values. Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
+
+| Event | Attributes |
+| --- | --- |
+| `sloppod.turn_end.judged`: a work session's turn-end judgement ([ADR 26](adr/0026-runtime-inference.md)) | `sloppod.judgement.verdict` (`ok`, `nothing_running`, or `failed` when the judgement failed), `.nudged` (whether a notice went out) |
+| `sloppod.turn_end.answered`: the turn that answered such a notice | `sloppod.judgement.answer`: `started` if it left commands running, else `nothing_started` |
+| `sloppod.proposal.made` | `sloppod.proposal.kind`, `.reviewed`, `.id` |
+| `sloppod.proposal.reviewed`: a review round's verdict | `sloppod.review.verdict` (`pass`, `changes`, or `stalled` for a round given up on), `.round`, `.findings.p0`, `.p1`, `.p2` |
+| `sloppod.proposal.decided` (took: from the proposal) | `sloppod.proposal.decision` (`approved`, `rejected`), `.decided_by` (`user`, `standing_approval`, or `sloppod` for what isn't outward) |
+| `sloppod.proposal.carried_out` | `sloppod.proposal.outcome` (`executed`, `failed`) |
+| `sloppod.pull_request.checks`: a pull request's checks settled | `sloppod.checks.result` (`passed`, `failed`, or `flaky` for passing on the commit they failed on), `sloppod.repo` |
+| `sloppod.pull_request.merged`, `.closed` (took: from the proposal that opened it) | `sloppod.repo`, `sloppod.pull_request.number` |
+| `sloppod.sub_session.reported`: a sub-session's report carried out (took: from its start) | `sloppod.review.verdict` (`none` if unreviewed), `.rounds`, `sloppod.report.has_commits` |
+| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `news_dealt_with`, `sub_session_finished`, …) |
+| `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
+| `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
+| `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
+| `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
+
+Postgres keeps proposals, reviews and transcripts already; these aren't stored there again.
+
 ## Exposing the UI
 
 The runtime has **no authentication of its own**. Every request acts as the user named in the `X-Forwarded-User` header (`auth.userHeader`), so put sloppod behind an authenticating proxy that sets it and strips it from client requests; with Envoy Gateway, an OIDC `SecurityPolicy` whose `jwt.claimToHeaders` maps `preferred_username` to that header. Users only see their own sessions and credentials ([ADR 23](adr/0023-users-and-ownership.md)). The UI needs WebSockets (`/acp`). From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
