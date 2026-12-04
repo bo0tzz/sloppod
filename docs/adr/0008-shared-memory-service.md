@@ -1,6 +1,6 @@
 # 8. Memory is a shared service
 
-- Status: Accepted (pending a trial)
+- Status: Accepted
 - Date: 2026-10-26
 
 ## Context and Problem Statement
@@ -56,3 +56,5 @@ memini server behaviour (v0.7.37 source), which the decisions above rely on:
 - The MCP `memory_recall` tool takes only `scope` (`project`, `full` or `everywhere`), no namespace list.
 
 2026-12-04: projects became tags ([ADR 31](0031-tags.md)), which don't carry a namespace, so the namespace stays the repository's (or `<home>/unsorted`). The project rules above are for when tags bring memory, which ADR 31 leaves for later.
+
+2026-12-04: the trial is over and the status is plain Accepted ([#74](https://github.com/bo0tzz/sloppod/issues/74)). Every sloppod session has used memini since the MVP (2026-10-27), on sloppod's own repository first and then on the others sessions work on.

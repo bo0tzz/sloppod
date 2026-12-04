@@ -4,13 +4,14 @@ A runtime for coding-agent sessions. Sessions run in sandbox pods on Kubernetes,
 
 ## Docs
 
-- [MVP: dogfooding](docs/mvp.md)
+- [How we work on sloppod](docs/practice.md)
+- [MVP: dogfooding](docs/mvp.md), the first milestone (done)
 - [Deploying](docs/deploy.md)
 - [Runtime API](docs/api.md)
 
 ### Architecture decisions
 
-ADR numbers are permanent. This index groups them by topic, concepts first. ADRs record decisions, not what's built: [docs/mvp.md](docs/mvp.md) says which parts the MVP covers.
+ADR numbers are permanent. This index groups them by topic, concepts first. An ADR records a decision: `Accepted` once it is agreed, whether or not it is built yet. What is built of it, and what isn't, is in its dated notes under More Information.
 
 Concepts:
 

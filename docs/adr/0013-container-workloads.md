@@ -44,3 +44,5 @@ The per-session namespace is created only when a session needs extra workloads. 
 On Talos v1.14 a `hostUsers: false` pod failed with "no space left on device" from unshare, because `user.max_user_namespaces=0`. Raising it is an accepted dependency, not yet applied.
 
 Research: Kubernetes user namespaces are GA since 1.36. Talos ships kernel 6.18, containerd 2.3 and runc 1.5. vCluster OSS v0.37 is Apache-2.0. gVisor and Kata are official Talos extensions.
+
+2026-12-04: none of this is built yet ([#74](https://github.com/bo0tzz/sloppod/issues/74)). The session image has no podman or buildah, and there's no `namespace` capability; image builds are [#37](https://github.com/bo0tzz/sloppod/issues/37). Sessions run tests against services they start themselves as processes, e.g. sloppod's throwaway Postgres.

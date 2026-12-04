@@ -36,3 +36,5 @@ Spike, 2026-10-26, mise 2026.10.18:
 - **Read-only store:** a session with the store mounted read-only ran the locked tool.
 - **Unlocked versions:** requesting a version not in the lockfile failed without installing anything.
 - **Poisoned cache:** after a cached download was replaced with a fake script, a fresh install detected the mismatch (the download cache is content-addressed with blake3), downloaded again, and installed a binary matching the lockfile checksum.
+
+2026-12-04: what's built ([#74](https://github.com/bo0tzz/sloppod/issues/74)). At session start the supervisor runs `mise install` from the repository's `mise.toml` into the session's own volume, only when it has a `mise.lock`, with `MISE_LOCKED` and `MISE_LOCKED_VERIFY_PROVENANCE` set. The session image has mise and the agents, and the agent installs further tools itself, through the `packages` grant. The trusted installer, the read-only tool store, its download cache and the base dev tool set aren't built.

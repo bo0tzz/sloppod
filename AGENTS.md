@@ -1,6 +1,6 @@
 # sloppod
 
-A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs (`docs/adr`, indexed in `README.md`) and the current plan in `docs/mvp.md`. Read the ADRs that cover what you're changing before changing it; if the change contradicts one, say so instead of silently diverging.
+A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs (`docs/adr`, indexed in `README.md`), and the order of work in sloppod's work graph (`docs/practice.md`). Read the ADRs that cover what you're changing before changing it; if the change contradicts one, say so instead of silently diverging.
 
 ## Layout
 
