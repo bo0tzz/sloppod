@@ -248,3 +248,42 @@ async fn existing_sessions_are_tagged_from_their_repositories(db: PgPool) {
         .unwrap();
     assert_eq!(tags_of(&db, id).await, ["a/one", "b/two"]);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_session_tagged_during_a_merge_keeps_the_merged_tag(db: PgPool) {
+    let from = create(&db, "alice", "immich", &rules(&["immich-app/*"]))
+        .await
+        .unwrap();
+    let into = create(&db, "alice", "photos", &[]).await.unwrap();
+    let id = session(&db, "alice", &[]).await;
+
+    // A grant that tags the session with `from`, not committed yet while the merge starts.
+    let mut grant = db.begin().await.unwrap();
+    sqlx::query(
+        "insert into session_grants (session_id, capability, params) \
+         values ($1, 'repo', '{\"repo\": \"immich-app/immich\", \"access\": \"rw\", \"branch\": \"sloppod/x\"}')",
+    )
+    .bind(id)
+    .execute(&mut *grant)
+    .await
+    .unwrap();
+    let merging = tokio::spawn({
+        let db = db.clone();
+        async move { merge(&db, "alice", from.id, into.id).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!merging.is_finished(), "the merge waits for the grant");
+    grant.commit().await.unwrap();
+    merging.await.unwrap();
+
+    assert_eq!(tags_of(&db, id).await, ["photos"]);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_tag_named_after_the_longest_repository_can_be_added_by_name(db: PgPool) {
+    let repo = format!("{}/{}", "o".repeat(39), "r".repeat(100));
+    session(&db, "alice", &[&repo]).await;
+    let other = session(&db, "alice", &[]).await;
+    add_to_session(&db, "alice", other, &repo).await.unwrap();
+    assert_eq!(tags_of(&db, other).await, [repo]);
+}

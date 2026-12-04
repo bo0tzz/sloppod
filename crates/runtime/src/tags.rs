@@ -55,10 +55,11 @@ impl From<TagError> for ApiError {
 
 pub type TagResult<T> = Result<T, TagError>;
 
-const MAX_NAME: usize = 100;
+/// As long as the longest repository name, owner included, since a repository no rule matches names a tag.
+const MAX_NAME: usize = 140;
 const MAX_RULES: usize = 50;
 
-/// A tag's name, trimmed: 1 to 100 characters, none of them control characters.
+/// A tag's name, trimmed: 1 to 140 characters, none of them control characters.
 fn check_name(name: &str) -> TagResult<&str> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
@@ -167,6 +168,17 @@ pub async fn create(db: &PgPool, owner: &str, name: &str, rules: &[String]) -> T
 }
 
 /// The sessions a tag is on, whose tags change with it.
+/// Takes the owner's tag lock until the transaction ends (`lock_tags`, migration 0049). Every change that puts tags on
+/// sessions or takes tags away holds it, the database's own tagging included, so a merge or delete can't run between
+/// another change's reading a tag and its tagging a session with it.
+async fn lock(tx: &mut sqlx::PgConnection, owner: &str) -> sqlx::Result<()> {
+    sqlx::query("select lock_tags($1)")
+        .bind(owner)
+        .execute(tx)
+        .await
+        .map(|_| ())
+}
+
 async fn tagged(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar("select session_id from session_tags where tag_id = $1")
         .bind(id)
@@ -185,6 +197,8 @@ pub async fn edit(
 ) -> TagResult<(Tag, Vec<Uuid>)> {
     let name = name.map(check_name).transpose()?;
     let rules = rules.map(check_rules).transpose()?;
+    let mut tx = db.begin().await?;
+    lock(&mut tx, owner).await?;
     let updated = sqlx::query(
         "update tags set name = coalesce($3, name), rules = coalesce($4, rules) where id = $1 and owner = $2",
     )
@@ -192,7 +206,7 @@ pub async fn edit(
     .bind(owner)
     .bind(name)
     .bind(rules)
-    .execute(db)
+    .execute(&mut *tx)
     .await
     .map_err(|e| match name {
         Some(name) if is_name_taken(&e) => name_taken(name),
@@ -201,12 +215,15 @@ pub async fn edit(
     if updated.rows_affected() == 0 {
         return Err(TagError::NotFound);
     }
-    Ok((fetch(db, owner, id).await?, tagged(db, id).await?))
+    let sessions = tagged(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok((fetch(db, owner, id).await?, sessions))
 }
 
 /// Deletes a tag, taking it off every session; returns the sessions it was on.
 pub async fn remove(db: &PgPool, owner: &str, id: Uuid) -> TagResult<Vec<Uuid>> {
     let mut tx = db.begin().await?;
+    lock(&mut tx, owner).await?;
     let sessions = tagged(&mut *tx, id).await?;
     let deleted = sqlx::query("delete from tags where id = $1 and owner = $2")
         .bind(id)
@@ -234,6 +251,7 @@ pub async fn merge(
         ));
     }
     let mut tx = db.begin().await?;
+    lock(&mut tx, owner).await?;
     let owned: i64 =
         sqlx::query_scalar("select count(*) from tags where id = any($1) and owner = $2")
             .bind([from, into])
@@ -272,6 +290,8 @@ pub async fn merge(
 /// if the session has it.
 pub async fn add_to_session(db: &PgPool, owner: &str, session: Uuid, name: &str) -> TagResult<Tag> {
     let name = check_name(name)?;
+    let mut tx = db.begin().await?;
+    lock(&mut tx, owner).await?;
     let id: Uuid = sqlx::query_scalar(
         "insert into tags (id, owner, name) values ($1, $2, $3) \
          on conflict (owner, lower(name)) do update set name = tags.name returning id",
@@ -279,15 +299,16 @@ pub async fn add_to_session(db: &PgPool, owner: &str, session: Uuid, name: &str)
     .bind(Uuid::now_v7())
     .bind(owner)
     .bind(name)
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query(
         "insert into session_tags (session_id, tag_id) values ($1, $2) on conflict do nothing",
     )
     .bind(session)
     .bind(id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     fetch(db, owner, id).await
 }
 

@@ -522,7 +522,7 @@ POST   /api/v1/sessions/{id}/tags          -> Session      body: {name}; tags th
 DELETE /api/v1/sessions/{id}/tags/{tag}    -> Session      takes the tag off it; 404 if it isn't on it
 ```
 
-A name is trimmed and 1 to 100 characters, without control characters; a tag has at most 50 rules, stored lowercase and each once. `400` otherwise. Changes to a session's tags, and renaming, merging or deleting a tag it carries, are pushed as `_sloppod/session`.
+A name is trimmed and 1 to 140 characters (the longest repository name, owner included), without control characters; a tag has at most 50 rules, stored lowercase and each once. `400` otherwise. Changes to a session's tags, and renaming, merging or deleting a tag it carries, are pushed as `_sloppod/session`.
 
 ```ts
 type Tag = {
