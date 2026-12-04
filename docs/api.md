@@ -173,7 +173,7 @@ type Grant = {
 type Highlight = {
   id: string;
   session_id: string;
-  text: string;          // Markdown
+  text: string;          // Markdown; the UI shows raw HTML in it as text and links, not loads, images from other origins
   created_at: string;
   seen_at?: string;      // when the user marked it seen; absent while open
   snoozed_until?: string; // until when the user put it off (#467); absent when it isn't snoozed, cleared when the runtime brings it back

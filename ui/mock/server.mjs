@@ -7,7 +7,7 @@
 // streamed chunks in milliseconds; turn steps are multiples of it. A new session's agent takes eight
 // steps to start, or three seconds when its first message contains "slow start" (for testing the queue).
 
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -985,7 +985,9 @@ async function agentScript(session, turn, prompt) {
     const proposeId = randomUUID();
     tool({ toolCallId: proposeId, title: 'mcp__sloppod__propose_issues', kind: 'other', status: 'pending' });
     await step(2);
-    const proposal = createIssues(session);
+    // With `File issues for sloppod with body: <text>`, one issue with that body, for what the sanitizer does to hostile text.
+    const body = prompt.match(/file issues for sloppod with body:([\s\S]*)/i)?.[1];
+    const proposal = createIssues(session, body === undefined ? undefined : [{ title: 'Hostile', body, labels: [] }]);
     update(proposeId, {
       status: 'completed',
       content: [{ type: 'content', content: { type: 'text', text: `Proposal ${proposal.id} created and waiting for human review.` } }],
@@ -1356,7 +1358,7 @@ function createRepoGrant(session, repo, reason) {
   return proposal;
 }
 
-function createIssues(session) {
+function createIssues(session, issues) {
   const proposal = {
     id: randomUUID(),
     session_id: session.data.id,
@@ -1364,7 +1366,7 @@ function createIssues(session) {
     status: 'pending',
     payload: {
       repo: session.data.repo,
-      issues: [
+      issues: issues ?? [
         { title: 'Steers should land at the next tool boundary', body: 'Steering interrupts the running generation.', labels: ['dogfood'] },
         { title: 'Fail fast on blocked egress', body: 'Blocked connections hang until the client times out.', labels: ['dogfood', 'enforcement'] },
         { title: 'Show the version in the UI', body: '', labels: [] },
@@ -2748,8 +2750,23 @@ function serveStatic(res, url) {
   if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     file = path.join(root, 'index.html');
   }
-  res.writeHead(200, { 'content-type': TYPES[path.extname(file)] ?? 'application/octet-stream' });
+  res.writeHead(200, {
+    'content-type': TYPES[path.extname(file)] ?? 'application/octet-stream',
+    'content-security-policy': contentSecurityPolicy(root),
+  });
   fs.createReadStream(file).pipe(res);
+}
+
+/** The policy the runtime sends with the UI (crates/runtime/src/csp.rs), so the tests run under it: keep them in step. */
+function contentSecurityPolicy(root) {
+  const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  const hashes = [...html.matchAll(/<script(?![^>]*src=)[^>]*>([\s\S]*?)<\/script>/g)]
+    .map(([, body]) => ` 'sha256-${createHash('sha256').update(body).digest('base64')}'`)
+    .join('');
+  return (
+    `default-src 'self'; script-src 'self'${hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ` +
+    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+  );
 }
 
 // --- seed data ------------------------------------------------------------------------------
