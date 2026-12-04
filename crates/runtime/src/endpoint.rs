@@ -448,8 +448,9 @@ pub async fn proxy(
             .into_response();
     };
     match forward(&state, peer, request).await {
-        // The request's span ends once the answer has streamed back.
-        Ok((response, span)) => counted(response, (in_flight, span)),
+        // The request's span ends once the answer has streamed back, and before the drain hears it's done: a tuple's
+        // fields drop in order.
+        Ok((response, span)) => counted(response, (span, in_flight)),
         Err(e) => {
             tracing::warn!(%peer, error = %format!("{e:#}"), "proxying to a model endpoint");
             (

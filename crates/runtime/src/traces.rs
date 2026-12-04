@@ -46,6 +46,7 @@ struct Inner {
 }
 
 struct Running {
+    turn: Context,
     prompt: Context,
     linked: HashSet<TraceId>,
 }
@@ -131,6 +132,15 @@ impl Traces {
         let Some(inner) = self.0.clone() else {
             return;
         };
+        // Turns still running end here, as stopped: a span ended after the provider stops is never sent. Their
+        // agents carry on; ending a span again later does nothing.
+        for running in inner.turns.lock().unwrap().values() {
+            for context in [&running.prompt, &running.turn] {
+                let span = context.span();
+                span.set_attribute(KeyValue::new("sloppod.turn.end", "stopped"));
+                span.end();
+            }
+        }
         match tokio::task::spawn_blocking(move || inner.provider.shutdown()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(error = %e, "sending the last of the runtime's traces"),
@@ -274,11 +284,12 @@ impl Traces {
         span.end_with_timestamp(SystemTime::from(end));
     }
 
-    fn running(&self, session: Uuid, prompt: &Context) {
+    fn running(&self, session: Uuid, turn: &Context, prompt: &Context) {
         if let Some(inner) = &self.0 {
             inner.turns.lock().unwrap().insert(
                 session,
                 Running {
+                    turn: turn.clone(),
                     prompt: prompt.clone(),
                     linked: HashSet::new(),
                 },
@@ -326,7 +337,7 @@ impl Turn {
             )])
             .start_with_context(&inner.tracer, turn);
         let prompt = turn.with_span(span);
-        self.traces.running(self.session, &prompt);
+        self.traces.running(self.session, turn, &prompt);
         let traceparent = traceparent(&prompt);
         self.prompt = Some(prompt);
         traceparent
@@ -542,15 +553,28 @@ mod tests {
                 .with_batch_exporter(names.clone())
                 .build(),
         );
-        let mut turn = traces.turn(Uuid::now_v7());
-        turn.send();
-        drop(turn);
+        let mut ended = traces.turn(Uuid::now_v7());
+        ended.send();
+        drop(ended);
+        // Its agent is still at work when the runtime stops.
+        let mut running = traces.turn(Uuid::now_v7());
+        running.send();
         // A batch goes every few seconds; these haven't yet.
         assert!(names.0.lock().unwrap().is_empty());
         traces.shutdown().await;
         let mut sent = names.0.lock().unwrap().clone();
         sent.sort();
-        assert_eq!(sent, ["sloppod.prompt", "sloppod.turn"]);
+        assert_eq!(
+            sent,
+            [
+                "sloppod.prompt",
+                "sloppod.prompt",
+                "sloppod.turn",
+                "sloppod.turn"
+            ]
+        );
+        running.end("ended", None);
+        drop(running);
     }
 
     #[test]
