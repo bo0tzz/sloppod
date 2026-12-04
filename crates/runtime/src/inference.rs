@@ -213,11 +213,15 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
     if session.kind != SessionKind::Work {
         return;
     }
-    // The turn that answers a notice isn't judged; how it answered is recorded, once a report covers its end.
+    // The turn that answers a notice isn't judged; how it answered is recorded, once a report covers its end, unless
+    // another turn started meanwhile, whose commands would be taken for the answer's.
     if state.inference.nudged.lock().unwrap().remove(&id) {
+        let answering = state.hub.turn_state(id).await;
         tokio::time::sleep(COMMANDS_EVERY + Duration::from_secs(2)).await;
-        let started = state.hub.commands(id).await.is_some_and(|n| n > 0);
-        state.events.emit(id, events::answered(started));
+        let now = state.hub.turn_state(id).await;
+        if let Some(started) = answer(answering, now, state.hub.commands(id).await) {
+            state.events.emit(id, events::answered(started));
+        }
         return;
     }
     if state.hub.commands(id).await != Some(0) {
@@ -271,6 +275,16 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         state.inference.nudged.lock().unwrap().remove(&id);
     }
     state.events.emit(id, judged(Some(false), sent));
+}
+
+/// Whether the turn that answered a notice left commands running, from the session's turns (`turn_state`) as that turn
+/// ended and as they are now, and its commands now. `None` once another turn has started or ended since, or while the
+/// supervisor hasn't reported commands: they'd say nothing about the answer.
+fn answer(answering: (u64, bool), now: (u64, bool), commands: Option<usize>) -> Option<bool> {
+    (answering == now && !now.1)
+        .then_some(commands)
+        .flatten()
+        .map(|n| n > 0)
 }
 
 /// What goes on for a session outside its own commands (#429): its sub-sessions and what each is doing, its proposals
@@ -547,6 +561,18 @@ mod tests {
             questions: 1,
         };
         assert!(!waiting.busy());
+    }
+
+    #[test]
+    fn an_answer_is_its_own_turn_s_and_no_later_one_s() {
+        // Commands left running by the answering turn, or none.
+        assert_eq!(answer((3, false), (3, false), Some(2)), Some(true));
+        assert_eq!(answer((3, false), (3, false), Some(0)), Some(false));
+        // Another turn started meanwhile, or started and ended: its commands aren't the answer's.
+        assert_eq!(answer((3, false), (3, true), Some(1)), None);
+        assert_eq!(answer((3, false), (4, false), Some(1)), None);
+        // No report on the commands.
+        assert_eq!(answer((3, false), (3, false), None), None);
     }
 
     #[test]
