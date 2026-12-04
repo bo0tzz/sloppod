@@ -15,6 +15,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
+use opentelemetry::KeyValue;
 use serde_json::{Value, json};
 use sloppod_contracts::{
     Decision, Grant, HttpRequest, ModelProvider, ModelTarget, OfferedModel, RequestPolicy,
@@ -423,8 +424,8 @@ impl Streams {
     }
 }
 
-/// A response whose body holds `in_flight` until it's been sent or dropped.
-pub fn counted(response: Response, in_flight: InFlight) -> Response {
+/// A response whose body holds `in_flight`, and whatever goes with it, until it's been sent or dropped.
+pub fn counted<T: Send + 'static>(response: Response, in_flight: T) -> Response {
     response.map(|body| {
         Body::from_stream(body.into_data_stream().map(move |chunk| {
             let _held = &in_flight;
@@ -447,7 +448,8 @@ pub async fn proxy(
             .into_response();
     };
     match forward(&state, peer, request).await {
-        Ok(response) => counted(response, in_flight),
+        // The request's span ends once the answer has streamed back.
+        Ok((response, span)) => counted(response, (in_flight, span)),
         Err(e) => {
             tracing::warn!(%peer, error = %format!("{e:#}"), "proxying to a model endpoint");
             (
@@ -459,31 +461,60 @@ pub async fn proxy(
     }
 }
 
-async fn forward(state: &AppState, peer: SocketAddr, request: Request) -> anyhow::Result<Response> {
+/// Sends a session's request on to its endpoint: the answer, and the request's span (#487).
+async fn forward(
+    state: &AppState,
+    peer: SocketAddr,
+    request: Request,
+) -> anyhow::Result<(Response, Option<crate::traces::Span>)> {
     let Some(session) = crate::identity::calling_session(state, request.headers(), peer.ip()).await
     else {
         return Ok((
-            StatusCode::FORBIDDEN,
-            "sloppod: model endpoints are only for session pods\n",
-        )
-            .into_response());
+            (
+                StatusCode::FORBIDDEN,
+                "sloppod: model endpoints are only for session pods\n",
+            )
+                .into_response(),
+            None,
+        ));
     };
     let session = db::get_session(&state.db, session)
         .await?
         .context("unknown session")?;
     if let Some(why) = session.not_acting() {
         return Ok((
-            StatusCode::FORBIDDEN,
-            format!("sloppod: this session is {why}, so it has no model\n"),
-        )
-            .into_response());
+            (
+                StatusCode::FORBIDDEN,
+                format!("sloppod: this session is {why}, so it has no model\n"),
+            )
+                .into_response(),
+            None,
+        ));
     }
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, MAX_BODY)
         .await
         .context("reading the request body")?;
-    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    send(
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    // The endpoint's spans, LiteLLM's, go under this one, whatever the agent sent.
+    let mut span = state.traces.span(
+        "sloppod.inference",
+        session.id,
+        crate::traces::from_headers(&parts.headers).as_ref(),
+        vec![KeyValue::new(
+            "http.request.method",
+            parts.method.to_string(),
+        )],
+    );
+    if let Some(traceparent) = span.traceparent().and_then(|t| t.parse().ok()) {
+        parts.headers.insert("traceparent", traceparent);
+        parts.headers.remove("tracestate");
+    }
+    let response = send(
         Target {
             policy: state.endpoint.as_ref(),
             providers: &state.providers,
@@ -492,11 +523,24 @@ async fn forward(state: &AppState, peer: SocketAddr, request: Request) -> anyhow
         },
         &session.context(),
         parts.method,
-        path,
+        &path,
         &parts.headers,
         body,
     )
-    .await
+    .await;
+    match &response {
+        Ok(response) => {
+            span.set_attribute(KeyValue::new(
+                "http.response.status_code",
+                i64::from(response.status().as_u16()),
+            ));
+            if !response.status().is_success() {
+                span.fail(response.status().to_string());
+            }
+        }
+        Err(e) => span.fail(format!("{e:#}")),
+    }
+    Ok((response?, Some(span)))
 }
 
 /// What a session's request to its endpoint goes through.

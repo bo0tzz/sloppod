@@ -1,6 +1,8 @@
 //! Sub-sessions (ADR 27): a session spawns linked sessions for pieces of its work, each with its own pod and at
 //! most its parent's grants.
 
+use opentelemetry::KeyValue;
+use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
 use sloppod_contracts::{Grant, READ_WRITE, capability, operation, same_repo};
 use sloppod_protocol::api::{Phase, ProposalStatus, Session, SessionKind};
@@ -131,7 +133,12 @@ pub fn child_model(
 }
 
 /// `spawn_session`: starts a child of `parent` on `task`.
-pub async fn spawn(state: &AppState, parent: Uuid, arguments: &Value) -> Result<String, String> {
+pub async fn spawn(
+    state: &AppState,
+    parent: Uuid,
+    caller: Option<&SpanContext>,
+    arguments: &Value,
+) -> Result<String, String> {
     let task = arguments["task"]
         .as_str()
         .map(str::trim)
@@ -250,6 +257,14 @@ pub async fn spawn(state: &AppState, parent: Uuid, arguments: &Value) -> Result<
             "{running} sub-sessions of this tree are running, the most at once; wait for one to finish"
         ));
     }
+    // The child's turns link to the span it was spawned in (#487).
+    let mut span = state.traces.span(
+        "sloppod.spawn",
+        parent.id,
+        caller,
+        vec![KeyValue::new("sloppod.child.id", id.to_string())],
+    );
+    state.traces.started_from(id, &span);
     let child = lifecycle::start_session(
         state,
         id,
@@ -269,7 +284,17 @@ pub async fn spawn(state: &AppState, parent: Uuid, arguments: &Value) -> Result<
         },
     )
     .await
-    .map_err(|e| format!("{e:#}"))?;
+    .map_err(|e| {
+        let e = format!("{e:#}");
+        span.fail(e.clone());
+        e
+    })?;
+    if let Some(traceparent) = span.traceparent() {
+        state
+            .traces
+            .keep_started_from(&state.db, id, &traceparent)
+            .await;
+    }
     let branch = match child.to_api().branch {
         Some(branch) => format!(" on branch `{branch}`"),
         None => String::new(),

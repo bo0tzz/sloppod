@@ -54,6 +54,7 @@ mod subsessions;
 mod tags;
 mod telemetry;
 mod tls;
+mod traces;
 mod users;
 mod vault;
 mod work;
@@ -124,6 +125,8 @@ pub struct Inner {
     pub spending: spend::Spending,
     /// What each session's agent was last told its tools are, to tell it when they change (#323).
     pub tool_streams: mcp::ToolStreams,
+    /// The runtime's traces (#487).
+    pub traces: traces::Traces,
 }
 
 #[derive(Clone)]
@@ -303,6 +306,7 @@ async fn main() -> anyhow::Result<()> {
         inference: inference::Inference::default(),
         suggestions: starting::Suggestions::default(),
         tool_streams: mcp::ToolStreams::default(),
+        traces: traces::Traces::start(&config),
         rechecks,
         pushes,
         quotas: quota::Quotas::new()?,
@@ -311,6 +315,8 @@ async fn main() -> anyhow::Result<()> {
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
+    state.hub.set_traces(state.traces.clone());
+    state.traces.restore(&state.db).await;
     state.hub.set_waker(Arc::new(move |id, why| {
         let state = waker.clone();
         Box::pin(async move { lifecycle::wake_queued(&state, id, why).await })

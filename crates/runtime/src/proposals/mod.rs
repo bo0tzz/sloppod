@@ -520,11 +520,13 @@ fn target_repo<'a>(session: &'a SessionContext, named: Option<&str>) -> Result<R
 }
 
 /// Creates a proposal from an agent's tool call. With `review`, another model reviews it first (ADR 24).
+/// `trace_parent` is the span it's made in, which its review rounds' spans go under (#487).
 pub async fn propose(
     state: &AppState,
     session_id: Uuid,
     tool: &str,
     arguments: Value,
+    trace_parent: Option<String>,
 ) -> std::result::Result<Proposal, String> {
     let kind = state
         .proposals
@@ -589,6 +591,11 @@ pub async fn propose(
     let row = db::insert_proposal(&state.db, session_id, &kind.kind(), status, &payload)
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(trace_parent) = &trace_parent
+        && let Err(e) = db::set_proposal_trace(&state.db, row.id, trace_parent).await
+    {
+        tracing::warn!(proposal = %row.id, error = %e, "keeping the span a proposal was made in");
+    }
     let proposal = row.to_api();
     state.hub.broadcast_proposal(&proposal);
     let Some(subject) = subject else {

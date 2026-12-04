@@ -1,0 +1,525 @@
+//! The runtime's traces (#487), exported over OTLP to where the deployment collects traces, the same URL sessions'
+//! agents export theirs to. Each turn is a trace: a `sloppod.turn` span, and under it `sloppod.prompt` for the agent
+//! working on the prompt, with the proposals made and sub-sessions spawned during it as its children.
+//!
+//! An agent runs many turns in one process, so the runtime can't hand each its own parent through `TRACEPARENT`.
+//! It sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, for agents
+//! that take it there. Claude Code doesn't, but it sends its own context on its MCP and model requests: the prompt
+//! span links to each agent trace it sees there, and the spans for what those requests do join that trace. A model
+//! request through `/inference` gets a span of its own, whose context goes on, so LiteLLM's spans join too.
+//!
+//! What starts later, from a span, links back to it: a sub-session's turns to its spawn, a reviewer's to the proposal
+//! it reviews. The proposal's review rounds are its children, written once each has its verdict. Those contexts are
+//! kept with the session and the proposal, so they hold across a restart.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Utc};
+use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::{
+    Link, Span as _, SpanContext, SpanKind, Status, TraceContextExt, TraceId, Tracer as _,
+    TracerProvider as _,
+};
+use opentelemetry::{Context, KeyValue};
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::config::Config;
+
+/// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct Traces(Option<Arc<Inner>>);
+
+struct Inner {
+    tracer: SdkTracer,
+    /// Held: dropping it would stop the export.
+    _provider: SdkTracerProvider,
+    /// Each session's running turn: its prompt span, and the agent traces it links to.
+    turns: Mutex<HashMap<Uuid, Running>>,
+    /// The span each session was started from, which its turns link to.
+    started_from: Mutex<HashMap<Uuid, SpanContext>>,
+}
+
+struct Running {
+    prompt: Context,
+    linked: HashSet<TraceId>,
+}
+
+impl Traces {
+    /// Starts the runtime's traces when the deployment collects traces; otherwise they're off.
+    pub fn start(config: &Config) -> Self {
+        let Some(url) = config
+            .otlp
+            .traces
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            return Self::default();
+        };
+        let exporter = match opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_endpoint(url)
+            .with_timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(exporter) => exporter,
+            Err(e) => {
+                tracing::warn!(error = %e, "the runtime's traces are off: building their exporter");
+                return Self::default();
+            }
+        };
+        let mut resource = Resource::builder()
+            .with_service_name("sloppod-runtime")
+            .with_attribute(KeyValue::new("service.namespace", "sloppod"));
+        if let Some(version) = &config.version {
+            resource = resource.with_attribute(KeyValue::new("service.version", version.clone()));
+        }
+        Self::with_provider(
+            SdkTracerProvider::builder()
+                .with_resource(resource.build())
+                .with_batch_exporter(exporter)
+                .build(),
+        )
+    }
+
+    fn with_provider(provider: SdkTracerProvider) -> Self {
+        Self(Some(Arc::new(Inner {
+            tracer: provider.tracer("sloppod"),
+            _provider: provider,
+            turns: Mutex::default(),
+            started_from: Mutex::default(),
+        })))
+    }
+
+    /// Traces kept in memory, for tests to read.
+    #[cfg(test)]
+    pub fn in_memory() -> (Self, opentelemetry_sdk::trace::InMemorySpanExporter) {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        (Self::with_provider(provider), exporter)
+    }
+
+    /// Learns which span each session was started from, as kept with it, e.g. after a restart.
+    pub async fn restore(&self, db: &PgPool) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        match crate::db::session_traces(db).await {
+            Ok(rows) => {
+                let mut started_from = inner.started_from.lock().unwrap();
+                for (session, traceparent) in rows {
+                    if let Some(context) = remote(&traceparent) {
+                        started_from.insert(session, context);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "reading where sessions' traces start from"),
+        }
+    }
+
+    /// Whether the deployment collects the runtime's traces.
+    pub fn on(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Starts a turn of `session`: its trace, until the returned turn is dropped.
+    pub fn turn(&self, session: Uuid) -> Turn {
+        let Some(inner) = &self.0 else {
+            return Turn::default();
+        };
+        let links = inner
+            .started_from
+            .lock()
+            .unwrap()
+            .get(&session)
+            .map(|from| vec![Link::with_context(from.clone())])
+            .unwrap_or_default();
+        let span = inner
+            .tracer
+            .span_builder("sloppod.turn")
+            .with_kind(SpanKind::Internal)
+            .with_attributes([KeyValue::new("sloppod.session.id", session.to_string())])
+            .with_links(links)
+            .start_with_context(&inner.tracer, &Context::new());
+        Turn {
+            traces: self.clone(),
+            session,
+            turn: Some(Context::new().with_span(span)),
+            prompt: None,
+        }
+    }
+
+    /// A span for something `session`'s agent asked of the runtime: under its running turn's prompt, linking to
+    /// `agent`, the agent's own span that asked, when it said; under that span when no turn of the runtime's is
+    /// running, e.g. one it lost track of across a restart.
+    pub fn span(
+        &self,
+        name: &'static str,
+        session: Uuid,
+        agent: Option<&SpanContext>,
+        attributes: Vec<KeyValue>,
+    ) -> Span {
+        let Some(inner) = &self.0 else {
+            return Span(None);
+        };
+        if let Some(agent) = agent {
+            self.agent_seen(session, agent);
+        }
+        let prompt = inner
+            .turns
+            .lock()
+            .unwrap()
+            .get(&session)
+            .map(|running| running.prompt.clone());
+        let mut attributes = attributes;
+        attributes.push(KeyValue::new("sloppod.session.id", session.to_string()));
+        let mut builder = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Internal)
+            .with_attributes(attributes);
+        let parent = match (prompt, agent) {
+            (Some(prompt), agent) => {
+                builder = builder.with_links(
+                    agent
+                        .map(|agent| vec![Link::with_context(agent.clone())])
+                        .unwrap_or_default(),
+                );
+                prompt
+            }
+            (None, Some(agent)) => Context::new().with_remote_span_context(agent.clone()),
+            (None, None) => Context::new(),
+        };
+        Span(Some(builder.start_with_context(&inner.tracer, &parent)))
+    }
+
+    /// Notes that `session`'s agent works in the trace `agent` is in: its running turn's prompt links to it, once.
+    pub fn agent_seen(&self, session: Uuid, agent: &SpanContext) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let mut turns = inner.turns.lock().unwrap();
+        if let Some(running) = turns.get_mut(&session)
+            && running.linked.insert(agent.trace_id())
+        {
+            running
+                .prompt
+                .span()
+                .add_link(agent.clone(), vec![KeyValue::new("sloppod.link", "agent")]);
+        }
+    }
+
+    /// That `session` was started from `span`: its turns link to it.
+    pub fn started_from(&self, session: Uuid, span: &Span) {
+        if let (Some(inner), Some(context)) = (&self.0, span.context()) {
+            inner.started_from.lock().unwrap().insert(session, context);
+        }
+    }
+
+    /// The same, from a span as a traceparent, kept with the session so it holds across a restart.
+    pub async fn keep_started_from(&self, db: &PgPool, session: Uuid, traceparent: &str) {
+        let (Some(inner), Some(context)) = (&self.0, remote(traceparent)) else {
+            return;
+        };
+        inner.started_from.lock().unwrap().insert(session, context);
+        if let Err(e) = crate::db::set_session_trace(db, session, traceparent).await {
+            tracing::warn!(%session, error = %e, "keeping the span a session was started from");
+        }
+    }
+
+    /// A span written after the fact, from `start` to `end`, under the span `parent` names (as a traceparent).
+    pub fn finished(
+        &self,
+        name: &'static str,
+        parent: Option<&str>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        attributes: Vec<KeyValue>,
+    ) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let parent = parent
+            .and_then(remote)
+            .map(|parent| Context::new().with_remote_span_context(parent))
+            .unwrap_or_default();
+        let mut span = inner
+            .tracer
+            .span_builder(name)
+            .with_kind(SpanKind::Internal)
+            .with_start_time(SystemTime::from(start))
+            .with_attributes(attributes)
+            .start_with_context(&inner.tracer, &parent);
+        span.end_with_timestamp(SystemTime::from(end));
+    }
+
+    fn running(&self, session: Uuid, prompt: &Context) {
+        if let Some(inner) = &self.0 {
+            inner.turns.lock().unwrap().insert(
+                session,
+                Running {
+                    prompt: prompt.clone(),
+                    linked: HashSet::new(),
+                },
+            );
+        }
+    }
+
+    /// Forgets `session`'s running turn, if it's still the one `prompt` is the prompt of.
+    fn ran(&self, session: Uuid, prompt: &Context) {
+        if let Some(inner) = &self.0 {
+            let mut turns = inner.turns.lock().unwrap();
+            if turns.get(&session).is_some_and(|running| {
+                running.prompt.span().span_context().span_id()
+                    == prompt.span().span_context().span_id()
+            }) {
+                turns.remove(&session);
+            }
+        }
+    }
+}
+
+/// A turn's trace, which ends when this is dropped.
+#[derive(Default)]
+pub struct Turn {
+    traces: Traces,
+    session: Uuid,
+    turn: Option<Context>,
+    prompt: Option<Context>,
+}
+
+impl Turn {
+    /// Starts the agent's work on the prompt: what's asked of the runtime meanwhile goes under it. Returns its
+    /// context, as the `traceparent` to send the agent.
+    pub fn send(&mut self) -> Option<String> {
+        let (Some(inner), Some(turn)) = (&self.traces.0, &self.turn) else {
+            return None;
+        };
+        let span = inner
+            .tracer
+            .span_builder("sloppod.prompt")
+            .with_kind(SpanKind::Client)
+            .with_attributes([KeyValue::new(
+                "sloppod.session.id",
+                self.session.to_string(),
+            )])
+            .start_with_context(&inner.tracer, turn);
+        let prompt = turn.with_span(span);
+        self.traces.running(self.session, &prompt);
+        let traceparent = traceparent(&prompt);
+        self.prompt = Some(prompt);
+        traceparent
+    }
+
+    /// How the turn ended: `ended`, `cancelled`, `limited`, `failed` (with the error) or `unsent`.
+    pub fn end(&mut self, how: &str, error: Option<&str>) {
+        for context in [&self.prompt, &self.turn].into_iter().flatten() {
+            let span = context.span();
+            span.set_attribute(KeyValue::new("sloppod.turn.end", how.to_owned()));
+            if let Some(error) = error {
+                span.set_status(Status::error(error.to_owned()));
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(prompt) = self.prompt.take() {
+            self.traces.ran(self.session, &prompt);
+            prompt.span().end();
+        }
+        if let Some(turn) = self.turn.take() {
+            turn.span().end();
+        }
+    }
+}
+
+/// A span of the runtime's, or nothing when traces are off; it ends when dropped.
+pub struct Span(Option<opentelemetry_sdk::trace::Span>);
+
+impl Span {
+    pub fn set_attribute(&mut self, attribute: KeyValue) {
+        if let Some(span) = &mut self.0 {
+            span.set_attribute(attribute);
+        }
+    }
+
+    pub fn fail(&mut self, error: impl Into<String>) {
+        if let Some(span) = &mut self.0 {
+            span.set_status(Status::error(error.into()));
+        }
+    }
+
+    fn context(&self) -> Option<SpanContext> {
+        self.0.as_ref().map(|span| span.span_context().clone())
+    }
+
+    /// Its context as a W3C `traceparent`, to keep or to send on.
+    pub fn traceparent(&self) -> Option<String> {
+        traceparent(&Context::new().with_remote_span_context(self.context()?))
+    }
+}
+
+/// `context`'s span as a W3C `traceparent`.
+fn traceparent(context: &Context) -> Option<String> {
+    let mut carrier = HashMap::new();
+    TraceContextPropagator::new().inject_context(context, &mut carrier);
+    carrier.remove("traceparent")
+}
+
+/// The span a W3C `traceparent` names, if it's a valid one.
+pub fn remote(traceparent: &str) -> Option<SpanContext> {
+    let carrier = HashMap::from([("traceparent".to_owned(), traceparent.trim().to_owned())]);
+    let context = TraceContextPropagator::new().extract(&carrier);
+    let span = context.span().span_context().clone();
+    span.is_valid().then_some(span)
+}
+
+/// The caller's span, from a request's `traceparent` header.
+pub fn from_headers(headers: &axum::http::HeaderMap) -> Option<SpanContext> {
+    headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry_sdk::trace::SpanData;
+
+    use super::*;
+
+    fn named<'a>(spans: &'a [SpanData], name: &str) -> &'a SpanData {
+        spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| panic!("no {name} span"))
+    }
+
+    #[test]
+    fn a_turn_is_a_trace_with_what_the_agent_asked_for_under_its_prompt() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        let agent = remote("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").unwrap();
+        let mut turn = traces.turn(session);
+        let sent = turn.send().unwrap();
+        let mut proposal = traces.span(
+            "sloppod.proposal",
+            session,
+            Some(&agent),
+            vec![KeyValue::new("sloppod.proposal.kind", "github.pr.create")],
+        );
+        proposal.set_attribute(KeyValue::new("sloppod.proposal.id", "p"));
+        drop(proposal);
+        // Seen again, it's linked once.
+        traces.agent_seen(session, &agent);
+        turn.end("ended", None);
+        drop(turn);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let (root, prompt, proposal) = (
+            named(&spans, "sloppod.turn"),
+            named(&spans, "sloppod.prompt"),
+            named(&spans, "sloppod.proposal"),
+        );
+        assert_eq!(root.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+        assert_eq!(prompt.parent_span_id, root.span_context.span_id());
+        assert_eq!(proposal.parent_span_id, prompt.span_context.span_id());
+        for span in [prompt, proposal] {
+            assert_eq!(span.span_context.trace_id(), root.span_context.trace_id());
+        }
+        assert_eq!(
+            sent,
+            format!(
+                "00-{}-{}-01",
+                prompt.span_context.trace_id(),
+                prompt.span_context.span_id()
+            )
+        );
+        let linked: Vec<_> = prompt
+            .links
+            .iter()
+            .map(|link| link.span_context.trace_id())
+            .collect();
+        assert_eq!(linked, [agent.trace_id()]);
+        assert_eq!(proposal.links.links[0].span_context, agent);
+        assert!(
+            root.attributes
+                .contains(&KeyValue::new("sloppod.turn.end", "ended"))
+        );
+        // The turn is over: what the agent asks now isn't under it.
+        let after = traces.span("sloppod.proposal", session, None, vec![]);
+        assert_ne!(
+            after.context().unwrap().trace_id(),
+            root.span_context.trace_id()
+        );
+    }
+
+    #[test]
+    fn a_sub_sessions_turns_link_to_its_spawn() {
+        let (traces, exporter) = Traces::in_memory();
+        let (parent, child) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut turn = traces.turn(parent);
+        turn.send();
+        let spawn = traces.span("sloppod.spawn", parent, None, vec![]);
+        traces.started_from(child, &spawn);
+        let spawned = spawn.context().unwrap();
+        drop(spawn);
+        drop(turn);
+        drop(traces.turn(child));
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let child_turn = spans
+            .iter()
+            .find(|span| {
+                span.name == "sloppod.turn"
+                    && span
+                        .attributes
+                        .contains(&KeyValue::new("sloppod.session.id", child.to_string()))
+            })
+            .unwrap();
+        assert_ne!(child_turn.span_context.trace_id(), spawned.trace_id());
+        assert_eq!(child_turn.links.links[0].span_context, spawned);
+    }
+
+    #[test]
+    fn a_review_round_is_written_under_its_proposal() {
+        let (traces, exporter) = Traces::in_memory();
+        let parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let start = Utc::now() - chrono::Duration::minutes(5);
+        traces.finished(
+            "sloppod.review_round",
+            Some(parent),
+            start,
+            Utc::now(),
+            vec![],
+        );
+        let spans = exporter.get_finished_spans().unwrap();
+        let round = named(&spans, "sloppod.review_round");
+        assert_eq!(round.parent_span_id, remote(parent).unwrap().span_id());
+        assert_eq!(round.start_time, SystemTime::from(start));
+    }
+
+    #[test]
+    fn nothing_is_traced_when_traces_are_off() {
+        let traces = Traces::default();
+        let mut turn = traces.turn(Uuid::now_v7());
+        assert_eq!(turn.send(), None);
+        assert_eq!(
+            traces
+                .span("sloppod.proposal", Uuid::now_v7(), None, vec![])
+                .traceparent(),
+            None
+        );
+    }
+}

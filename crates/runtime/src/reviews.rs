@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use opentelemetry::KeyValue;
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{Grant, READ_ONLY, ReviewSubject, SessionContext, operation};
@@ -179,6 +180,15 @@ pub async fn start(
     )
     .await?;
     db::set_review_session(&state.db, proposal.id, id).await?;
+    // The reviewer's turns link to the span the proposal was made in.
+    if state.traces.on()
+        && let Ok(Some(traceparent)) = db::proposal_trace(&state.db, proposal.id).await
+    {
+        state
+            .traces
+            .keep_started_from(&state.db, id, &traceparent)
+            .await;
+    }
     state
         .hub
         .record_user_message(id, &json!([{"type": "text", "text": prompt}]), false, None)
@@ -324,7 +334,10 @@ fn watch_round(state: &AppState, proposal: Uuid, session: Uuid, round: i32) {
                         .await;
                 }
                 Stall::GiveUp => match give_up(&state, proposal, session, round).await {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        trace_round(&state, proposal, &this, "stalled").await;
+                        return;
+                    }
                     Err(e) => {
                         tracing::warn!(%proposal, error = %e, "handing a stalled review to the user")
                     }
@@ -454,6 +467,33 @@ const CATEGORIES: &[&str] = &[
     "maintainability",
     "tests",
 ];
+
+/// A round that ended, with `verdict`, as a span under the one its proposal was made in (#487).
+async fn trace_round(state: &AppState, proposal: Uuid, round: &db::ReviewRow, verdict: &str) {
+    if !state.traces.on() {
+        return;
+    }
+    let parent = match db::proposal_trace(&state.db, proposal).await {
+        Ok(parent) => parent,
+        Err(e) => {
+            tracing::warn!(%proposal, error = %e, "reading the span a proposal was made in");
+            None
+        }
+    };
+    let findings = round.findings.as_array().map_or(0, Vec::len);
+    state.traces.finished(
+        "sloppod.review_round",
+        parent.as_deref(),
+        round.created_at,
+        round.finished_at.unwrap_or_else(Utc::now),
+        vec![
+            KeyValue::new("sloppod.proposal.id", proposal.to_string()),
+            KeyValue::new("sloppod.review.round", i64::from(round.round)),
+            KeyValue::new("sloppod.review.verdict", verdict.to_owned()),
+            KeyValue::new("sloppod.review.findings", findings as i64),
+        ],
+    );
+}
 
 /// Wakes a parked review session for its next round, retrying with backoff: the round is already queued for it.
 fn wake_for_round(state: &AppState, session: Uuid) {
@@ -838,6 +878,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     .await
     .map_err(|e| e.to_string())?
     .ok_or("no review round is running")?;
+    trace_round(state, proposal.id, &review, verdict).await;
     let kind = state
         .proposals
         .get(&proposal.kind)

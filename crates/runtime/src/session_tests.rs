@@ -210,6 +210,48 @@ async fn a_prompt_runs_a_turn() {
 }
 
 #[tokio::test]
+async fn a_turn_yields_a_trace_with_its_prompt_and_its_proposals() {
+    let mut h = Harness::ready().await;
+    let (traces, exporter) = crate::traces::Traces::in_memory();
+    h.hub.set_traces(traces.clone());
+    let turn = h.prompt("Open a pull request");
+    let request = h.next().await;
+    let sent = request["params"]["_meta"]["traceparent"]
+        .as_str()
+        .expect("the prompt carries its trace")
+        .to_owned();
+    // The agent proposes, saying which of its spans asked.
+    let agent =
+        crate::traces::remote("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").unwrap();
+    drop(traces.span("sloppod.proposal", h.id, Some(&agent), vec![]));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let span = |name: &str| spans.iter().find(|s| s.name == name).unwrap();
+    let (root, prompt, proposal) = (
+        span("sloppod.turn"),
+        span("sloppod.prompt"),
+        span("sloppod.proposal"),
+    );
+    assert_eq!(prompt.parent_span_id, root.span_context.span_id());
+    assert_eq!(proposal.parent_span_id, prompt.span_context.span_id());
+    assert_eq!(
+        sent,
+        format!(
+            "00-{}-{}-01",
+            prompt.span_context.trace_id(),
+            prompt.span_context.span_id()
+        )
+    );
+    assert_eq!(prompt.links.links[0].span_context, agent);
+    assert!(
+        root.attributes
+            .contains(&opentelemetry::KeyValue::new("sloppod.turn.end", "ended"))
+    );
+}
+
+#[tokio::test]
 async fn a_message_sent_during_a_turn_waits_and_runs_next() {
     let mut h = Harness::ready().await;
     let first = h.prompt("First");

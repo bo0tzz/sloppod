@@ -11,6 +11,8 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt};
+use opentelemetry::KeyValue;
+use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
 use sloppod_contracts::SessionRole;
 use sloppod_protocol::api::{ProposalStatus, SessionKind};
@@ -62,6 +64,8 @@ pub trait Session: Sync {
 struct RuntimeSession<'a> {
     state: &'a AppState,
     id: Uuid,
+    /// The agent's span that made the request, when it said (#487).
+    agent: Option<SpanContext>,
 }
 
 impl Session for RuntimeSession<'_> {
@@ -79,7 +83,7 @@ impl Session for RuntimeSession<'_> {
     }
 
     async fn call(&self, params: &Value) -> Value {
-        call(self.state, self.id, params).await
+        call(self.state, self.id, self.agent.as_ref(), params).await
     }
 
     fn listed(&self, tools: &[Value]) {
@@ -380,13 +384,26 @@ pub async fn handler(
     let Some(id) = crate::identity::calling_session(&state, &headers, peer.ip()).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
+    // In its header, as Claude Code sends it, or where MCP reserves it in the message.
+    let agent = crate::traces::from_headers(&headers).or_else(|| {
+        message["params"]["_meta"]["traceparent"]
+            .as_str()
+            .and_then(crate::traces::remote)
+    });
+    if let Some(agent) = &agent {
+        state.traces.agent_seen(id, agent);
+    }
     let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
     let headers = Headers {
         version: header("mcp-protocol-version"),
         method: header("mcp-method"),
         name: header("mcp-name"),
     };
-    let session = RuntimeSession { state: &state, id };
+    let session = RuntimeSession {
+        state: &state,
+        id,
+        agent,
+    };
     match serve(&session, message, &headers).await {
         Outcome::Accepted => StatusCode::ACCEPTED.into_response(),
         Outcome::Reply(status, body) => (status, Json(body)).into_response(),
@@ -503,7 +520,12 @@ pub async fn stream(
     let Some(id) = crate::identity::calling_session(&state, &headers, peer.ip()).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
-    sse(tool_notices(&RuntimeSession { state: &state, id }).await)
+    sse(tool_notices(&RuntimeSession {
+        state: &state,
+        id,
+        agent: None,
+    })
+    .await)
 }
 
 /// Which tools a session gets depends on its kind, so a session that can't be loaded gets none.
@@ -763,7 +785,12 @@ fn text(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
-async fn call(state: &AppState, session: Uuid, params: &Value) -> Value {
+async fn call(
+    state: &AppState,
+    session: Uuid,
+    agent: Option<&SpanContext>,
+    params: &Value,
+) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     let row = match session_kind(state, session).await {
@@ -784,7 +811,7 @@ async fn call(state: &AppState, session: Uuid, params: &Value) -> Value {
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
         "withdraw_proposal" => withdraw_proposal(state, session, &arguments).await,
-        "spawn_session" => subsessions::spawn(state, session, &arguments).await,
+        "spawn_session" => subsessions::spawn(state, session, agent, &arguments).await,
         "list_sessions" => subsessions::list(state, session, &arguments).await,
         "message_session" => subsessions::message(state, session, &arguments).await,
         "park_session" => subsessions::park(state, session, &arguments).await,
@@ -794,7 +821,7 @@ async fn call(state: &AppState, session: Uuid, params: &Value) -> Value {
         work::agent::LIST | work::agent::UPDATE => {
             work::agent::call(&state.db, &row.context(), name, &arguments).await
         }
-        _ => propose(state, session, name, arguments).await,
+        _ => propose(state, session, agent, name, arguments).await,
     };
     match result {
         Ok(message) => text(message, false),
@@ -988,12 +1015,34 @@ async fn withdraw_proposal(
 async fn propose(
     state: &AppState,
     session: Uuid,
+    agent: Option<&SpanContext>,
     tool: &str,
     arguments: Value,
 ) -> Result<String, String> {
-    let proposal = proposals::propose(state, session, tool, arguments)
+    let mut span = state.traces.span(
+        "sloppod.proposal",
+        session,
+        agent,
+        vec![KeyValue::new("sloppod.proposal.tool", tool.to_owned())],
+    );
+    let proposal = proposals::propose(state, session, tool, arguments, span.traceparent())
         .await
-        .map_err(|e| format!("Proposal refused: {e}"))?;
+        .map_err(|e| {
+            span.fail(e.clone());
+            format!("Proposal refused: {e}")
+        })?;
+    span.set_attribute(KeyValue::new(
+        "sloppod.proposal.id",
+        proposal.id.to_string(),
+    ));
+    span.set_attribute(KeyValue::new(
+        "sloppod.proposal.kind",
+        proposal.kind.clone(),
+    ));
+    span.set_attribute(KeyValue::new(
+        "sloppod.proposal.status",
+        proposal.status.to_string(),
+    ));
     // A code review asks no human: it ends with its findings, and nothing is carried out.
     if proposal.kind == proposals::CODE_REVIEW {
         return Ok(proposals::code_review_started(&proposal));
