@@ -9,7 +9,7 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 - **A new idea becomes a labelled issue, not work.** Start on something at once only when it's called urgent ("first priority", "fix this now").
 - **Claim what you work on.** A session links itself to the item it works on before starting: that makes it active, which is the claim other sessions on the graph see. It removes the link if it stops without finishing.
 - **The reasons go on the items.** Why a group or item ranks where it does belongs in its description in the graph, next to the order, so a session that wasn't there when it was decided ranks new work the same way.
-- **Not everything needs an issue:** a trivial text fix goes straight to a pull request, and a flaky test gets fixed, not an issue of its own (CI retries a failed e2e test once meanwhile).
+- **Not everything needs an issue:** a trivial text fix goes straight to a pull request, and a flaky test gets fixed, not an issue of its own. CI doesn't retry failed tests, so one that fails now and then shows up: find out why it failed and fix that, rather than making it pass on a second try.
 - **Don't comment on an issue to restate it,** or to note details when picking it up: those go in the brief.
 - **Labels:** every issue gets an area label (`ui`, `harness`, `proposals`, `security`, `credentials`, `memory`, `ci`, `adr`, `prompt`, `testing`, `enforcement`), plus `dogfood` when it came from using sloppod, and `priority` or `needs discussion` where they apply. Check `gh label list`; don't invent labels.
 - **Design first where it's needed:** a change that contradicts or extends an ADR gets the ADR (or an amendment) proposed and discussed before it's built.

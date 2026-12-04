@@ -9,8 +9,8 @@ export default defineConfig({
   // Each worker runs its own mock runtime (tests/fixtures.ts). CI's runners have four cores and 16 GB; a session pod has
   // 4 GiB, and a browser holding the longest test histories takes over a gigabyte, so more than one worker there thrashes.
   workers: process.env.CI ? 4 : 1,
-  // In CI a test that fails and then passes is reported as flaky, not failed; the report still lists it for fixing.
-  retries: process.env.CI ? 1 : 0,
+  // No retries: a test that fails sometimes is a test to fix, and a retry hides it.
+  retries: 0,
   fullyParallel: true,
   timeout: 45_000,
   expect: { timeout: 15_000 },
