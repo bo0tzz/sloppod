@@ -264,6 +264,25 @@ pub struct NewSessionRow<'a> {
     pub grants: &'a [Grant],
 }
 
+/// Keeps the span a session was started from, as a W3C traceparent (#487).
+pub async fn set_session_trace(db: &PgPool, id: Uuid, traceparent: &str) -> sqlx::Result<()> {
+    sqlx::query("update sessions set trace_parent = $2 where id = $1")
+        .bind(id)
+        .bind(traceparent)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The span each session still about was started from, where it was kept.
+pub async fn session_traces(db: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
+    sqlx::query_as(
+        "select id, trace_parent from sessions where trace_parent is not null and deleted_at is null",
+    )
+    .fetch_all(db)
+    .await
+}
+
 /// Makes `child` a sub-session of `parent` (ADR 27).
 pub async fn set_parent(db: &PgPool, child: Uuid, parent: Uuid) -> sqlx::Result<()> {
     sqlx::query("update sessions set parent_id = $2 where id = $1")
@@ -1578,6 +1597,25 @@ pub async fn insert_proposal(
     .bind(payload)
     .fetch_one(db)
     .await
+}
+
+/// Keeps the span a proposal was made in, as a W3C traceparent (#487).
+pub async fn set_proposal_trace(db: &PgPool, id: Uuid, traceparent: &str) -> sqlx::Result<()> {
+    sqlx::query("update proposals set trace_parent = $2 where id = $1")
+        .bind(id)
+        .bind(traceparent)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The span a proposal was made in, if it was kept.
+pub async fn proposal_trace(db: &PgPool, id: Uuid) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("select trace_parent from proposals where id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map(Option::flatten)
 }
 
 pub async fn proposals_with_status(

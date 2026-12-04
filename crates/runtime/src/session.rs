@@ -462,6 +462,8 @@ pub struct Hub {
     /// The time the tests say it is, instead of the clock's.
     now: StdMutex<Option<DateTime<Utc>>>,
     limit_hit: StdMutex<Option<LimitHit>>,
+    /// The runtime's traces (#487): each turn is one.
+    traces: StdMutex<crate::traces::Traces>,
     /// Sessions whose `waiting`, phase or the like changed, for the owner's UIs: each connection reads the session
     /// and pushes it (#368). Only the id travels, so it can be sent from anywhere, sync or not.
     touched: broadcast::Sender<Uuid>,
@@ -530,6 +532,7 @@ impl Hub {
             sessions: StdMutex::default(),
             agent_capabilities: StdMutex::default(),
             limit_hit: StdMutex::default(),
+            traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
             now: StdMutex::default(),
             #[cfg(test)]
@@ -631,6 +634,14 @@ impl Hub {
 
     pub fn set_usage_seen(&self, usage_seen: UsageSeen) {
         *self.usage_seen.lock().unwrap() = Some(usage_seen);
+    }
+
+    pub fn set_traces(&self, traces: crate::traces::Traces) {
+        *self.traces.lock().unwrap() = traces;
+    }
+
+    pub fn traces(&self) -> crate::traces::Traces {
+        self.traces.lock().unwrap().clone()
     }
 
     pub fn set_limit_hit(&self, limit_hit: LimitHit) {
@@ -2075,6 +2086,7 @@ impl Hub {
     ) -> Result<Value, RpcError> {
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462).
+        let mut trace = self.traces().turn(id);
         let riding = self.take_riding_notes(id).await;
         let prompt = self.with_time(id, blocks, notice, riding.clone()).await;
         #[cfg(test)]
@@ -2085,10 +2097,12 @@ impl Hub {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             if state.ends_on(agent) {
-                let (request, answer) = agent.send_request(
-                    "session/prompt",
-                    json!({"sessionId": agent_session_id, "prompt": prompt}),
-                );
+                let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
+                // Where ACP reserves it, for an agent that puts its work under the runtime's trace.
+                if let Some(traceparent) = trace.send() {
+                    params["_meta"] = json!({"traceparent": traceparent});
+                }
+                let (request, answer) = agent.send_request("session/prompt", params);
                 self.note_sent(id, &mut state, held, request, true).await;
                 Some(answer)
             } else {
@@ -2096,10 +2110,21 @@ impl Hub {
             }
         };
         let Some(answer) = answer else {
+            trace.end("unsent", None);
             self.return_riding_notes(id, riding).await;
             return Err(self.unsent(id, held).await);
         };
         let result = answer.await;
+        let end = TurnEnd::of(&result);
+        match &end {
+            _ if matches!(&result, Err(e) if e.is_disconnected()) => {
+                trace.end("disconnected", None)
+            }
+            TurnEnd::Ended => trace.end("ended", None),
+            TurnEnd::Cancelled => trace.end("cancelled", None),
+            TurnEnd::Limited => trace.end("limited", None),
+            TurnEnd::Failed(error) => trace.end("failed", Some(error)),
+        }
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -2112,7 +2137,7 @@ impl Hub {
             }
             self.release(id, &mut state, held).await;
         }
-        self.turn_finished(id, agent, TurnEnd::of(&result)).await;
+        self.turn_finished(id, agent, end).await;
         self.end_turn(id, agent).await;
         result
     }

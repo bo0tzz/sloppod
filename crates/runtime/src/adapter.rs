@@ -615,6 +615,12 @@ fn claude_code_telemetry(telemetry: &TelemetryContext) -> Vec<(String, String)> 
             "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA".to_owned(),
             "1".to_owned(),
         ));
+        // Its context on its MCP and model requests, which go to the runtime rather than Anthropic's API when its
+        // model is on an endpoint: how its work joins the runtime's trace of the turn, having no other way in.
+        env.push((
+            "CLAUDE_CODE_PROPAGATE_TRACEPARENT".to_owned(),
+            "1".to_owned(),
+        ));
     }
     env
 }
@@ -1191,6 +1197,17 @@ mod tests {
         ] {
             assert!(!env.contains_key(content), "{content}");
         }
+    }
+
+    #[test]
+    fn claude_codes_traces_carry_its_context_to_the_runtime() {
+        let mut context = with_telemetry(context());
+        context.telemetry.as_mut().unwrap().traces =
+            Some("http://127.0.0.1:7071/otlp/v1/traces".into());
+        let env: HashMap<_, _> = ClaudeCode.launch(&context).env.into_iter().collect();
+        assert_eq!(env["OTEL_TRACES_EXPORTER"], "otlp");
+        assert_eq!(env["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"], "1");
+        assert_eq!(env["CLAUDE_CODE_PROPAGATE_TRACEPARENT"], "1");
     }
 
     #[test]
