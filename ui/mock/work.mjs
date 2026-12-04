@@ -12,6 +12,9 @@ const items = new Map();
 let edges = [];
 const links = new Map();
 const events = [];
+/** Autopilot settings by graph, and every run (ADR 32). */
+const autopilotSettings = new Map();
+const autopilotRuns = [];
 
 const graphItems = (graph) => [...items.values()].filter((item) => item.graph_id === graph);
 const children = (id) => [...items.values()].filter((item) => item.parent_id === id);
@@ -200,6 +203,16 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
 
   async function route() {
     const [, collection, id, sub, other] = parts;
+    if (collection === 'autopilot' && id === 'runs' && other === 'stop' && method === 'POST') {
+      const run = autopilotRuns.find((r) => r.id === sub);
+      if (!run) return;
+      if (run.stopped_at) throw [409, 'the run has stopped already'];
+      const { sessions } = await readBody(req);
+      run.stopped_at = now();
+      run.stop_reason = 'stopped';
+      run.released = sessions === 'finish';
+      return [200, run];
+    }
     if (collection === 'graphs') {
       if (!id) {
         if (method === 'GET') return [200, workGraphs];
@@ -230,6 +243,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
         }
         return;
       }
+      if (sub === 'autopilot') return autopilotRoute(id, other);
       if (sub === 'frontier' && method === 'GET') return [200, frontier(id).map(view)];
       if (sub === 'history' && method === 'GET') return [200, events.filter((e) => e.graph_id === id)];
       if (sub === 'items' && method === 'POST') {
@@ -371,6 +385,49 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
       if (event.automatic) throw [409, "the rules made that change, from the item's links and parts; change those instead"];
       if (events.some((e) => e.undoes === id)) throw [409, 'that change has been undone already'];
       return [201, undo(event)];
+    }
+  }
+
+  /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */
+  async function autopilotRoute(graph, rest) {
+    const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'] };
+    const runs = autopilotRuns.filter((r) => r.graph_id === graph).sort((a, b) => b.started_at.localeCompare(a.started_at));
+    if (!rest && method === 'GET') {
+      return [200, { settings, run: runs.find((r) => !r.stopped_at) ?? null, runs: runs.filter((r) => r.stopped_at) }];
+    }
+    if (rest === 'settings' && method === 'PUT') {
+      const body = await readBody(req);
+      const slots = Number(body.slots);
+      if (!Number.isInteger(slots) || slots < 1 || slots > 20) throw [400, 'slots is 1 to 20'];
+      const saved = {
+        graph_id: graph,
+        account: body.account ?? null,
+        slots,
+        model: body.model ?? null,
+        grants: body.grants ?? [],
+        excluded_paths: body.excluded_paths ?? ['docs/adr/'],
+      };
+      autopilotSettings.set(graph, saved);
+      return [200, saved];
+    }
+    if (rest === 'runs' && method === 'POST') {
+      const { ends_at } = await readBody(req);
+      if (!settings.account) throw [400, 'choose the account autopilot runs on first'];
+      if (!(Date.parse(ends_at) > Date.now() + 60_000)) throw [400, 'the end has to be in the future'];
+      if (runs.some((r) => !r.stopped_at)) throw [409, 'a run is going on this graph already; stop it first'];
+      const run = {
+        id: randomUUID(),
+        graph_id: graph,
+        account: settings.account,
+        started_at: now(),
+        ends_at: new Date(ends_at).toISOString(),
+        stopped_at: null,
+        stop_reason: null,
+        released: false,
+        sessions: [],
+      };
+      autopilotRuns.push(run);
+      return [201, run];
     }
   }
 

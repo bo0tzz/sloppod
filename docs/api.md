@@ -390,11 +390,11 @@ Approving returns as soon as the decision is recorded, with status `approved`; t
 
 ### Standing approvals
 
-Pre-approved proposal patterns ([ADR 3](adr/0003-proposals-and-trusted-executor.md)): each standing approval covers one session, and a proposal from that session that matches it (its kind, and its target if it names one) is approved as soon as it's made, with the standing approval's edits, and carried out like any other approval. Its `decided_by` names the standing approval, and the agent's tool reply says it was approved. Every built-in kind's target is its repository.
+Pre-approved proposal patterns ([ADR 3](adr/0003-proposals-and-trusted-executor.md)): each standing approval covers one session, and a proposal from that session that matches it (its kind, and its target if it names one) is approved as soon as it's made, with the standing approval's edits, and carried out like any other approval. Its `decided_by` names the standing approval, and the agent's tool reply says it was approved. Every built-in kind's target is its repository. A standing approval can leave out paths (`excluded_paths`, a directory ending in `/`): a pull request or stack whose change touches one, by the files its diff from its base names, isn't approved by it and waits for the user, as does one whose diff can't be read at the time.
 
 ```
 GET    /api/v1/standing-approvals        -> StandingApproval[]   (live ones: not revoked, not expired)
-POST   /api/v1/standing-approvals        -> StandingApproval     body: {kind, session_id, target?, edits?, expires_at?}; 400 without session_id
+POST   /api/v1/standing-approvals        -> StandingApproval     body: {kind, session_id, target?, edits?, expires_at?, excluded_paths?}; 400 without session_id
 DELETE /api/v1/standing-approvals/{id}   -> 204                  revokes it
 ```
 
@@ -407,12 +407,13 @@ type StandingApproval = {
   edits: { auto_merge?: boolean };  // the only edit a standing approval can make
   expires_at?: string;   // RFC 3339; absent means until revoked
   created_at: string;
+  excluded_paths?: string[];  // paths it leaves out, e.g. "docs/adr/"; absent leaves out none
 };
 ```
 
 ### Work
 
-The owner's work graphs ([ADR 30](adr/0030-work-items.md)). Each graph holds items. An item can be part of one other item, its parent, and can block others. A part waits on what blocks the items it's part of, and an item on its parts. No edge may leave an item waiting on itself that way, through blocks, parts or inherited blockers: adding one that would is refused (`409`), as is making an item part of one of its own parts, and so is an edge between graphs (`400`). An item links the issues, pull requests, sessions and proposals that carry it out (`completes`) or relate to it (`related`). Every change is an event in the item's history, and a change can be undone from there. Owners see and change only their own graphs. The runtime also moves links as what they point at moves, recorded as `sloppod`'s changes: pull requests as the PR watcher sees them, issues and other pull requests polled every minute while their link is open, sessions by whether they act, have reported or have settled, proposals by their status (finished once executed; abandoned once rejected, withdrawn or failed), and a proposal's pull request joins the items its session is linked to (ADR 30, 2026-10-29, stage 3, and 2026-12-04, #533). The owner can also set a link's `status` here.
+The owner's work graphs ([ADR 30](adr/0030-work-items.md)). Each graph holds items. An item can be part of one other item, its parent, and can block others. A part waits on what blocks the items it's part of, and an item on its parts. No edge may leave an item waiting on itself that way, through blocks, parts or inherited blockers: adding one that would is refused (`409`), as is making an item part of one of its own parts, and so is an edge between graphs (`400`). An item links the issues, pull requests, sessions and proposals that carry it out (`completes`) or relate to it (`related`). Every change is an event in the item's history, and a change can be undone from there. Owners see and change only their own graphs. The runtime also moves links as what they point at moves, recorded as `sloppod`'s changes: pull requests as the PR watcher sees them, issues and other pull requests polled every minute while their link is open, sessions by whether they act, have reported or have settled (a session autopilot parked keeps its link open, see Autopilot), proposals by their status (finished once executed; abandoned once rejected, withdrawn or failed), and a proposal's pull request joins the items its session is linked to (ADR 30, 2026-10-29, stage 3, and 2026-12-04, #533). The owner can also set a link's `status` here.
 
 ```
 GET    /api/v1/work/graphs                     -> WorkGraph[]
@@ -513,6 +514,58 @@ They're ordered by rank: siblings by their own, and items under different parent
 - A change can be undone only while its effect is still there, so a later change isn't silently overwritten.
 - Undoing an item's creation drops the item; items are never deleted, so their history stays.
 - The rules' own state changes can't be undone: change the link or part that caused them.
+
+### Autopilot
+
+Graph autopilot ([ADR 32](adr/0032-graph-autopilot.md), #543): the owner hands one of their accounts over until a time they pick, and the runtime starts sessions for the graph's ready items marked `unattended`. Only the owner sets it up and starts a run; no agent tool does. This is its first step: a fixed number of sessions at once and a hard end, without pacing by the account's windows or wrapping up.
+
+```
+GET  /api/v1/work/graphs/{id}/autopilot            -> {settings: AutopilotSettings, run: AutopilotRun | null, runs: AutopilotRun[]}
+                                                      the run going, and the last 20 that stopped, newest first
+PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?}; 400 if they don't fit
+POST /api/v1/work/graphs/{id}/autopilot/runs       -> AutopilotRun (201)  body: {ends_at}; starts now. 400 without an account, or an end
+                                                      that isn't between a minute and a week away; 409 while a run goes on the graph or the account
+POST /api/v1/work/autopilot/runs/{id}/stop         -> AutopilotRun        body: {sessions: "finish" | "park"}; 409 if it has stopped already
+```
+
+```ts
+type AutopilotSettings = {
+  graph_id: string;
+  account: string | null;     // a Claude account, or one of your endpoints, by credential id; a run needs one
+  slots: number;              // how many sessions a run has going at once, 1 to 20; 2 until set
+  model: string | null;       // the agent's default when null; on an endpoint, one of its models (`endpoint:<id>:<model>`)
+  grants: StartingGrant[];    // what each session starts with beyond its item's, as `grants` on creating a session
+  excluded_paths: string[];   // what its standing approvals leave out; ["docs/adr/"] until set
+};
+
+type AutopilotRun = {
+  id: string;
+  graph_id: string;
+  account: string;
+  started_at: string;
+  ends_at: string;            // when you want the account back
+  stopped_at: string | null;
+  stop_reason: "ended" | "stopped" | null;   // at its time, or by you
+  released: boolean;          // stopped with "finish": its sessions were let go rather than held
+  sessions: {
+    session_id: string;
+    title: string;
+    phase: Phase;
+    deleted: boolean;
+    item_id: string | null;   // the item it was started for; null for one it woke
+    item_title: string | null;
+    woken: boolean;           // held from an earlier run, and woken by this one
+    added_at: string;
+    current: boolean;         // still the run's: not let go, settled, woken by you or taken over by a later run
+  }[];
+};
+```
+
+**Starting sessions.** Every minute, and at once when a run starts, while fewer of the run's sessions than `slots` are up (not parked, stopped or deleted), the run first wakes the sessions earlier runs on the graph left held, oldest first, and then starts one for the first ready item marked `unattended`, by frontier rank, that it hasn't started already. It starts it as clicking a ready item does: claimed through `work_item` before its pod is placed, with the repository of the issues and pull requests the item (or the nearest ancestor that links any, or the graph) links, the built-ins on by default, the settings' `grants`, and `work` at `track` on the graph. Its review is `required`, its model grant names only the run's account (an endpoint's session has only the endpoint's grant), and its first message is the item's title, description and links, and says nobody is there to answer. It gets a standing approval for its `github.pr.create` and `github.stack.create` proposals, with `auto_merge: true` and the settings' `excluded_paths`, so a reviewed change merges once its checks pass.
+
+**Slots and parking.** A run's session that has been idle for 5 minutes, with nothing queued and none of its commands running, is parked, whatever it waits for, and gives up its slot. Parked under a run, during it or held after it, its work-graph link stays `open`, so its item stays claimed. Its pull requests landing settles it (`settled_at`), parked as it is, which finishes its link and lets it go from the run.
+
+**The end.** At `ends_at`, or when you stop the run with `park`, it starts nothing more, a running turn is stopped, its sessions are parked, and any wait for a usage limit's reset is dropped. From then on they're held: news doesn't wake them (it's kept for when they wake), only you do, from the session or by writing to it, which lets one go from the run, or the next run on the graph. Stopped with `finish`, its sessions carry on as ordinary sessions, no longer held to it.
 
 ### Tags
 

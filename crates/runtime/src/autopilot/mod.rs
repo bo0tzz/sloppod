@@ -1,0 +1,853 @@
+//! Graph autopilot (ADR 32, #543): while the owner is away, a run hands one of their accounts over until a time they
+//! pick, and the runtime starts sessions for the graph's ready unattended items, as many at once as its slots allow.
+//! Each starts as clicking a ready item would, with review required, a model grant naming only the run's account, and
+//! a standing approval of its pull requests and stacks with auto-merge. An idle session is parked, giving up its slot
+//! but keeping its item; at the run's end its sessions are parked and held, woken only by the owner or the next run.
+//!
+//! This is step 1: a fixed number of slots and a hard end, without pacing by the account's windows or wrapping up.
+
+pub mod api;
+#[cfg(test)]
+mod tests;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sloppod_contracts::{Grant, capability, find_repo};
+use sloppod_protocol::api::{ReviewPolicy, StartingGrant};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::credentials::{CredentialRow, ENDPOINT};
+use crate::{AppState, db, lifecycle};
+
+/// The agent autopilot's sessions run.
+const AGENT: &str = "claude-code";
+
+/// How often the controller looks at the runs going.
+pub const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long one of a run's sessions has to have been quiet before it's parked, giving up its slot.
+const IDLE_AFTER: chrono::Duration = chrono::Duration::minutes(5);
+
+/// The longest a run can be set to go for.
+const LONGEST: chrono::Duration = chrono::Duration::days(7);
+
+/// The proposal kinds a run's standing approval covers.
+const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
+
+/// What a standing approval leaves out unless the owner says otherwise: designs are agreed before they're built.
+pub fn default_excluded_paths() -> Vec<String> {
+    vec!["docs/adr/".to_owned()]
+}
+
+/// A graph's autopilot settings.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Settings {
+    pub graph_id: Uuid,
+    /// The account a run hands over: a Claude account, or one of the owner's endpoints.
+    pub account: Option<Uuid>,
+    /// How many sessions a run has going at once.
+    pub slots: i32,
+    /// The model its sessions run on; the agent's default when none.
+    pub model: Option<String>,
+    /// What each session starts with beyond what its item gives it, as a starting set.
+    pub grants: Value,
+    /// Paths a pull request may not touch and still be approved without the owner.
+    pub excluded_paths: Vec<String>,
+}
+
+impl Settings {
+    fn default_for(graph: Uuid) -> Self {
+        Self {
+            graph_id: graph,
+            account: None,
+            slots: 2,
+            model: None,
+            grants: json!([]),
+            excluded_paths: default_excluded_paths(),
+        }
+    }
+
+    pub fn starting_grants(&self) -> Vec<StartingGrant> {
+        serde_json::from_value(self.grants.clone()).unwrap_or_default()
+    }
+}
+
+/// The settings as the owner sends them: every field, replacing what was there.
+#[derive(Debug, Deserialize)]
+pub struct SettingsChange {
+    pub account: Option<Uuid>,
+    pub slots: i32,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub grants: Vec<StartingGrant>,
+    #[serde(default = "default_excluded_paths")]
+    pub excluded_paths: Vec<String>,
+}
+
+/// A run: the owner's start, until the time they want the account back.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Run {
+    pub id: Uuid,
+    pub graph_id: Uuid,
+    pub owner: String,
+    pub account: Uuid,
+    pub started_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    pub stopped_at: Option<DateTime<Utc>>,
+    /// `ended` at its time, or `stopped` by the owner.
+    pub stop_reason: Option<String>,
+    /// Whether its sessions were let go to finish when it stopped, rather than held.
+    pub released: bool,
+}
+
+const RUN_COLUMNS: &str =
+    "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released";
+
+/// A session a run started or woke.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct RunSession {
+    pub session_id: Uuid,
+    pub title: String,
+    pub phase: String,
+    pub deleted: bool,
+    pub item_id: Option<Uuid>,
+    pub item_title: Option<String>,
+    /// Whether the run woke it, held from an earlier one, rather than starting it.
+    pub woken: bool,
+    pub added_at: DateTime<Utc>,
+    /// Whether it's still the run's: not let go, settled, woken by the owner or taken over by a later run.
+    pub current: bool,
+}
+
+/// What a session started by a run needs to know of it.
+#[derive(Debug, Clone)]
+pub struct RunStart {
+    pub id: Uuid,
+    pub excluded_paths: Vec<String>,
+}
+
+/// One of the owner's graphs' settings: the defaults until they're set. `None` when the graph isn't theirs.
+pub async fn settings(db: &PgPool, owner: &str, graph: Uuid) -> sqlx::Result<Option<Settings>> {
+    if crate::work::graph(db, owner, graph).await?.is_none() {
+        return Ok(None);
+    }
+    let saved: Option<Settings> = sqlx::query_as(
+        "select graph_id, account, slots, model, grants, excluded_paths from autopilot_settings where graph_id = $1",
+    )
+    .bind(graph)
+    .fetch_optional(db)
+    .await?;
+    Ok(Some(saved.unwrap_or_else(|| Settings::default_for(graph))))
+}
+
+/// Checks the owner's settings for a graph and saves them; `Err` says what's wrong with them.
+pub async fn save_settings(
+    state: &AppState,
+    owner: &str,
+    graph: Uuid,
+    change: SettingsChange,
+) -> anyhow::Result<Result<Settings, String>> {
+    if !(1..=20).contains(&change.slots) {
+        return Ok(Err("slots is 1 to 20".into()));
+    }
+    let model = change
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    if let Some(account) = change.account
+        && let Err(why) = checked_account(state, owner, account, model.as_deref()).await?
+    {
+        return Ok(Err(why));
+    }
+    let excluded = match crate::proposals::clean_excluded_paths(&change.excluded_paths) {
+        Ok(excluded) => excluded,
+        Err(why) => return Ok(Err(why)),
+    };
+    if let Err(why) =
+        crate::starting::from_grants(state, owner, &change.grants, Uuid::nil()).await?
+    {
+        return Ok(Err(why));
+    }
+    let settings: Settings = sqlx::query_as(
+        "insert into autopilot_settings (graph_id, account, slots, model, grants, excluded_paths) \
+         values ($1, $2, $3, $4, $5, $6) \
+         on conflict (graph_id) do update set account = $2, slots = $3, model = $4, grants = $5, \
+           excluded_paths = $6, updated_at = now() \
+         returning graph_id, account, slots, model, grants, excluded_paths",
+    )
+    .bind(graph)
+    .bind(change.account)
+    .bind(change.slots)
+    .bind(&model)
+    .bind(serde_json::to_value(&change.grants)?)
+    .bind(&excluded)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Ok(settings))
+}
+
+/// The account a run would hand over, checked against the model: a Claude account runs Claude's models, and an
+/// endpoint one of its own. Gives the account and the model its sessions run on.
+async fn checked_account(
+    state: &AppState,
+    owner: &str,
+    account: Uuid,
+    model: Option<&str>,
+) -> anyhow::Result<Result<(CredentialRow, Option<String>), String>> {
+    let Some(adapter) = state.agents.get(AGENT) else {
+        return Ok(Err(format!("there's no agent called {AGENT}")));
+    };
+    let Some(row) = state
+        .credentials
+        .list(owner)
+        .await?
+        .into_iter()
+        .find(|c| c.id == account)
+    else {
+        return Ok(Err("that isn't one of your accounts".into()));
+    };
+    let model =
+        match crate::endpoint::chosen(&state.providers, owner, adapter.as_ref(), model).await? {
+            Ok(model) => model,
+            Err(why) => return Ok(Err(why)),
+        };
+    let endpoint = model
+        .as_deref()
+        .and_then(crate::endpoint::EndpointModel::parse);
+    let fits = if row.kind == ENDPOINT {
+        endpoint.is_some_and(|e| e.location == row.id.to_string())
+    } else {
+        row.kind == adapter.credential().kind && endpoint.is_none()
+    };
+    if !fits {
+        return Ok(Err(format!(
+            "{} can't run that model: autopilot runs on a Claude account with one of Claude's models (or the \
+             default), or on one of your endpoints with one of its models",
+            row.name
+        )));
+    }
+    Ok(Ok((row, model)))
+}
+
+/// A graph's runs, newest first, at most `limit`.
+pub async fn runs(db: &PgPool, graph: Uuid, limit: i64) -> sqlx::Result<Vec<Run>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where graph_id = $1 order by started_at desc limit $2"
+    )))
+    .bind(graph)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// One of the owner's runs.
+pub async fn run(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<Option<Run>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where id = $1 and owner = $2"
+    )))
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(db)
+    .await
+}
+
+/// The runs going, on every graph.
+pub async fn going(db: &PgPool) -> sqlx::Result<Vec<Run>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where stopped_at is null order by started_at"
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// What a run started or woke, oldest first.
+pub async fn run_sessions(db: &PgPool, run: Uuid) -> sqlx::Result<Vec<RunSession>> {
+    sqlx::query_as(
+        "select r.session_id, s.title, s.phase, s.deleted_at is not null as deleted, r.item_id, \
+           i.title as item_title, r.woken, r.added_at, s.autopilot_run is not distinct from r.run_id as current \
+         from autopilot_run_sessions r join sessions s on s.id = r.session_id \
+         left join work_items i on i.id = r.item_id \
+         where r.run_id = $1 order by r.added_at, r.session_id",
+    )
+    .bind(run)
+    .fetch_all(db)
+    .await
+}
+
+/// Why a run couldn't start.
+#[derive(Debug)]
+pub enum StartError {
+    Invalid(String),
+    /// A run is going on the graph or the account already.
+    Conflict(String),
+    Failed(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for StartError {
+    fn from(e: E) -> Self {
+        StartError::Failed(e.into())
+    }
+}
+
+/// Starts a run on one of the owner's graphs with its settings, until `ends_at`.
+pub async fn start(
+    state: &AppState,
+    owner: &str,
+    graph: Uuid,
+    ends_at: DateTime<Utc>,
+) -> Result<Run, StartError> {
+    let Some(settings) = settings(&state.db, owner, graph).await? else {
+        return Err(StartError::Invalid("that isn't one of your graphs".into()));
+    };
+    let Some(account) = settings.account else {
+        return Err(StartError::Invalid(
+            "choose the account autopilot runs on first".into(),
+        ));
+    };
+    checked_account(state, owner, account, settings.model.as_deref())
+        .await?
+        .map_err(StartError::Invalid)?;
+    let now = Utc::now();
+    if ends_at <= now + chrono::Duration::minutes(1) {
+        return Err(StartError::Invalid(
+            "the end has to be in the future".into(),
+        ));
+    }
+    if ends_at > now + LONGEST {
+        return Err(StartError::Invalid("a run goes for at most a week".into()));
+    }
+    let inserted = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at) values ($1, $2, $3, $4, $5) \
+         returning {RUN_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(graph)
+    .bind(owner)
+    .bind(account)
+    .bind(ends_at)
+    .fetch_one(&state.db)
+    .await;
+    match inserted {
+        Ok(run) => Ok(run),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            let what = if e.constraint() == Some("autopilot_runs_one_per_account") {
+                "that account"
+            } else {
+                "this graph"
+            };
+            Err(StartError::Conflict(format!(
+                "a run is going on {what} already; stop it first"
+            )))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Stops a run that's going: it starts nothing more. With `release`, its sessions carry on as ordinary sessions, no
+/// longer held to it; otherwise they're parked now and held, as at its end. Says whether it stopped it.
+pub async fn stop(
+    state: &AppState,
+    run: &Run,
+    reason: &str,
+    release: bool,
+) -> anyhow::Result<bool> {
+    let stopped: Option<Uuid> = sqlx::query_scalar(
+        "update autopilot_runs set stopped_at = now(), stop_reason = $2, released = $3 \
+         where id = $1 and stopped_at is null returning id",
+    )
+    .bind(run.id)
+    .bind(reason)
+    .bind(release)
+    .fetch_optional(&state.db)
+    .await?;
+    if stopped.is_none() {
+        return Ok(false);
+    }
+    tracing::info!(run = %run.id, graph = %run.graph_id, reason, release, "an autopilot run stopped");
+    if release {
+        sqlx::query("update sessions set autopilot_run = null where autopilot_run = $1")
+            .bind(run.id)
+            .execute(&state.db)
+            .await?;
+        return Ok(true);
+    }
+    let sessions: Vec<Uuid> = sqlx::query_scalar(
+        "select id from sessions where autopilot_run = $1 and deleted_at is null",
+    )
+    .bind(run.id)
+    .fetch_all(&state.db)
+    .await?;
+    // A usage limit's reset doesn't carry a held session on.
+    for id in sessions {
+        state.hub.drop_limit(id).await;
+    }
+    park_held(state).await;
+    Ok(true)
+}
+
+/// Whether a session is held after its run ended (ADR 32): only the owner or the next run on the graph wakes it.
+pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from sessions s join autopilot_runs r on r.id = s.autopilot_run \
+         where s.id = $1 and r.stopped_at is not null)",
+    )
+    .bind(session)
+    .fetch_one(db)
+    .await
+}
+
+/// Lets go of a held session: the owner woke it, so it's theirs again.
+pub async fn release_held(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set autopilot_run = null where id = $1 \
+         and autopilot_run in (select id from autopilot_runs where stopped_at is not null)",
+    )
+    .bind(session)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Holds a session to a run, and records it among the run's: one it starts for `item`, or one it wakes.
+async fn hold(
+    db: &PgPool,
+    run: Uuid,
+    session: Uuid,
+    item: Option<Uuid>,
+    woken: bool,
+) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("update sessions set autopilot_run = $2 where id = $1")
+        .bind(session)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "insert into autopilot_run_sessions (run_id, session_id, item_id, woken) values ($1, $2, $3, $4) \
+         on conflict do nothing",
+    )
+    .bind(run)
+    .bind(session)
+    .bind(item)
+    .bind(woken)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// Makes a session just started by a run the run's: it's held to it, and its pull requests and stacks are approved
+/// once their review passes, with auto-merge, unless they touch the paths left out.
+pub async fn adopt(
+    db: &PgPool,
+    owner: &str,
+    session: Uuid,
+    run: &RunStart,
+    item: Option<Uuid>,
+) -> sqlx::Result<()> {
+    hold(db, run.id, session, item, false).await?;
+    for kind in APPROVED_KINDS {
+        db::insert_standing_approval(
+            db,
+            db::NewStandingApproval {
+                owner,
+                kind,
+                target: None,
+                session_id: Some(session),
+                edits: &json!({"auto_merge": true}),
+                expires_at: None,
+                excluded_paths: &run.excluded_paths,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// How many of a run's slots are taken: its sessions that aren't parked, stopped or deleted.
+pub async fn slots_taken(db: &PgPool, run: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "select count(*) from sessions where autopilot_run = $1 and deleted_at is null \
+         and phase not in ('parked', 'stopped')",
+    )
+    .bind(run)
+    .fetch_one(db)
+    .await
+}
+
+/// What a run does with a free slot.
+#[derive(Debug)]
+pub enum Pick {
+    /// Wake a session held after an earlier run on the graph.
+    Wake(Uuid),
+    /// Start a session for a ready unattended item.
+    Start(Box<crate::work::Item>),
+    Nothing,
+}
+
+/// What a run does with its next free slot: wake the oldest session an earlier run on the graph left held, or failing
+/// that, start the first ready item marked unattended, by frontier rank, that it hasn't started already.
+pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
+    let held: Option<Uuid> = sqlx::query_scalar(
+        "select s.id from sessions s join autopilot_runs r on r.id = s.autopilot_run \
+         where r.graph_id = $1 and r.stopped_at is not null and s.phase = 'parked' and s.deleted_at is null \
+         order by s.created_at limit 1",
+    )
+    .bind(run.graph_id)
+    .fetch_optional(db)
+    .await?;
+    if let Some(held) = held {
+        return Ok(Pick::Wake(held));
+    }
+    let started: Vec<Uuid> = sqlx::query_scalar(
+        "select item_id from autopilot_run_sessions where run_id = $1 and item_id is not null",
+    )
+    .bind(run.id)
+    .fetch_all(db)
+    .await?;
+    let ready = crate::work::frontier(db, &run.owner, run.graph_id)
+        .await?
+        .unwrap_or_default();
+    Ok(ready
+        .into_iter()
+        .find(|item| item.unattended && !started.contains(&item.id))
+        .map_or(Pick::Nothing, |item| Pick::Start(Box::new(item))))
+}
+
+/// The first message of a session a run starts for `item`: the item, and that nobody is there to answer.
+pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String]) -> String {
+    let mut text = format!("Work on \"{}\".\n\n", item.title);
+    if !item.description.trim().is_empty() {
+        text.push_str(&format!("{}\n\n", item.description.trim()));
+    }
+    let links: Vec<String> = item
+        .links
+        .iter()
+        .filter(|l| l.kind == "issue" || l.kind == "pull_request")
+        .map(|l| format!("- {} {} ({})", l.kind.replace('_', " "), l.target, l.role))
+        .collect();
+    if !links.is_empty() {
+        text.push_str(&format!("It links:\n{}\n\n", links.join("\n")));
+    }
+    let except = if excluded.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", unless it touches {}, which waits for the user",
+            excluded
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    text.push_str(&format!(
+        "Autopilot started this session for the item (id {}), from the graph `{graph}`, while the user is away: \
+         nobody is there to answer. If the item turns out to need a decision only they can make, don't ask and \
+         don't wait: hand it back as your instructions on unattended items say. Each pull request or stack you \
+         propose is reviewed, and once its review passes it's approved for you and merges by itself when its checks \
+         pass{except}. Once your work is proposed and nothing is left to do, stop: an idle session is parked, and \
+         news it has to act on, like failing checks or review findings, wakes it.",
+        item.id
+    ));
+    text
+}
+
+/// Starts a session for `item` on `run`, as clicking a ready item would: its repository, the built-ins on by default,
+/// the settings' grants and `track` on the graph, with review required and a model grant naming only the run's account.
+async fn start_for(
+    state: &AppState,
+    run: &Run,
+    settings: &Settings,
+    item: &crate::work::Item,
+) -> anyhow::Result<Uuid> {
+    let owner = run.owner.as_str();
+    let adapter = state
+        .agents
+        .get(AGENT)
+        .ok_or_else(|| anyhow::anyhow!("there's no agent called {AGENT}"))?
+        .clone();
+    let (_, model) = checked_account(state, owner, run.account, settings.model.as_deref())
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
+        .await?
+        .unwrap_or_default();
+    let graph_name = crate::work::graph(&state.db, owner, run.graph_id)
+        .await?
+        .map(|g| g.name)
+        .unwrap_or_default();
+    let accessible = crate::api::accessible_repos(state, owner).await;
+    let repo = crate::starting::item_repos(item, &graph_items)
+        .into_iter()
+        .find_map(|wanted| find_repo(&accessible, wanted).cloned());
+    let wanted = starting_set(
+        repo.as_deref(),
+        &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),
+        &settings.starting_grants(),
+        run.graph_id,
+    );
+    let id = Uuid::new_v4();
+    let (mut grants, repo) = crate::starting::from_grants(state, owner, &wanted, id)
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    let inference = adapter.inference_capability();
+    grants.retain(|g| g.capability != inference);
+    if model
+        .as_deref()
+        .and_then(crate::endpoint::EndpointModel::parse)
+        .is_none()
+    {
+        grants.push(Grant::new(
+            &inference,
+            json!({"credentials": [run.account.to_string()]}),
+        ));
+    }
+    let prompt = first_message(item, &graph_name, &settings.excluded_paths);
+    lifecycle::start_session(
+        state,
+        id,
+        lifecycle::NewSession {
+            owner,
+            prompt: &prompt,
+            title: &item.title,
+            custom_title: true,
+            agent: AGENT,
+            model: model.as_deref(),
+            review: ReviewPolicy::Required,
+            repo: repo.as_deref(),
+            grants: &grants,
+            parent: None,
+            workspace_copied_from: None,
+            work_item: Some(item.id),
+            run: Some(RunStart {
+                id: run.id,
+                excluded_paths: settings.excluded_paths.clone(),
+            }),
+        },
+    )
+    .await?;
+    Ok(id)
+}
+
+/// A run's session's starting set: the item's repository, the built-ins on by default, the settings' grants (less any
+/// for the same repository or this graph), and `track` on the graph.
+fn starting_set(
+    repo: Option<&str>,
+    built_ins: &[&str],
+    extra: &[StartingGrant],
+    graph: Uuid,
+) -> Vec<StartingGrant> {
+    let mut wanted: Vec<StartingGrant> = Vec::new();
+    if let Some(repo) = repo {
+        wanted.push(StartingGrant {
+            capability: capability::REPO.into(),
+            params: json!({"repo": repo}),
+            credential: None,
+        });
+    }
+    wanted.extend(built_ins.iter().map(|c| StartingGrant {
+        capability: (*c).into(),
+        params: Value::Null,
+        credential: None,
+    }));
+    let graph = graph.to_string();
+    wanted.extend(
+        extra
+            .iter()
+            .filter(|g| {
+                let same_repo = g.capability == capability::REPO
+                    && repo
+                        .zip(g.params["repo"].as_str())
+                        .is_some_and(|(a, b)| sloppod_contracts::same_repo(a, b));
+                let same_graph =
+                    g.capability == capability::WORK && g.params["graph"].as_str() == Some(&graph);
+                !same_repo && !same_graph
+            })
+            .cloned(),
+    );
+    wanted.push(StartingGrant {
+        capability: capability::WORK.into(),
+        params: json!({"graph": graph, "level": "track"}),
+        credential: None,
+    });
+    wanted
+}
+
+/// Parks a run's sessions that have been idle for [`IDLE_AFTER`], whatever they wait for, so they give up their slot.
+async fn park_idle(state: &AppState, run: &Run) {
+    let quiet_since = Utc::now() - IDLE_AFTER;
+    let idle: Vec<Uuid> = match sqlx::query_scalar(
+        "select id from sessions where autopilot_run = $1 and phase = 'idle' and deleted_at is null \
+         and active_at <= $2",
+    )
+    .bind(run.id)
+    .bind(quiet_since)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(idle) => idle,
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "listing a run's idle sessions");
+            return;
+        }
+    };
+    for id in idle {
+        let Ok(Some(session)) = db::get_session(&state.db, id).await else {
+            continue;
+        };
+        match lifecycle::park_quiet(state, &session, "autopilot_idle").await {
+            Ok(true) => {
+                tracing::info!(session = %id, run = %run.id, "parked an idle autopilot session")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::info!(session = %id, error = %e, "not parking an idle autopilot session now")
+            }
+        }
+    }
+}
+
+/// Fills a run's free slots: wakes what earlier runs left held, then starts sessions for ready unattended items.
+async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
+    let Some(settings) = settings(&state.db, &run.owner, run.graph_id).await? else {
+        return Ok(());
+    };
+    loop {
+        if slots_taken(&state.db, run.id).await? >= i64::from(settings.slots) {
+            return Ok(());
+        }
+        match pick(&state.db, run).await? {
+            Pick::Wake(id) => {
+                hold(&state.db, run.id, id, None, true).await?;
+                let Some(session) = db::get_session(&state.db, id).await? else {
+                    continue;
+                };
+                // Waking it can fail for the moment; it's the run's from now on, and parked, so it holds no slot.
+                if let Err(e) =
+                    lifecycle::wake(state, &session, "an autopilot run took it over").await
+                {
+                    tracing::warn!(session = %id, run = %run.id, error = %e, "waking a held session");
+                    return Ok(());
+                }
+            }
+            Pick::Start(item) => {
+                // A failure is tried again at the next pass, unless the session was started, which the run records.
+                let id = start_for(state, run, &settings, &item).await?;
+                tracing::info!(session = %id, item = %item.id, run = %run.id, "autopilot started a session");
+            }
+            Pick::Nothing => return Ok(()),
+        }
+    }
+}
+
+/// Parks the sessions held after their run ended that are still up, stopping a turn first: the run ended at its time
+/// or was stopped, and nothing it started spends the account after that. One whose turn hasn't stopped yet is parked
+/// at the next pass.
+async fn park_held(state: &AppState) {
+    let up: Vec<Uuid> = match sqlx::query_scalar(
+        "select s.id from sessions s join autopilot_runs r on r.id = s.autopilot_run \
+         where r.stopped_at is not null and s.deleted_at is null and s.phase not in ('parked', 'stopped')",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(up) => up,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing held sessions to park");
+            return;
+        }
+    };
+    for id in up {
+        let Ok(Some(session)) = db::get_session(&state.db, id).await else {
+            continue;
+        };
+        if state.hub.turn_running(id).await {
+            state.hub.cancel(id, "the end of its autopilot run").await;
+        }
+        for _ in 0..10 {
+            match lifecycle::park(state, &session, "autopilot_ended").await {
+                Ok(()) | Err(crate::session::ParkError::Stopped) => break,
+                Err(crate::session::ParkError::InTurn) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "parking a session at the end of its run");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Settles the parked sessions of runs whose work has landed (ADR 25): their item's link finishes, which lets the
+/// item be done, and a held one is let go.
+async fn settle_landed(state: &AppState) {
+    let landed = match db::landed_in_runs(&state.db).await {
+        Ok(landed) => landed,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing autopilot sessions whose work has landed");
+            return;
+        }
+    };
+    for session in landed {
+        let settled = sqlx::query(
+            "update sessions set settled_at = now(), autopilot_run = null where id = $1 and phase = 'parked'",
+        )
+        .bind(session.id)
+        .execute(&state.db)
+        .await;
+        if let Err(e) = settled {
+            tracing::warn!(session = %session.id, error = %e, "settling an autopilot session");
+            continue;
+        }
+        tracing::info!(session = %session.id, "settled an autopilot session whose work has landed");
+        if let Err(e) = crate::work::follow::sessions(&state.db, Some(session.id)).await {
+            tracing::warn!(session = %session.id, error = ?e, "following a settled session's links");
+        }
+        state.hub.broadcast_session(session.id).await;
+    }
+}
+
+/// Held through a pass, so two can't fill the same free slot.
+static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// One pass of the controller: ends the runs whose time has come, parks idle sessions, fills free slots, and settles
+/// and parks what earlier runs left.
+pub async fn pass(state: &AppState) {
+    let _one_at_a_time = PASS.lock().await;
+    settle_landed(state).await;
+    let runs = match going(&state.db).await {
+        Ok(runs) => runs,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing autopilot runs");
+            return;
+        }
+    };
+    for run in runs {
+        if run.ends_at <= Utc::now() {
+            if let Err(e) = stop(state, &run, "ended", false).await {
+                tracing::warn!(run = %run.id, error = %e, "ending an autopilot run");
+            }
+            continue;
+        }
+        park_idle(state, &run).await;
+        if let Err(e) = fill(state, &run).await {
+            tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+        }
+    }
+    park_held(state).await;
+}
+
+/// Runs the controller every [`EVERY`].
+pub async fn run_controller(state: AppState) {
+    let mut every = tokio::time::interval(EVERY);
+    loop {
+        every.tick().await;
+        pass(&state).await;
+    }
+}

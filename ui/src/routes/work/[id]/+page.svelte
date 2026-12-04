@@ -2,6 +2,7 @@
   import { Alert, Button, Field, Heading, Input, LoadingSpinner, Select, Text } from '@immich/ui';
   import { page } from '$app/state';
   import { api, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import AutopilotSection from '#lib/components/AutopilotSection.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import WorkItemModal from '#lib/components/WorkItemModal.svelte';
   import WorkItemRow from '#lib/components/WorkItemRow.svelte';
@@ -118,6 +119,8 @@
             </section>
           {/if}
         {/each}
+
+        <AutopilotSection {graphId} />
 
         <section class="flex flex-col gap-1" data-testid="work-tree">
           <Heading tag="h2" size="tiny">Structure</Heading>

@@ -1,0 +1,212 @@
+<script lang="ts">
+  import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
+  import { api, type Autopilot, type AutopilotRun, type Credential, type Settings } from '#lib/api.ts';
+  import { clockTime } from '#lib/format.ts';
+  import ModelField from './ModelField.svelte';
+  import PhaseBadge from './PhaseBadge.svelte';
+
+  /** A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. */
+  let { graphId }: { graphId: string } = $props();
+
+  let autopilot = $state<Autopilot | null>(null);
+  let accounts = $state<Credential[]>([]);
+  let models = $state<Settings['models']>([]);
+  let error = $state<string | null>(null);
+  let busy = $state(false);
+
+  let account = $state('');
+  let slots = $state('2');
+  let model = $state('');
+  let extra = $state('');
+  let excluded = $state('');
+  let endsAt = $state('');
+
+  const list = (text: string) =>
+    text
+      .split(/[\s,]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+
+  function fill(loaded: Autopilot) {
+    autopilot = loaded;
+    const s = loaded.settings;
+    account = s.account ?? '';
+    slots = String(s.slots);
+    model = s.model ?? '';
+    extra = s.grants.map((g) => g.capability).join(', ');
+    excluded = s.excluded_paths.join(', ');
+  }
+
+  async function load() {
+    try {
+      const [loaded, credentials, settings] = await Promise.all([api.getAutopilot(graphId), api.listCredentials(), api.getSettings()]);
+      accounts = credentials.filter((c) => c.kind === 'claude' || c.kind === 'endpoint');
+      models = settings.models;
+      fill(loaded);
+      error = null;
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  $effect(() => {
+    if (graphId) void load();
+  });
+
+  /** The end a new run defaults to: tomorrow morning at 07:00. */
+  function morning(): string {
+    const at = new Date();
+    if (at.getHours() >= 7) at.setDate(at.getDate() + 1);
+    at.setHours(7, 0, 0, 0);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T07:00`;
+  }
+  $effect(() => {
+    if (!endsAt) endsAt = morning();
+  });
+
+  async function act(what: string, change: () => Promise<unknown>) {
+    busy = true;
+    try {
+      await change();
+      fill(await api.getAutopilot(graphId));
+    } catch (e) {
+      toastManager.danger({ title: what, description: e instanceof Error ? e.message : String(e) });
+    } finally {
+      busy = false;
+    }
+  }
+
+  function save(event: SubmitEvent) {
+    event.preventDefault();
+    void act("Couldn't save the settings", () =>
+      api.saveAutopilotSettings(graphId, {
+        account: account || null,
+        slots: Number(slots),
+        model: model.trim() || null,
+        grants: list(extra).map((capability) => ({ capability })),
+        excluded_paths: list(excluded),
+      }),
+    );
+  }
+
+  function start(event: SubmitEvent) {
+    event.preventDefault();
+    void act("Couldn't start the run", () => api.startAutopilotRun(graphId, new Date(endsAt).toISOString()));
+  }
+
+  const stop = (run: AutopilotRun, sessions: 'finish' | 'park') =>
+    act("Couldn't stop the run", () => api.stopAutopilotRun(run.id, sessions));
+
+  const accountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'a deleted account';
+  const ended = (run: AutopilotRun) =>
+    run.stop_reason === 'ended'
+      ? 'ended at its time'
+      : run.released
+        ? 'stopped, its sessions let go'
+        : 'stopped, its sessions parked';
+</script>
+
+{#snippet sessions(run: AutopilotRun)}
+  {#if run.sessions.length === 0}
+    <Text size="small" color="muted">No sessions.</Text>
+  {:else}
+    <ul class="flex flex-col gap-1" data-testid="autopilot-run-sessions">
+      {#each run.sessions as session (session.session_id)}
+        <li class="flex flex-wrap items-center gap-2 text-sm">
+          <PhaseBadge phase={session.phase} />
+          <a class="underline" href="/sessions/{session.session_id}">{session.title}</a>
+          {#if session.item_title && session.item_title !== session.title}
+            <Text size="small" color="muted">for {session.item_title}</Text>
+          {/if}
+          {#if session.woken}<Text size="small" color="muted">woken from an earlier run</Text>{/if}
+          {#if run.stopped_at && session.current && !session.deleted}<Text size="small" color="muted">held</Text>{/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+{/snippet}
+
+<section class="flex flex-col gap-3" data-testid="autopilot">
+  <div class="flex flex-col gap-1">
+    <Heading tag="h2" size="tiny">Autopilot</Heading>
+    <Text size="small" color="muted">
+      While you're away, a run starts sessions for ready items marked unattended, on the account you hand over, until the time you pick. Their
+      pull requests are approved once their review passes, and merge when their checks do.
+    </Text>
+  </div>
+  {#if error}
+    <Alert color="danger" size="small">{error}</Alert>
+  {:else if autopilot}
+    {@const run = autopilot.run}
+    {#if run}
+      <div class="flex flex-col gap-2 rounded-lg border p-3" data-testid="autopilot-run">
+        <Text size="small">
+          Running on {accountName(run.account)} since {clockTime(run.started_at)}, until {clockTime(run.ends_at)}.
+        </Text>
+        {@render sessions(run)}
+        <div class="flex flex-wrap gap-2">
+          <Button size="small" shape="round" color="secondary" disabled={busy} onclick={() => stop(run, 'finish')}>
+            Stop, let its sessions finish
+          </Button>
+          <Button size="small" shape="round" color="danger" disabled={busy} onclick={() => stop(run, 'park')}>Stop and park them</Button>
+        </div>
+      </div>
+    {:else}
+      <form class="flex flex-wrap items-end gap-2" onsubmit={start} data-testid="autopilot-start">
+        <div class="w-56">
+          <Field label="Until">
+            <Input type="datetime-local" bind:value={endsAt} data-testid="autopilot-ends-at" />
+          </Field>
+        </div>
+        <Button type="submit" shape="round" disabled={busy || !autopilot.settings.account || !endsAt}>Start a run</Button>
+        {#if !autopilot.settings.account}
+          <Text size="small" color="muted">Choose the account it runs on first.</Text>
+        {/if}
+      </form>
+    {/if}
+
+    <form class="flex flex-wrap items-end gap-3" onsubmit={save} data-testid="autopilot-settings">
+      <div class="min-w-48 grow">
+        <Field label="Account">
+          <Select
+            options={[{ value: '', label: 'None chosen' }, ...accounts.map((a) => ({ value: a.id, label: a.name }))]}
+            value={account}
+            onChange={(value) => (account = String(value))}
+          />
+        </Field>
+      </div>
+      <div class="w-24">
+        <Field label="Sessions at once"><Input bind:value={slots} inputmode="numeric" data-testid="autopilot-slots" /></Field>
+      </div>
+      <div class="min-w-48 grow">
+        <ModelField label="Model" bind:value={model} {models} unset="Agent default" />
+      </div>
+      <div class="min-w-48 grow">
+        <Field label="Also grant" description="Capabilities each session starts with beyond its item's, by name.">
+          <Input bind:value={extra} placeholder="packages" />
+        </Field>
+      </div>
+      <div class="min-w-48 grow">
+        <Field label="Leave out" description="Paths a pull request may touch only with your approval.">
+          <Input bind:value={excluded} placeholder="docs/adr/" data-testid="autopilot-excluded" />
+        </Field>
+      </div>
+      <Button type="submit" shape="round" disabled={busy}>Save</Button>
+    </form>
+
+    {#if autopilot.runs.length > 0}
+      <div class="flex flex-col gap-2" data-testid="autopilot-past-runs">
+        <Heading tag="h3" size="tiny">Past runs</Heading>
+        {#each autopilot.runs as past (past.id)}
+          <div class="flex flex-col gap-1 rounded-lg border p-3">
+            <Text size="small">
+              {clockTime(past.started_at)} to {clockTime(past.stopped_at ?? past.ends_at)} on {accountName(past.account)}: {ended(past)}.
+            </Text>
+            {@render sessions(past)}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  {/if}
+</section>

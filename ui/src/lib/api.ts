@@ -211,6 +211,48 @@ export type WorkEvent = {
   at: string;
 };
 
+/** A graph's autopilot settings (ADR 32, `docs/api.md` "Autopilot"). */
+export type AutopilotSettings = {
+  graph_id: string;
+  /** The account a run hands over: a Claude account, or one of the user's endpoints. */
+  account: string | null;
+  /** How many sessions a run has going at once. */
+  slots: number;
+  /** The agent's default when null; one of the endpoint's models on an endpoint. */
+  model: string | null;
+  /** What each session starts with beyond what its item gives it. */
+  grants: StartingGrant[];
+  /** Paths a pull request may not touch and still be approved without the user; a directory ends in `/`. */
+  excluded_paths: string[];
+};
+/** A session an autopilot run started, or woke held from an earlier run. */
+export type AutopilotRunSession = {
+  session_id: string;
+  title: string;
+  phase: Phase;
+  deleted: boolean;
+  item_id: string | null;
+  item_title: string | null;
+  woken: boolean;
+  added_at: string;
+  /** Still the run's: not let go, settled, woken by the user or taken over by a later run. */
+  current: boolean;
+};
+export type AutopilotRun = {
+  id: string;
+  graph_id: string;
+  account: string;
+  started_at: string;
+  ends_at: string;
+  stopped_at: string | null;
+  /** `ended` at its time, `stopped` by the user. */
+  stop_reason: 'ended' | 'stopped' | null;
+  /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
+  released: boolean;
+  sessions: AutopilotRunSession[];
+};
+export type Autopilot = { settings: AutopilotSettings; run: AutopilotRun | null; runs: AutopilotRun[] };
+
 export type ProposalStatus =
   | 'in_review'
   | 'changes_requested'
@@ -554,6 +596,15 @@ export const api = {
   removeWorkLink: (id: string) => call<void>('DELETE', `/work/links/${encodeURIComponent(id)}`),
   workItemHistory: (id: string) => call<WorkEvent[]>('GET', `/work/items/${encodeURIComponent(id)}/history`),
   undoWorkEvent: (id: string) => call<WorkEvent>('POST', `/work/events/${encodeURIComponent(id)}/undo`, {}),
+  getAutopilot: (graph: string) => call<Autopilot>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot`),
+  saveAutopilotSettings: (graph: string, settings: Omit<AutopilotSettings, 'graph_id'>) =>
+    call<AutopilotSettings>('PUT', `/work/graphs/${encodeURIComponent(graph)}/autopilot/settings`, settings),
+  /** Starts a run now, until `ends_at` (RFC 3339). */
+  startAutopilotRun: (graph: string, ends_at: string) =>
+    call<AutopilotRun>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, { ends_at }),
+  /** `finish` lets its sessions carry on as ordinary ones; `park` parks them now, held as at the run's end. */
+  stopAutopilotRun: (run: string, sessions: 'finish' | 'park') =>
+    call<AutopilotRun>('POST', `/work/autopilot/runs/${encodeURIComponent(run)}/stop`, { sessions }),
   changeGrant: (id: string, grant: string, change: GrantChange) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`, change),
   revokeGrant: (id: string, grant: string) =>

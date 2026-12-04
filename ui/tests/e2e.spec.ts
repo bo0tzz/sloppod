@@ -6358,3 +6358,32 @@ test("an item's repository goes with it when another item is picked instead", as
   const session = await (await page.request.get(`/api/v1/sessions/${page.url().split('/').pop()}`)).json();
   expect(session.repo).toBeNull();
 });
+
+test('a work graph hands an account to autopilot until a time, and stops it', async ({ page }) => {
+  await workGraph(page, ['Overnight']);
+  const autopilot = page.getByTestId('autopilot');
+  const start = autopilot.getByTestId('autopilot-start');
+  // Nothing runs before an account is chosen.
+  await expect(start.getByRole('button', { name: 'Start a run' })).toBeDisabled();
+  await expect(start).toContainText('Choose the account');
+
+  const settings = autopilot.getByTestId('autopilot-settings');
+  await settings.getByRole('combobox', { name: 'Account' }).click();
+  await page.getByRole('option', { name: 'Personal' }).click();
+  await settings.getByTestId('autopilot-slots').fill('3');
+  await expect(settings.getByTestId('autopilot-excluded')).toHaveValue('docs/adr/');
+  await settings.getByRole('button', { name: 'Save' }).click();
+
+  await expect(start.getByRole('button', { name: 'Start a run' })).toBeEnabled();
+  await start.getByRole('button', { name: 'Start a run' }).click();
+  const run = autopilot.getByTestId('autopilot-run');
+  await expect(run).toContainText('Running on Personal');
+  await expect(run).toContainText('No sessions.');
+
+  await run.getByRole('button', { name: 'Stop and park them' }).click();
+  await expect(run).toHaveCount(0);
+  await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions parked');
+  // The settings stay for the next run.
+  await page.reload();
+  await expect(page.getByTestId('autopilot-slots')).toHaveValue('3');
+});

@@ -2,6 +2,7 @@ mod acp;
 mod adapter;
 mod api;
 mod authz;
+mod autopilot;
 mod capabilities;
 mod config;
 mod credentials;
@@ -429,6 +430,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(highlights::run(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(state.clone()));
+    tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
     metrics::start(&state, meters);
     {

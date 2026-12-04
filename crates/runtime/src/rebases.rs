@@ -44,6 +44,24 @@ pub fn fingerprint(diff: &str) -> Option<String> {
     Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The files a diff touches, from its `diff --git a/<old> b/<new>` headers: both sides of a rename. A name with a
+/// space in it is cut where `" b/"` first appears, so it's matched by a prefix of its real name at worst.
+pub fn paths(diff: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for line in diff.lines() {
+        let Some(names) = line.strip_prefix("diff --git a/") else {
+            continue;
+        };
+        let (old, new) = names.split_once(" b/").unwrap_or((names, names));
+        for path in [old, new] {
+            if !paths.iter().any(|p| p == path) {
+                paths.push(path.to_owned());
+            }
+        }
+    }
+    paths
+}
+
 /// A push the authorizer let through to the head of pull requests whose auto-merge it turned off.
 #[derive(Debug, Clone)]
 pub struct Recheck {
@@ -386,6 +404,17 @@ index 1111111..2222222 100644
      done();
  }
 ";
+
+    #[test]
+    fn a_diff_names_the_files_it_touches_both_sides_of_a_rename() {
+        let renamed =
+            "diff --git a/docs/adr/0001-x.md b/docs/old/0001-x.md\nsimilarity index 100%\n";
+        assert_eq!(paths(REVIEWED), ["src/a.rs"]);
+        assert_eq!(
+            paths(&format!("{REVIEWED}{renamed}")),
+            ["src/a.rs", "docs/adr/0001-x.md", "docs/old/0001-x.md"]
+        );
+    }
 
     /// The same change on a base that moved: other line numbers, index and context.
     const REBASED: &str = "diff --git a/src/a.rs b/src/a.rs

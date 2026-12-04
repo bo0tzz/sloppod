@@ -3054,6 +3054,17 @@ impl Hub {
         self.resume_at(id, until);
     }
 
+    /// Drops a session's wait for its usage limit, so the reset doesn't carry it on: e.g. one held after its autopilot
+    /// run (ADR 32). What was queued stays queued for its next wake.
+    pub async fn drop_limit(&self, id: Uuid) {
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        if state.limited_until.take().is_some() {
+            state.limit_notice = None;
+            self.end_limit(id, self.now()).await;
+        }
+    }
+
     /// Carries the session on at `until`, unless its wait has ended or moved meanwhile.
     fn resume_at(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
         let hub = self.clone();
