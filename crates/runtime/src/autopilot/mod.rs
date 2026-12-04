@@ -349,8 +349,20 @@ pub async fn start(
 }
 
 /// Stops a run that's going: it starts nothing more. With `release`, its sessions carry on as ordinary sessions, no
-/// longer held to it; otherwise they're parked now and held, as at its end. Says whether it stopped it.
+/// longer held to it; otherwise they're parked now and held, as at its end. Says whether it stopped it. It waits for a
+/// pass that's filling slots, so a session that pass starts or wakes is the run's when it stops.
 pub async fn stop(
+    state: &AppState,
+    run: &Run,
+    reason: &str,
+    release: bool,
+) -> anyhow::Result<bool> {
+    let _one_at_a_time = PASS.lock().await;
+    stop_locked(state, run, reason, release).await
+}
+
+/// [`stop`], under [`PASS`].
+async fn stop_locked(
     state: &AppState,
     run: &Run,
     reason: &str,
@@ -413,15 +425,22 @@ pub async fn release_held(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Holds a session to a run, and records it among the run's: one it starts for `item`, or one it wakes.
+/// Holds a session to a run, and records it among the run's: one it starts for `item`, or one it wakes. Gives the run
+/// it was held to before.
 async fn hold(
     db: &PgPool,
     run: Uuid,
     session: Uuid,
     item: Option<Uuid>,
     woken: bool,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<Option<Uuid>> {
     let mut tx = db.begin().await?;
+    let before: Option<Uuid> =
+        sqlx::query_scalar("select autopilot_run from sessions where id = $1 for update")
+            .bind(session)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
     sqlx::query("update sessions set autopilot_run = $2 where id = $1")
         .bind(session)
         .bind(run)
@@ -437,7 +456,44 @@ async fn hold(
     .bind(woken)
     .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    Ok(before)
+}
+
+/// Gives a session a run took over back to the run it was held to before, as a wake that failed leaves it: held, so
+/// the run picks it again at its next pass. Unless something else took it meanwhile, e.g. the owner waking it.
+async fn unhold(db: &PgPool, run: Uuid, session: Uuid, before: Option<Uuid>) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    let given_back =
+        sqlx::query("update sessions set autopilot_run = $3 where id = $1 and autopilot_run = $2")
+            .bind(session)
+            .bind(run)
+            .bind(before)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if given_back > 0 {
+        sqlx::query("delete from autopilot_run_sessions where run_id = $1 and session_id = $2")
+            .bind(run)
+            .bind(session)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await
+}
+
+/// Moves a held session's model grant onto the account of the run that takes it over, so it spends what the owner
+/// handed over to that run. Only between Claude accounts, which [`pick`] keeps it to.
+async fn hand_over(db: &PgPool, session: Uuid, account: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update session_grants set params = jsonb_set(params, '{credentials}', $2) \
+         where session_id = $1 and capability = 'model'",
+    )
+    .bind(session)
+    .bind(json!([account.to_string()]))
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Makes a session just started by a run the run's: it's held to it, and its pull requests and stacks are approved
@@ -482,8 +538,11 @@ pub async fn slots_taken(db: &PgPool, run: Uuid) -> sqlx::Result<i64> {
 /// What a run does with a free slot.
 #[derive(Debug)]
 pub enum Pick {
-    /// Wake a session held after an earlier run on the graph.
-    Wake(Uuid),
+    /// Wake a session held after an earlier run on the graph, on the account it was held from.
+    Wake {
+        session: Uuid,
+        account: Uuid,
+    },
     /// Start a session for a ready unattended item.
     Start(Box<crate::work::Item>),
     Nothing,
@@ -492,16 +551,21 @@ pub enum Pick {
 /// What a run does with its next free slot: wake the oldest session an earlier run on the graph left held, or failing
 /// that, start the first ready item marked unattended, by frontier rank, that it hasn't started already.
 pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
-    let held: Option<Uuid> = sqlx::query_scalar(
-        "select s.id from sessions s join autopilot_runs r on r.id = s.autopilot_run \
+    // Only one held from the same account, or from another Claude account when this run is on one: a session's
+    // model stays as it is, and one on an endpoint can't move to another account. The rest wait for the owner.
+    let held: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "select s.id, r.account from sessions s join autopilot_runs r on r.id = s.autopilot_run \
          where r.graph_id = $1 and r.stopped_at is not null and s.phase = 'parked' and s.deleted_at is null \
+           and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
+             and exists (select 1 from credentials c where c.id = $2 and c.kind = 'claude'))) \
          order by s.created_at limit 1",
     )
     .bind(run.graph_id)
+    .bind(run.account)
     .fetch_optional(db)
     .await?;
-    if let Some(held) = held {
-        return Ok(Pick::Wake(held));
+    if let Some((session, account)) = held {
+        return Ok(Pick::Wake { session, account });
     }
     let started: Vec<Uuid> = sqlx::query_scalar(
         "select item_id from autopilot_run_sessions where run_id = $1 and item_id is not null",
@@ -718,20 +782,32 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
         return Ok(());
     };
     loop {
+        // Starting and waking take a while: the run may have reached its end meanwhile. Stopping it waits for the
+        // pass, so it can't stop in between this and what follows.
+        if !still_going(&state.db, run.id).await? {
+            return Ok(());
+        }
         if slots_taken(&state.db, run.id).await? >= i64::from(settings.slots) {
             return Ok(());
         }
         match pick(&state.db, run).await? {
-            Pick::Wake(id) => {
-                hold(&state.db, run.id, id, None, true).await?;
+            Pick::Wake {
+                session: id,
+                account,
+            } => {
+                let before = hold(&state.db, run.id, id, None, true).await?;
+                if account != run.account {
+                    hand_over(&state.db, id, run.account).await?;
+                }
                 let Some(session) = db::get_session(&state.db, id).await? else {
                     continue;
                 };
-                // Waking it can fail for the moment; it's the run's from now on, and parked, so it holds no slot.
+                // Waking it can fail for the moment: it's held as it was, and picked again at the next pass.
                 if let Err(e) =
                     lifecycle::wake(state, &session, "an autopilot run took it over").await
                 {
                     tracing::warn!(session = %id, run = %run.id, error = %e, "waking a held session");
+                    unhold(&state.db, run.id, id, before).await?;
                     return Ok(());
                 }
             }
@@ -743,6 +819,16 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
             Pick::Nothing => return Ok(()),
         }
     }
+}
+
+/// Whether a run is going: not stopped, and short of its end.
+pub async fn still_going(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from autopilot_runs where id = $1 and stopped_at is null and ends_at > now())",
+    )
+    .bind(run)
+    .fetch_one(db)
+    .await
 }
 
 /// Parks the sessions held after their run ended that are still up, stopping a turn first: the run ended at its time
@@ -830,7 +916,7 @@ pub async fn pass(state: &AppState) {
     };
     for run in runs {
         if run.ends_at <= Utc::now() {
-            if let Err(e) = stop(state, &run, "ended", false).await {
+            if let Err(e) = stop_locked(state, &run, "ended", false).await {
                 tracing::warn!(run = %run.id, error = %e, "ending an autopilot run");
             }
             continue;

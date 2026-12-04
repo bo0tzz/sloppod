@@ -73,13 +73,17 @@ async fn session(db: &PgPool, phase: &str) -> Uuid {
 }
 
 async fn new_run(db: &PgPool, graph: Uuid, stopped: bool) -> Run {
+    new_run_on(db, graph, stopped, Uuid::now_v7()).await
+}
+
+async fn new_run_on(db: &PgPool, graph: Uuid, stopped: bool, account: Uuid) -> Run {
     let run: Run = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into autopilot_runs (id, graph_id, owner, account, ends_at, stopped_at) \
          values ($1, $2, 'dev', $3, $4, $5) returning {RUN_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(graph)
-    .bind(Uuid::now_v7())
+    .bind(account)
     .bind(Utc::now() + Duration::hours(5))
     .bind(stopped.then(Utc::now))
     .fetch_one(db)
@@ -152,8 +156,9 @@ async fn a_run_wakes_what_earlier_runs_left_held_first(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     let other = work::create_graph(&db, "dev", "other").await.unwrap().id;
     item(&db, graph, "ready", true).await;
-    let earlier = new_run(&db, graph, true).await;
-    let elsewhere = new_run(&db, other, true).await;
+    let account = Uuid::now_v7();
+    let earlier = new_run_on(&db, graph, true, account).await;
+    let elsewhere = new_run_on(&db, other, true, account).await;
     let held = session(&db, "parked").await;
     let theirs = session(&db, "parked").await;
     adopt(&db, "dev", held, &start(&earlier), None)
@@ -163,9 +168,11 @@ async fn a_run_wakes_what_earlier_runs_left_held_first(db: PgPool) {
         .await
         .unwrap();
 
-    let run = new_run(&db, graph, false).await;
+    let run = new_run_on(&db, graph, false, account).await;
     // Only the graph's own, and only while held: once the run has taken it over, it's the run's.
-    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Wake(id) if id == held));
+    assert!(
+        matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == held)
+    );
     hold(&db, run.id, held, None, true).await.unwrap();
     assert!(!super::held(&db, held).await.unwrap());
     assert!(started_item(pick(&db, &run).await.unwrap()).is_some());
@@ -366,4 +373,114 @@ fn the_first_message_says_nobody_is_there() {
     assert!(text.contains("- issue bo0tzz/sloppod#1 (completes)"));
     assert!(text.contains("nobody is there to answer"));
     assert!(text.contains("unless it touches `docs/adr/`"));
+}
+
+async fn account(db: &PgPool, kind: &str, name: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into credentials (id, owner, kind, name, secret) values ($1, 'dev', $2, $3, '')",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(name)
+    .execute(db)
+    .await
+    .unwrap();
+    id
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_takes_over_only_what_it_can_move_onto_its_account(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let work = account(&db, "claude", "Work").await;
+    let personal = account(&db, "claude", "Personal").await;
+    let endpoint = account(&db, "endpoint", "Local").await;
+    let on_endpoint = session(&db, "parked").await;
+    let on_work = session(&db, "parked").await;
+    adopt(
+        &db,
+        "dev",
+        on_endpoint,
+        &start(&new_run_on(&db, graph, true, endpoint).await),
+        None,
+    )
+    .await
+    .unwrap();
+    adopt(
+        &db,
+        "dev",
+        on_work,
+        &start(&new_run_on(&db, graph, true, work).await),
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("insert into session_grants (id, session_id, capability, params) values ($1, $2, 'model', $3)")
+        .bind(Uuid::now_v7())
+        .bind(on_work)
+        .bind(json!({"credentials": [work.to_string()]}))
+        .execute(&db)
+        .await
+        .unwrap();
+
+    // On another Claude account, the one held from a Claude account, not the one on an endpoint.
+    let run = new_run_on(&db, graph, false, personal).await;
+    let Pick::Wake { session, account } = pick(&db, &run).await.unwrap() else {
+        panic!("nothing to wake");
+    };
+    assert_eq!((session, account), (on_work, work));
+    hand_over(&db, on_work, personal).await.unwrap();
+    let grants = db::get_session(&db, on_work)
+        .await
+        .unwrap()
+        .unwrap()
+        .grants();
+    let model = grants.iter().find(|g| g.capability == "model").unwrap();
+    assert_eq!(model.params["credentials"], json!([personal.to_string()]));
+
+    // A wake that failed leaves it held as it was, to be picked again.
+    let before = hold(&db, run.id, on_work, None, true).await.unwrap();
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
+    unhold(&db, run.id, on_work, before).await.unwrap();
+    assert!(held(&db, on_work).await.unwrap());
+    assert!(run_sessions(&db, run.id).await.unwrap().is_empty());
+    assert!(
+        matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == on_work)
+    );
+    // But not if something took it meanwhile.
+    hold(&db, run.id, on_work, None, true).await.unwrap();
+    release_held(&db, on_work).await.unwrap();
+    sqlx::query("update sessions set autopilot_run = null where id = $1")
+        .bind(on_work)
+        .execute(&db)
+        .await
+        .unwrap();
+    unhold(&db, run.id, on_work, before).await.unwrap();
+    assert!(!held(&db, on_work).await.unwrap());
+
+    // On the endpoint again, the one held from it.
+    sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let again = new_run_on(&db, graph, false, endpoint).await;
+    assert!(
+        matches!(pick(&db, &again).await.unwrap(), Pick::Wake { session, .. } if session == on_endpoint)
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_stops_going_once_stopped_or_past_its_end(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    assert!(still_going(&db, run.id).await.unwrap());
+    sqlx::query("update autopilot_runs set ends_at = now() - interval '1 second' where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!still_going(&db, run.id).await.unwrap());
+    let stopped = new_run(&db, graph, true).await;
+    assert!(!still_going(&db, stopped.id).await.unwrap());
 }

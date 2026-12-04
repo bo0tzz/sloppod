@@ -316,7 +316,9 @@ async fn touched(
         return Err(Error::new("the proposal doesn't say what it changes"));
     };
     let diff = app.diff_to(repo, base, head_sha).await.map_err(err)?;
-    Ok(Some(crate::rebases::paths(&diff)))
+    crate::rebases::paths(&diff)
+        .map(Some)
+        .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
 }
 
 pub(super) fn stack_layers(payload: &Value) -> &[Value] {
