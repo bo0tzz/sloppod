@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::db::SessionRow;
 use crate::limits;
 use crate::link::{AgentConn, RpcError, from_agent};
-use crate::session::{Hub, TurnEnd, UiEvent};
+use crate::session::{Hub, TurnEnd, UiEvent, WakeFor};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
 
@@ -750,7 +750,7 @@ async fn a_seen_highlight_wakes_no_parked_session_not_even_after_a_restart() {
     hub.set_now(START.parse().unwrap());
     let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = woken.clone();
-    hub.set_waker(Arc::new(move |id| {
+    hub.set_waker(Arc::new(move |id, _| {
         seen.lock().unwrap().push(id);
         Box::pin(async { Ok(()) })
     }));
@@ -1752,7 +1752,7 @@ async fn a_message_queued_while_parking_wakes_the_session() {
     let woken = Arc::new(std::sync::Mutex::new(0));
     {
         let (hub, woken) = (Arc::downgrade(&h.hub), woken.clone());
-        h.hub.set_waker(Arc::new(move |id| {
+        h.hub.set_waker(Arc::new(move |id, _| {
             let (hub, woken) = (hub.clone(), woken.clone());
             Box::pin(async move {
                 let hub = hub.upgrade().expect("hub");
@@ -2384,7 +2384,7 @@ async fn what_a_parked_session_is_told_goes_in_its_transcript_and_not_its_queue(
     // Waking the session would be recorded here; nothing about its workspace should ask for it.
     let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = woken.clone();
-    h.hub.set_waker(Arc::new(move |id| {
+    h.hub.set_waker(Arc::new(move |id, _| {
         seen.lock().unwrap().push(id);
         Box::pin(async { Ok(()) })
     }));
@@ -3524,7 +3524,7 @@ async fn a_message_to_a_limited_session_without_its_agent_waits_and_steering_it_
     let woken = Arc::new(std::sync::Mutex::new(0));
     {
         let woken = woken.clone();
-        h.hub.set_waker(Arc::new(move |_| {
+        h.hub.set_waker(Arc::new(move |_, _| {
             let woken = woken.clone();
             Box::pin(async move {
                 *woken.lock().unwrap() += 1;
@@ -3923,7 +3923,7 @@ async fn commands_ended_by_a_park_are_recorded_not_queued_so_the_next_start_leav
     let hub = Arc::new(Hub::new(h.store.clone()));
     {
         let woken = woken.clone();
-        hub.set_waker(Arc::new(move |_| {
+        hub.set_waker(Arc::new(move |_, _| {
             let woken = woken.clone();
             Box::pin(async move {
                 *woken.lock().unwrap() += 1;
@@ -4138,4 +4138,79 @@ async fn a_move_whose_change_fails_is_put_back_idle_or_parked() {
     assert!(fail_change(&h, reverted.clone()).await.is_err());
     assert_eq!(reverted.load(Ordering::SeqCst), 1);
     assert_eq!(h.phase().await, "parked");
+}
+
+/// What a hub's waker was asked to wake, and for what.
+fn wakes(hub: &Hub) -> mpsc::UnboundedReceiver<(Uuid, WakeFor)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    hub.set_waker(Arc::new(move |id, why| {
+        let _ = tx.send((id, why));
+        Box::pin(async { Ok(()) })
+    }));
+    rx
+}
+
+#[tokio::test]
+async fn news_to_act_on_wakes_a_parked_session_and_news_for_information_does_not() {
+    let mut h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    let mut woken = wakes(&h.hub);
+
+    // Information only waits, riding along, for whatever next reaches the agent (#539); it wakes nothing.
+    h.hub
+        .notify_info(h.id, "sloppod: o/r#7 was merged.".into())
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), woken.recv())
+            .await
+            .is_err()
+    );
+
+    // News to act on is queued behind it and wakes the session, as news.
+    h.hub
+        .notify(h.id, "sloppod: o/r#8's checks failed.".into())
+        .await;
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
+    assert_eq!(
+        kept_texts(&h).await,
+        [
+            "sloppod: o/r#7 was merged.",
+            "sloppod: o/r#8's checks failed."
+        ]
+    );
+
+    // Once its agent is up, both go as one turn, the note leading.
+    h.store.set_phase(h.id, Phase::Idle).await.unwrap();
+    h.agent_ready().await;
+    let request = h.next().await;
+    let text = prompt_text(&request);
+    assert_eq!(
+        text[text.len() - 2..],
+        [
+            "sloppod: o/r#7 was merged.",
+            "sloppod: o/r#8's checks failed."
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
+    let h = Harness::starting().await;
+    h.store.set_phase(h.id, Phase::Parked).await.unwrap();
+    h.hub.notify_info(h.id, "sloppod: merged.".into()).await;
+    let hub = Arc::new(Hub::new(h.store.clone()));
+    let mut woken = wakes(&hub);
+    hub.restore_queues().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), woken.recv())
+            .await
+            .is_err(),
+        "only information: nothing to wake it for"
+    );
+
+    h.hub.notify(h.id, "sloppod: it conflicts.".into()).await;
+    let hub = Arc::new(Hub::new(h.store.clone()));
+    let mut woken = wakes(&hub);
+    hub.restore_queues().await.unwrap();
+    assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
 }

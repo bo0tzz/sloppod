@@ -319,7 +319,7 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
     };
     state
         .hub
-        .notify(
+        .notify_info(
             proposal.session_id,
             format!(
                 "sloppod: your proposal {} ({}) moved: {}.{next}",
@@ -862,9 +862,12 @@ async fn carry_out(
                     .notify_summarised(to, text.to_owned(), summary)
                     .await;
                 if let Ok(Some(recipient)) = db::get_session(&state.db, to).await
-                    && let Err(e) =
-                        lifecycle::wake(state, &recipient, "a notice from a proposal it's told of")
-                            .await
+                    && let Err(e) = lifecycle::wake_for_news(
+                        state,
+                        &recipient,
+                        "a notice from a proposal it's told of",
+                    )
+                    .await
                 {
                     tracing::warn!(session = %to, error = %e, "waking a session for a notice");
                 }
@@ -885,13 +888,13 @@ async fn carry_out(
         (None, Some(error)) => format!("approved, but carrying it out failed: {error}"),
         (None, None) => "approved.".to_owned(),
     };
-    state
-        .hub
-        .notify(
-            session_id,
-            format!("sloppod: your proposal ({summary}) was {outcome}"),
-        )
-        .await;
+    let text = format!("sloppod: your proposal ({summary}) was {outcome}");
+    // Carried out, there's nothing for it to do; failing, there may be (#539).
+    if proposal.error.is_some() {
+        state.hub.notify(session_id, text).await;
+    } else {
+        state.hub.notify_info(session_id, text).await;
+    }
     watch_stack(state, &finished);
     Ok(())
 }

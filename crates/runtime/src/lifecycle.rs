@@ -11,7 +11,7 @@ use crate::memini::MeminiAdmin;
 use crate::placement::{TOKEN_DIR, WORKDIR};
 use crate::pods::SESSION_LABEL;
 use crate::policies::SESSION_KEY;
-use crate::session::ParkError;
+use crate::session::{ParkError, WakeFor};
 use uuid::Uuid;
 
 use crate::{AppState, db};
@@ -259,7 +259,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
     state.hub.broadcast_session(id).await;
     state
         .hub
-        .notify(id, format!("sloppod: {what} See them with `list_grants`."))
+        .notify_info(id, format!("sloppod: {what} See them with `list_grants`."))
         .await;
 }
 
@@ -805,6 +805,25 @@ pub async fn roll_images(state: &AppState) {
 /// left as they are, and a deleted one stays parked until it's restored. `why` is logged, so a wake can be traced to
 /// what asked for it.
 pub async fn wake(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
+    wake_as(state, session, why, false).await
+}
+
+/// Wakes a parked session like [`wake`], for news it has to act on (#539): once it has dealt with it and gone quiet,
+/// with nothing raised for the user, [`park_settled`] parks it again.
+pub async fn wake_for_news(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+) -> anyhow::Result<()> {
+    wake_as(state, session, why, true).await
+}
+
+async fn wake_as(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+    news: bool,
+) -> anyhow::Result<()> {
     state
         .hub
         .wake(session.id, || async {
@@ -816,9 +835,84 @@ pub async fn wake(state: &AppState, session: &db::SessionRow, why: &str) -> anyh
             if current.deleted_at.is_some() {
                 anyhow::bail!("the session is deleted; restore it from Settings first");
             }
+            db::set_woken_for_news(&state.db, session.id, news).await?;
             place(state, &current).await
         })
         .await
+}
+
+/// Wakes a parked session for what's queued for its agent, as the hub asks. For news, a deleted session stays as it
+/// is, and so does a sub-session whose tree runs as many as ADR 27 allows: the news waits for its next wake.
+pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Result<()> {
+    let Some(session) = db::get_session(&state.db, id).await? else {
+        return Ok(());
+    };
+    if why == WakeFor::Message {
+        return wake(state, &session, "a message is queued for it").await;
+    }
+    if session.phase() != sloppod_protocol::api::Phase::Parked || session.deleted_at.is_some() {
+        return Ok(());
+    }
+    if session.parent_id.is_none() {
+        return wake_for_news(state, &session, "news it has to act on").await;
+    }
+    let woke = within_tree_limit(&state.db, id, || {
+        wake_for_news(state, &session, "news it has to act on")
+    })
+    .await?;
+    if !woke {
+        tracing::info!(session = %id, "not waking a sub-session for news: its tree runs as many as it may");
+    }
+    Ok(())
+}
+
+/// Runs `wake` for sub-session `id` if its tree runs fewer than ADR 27 allows, and says whether it did. Under the lock
+/// that spawning and messaging sub-sessions take, so two wakes can't both take the tree's last place.
+async fn within_tree_limit<F, Fut>(db: &sqlx::PgPool, id: Uuid, wake: F) -> anyhow::Result<bool>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let _spawning = crate::subsessions::SPAWNING.lock().await;
+    if db::running_in_tree(db, id).await? >= crate::subsessions::MAX_RUNNING {
+        return Ok(false);
+    }
+    wake().await?;
+    Ok(true)
+}
+
+/// The user wrote to the session: it's theirs again, not one woken for news (#539) to park once it's dealt with it.
+pub async fn user_spoke(state: &AppState, id: Uuid) {
+    if let Err(e) = db::set_woken_for_news(&state.db, id, false).await {
+        tracing::warn!(session = %id, error = %e, "noting the user wrote to a session");
+    }
+}
+
+/// How long a session woken for news (#539) has to have been quiet before it's parked again.
+const SETTLED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Parks again the work sessions woken for news (#539) that have dealt with it: quiet for [`SETTLED_AFTER`], with
+/// nothing waiting on the user. One that raised something for the user stays up until that's dealt with too.
+pub async fn park_settled(state: &AppState) {
+    let settled = match db::settled_after_news(&state.db, chrono::Utc::now() - SETTLED_AFTER).await
+    {
+        Ok(settled) => settled,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing sessions woken for news");
+            return;
+        }
+    };
+    for session in settled {
+        match park_quiet(state, &session).await {
+            Ok(true) => {
+                tracing::info!(session = %session.id, "parked a session that dealt with its news")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::info!(session = %session.id, error = %e, "not parking a session that dealt with its news now")
+            }
+        }
+    }
 }
 
 /// Stops a session and deletes its pod, volume, egress policy and keys.
@@ -1466,5 +1560,68 @@ mod tests {
         assert_eq!(spec(&[]), (vec![], vec![]));
         // The listeners' certificate still covers every policy's hosts.
         assert_eq!(policies.hosts().len(), 4);
+    }
+
+    /// Two news wakes for a tree with one place left (ADR 27) take turns, so only one of them wakes its child (#539).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn news_wakes_take_a_trees_last_place_one_at_a_time(db: sqlx::PgPool) {
+        use sloppod_protocol::api::Phase;
+        let session = |phase: Phase| {
+            let db = db.clone();
+            async move {
+                let id = uuid::Uuid::now_v7();
+                crate::db::insert_session(
+                    &db,
+                    crate::db::NewSessionRow {
+                        id,
+                        owner: "dev",
+                        title: "test",
+                        custom_title: false,
+                        pending_prompt: "",
+                        agent: "claude-code",
+                        kind: sloppod_protocol::api::SessionKind::Work,
+                        review: sloppod_protocol::api::ReviewPolicy::Off,
+                        model: None,
+                        repo: None,
+                        grants: &[],
+                    },
+                )
+                .await
+                .unwrap();
+                crate::db::set_phase(&db, id, phase).await.unwrap();
+                id
+            }
+        };
+        let root = session(Phase::Idle).await;
+        for _ in 0..crate::subsessions::MAX_RUNNING - 1 {
+            let child = session(Phase::Idle).await;
+            crate::db::set_parent(&db, child, root).await.unwrap();
+        }
+        let mut parked = Vec::new();
+        for _ in 0..2 {
+            let child = session(Phase::Parked).await;
+            crate::db::set_parent(&db, child, root).await.unwrap();
+            parked.push(child);
+        }
+
+        // Each wake looks first and only then starts its child, a moment later, as placing one does.
+        let wake = |id: uuid::Uuid| {
+            let db = db.clone();
+            async move {
+                super::within_tree_limit(&db, id, || async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    crate::db::set_phase(&db, id, Phase::Starting).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let (a, b) = tokio::join!(wake(parked[0]), wake(parked[1]));
+        assert!(a ^ b, "exactly one of them woke its child: {a}, {b}");
+        assert_eq!(
+            crate::db::running_in_tree(&db, root).await.unwrap(),
+            crate::subsessions::MAX_RUNNING
+        );
     }
 }

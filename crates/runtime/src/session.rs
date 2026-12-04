@@ -44,8 +44,9 @@ pub(crate) struct Queued {
     pub(crate) blocks: Vec<Value>,
     pub(crate) notice: bool,
     /// A note that rides along with the next turn instead of asking for one: the agent hearing which of its
-    /// highlights the user has seen (#462). It waits with the rest of the queue and survives a restart with it, but
-    /// it starts no turn and wakes no session by itself.
+    /// highlights the user has seen (#462), or news that's information only while its agent isn't up (#539). It
+    /// waits with the rest of the queue and survives a restart with it, but it starts no turn and wakes no session by
+    /// itself.
     pub(crate) ride_along: bool,
     pub(crate) reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
     /// Where it joined the queue, counted per session; kept while it's held, so one that goes back after a failed
@@ -206,7 +207,8 @@ enum Take {
 
 /// How a notice gets to the agent.
 enum Delivery {
-    Queued,
+    /// Queued for the agent to be up; whether to wake the session for it.
+    Queued(bool),
     Turn(Option<Arc<AgentConn>>, Queued, Option<Uuid>),
     Steer(Option<Uuid>),
 }
@@ -416,9 +418,20 @@ pub enum ParkError {
     Failed(#[from] anyhow::Error),
 }
 
-/// Brings a parked session back; the runtime's is `lifecycle::wake`, which leaves other sessions alone.
-pub type Waker =
-    Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+/// What a parked session is woken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeFor {
+    /// A message queued for it, which runs once its agent is up.
+    Message,
+    /// News it has to act on (#539): it parks again once it has dealt with it, if it raised nothing for the user.
+    News,
+}
+
+/// Brings a parked session back; the runtime's is `lifecycle::wake`, or `lifecycle::wake_for_news` for news, which
+/// leave other sessions alone.
+pub type Waker = Arc<
+    dyn Fn(Uuid, WakeFor) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync,
+>;
 
 /// Called when a turn the hub sent ends well, e.g. to check what it ended on (ADR 26).
 pub type TurnEnded = Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -564,8 +577,8 @@ impl Hub {
             .collect()
     }
 
-    /// Takes the queue's riding notes — the highlights the user has seen (#462) — for the prompt about to be sent:
-    /// they're told once, and what is being sent is where they go. Nothing if there are none.
+    /// Takes the queue's riding notes (#462, #539) for the prompt about to be sent: they're told once, and what is
+    /// being sent is where they go. Nothing if there are none.
     async fn take_riding_notes(&self, id: Uuid) -> Vec<Value> {
         let live = self.live(id);
         let mut state = live.state.lock().await;
@@ -632,7 +645,7 @@ impl Hub {
     async fn wake_for_message(&self, id: Uuid) -> Result<(), RpcError> {
         let waker = self.waker.lock().unwrap().clone();
         match waker {
-            Some(waker) => waker(id).await.map_err(|e| {
+            Some(waker) => waker(id, WakeFor::Message).await.map_err(|e| {
                 RpcError::new(
                     -32603,
                     format!("couldn't wake the session: {e}; the message stays queued"),
@@ -640,6 +653,18 @@ impl Hub {
             }),
             None => Ok(()),
         }
+    }
+
+    /// Wakes the session, in the background, if it's parked, for news queued for it (#539).
+    fn wake_for_news(&self, id: Uuid) {
+        let Some(waker) = self.waker.lock().unwrap().clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(e) = waker(id, WakeFor::News).await {
+                tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued");
+            }
+        });
     }
 
     pub fn live(&self, id: Uuid) -> Arc<Live> {
@@ -1481,6 +1506,7 @@ impl Hub {
             // Read before the queue is put back, which takes both.
             let asks = asks_for_agent(&restored);
             let on_its_way = !held.is_empty();
+            let messages = restored.iter().any(|q| !q.notice && !q.ride_along);
             {
                 let live = self.live(id);
                 let mut state = live.state.lock().await;
@@ -1498,9 +1524,14 @@ impl Hub {
             if self.limited_until(id).await.is_some() {
                 continue;
             }
-            // Notes about seen highlights wait for the session's next turn rather than waking it (#462); what was on
-            // its way to the agent does wake it, since the agent has to say whether it ever got it.
+            // Notes riding along, about seen highlights (#462) or news that's information only (#539), wait for the
+            // session's next turn rather than waking it; what was on its way to the agent does wake it, since the
+            // agent has to say whether it ever got it. Woken for nothing but news, it's woken as for news.
             if !asks && !on_its_way {
+                continue;
+            }
+            if !messages && !on_its_way {
+                self.wake_for_news(id);
                 continue;
             }
             if let Err(e) = self.wake_for_message(id).await {
@@ -2327,30 +2358,54 @@ impl Hub {
         self.notify_or_record(id, "Commands ended", what).await;
     }
 
-    /// Tells the agent something: a new turn when it's idle, steered into the running one, or queued until it's
-    /// up. Kept in the stored queue until it reaches the agent, so a restart doesn't lose it (#237); says whether
-    /// it was kept.
+    /// Tells the agent news it has to act on: a new turn when it's idle, steered into the running one, or queued until
+    /// it's up, waking it if it's parked (#539). Kept in the stored queue until it reaches the agent, so a restart
+    /// doesn't lose it (#237); says whether it was kept.
     pub async fn notify(self: &Arc<Self>, id: Uuid, text: String) -> bool {
-        self.notify_summarised(id, text, None).await
+        self.tell(id, text, None, true).await
     }
 
-    /// A notice the UI shows folded as `summary`, e.g. a message from another session; the agent gets all of it.
+    /// Tells the agent news that's information only, which nothing has to be done about: like [`Hub::notify`] while
+    /// the agent is up, but a session that isn't, e.g. a parked one, isn't woken for it (#539). It waits for whatever
+    /// next reaches the agent, and rides along with that (#462).
+    pub async fn notify_info(self: &Arc<Self>, id: Uuid, text: String) -> bool {
+        self.tell(id, text, None, false).await
+    }
+
+    /// A notice the UI shows folded as `summary`, e.g. a message from another session; the agent gets all of it. It
+    /// asks the agent to act, as [`Hub::notify`]'s do.
     pub async fn notify_summarised(
         self: &Arc<Self>,
         id: Uuid,
         text: String,
         summary: Option<String>,
     ) -> bool {
-        let notice = notice_queued(&text);
+        self.tell(id, text, summary, true).await
+    }
+
+    async fn tell(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        summary: Option<String>,
+        act: bool,
+    ) -> bool {
+        let mut notice = notice_queued(&text);
         let blocks = notice.blocks.clone();
         let (delivery, kept) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             let up = state.agent.is_some() && state.agent_session_id.is_some();
             if !up || (state.limited_until.is_some() && !state.turn_running) {
+                // One waiting for its usage limit is woken when that ends.
+                let wake = act && !up && state.limited_until.is_none();
+                if !act {
+                    notice.notice = false;
+                    notice.ride_along = true;
+                }
                 state.enqueue(notice);
                 let kept = self.save_queue(id, &state).await;
-                (Delivery::Queued, kept)
+                (Delivery::Queued(wake), kept)
             } else if state.turn_running {
                 let (held, kept) = self
                     .hold_kept(id, &mut state, std::slice::from_ref(&notice))
@@ -2366,7 +2421,9 @@ impl Hub {
         };
         self.record_notice(id, &blocks[0], summary.as_deref()).await;
         match delivery {
-            Delivery::Queued => {}
+            Delivery::Queued(false) => {}
+            // In the background, so whoever tells it doesn't wait for its pod. A no-op unless it's parked.
+            Delivery::Queued(true) => self.wake_for_news(id),
             Delivery::Turn(agent, notice, held) => {
                 if let Some(agent) = agent {
                     tokio::spawn(self.clone().run_queued(id, agent, None, vec![notice], held));

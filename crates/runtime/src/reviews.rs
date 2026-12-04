@@ -394,7 +394,7 @@ async fn give_up(
     };
     state
         .hub
-        .notify(
+        .notify_info(
             row.session_id,
             format!(
                 "sloppod: the review of your proposal ({about}) didn't finish: round {round} got no verdict. {went}"
@@ -910,7 +910,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
             findings_text(&findings)
         )
     };
-    state.hub.notify(proposal.session_id, notice).await;
+    state.hub.notify_info(proposal.session_id, notice).await;
     if kind.reviewed_again() {
         keep(state, session);
     } else {
