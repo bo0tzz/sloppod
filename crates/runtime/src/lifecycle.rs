@@ -256,11 +256,53 @@ pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
 pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
     reapply_egress(state, id);
     crate::mcp::tools_changed(state, id).await;
+    // Before the notice, so a quiet agent hears it once it's back with its new servers.
+    restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;
     state
         .hub
         .notify_info(id, format!("sloppod: {what} See them with `list_grants`."))
         .await;
+}
+
+/// Restarts a session's agent in its pod if it's out of date (`AgentConn::restart_due`): its grants now serve it
+/// other MCP servers, which an agent only takes up when its session starts, or endpoints it started without answer
+/// now (#323). Only while it's quiet; a busy one is restarted when its turn ends, or by [`restart_out_of_date`].
+pub async fn restart_if_due(state: &AppState, id: Uuid) {
+    match db::get_session(&state.db, id).await {
+        Ok(Some(session)) => restart_if_out_of_date(state, &session).await,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(session = %id, error = %e, "reading a session to see whether its agent is out of date")
+        }
+    }
+}
+
+async fn restart_if_out_of_date(state: &AppState, session: &db::SessionRow) {
+    let id = session.id;
+    let Some(agent) = state.hub.agent(id).await else {
+        return;
+    };
+    if !agent.restart_due(&crate::definitions::server_names(&session.context().grants)) {
+        return;
+    }
+    match state.hub.restart_agent(id).await {
+        Ok(true) => tracing::info!(session = %id, "restarting the agent for its MCP servers"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(session = %id, error = %e, "restarting the agent"),
+    }
+}
+
+/// Restarts the out-of-date agents that were busy when they became so, once they're quiet.
+pub async fn restart_out_of_date(state: &AppState) {
+    match db::active_sessions(&state.db).await {
+        Ok(sessions) => {
+            for session in sessions {
+                restart_if_out_of_date(state, &session).await;
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "listing sessions to restart out-of-date agents"),
+    }
 }
 
 /// Applies an acting session's egress again after its grants changed, retrying until it lands: a revoked `packages`
