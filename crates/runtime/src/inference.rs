@@ -471,6 +471,22 @@ fn sub_session_turn_end_prompt(task: &str, message: &str, in_flight: &InFlight) 
     )
 }
 
+/// The turn-end judge as it's asked, for telemetry to name its version (#564): its model, and its prompts with
+/// nothing in flight and with one of each thing that can be, for stand-in values.
+pub(crate) fn judge_texts() -> Vec<String> {
+    let in_flight = InFlight {
+        children: vec![("title".into(), true, "doing".into())],
+        proposals: vec![("proposal".into(), true), ("proposal".into(), false)],
+        questions: 1,
+    };
+    let mut texts = vec![MODEL.to_owned()];
+    for in_flight in [InFlight::default(), in_flight] {
+        texts.push(turn_end_prompt("message", &in_flight));
+        texts.push(sub_session_turn_end_prompt("task", "message", &in_flight));
+    }
+    texts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

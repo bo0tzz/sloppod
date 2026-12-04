@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db;
 use crate::telemetry::Signal;
+use crate::texts::{Text, Texts};
 
 /// The session attributes that have few values, which the count carries too. The session's id, parent and work items
 /// stay in the log event.
@@ -41,6 +42,8 @@ pub struct Event {
     details: Vec<KeyValue>,
     /// How long what it ends took, recorded in `sloppod.event.duration` too.
     seconds: Option<f64>,
+    /// The text whose version it says something about, named on it as a label.
+    text: Option<Text>,
 }
 
 impl Event {
@@ -50,6 +53,7 @@ impl Event {
             labels: Vec::new(),
             details: Vec::new(),
             seconds: None,
+            text: None,
         }
     }
 
@@ -60,6 +64,11 @@ impl Event {
 
     fn detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
         self.details.push(KeyValue::new(key, value));
+        self
+    }
+
+    fn about(mut self, text: Text) -> Self {
+        self.text = Some(text);
         self
     }
 
@@ -78,6 +87,7 @@ pub fn judged(ok: Option<bool>, nudged: bool, sub_session_task: bool) -> Event {
         None => "failed",
     };
     Event::new("sloppod.turn_end.judged")
+        .about(Text::Judge)
         .label("sloppod.judgement.verdict", verdict)
         .label("sloppod.judgement.nudged", nudged)
         .detail("sloppod.judgement.sub_session_task", sub_session_task)
@@ -85,14 +95,16 @@ pub fn judged(ok: Option<bool>, nudged: bool, sub_session_task: bool) -> Event {
 
 /// How the agent answered a turn-end notice: whether the turn that answered it left commands running.
 pub fn answered(started: bool) -> Event {
-    Event::new("sloppod.turn_end.answered").label(
-        "sloppod.judgement.answer",
-        if started {
-            "started"
-        } else {
-            "nothing_started"
-        },
-    )
+    Event::new("sloppod.turn_end.answered")
+        .about(Text::Judge)
+        .label(
+            "sloppod.judgement.answer",
+            if started {
+                "started"
+            } else {
+                "nothing_started"
+            },
+        )
 }
 
 /// A proposal made, and whether it goes to review first.
@@ -118,6 +130,7 @@ pub fn proposal_reviewed(
             .count() as i64
     };
     Event::new("sloppod.proposal.reviewed")
+        .about(Text::Review)
         .label("sloppod.proposal.kind", kind.to_owned())
         .label("sloppod.review.verdict", verdict.to_owned())
         .label("sloppod.review.round", i64::from(round))
@@ -194,6 +207,7 @@ pub fn sub_session_reported(
     took: chrono::Duration,
 ) -> Event {
     Event::new("sloppod.sub_session.reported")
+        .about(Text::Review)
         .label("sloppod.review.verdict", verdict.to_owned())
         .label("sloppod.report.has_commits", has_commits)
         .detail("sloppod.review.rounds", rounds as i64)
@@ -240,6 +254,7 @@ pub struct Events(Option<Arc<Sink>>);
 
 struct Sink {
     db: PgPool,
+    texts: Arc<Texts>,
     logger: Option<SdkLogger>,
     count: Option<Counter<u64>>,
     duration: Option<Histogram<f64>>,
@@ -249,17 +264,28 @@ struct Sink {
 
 impl Events {
     /// Events to the deployment's logs, and counts on `meters`, the runtime's meter provider.
-    pub fn new(db: PgPool, config: &Config, meters: Option<SdkMeterProvider>) -> Self {
-        Self::with(db, logger_provider(config), meters)
+    pub fn new(
+        db: PgPool,
+        texts: Arc<Texts>,
+        config: &Config,
+        meters: Option<SdkMeterProvider>,
+    ) -> Self {
+        Self::with(db, texts, logger_provider(config), meters)
     }
 
-    fn with(db: PgPool, logs: Option<SdkLoggerProvider>, meters: Option<SdkMeterProvider>) -> Self {
+    fn with(
+        db: PgPool,
+        texts: Arc<Texts>,
+        logs: Option<SdkLoggerProvider>,
+        meters: Option<SdkMeterProvider>,
+    ) -> Self {
         if logs.is_none() && meters.is_none() {
             return Self(None);
         }
         let meter = meters.as_ref().map(|provider| provider.meter("sloppod"));
         Self(Some(Arc::new(Sink {
             db,
+            texts,
             logger: logs.as_ref().map(|provider| provider.logger("sloppod")),
             count: meter.as_ref().map(|meter| {
                 meter
@@ -298,7 +324,12 @@ impl Events {
 }
 
 impl Sink {
-    async fn record(&self, session: Uuid, event: Event) {
+    async fn record(&self, session: Uuid, mut event: Event) {
+        if let Some(text) = event.text {
+            event
+                .labels
+                .push(KeyValue::new(text.key(), self.texts.of(text).to_owned()));
+        }
         let attributes = match db::get_session(&self.db, session).await {
             Ok(Some(row)) => {
                 let work_items: Vec<Uuid> = crate::work::agent::linked(&self.db, &row.context())
@@ -306,7 +337,7 @@ impl Sink {
                     .into_iter()
                     .map(|(id, ..)| id)
                     .collect();
-                crate::telemetry::resource(&row, &work_items)
+                crate::telemetry::resource(&row, &work_items, &self.texts)
                     .into_iter()
                     .filter(|(key, _)| key.starts_with("sloppod."))
                     .collect()
@@ -504,7 +535,16 @@ mod tests {
         let meter_provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(metrics.clone()).build())
             .build();
-        let events = Events::with(db, Some(logger_provider), Some(meter_provider.clone()));
+        let texts = Arc::new(Texts {
+            judge: "1a1a".into(),
+            ..Texts::default()
+        });
+        let events = Events::with(
+            db,
+            texts,
+            Some(logger_provider),
+            Some(meter_provider.clone()),
+        );
 
         events
             .record(session, judged(Some(false), true, false))
@@ -540,6 +580,8 @@ mod tests {
         let (_, judgement) = &exported[0];
         assert_eq!(judgement["sloppod.judgement.verdict"], "nothing_running");
         assert_eq!(judgement["sloppod.judgement.nudged"], "true");
+        assert_eq!(judgement["sloppod.prompt.judge"], "1a1a");
+        assert!(!exported[1].1.contains_key("sloppod.prompt.judge"));
         let (_, decision) = &exported[1];
         assert_eq!(decision["sloppod.proposal.id"], proposal.to_string());
         assert_eq!(decision["sloppod.proposal.decision"], "approved");
@@ -558,5 +600,11 @@ mod tests {
         assert_eq!(decided.0["sloppod.proposal.kind"], "github.pr.create");
         assert!(!decided.0.contains_key("sloppod.session.id"));
         assert!(!decided.0.contains_key("sloppod.work_items"));
+        // A judgement is counted by the judge's version, so a change to its prompt can be compared.
+        let judged = counted
+            .iter()
+            .find(|(attributes, _)| attributes["event.name"] == "sloppod.turn_end.judged")
+            .expect("the judgement is counted");
+        assert_eq!(judged.0["sloppod.prompt.judge"], "1a1a");
     }
 }

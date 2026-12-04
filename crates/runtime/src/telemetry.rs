@@ -12,6 +12,7 @@ use sloppod_contracts::{SessionRole, TelemetryContext};
 use uuid::Uuid;
 
 use crate::config::Otlp;
+use crate::texts::Texts;
 use crate::{AppState, db};
 
 /// Where sessions send OTLP on the runtime's sessions port: `/otlp/v1/<signal>`, OTLP/HTTP's own paths.
@@ -60,6 +61,7 @@ pub fn context(
     otlp: &Otlp,
     session: &db::SessionRow,
     work_items: &[Uuid],
+    texts: &Texts,
     endpoints: &str,
 ) -> Option<TelemetryContext> {
     let endpoint = |signal: Signal| {
@@ -71,15 +73,20 @@ pub fn context(
         metrics: endpoint(Signal::Metrics),
         logs: endpoint(Signal::Logs),
         traces: endpoint(Signal::Traces),
-        resource: resource(session, work_items),
+        resource: resource(session, work_items, texts),
     };
     (context.metrics.is_some() || context.logs.is_some() || context.traces.is_some())
         .then_some(context)
 }
 
 /// The attributes every signal from the session carries, so its tokens, time and tools can be summed by session,
-/// owner, kind, model or work item. The work items are those linked when the agent started.
-pub(crate) fn resource(session: &db::SessionRow, work_items: &[Uuid]) -> Vec<(String, String)> {
+/// owner, kind, model, work item, or the version of the session prompt and tools it was given (#564). The work items
+/// are those linked when the agent started.
+pub(crate) fn resource(
+    session: &db::SessionRow,
+    work_items: &[Uuid],
+    texts: &Texts,
+) -> Vec<(String, String)> {
     let kind = match session.role() {
         SessionRole::Work => "work",
         SessionRole::SubSession { .. } => "sub-session",
@@ -104,6 +111,7 @@ pub(crate) fn resource(session: &db::SessionRow, work_items: &[Uuid]) -> Vec<(St
         let ids: Vec<String> = work_items.iter().map(Uuid::to_string).collect();
         resource.push(("sloppod.work_items", ids.join("|")));
     }
+    resource.extend(texts.resource());
     resource
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
@@ -197,6 +205,7 @@ mod tests {
                 &Otlp::default(),
                 &session(None),
                 &[],
+                &Texts::default(),
                 "http://127.0.0.1:7071"
             )
             .is_none()
@@ -206,6 +215,7 @@ mod tests {
                 &otlp(None, Some(" "), None),
                 &session(None),
                 &[],
+                &Texts::default(),
                 "http://127.0.0.1:7071"
             )
             .is_none()
@@ -218,6 +228,7 @@ mod tests {
             &otlp(Some("http://vm:8428/opentelemetry/v1/metrics"), None, None),
             &session(None),
             &[],
+            &Texts::default(),
             "http://127.0.0.1:7071",
         )
         .unwrap();
@@ -234,10 +245,18 @@ mod tests {
         let parent = Uuid::now_v7();
         let items = [Uuid::now_v7(), Uuid::now_v7()];
         let session = session(Some(parent));
+        let texts = Texts {
+            session: "5e55".into(),
+            tools: "7001".into(),
+            judge: "j".into(),
+            review: "r".into(),
+            version: Some("0.1.2".into()),
+        };
         let context = context(
             &otlp(None, None, Some("http://vt/insert/opentelemetry/v1/traces")),
             &session,
             &items,
+            &texts,
             "http://127.0.0.1:7071",
         )
         .unwrap();
@@ -252,5 +271,10 @@ mod tests {
             resource["sloppod.work_items"],
             format!("{}|{}", items[0], items[1])
         );
+        // The texts the agent is given; the judge and the reviewer are named on the runtime's events instead.
+        assert_eq!(resource["sloppod.prompt.session"], "5e55");
+        assert_eq!(resource["sloppod.prompt.tools"], "7001");
+        assert_eq!(resource["sloppod.version"], "0.1.2");
+        assert!(!resource.contains_key("sloppod.prompt.judge"));
     }
 }

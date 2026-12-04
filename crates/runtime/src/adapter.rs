@@ -750,6 +750,45 @@ pub fn agent_state(response: &Value) -> Value {
     Value::Object(state)
 }
 
+/// The session prompt as agents are given it, for telemetry to name its version (#564): for each sample session, with
+/// its repository and without, with and without built-in subagents and memory, and with the work section it gets.
+pub(crate) fn prompt_texts() -> Vec<String> {
+    let mut texts = Vec::new();
+    for (_, session) in crate::texts::sample_sessions() {
+        let work = crate::work::agent::prompt_for(
+            &session,
+            vec![(
+                uuid::Uuid::nil(),
+                "item".into(),
+                "active".into(),
+                true,
+                "graph".into(),
+            )],
+        );
+        for repo in [Some(crate::texts::SAMPLE_REPO.to_owned()), None] {
+            let context = AgentContext {
+                session: session.clone(),
+                workdir: "/workspace".into(),
+                repo,
+                repo_dir: "/workspace/repo".into(),
+                repos_dir: "/workspace/repos".into(),
+                tools_url: String::new(),
+                endpoints: String::new(),
+                instructions: None,
+                model: None,
+                inference: None,
+                memory: None,
+                work: work.clone(),
+                telemetry: None,
+            };
+            for extras in [true, false] {
+                texts.push(session_prompt(&context, extras, extras));
+            }
+        }
+    }
+    texts
+}
+
 #[cfg(test)]
 mod tests {
     use sloppod_contracts::SessionContext;
