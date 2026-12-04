@@ -76,3 +76,17 @@ export function bytes(n: number): string {
   }
   return `${unit === 0 || value >= 100 ? Math.round(value) : value.toFixed(1)} ${sizes[unit]}`;
 }
+
+/** A count of tokens, short: `850`, `41k`, `412k`, `1M`, `1.2M`. */
+export function tokens(n: number): string {
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
+  const millions = n / 1_000_000;
+  return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`;
+}
+
+/**
+ * Past this many tokens of context, a session is costly to carry on in (every call re-reads it all), and the UI says
+ * so: in the session list, and as a hint to start a fresh session (#508, docs/practice.md's "Short sessions").
+ */
+export const CONTEXT_FULL = 200_000;

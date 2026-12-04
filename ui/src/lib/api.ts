@@ -27,6 +27,8 @@ export type Session = {
   unschedulable?: string;
   /** How much of its workspace volume is used, as its supervisor last said; kept while it's parked. */
   disk?: { used: number; size: number; seen_at: string };
+  /** How full its context is, in tokens, as its agent last said; kept while it's parked (#508). */
+  context?: { used: number; size: number };
   /** Whether the user keeps a stopped session's volume, otherwise removed a week after it stopped. */
   volume_kept?: boolean;
   /** From before repositories were tracked, so other sessions can't read its history until the user verifies it (#506). */

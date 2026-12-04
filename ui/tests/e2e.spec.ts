@@ -5887,6 +5887,26 @@ test("a session's disk use shows in the list, its header and Settings, and stays
   await expect(listed.getByTestId('storage-used')).toHaveText('700 MB');
 });
 
+test("a session's context use shows in its header, and past 200k in the list and as a hint to start afresh", async ({ page }) => {
+  const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await finishTurn(page);
+  const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  const header = page.getByTestId('session-screen').getByTestId('session-context');
+  await page.request.post('/_mock/update', { data: { sessionUpdate: 'usage_update', used: 41_000, size: 1_000_000 } });
+  await expect(header).toHaveText('41k / 1M');
+  await expect(row.getByTestId('session-context')).toHaveCount(0);
+  await expect(page.getByTestId('composer-hint')).toHaveCount(0);
+
+  await page.request.post('/_mock/update', { data: { sessionUpdate: 'usage_update', used: 412_000, size: 1_000_000 } });
+  await expect(header).toHaveText('412k / 1M');
+  await expect(row.getByTestId('session-context')).toHaveText('412k context');
+  await expect(page.getByTestId('composer-hint')).toContainText('Start a fresh session for the next task');
+
+  // Kept with the session, so it's there after a reload.
+  await page.reload();
+  await expect(header).toHaveText('412k / 1M');
+});
+
 test('Storage lists every volume: a session never measured, a reviewer, and one of no known session', async ({ page }) => {
   const [parked, reviewer] = await (await page.request.post('/_mock/unmeasured')).json();
   await page.goto('/settings');
