@@ -271,6 +271,7 @@ export const capabilityDescriptions: Record<string, string> = {
   packages: 'Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise and others).',
   codex: "Codex's API on chatgpt.com, with your ChatGPT login.",
   subsessions: 'Start sub-sessions of its own, each with its own pod and at most this session\'s grants.',
+  history: 'Search and read your other sessions\' histories, on the repositories this session holds. It can always read its own.',
 };
 
 export type CredentialKindSpec = {
@@ -422,6 +423,8 @@ export function grantLabel(grant: Grant): string {
       return 'package registries';
     case 'subsessions':
       return 'start sub-sessions';
+    case 'history':
+      return 'read other sessions\' histories';
     case 'repo':
       return param('access') === 'rw'
         ? `push to ${param('branch')} on ${param('repo')}`

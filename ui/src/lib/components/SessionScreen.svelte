@@ -694,6 +694,27 @@
     }
   }
 
+  async function verifyHistory() {
+    const confirmed = await modalManager.showDialog({
+      title: 'Let other sessions read this one?',
+      prompt:
+        'Your other sessions on the same repositories as this one will be able to search and read its history, ' +
+        'including anything pasted or read in it. It was started before its repositories were tracked, so sloppod ' +
+        'can\'t tell what it has seen; you are saying that is fine.',
+      confirmText: 'Let them read it',
+      icon: mdiShieldKeyOutline,
+    });
+    if (!confirmed) return;
+    try {
+      view.setSession(await api.verifyHistory(id));
+    } catch (error) {
+      toastManager.danger({
+        title: "Couldn't open the session's history",
+        description: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   async function deleteSession() {
     const confirmed = await modalManager.showDialog({
       title: 'Delete session?',
@@ -845,6 +866,12 @@
               icon: mdiShieldKeyOutline,
               $if: () => Boolean(session),
               onAction: () => (showGrants = true),
+            },
+            {
+              title: 'Let other sessions read this one',
+              icon: mdiShieldKeyOutline,
+              $if: () => session?.history_unverified === true,
+              onAction: verifyHistory,
             },
             {
               title: 'Add repository…',

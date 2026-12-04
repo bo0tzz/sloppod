@@ -52,6 +52,8 @@ pub enum Part {
     Work,
     /// Starting sub-sessions of its own (ADR 27, #495).
     Spawn,
+    /// Searching and reading the owner's other sessions' histories, on the repositories the session holds (#506).
+    History,
 }
 
 /// Whose models a model part reaches.
@@ -118,6 +120,15 @@ pub const BUILTINS: &[Builtin] = &[
         always_inherited: false,
         needs: None,
         parts: &[Part::Egress],
+    },
+    Builtin {
+        name: capability::HISTORY,
+        // Offered and on unless left out; a sub-session only gets it when its parent passes it on (#506).
+        grantable: true,
+        start: Start::Offered,
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::History],
     },
     Builtin {
         name: capability::CODEX,
@@ -274,10 +285,10 @@ mod tests {
         // Every top-level session can start sub-sessions; a sub-session only when its parent allows it (#495).
         assert!(has_part("subsessions", &Part::Spawn));
         assert!(!always_inherited("subsessions"));
-        assert_eq!(offered(|_| false), ["github", "packages"]);
+        assert_eq!(offered(|_| false), ["github", "packages", "history"]);
         assert_eq!(
             offered(|kind| kind == CHATGPT),
-            ["github", "packages", "codex"]
+            ["github", "packages", "history", "codex"]
         );
         assert!(builtin("packages").unwrap().grantable);
         assert!(!builtin("repo").unwrap().grantable && !builtin("memory").unwrap().grantable);

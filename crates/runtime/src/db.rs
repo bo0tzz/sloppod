@@ -60,6 +60,9 @@ pub struct SessionRow {
     pub disk_seen_at: Option<DateTime<Utc>>,
     /// Whether the user keeps a stopped session's volume rather than have it removed a while after it stopped.
     pub volume_kept: bool,
+    /// Whether it existed before its repositories were tracked and its owner hasn't verified its history, which is closed to
+    /// other sessions until they do (#506).
+    pub history_unverified: bool,
     /// The session whose workspace volume this session's started as a copy of (#478), until the copy has been taken
     /// over; null for a workspace of its own.
     pub workspace_copied_from: Option<Uuid>,
@@ -99,6 +102,7 @@ impl SessionRow {
             disk_size: None,
             disk_seen_at: None,
             volume_kept: false,
+            history_unverified: false,
             workspace_copied_from: None,
             workspace_copy_stage: None,
         }
@@ -190,6 +194,7 @@ impl SessionRow {
                 _ => None,
             },
             volume_kept: self.volume_kept,
+            history_unverified: self.history_unverified,
             read_seq: None,
         }
     }
@@ -216,7 +221,8 @@ const SESSION_COLUMNS: &str = "id, owner, title, phase, agent, kind, review, age
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
-     '[]'::jsonb) as grants";
+     '[]'::jsonb) as grants, \
+     exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified";
 
 pub struct NewSessionRow<'a> {
     pub id: Uuid,
@@ -338,6 +344,28 @@ pub async fn list_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Session
          order by active_at desc"
     )))
     .bind(owner)
+    .fetch_all(db)
+    .await
+}
+
+/// The owner's work sessions that are live: not deleted, and not below a deleted one (restoring a sub-session leaves its
+/// deleted parent deleted). `only` narrows it to one session. What a session may read of the others' histories starts
+/// from this list (`history::readable`).
+pub async fn live_work_sessions(
+    db: &PgPool,
+    owner: &str,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with recursive up as (select id as root, id, parent_id, deleted_at from sessions \
+           where owner = $1 and kind = 'work' \
+           union all select up.root, p.id, p.parent_id, p.deleted_at from sessions p join up on p.id = up.parent_id) \
+         select {SESSION_COLUMNS} from sessions where owner = $1 and kind = 'work' \
+         and ($2::uuid is null or id = $2) \
+         and id not in (select root from up where deleted_at is not null) order by active_at desc"
+    )))
+    .bind(owner)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -934,17 +962,36 @@ pub async fn append_event(
     id: Uuid,
     payload: &Value,
 ) -> sqlx::Result<(i64, DateTime<Utc>)> {
+    // The event and its search index are stored together, so a stop between them can't leave the event unindexed.
+    let mut tx = db.begin().await?;
     let (seq, at): (i64, DateTime<Utc>) = sqlx::query_as(
         "insert into session_events (session_id, payload) values ($1, $2) returning seq, created_at",
     )
     .bind(id)
     .bind(payload)
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query("update sessions set updated_at = now(), active_at = now() where id = $1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    crate::history::lock(&mut tx, id).await?;
+    // What's searched is derived from the log: an index that fails costs the event a place in search, not the event
+    // its place in the log. The failure is kept to be tried again (`history::reconcile`).
+    let mut indexing = sqlx::Acquire::begin(&mut *tx).await?;
+    match crate::history::index(&mut indexing, id, seq, payload).await {
+        Ok(()) => indexing.commit().await?,
+        Err(e) => {
+            tracing::warn!(session = %id, seq, error = %e, "indexing an event for search; it will be tried again");
+            indexing.rollback().await?;
+            sqlx::query("insert into session_text_gaps (session_id, seq) values ($1, $2) on conflict do nothing")
+                .bind(id)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
     Ok((seq, at))
 }
 

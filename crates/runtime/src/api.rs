@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/wake", post(wake_session))
         .route("/sessions/{id}/review", put(set_review))
         .route("/sessions/{id}/volume", put(set_volume))
+        .route("/sessions/{id}/history/verify", post(verify_history))
         .route("/storage", get(list_storage))
         .route("/sessions/{id}/debug-bundle", get(debug_bundle))
         .route("/sessions/{id}/read", put(set_read))
@@ -888,6 +889,29 @@ async fn list_deleted_sessions(
         .map(db::SessionRow::to_api)
         .collect();
     Ok(Json(sessions))
+}
+
+/// The owner's word that a session from before repositories were tracked has only been exposed to the ones it names
+/// (`history::verify`), which opens its history to their other sessions' tools (#506).
+async fn verify_history(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    if !crate::history::verify(&state.db, id).await? {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "its history isn't waiting to be verified".into(),
+        ));
+    }
+    state.hub.broadcast_session(id).await;
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
 }
 
 /// Brings a deleted session back, parked; waking it is a separate step.

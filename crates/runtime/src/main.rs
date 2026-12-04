@@ -18,6 +18,7 @@ mod enforcer;
 mod github;
 mod grants;
 mod highlights;
+mod history;
 mod identity;
 mod inference;
 mod lifecycle;
@@ -396,6 +397,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(highlights::run(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(state.clone()));
+    tokio::spawn(history::backfill(state.db.clone()));
     {
         let state = state.clone();
         tokio::spawn(async move {
