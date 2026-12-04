@@ -3816,13 +3816,21 @@ test('the sidebar folds away on narrow screens', async ({ page }) => {
   await createSession(page, 'Fold the sidebar away in sloppod');
   await expect(sidebar).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Show sessions' }).click();
+  // It slides open, and its header's buttons sit still until it's wide enough for them, then move: clicked before it's
+  // open, a click lands where a button was, not where it is.
+  const show = async () => {
+    await page.getByRole('button', { name: 'Show sessions' }).click();
+    await sidebar.evaluate((nav) =>
+      Promise.allSettled(nav.ownerDocument.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished)),
+    );
+  };
+  await show();
   await expect(sidebar.getByTestId('session-row').filter({ hasText: 'Fold the sidebar away' })).toBeVisible();
   // Picking a session folds it away again.
   await sidebar.locator('[data-testid="session-row"]:not([aria-current])').first().click();
   await expect(sidebar).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Show sessions' }).click();
+  await show();
   await sidebar.getByRole('button', { name: 'Hide sessions' }).click();
   await expect(sidebar).toHaveCount(0);
 
