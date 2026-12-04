@@ -14,6 +14,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
+import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
 import { handleWork, itemsOf, workGraphs } from './work.mjs';
 
 const { values: args } = parseArgs({
@@ -66,6 +67,7 @@ const sha = () => randomBytes(20).toString('hex');
 class MockSession {
   constructor(data) {
     this.data = data;
+    data.tags ??= [];
     // What waits on the user, as the runtime counts it on the session (#368); read when the session is sent.
     Object.defineProperty(data, 'waiting', {
       enumerable: true,
@@ -475,6 +477,7 @@ function grantRepo(session, repo) {
     session.data.repo = repo;
     session.data.branch = sessionBranch(session);
   }
+  tagSessionRepo(session, repo);
   session.broadcast();
 }
 
@@ -1626,6 +1629,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting }) 
     ...(parent ? { parent_id: parent } : {}),
   });
   sessions.set(id, session);
+  for (const grant of session.data.grants) if (grant.capability === 'repo') tagSessionRepo(session, grant.params.repo);
   queuePrompt(session, prompt);
   return session;
 }
@@ -2050,6 +2054,7 @@ async function handleApi(req, res, url) {
   if (parts[0] === 'quotas' && parts.length === 1 && method === 'GET') return json(res, 200, quotas);
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'tags') return handleTags(req, res, parts, { json, readBody, sessions });
 
   if (parts[0] === 'storage' && parts.length === 1 && method === 'GET') {
     // Every session has a volume, of 20 GB, deleted ones too; and one whose session nobody knows.
@@ -2155,6 +2160,7 @@ async function handleApi(req, res, url) {
     }
     const session = sessions.get(parts[1]);
     if (!session) return json(res, 404, { error: 'session not found' });
+    if (parts[2] === 'tags') return handleSessionTags(req, res, parts, session, { json, readBody });
     if (parts.length === 2 && method === 'GET') {
       if (Date.now() < slowSessionsUntil) await sleep(slowSessionsUntil - Date.now());
       return json(res, 200, session.data);
