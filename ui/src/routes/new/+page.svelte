@@ -4,7 +4,7 @@
   import { Button, IconButton, Text } from '@immich/ui';
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import Composer from '#lib/components/Composer.svelte';
@@ -189,6 +189,14 @@
     textarea?.focus();
   }
 
+  /** A ready item offered on the page starts its session at once: picking one says all the draft would. */
+  async function start(picked: WorkItem) {
+    pick(picked);
+    // The draft's effect runs first, so the suggestion for the empty draft isn't taken for this one.
+    await tick();
+    await send();
+  }
+
   /** The session isn't for an item after all: the repository follows the suggestion again. */
   function unpick() {
     item = null;
@@ -301,7 +309,9 @@
           <Text color="muted" size="small">Or pick up what's ready:</Text>
           <div class="flex flex-wrap justify-center gap-2">
             {#each ready as candidate (candidate.id)}
-              <Button size="small" shape="round" color="secondary" variant="outline" onclick={() => pick(candidate)}>
+              <Button size="small" shape="round" color="secondary" variant="outline" disabled={sending}
+                onclick={() => start(candidate)}
+              >
                 {candidate.title}
               </Button>
             {/each}
