@@ -1525,8 +1525,12 @@ const wakeTimers = new Map();
 function snoozeHighlight(highlight, until) {
   highlight.snoozed_until = until;
   broadcastHighlight(highlight);
+  scheduleWake(highlight);
+}
+
+function scheduleWake(highlight) {
   clearTimeout(wakeTimers.get(highlight.id));
-  const delay = Date.parse(until) - Date.now();
+  const delay = Date.parse(highlight.snoozed_until) - Date.now();
   if (delay > 0) wakeTimers.set(highlight.id, setTimeout(() => wakeHighlight(highlight), delay));
 }
 
@@ -1534,8 +1538,10 @@ function snoozeHighlight(highlight, until) {
 function wakeHighlight(highlight) {
   wakeTimers.delete(highlight.id);
   if (highlight.seen_at || highlight.retracted_at) return;
-  // The runtime's check only clears what is due; a snooze pushed further out since is left alone.
-  if (!highlight.snoozed_until || Date.parse(highlight.snoozed_until) > Date.now()) return;
+  if (!highlight.snoozed_until) return;
+  // A timer can fire a moment before its time by the clock: not due yet, it's checked again then, as the runtime's
+  // periodic check would.
+  if (Date.parse(highlight.snoozed_until) > Date.now()) return scheduleWake(highlight);
   delete highlight.snoozed_until;
   broadcastHighlight(highlight);
 }
