@@ -61,4 +61,4 @@ Subscription accounts are limited by a five-hour window and a weekly one ([Anthr
 
 It's built in steps: settings, runs, slots and the standing approval first, with a fixed number of sessions and a hard end; then wrapping up; then pacing from the gauges; then the suggestion.
 
-2026-12-05: sessions' own exports reach the same VictoriaMetrics, and their resource attributes aren't checked (ADR 17), so a session could write series that look like the runtime's quota gauges and skew a run's pacing. Pacing has to read gauges a session can't write before it's built: the runtime stamping or filtering what sessions forward, or its own metrics going to a URL sessions don't reach.
+2026-12-05: sessions' own exports reach the same VictoriaMetrics. The runtime stamps the calling session's attributes on what it forwards and drops metrics named `sloppod.*` and a `service.name` of `sloppod-runtime` from it (ADR 17), so the quota gauges pacing reads, `sloppod.quota.*` from `sloppod-runtime`, can only be the runtime's.

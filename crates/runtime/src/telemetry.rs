@@ -4,16 +4,19 @@
 
 use std::net::SocketAddr;
 
-use anyhow::Context;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use sloppod_contracts::{SessionRole, TelemetryContext};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Otlp;
 use crate::texts::Texts;
 use crate::{AppState, db};
+
+mod stamp;
 
 /// Where sessions send OTLP on the runtime's sessions port: `/otlp/v1/<signal>`, OTLP/HTTP's own paths.
 pub const PREFIX: &str = "/otlp";
@@ -118,7 +121,27 @@ pub(crate) fn resource(
         .collect()
 }
 
-/// Forwards a session's OTLP export to where the deployment collects that signal.
+/// [`resource`] for the session with this id, with the work items linked to it now; `None` if there's no such
+/// session.
+pub(crate) async fn session_resource(
+    db: &PgPool,
+    session: Uuid,
+    texts: &Texts,
+) -> sqlx::Result<Option<Vec<(String, String)>>> {
+    let Some(row) = db::get_session(db, session).await? else {
+        return Ok(None);
+    };
+    let work_items: Vec<Uuid> = crate::work::agent::linked(db, &row.context())
+        .await
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect();
+    Ok(Some(resource(&row, &work_items, texts)))
+}
+
+/// Forwards a session's OTLP export to where the deployment collects that signal, stamped with the session's
+/// resource ([`stamp`]). Only OTLP/HTTP's protobuf encoding, uncompressed, can be stamped, which is what the agents
+/// are set up to send.
 pub async fn proxy(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -135,17 +158,67 @@ pub async fn proxy(
         )
             .into_response();
     };
-    if crate::identity::calling_session(&state, request.headers(), peer.ip())
-        .await
-        .is_none()
-    {
+    let Some(session) =
+        crate::identity::calling_session(&state, request.headers(), peer.ip()).await
+    else {
         return (
             StatusCode::FORBIDDEN,
             "sloppod: telemetry is only for session pods\n",
         )
             .into_response();
+    };
+    let headers = request.headers();
+    let protobuf = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/x-protobuf"));
+    let encoded = headers
+        .get(CONTENT_ENCODING)
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    if !protobuf || encoded {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "sloppod: telemetry has to be uncompressed OTLP protobuf (http/protobuf)\n",
+        )
+            .into_response();
     }
-    match forward(&state, upstream, request).await {
+    let resource = match session_resource(&state.db, session, &state.texts).await {
+        Ok(Some(resource)) => resource,
+        Ok(None) => {
+            return (StatusCode::FORBIDDEN, "sloppod: no such session\n").into_response();
+        }
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "reading a session for its telemetry");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sloppod: couldn't read the session\n",
+            )
+                .into_response();
+        }
+    };
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(body) => body,
+        Err(e) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("sloppod: reading the export: {e}\n"),
+            )
+                .into_response();
+        }
+    };
+    let body = match stamp::stamp(signal, &body, &resource) {
+        Ok(body) => body,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("sloppod: not an OTLP {} export: {e}\n", signal.name()),
+            )
+                .into_response();
+        }
+    };
+    match forward(&state, upstream, parts, body).await {
         Ok(response) => response,
         Err(e) => {
             tracing::debug!(%peer, signal = signal.name(), error = %format!("{e:#}"), "forwarding telemetry");
@@ -158,18 +231,19 @@ pub async fn proxy(
     }
 }
 
-async fn forward(state: &AppState, upstream: &str, request: Request) -> anyhow::Result<Response> {
-    let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, MAX_BODY)
-        .await
-        .context("reading the request body")?;
+async fn forward(
+    state: &AppState,
+    upstream: &str,
+    parts: axum::http::request::Parts,
+    body: Vec<u8>,
+) -> anyhow::Result<Response> {
     crate::proxy::forward(
         &crate::proxy::HTTP,
         crate::proxy::Forward {
             method: parts.method,
             headers: &parts.headers,
             url: upstream,
-            body,
+            body: body.into(),
             set: Vec::new(),
             // The pod's own token, which the supervisor attached, isn't the collector's business.
             remove: vec!["authorization".to_owned()],
