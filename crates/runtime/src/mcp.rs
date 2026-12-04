@@ -401,7 +401,9 @@ pub async fn handler(
 pub struct ToolStreams(StdMutex<HashMap<Uuid, Listed>>);
 
 struct Listed {
-    /// A digest of the tool list the session was last given, if it asked.
+    /// A digest of the tool list the session was last given, if it's known. It isn't when the client hasn't listed
+    /// them since the runtime started: a client that listed them before a restart keeps its list and only opens its
+    /// stream again, so what it holds can't be told from what it should.
     tools: Option<u64>,
     changed: broadcast::Sender<()>,
 }
@@ -437,14 +439,15 @@ impl ToolStreams {
             .subscribe()
     }
 
-    /// Whether the session's client was given a list other than `tools`: a change it missed while it had no stream
-    /// open, which it hears of when it opens one.
+    /// Whether the session's client may have a list other than `tools`: a change it missed while it had no stream
+    /// open, which it hears of when it opens one. A list that isn't known may be stale (#323): being told once too
+    /// often costs the client a `tools/list`, and once too few leaves it without its tools until its next start.
     fn stale(&self, session: Uuid, tools: &[Value]) -> bool {
         let sessions = self.0.lock().unwrap();
         sessions
             .get(&session)
             .and_then(|listed| listed.tools)
-            .is_some_and(|given| given != digest(tools))
+            .is_none_or(|given| given != digest(tools))
     }
 
     /// Forgets a session that's gone.
@@ -452,14 +455,15 @@ impl ToolStreams {
         self.0.lock().unwrap().remove(&session);
     }
 
-    /// Tells the session's agent its tools changed, if they differ from what it was last given. Says whether it did.
+    /// Tells the session's agent its tools changed, if they differ from what it was last given or that isn't known.
+    /// Says whether it did.
     fn changed(&self, session: Uuid, tools: &[Value]) -> bool {
         let mut sessions = self.0.lock().unwrap();
         let Some(listed) = sessions.get_mut(&session) else {
             return false;
         };
         let now = Some(digest(tools));
-        if listed.tools.is_none() || listed.tools == now {
+        if listed.tools == now {
             return false;
         }
         // An agent with no stream open doesn't hear of it, and still has the list it was given.
@@ -1030,8 +1034,24 @@ mod tests {
         assert!(streams.stale(session, &after));
         streams.listed(session, &after);
         assert!(!streams.stale(session, &after));
-        // Never listed: nothing to be stale.
-        assert!(!streams.stale(Uuid::new_v4(), &after));
+    }
+
+    /// The runtime restarted while the agent ran (a deploy): its client keeps the list it was given before and only
+    /// opens its stream again, so the runtime doesn't know what it has. A grant changed after that still reaches it
+    /// (#323, when a `work` grant added after a deploy never showed).
+    #[test]
+    fn an_agent_whose_list_the_runtime_doesnt_know_is_told_of_a_change() {
+        let streams = ToolStreams::default();
+        let session = Uuid::new_v4();
+        let after = [json!({"name": "ask_user"}), json!({"name": "list_work"})];
+        // Its stream opens again: it's told at once, since its list may be from before.
+        let mut stream = streams.subscribe(session);
+        assert!(streams.stale(session, &after));
+        // The grant changes before it lists again: it's told on the stream.
+        assert!(streams.changed(session, &after));
+        assert!(stream.try_recv().is_ok());
+        assert!(!streams.stale(session, &after));
+        assert!(!streams.changed(session, &after), "told once");
     }
 
     #[test]
