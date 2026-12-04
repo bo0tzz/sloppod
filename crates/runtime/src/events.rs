@@ -19,7 +19,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db;
 use crate::telemetry::Signal;
 use crate::texts::{Text, Texts};
 
@@ -330,24 +329,18 @@ impl Sink {
                 .labels
                 .push(KeyValue::new(text.key(), self.texts.of(text).to_owned()));
         }
-        let attributes = match db::get_session(&self.db, session).await {
-            Ok(Some(row)) => {
-                let work_items: Vec<Uuid> = crate::work::agent::linked(&self.db, &row.context())
-                    .await
-                    .into_iter()
-                    .map(|(id, ..)| id)
-                    .collect();
-                crate::telemetry::resource(&row, &work_items, &self.texts)
+        let attributes =
+            match crate::telemetry::session_resource(&self.db, session, &self.texts).await {
+                Ok(Some(resource)) => resource
                     .into_iter()
                     .filter(|(key, _)| key.starts_with("sloppod."))
-                    .collect()
-            }
-            Ok(None) => vec![("sloppod.session.id".to_owned(), session.to_string())],
-            Err(e) => {
-                tracing::warn!(%session, error = %e, "reading a session for an event about it");
-                vec![("sloppod.session.id".to_owned(), session.to_string())]
-            }
-        };
+                    .collect(),
+                Ok(None) => vec![("sloppod.session.id".to_owned(), session.to_string())],
+                Err(e) => {
+                    tracing::warn!(%session, error = %e, "reading a session for an event about it");
+                    vec![("sloppod.session.id".to_owned(), session.to_string())]
+                }
+            };
         self.write(&attributes, event);
     }
 
@@ -429,6 +422,7 @@ mod tests {
     use sloppod_protocol::api::{ReviewPolicy, SessionKind};
 
     use super::*;
+    use crate::db;
     use crate::db::NewSessionRow;
 
     /// Each event's name and attributes, as they were exported.
