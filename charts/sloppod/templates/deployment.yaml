@@ -19,11 +19,10 @@ spec:
     metadata:
       labels:
         {{- include "sloppod.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "sloppod.serviceAccountName" . }}
       # A stopping runtime lets model answers streaming through it finish, for up to 60 s (`endpoint::DRAIN`).
@@ -74,10 +73,6 @@ spec:
             - name: SLOPPOD_SESSION_STORAGE_CLASS
               value: {{ . | quote }}
             {{- end }}
-            - name: SLOPPOD_SESSION_STORAGE_GROW_AT
-              value: {{ .Values.session.storage.growAt | quote }}
-            - name: SLOPPOD_SESSION_STORAGE_GROW_BY
-              value: {{ .Values.session.storage.growBy | quote }}
             - name: SLOPPOD_SESSION_STORAGE_MAX_SIZE
               value: {{ .Values.session.storage.maxSize | quote }}
             {{- with .Values.session.cpu }}
@@ -119,12 +114,6 @@ spec:
             - name: SLOPPOD_MEMINI_NAMESPACE_PREFIX
               value: {{ . | quote }}
             {{- end }}
-            {{- if .Values.instructions }}
-            - name: SLOPPOD_INSTRUCTIONS_FILE
-              value: /etc/sloppod/config/instructions.md
-            {{- end }}
-            - name: SLOPPOD_ENVOY_TRUSTED_CA
-              value: {{ .Values.envoyTrustedCA | quote }}
           ports:
             - name: http
               containerPort: 8080
@@ -148,14 +137,6 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-          volumeMounts:
-            - name: config
-              mountPath: /etc/sloppod/config
-              readOnly: true
-      volumes:
-        - name: config
-          configMap:
-            name: {{ include "sloppod.fullname" . }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
