@@ -126,6 +126,10 @@ spec:
             - name: SLOPPOD_OTLP_TRACES
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.telemetry.metricsQuery }}
+            - name: SLOPPOD_METRICS_QUERY
+              value: {{ . | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080

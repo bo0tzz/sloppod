@@ -93,3 +93,6 @@ telemetry:
     logs: ""
     # e.g. http://victoria-traces:10428/insert/opentelemetry/v1/traces
     traces: ""
+  # A Prometheus-compatible query API the runtime reads its own metrics back from (VictoriaMetrics', e.g.
+  # http://victoria-metrics:8428). Graph autopilot reads its per-session rate there, and is unavailable without it.
+  metricsQuery: ""
