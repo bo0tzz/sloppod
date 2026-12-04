@@ -33,6 +33,7 @@ kube.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
+opentelemetry-proto.workspace = true
 percent-encoding.workspace = true
 prost.workspace = true
 rand.workspace = true

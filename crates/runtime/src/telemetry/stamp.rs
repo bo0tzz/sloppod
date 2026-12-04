@@ -1,0 +1,386 @@
+//! Stamping a session's identity on the telemetry it exports (#487). The agent is told its resource attributes, but
+//! what it sends is its own to write, so the runtime replaces them with the calling session's as it forwards: a
+//! session can't export data as another session, or as the runtime, whose quota gauges autopilot reads back (ADR 32).
+
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use prost::Message;
+
+use super::Signal;
+
+/// The runtime's own `service.name` (`crate::metrics::resource`), which a session's resource can't carry.
+const RUNTIME_SERVICE: &str = "sloppod-runtime";
+
+/// A key as a metrics store makes it a label: VictoriaMetrics and Prometheus turn what isn't a letter, digit or `_`
+/// into `_`, so `sloppod-session.id` would land on the same label as `sloppod.session.id`.
+fn label(key: &str) -> String {
+    key.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Whether the runtime sets this key on a session's resource, or keeps it for its own.
+fn stamped(key: &str) -> bool {
+    let key = label(key);
+    key.starts_with("sloppod_") || key == "service_namespace"
+}
+
+/// Whether a key below the resource could pass for one on it: once attributes are flattened into labels or fields,
+/// a data point's `sloppod.session.id` or `service.name` would stand beside, or in for, the resource's.
+fn reserved(key: &str) -> bool {
+    stamped(key) || label(key) == "service_name"
+}
+
+fn strip(attributes: &mut Vec<KeyValue>) {
+    attributes.retain(|kv| !reserved(&kv.key));
+}
+
+fn string(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value.to_owned())),
+        }),
+        key_strindex: 0,
+    }
+}
+
+/// The session's resource in place of what the agent said about itself, keeping the rest (`service.name`, the host,
+/// the SDK). `service.name` stays the agent's unless it claims the runtime's, when it becomes the agent's name.
+fn stamp_resource(resource: &mut Option<Resource>, session: &[(String, String)], agent: &str) {
+    let resource = resource.get_or_insert_with(Resource::default);
+    resource
+        .attributes
+        .retain(|kv| !stamped(&kv.key) && (kv.key == "service.name" || !reserved(&kv.key)));
+    for kv in &mut resource.attributes {
+        if kv.key == "service.name" {
+            let claims_runtime = match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                Some(any_value::Value::StringValue(name)) => {
+                    label(name.trim()) == label(RUNTIME_SERVICE)
+                }
+                _ => true,
+            };
+            if claims_runtime {
+                *kv = string("service.name", agent);
+            }
+        }
+    }
+    resource
+        .attributes
+        .extend(session.iter().map(|(key, value)| string(key, value)));
+}
+
+/// Decodes an OTLP/HTTP protobuf export of `signal`, stamps the session's resource on it, and encodes it again.
+/// `session` is [`super::resource`] for the calling session.
+pub(super) fn stamp(
+    signal: Signal,
+    body: &[u8],
+    session: &[(String, String)],
+) -> Result<Vec<u8>, prost::DecodeError> {
+    let agent = session
+        .iter()
+        .find(|(key, _)| key == "sloppod.agent")
+        .map_or("unknown_service", |(_, agent)| agent.as_str());
+    Ok(match signal {
+        Signal::Metrics => {
+            let mut export = ExportMetricsServiceRequest::decode(body)?;
+            for resource in &mut export.resource_metrics {
+                stamp_resource(&mut resource.resource, session, agent);
+                for scope in &mut resource.scope_metrics {
+                    if let Some(scope) = &mut scope.scope {
+                        strip(&mut scope.attributes);
+                    }
+                    // The runtime's metrics are named `sloppod.*`; a session's can't be.
+                    scope.metrics.retain(|metric| !stamped(&metric.name));
+                    for metric in &mut scope.metrics {
+                        strip(&mut metric.metadata);
+                        match &mut metric.data {
+                            Some(Data::Gauge(gauge)) => {
+                                gauge
+                                    .data_points
+                                    .iter_mut()
+                                    .for_each(|p| strip(&mut p.attributes));
+                            }
+                            Some(Data::Sum(sum)) => {
+                                sum.data_points
+                                    .iter_mut()
+                                    .for_each(|p| strip(&mut p.attributes));
+                            }
+                            Some(Data::Histogram(histogram)) => histogram
+                                .data_points
+                                .iter_mut()
+                                .for_each(|p| strip(&mut p.attributes)),
+                            Some(Data::ExponentialHistogram(histogram)) => histogram
+                                .data_points
+                                .iter_mut()
+                                .for_each(|p| strip(&mut p.attributes)),
+                            Some(Data::Summary(summary)) => summary
+                                .data_points
+                                .iter_mut()
+                                .for_each(|p| strip(&mut p.attributes)),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            export.encode_to_vec()
+        }
+        Signal::Logs => {
+            let mut export = ExportLogsServiceRequest::decode(body)?;
+            for resource in &mut export.resource_logs {
+                stamp_resource(&mut resource.resource, session, agent);
+                for scope in &mut resource.scope_logs {
+                    if let Some(scope) = &mut scope.scope {
+                        strip(&mut scope.attributes);
+                    }
+                    for record in &mut scope.log_records {
+                        strip(&mut record.attributes);
+                    }
+                }
+            }
+            export.encode_to_vec()
+        }
+        Signal::Traces => {
+            let mut export = ExportTraceServiceRequest::decode(body)?;
+            for resource in &mut export.resource_spans {
+                stamp_resource(&mut resource.resource, session, agent);
+                for scope in &mut resource.scope_spans {
+                    if let Some(scope) = &mut scope.scope {
+                        strip(&mut scope.attributes);
+                    }
+                    for span in &mut scope.spans {
+                        strip(&mut span.attributes);
+                        span.events
+                            .iter_mut()
+                            .for_each(|e| strip(&mut e.attributes));
+                        span.links.iter_mut().for_each(|l| strip(&mut l.attributes));
+                    }
+                }
+            }
+            export.encode_to_vec()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+    };
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, span};
+
+    use super::*;
+
+    fn session() -> Vec<(String, String)> {
+        vec![
+            ("service.namespace".into(), "sloppod".into()),
+            ("sloppod.session.id".into(), "mine".into()),
+            ("sloppod.session.owner".into(), "bo0tzz".into()),
+            ("sloppod.agent".into(), "claude-code".into()),
+        ]
+    }
+
+    fn attributes(attributes: &[KeyValue]) -> Vec<(String, String)> {
+        attributes
+            .iter()
+            .map(|kv| {
+                let value = match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                    Some(any_value::Value::StringValue(value)) => value.clone(),
+                    other => format!("{other:?}"),
+                };
+                (kv.key.clone(), value)
+            })
+            .collect()
+    }
+
+    /// What an agent passing itself off as another session, and as the runtime, would send.
+    fn forged() -> Vec<KeyValue> {
+        vec![
+            string("service.name", "sloppod-runtime"),
+            string("service.namespace", "elsewhere"),
+            string("sloppod.session.id", "theirs"),
+            string("sloppod_session_owner", "someone"),
+            string("Service-Name", "sloppod-runtime"),
+            string("host.name", "pod"),
+        ]
+    }
+
+    fn gauge(name: &str) -> Metric {
+        Metric {
+            name: name.into(),
+            data: Some(Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes: vec![
+                        string("sloppod.session.id", "theirs"),
+                        string("Service.Name", "sloppod-runtime"),
+                        string("type", "input"),
+                    ],
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn metrics_carry_the_calling_sessions_resource() {
+        let export = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: forged(),
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(InstrumentationScope {
+                        attributes: vec![string("sloppod.session.id", "theirs")],
+                        ..Default::default()
+                    }),
+                    metrics: vec![
+                        gauge("claude_code.token.usage"),
+                        gauge("sloppod.quota.utilization"),
+                        gauge("sloppod_quota_limited"),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session()).unwrap();
+        let export = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
+        let resource = &export.resource_metrics[0];
+        assert_eq!(
+            attributes(&resource.resource.as_ref().unwrap().attributes),
+            [
+                ("service.name".to_owned(), "claude-code".to_owned()),
+                ("host.name".into(), "pod".into()),
+                ("service.namespace".into(), "sloppod".into()),
+                ("sloppod.session.id".into(), "mine".into()),
+                ("sloppod.session.owner".into(), "bo0tzz".into()),
+                ("sloppod.agent".into(), "claude-code".into()),
+            ]
+        );
+        let scope = &resource.scope_metrics[0];
+        assert!(scope.scope.as_ref().unwrap().attributes.is_empty());
+        let names: Vec<_> = scope.metrics.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["claude_code.token.usage"]);
+        let Some(Data::Gauge(gauge)) = &scope.metrics[0].data else {
+            panic!("not a gauge");
+        };
+        assert_eq!(
+            attributes(&gauge.data_points[0].attributes),
+            [("type".to_owned(), "input".to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_agents_own_service_name_stays() {
+        let export = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![string("service.name", "codex")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session()).unwrap();
+        let export = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
+        let resource = attributes(
+            &export.resource_metrics[0]
+                .resource
+                .as_ref()
+                .unwrap()
+                .attributes,
+        );
+        assert_eq!(resource[0], ("service.name".to_owned(), "codex".to_owned()));
+        assert!(resource.contains(&("sloppod.session.id".to_owned(), "mine".to_owned())));
+    }
+
+    #[test]
+    fn a_resource_is_added_where_there_was_none() {
+        let export = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        attributes: vec![
+                            string("sloppod.session.id", "theirs"),
+                            string("event.name", "api_request"),
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(Signal::Logs, &export.encode_to_vec(), &session()).unwrap();
+        let export = ExportLogsServiceRequest::decode(stamped.as_slice()).unwrap();
+        let resource = &export.resource_logs[0];
+        assert_eq!(
+            attributes(&resource.resource.as_ref().unwrap().attributes),
+            session()
+        );
+        assert_eq!(
+            attributes(&resource.scope_logs[0].log_records[0].attributes),
+            [("event.name".to_owned(), "api_request".to_owned())]
+        );
+    }
+
+    #[test]
+    fn spans_their_events_and_links_lose_forged_attributes() {
+        let export = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: forged(),
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        name: "turn".into(),
+                        attributes: forged(),
+                        events: vec![span::Event {
+                            attributes: forged(),
+                            ..Default::default()
+                        }],
+                        links: vec![span::Link {
+                            attributes: forged(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(Signal::Traces, &export.encode_to_vec(), &session()).unwrap();
+        let export = ExportTraceServiceRequest::decode(stamped.as_slice()).unwrap();
+        let resource = &export.resource_spans[0];
+        assert!(
+            attributes(&resource.resource.as_ref().unwrap().attributes)
+                .contains(&("sloppod.session.id".to_owned(), "mine".to_owned()))
+        );
+        let span = &resource.scope_spans[0].spans[0];
+        let host = [("host.name".to_owned(), "pod".to_owned())];
+        assert_eq!(attributes(&span.attributes), host);
+        assert_eq!(attributes(&span.events[0].attributes), host);
+        assert_eq!(attributes(&span.links[0].attributes), host);
+    }
+
+    #[test]
+    fn what_isnt_otlp_protobuf_is_refused() {
+        assert!(stamp(Signal::Metrics, b"{\"resourceMetrics\": []}", &session()).is_err());
+    }
+}

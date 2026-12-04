@@ -19,7 +19,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db;
 use crate::telemetry::Signal;
 
 /// The session attributes that have few values, which the count carries too. The session's id, parent and work items
@@ -299,18 +298,11 @@ impl Events {
 
 impl Sink {
     async fn record(&self, session: Uuid, event: Event) {
-        let attributes = match db::get_session(&self.db, session).await {
-            Ok(Some(row)) => {
-                let work_items: Vec<Uuid> = crate::work::agent::linked(&self.db, &row.context())
-                    .await
-                    .into_iter()
-                    .map(|(id, ..)| id)
-                    .collect();
-                crate::telemetry::resource(&row, &work_items)
-                    .into_iter()
-                    .filter(|(key, _)| key.starts_with("sloppod."))
-                    .collect()
-            }
+        let attributes = match crate::telemetry::session_resource(&self.db, session).await {
+            Ok(Some(resource)) => resource
+                .into_iter()
+                .filter(|(key, _)| key.starts_with("sloppod."))
+                .collect(),
             Ok(None) => vec![("sloppod.session.id".to_owned(), session.to_string())],
             Err(e) => {
                 tracing::warn!(%session, error = %e, "reading a session for an event about it");
@@ -398,6 +390,7 @@ mod tests {
     use sloppod_protocol::api::{ReviewPolicy, SessionKind};
 
     use super::*;
+    use crate::db;
     use crate::db::NewSessionRow;
 
     /// Each event's name and attributes, as they were exported.
