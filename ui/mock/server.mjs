@@ -3284,5 +3284,6 @@ server.on('upgrade', (req, socket, head) => {
 
 if (!args['no-seed']) await seed();
 server.listen(Number(args.port), () => {
-  console.log(`mock sloppod runtime on http://localhost:${args.port}${args.static ? ` serving ${args.static}` : ''}`);
+  // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
+  console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);
 });

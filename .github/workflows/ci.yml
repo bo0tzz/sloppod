@@ -80,7 +80,8 @@ jobs:
       - run: npm ci
       - run: npm run check
 
-  # The end-to-end tests are most of CI's wall-clock time, so they run in shards, each with its own mock runtime.
+  # The end-to-end tests are most of CI's wall-clock time, so they run in shards, each with four workers that have a
+  # mock runtime each (ui/tests/fixtures.ts).
   e2e:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
