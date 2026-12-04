@@ -108,19 +108,40 @@ fn failed(checks: &str) -> bool {
     matches!(checks, "FAILURE" | "ERROR")
 }
 
+/// A change in a pull request to tell its session of.
+#[derive(Debug, PartialEq)]
+struct Change {
+    text: String,
+    /// Whether it asks the agent to act (#539): a parked session is woken for one that does, and only told of one
+    /// that's information only, e.g. a merge, the next time it's up.
+    act: bool,
+}
+
+impl Change {
+    fn act(text: String) -> Self {
+        Self { text, act: true }
+    }
+
+    fn info(text: String) -> Self {
+        Self { text, act: false }
+    }
+}
+
 /// What to tell the session about pull request `number` going from `before` to `now`. At the first sight of it,
 /// what's already wrong is news too (it conflicts, its checks failed, it's already merged or closed); its reviews and
 /// comments so far aren't.
-fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<String> {
+fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<Change> {
     let first = before.is_none();
     let before = before.cloned().unwrap_or_default();
     let pull = pull_ref(repo, number);
     let mut changes = Vec::new();
     match now.state.as_str() {
-        "MERGED" if before.state != "MERGED" => changes.push(format!("{pull} was merged.")),
-        "CLOSED" if before.state != "CLOSED" => {
-            changes.push(format!("{pull} was closed without being merged."))
+        "MERGED" if before.state != "MERGED" => {
+            changes.push(Change::info(format!("{pull} was merged.")))
         }
+        "CLOSED" if before.state != "CLOSED" => changes.push(Change::act(format!(
+            "{pull} was closed without being merged."
+        ))),
         _ => {}
     }
     if now.state == "OPEN" {
@@ -130,22 +151,22 @@ fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<St
             } else {
                 format!(" ({})", now.failing.join(", "))
             };
-            changes.push(format!(
+            changes.push(Change::act(format!(
                 "{pull}'s checks failed{which}; see them with `gh pr checks {number} --repo {repo}` and the logs \
                  with `gh run view <run> --repo {repo} --log-failed`."
-            ));
+            )));
         } else if now.checks == "SUCCESS" && failed(&before.checks) {
-            changes.push(format!("{pull}'s checks pass again."));
+            changes.push(Change::info(format!("{pull}'s checks pass again.")));
         }
         if now.mergeable == "CONFLICTING" && before.mergeable != "CONFLICTING" {
-            changes.push(format!(
+            changes.push(Change::act(format!(
                 "{pull} conflicts with its base branch; merge the base into it, or rebase, and push."
-            ));
+            )));
         }
         if !first && now.feedback > before.feedback {
-            changes.push(format!(
+            changes.push(Change::act(format!(
                 "{pull} has new reviews or comments; read them with `gh pr view {number} --repo {repo} --comments`."
-            ));
+            )));
         }
     }
     changes
@@ -268,8 +289,13 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
     }
     // Told before it's saved: a restart in between tells it again rather than never.
     if !changes.is_empty() {
-        let text = format!("sloppod: {}", changes.join(" "));
-        state.hub.notify(pull.session_id, text).await;
+        let texts: Vec<&str> = changes.iter().map(|c| c.text.as_str()).collect();
+        let text = format!("sloppod: {}", texts.join(" "));
+        if changes.iter().any(|c| c.act) {
+            state.hub.notify(pull.session_id, text).await;
+        } else {
+            state.hub.notify_info(pull.session_id, text).await;
+        }
     }
     if before.as_ref() != Some(&now) {
         db::save_pull_watch(
@@ -347,26 +373,38 @@ mod tests {
         red.failing = vec!["check".into()];
         let told = changes("o/r", 7, Some(&ok), &red);
         assert_eq!(told.len(), 1);
-        assert!(told[0].starts_with("o/r#7's checks failed (check)"));
+        assert!(told[0].text.starts_with("o/r#7's checks failed (check)"));
+        assert!(told[0].act);
         assert!(changes("o/r", 7, Some(&red), &red).is_empty(), "said once");
         assert_eq!(
             changes("o/r", 7, Some(&red), &ok),
-            ["o/r#7's checks pass again."]
+            [Change::info("o/r#7's checks pass again.".into())]
         );
 
         let conflicting = seen("SUCCESS", "CONFLICTING", 0);
-        assert!(changes("o/r", 7, Some(&ok), &conflicting)[0].contains("conflicts with its base"));
+        assert!(
+            changes("o/r", 7, Some(&ok), &conflicting)[0]
+                .text
+                .contains("conflicts with its base")
+        );
         let reviewed = seen("SUCCESS", "MERGEABLE", 2);
-        assert!(changes("o/r", 7, Some(&ok), &reviewed)[0].contains("new reviews or comments"));
+        assert!(
+            changes("o/r", 7, Some(&ok), &reviewed)[0]
+                .text
+                .contains("new reviews or comments")
+        );
 
         let mut merged = ok.clone();
         merged.state = "MERGED".into();
-        assert_eq!(changes("o/r", 7, Some(&ok), &merged), ["o/r#7 was merged."]);
+        assert_eq!(
+            changes("o/r", 7, Some(&ok), &merged),
+            [Change::info("o/r#7 was merged.".into())]
+        );
         let mut closed = red.clone();
         closed.state = "CLOSED".into();
         assert_eq!(
             changes("o/r", 7, Some(&ok), &closed),
-            ["o/r#7 was closed without being merged."],
+            [Change::act("o/r#7 was closed without being merged.".into())],
             "only the closing, not the checks of a closed pull request"
         );
     }
@@ -377,7 +415,11 @@ mod tests {
         let mut told = Vec::new();
         for answer in answers {
             let now = observe(before.as_ref(), answer);
-            told.extend(changes("o/r", 7, before.as_ref(), &now));
+            told.extend(
+                changes("o/r", 7, before.as_ref(), &now)
+                    .into_iter()
+                    .map(|c| c.text),
+            );
             before = Some(now);
         }
         told

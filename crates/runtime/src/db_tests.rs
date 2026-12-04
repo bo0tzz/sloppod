@@ -3301,3 +3301,61 @@ async fn a_link_stays_open_until_it_expires(db: PgPool) {
         ["docs.example", "example.com", "old.example"]
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_session_woken_for_news_settles_once_quiet_with_nothing_for_the_user(db: PgPool) {
+    let settled = |db: PgPool| async move {
+        db::settled_after_news(&db, Utc::now() + Duration::minutes(1))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "not woken for news");
+
+    db::set_woken_for_news(&db, s, true).await.unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+    assert!(
+        db::settled_after_news(&db, Utc::now() - Duration::minutes(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "not quiet for long enough"
+    );
+
+    // Something waiting on the user keeps it up.
+    let highlight = db::insert_highlight(&db, s, "It's done").await.unwrap();
+    assert!(settled(db.clone()).await.is_empty());
+    db::mark_highlight_seen(&db, s, highlight.id).await.unwrap();
+    let proposal = db::insert_proposal(
+        &db,
+        s,
+        "github.issue.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert!(settled(db.clone()).await.is_empty());
+    sqlx::query("update proposals set status = 'rejected' where id = $1")
+        .bind(proposal.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+
+    // The user writing to it makes it theirs again.
+    db::set_woken_for_news(&db, s, false).await.unwrap();
+    assert!(settled(db.clone()).await.is_empty());
+
+    // Only work sessions, and only idle ones.
+    let reviewer = session_of_kind(&db, "dev", SessionKind::Review).await;
+    db::set_phase(&db, reviewer, Phase::Idle).await.unwrap();
+    db::set_woken_for_news(&db, reviewer, true).await.unwrap();
+    db::set_woken_for_news(&db, s, true).await.unwrap();
+    db::set_phase(&db, s, Phase::Working).await.unwrap();
+    assert!(settled(db.clone()).await.is_empty());
+}

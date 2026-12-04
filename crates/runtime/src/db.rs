@@ -534,6 +534,34 @@ pub async fn active_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     .await
 }
 
+/// Notes whether the session was woken by news it has to act on (#539); any other wake, or the user writing to it,
+/// clears it.
+pub async fn set_woken_for_news(db: &PgPool, session: Uuid, woken: bool) -> sqlx::Result<()> {
+    sqlx::query("update sessions set woken_for_news = $2 where id = $1 and woken_for_news <> $2")
+        .bind(session)
+        .bind(woken)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The work sessions woken by news (#539) that are idle now and have been quiet since `quiet_since`, with nothing
+/// waiting on the user: no proposal pending their decision, no open highlight.
+pub async fn settled_after_news(
+    db: &PgPool,
+    quiet_since: DateTime<Utc>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {SESSION_COLUMNS} from sessions where woken_for_news and kind = 'work' and phase = 'idle' \
+           and deleted_at is null and active_at <= $1 \
+           and not exists (select 1 from proposals p where p.session_id = sessions.id and p.status = 'pending') \
+           and not exists (select 1 from highlights where session_id = sessions.id {OPEN_HIGHLIGHT})"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
 pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where phase = 'parked'"
@@ -2213,14 +2241,15 @@ pub async fn list_highlights(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<Hig
     .await
 }
 
+/// What makes a highlight open, as a condition following others on `highlights`.
+const OPEN_HIGHLIGHT: &str = "and seen_at is null and retracted_at is null and (snoozed_until is null or snoozed_until <= now())";
+
 /// How many of the session's highlights are open: neither marked seen by the user nor taken back by the agent, and not
 /// put off until later (#467), which stops counting as waiting on them until its time.
 pub async fn open_highlights(db: &PgPool, session: Uuid) -> sqlx::Result<usize> {
-    let count: i64 = sqlx::query_scalar(
-        "select count(*) from highlights \
-         where session_id = $1 and seen_at is null and retracted_at is null \
-           and (snoozed_until is null or snoozed_until <= now())",
-    )
+    let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select count(*) from highlights where session_id = $1 {OPEN_HIGHLIGHT}"
+    )))
     .bind(session)
     .fetch_one(db)
     .await?;

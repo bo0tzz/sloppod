@@ -305,19 +305,12 @@ async fn main() -> anyhow::Result<()> {
         quotas: quota::Quotas::new()?,
         spending: Default::default(),
     }));
-    // A message queued for a parked session's absent agent wakes the session.
+    // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
-    state.hub.set_waker(Arc::new(move |id| {
+    state.hub.set_waker(Arc::new(move |id, why| {
         let state = waker.clone();
-        Box::pin(async move {
-            match db::get_session(&state.db, id).await? {
-                Some(session) => {
-                    lifecycle::wake(&state, &session, "a message is queued for it").await
-                }
-                None => Ok(()),
-            }
-        })
+        Box::pin(async move { lifecycle::wake_queued(&state, id, why).await })
     }));
     let usage = state.clone();
     state.hub.set_usage_seen(Arc::new(move |id, update| {
@@ -424,6 +417,7 @@ async fn main() -> anyhow::Result<()> {
                 every.tick().await;
                 inference::park_idle(&state).await;
                 subsessions::park_finished(&state).await;
+                lifecycle::park_settled(&state).await;
             }
         });
     }

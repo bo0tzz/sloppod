@@ -238,6 +238,7 @@ impl Conn {
                 // message: one sent again is answered as before, and moves nothing.
                 let moved = match hub.is_new_prompt(session, &params).await {
                     Ok(true) => {
+                        crate::lifecycle::user_spoke(&self.state, session).await;
                         crate::sent_links::sent(&self.state, session, &params["prompt"]).await;
                         crate::endpoint::apply_pending(&self.state, session).await
                     }
@@ -250,6 +251,7 @@ impl Conn {
                 }
             }
             ("_session/steering", Some(session)) => {
+                crate::lifecycle::user_spoke(&self.state, session).await;
                 crate::sent_links::sent(&self.state, session, &params["prompt"]).await;
                 hub.steer(session, params).await
             }

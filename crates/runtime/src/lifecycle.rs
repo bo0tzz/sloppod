@@ -11,7 +11,7 @@ use crate::memini::MeminiAdmin;
 use crate::placement::{TOKEN_DIR, WORKDIR};
 use crate::pods::SESSION_LABEL;
 use crate::policies::SESSION_KEY;
-use crate::session::ParkError;
+use crate::session::{ParkError, WakeFor};
 use uuid::Uuid;
 
 use crate::{AppState, db};
@@ -259,7 +259,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
     state.hub.broadcast_session(id).await;
     state
         .hub
-        .notify(id, format!("sloppod: {what} See them with `list_grants`."))
+        .notify_info(id, format!("sloppod: {what} See them with `list_grants`."))
         .await;
 }
 
@@ -805,6 +805,25 @@ pub async fn roll_images(state: &AppState) {
 /// left as they are, and a deleted one stays parked until it's restored. `why` is logged, so a wake can be traced to
 /// what asked for it.
 pub async fn wake(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
+    wake_as(state, session, why, false).await
+}
+
+/// Wakes a parked session like [`wake`], for news it has to act on (#539): once it has dealt with it and gone quiet,
+/// with nothing raised for the user, [`park_settled`] parks it again.
+pub async fn wake_for_news(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+) -> anyhow::Result<()> {
+    wake_as(state, session, why, true).await
+}
+
+async fn wake_as(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+    news: bool,
+) -> anyhow::Result<()> {
     state
         .hub
         .wake(session.id, || async {
@@ -816,9 +835,65 @@ pub async fn wake(state: &AppState, session: &db::SessionRow, why: &str) -> anyh
             if current.deleted_at.is_some() {
                 anyhow::bail!("the session is deleted; restore it from Settings first");
             }
+            db::set_woken_for_news(&state.db, session.id, news).await?;
             place(state, &current).await
         })
         .await
+}
+
+/// Wakes a parked session for what's queued for its agent, as the hub asks. For news, a deleted session stays as it
+/// is, and so does a sub-session whose tree runs as many as ADR 27 allows: the news waits for its next wake.
+pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Result<()> {
+    let Some(session) = db::get_session(&state.db, id).await? else {
+        return Ok(());
+    };
+    if why == WakeFor::Message {
+        return wake(state, &session, "a message is queued for it").await;
+    }
+    if session.phase() != sloppod_protocol::api::Phase::Parked || session.deleted_at.is_some() {
+        return Ok(());
+    }
+    if session.parent_id.is_some()
+        && db::running_in_tree(&state.db, id).await? >= crate::subsessions::MAX_RUNNING
+    {
+        tracing::info!(session = %id, "not waking a sub-session for news: its tree runs as many as it may");
+        return Ok(());
+    }
+    wake_for_news(state, &session, "news it has to act on").await
+}
+
+/// The user wrote to the session: it's theirs again, not one woken for news (#539) to park once it's dealt with it.
+pub async fn user_spoke(state: &AppState, id: Uuid) {
+    if let Err(e) = db::set_woken_for_news(&state.db, id, false).await {
+        tracing::warn!(session = %id, error = %e, "noting the user wrote to a session");
+    }
+}
+
+/// How long a session woken for news (#539) has to have been quiet before it's parked again.
+const SETTLED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Parks again the work sessions woken for news (#539) that have dealt with it: quiet for [`SETTLED_AFTER`], with
+/// nothing waiting on the user. One that raised something for the user stays up until that's dealt with too.
+pub async fn park_settled(state: &AppState) {
+    let settled = match db::settled_after_news(&state.db, chrono::Utc::now() - SETTLED_AFTER).await
+    {
+        Ok(settled) => settled,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing sessions woken for news");
+            return;
+        }
+    };
+    for session in settled {
+        match park_quiet(state, &session).await {
+            Ok(true) => {
+                tracing::info!(session = %session.id, "parked a session that dealt with its news")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::info!(session = %session.id, error = %e, "not parking a session that dealt with its news now")
+            }
+        }
+    }
 }
 
 /// Stops a session and deletes its pod, volume, egress policy and keys.

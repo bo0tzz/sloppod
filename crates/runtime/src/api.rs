@@ -412,7 +412,7 @@ async fn add_repo(
         state.hub.broadcast_session(id).await;
         state
             .hub
-            .notify(
+            .notify_info(
                 id,
                 format!(
                     "sloppod: the user gave this session write access to {repo}. {}",
@@ -450,7 +450,7 @@ async fn add_repo_as(
     state.hub.broadcast_session(id).await;
     state
         .hub
-        .notify(
+        .notify_info(
             id,
             format!(
                 "sloppod: the user gave this session write access to {repo}. {}",
