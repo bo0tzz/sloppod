@@ -7,6 +7,9 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 - **The work order lives in sloppod's own work graph,** "sloppod" ([ADR 30](adr/0030-work-items.md)), not in a session's context, which compaction erodes. The parent session holds it at `plan`, sub-sessions at `track`. Read the frontier (`list_work`, `view: "frontier"`) before picking up work and after every compaction, and say so when switching away from it. New work gets an item linked to its issue; reordering is a plan proposal. (#255, the old Priorities issue, is closed.)
 - **Standing rule:** work that speeds up development, in and on sloppod, comes first.
 - **A new idea becomes a labelled issue, not work.** Start on something at once only when it's called urgent ("first priority", "fix this now").
+- **The reasons go on the items.** Why a group or item ranks where it does belongs in its description in the graph, next to the order, so a session that wasn't there when it was decided ranks new work the same way.
+- **Not everything needs an issue:** a trivial text fix goes straight to a pull request, and a flaky test gets fixed, not an issue of its own (CI retries a failed e2e test once meanwhile).
+- **Don't comment on an issue to restate it,** or to note details when picking it up: those go in the brief.
 - **Labels:** every issue gets an area label (`ui`, `harness`, `proposals`, `security`, `credentials`, `memory`, `ci`, `adr`, `prompt`, `testing`, `enforcement`), plus `dogfood` when it came from using sloppod, and `priority` or `needs discussion` where they apply. Check `gh label list`; don't invent labels.
 - **Design first where it's needed:** a change that contradicts or extends an ADR gets the ADR (or an amendment) proposed and discussed before it's built.
 - **Look before adding:** search the issues before filing one, and the ADRs before proposing one. A new ADR that restates an existing one is a dated amendment to that one instead, with only what's new.
@@ -15,15 +18,19 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 
 ## Talking to the user
 
-- **Decisions needed from the user go through `ask_user`**, not prose in a reply, where they scroll away and can't be told apart from a status update. Requests to act, like "merge this by hand", stay plain messages with the link.
-- **Check before claiming:** look up a pull request's state (`gh pr view <n> --json state,mergedAt`) right before saying it's waiting on the user. Things get merged fast.
+- **Decisions needed from the user go through `ask_user`**, not prose in a reply, where they scroll away and can't be told apart from a status update.
+- **Requests to act go in a highlight,** like "merge this by hand", with the link, as do answers to what they asked and serious findings. Don't repeat a highlight's content in the reply around it. A highlight that sums up others replaces them: retract the ones it covers.
+- **Check before claiming:** look up a pull request's state (`gh pr view <n> --json state,mergedAt,mergeable`) right before saying it's waiting on the user, and that it can merge before asking them to merge it. Things get merged fast.
 - **Make GitHub actions links,** e.g. the pull request to merge.
 - **Don't treat your own recommendation as the user's decision.** If they haven't answered, it's still open.
 - **Keep updates short:** what changed, what's waiting on them, and nothing they already know.
 
 ## Running sub-sessions
 
-The parent session manages, and sub-sessions ([ADR 27](adr/0027-sub-sessions.md)) do the work. The parent writes briefs, integrates, keeps the backlog and talks to the user. It codes only what can't be briefed faster than done, and even small changes go to an idle sub-session.
+The parent session manages, and sub-sessions ([ADR 27](adr/0027-sub-sessions.md)) do the work. The parent writes briefs, integrates, keeps the backlog and talks to the user. It codes only what can't be briefed faster than done, and even small changes go to an idle sub-session. Research and design (studying another project, reading a paper, working out an issue's design) are the parent's own work, not a sub-session's: their result is a judgement the parent has to stand behind.
+
+- **Name the model.** `spawn_session` takes one; don't rely on the default. Well-specified building goes to a cheaper model (DeepSeek through the LiteLLM endpoint, or Sonnet); harder or security-critical work to a bigger one. Leave `may_spawn` off: a child asks the parent when its work should split.
+- **Before `workspace: "copy"`, run `sync`.** The copy is a clone of the parent's volume taken while it runs, and misses what isn't flushed yet, such as a fresh `git fetch`'s objects (#512).
 
 - **One sub-session per issue.** A finished one can be reused for a follow-up in the same area: its volume keeps the checkout and build caches warm. Spawn a fresh one if its context looks muddled.
 - **Add sub-sessions slowly,** and talk the layout through with the user before a new batch.
@@ -39,7 +46,7 @@ The parent session manages, and sub-sessions ([ADR 27](adr/0027-sub-sessions.md)
 
   Use `report_done` with `head` for anything but the session branch.
 - **Branches:** a sub-session's branches are named after the parent's, so the parent proposes them as pull requests directly; no copying commits. Sub-sessions rebase onto main and resolve conflicts themselves, since they know their change best. Force pushes aren't allowed, so a rebased branch gets a new name (`-2`).
-- **Review findings go back to the sub-session that wrote the change.** It builds on the pull request's branch and pushes its own branch; the parent fast-forwards the PR branch and asks for the next round.
+- **Review findings go back to the sub-session that wrote the change.** It builds on the pull request's branch and pushes its own branch; the parent fast-forwards the PR branch and asks for the next round. Once a pull request is open, sub-sessions don't push to it, except to fix a failing CI run.
 - **Sub-sessions can't message each other;** the parent passes on what one needs from another, word for word where it's a design.
 - **The parent allocates migration numbers** across sub-sessions working at the same time, so no two pending migrations share one. A migration that depends on another (alters its table, say) gets a higher number, since a fresh database runs them in numeric order, and the two changes are proposed as a stack so the prerequisite merges first. Independent migrations don't need renumbering above ones already shipped: sqlx applies any migration not yet applied, whatever its number.
 
@@ -58,6 +65,8 @@ The parent session manages, and sub-sessions ([ADR 27](adr/0027-sub-sessions.md)
 ## Environment
 
 - Put work in `/workspace` (e.g. git worktrees under `/workspace/wt/`), never `/tmp`, which a pod restart wipes.
+- **UI tests run against a build:** `npm run test:e2e -- -g <pattern>` builds first; `npx playwright test` on its own serves the last `ui/build`, which may be stale.
+- **A session `Pending` isn't always waiting for room:** read the reason it shows (the scheduler's) before parking others for it.
 - "The user doesn't want to take this action right now. STOP…" as a tool result is Claude Code's cancel text, not a rejection: something cancelled the running tool call. On 2026-10-28 that was usually a notice steered into the call ([#259](https://github.com/bo0tzz/sloppod/issues/259), fixed by #264, which makes notices wait). But a user's own steer still interrupts a tool call on purpose, and Esc or Stop cancel the turn. So before calling it the bug, check what came in at that moment: a steered message from the user, or a cancel in the runtime's log (cancels and permission answers are logged with who sent them). If it was the user, treat it as their instruction.
 - Sessions can push workflow files once the push token asks for `workflows: write` (in progress).
 - **After a cluster roll** (node drains, upgrades): look for proposals stuck at `approved`, whose outcome couldn't be recorded (#326), and for pull requests whose head push guard turned auto-merge off. An MCP server that failed to connect when the agent started stays gone until its next start; memini can still be reached directly at `$MEMINI_BASE_URL/mcp` meanwhile.
