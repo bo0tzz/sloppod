@@ -1,7 +1,7 @@
 //! GitHub App client: installation tokens for the authorizer, and the API calls proposals need.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -132,6 +132,28 @@ fn query(pairs: &[(&str, &str)]) -> String {
 fn head_ref(repo: &str, branch: &str) -> String {
     let owner = repo.split('/').next().unwrap_or_default();
     format!("{owner}:{branch}")
+}
+
+/// A repository, a base commit and a head commit.
+type CommitPair = (String, String, String);
+
+/// What [`GitHubApp::conflicts`] found, by repository and the commits of base and head, so a pair that's waiting is
+/// worked out once.
+static CONFLICTS: LazyLock<Mutex<HashMap<CommitPair, Vec<String>>>> =
+    LazyLock::new(Default::default);
+
+/// The files a comparison changes, by path; `None` when GitHub's listing may be cut short (it stops at 300).
+fn changed_files(comparison: &Value) -> Option<HashMap<String, Value>> {
+    let files = comparison["files"].as_array()?;
+    if files.len() >= 300 {
+        return None;
+    }
+    Some(
+        files
+            .iter()
+            .filter_map(|f| Some((f["filename"].as_str()?.to_owned(), f.clone())))
+            .collect(),
+    )
 }
 
 /// A branch name as a URL path segment: its `/`s stay, since GitHub reads them as part of the name there.
@@ -1017,6 +1039,111 @@ impl GitHubApp {
                 )
             }
         }
+    }
+
+    /// The files that conflict when `base` is merged into the commit `head`, as `git merge` would find them, without
+    /// writing anything: GitHub merges only into a branch. A file changed on one side only can't conflict; one
+    /// changed on both is merged three ways here. Empty when it merges cleanly, and when that can't be told for sure
+    /// (a rename, or more files than GitHub lists), so a change that merges is never called conflicting.
+    pub async fn conflicts(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let base_sha = self.branch_sha(repo, base).await?;
+        let key = (repo.to_owned(), base_sha.clone(), head.to_owned());
+        if let Some(known) = CONFLICTS.lock().unwrap().get(&key) {
+            return Ok(known.clone());
+        }
+        let found = self.find_conflicts(repo, &base_sha, head).await?;
+        let mut known = CONFLICTS.lock().unwrap();
+        if known.len() >= 1000 {
+            known.clear();
+        }
+        known.insert(key, found.clone());
+        Ok(found)
+    }
+
+    async fn find_conflicts(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let theirs: Value = self
+            .repo_json(repo, &format!("/compare/{base}...{head}"))
+            .await?;
+        // Ahead, behind or identical: one side has all of the other.
+        if theirs["status"] != "diverged" {
+            return Ok(Vec::new());
+        }
+        let ancestor = theirs["merge_base_commit"]["sha"]
+            .as_str()
+            .context("comparison without merge base")?;
+        let ours: Value = self
+            .repo_json(repo, &format!("/compare/{ancestor}...{base}"))
+            .await?;
+        let (Some(ours), Some(theirs)) = (changed_files(&ours), changed_files(&theirs)) else {
+            return Ok(Vec::new());
+        };
+        let mut conflicts = Vec::new();
+        for (path, mine) in &ours {
+            let Some(other) = theirs.get(path) else {
+                continue;
+            };
+            let status = |f: &Value| f["status"].as_str().unwrap_or_default().to_owned();
+            let (mine_status, other_status) = (status(mine), status(other));
+            let moved = |s: &str| s == "renamed" || s == "copied";
+            if mine["sha"] == other["sha"] || moved(&mine_status) || moved(&other_status) {
+                continue;
+            }
+            let conflicting = match (mine_status.as_str(), other_status.as_str()) {
+                ("removed", "removed") => false,
+                // Changed on one side and deleted on the other.
+                ("removed", _) | (_, "removed") => true,
+                (mine_status, other_status) => {
+                    let original = if mine_status == "added" || other_status == "added" {
+                        Vec::new()
+                    } else {
+                        self.file_at(repo, path, ancestor).await?
+                    };
+                    let blob = |f: &Value| f["sha"].as_str().unwrap_or_default().to_owned();
+                    let mine = self.blob(repo, &blob(mine)).await?;
+                    let other = self.blob(repo, &blob(other)).await?;
+                    // Binary, which git doesn't merge: changed both ways, it conflicts.
+                    [&original, &mine, &other].iter().any(|b| b.contains(&0))
+                        || diffy::merge_bytes(&original, &mine, &other).is_err()
+                }
+            };
+            if conflicting {
+                conflicts.push(path.clone());
+            }
+        }
+        conflicts.sort();
+        Ok(conflicts)
+    }
+
+    async fn blob(&self, repo: &str, sha: &str) -> anyhow::Result<Vec<u8>> {
+        self.raw(repo, &format!("/git/blobs/{sha}")).await
+    }
+
+    async fn file_at(&self, repo: &str, path: &str, sha: &str) -> anyhow::Result<Vec<u8>> {
+        self.raw(
+            repo,
+            &format!("/contents/{}?ref={sha}", branch_in_path(path)),
+        )
+        .await
+    }
+
+    async fn raw(&self, repo: &str, path: &str) -> anyhow::Result<Vec<u8>> {
+        Ok(self
+            .repo_get(repo, path, "application/vnd.github.raw+json")
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?
+            .to_vec())
     }
 
     /// How many files the tree at commit `sha` has and their size in bytes, and whether GitHub's listing was cut
@@ -2651,5 +2778,209 @@ pub(crate) mod tests {
             ),
             json!({"title": "T", "body": "B"})
         );
+    }
+
+    mod conflicts {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::{Path, Query, State};
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        use super::super::*;
+
+        /// `main` is at `c1` and the head at `h1`, from their merge base `a0`; `f` is the file both may change.
+        #[derive(Default)]
+        struct Fake {
+            /// Status of `c1...h1`.
+            status: &'static str,
+            ours: Vec<Value>,
+            theirs: Vec<Value>,
+            /// Blobs by sha, and `f` at `a0`.
+            blobs: HashMap<&'static str, &'static [u8]>,
+            original: &'static [u8],
+            compares: AtomicUsize,
+        }
+
+        type Shared = State<Arc<Fake>>;
+
+        async fn commit(Path((_, _, reference)): Path<(String, String, String)>) -> Json<Value> {
+            let sha = if reference == "main" {
+                "c1".to_owned()
+            } else {
+                reference
+            };
+            Json(json!({"sha": sha}))
+        }
+
+        async fn compare(
+            State(fake): Shared,
+            Path((_, _, range)): Path<(String, String, String)>,
+        ) -> Json<Value> {
+            fake.compares.fetch_add(1, Ordering::SeqCst);
+            match range.as_str() {
+                "c1...h1" => Json(json!({
+                    "status": fake.status, "merge_base_commit": {"sha": "a0"}, "files": fake.theirs,
+                })),
+                "a0...c1" => Json(json!({"status": "ahead", "files": fake.ours})),
+                other => panic!("unexpected comparison {other}"),
+            }
+        }
+
+        async fn blob(
+            State(fake): Shared,
+            Path((_, _, sha)): Path<(String, String, String)>,
+        ) -> Response {
+            match fake.blobs.get(sha.as_str()) {
+                Some(bytes) => bytes.to_vec().into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        async fn contents(
+            State(fake): Shared,
+            Path((_, _, path)): Path<(String, String, String)>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> Response {
+            assert_eq!((path.as_str(), query["ref"].as_str()), ("f", "a0"));
+            fake.original.to_vec().into_response()
+        }
+
+        async fn conflicts(repo: &str, fake: Fake) -> (Arc<Fake>, GitHubApp, Vec<String>) {
+            let fake = Arc::new(fake);
+            let router = Router::new()
+                .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
+                .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
+                .route("/repos/{owner}/{name}/git/blobs/{sha}", get(blob))
+                .route("/repos/{owner}/{name}/contents/{*path}", get(contents))
+                .with_state(fake.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
+            let found = app.conflicts(repo, "main", "h1").await.unwrap();
+            (fake, app, found)
+        }
+
+        fn file(name: &str, status: &str, sha: &str) -> Value {
+            json!({"filename": name, "status": status, "sha": sha})
+        }
+
+        const ORIGINAL: &[u8] = b"1\n2\n3\n4\n5\n6\n7\n8\n";
+
+        /// Both sides change `f` (to blobs `o1` and `t1`), and `main` also changes `g`.
+        fn both_change(ours: &'static [u8], theirs: &'static [u8]) -> Fake {
+            Fake {
+                status: "diverged",
+                ours: vec![file("f", "modified", "o1"), file("g", "modified", "g1")],
+                theirs: vec![file("f", "modified", "t1")],
+                blobs: HashMap::from([("o1", ours), ("t1", theirs)]),
+                original: ORIGINAL,
+                ..Fake::default()
+            }
+        }
+
+        // Each case its own repository: what's found is remembered by repository and commits.
+        #[tokio::test]
+        async fn changes_apart_merge_and_the_same_lines_changed_two_ways_conflict() {
+            let apart = both_change(
+                b"one\n2\n3\n4\n5\n6\n7\n8\n",
+                // One line apart, as `git merge` merges them.
+                b"1\n2\nthree\n4\n5\n6\n7\n8\n",
+            );
+            assert!(conflicts("o/apart", apart).await.2.is_empty());
+
+            let same = both_change(b"one\n2\n3\n4\n5\n6\n7\n8\n", b"uno\n2\n3\n4\n5\n6\n7\n8\n");
+            assert_eq!(conflicts("o/same", same).await.2, ["f"]);
+
+            let binary = both_change(b"\0one", b"\0two");
+            assert_eq!(conflicts("o/binary", binary).await.2, ["f"]);
+        }
+
+        #[tokio::test]
+        async fn a_file_changed_on_one_side_or_the_same_way_on_both_merges() {
+            let apart = Fake {
+                status: "diverged",
+                ours: vec![file("g", "modified", "g1")],
+                theirs: vec![file("f", "modified", "t1")],
+                ..Fake::default()
+            };
+            assert!(conflicts("o/disjoint", apart).await.2.is_empty());
+
+            // No blobs to read: the same blob on both sides.
+            let same = Fake {
+                status: "diverged",
+                ours: vec![file("f", "modified", "t1")],
+                theirs: vec![file("f", "modified", "t1")],
+                ..Fake::default()
+            };
+            assert!(conflicts("o/alike", same).await.2.is_empty());
+
+            for status in ["ahead", "behind", "identical"] {
+                let one_sided = Fake {
+                    status,
+                    theirs: vec![file("f", "modified", "t1")],
+                    ..Fake::default()
+                };
+                let (fake, ..) = conflicts(&format!("o/{status}"), one_sided).await;
+                assert_eq!(fake.compares.load(Ordering::SeqCst), 1, "{status}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_change_on_a_deleted_file_or_two_different_new_ones_conflict() {
+            let deleted = Fake {
+                status: "diverged",
+                ours: vec![file("f", "removed", "o1")],
+                theirs: vec![file("f", "modified", "t1")],
+                ..Fake::default()
+            };
+            assert_eq!(conflicts("o/deleted", deleted).await.2, ["f"]);
+
+            let added = Fake {
+                status: "diverged",
+                ours: vec![file("f", "added", "o1")],
+                theirs: vec![file("f", "added", "t1")],
+                blobs: HashMap::from([("o1", &b"one\n"[..]), ("t1", &b"two\n"[..])]),
+                ..Fake::default()
+            };
+            assert_eq!(conflicts("o/added", added).await.2, ["f"]);
+        }
+
+        /// Only what's sure to conflict is called conflicting: not a rename git may follow, nor a listing GitHub cut.
+        #[tokio::test]
+        async fn what_can_t_be_told_for_sure_is_taken_to_merge() {
+            let renamed = Fake {
+                status: "diverged",
+                ours: vec![file("f", "renamed", "o1")],
+                theirs: vec![file("f", "modified", "t1")],
+                ..Fake::default()
+            };
+            assert!(conflicts("o/renamed", renamed).await.2.is_empty());
+
+            let many = Fake {
+                status: "diverged",
+                ours: (0..300)
+                    .map(|i| file(&format!("f{i}"), "removed", "o"))
+                    .collect(),
+                theirs: (0..300)
+                    .map(|i| file(&format!("f{i}"), "modified", "t"))
+                    .collect(),
+                ..Fake::default()
+            };
+            assert!(conflicts("o/many", many).await.2.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_pair_of_commits_is_worked_out_once() {
+            let same = both_change(b"one\n2\n3\n4\n5\n6\n7\n8\n", b"uno\n2\n3\n4\n5\n6\n7\n8\n");
+            let (fake, app, found) = conflicts("o/once", same).await;
+            assert_eq!(found, ["f"]);
+            assert_eq!(app.conflicts("o/once", "main", "h1").await.unwrap(), ["f"]);
+            assert_eq!(fake.compares.load(Ordering::SeqCst), 2);
+        }
     }
 }

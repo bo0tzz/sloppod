@@ -826,6 +826,8 @@ pub struct Followed {
     /// Whether the change in `payload`, at the commits it pins, is still the one that was reviewed, so a review it
     /// passed holds.
     pub same_change: bool,
+    /// What conflicts, when what it moved onto doesn't merge cleanly with it: then it can't open as it is (#535).
+    pub conflict: Option<String>,
 }
 
 /// An outward action the agent can propose and a human approves (ADR 3).
@@ -884,6 +886,16 @@ pub trait ProposalKind: Send + Sync {
         _session: &SessionContext,
         _payload: &Value,
     ) -> Result<Option<Followed>> {
+        Ok(None)
+    }
+    /// What conflicts, when an undecided proposal's change no longer merges cleanly into what it's proposed onto,
+    /// e.g. a pull request whose base moved on under it: one that can't open cleanly is withdrawn (#535). `None`
+    /// while it merges, or can't conflict. The runtime asks now and then while a proposal is undecided.
+    async fn conflict(
+        &self,
+        _session: &SessionContext,
+        _payload: &Value,
+    ) -> Result<Option<String>> {
         Ok(None)
     }
     /// Applies the reviewer's edits, sent along with the approval, to the payload.

@@ -164,7 +164,20 @@ impl ProposalKind for PullRequest {
             payload,
             note: followed.note,
             same_change,
+            conflict: followed.conflict,
         }))
+    }
+
+    async fn conflict(&self, session: &SessionContext, payload: &Value) -> Result<Option<String>> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let (Some(base), Some(head), Some(head_sha)) = (
+            payload["base"].as_str(),
+            payload["head"].as_str(),
+            payload["head_sha"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        conflict_with_base(&*self.app(session, repo).await?, repo, base, head, head_sha).await
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {
@@ -515,7 +528,22 @@ impl ProposalKind for Stack {
             payload: prepared,
             note: followed.note,
             same_change,
+            conflict: followed.conflict,
         }))
+    }
+
+    /// Only the bottom pull request's base moves by itself; the layers above are the session's own branches.
+    async fn conflict(&self, session: &SessionContext, payload: &Value) -> Result<Option<String>> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let (Some(base), Some(bottom)) = (payload["base"].as_str(), stack_layers(payload).first())
+        else {
+            return Ok(None);
+        };
+        let (Some(head), Some(head_sha)) = (bottom["head"].as_str(), bottom["head_sha"].as_str())
+        else {
+            return Ok(None);
+        };
+        conflict_with_base(&*self.app(session, repo).await?, repo, base, head, head_sha).await
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {
@@ -703,6 +731,8 @@ struct FollowedBase {
     same_change: bool,
     /// The commit of `head` that was compared: what preparing it again has to pin for `same_change` to hold.
     head_sha: String,
+    /// What conflicts, when the new base couldn't be merged into `head`.
+    conflict: Option<String>,
 }
 
 /// Follows a merged base. With a merge commit, what merged with it is in the new base's history and drops out of the
@@ -729,6 +759,7 @@ async fn follow_base(
         "`{base}` merged into `{new}` ({pulls}) and is gone, so it now merges into `{new}`"
     );
     let mut tip = app.branch_sha(repo, head).await.map_err(err)?;
+    let mut conflict = None;
     if !app
         .contains(repo, new, &moved.merged_sha)
         .await
@@ -737,7 +768,11 @@ async fn follow_base(
         let message = format!(
             "Merge {new} into {head}\n\n{base} was squashed or rebased into {new}; this leaves out its commits."
         );
-        match app.merge_into(repo, head, new, &message).await.map_err(err)? {
+        match app
+            .merge_into(repo, head, new, &message)
+            .await
+            .map_err(err)?
+        {
             Some(merged) => {
                 note.push_str(&format!(
                     ". It was squashed or rebased, so sloppod merged `{new}` into `{head}` (now at {merged:.7}) to \
@@ -745,10 +780,13 @@ async fn follow_base(
                 ));
                 tip = merged;
             }
-            None => note.push_str(&format!(
-                ". It was squashed or rebased, and `{new}` conflicts with `{head}`, so the change still carries what \
-                 merged with `{base}`: merge `{new}` into `{head}` yourself"
-            )),
+            None => {
+                note.push_str(&format!(
+                    ". It was squashed or rebased, and `{new}` conflicts with `{head}`, so the change still carries what \
+                     merged with `{base}`: merge `{new}` into `{head}` yourself"
+                ));
+                conflict = Some(format!("`{head}` conflicts with `{new}`"));
+            }
         }
     }
     let proposed = app
@@ -765,7 +803,28 @@ async fn follow_base(
         note,
         same_change,
         head_sha: tip,
+        conflict,
     }))
+}
+
+/// What conflicts when `base` is merged into `head`, proposed at `head_sha` (#535).
+async fn conflict_with_base(
+    app: &GitHubApp,
+    repo: &str,
+    base: &str,
+    head: &str,
+    head_sha: &str,
+) -> Result<Option<String>> {
+    let files = app.conflicts(repo, base, head_sha).await.map_err(err)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let files = files
+        .iter()
+        .map(|f| format!("`{f}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(Some(format!("`{head}` conflicts with `{base}` in {files}")))
 }
 
 /// Where an open pull request onto another branch, which was approved to merge itself, stands (#531).
@@ -1164,6 +1223,7 @@ mod tests {
             let followed = follow(&app).await.unwrap();
             assert_eq!(followed.base, "main");
             assert!(followed.same_change);
+            assert_eq!(followed.conflict, None);
             assert_eq!(followed.head_sha, "b1");
             assert!(
                 followed
@@ -1182,6 +1242,7 @@ mod tests {
             assert_eq!(followed.base, "main");
             // What's left is the change that was proposed.
             assert!(followed.same_change);
+            assert_eq!(followed.conflict, None);
             assert_eq!(followed.head_sha, "m1");
             assert!(
                 followed
@@ -1213,6 +1274,11 @@ mod tests {
                     .contains("merge `main` into `sloppod/a-two` yourself"),
                 "{}",
                 followed.note
+            );
+            // An undecided proposal is withdrawn for it (#535).
+            assert_eq!(
+                followed.conflict.as_deref(),
+                Some("`sloppod/a-two` conflicts with `main`")
             );
         }
 
