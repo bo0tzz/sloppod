@@ -13,6 +13,7 @@ class Account {
   #loaded = false;
   #watching = false;
   #inFlight = false;
+  #again = false;
 
   /**
    * Whether the runtime has been redeployed since this page was built (#448): the JavaScript running here is older
@@ -35,7 +36,11 @@ class Account {
   }
 
   refresh() {
-    if (this.#inFlight) return;
+    // Asked for while a read is under way, it reads again after that one: it may have been answered before a redeploy.
+    if (this.#inFlight) {
+      this.#again = true;
+      return;
+    }
     this.#inFlight = true;
     api
       .me()
@@ -46,7 +51,13 @@ class Account {
         this.#loaded = true;
       })
       .catch(() => {})
-      .finally(() => (this.#inFlight = false));
+      .finally(() => {
+        this.#inFlight = false;
+        if (this.#again) {
+          this.#again = false;
+          this.refresh();
+        }
+      });
   }
 }
 
