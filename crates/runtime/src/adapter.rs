@@ -261,6 +261,13 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
          from what this one wrote down, since every call re-reads the whole context. That's about where to stop, not \
          how much to do: give the batch the care it needs.\n",
     );
+    if matches!(session.role, SessionRole::Work) {
+        // Settling (#509) is a work session's; a sub-session parks after its report.
+        text.push_str(
+            "Once every pull request this session opened has merged or closed and nothing waits on the user, it's \
+             parked as done by itself; a message wakes it.\n",
+        );
+    }
     if history {
         text.push_str(&format!(
             "- Earlier sessions' histories can be searched: `sessions_search` finds what was said or decided, each \
@@ -883,6 +890,13 @@ mod tests {
         assert!(!session_prompt(&reads, true, false).contains("the work graph"));
         let memory = session_prompt(&context(), true, true);
         assert!(memory.contains("memory: decisions") && !memory.contains("session:seq"));
+
+        // A work session settles once its pull requests land (#509); a sub-session parks after its report instead.
+        assert!(bare.contains("parked as done by itself"));
+        let mut child = context();
+        child.session.role = SessionRole::SubSession { parent: "p".into() };
+        let child = session_prompt(&child, true, false);
+        assert!(child.contains("# Short sessions") && !child.contains("parked as done by itself"));
 
         // A reviewer doesn't act, so it isn't told.
         let mut review = context();

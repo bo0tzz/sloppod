@@ -240,6 +240,10 @@ pub mod api {
         /// until the owner verifies it (`POST /sessions/{id}/history/verify`, #506).
         #[serde(default)]
         pub history_unverified: bool,
+        /// When it settled, while it's parked for that (#509): a work session parks by itself once every pull request
+        /// it opened has merged or closed and it has gone quiet. Any change of phase, waking it included, clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub settled_at: Option<String>,
         /// Its tags, labels to find it by (ADR 31), in the order they were added.
         #[serde(default)]
         pub tags: Vec<SessionTag>,

@@ -168,13 +168,14 @@ async fn insert_link(
 }
 
 /// Brings the owner's links to sessions in line with the sessions: open while one acts, finished once it has
-/// reported its work done (a sub-session's executed report), abandoned once it's parked, stopped or deleted without
-/// having reported. `only` limits it to one session.
+/// reported its work done (a sub-session's executed report) or settled with its pull requests merged or closed
+/// (#509), abandoned once it's parked, stopped or deleted otherwise. `only` limits it to one session.
 pub async fn sessions(db: &PgPool, only: Option<Uuid>) -> WorkResult<usize> {
     let linked: Vec<(String, String, String)> = sqlx::query_as(
         "select distinct g.owner, l.target, \
            case when exists (select 1 from proposals p where p.session_id = s.id \
                              and p.kind = 'sloppod.session.report' and p.status = 'executed') then 'finished' \
+                when s.deleted_at is null and s.phase = 'parked' and s.settled_at is not null then 'finished' \
                 when s.deleted_at is null and s.phase not in ('parked', 'stopped') then 'open' \
                 else 'abandoned' end \
          from work_links l join work_items i on i.id = l.item_id join work_graphs g on g.id = i.graph_id \
@@ -654,6 +655,35 @@ mod tests {
             .unwrap();
         sessions(&db, None).await.unwrap();
         assert_eq!(stored_status(&db, fix).await, "abandoned");
+    }
+
+    /// A session that settled with its pull requests landed (#509) has finished its work, and one woken again hasn't.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_settled_session_finishes_its_link(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let worker = session(&db).await;
+        let fix = new_item(&db, graph, "fix").await;
+        link(
+            &db,
+            fix,
+            LinkKind::Session,
+            &worker.to_string(),
+            Role::Completes,
+        )
+        .await;
+        crate::db::set_settled(&db, worker, true).await.unwrap();
+        crate::db::set_phase(&db, worker, sloppod_protocol::api::Phase::Parked)
+            .await
+            .unwrap();
+        sessions(&db, None).await.unwrap();
+        assert_eq!(stored_status(&db, fix).await, "finished");
+        assert_eq!(state(&db, fix).await, "done");
+        crate::db::set_phase(&db, worker, sloppod_protocol::api::Phase::Starting)
+            .await
+            .unwrap();
+        sessions(&db, None).await.unwrap();
+        assert_eq!(stored_status(&db, fix).await, "open");
+        assert_eq!(state(&db, fix).await, "active");
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
