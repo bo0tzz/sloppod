@@ -39,7 +39,7 @@ const ROW_CAP: i32 = 100_000;
 ///   there's nothing the reader's repositories cover.
 ///
 /// It reads the grants the rows carry, so a caller that has just loaded them decides from the grants as they are.
-pub fn may_read(reader: &SessionRow, target: &SessionRow, exposed: &[String]) -> bool {
+pub fn may_read(reader: &SessionRow, target: &SessionRow, exposure: &Exposure) -> bool {
     if reader.kind != SessionKind::Work {
         return false;
     }
@@ -57,7 +57,10 @@ pub fn may_read(reader: &SessionRow, target: &SessionRow, exposed: &[String]) ->
         return false;
     }
     let held = repos(&reader.grants());
-    let theirs = repos_of(target, exposed);
+    if exposure.unverified {
+        return false;
+    }
+    let theirs = repos_of(target, &exposure.repos);
     !theirs.is_empty()
         && theirs
             .iter()
@@ -86,18 +89,48 @@ fn repos_of(session: &SessionRow, exposed: &[String]) -> Vec<String> {
     repos
 }
 
-/// Every repository each of these sessions has held a grant of, past ones included.
-async fn exposed(db: &PgPool, sessions: &[SessionRow]) -> sqlx::Result<HashMap<Uuid, Vec<String>>> {
+/// What a session's history has been exposed to beyond what its row and current grants say.
+#[derive(Debug, Default)]
+pub struct Exposure {
+    /// Every repository it has held a grant of, past ones included (`session_repos`).
+    pub repos: Vec<String>,
+    /// It existed before `session_repos` did, so grants it lost then can't be told: closed to other sessions until the
+    /// owner verifies it (`history_unverified`).
+    pub unverified: bool,
+}
+
+/// What each of these sessions' histories has been exposed to.
+async fn exposed(db: &PgPool, sessions: &[SessionRow]) -> sqlx::Result<HashMap<Uuid, Exposure>> {
     let ids: Vec<Uuid> = sessions.iter().map(|s| s.id).collect();
-    let mut map: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut map: HashMap<Uuid, Exposure> = HashMap::new();
     for row in sqlx::query("select session_id, repo from session_repos where session_id = any($1)")
         .bind(&ids)
         .fetch_all(db)
         .await?
     {
-        map.entry(row.get(0)).or_default().push(row.get(1));
+        map.entry(row.get(0)).or_default().repos.push(row.get(1));
+    }
+    for row in sqlx::query("select session_id from history_unverified where session_id = any($1)")
+        .bind(&ids)
+        .fetch_all(db)
+        .await?
+    {
+        map.entry(row.get(0)).or_default().unverified = true;
     }
     Ok(map)
+}
+
+/// The owner's word that a session's history, from before its repositories were tracked, has only been exposed to the
+/// ones it names now; whether it was is theirs to know. Whether it was waiting for it.
+pub async fn verify(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("delete from history_unverified where session_id = $1")
+            .bind(session)
+            .execute(db)
+            .await?
+            .rows_affected()
+            > 0,
+    )
 }
 
 /// The sessions `reader` may read, newest activity first: its own, and the others [`may_read`] lets it, with `only`
@@ -118,7 +151,7 @@ pub async fn readable(
             may_read(
                 reader,
                 target,
-                exposed.get(&target.id).map_or(&[][..], Vec::as_slice),
+                exposed.get(&target.id).unwrap_or(&Exposure::default()),
             )
         })
         .collect())
@@ -557,7 +590,8 @@ async fn list(
         .filter(|r| !r.is_empty());
     let all = readable(db, reader, None).await?;
     let past = exposed(db, &all).await?;
-    let repos_of = |s: &SessionRow| repos_of(s, past.get(&s.id).map_or(&[][..], Vec::as_slice));
+    let repos_of =
+        |s: &SessionRow| repos_of(s, past.get(&s.id).map_or(&[][..], |e| e.repos.as_slice()));
     let sessions: Vec<&SessionRow> = all
         .iter()
         .filter(|s| repo.is_none_or(|wanted| repos_of(s).iter().any(|r| same_repo(r, wanted))))
@@ -758,7 +792,7 @@ mod tests {
     #[test]
     fn a_session_always_reads_its_own() {
         let mine = with("alice", &[]);
-        assert!(may_read(&mine, &mine, &[]));
+        assert!(may_read(&mine, &mine, &Exposure::default()));
     }
 
     #[test]
@@ -770,32 +804,64 @@ mod tests {
             with(owner, &held)
         };
         // A repository the reader holds, in either spelling.
-        assert!(may_read(&reader, &on("alice", &["a/one"]), &[]));
-        assert!(may_read(&reader, &on("alice", &["A/One"]), &[]));
-        assert!(may_read(&reader, &on("alice", &["a/one", "a/two"]), &[]));
+        assert!(may_read(
+            &reader,
+            &on("alice", &["a/one"]),
+            &Exposure::default()
+        ));
+        assert!(may_read(
+            &reader,
+            &on("alice", &["A/One"]),
+            &Exposure::default()
+        ));
+        assert!(may_read(
+            &reader,
+            &on("alice", &["a/one", "a/two"]),
+            &Exposure::default()
+        ));
         // One it doesn't hold, or one it holds and one it doesn't.
-        assert!(!may_read(&reader, &on("alice", &["a/three"]), &[]));
-        assert!(!may_read(&reader, &on("alice", &["a/one", "a/three"]), &[]));
+        assert!(!may_read(
+            &reader,
+            &on("alice", &["a/three"]),
+            &Exposure::default()
+        ));
+        assert!(!may_read(
+            &reader,
+            &on("alice", &["a/one", "a/three"]),
+            &Exposure::default()
+        ));
         // On no repository: nothing the reader's cover.
-        assert!(!may_read(&reader, &on("alice", &[]), &[]));
+        assert!(!may_read(&reader, &on("alice", &[]), &Exposure::default()));
         // The repository named on the row counts too.
         let mut named = on("alice", &[]);
         named.repo = Some("a/three".into());
-        assert!(!may_read(&reader, &named, &[]));
+        assert!(!may_read(&reader, &named, &Exposure::default()));
         named.repo = Some("a/one".into());
-        assert!(may_read(&reader, &named, &[]));
+        assert!(may_read(&reader, &named, &Exposure::default()));
         // Another owner's, whatever the repository.
-        assert!(!may_read(&reader, &on("bob", &["a/one"]), &[]));
+        assert!(!may_read(
+            &reader,
+            &on("bob", &["a/one"]),
+            &Exposure::default()
+        ));
         // Without the grant, even a session on the reader's own repository.
         let without = with("alice", &[repo("a/one")]);
-        assert!(!may_read(&without, &on("alice", &["a/one"]), &[]));
+        assert!(!may_read(
+            &without,
+            &on("alice", &["a/one"]),
+            &Exposure::default()
+        ));
         // A grant of history alone covers no repository.
         let none = with("alice", &[history]);
-        assert!(!may_read(&none, &on("alice", &["a/one"]), &[]));
+        assert!(!may_read(
+            &none,
+            &on("alice", &["a/one"]),
+            &Exposure::default()
+        ));
         // Deleted sessions are left out.
         let mut deleted = on("alice", &["a/one"]);
         deleted.deleted_at = Some(Utc::now());
-        assert!(!may_read(&reader, &deleted, &[]));
+        assert!(!may_read(&reader, &deleted, &Exposure::default()));
     }
 
     #[test]
@@ -805,15 +871,15 @@ mod tests {
             let mut reader = with("alice", &held);
             reader.kind = kind;
             let other = with("alice", &[repo("a/one")]);
-            assert!(!may_read(&reader, &other, &[]));
-            assert!(!may_read(&reader, &reader, &[]));
+            assert!(!may_read(&reader, &other, &Exposure::default()));
+            assert!(!may_read(&reader, &reader, &Exposure::default()));
         }
         // Nor is a reviewer's or utility session's history readable.
         let reader = with("alice", &held);
         for kind in [SessionKind::Review, SessionKind::Utility] {
             let mut target = with("alice", &[repo("a/one")]);
             target.kind = kind;
-            assert!(!may_read(&reader, &target, &[]));
+            assert!(!may_read(&reader, &target, &Exposure::default()));
         }
     }
 
@@ -821,10 +887,17 @@ mod tests {
     fn a_repository_once_held_still_bounds_who_reads_the_history() {
         let reader = with("alice", &[("history", json!({})), repo("a/one")]);
         let target = with("alice", &[repo("a/one")]);
-        assert!(may_read(&reader, &target, &[]));
+        let seen = |repos: &[&str], unverified: bool| Exposure {
+            repos: repos.iter().map(|r| r.to_string()).collect(),
+            unverified,
+        };
+        assert!(may_read(&reader, &target, &Exposure::default()));
         // The target also held a/two once; what it read there is in its history, grant gone or not.
-        assert!(!may_read(&reader, &target, &["A/Two".to_owned()]));
-        assert!(may_read(&reader, &target, &["A/One".to_owned()]));
+        assert!(!may_read(&reader, &target, &seen(&["A/Two"], false)));
+        assert!(may_read(&reader, &target, &seen(&["A/One"], false)));
+        // A history from before the boundary was tracked is closed to others, but its own session reads it.
+        assert!(!may_read(&reader, &target, &seen(&[], true)));
+        assert!(may_read(&target, &target, &seen(&[], true)));
     }
 
     #[test]
@@ -1300,6 +1373,44 @@ mod db_tests {
             .is_ok()
         );
     }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_history_from_before_the_boundary_was_tracked_is_closed_until_verified(db: PgPool) {
+        let reader = make(&db, "alice", "reader", Some("a/one"), vec![history()]).await;
+        let old = make(&db, "alice", "old", Some("a/one"), vec![]).await;
+        say(&db, &old, "agent", "something read in a/two").await;
+        // As it was before the migration: a/two's grant already gone, nothing recorded of it, nothing marked.
+        sqlx::query("delete from session_repos")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("delete from history_unverified")
+            .execute(&db)
+            .await
+            .unwrap();
+        let migration = include_str!("../migrations/0048_session_history.sql");
+        sqlx::raw_sql(&migration[migration.find("insert into history_unverified").unwrap()..])
+            .execute(&db)
+            .await
+            .unwrap();
+        // A session made after it isn't marked.
+        let new = make(&db, "alice", "new", Some("a/one"), vec![]).await;
+
+        let target = |s: &SessionRow| json!({"session": s.id.to_string()});
+        assert!(ask(&db, &reader, READ, target(&old)).await.is_err());
+        assert!(ask(&db, &reader, READ, target(&new)).await.is_ok());
+        // Its own session still reads it.
+        assert!(
+            ask(&db, &old, READ, json!({}))
+                .await
+                .unwrap()
+                .contains("a/two")
+        );
+        // Verified, it opens.
+        assert!(verify(&db, old.id).await.unwrap());
+        assert!(!verify(&db, old.id).await.unwrap());
+        assert!(ask(&db, &reader, READ, target(&old)).await.is_ok());
+    }
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_read_is_a_verbatim_range_that_says_when_it_cut(db: PgPool) {
         let me = make(&db, "alice", "me", None, vec![]).await;
@@ -1429,7 +1540,8 @@ mod db_tests {
             .unwrap();
         // Only the part of the migration that builds the table's rows.
         let migration = include_str!("../migrations/0048_session_history.sql");
-        let backfill = &migration[migration.find("do $$").unwrap()..];
+        let backfill = &migration
+            [migration.find("do $$").unwrap()..migration.find("-- Sessions that existed").unwrap()];
         sqlx::raw_sql(backfill).execute(&db).await.unwrap();
         assert_eq!(rows(&db).await, live);
     }

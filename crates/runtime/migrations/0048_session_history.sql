@@ -121,3 +121,12 @@ begin
             values (cur_session, cur_seq, cur_last, cur_role, cur_block, cur_body);
     end if;
 end $$;
+
+-- Sessions that existed before this migration may have held repositories whose grants were revoked or ran out before
+-- `session_repos` existed, and their histories still hold what was read there. That can't be reconstructed, so such a
+-- history is closed to other sessions until its owner verifies its boundary (`POST /sessions/{id}/history/verify`);
+-- a session always reads its own. Sessions made after this don't need it: the trigger above sees every grant.
+create table history_unverified (
+    session_id uuid primary key references sessions on delete cascade
+);
+insert into history_unverified (session_id) select id from sessions where kind = 'work' on conflict do nothing;
