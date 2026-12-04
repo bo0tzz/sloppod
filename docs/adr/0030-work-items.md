@@ -62,7 +62,7 @@ Open questions:
 
 - Whether `blocks` should also be inferred, e.g. from stacked pull requests or a migration depending on another.
 - Whether an item that links an issue mirrors its title and closes it when done, or only reads from it.
-- How items move to projects once projects exist, and whether a sub-session's items are visible to its siblings.
+- Whether a sub-session's items are visible to its siblings. (Projects became tags, [ADR 31](0031-tags.md); whether a tag offers a graph is left open there.)
 - Whether an item can block one in another graph, e.g. a shared dependency of two projects, or whether that's a sign they're one graph.
 
 2026-10-29: stage 1 is built ([#384](https://github.com/bo0tzz/sloppod/issues/384)): graphs, items, edges, links and events in the database, the rules in one module, and the owner's REST API (`docs/api.md`, "Work"). Choices this ADR left open:
