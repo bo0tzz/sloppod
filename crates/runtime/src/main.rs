@@ -111,7 +111,6 @@ pub struct Inner {
     pub ca: Arc<tls::Ca>,
     pub authz_addr: SocketAddr,
     pub agents: adapter::Agents,
-    pub instructions: Option<String>,
     /// The runtime's own small model calls (ADR 26).
     pub inference: inference::Inference,
     pub suggestions: starting::Suggestions,
@@ -274,10 +273,6 @@ async fn main() -> anyhow::Result<()> {
         config.session_image_pull_policy.clone(),
         pods.clone(),
     ));
-    let instructions = match &config.instructions_file {
-        Some(path) => Some(std::fs::read_to_string(path).context("reading instructions")?),
-        None => None,
-    };
 
     // The runtime's own addresses, which servers an owner names can't point back at.
     let own: Vec<std::net::IpAddr> = [Some(authz_addr.ip()), config.pod_ip]
@@ -305,7 +300,6 @@ async fn main() -> anyhow::Result<()> {
         inference_streams: Default::default(),
         authz_addr,
         agents,
-        instructions,
         inference: inference::Inference::default(),
         suggestions: starting::Suggestions::default(),
         tool_streams: mcp::ToolStreams::default(),

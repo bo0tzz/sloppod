@@ -429,7 +429,7 @@ POST   /api/v1/work/items/{id}/state           -> WorkItem         body: {state}
 POST   /api/v1/work/items/{id}/move            -> WorkItem         body: {parent_id?, after?}; parent_id null for the top level, left out to stay
 POST   /api/v1/work/items/{id}/blocks          -> WorkItem         body: {item}; this item blocks `item` (no-op if it does)
 DELETE /api/v1/work/items/{id}/blocks/{other}  -> WorkItem         it no longer blocks `other`
-POST   /api/v1/work/items/{id}/links           -> WorkLink (201)   body: {kind, target, role}; 409 if it links that already
+POST   /api/v1/work/items/{id}/links           -> WorkLink (201)   body: {kind, target, role}; 409 if the item already links that target
 PATCH  /api/v1/work/links/{id}                 -> WorkLink         body: {status}
 DELETE /api/v1/work/links/{id}                 -> 204
 GET    /api/v1/work/items/{id}/history         -> WorkEvent[]      oldest first: its changes, and those of the edges it blocks through

@@ -153,10 +153,6 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_VERSION")]
     pub version: Option<String>,
 
-    /// Instructions rendered into every session as the agent's user-level instructions.
-    #[arg(long, env = "SLOPPOD_INSTRUCTIONS_FILE")]
-    pub instructions_file: Option<PathBuf>,
-
     /// Hosts sessions may reach directly, without the authorizer (package registries).
     #[arg(long, env = "SLOPPOD_DIRECT_HOSTS", value_delimiter = ',', default_value = DEFAULT_DIRECT_HOSTS)]
     pub direct_hosts: Vec<String>,

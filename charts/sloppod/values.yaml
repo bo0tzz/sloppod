@@ -13,12 +13,9 @@ session:
   storage:
     size: 20Gi
     storageClass: ""
-    # A session's workspace volume grows before it fills up (#479): when its supervisor reports this much of it used
-    # (a fraction), the runtime asks for a bigger claim, a fraction of its size more (never less than 5Gi), up to
-    # maxSize. The storage class has to allow expansion (`allowVolumeExpansion`); where it doesn't, or the maximum is
-    # reached, the session is told once that it can't grow and should clean up.
-    growAt: 0.85
-    growBy: 0.5
+    # A session's workspace volume grows before it fills up (#479), up to this. The storage class has to allow
+    # expansion (`allowVolumeExpansion`); where it doesn't, or the maximum is reached, the session is told once that
+    # it can't grow and should clean up.
     maxSize: 100Gi
   cpu: ""
   memory: 4Gi
@@ -50,13 +47,6 @@ memory:
   # Prepended to every memory namespace, e.g. `dev/` for a test install.
   namespacePrefix: ""
 
-# Rendered into every work session as the agent's user-level instructions (CLAUDE.md), ahead of each user's own,
-# which they set in Settings.
-instructions: ""
-
-# CA bundle inside Cilium's Envoy for verifying real upstreams.
-envoyTrustedCA: /etc/ssl/certs/ca-certificates.crt
-
 # The cluster's DNS domain. Sessions can look up names under it, and otherwise only the hosts they may reach.
 clusterDomain: cluster.local
 
@@ -72,7 +62,7 @@ resources:
     cpu: 50m
     memory: 128Mi
   limits:
-    memory: 512Mi
+    memory: 2Gi
 
 podAnnotations: {}
 nodeSelector: {}
