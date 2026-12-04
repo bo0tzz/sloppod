@@ -161,7 +161,7 @@ A sub-session's workspace can start as a **copy** of its parent's volume ([#478]
 
 ## Telemetry
 
-Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's events, traces and metrics. Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
+Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too. Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
 
 ```yaml
 telemetry:
@@ -173,7 +173,7 @@ telemetry:
 
 A signal left empty isn't collected, and with none set the agents export nothing. Agents send to their supervisor's local proxy, which passes it to the runtime's sessions port (`/otlp/v1/<signal>`), and the runtime forwards it to these URLs, so only the runtime pod has to reach them; a session's egress doesn't change. The session image has to be one from this release or later for its supervisor to serve `/otlp`; older pods export into a `404` until they move onto the new image.
 
-Everything a session exports carries resource attributes naming it: `sloppod.session.id`, `.owner`, `.kind` (`work`, `sub-session`, `review` or `utility`), `.parent` for a sub-session, `sloppod.agent`, `sloppod.model` when the session names one, and `sloppod.work_items`, the work items it was linked to when its agent started, separated by `|`. Prompts, responses and tool input aren't exported: Claude Code's `OTEL_LOG_*` content switches stay at their defaults, which are off, and Codex's `log_user_prompt` is `false`.
+Everything a session exports carries resource attributes naming it: `sloppod.session.id`, `.owner`, `.kind` (`work`, `sub-session`, `review` or `utility`), `.parent` for a sub-session, `sloppod.agent`, `sloppod.model` when the session names one, and `sloppod.work_items`, the work items it was linked to when its agent started, separated by `|`. Prompts, responses and tool input aren't exported: Claude Code's `OTEL_LOG_*` content switches stay at their defaults, which are off, and Codex exports neither logs nor traces.
 
 ## Exposing the UI
 
