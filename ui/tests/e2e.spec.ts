@@ -6270,6 +6270,25 @@ test('a session can be started for any open item from its graph', async ({ page 
   await expect(page.getByRole('link', { name: `Start a session for ${title}` })).toHaveCount(0);
 });
 
+test('a draft typed while the item it was opened for loads is kept', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Trim the logs ${Math.random().toString(36).slice(2, 8)}`;
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  await page.route(`**/api/v1/work/items/${item.id}`, async (route) => {
+    await released;
+    await route.continue();
+  });
+
+  await page.goto(`/new?item=${item.id}`);
+  const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  await prompt.fill('Only the noisy ones');
+  release();
+  await expect(page.getByTestId('new-work-item')).toContainText(title);
+  await expect(prompt).toHaveValue('Only the noisy ones');
+});
+
 test("an item's repository goes with it when another item is picked instead", async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const add = async (title: string) =>

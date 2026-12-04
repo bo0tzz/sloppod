@@ -109,7 +109,7 @@
     if (wanted) {
       void Promise.all([api.getWorkItem(wanted), listed]).then(
         ([found]) => {
-          if (found.state === 'open' && !item) pick(found);
+          if (found.state === 'open' && !item) pick(found, text.trim() === '');
         },
         () => {},
       );
@@ -176,10 +176,10 @@
     (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
 
   /** Starts the draft for a ready item: a line asking for it (the agent reads the item itself), its graph, and the
-   * repository of the issue or pull request it links, where the GitHub App reaches it. */
-  function pick(picked: WorkItem) {
+   * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
+  function pick(picked: WorkItem, draft = true) {
     item = picked;
-    text = pickedDraft = `Work on "${picked.title}".`;
+    if (draft) text = pickedDraft = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
     const linked = picked.links
       .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
