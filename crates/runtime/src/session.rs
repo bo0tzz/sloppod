@@ -750,9 +750,9 @@ impl Hub {
     }
 
     /// Records why each session pod the cluster can't place can't be placed, replacing what was recorded, and tells
-    /// the UIs of the sessions whose reason changed.
-    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) {
-        let changed: Vec<Uuid> = {
+    /// the UIs of the sessions whose reason changed. Returns the sessions that weren't recorded before.
+    pub async fn set_unschedulable(&self, now: HashMap<Uuid, String>) -> Vec<Uuid> {
+        let (changed, added): (Vec<Uuid>, Vec<Uuid>) = {
             let mut known = self.unschedulable.lock().expect("hub lock");
             let changed = known
                 .keys()
@@ -762,12 +762,18 @@ impl Hub {
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
+            let added = now
+                .keys()
+                .filter(|id| !known.contains_key(id))
+                .copied()
+                .collect();
             *known = now;
-            changed
+            (changed, added)
         };
         for id in changed {
             self.broadcast_session(id).await;
         }
+        added
     }
 
     pub async fn broadcast_session(&self, id: Uuid) {

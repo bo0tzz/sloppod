@@ -15,6 +15,7 @@ mod definitions;
 mod elicitation_tests;
 mod endpoint;
 mod enforcer;
+mod events;
 mod github;
 mod grants;
 mod highlights;
@@ -125,6 +126,8 @@ pub struct Inner {
     pub spending: spend::Spending,
     /// What each session's agent was last told its tools are, to tell it when they change (#323).
     pub tool_streams: mcp::ToolStreams,
+    /// What happens to sessions, to the deployment's logs and metrics (#487).
+    pub events: events::Events,
     /// The runtime's traces (#487).
     pub traces: traces::Traces,
 }
@@ -282,6 +285,8 @@ async fn main() -> anyhow::Result<()> {
         .into_iter()
         .flatten()
         .collect();
+    let meters = metrics::provider(&config);
+    let events = events::Events::new(db.clone(), &config, meters.clone());
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -311,6 +316,7 @@ async fn main() -> anyhow::Result<()> {
         pushes,
         quotas: quota::Quotas::new()?,
         spending: Default::default(),
+        events,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -419,7 +425,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
-    metrics::start(&state);
+    metrics::start(&state, meters);
     {
         let state = state.clone();
         tokio::spawn(async move {

@@ -184,6 +184,27 @@ The runtime exports metrics of its own to the same `metrics` URL, as `service.na
 
 They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does. Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads them back to pace itself, through `telemetry.metricsQuery`, a Prometheus-compatible query API such as VictoriaMetrics' own (`http://victoria-metrics.monitoring.svc:8428`); without it, autopilot is unavailable.
 
+The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values. Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
+
+| Event | Attributes |
+| --- | --- |
+| `sloppod.turn_end.judged`: a work session's turn-end judgement ([ADR 26](adr/0026-runtime-inference.md)) | `sloppod.judgement.verdict` (`ok`, `nothing_running`, or `failed` when the judgement failed), `.nudged` (whether a notice went out) |
+| `sloppod.turn_end.answered`: the turn that answered such a notice | `sloppod.judgement.answer`: `started` if it left commands running, else `nothing_started` |
+| `sloppod.proposal.made` | `sloppod.proposal.kind`, `.reviewed`, `.id` |
+| `sloppod.proposal.reviewed`: a review round's verdict | `sloppod.review.verdict` (`pass`, `changes`, or `stalled` for a round given up on), `.round`, `.findings.p0`, `.p1`, `.p2` |
+| `sloppod.proposal.decided` (took: from the proposal) | `sloppod.proposal.decision` (`approved`, `rejected`), `.decided_by` (`user`, `standing_approval`, or `sloppod` for what isn't outward) |
+| `sloppod.proposal.carried_out` | `sloppod.proposal.outcome` (`executed`, `failed`) |
+| `sloppod.pull_request.checks`: a pull request's checks settled | `sloppod.checks.result` (`passed`, `failed`, or `flaky` for passing on the commit they failed on), `sloppod.repo` |
+| `sloppod.pull_request.merged`, `.closed` (took: from the proposal that opened it) | `sloppod.repo`, `sloppod.pull_request.number` |
+| `sloppod.sub_session.reported`: a sub-session's report carried out (took: from its start) | `sloppod.review.verdict` (`none` if unreviewed), `.rounds`, `sloppod.report.has_commits` |
+| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `news_dealt_with`, `sub_session_finished`, …) |
+| `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
+| `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
+| `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
+| `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
+
+Postgres keeps proposals, reviews and transcripts already; these aren't stored there again.
+
 With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`. A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected` or `unsent`), and under it `sloppod.prompt`, the agent working on the prompt. What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`. Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict. A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
 An agent's own traces join through its requests. The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start. Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked. A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its `otel` callback land in the turn's trace.

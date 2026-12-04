@@ -287,7 +287,12 @@ async fn restart_if_out_of_date(state: &AppState, session: &db::SessionRow) {
         return;
     }
     match state.hub.restart_agent(id).await {
-        Ok(true) => tracing::info!(session = %id, "restarting the agent for its MCP servers"),
+        Ok(true) => {
+            tracing::info!(session = %id, "restarting the agent for its MCP servers");
+            state
+                .events
+                .emit(id, crate::events::restarted("agent", "mcp_servers"));
+        }
         Ok(false) => {}
         Err(e) => tracing::warn!(session = %id, error = %e, "restarting the agent"),
     }
@@ -519,26 +524,36 @@ pub async fn purge_deleted(state: &AppState) {
     }
 }
 
-/// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay.
-pub async fn park(state: &AppState, session: &db::SessionRow) -> Result<(), ParkError> {
+/// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded
+/// with the event.
+pub async fn park(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &'static str,
+) -> Result<(), ParkError> {
     state
         .hub
-        .park(session.id, || suspend(state, session.id))
+        .park(session.id, || suspend(state, session.id, why))
         .await
 }
 
 /// Parks a session like [`park`], if it's idle with nothing going on ([`Hub::park_quiet`]); says whether it did.
 ///
 /// [`Hub::park_quiet`]: crate::session::Hub::park_quiet
-pub async fn park_quiet(state: &AppState, session: &db::SessionRow) -> Result<bool, ParkError> {
+pub async fn park_quiet(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &'static str,
+) -> Result<bool, ParkError> {
     state
         .hub
-        .park_quiet(session.id, || suspend(state, session.id))
+        .park_quiet(session.id, || suspend(state, session.id, why))
         .await
 }
 
-async fn suspend(state: &AppState, id: Uuid) -> anyhow::Result<()> {
+async fn suspend(state: &AppState, id: Uuid, why: &'static str) -> anyhow::Result<()> {
     state.placement.suspend(&id.to_string()).await?;
+    state.events.emit(id, crate::events::parked(why));
     // A parked session holds no listener; waking applies its policy again. Startup releases what's left here.
     // It's parked already, so no apply after this one gives its pod egress again.
     if let Err(e) = state.hub.release_egress(id, &*state.enforcer).await {
@@ -833,6 +848,9 @@ pub async fn roll_images(state: &AppState) {
         match replaced {
             Ok(true) => {
                 tracing::info!(session = %session.id, from = ?running, to = %current, "replaced an idle session's pod for the new image");
+                state
+                    .events
+                    .emit(session.id, crate::events::restarted("pod", "image"));
             }
             // Something started meanwhile; the next sweep looks again.
             Ok(false) => {}
@@ -878,7 +896,11 @@ async fn wake_as(
                 anyhow::bail!("the session is deleted; restore it from Settings first");
             }
             db::set_woken_for_news(&state.db, session.id, news).await?;
-            place(state, &current).await
+            place(state, &current).await?;
+            state
+                .events
+                .emit(session.id, crate::events::woken(why, news));
+            Ok(())
         })
         .await
 }
@@ -951,7 +973,7 @@ pub async fn park_settled(state: &AppState) {
             tracing::warn!(session = %session.id, error = %e, "noting a session settled");
             continue;
         }
-        let parked = match park_quiet(state, session).await {
+        let parked = match park_quiet(state, session, "pull_requests_landed").await {
             Ok(parked) => parked,
             Err(e) => {
                 tracing::info!(session = %session.id, error = %e, "not settling a session now");
@@ -975,7 +997,7 @@ pub async fn park_settled(state: &AppState) {
         if landed.iter().any(|s| s.id == session.id) {
             continue;
         }
-        match park_quiet(state, &session).await {
+        match park_quiet(state, &session, "news_dealt_with").await {
             Ok(true) => {
                 tracing::info!(session = %session.id, "parked a session that dealt with its news")
             }

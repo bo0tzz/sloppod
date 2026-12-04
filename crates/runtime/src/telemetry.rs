@@ -21,7 +21,7 @@ pub const PREFIX: &str = "/otlp";
 const MAX_BODY: usize = 16 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Signal {
+pub(crate) enum Signal {
     Metrics,
     Logs,
     Traces,
@@ -43,7 +43,7 @@ impl Signal {
     }
 
     /// Where the deployment collects it, or `None` when it doesn't.
-    fn upstream(self, otlp: &Otlp) -> Option<&str> {
+    pub(crate) fn upstream(self, otlp: &Otlp) -> Option<&str> {
         match self {
             Signal::Metrics => otlp.metrics.as_deref(),
             Signal::Logs => otlp.logs.as_deref(),
@@ -79,7 +79,7 @@ pub fn context(
 
 /// The attributes every signal from the session carries, so its tokens, time and tools can be summed by session,
 /// owner, kind, model or work item. The work items are those linked when the agent started.
-fn resource(session: &db::SessionRow, work_items: &[Uuid]) -> Vec<(String, String)> {
+pub(crate) fn resource(session: &db::SessionRow, work_items: &[Uuid]) -> Vec<(String, String)> {
     let kind = match session.role() {
         SessionRole::Work => "work",
         SessionRole::SubSession { .. } => "sub-session",

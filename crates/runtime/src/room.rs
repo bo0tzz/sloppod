@@ -87,7 +87,13 @@ pub async fn check(state: &AppState) {
         .filter(|p| p.pending_for >= SAY_AFTER)
         .filter_map(|p| Some((p.session_id.parse().ok()?, reason(p))))
         .collect();
-    state.hub.set_unschedulable(reasons).await;
+    for id in state.hub.set_unschedulable(reasons).await {
+        if let Some(pod) = pending.iter().find(|p| p.session_id == id.to_string()) {
+            state
+                .events
+                .emit(id, crate::events::unschedulable(&pod.short_of, reason(pod)));
+        }
+    }
     if !pending
         .iter()
         .any(|p| !p.short_of.is_empty() && p.pending_for >= MAKE_ROOM_AFTER)
@@ -129,7 +135,7 @@ pub async fn check(state: &AppState) {
         let Ok(Some(row)) = db::get_session(&state.db, id).await else {
             continue;
         };
-        match lifecycle::park_quiet(state, &row).await {
+        match lifecycle::park_quiet(state, &row, "make_room").await {
             Ok(true) => {
                 tracing::info!(session = %id, "parked a quiet session to make room for one that can't be placed")
             }

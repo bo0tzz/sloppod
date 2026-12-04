@@ -23,6 +23,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::events::Events;
 use crate::session::Hub;
 use crate::{AppState, db, lifecycle};
 
@@ -78,6 +79,8 @@ pub struct Outcome {
     pub notice: Option<String>,
     /// Keep it with the session, so a workspace that stays full is said once rather than at every report.
     pub full: bool,
+    /// The volume was asked to grow: from the size it was, to this one, in bytes.
+    pub grown: Option<(u64, u64)>,
 }
 
 /// Decides what a report means for a session's workspace volume (#479): how much of it the supervisor says is used and
@@ -134,6 +137,7 @@ pub async fn on_report(
             return Outcome {
                 notice: None,
                 full: told,
+                grown: None,
             };
         }
     };
@@ -141,16 +145,19 @@ pub async fn on_report(
         Decision::Below => Outcome {
             notice: None,
             full: false,
+            grown: None,
         },
         Decision::Growing => Outcome {
             notice: None,
             full: told,
+            grown: None,
         },
         // An expansion is on its way, and the pod's filesystem says it's out of room meanwhile: the session is told
         // once to clean up, and told again if it fills up anew after it has room to work in.
         Decision::GrowingFull => Outcome {
             notice: (!told).then(|| pending_notice(used, size)),
             full: true,
+            grown: None,
         },
         Decision::Grow(to) => match placement.grow_volume(session_id, to).await {
             Ok(()) => {
@@ -163,6 +170,7 @@ pub async fn on_report(
                         percent(used, size)
                     )),
                     full: false,
+                    grown: Some((volume.as_ref().and_then(Volume::size).unwrap_or(size), to)),
                 }
             }
             // The storage class doesn't allow expansion, or the cluster refused it: the session is told once to
@@ -176,12 +184,14 @@ pub async fn on_report(
                 Outcome {
                     notice: (!told).then(|| full_notice(used, size)),
                     full: true,
+                    grown: None,
                 }
             }
         },
         Decision::Full => Outcome {
             notice: (!told).then(|| full_notice(used, size)),
             full: true,
+            grown: None,
         },
     }
 }
@@ -203,13 +213,14 @@ pub async fn on_disk(
     placement: Arc<dyn PlacementBackend>,
     db: PgPool,
     hub: Arc<Hub>,
+    events: Events,
     growth: Growth,
     id: Uuid,
     report: Report,
 ) {
     hub.clone()
         .on_disk_report(id, report.at, || {
-            act_on_report(&*placement, &db, &hub, growth, id, report)
+            act_on_report(&*placement, &db, &hub, &events, growth, id, report)
         })
         .await;
 }
@@ -219,6 +230,7 @@ async fn act_on_report(
     placement: &dyn PlacementBackend,
     db: &PgPool,
     hub: &Arc<Hub>,
+    events: &Events,
     growth: Growth,
     id: Uuid,
     Report { used, size, .. }: Report,
@@ -232,6 +244,9 @@ async fn act_on_report(
         }
     };
     let outcome = on_report(placement, &session, used, size, told, growth).await;
+    if let Some((from, to)) = outcome.grown {
+        events.emit(id, crate::events::volume_grown(from, to));
+    }
     let mut told_now = outcome.full;
     if let Some(notice) = outcome.notice {
         // A report comes as the pod stops too, which a session being parked or stopped has: its transcript gets the
@@ -830,11 +845,13 @@ mod tests {
             )
         );
         assert!(!outcome.full);
+        assert_eq!(outcome.grown, Some((20 << 30, 30 << 30)));
 
         // The report that follows, while the cluster is still expanding it, grows nothing more.
         let next = on_report(&fake, "s", 18 << 30, 20 << 30, outcome.full, growth()).await;
         assert_eq!(fake.grown(), [30 << 30]);
         assert_eq!(next.notice, None);
+        assert_eq!(next.grown, None);
     }
 
     #[tokio::test]
@@ -986,6 +1003,7 @@ mod tests {
             placement.clone(),
             db.clone(),
             hub.clone(),
+            Events::default(),
             growth(),
             id,
             report(at),
@@ -996,6 +1014,7 @@ mod tests {
             placement.clone(),
             db.clone(),
             hub.clone(),
+            Events::default(),
             growth(),
             id,
             report(at + Duration::from_millis(1)),
@@ -1025,6 +1044,7 @@ mod tests {
             placement.clone(),
             db.clone(),
             hub.clone(),
+            Events::default(),
             growth(),
             id,
             Report {
@@ -1039,6 +1059,7 @@ mod tests {
             placement.clone(),
             db.clone(),
             hub.clone(),
+            Events::default(),
             growth(),
             id,
             Report {
@@ -1088,6 +1109,7 @@ mod tests {
             placement.clone(),
             db.clone(),
             hub.clone(),
+            Events::default(),
             growth(),
             id,
             Report {
@@ -1103,6 +1125,7 @@ mod tests {
             placement,
             db.clone(),
             hub.clone(),
+            Events::default(),
             growth(),
             id,
             older.await,

@@ -11,7 +11,7 @@ use sloppod_protocol::api::{Phase, ProposalStatus, ReviewPolicy, SessionKind};
 use uuid::Uuid;
 
 use crate::session::TurnEnd;
-use crate::{AppState, db, lifecycle, proposals};
+use crate::{AppState, db, events, lifecycle, proposals};
 
 /// After this many rounds with changes requested, the proposal goes to the human with the open findings.
 pub const MAX_ROUNDS: i32 = 3;
@@ -393,6 +393,10 @@ async fn give_up(
         return Ok(());
     };
     state.hub.broadcast_proposal(&row.to_api());
+    state.events.emit(
+        row.session_id,
+        events::proposal_reviewed(proposal, &row.kind, round, "stalled", &[]),
+    );
     let Some(kind) = state.proposals.get(&row.kind).cloned() else {
         finish(state, session);
         return Ok(());
@@ -886,6 +890,10 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         .clone();
     let about = kind.summary(&proposal.payload);
     let round = review.round;
+    state.events.emit(
+        proposal.session_id,
+        events::proposal_reviewed(proposal.id, &proposal.kind, round, verdict, &findings),
+    );
 
     if verdict == "changes" && round < MAX_ROUNDS {
         let row = db::move_proposal(
@@ -1125,7 +1133,7 @@ async fn park_between_rounds(
 ) -> anyhow::Result<()> {
     // Not while its agent has commands running: parking would end them, and the notice saying so would wake it. The
     // sweep (`settle_reviewers`) parks it once they're done.
-    if !lifecycle::park_quiet(state, session).await? {
+    if !lifecycle::park_quiet(state, session, "review_between_rounds").await? {
         return Ok(());
     }
     let still_waiting = matches!(
@@ -1182,7 +1190,7 @@ async fn park_kept(state: &AppState, session: Uuid) -> anyhow::Result<()> {
         return Ok(());
     };
     // As between rounds: not while its agent has commands running; the sweep parks it later.
-    if !lifecycle::park_quiet(state, &row).await? {
+    if !lifecycle::park_quiet(state, &row, "reviewer_kept").await? {
         return Ok(());
     }
     if db::has_active_review(&state.db, session).await?
@@ -1259,10 +1267,10 @@ async fn park_idle(state: &AppState, session: Uuid, stuck: bool) -> anyhow::Resu
     let Some(row) = db::get_session(&state.db, session).await? else {
         return Ok(());
     };
-    if lifecycle::park_quiet(state, &row).await? {
+    if lifecycle::park_quiet(state, &row, "reviewer_idle").await? {
         tracing::info!(%session, "parked a review session with nothing to review");
     } else if stuck {
-        lifecycle::park(state, &row).await?;
+        lifecycle::park(state, &row, "reviewer_stuck").await?;
         tracing::info!(%session, "parked a review session stuck on a command, ending it");
     } else {
         return Ok(());

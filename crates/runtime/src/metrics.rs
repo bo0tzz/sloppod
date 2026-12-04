@@ -16,6 +16,8 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use sloppod_protocol::api::Quota;
 use uuid::Uuid;
 
+use crate::config::Config;
+use crate::telemetry::Signal;
 use crate::{AppState, db};
 
 /// How often what the gauges say is read again. The exporter sends every minute.
@@ -37,18 +39,20 @@ struct Readings {
     in_turn: Vec<Reading>,
 }
 
-/// Starts the runtime's metrics when the deployment collects metrics; otherwise does nothing.
-pub fn start(state: &AppState) {
-    let Some(url) = state
-        .config
-        .otlp
-        .metrics
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    else {
-        return;
-    };
+/// What the runtime's own metrics and events say they come from.
+pub(crate) fn resource(config: &Config) -> Resource {
+    let mut resource = Resource::builder()
+        .with_service_name("sloppod-runtime")
+        .with_attribute(KeyValue::new("service.namespace", "sloppod"));
+    if let Some(version) = &config.version {
+        resource = resource.with_attribute(KeyValue::new("service.version", version.clone()));
+    }
+    resource.build()
+}
+
+/// The runtime's meter provider, when the deployment collects metrics. The export stops once every clone is dropped.
+pub fn provider(config: &Config) -> Option<SdkMeterProvider> {
+    let url = Signal::Metrics.upstream(&config.otlp)?;
     let exporter = match opentelemetry_otlp::MetricExporter::builder()
         .with_http()
         .with_endpoint(url)
@@ -58,19 +62,22 @@ pub fn start(state: &AppState) {
         Ok(exporter) => exporter,
         Err(e) => {
             tracing::warn!(error = %e, "the runtime's metrics are off: building their exporter");
-            return;
+            return None;
         }
     };
-    let mut resource = Resource::builder()
-        .with_service_name("sloppod-runtime")
-        .with_attribute(KeyValue::new("service.namespace", "sloppod"));
-    if let Some(version) = &state.config.version {
-        resource = resource.with_attribute(KeyValue::new("service.version", version.clone()));
-    }
-    let provider = SdkMeterProvider::builder()
-        .with_resource(resource.build())
-        .with_periodic_exporter(exporter)
-        .build();
+    Some(
+        SdkMeterProvider::builder()
+            .with_resource(resource(config))
+            .with_periodic_exporter(exporter)
+            .build(),
+    )
+}
+
+/// Starts the quota gauges on the runtime's meter provider, if it has one.
+pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
+    let Some(provider) = provider else {
+        return;
+    };
     let readings = Arc::new(Mutex::new(Readings::default()));
     register(&provider.meter("sloppod"), readings.clone());
     let state = state.clone();
