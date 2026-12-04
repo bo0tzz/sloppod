@@ -39,7 +39,7 @@ pub fn routes() -> Router<AppState> {
         .route("/work/events/{id}/undo", post(undo))
 }
 
-fn work_error(e: WorkError) -> ApiError {
+pub(crate) fn work_error(e: WorkError) -> ApiError {
     match e {
         WorkError::NotFound => not_found(),
         WorkError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),

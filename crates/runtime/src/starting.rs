@@ -190,6 +190,28 @@ pub async fn suggest(
     }
 }
 
+/// What a starting set is suggested from for a session started for a work item (ADR 30): the draft, then the item's
+/// title, description and the repositories of the issues and pull requests it links, which the draft only names.
+pub fn with_item(draft: &str, item: &crate::work::Item) -> String {
+    let mut text = format!("{draft}\n\nThe work item: {}\n", item.title);
+    if !item.description.trim().is_empty() {
+        text.push_str(&format!("{}\n", item.description.trim()));
+    }
+    let mut repos: Vec<&str> = Vec::new();
+    for link in &item.links {
+        if (link.kind == "issue" || link.kind == "pull_request")
+            && let Some((repo, _)) = link.target.split_once('#')
+            && !repos.contains(&repo)
+        {
+            repos.push(repo);
+        }
+    }
+    for repo in repos {
+        text.push_str(&format!("Repository: {repo}\n"));
+    }
+    text
+}
+
 /// A starting set given as grants, checked and made into a new session's grants, with the repository it's about (the
 /// first one): every session's own (`capabilities::always`), then those asked for, in order.
 pub async fn from_grants(
@@ -320,6 +342,44 @@ mod tests {
 
     fn repos() -> Vec<String> {
         vec!["bo0tzz/sloppod".into(), "bo0tzz/dotfiles".into()]
+    }
+
+    #[test]
+    fn a_work_items_repository_comes_from_what_it_links() {
+        let now = chrono::Utc::now();
+        let link = |kind: &str, target: &str| crate::work::Link {
+            id: Uuid::nil(),
+            item_id: Uuid::nil(),
+            kind: kind.into(),
+            target: target.into(),
+            role: "completes".into(),
+            status: "open".into(),
+            created_at: now,
+        };
+        let item = crate::work::Item {
+            id: Uuid::nil(),
+            graph_id: Uuid::nil(),
+            parent_id: None,
+            title: "Tidy the parser".into(),
+            description: "All of it.".into(),
+            state: "open".into(),
+            rank: 1.0,
+            created_at: now,
+            updated_at: now,
+            links: vec![
+                link("session", "0192f000-0000-7000-8000-000000000001"),
+                link("issue", "bo0tzz/sloppod#12"),
+                link("pull_request", "bo0tzz/sloppod#13"),
+            ],
+            blocks: vec![],
+            blocked_by: vec![],
+        };
+        let text = with_item("Work on \"Tidy the parser\".", &item);
+        assert_eq!(
+            text,
+            "Work on \"Tidy the parser\".\n\nThe work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
+        );
+        assert_eq!(matched(&text, &repos(), DEFAULTS)["repo"], "bo0tzz/sloppod");
     }
 
     #[test]

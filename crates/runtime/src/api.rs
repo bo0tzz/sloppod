@@ -8,9 +8,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use serde_json::json;
-use sloppod_contracts::{Grant, find_repo};
+use sloppod_contracts::{Grant, capability, find_repo};
 use sloppod_protocol::api::{
     Decision, NewCredential, NewSession, NewStandingApproval, ProposalStatus, ReviewPolicy,
+    StartingGrant,
 };
 use uuid::Uuid;
 
@@ -768,6 +769,10 @@ async fn create_session(
         ));
     }
     let id = Uuid::new_v4();
+    let item = match new.work_item {
+        Some(item) => Some(free_item(&state, &user, item, new.grants.is_some()).await?),
+        None => None,
+    };
     let (grants, repo) = match &new.grants {
         // The starting set as grants: what the user chose, checked.
         Some(wanted) => {
@@ -776,7 +781,21 @@ async fn create_session(
                     "give grants, or repo and capabilities, not both",
                 ));
             }
-            crate::starting::from_grants(&state, &user, wanted, id)
+            let mut wanted = wanted.clone();
+            // A session started for an item can use its graph, at `track` unless the user chose a level.
+            if let Some(item) = &item {
+                let graph = item.graph_id.to_string();
+                if !wanted.iter().any(|w| {
+                    w.capability == capability::WORK && w.params["graph"].as_str() == Some(&graph)
+                }) {
+                    wanted.push(StartingGrant {
+                        capability: capability::WORK.into(),
+                        params: json!({"graph": graph, "level": "track"}),
+                        credential: None,
+                    });
+                }
+            }
+            crate::starting::from_grants(&state, &user, &wanted, id)
                 .await?
                 .map_err(bad_request)?
         }
@@ -827,11 +846,39 @@ async fn create_session(
             parent: None,
             // A session the user starts isn't a sub-session, so there's no parent's workspace to copy (#478).
             workspace_copied_from: None,
+            work_item: item.as_ref().map(|item| item.id),
         },
     )
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    .map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
+        Ok(failed) => crate::work::api::work_error(failed.0),
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    })?;
     Ok((StatusCode::CREATED, Json(state.hub.session_api(&row).await)))
+}
+
+/// One of the user's work items, open, for a session started for it: one that's active is someone else's already.
+async fn free_item(
+    state: &AppState,
+    user: &str,
+    id: Uuid,
+    grants: bool,
+) -> ApiResult<crate::work::Item> {
+    if !grants {
+        return Err(bad_request(
+            "a session for a work item gives its starting set as grants",
+        ));
+    }
+    let item = crate::work::item(&state.db, user, id)
+        .await?
+        .ok_or_else(|| bad_request("that isn't one of your work items"))?;
+    if item.state != "open" {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("that item is {}, not open", item.state),
+        ));
+    }
+    Ok(item)
 }
 
 #[derive(Deserialize)]
@@ -840,6 +887,9 @@ struct Draft {
     /// What matching gives, at once, without waiting for a judgement: for a client that couldn't wait for one.
     #[serde(default)]
     quick: bool,
+    /// The work item the session is for: what's suggested follows the item, not only the draft.
+    #[serde(default)]
+    work_item: Option<Uuid>,
 }
 
 /// The starting set suggested for a first message as it's written (#232): `{title, repo, capabilities, source}`.
@@ -848,8 +898,17 @@ async fn suggest_session(
     User(user): User,
     Json(draft): Json<Draft>,
 ) -> ApiResult<impl IntoResponse> {
+    let prompt = match draft.work_item {
+        Some(id) => {
+            let item = crate::work::item(&state.db, &user, id)
+                .await?
+                .ok_or_else(|| bad_request("that isn't one of your work items"))?;
+            crate::starting::with_item(&draft.prompt, &item)
+        }
+        None => draft.prompt,
+    };
     Ok(Json(
-        crate::starting::suggest(&state, &user, &draft.prompt, draft.quick).await?,
+        crate::starting::suggest(&state, &user, &prompt, draft.quick).await?,
     ))
 }
 

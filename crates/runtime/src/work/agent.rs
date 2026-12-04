@@ -469,6 +469,11 @@ pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
         for (id, title, state, graph) in linked {
             text.push_str(&format!("- {title} ({state}, in `{graph}`, {id})\n"));
         }
+        if !grants.is_empty() {
+            text.push_str(
+                "`list_work` with `view: \"item\"` gives an item's description, links and history.\n",
+            );
+        }
     }
     Some(text)
 }
