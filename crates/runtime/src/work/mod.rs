@@ -1066,7 +1066,10 @@ async fn link_item_to(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(link) = link else {
-        return conflict("the item links that already");
+        return conflict(format!(
+            "the item already links {} {target}",
+            kind_str(new.kind)
+        ));
     };
     record(
         &mut tx,
@@ -1432,7 +1435,10 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
             .await?
             .rows_affected();
             if restored == 0 {
-                return conflict("the item links that again already");
+                return conflict(format!(
+                    "the item already links {} {} again",
+                    link.kind, link.target
+                ));
             }
             kind = "link";
             touched.push(link.item_id);

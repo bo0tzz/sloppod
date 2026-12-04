@@ -331,7 +331,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
         const body = await readBody(req);
         const target = checkTarget(body.kind, String(body.target ?? '').trim());
         if (!['completes', 'related'].includes(body.role)) throw [400, '`role` is completes or related'];
-        if (itemLinks(id).some((l) => l.kind === body.kind && l.target === target)) throw [409, 'the item links that already'];
+        if (itemLinks(id).some((l) => l.kind === body.kind && l.target === target)) throw [409, `the item already links ${body.kind} ${target}`];
         const link = { id: randomUUID(), item_id: id, kind: body.kind, target, role: body.role, status: 'open', created_at: now() };
         links.set(link.id, link);
         record(graph, id, actor, 'link', null, link);
@@ -434,7 +434,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
         touched.push(event.item_id);
         break;
       case 'unlink':
-        if (links.has(after.id)) throw [409, 'the item links that again already'];
+        if (links.has(after.id)) throw [409, `the item already links ${after.kind} ${after.target} again`];
         links.set(after.id, { ...after });
         kind = 'link';
         touched.push(event.item_id);
