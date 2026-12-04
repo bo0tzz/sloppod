@@ -156,6 +156,7 @@ type Session = {
   disk?: { used: number; size: number; seen_at: string }; // its workspace volume's use and size in bytes, as its supervisor last said (every 5 minutes), and when; kept while it's parked (#455)
   volume_kept: boolean; // whether the user keeps the volume of a stopped session, otherwise removed a week after it stopped
   history_unverified: boolean; // a session from before migration 0048 whose history is closed to other sessions until the owner verifies it with `POST /sessions/{id}/history/verify` (#506); the web UI offers it in the session menu
+  tags: { id: string; name: string }[]; // its tags (ADR 31), in the order they were added (see "Tags" below)
 };
 
 // What the session may do (ADR 2). Capabilities so far: "model", "github" (read: public data, plus the "repo"
@@ -504,6 +505,34 @@ They're ordered by rank: siblings by their own, and items under different parent
 - A change can be undone only while its effect is still there, so a later change isn't silently overwritten.
 - Undoing an item's creation drops the item; items are never deleted, so their history stays.
 - The rules' own state changes can't be undone: change the link or part that caused them.
+
+### Tags
+
+Labels to find sessions by ([ADR 31](adr/0031-tags.md)). A tag is its owner's, and its name is unique among their tags whatever the case. A session carries any number of tags, in `Session.tags`. Tags change nothing about how a session runs.
+
+A tag may have **rules**: repository patterns, `owner/name` where `*` stands for any run of characters (`immich-app/*`), matched without regard to case. A work session is tagged when it's granted a repository it never held before, whether it starts with it or gains it later: with every tag of its owner's whose rule matches, or, when none does, with a tag named after the repository with that rule, made then (or, if the owner has a tag by that name already, given the rule). Reviews and utility sessions aren't tagged. A tag the owner takes off a session isn't put back when the same repository is granted again, though another repository a rule matches does put it back. Rules apply from the next repository a session is granted; a new or changed rule doesn't tag sessions that already hold a repository it matches. Sessions from before tags (migration 0049) were tagged from the repositories they had held.
+
+```
+GET    /api/v1/tags                        -> Tag[]        by name
+POST   /api/v1/tags                        -> Tag (201)    body: {name, rules?: string[]}; 409 if you have a tag by that name
+PATCH  /api/v1/tags/{id}                   -> Tag          body: {name?, rules?: string[]}; renames it or replaces its rules; 409 for a name taken
+DELETE /api/v1/tags/{id}                   -> 204          takes it off every session
+POST   /api/v1/tags/{id}/merge             -> Tag          body: {into: string}; the tag `into` gains this one's sessions and rules, and this one goes; answers `into`
+POST   /api/v1/sessions/{id}/tags          -> Session      body: {name}; tags the session, making the tag if you have none by that name (no-op if it has it)
+DELETE /api/v1/sessions/{id}/tags/{tag}    -> Session      takes the tag off it; 404 if it isn't on it
+```
+
+A name is trimmed and 1 to 100 characters, without control characters; a tag has at most 50 rules, stored lowercase and each once. `400` otherwise. Changes to a session's tags, and renaming, merging or deleting a tag it carries, are pushed as `_sloppod/session`.
+
+```ts
+type Tag = {
+  id: string;
+  name: string;
+  rules: string[];
+  sessions: number;   // how many of your sessions carry it, deleted ones left out
+  created_at: string;
+};
+```
 
 ## ACP at `/acp`
 

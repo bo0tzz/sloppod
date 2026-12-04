@@ -1,0 +1,250 @@
+use serde_json::json;
+use sloppod_contracts::Grant;
+use sloppod_protocol::api::{ReviewPolicy, SessionKind};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::*;
+use crate::db::{self, NewSessionRow};
+
+async fn session_of_kind(db: &PgPool, owner: &str, kind: SessionKind, repos: &[&str]) -> Uuid {
+    let id = Uuid::now_v7();
+    let grants: Vec<Grant> = repos.iter().map(|r| repo(r)).collect();
+    db::insert_session(
+        db,
+        NewSessionRow {
+            id,
+            owner,
+            title: "test",
+            custom_title: false,
+            pending_prompt: "",
+            agent: "claude-code",
+            kind,
+            review: ReviewPolicy::Off,
+            model: None,
+            repo: repos.first().copied(),
+            grants: &grants,
+        },
+    )
+    .await
+    .unwrap();
+    id
+}
+
+async fn session(db: &PgPool, owner: &str, repos: &[&str]) -> Uuid {
+    session_of_kind(db, owner, SessionKind::Work, repos).await
+}
+
+fn repo(name: &str) -> Grant {
+    Grant::new(
+        "repo",
+        json!({"repo": name, "access": "rw", "branch": "sloppod/x"}),
+    )
+}
+
+async fn tags_of(db: &PgPool, id: Uuid) -> Vec<String> {
+    let session = db::get_session(db, id).await.unwrap().unwrap().to_api();
+    session.tags.into_iter().map(|t| t.name).collect()
+}
+
+async fn tag_named(db: &PgPool, owner: &str, name: &str) -> Tag {
+    list(db, owner)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("no tag {name}"))
+}
+
+fn rules(rules: &[&str]) -> Vec<String> {
+    rules.iter().map(|r| r.to_string()).collect()
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_repository_no_rule_matches_gets_a_tag_of_its_own(db: PgPool) {
+    let first = session(&db, "alice", &["Bo0tzz/sloppod"]).await;
+    let second = session(&db, "alice", &["bo0tzz/sloppod"]).await;
+    let untagged = session(&db, "alice", &[]).await;
+    let other_owner = session(&db, "bob", &["bo0tzz/sloppod"]).await;
+
+    assert_eq!(tags_of(&db, first).await, ["Bo0tzz/sloppod"]);
+    assert_eq!(tags_of(&db, second).await, ["Bo0tzz/sloppod"]);
+    assert!(tags_of(&db, untagged).await.is_empty());
+    let tag = tag_named(&db, "alice", "Bo0tzz/sloppod").await;
+    assert_eq!(tag.rules, ["bo0tzz/sloppod"]);
+    assert_eq!(tag.sessions, 2);
+    // Each owner's tags are their own.
+    assert_eq!(tags_of(&db, other_owner).await, ["bo0tzz/sloppod"]);
+    assert_eq!(list(&db, "bob").await.unwrap().len(), 1);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn rules_tag_sessions_by_pattern(db: PgPool) {
+    create(&db, "alice", "immich", &rules(&["Immich-App/*"]))
+        .await
+        .unwrap();
+    create(&db, "alice", "web", &rules(&["*/web", "a/b_c"]))
+        .await
+        .unwrap();
+
+    let both = session(&db, "alice", &["immich-app/web"]).await;
+    assert_eq!(tags_of(&db, both).await, ["immich", "web"]);
+    // `_` is a character, not a wildcard, and a matched repository makes no tag of its own.
+    let neither = session(&db, "alice", &["a/bxc"]).await;
+    assert_eq!(tags_of(&db, neither).await, ["a/bxc"]);
+    assert_eq!(list(&db, "alice").await.unwrap().len(), 3);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_repository_added_later_tags_the_session(db: PgPool) {
+    create(&db, "alice", "immich", &rules(&["immich-app/*"]))
+        .await
+        .unwrap();
+    let id = session(&db, "alice", &["bo0tzz/sloppod"]).await;
+    db::add_grant(&db, id, &repo("immich-app/immich"))
+        .await
+        .unwrap();
+    assert_eq!(tags_of(&db, id).await, ["bo0tzz/sloppod", "immich"]);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_tag_removed_by_hand_isnt_put_back_for_the_same_repository(db: PgPool) {
+    create(&db, "alice", "immich", &rules(&["immich-app/*"]))
+        .await
+        .unwrap();
+    let id = session(&db, "alice", &["immich-app/immich"]).await;
+    let tag = tag_named(&db, "alice", "immich").await;
+    assert!(remove_from_session(&db, id, tag.id).await.unwrap());
+    assert!(!remove_from_session(&db, id, tag.id).await.unwrap());
+
+    // Granted again after a revoke: not put back.
+    let grant =
+        sqlx::query_scalar::<_, Uuid>("select id from session_grants where session_id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    db::revoke_grant(&db, id, grant).await.unwrap();
+    db::add_grant(&db, id, &repo("immich-app/immich"))
+        .await
+        .unwrap();
+    assert!(tags_of(&db, id).await.is_empty());
+    // Another repository the rule matches puts it back.
+    db::add_grant(&db, id, &repo("immich-app/docs"))
+        .await
+        .unwrap();
+    assert_eq!(tags_of(&db, id).await, ["immich"]);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_tag_named_like_a_repository_gains_its_rule(db: PgPool) {
+    create(&db, "alice", "a/one", &[]).await.unwrap();
+    let id = session(&db, "alice", &["A/One"]).await;
+    assert_eq!(tags_of(&db, id).await, ["a/one"]);
+    assert_eq!(tag_named(&db, "alice", "a/one").await.rules, ["a/one"]);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn only_work_sessions_are_tagged(db: PgPool) {
+    let review = session_of_kind(&db, "alice", SessionKind::Review, &["a/one"]).await;
+    let utility = session_of_kind(&db, "alice", SessionKind::Utility, &["a/one"]).await;
+    assert!(tags_of(&db, review).await.is_empty());
+    assert!(tags_of(&db, utility).await.is_empty());
+    assert!(list(&db, "alice").await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn names_and_rules_are_checked(db: PgPool) {
+    create(&db, "alice", " ui ", &[]).await.unwrap();
+    assert!(matches!(
+        create(&db, "alice", "UI", &[]).await,
+        Err(TagError::Conflict(_))
+    ));
+    assert!(matches!(
+        create(&db, "alice", "  ", &[]).await,
+        Err(TagError::Invalid(_))
+    ));
+    assert!(matches!(
+        create(&db, "alice", "x", &rules(&["no-slash"])).await,
+        Err(TagError::Invalid(_))
+    ));
+    assert!(matches!(
+        create(&db, "alice", "x", &rules(&["a/b%"])).await,
+        Err(TagError::Invalid(_))
+    ));
+    let tag = create(&db, "alice", "x", &rules(&["A/B", "a/b", "*/*"]))
+        .await
+        .unwrap();
+    assert_eq!(tag.rules, ["a/b", "*/*"]);
+    assert_eq!(
+        tag_named(&db, "alice", "ui").await.rules,
+        Vec::<String>::new()
+    );
+
+    let (renamed, _) = edit(&db, "alice", tag.id, Some("y"), None).await.unwrap();
+    assert_eq!((renamed.name.as_str(), renamed.rules.len()), ("y", 2));
+    assert!(matches!(
+        edit(&db, "alice", tag.id, Some("Ui"), None).await,
+        Err(TagError::Conflict(_))
+    ));
+    assert!(matches!(
+        edit(&db, "bob", tag.id, Some("z"), None).await,
+        Err(TagError::NotFound)
+    ));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn tags_are_added_by_name_and_merged(db: PgPool) {
+    let id = session(&db, "alice", &["a/one"]).await;
+    let other = session(&db, "alice", &[]).await;
+    let ui = add_to_session(&db, "alice", id, "ui").await.unwrap();
+    assert_eq!(
+        add_to_session(&db, "alice", id, "UI").await.unwrap().id,
+        ui.id
+    );
+    add_to_session(&db, "alice", other, "frontend")
+        .await
+        .unwrap();
+    add_to_session(&db, "alice", id, "frontend").await.unwrap();
+    assert_eq!(tags_of(&db, id).await, ["a/one", "ui", "frontend"]);
+
+    let frontend = tag_named(&db, "alice", "frontend").await;
+    let repo_tag = tag_named(&db, "alice", "a/one").await;
+    let (merged, moved) = merge(&db, "alice", frontend.id, ui.id).await.unwrap();
+    assert_eq!(merged.sessions, 2);
+    assert_eq!(moved.len(), 2);
+    assert_eq!(tags_of(&db, id).await, ["a/one", "ui"]);
+    assert_eq!(tags_of(&db, other).await, ["ui"]);
+
+    let (merged, _) = merge(&db, "alice", repo_tag.id, ui.id).await.unwrap();
+    assert_eq!(merged.rules, ["a/one"]);
+    assert!(matches!(
+        merge(&db, "alice", ui.id, ui.id).await,
+        Err(TagError::Invalid(_))
+    ));
+    assert!(matches!(
+        merge(&db, "alice", ui.id, Uuid::now_v7()).await,
+        Err(TagError::NotFound)
+    ));
+
+    let untagged = remove(&db, "alice", ui.id).await.unwrap();
+    assert_eq!(untagged.len(), 2);
+    assert!(tags_of(&db, id).await.is_empty());
+    assert!(matches!(
+        remove(&db, "alice", ui.id).await,
+        Err(TagError::NotFound)
+    ));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn existing_sessions_are_tagged_from_their_repositories(db: PgPool) {
+    let id = session(&db, "alice", &["a/one", "b/two"]).await;
+    // As it was before the migration: no tags.
+    sqlx::query("delete from tags").execute(&db).await.unwrap();
+    let migration = include_str!("../../migrations/0049_tags.sql");
+    sqlx::raw_sql(&migration[migration.find("-- Existing sessions").unwrap()..])
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(tags_of(&db, id).await, ["a/one", "b/two"]);
+}

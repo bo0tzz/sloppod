@@ -48,6 +48,7 @@ mod starting;
 mod storage;
 mod store;
 mod subsessions;
+mod tags;
 mod tls;
 mod users;
 mod vault;

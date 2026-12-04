@@ -77,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/approve", post(approve))
         .route("/proposals/{id}/reject", post(reject))
         .merge(crate::work::api::routes())
+        .merge(crate::tags::routes())
 }
 
 pub struct ApiError(pub StatusCode, pub String);
