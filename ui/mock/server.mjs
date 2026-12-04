@@ -689,6 +689,8 @@ async function agentScript(session, turn, prompt) {
       update(askId, { status: 'completed' });
     }
     await say("I've asked you about the backoff; I'll carry on meanwhile.");
+    // "and keep working" keeps the turn going for about 20 seconds, so a test can stop it however busy the machine is.
+    if (/keep working/i.test(prompt)) await say(Array.from({ length: 2400 }, (_, i) => `word${i}`).join(' '));
     await step(4);
     await say('Done with the parts that don\'t depend on your answer.');
     return;
