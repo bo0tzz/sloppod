@@ -38,8 +38,7 @@ pub struct Traces(Option<Arc<Inner>>);
 
 struct Inner {
     tracer: SdkTracer,
-    /// Held: dropping it would stop the export.
-    _provider: SdkTracerProvider,
+    provider: SdkTracerProvider,
     /// Each session's running turn: its prompt span, and the agent traces it links to.
     turns: Mutex<HashMap<Uuid, Running>>,
     /// The span each session was started from, which its turns link to.
@@ -92,7 +91,7 @@ impl Traces {
     fn with_provider(provider: SdkTracerProvider) -> Self {
         Self(Some(Arc::new(Inner {
             tracer: provider.tracer("sloppod"),
-            _provider: provider,
+            provider,
             turns: Mutex::default(),
             started_from: Mutex::default(),
         })))
@@ -123,6 +122,19 @@ impl Traces {
                 }
             }
             Err(e) => tracing::warn!(error = %e, "reading where sessions' traces start from"),
+        }
+    }
+
+    /// Sends the spans still waiting to go, and stops the export: for a runtime that's stopping, whose provider
+    /// would otherwise never be dropped, as the hub's callbacks hold the state it's in.
+    pub async fn shutdown(&self) {
+        let Some(inner) = self.0.clone() else {
+            return;
+        };
+        match tokio::task::spawn_blocking(move || inner.provider.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "sending the last of the runtime's traces"),
+            Err(e) => tracing::warn!(error = %e, "sending the last of the runtime's traces"),
         }
     }
 
@@ -508,6 +520,37 @@ mod tests {
         let round = named(&spans, "sloppod.review_round");
         assert_eq!(round.parent_span_id, remote(parent).unwrap().span_id());
         assert_eq!(round.start_time, SystemTime::from(start));
+    }
+
+    /// Keeps the names of the spans exported, which the in-memory exporter forgets on shutdown.
+    #[derive(Debug, Clone, Default)]
+    struct Names(Arc<Mutex<Vec<String>>>);
+
+    impl opentelemetry_sdk::trace::SpanExporter for Names {
+        async fn export(&self, batch: Vec<SpanData>) -> opentelemetry_sdk::error::OTelSdkResult {
+            let mut names = self.0.lock().unwrap();
+            names.extend(batch.into_iter().map(|span| span.name.into_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spans_still_waiting_go_when_the_runtime_stops() {
+        let names = Names::default();
+        let traces = Traces::with_provider(
+            SdkTracerProvider::builder()
+                .with_batch_exporter(names.clone())
+                .build(),
+        );
+        let mut turn = traces.turn(Uuid::now_v7());
+        turn.send();
+        drop(turn);
+        // A batch goes every few seconds; these haven't yet.
+        assert!(names.0.lock().unwrap().is_empty());
+        traces.shutdown().await;
+        let mut sent = names.0.lock().unwrap().clone();
+        sent.sort();
+        assert_eq!(sent, ["sloppod.prompt", "sloppod.turn"]);
     }
 
     #[test]

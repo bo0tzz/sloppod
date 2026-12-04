@@ -504,6 +504,8 @@ async fn main() -> anyhow::Result<()> {
         result = authz => result??,
         () = stopping(&state) => {}
     }
+    // After the model answers in flight have finished, so their spans go too.
+    state.traces.shutdown().await;
     Ok(())
 }
 
