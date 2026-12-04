@@ -89,6 +89,15 @@ where
 /// How long a push the authorizer let through may take to land, for work that needs branches to hold still.
 const PUSH_SETTLE: Duration = Duration::from_secs(10 * 60);
 
+/// What [`GitHubApp::enable_auto_merge_held`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Auto-merge is on.
+    Enabled,
+    /// It isn't, for this reason: a push may still be landing or landed meanwhile, so it's for later.
+    Unsettled(String),
+}
+
 /// What [`GitHubApp::check_merging_stack`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StackWatch {
@@ -1282,31 +1291,54 @@ impl GitHubApp {
         let Some((_, top_sha)) = layers.last() else {
             bail!("the stack has no layers");
         };
-        let branches: Vec<&str> = layers.iter().map(|(branch, _)| *branch).collect();
+        match self
+            .enable_auto_merge_held(repo, top_node_id, layers, top_sha, pushes, since)
+            .await?
+        {
+            Held::Enabled => Ok(()),
+            Held::Unsettled(why) => bail!("{why}"),
+        }
+    }
+
+    /// Turns auto-merge on for the pull request `node_id` at `sha`, only while each of `branches` is at the commit
+    /// given and no push was let through to it since `since`. The push guard only turns off auto-merge that's already
+    /// on, so a push it let through lately may still land on a head unchecked: one let through within the last few
+    /// minutes keeps it off, and one let through or landed while it went on turns it off again. GitHub can't merge
+    /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
+    pub async fn enable_auto_merge_held(
+        &self,
+        repo: &str,
+        node_id: &str,
+        branches: &[(&str, &str)],
+        sha: &str,
+        pushes: &PushLog,
+        since: Instant,
+    ) -> anyhow::Result<Held> {
+        let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
         // The authorizer sees a push start, not land, so a push it let through lately may still be on its way.
-        if let Some(branch) = pushes.pushed_since(repo, &branches, since, PUSH_SETTLE) {
-            bail!(
+        if let Some(branch) = pushes.pushed_since(repo, &names, since, PUSH_SETTLE) {
+            return Ok(Held::Unsettled(format!(
                 "`{branch}` was pushed to in the last few minutes, and that push may still be landing"
-            );
+            )));
         }
-        if let Some(branch) = self.moved_layer(repo, layers).await? {
-            bail!("`{branch}` moved since it was proposed");
+        if let Some(branch) = self.moved_layer(repo, branches).await? {
+            return Ok(Held::Unsettled(format!(
+                "`{branch}` moved since it was proposed"
+            )));
         }
-        self.enable_auto_merge(repo, top_node_id, top_sha).await?;
-        // A push let through in the meantime: GitHub can't merge its commits before their required checks pass, so
-        // turning auto-merge off again in time is enough. Any doubt turns it off.
-        let doubt = match self.moved_layer(repo, layers).await {
-            Ok(Some(branch)) => Some(format!("`{branch}` moved while the stack was being opened")),
+        self.enable_auto_merge(repo, node_id, sha).await?;
+        let doubt = match self.moved_layer(repo, branches).await {
+            Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
             Ok(None) => pushes
-                .pushed_since(repo, &branches, since, Duration::ZERO)
-                .map(|branch| format!("`{branch}` was pushed to while the stack was being opened")),
-            Err(e) => Some(format!("its layers couldn't be checked ({e})")),
+                .pushed_since(repo, &names, since, Duration::ZERO)
+                .map(|branch| format!("`{branch}` was pushed to while it was being set to merge")),
+            Err(e) => Some(format!("its branches couldn't be checked ({e})")),
         };
         let Some(doubt) = doubt else {
-            return Ok(());
+            return Ok(Held::Enabled);
         };
-        match self.disable_pull_auto_merge_in(repo, top_node_id).await {
-            Ok(()) => bail!("{doubt}"),
+        match self.disable_pull_auto_merge_in(repo, node_id).await {
+            Ok(()) => Ok(Held::Unsettled(doubt)),
             Err(e) => bail!(
                 "{doubt}, and auto-merge couldn't be turned off again ({e}): turn it off by hand"
             ),

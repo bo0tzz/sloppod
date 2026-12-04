@@ -11,7 +11,7 @@ use sloppod_contracts::{
 
 use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{GitHubApp, PushLog, StackMerge};
+use crate::github::{GitHubApp, Held, PushLog, StackMerge};
 
 pub struct PullRequest {
     credentials: Arc<Credentials>,
@@ -785,13 +785,16 @@ pub(crate) enum Landing {
 /// Sets pull request `number`, opened from `payload` onto another branch, to merge once GitHub has moved it onto the
 /// default branch, if its change is still the one reviewed: `reviewed`, the fingerprint of its diff as opened. Its
 /// old base is followed as an undecided proposal's is, so after a squash the default branch is merged into its head.
+/// A push to its head that may still be landing holds it back until a later check (`GitHubApp::enable_auto_merge_held`).
 pub(crate) async fn land(
     app: &GitHubApp,
     repo: &str,
     number: u64,
     payload: &Value,
     reviewed: Option<&str>,
+    pushes: &PushLog,
 ) -> Result<Landing> {
+    let since = std::time::Instant::now();
     let pull = app.pull(repo, number).await.map_err(err)?;
     if pull["state"] != "open" || !pull["auto_merge"].is_null() {
         return Ok(Landing::Gone);
@@ -825,14 +828,23 @@ pub(crate) async fn land(
             why: "the change it makes isn't the one that was reviewed".into(),
         });
     }
-    match app
-        .enable_auto_merge(repo, pull["node_id"].as_str().unwrap_or_default(), &tip)
-        .await
-    {
-        Ok(()) => Ok(Landing::Merging {
+    let held = app
+        .enable_auto_merge_held(
+            repo,
+            pull["node_id"].as_str().unwrap_or_default(),
+            &[(field("head"), &tip)],
+            &tip,
+            pushes,
+            since,
+        )
+        .await;
+    match held {
+        Ok(Held::Enabled) => Ok(Landing::Merging {
             note,
             merged_in: tip != current,
         }),
+        // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
+        Ok(Held::Unsettled(_)) => Ok(Landing::Waiting),
         Err(e) => Ok(Landing::Off {
             note,
             why: format!("it couldn't be set to merge ({e:#})"),
@@ -1247,10 +1259,14 @@ mod tests {
         }
 
         async fn landing(fake: Fake) -> (Arc<Fake>, Landing) {
+            landing_after(fake, &PushLog::default()).await
+        }
+
+        async fn landing_after(fake: Fake, pushes: &PushLog) -> (Arc<Fake>, Landing) {
             let payload = json!({"repo": "o/r", "base": "sloppod/a-one", "head": "sloppod/a-two", "head_sha": "b1"});
             let reviewed = crate::rebases::fingerprint(TWO).unwrap();
             let (fake, app) = github(fake).await;
-            let landing = land(&app, "o/r", 8, &payload, Some(&reviewed))
+            let landing = land(&app, "o/r", 8, &payload, Some(&reviewed), pushes)
                 .await
                 .unwrap();
             (fake, landing)
@@ -1346,6 +1362,23 @@ mod tests {
                 .insert("sloppod/a-one".into(), "a1".into());
             let (seen, landed) = landing(by_hand).await;
             assert!(matches!(landed, Landing::Off { .. }), "{landed:?}");
+            assert!(seen.writes.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_push_that_may_still_land_holds_it_back() {
+            let pushes = PushLog::default();
+            // Let through before the check, with auto-merge off, so the guard had nothing to turn off.
+            pushes.admit("o/r", "sloppod/a-two");
+            let (seen, landed) = landing_after(
+                Fake {
+                    open: opened("main"),
+                    ..fake(false)
+                },
+                &pushes,
+            )
+            .await;
+            assert_eq!(landed, Landing::Waiting);
             assert!(seen.writes.lock().unwrap().is_empty());
         }
     }

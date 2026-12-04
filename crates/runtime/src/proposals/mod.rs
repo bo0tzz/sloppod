@@ -1020,12 +1020,17 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
             tokio::time::sleep(WATCH_EVERY).await;
             let landing = match watch_client(&state, session_id, &repo).await {
                 Ok(None) => return,
-                Ok(Some((app, span))) => {
-                    pull_request::land(&app, &repo, number, &payload, reviewed.as_deref())
-                        .instrument(span)
-                        .await
-                        .map_err(|e| anyhow::anyhow!(e.0))
-                }
+                Ok(Some((app, span))) => pull_request::land(
+                    &app,
+                    &repo,
+                    number,
+                    &payload,
+                    reviewed.as_deref(),
+                    &state.pushes,
+                )
+                .instrument(span)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.0)),
                 Err(e) => Err(e),
             };
             let landing = match landing {

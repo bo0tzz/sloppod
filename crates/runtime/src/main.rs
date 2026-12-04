@@ -114,6 +114,8 @@ pub struct Inner {
     pub suggestions: starting::Suggestions,
     /// Pushes to heads of pull requests set to merge themselves, waiting to be rechecked (#106).
     pub rechecks: Arc<rebases::Rechecks>,
+    /// When the authorizer let pushes through, for work that needs branches to hold still.
+    pub pushes: Arc<github::PushLog>,
     /// What's left of each inference credential's usage limits (#140).
     pub quotas: quota::Quotas,
     /// What sessions on endpoint models spend changes for each owner (#461).
@@ -213,7 +215,10 @@ async fn main() -> anyhow::Result<()> {
 
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(proposals::PullRequest::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::Stack::new(credentials.clone(), pushes)));
+    proposals.register(Arc::new(proposals::Stack::new(
+        credentials.clone(),
+        pushes.clone(),
+    )));
     proposals.register(Arc::new(proposals::Issues::new(credentials.clone())));
     proposals.register(Arc::new(proposals::IssueUpdates::new(credentials.clone())));
     proposals.register(Arc::new(proposals::PullRequestUpdates::new(
@@ -302,6 +307,7 @@ async fn main() -> anyhow::Result<()> {
         suggestions: starting::Suggestions::default(),
         tool_streams: mcp::ToolStreams::default(),
         rechecks,
+        pushes,
         quotas: quota::Quotas::new()?,
         spending: Default::default(),
     }));
