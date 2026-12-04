@@ -30,41 +30,94 @@ create table session_text (
 create index session_text_by_last on session_text (session_id, last_seq);
 create index session_text_by_words on session_text using gin (tsv);
 
--- Backfill from the events so far, the same rows `history::index` writes: the events of a session are numbered, and
--- chunks that share a role and block and are neighbours in that numbering (so nothing sits between them) are one run.
--- One pass over the table; it needs no more than a scan and a sort, which is a matter of seconds per million events.
-insert into session_text (session_id, seq, last_seq, role, block, body)
-with numbered as (
-    select session_id, seq, row_number() over (partition by session_id order by seq) as n
-    from session_events
-),
-pieces as (
-    select e.session_id, e.seq, n.n,
-        case e.payload->>'sessionUpdate'
-            when 'user_message_chunk' then
-                case when e.payload#>>'{_meta,sloppod,notice}' = 'true' then 'notice' else 'user' end
-            when 'agent_message_chunk' then 'agent'
-            when 'notice' then 'notice'
-            when 'tool_call' then 'tool'
-        end as role,
-        case e.payload->>'sessionUpdate'
-            when 'user_message_chunk' then coalesce(e.payload->>'messageId', '')
-            when 'agent_message_chunk' then ''
-        end as block,
-        case e.payload->>'sessionUpdate'
-            when 'notice' then concat_ws(': ', nullif(e.payload->>'title', ''), nullif(e.payload->>'description', ''))
-            when 'tool_call' then e.payload->>'title'
-            else e.payload#>>'{content,text}'
-        end as body
-    from numbered n join session_events e on e.seq = n.seq
-),
-runs as (
-    select *, case when block is null then seq
-                   else n - row_number() over (partition by session_id, role, block order by seq) end as run
-    from pieces
-    where role is not null and body is not null and body <> ''
-)
-select session_id, min(seq), max(seq), role, block,
-       string_agg(body, case when role = 'agent' then '' else E'\n' end order by seq)
-from runs
-group by session_id, role, block, run;
+-- The repositories a session has held a grant of, kept after the grant goes (revoked or run out): what was read there
+-- stays in the history, so who may read the history is decided by every repository it was exposed to, not only the
+-- ones held now. A trigger records them, so no way of making a grant can miss. The backfill can only see the grants
+-- that exist; one revoked before this migration is already gone.
+create table session_repos (
+    session_id uuid not null references sessions on delete cascade,
+    repo text not null,
+    primary key (session_id, repo)
+);
+
+create function note_session_repo() returns trigger language plpgsql as $$
+begin
+    insert into session_repos (session_id, repo) values (new.session_id, lower(new.params->>'repo'))
+        on conflict do nothing;
+    return new;
+end $$;
+
+create trigger session_grants_note_repo after insert or update of params on session_grants
+    for each row when (new.capability = 'repo' and new.params ? 'repo')
+    execute function note_session_repo();
+
+insert into session_repos (session_id, repo)
+    select session_id, lower(params->>'repo') from session_grants
+    where capability = 'repo' and params ? 'repo'
+    on conflict do nothing;
+
+-- Backfill from the events so far, the rows `history::index` writes, by the same rule: a chunk joins the row before
+-- it when nothing came between them (the events of a session are numbered, so the next number follows), it has the
+-- same role and block, and the row is still under ROW_CAP (100,000 characters). One pass over the table, streamed.
+do $$
+declare
+    r record;
+    cur_session uuid;
+    cur_seq bigint;
+    cur_last bigint;
+    cur_n bigint;
+    cur_role text;
+    cur_block text;
+    cur_body text;
+begin
+    for r in
+        with numbered as (
+            select session_id, seq, row_number() over (partition by session_id order by seq) as n
+            from session_events
+        ),
+        pieces as (
+            select e.session_id, e.seq, n.n,
+                case e.payload->>'sessionUpdate'
+                    when 'user_message_chunk' then
+                        case when e.payload#>>'{_meta,sloppod,notice}' = 'true' then 'notice' else 'user' end
+                    when 'agent_message_chunk' then 'agent'
+                    when 'notice' then 'notice'
+                    when 'tool_call' then 'tool'
+                end as role,
+                case e.payload->>'sessionUpdate'
+                    when 'user_message_chunk' then coalesce(e.payload->>'messageId', '')
+                    when 'agent_message_chunk' then ''
+                end as block,
+                case e.payload->>'sessionUpdate'
+                    when 'notice' then concat_ws(': ', nullif(e.payload->>'title', ''), nullif(e.payload->>'description', ''))
+                    when 'tool_call' then e.payload->>'title'
+                    else e.payload#>>'{content,text}'
+                end as body
+            from numbered n join session_events e on e.seq = n.seq
+        )
+        select * from pieces where role is not null and body is not null and body <> '' order by session_id, seq
+    loop
+        if cur_session is not null and r.session_id = cur_session and r.block is not null
+           and r.role = cur_role and r.block = cur_block and r.n = cur_n + 1 and length(cur_body) < 100000 then
+            cur_body := cur_body || case when r.role = 'agent' then '' else E'\n' end || r.body;
+            cur_last := r.seq;
+            cur_n := r.n;
+        else
+            if cur_session is not null then
+                insert into session_text (session_id, seq, last_seq, role, block, body)
+                    values (cur_session, cur_seq, cur_last, cur_role, cur_block, cur_body);
+            end if;
+            cur_session := r.session_id;
+            cur_seq := r.seq;
+            cur_last := r.seq;
+            cur_n := r.n;
+            cur_role := r.role;
+            cur_block := r.block;
+            cur_body := r.body;
+        end if;
+    end loop;
+    if cur_session is not null then
+        insert into session_text (session_id, seq, last_seq, role, block, body)
+            values (cur_session, cur_seq, cur_last, cur_role, cur_block, cur_body);
+    end if;
+end $$;
