@@ -52,11 +52,14 @@ pub fn may_read(reader: &SessionRow, target: &SessionRow, exposure: &Exposure) -
     {
         return false;
     }
-    let context = reader.context();
+    // One view of what the reader holds now, for the grant and for its repositories: a grant that has run out counts
+    // for neither, though the sweep that deletes it may not have run yet.
+    let mut context = reader.context();
+    context.grants.retain(|g| !ran_out(g));
     if !capabilities::holds(&context, &Part::History) {
         return false;
     }
-    let held = repos(&reader.grants());
+    let held = repos(&context.grants);
     if exposure.unverified {
         return false;
     }
@@ -67,6 +70,12 @@ pub fn may_read(reader: &SessionRow, target: &SessionRow, exposure: &Exposure) -
             .all(|repo| held.iter().any(|held| same_repo(held, repo)))
 }
 
+/// Whether a grant has run out. A grant whose time can't be read is treated as having.
+fn ran_out(grant: &sloppod_contracts::Grant) -> bool {
+    grant.expires_at.as_deref().is_some_and(|at| {
+        DateTime::parse_from_rfc3339(at).map_or(true, |at| at.with_timezone(&Utc) <= Utc::now())
+    })
+}
 /// The repositories a session's grants name.
 fn repos(grants: &[sloppod_contracts::Grant]) -> Vec<String> {
     grants
@@ -217,6 +226,49 @@ pub fn piece(payload: &Value) -> Option<Piece> {
     Some(Piece { role, block, text })
 }
 
+/// What a row of the index needs to be known by for a chunk to join it.
+struct Open {
+    role: String,
+    block: Option<String>,
+    /// Characters in its body.
+    len: i64,
+}
+
+/// Whether `piece` joins the row `open`, when that row ends at the event just before it: the same role and message, and
+/// the row not yet at `ROW_CAP`. The one place the rule is, for the events as they're stored (`index`) and for the
+/// ones from before (`backfill`).
+fn joins(open: &Open, piece: &Piece) -> bool {
+    piece.block.is_some()
+        && open.role == piece.role
+        && open.block == piece.block
+        && open.len < i64::from(ROW_CAP)
+}
+
+/// The row of the session's index that ends at `last_seq`, if there is one.
+async fn open_row(
+    db: impl sqlx::PgExecutor<'_>,
+    session: Uuid,
+    last_seq: i64,
+) -> sqlx::Result<Option<(i64, Open)>> {
+    let row = sqlx::query(
+        "select seq, role, block, length(body)::bigint from session_text where session_id = $1 and last_seq = $2",
+    )
+    .bind(session)
+    .bind(last_seq)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| {
+        (
+            r.get(0),
+            Open {
+                role: r.get(1),
+                block: r.get(2),
+                len: r.get(3),
+            },
+        )
+    }))
+}
+
 /// Adds the event just stored as `seq` to the session's search index, `session_text`. Chunks of one message are
 /// separate events, so a chunk joins the row of the event before it when that was a chunk of the same message: a
 /// search then finds phrases that span chunks, and a hit's `seq` is where the message starts. The rows are built as the
@@ -225,36 +277,286 @@ pub async fn index(db: &PgPool, session: Uuid, seq: i64, payload: &Value) -> sql
     let Some(piece) = piece(payload) else {
         return Ok(());
     };
-    if let Some(block) = &piece.block {
-        let joined = sqlx::query(
-            "with prev as (select max(seq) as s from session_events where session_id = $1 and seq < $2) \
-             update session_text t set body = t.body || $5, last_seq = $2 from prev \
-             where t.session_id = $1 and t.last_seq = prev.s and t.role = $3 and t.block = $4 \
-             and length(t.body) < $6",
+    if piece.block.is_some() {
+        let previous: Option<i64> = sqlx::query_scalar(
+            "select max(seq) from session_events where session_id = $1 and seq < $2",
         )
         .bind(session)
         .bind(seq)
-        .bind(piece.role)
-        .bind(block)
-        .bind(format!("{}{}", piece.separator(), piece.text))
-        .bind(ROW_CAP)
-        .execute(db)
+        .fetch_one(db)
         .await?;
-        if joined.rows_affected() > 0 {
+        if let Some(previous) = previous
+            && let Some((first, open)) = open_row(db, session, previous).await?
+            && joins(&open, &piece)
+        {
+            sqlx::query(
+                "update session_text set body = body || $3, last_seq = $4 where session_id = $1 and seq = $2",
+            )
+            .bind(session)
+            .bind(first)
+            .bind(format!("{}{}", piece.separator(), piece.text))
+            .bind(seq)
+            .execute(db)
+            .await?;
             return Ok(());
         }
     }
+    insert_row(
+        db,
+        session,
+        seq,
+        seq,
+        piece.role,
+        piece.block.as_deref(),
+        &piece.text,
+    )
+    .await
+}
+
+async fn insert_row(
+    db: impl sqlx::PgExecutor<'_>,
+    session: Uuid,
+    seq: i64,
+    last_seq: i64,
+    role: &str,
+    block: Option<&str>,
+    body: &str,
+) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into session_text (session_id, seq, last_seq, role, block, body) values ($1, $2, $2, $3, $4, $5)",
+        "insert into session_text (session_id, seq, last_seq, role, block, body) values ($1, $2, $3, $4, $5, $6) \
+         on conflict do nothing",
     )
     .bind(session)
     .bind(seq)
-    .bind(piece.role)
-    .bind(&piece.block)
-    .bind(&piece.text)
+    .bind(last_seq)
+    .bind(role)
+    .bind(block)
+    .bind(body)
     .execute(db)
+    .await
+    .map(|_| ())
+}
+
+// ---- Indexing the events from before ---------------------------------------------------------------------------
+
+/// How many events one transaction of the backfill indexes.
+const BACKFILL_BATCH: i64 = 2_000;
+
+/// Whether the backfill has registered the sessions it has to index. Until it has, a search can't say which are done.
+static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A row the backfill is building: new, or the end of one already stored that it carries on.
+struct Building {
+    /// The stored row it adds to, by its first seq, if it does.
+    stored: Option<i64>,
+    seq: i64,
+    last_seq: i64,
+    open: Open,
+    /// What it adds to the row.
+    body: String,
+}
+
+impl Building {
+    async fn write(self, db: &mut sqlx::PgConnection, session: Uuid) -> sqlx::Result<()> {
+        match self.stored {
+            Some(first) => {
+                sqlx::query(
+                    "update session_text set body = body || $3, last_seq = $4 where session_id = $1 and seq = $2",
+                )
+                .bind(session)
+                .bind(first)
+                .bind(&self.body)
+                .bind(self.last_seq)
+                .execute(&mut *db)
+                .await?;
+            }
+            None => {
+                insert_row(
+                    &mut *db,
+                    session,
+                    self.seq,
+                    self.last_seq,
+                    &self.open.role,
+                    self.open.block.as_deref(),
+                    &self.body,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Indexes the next `batch` events of a session that the backfill hasn't, in one transaction with the note of how far
+/// it got, so a stop in the middle loses nothing and repeats nothing. Returns whether it has more to do.
+async fn backfill_batch(db: &PgPool, session: Uuid, batch: i64) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    let Some((upto, done_to)): Option<(i64, i64)> = sqlx::query_as(
+        "select upto, done_to from session_text_backfill where session_id = $1 for update",
+    )
+    .bind(session)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if done_to >= upto {
+        return Ok(false);
+    }
+    let events = sqlx::query(
+        "select seq, payload from session_events where session_id = $1 and seq > $2 and seq <= $3 order by seq limit $4",
+    )
+    .bind(session)
+    .bind(done_to)
+    .bind(upto)
+    .bind(batch)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(())
+    // The row the events before this batch ended in, which the first of them may carry on.
+    let mut current: Option<Building> = match done_to {
+        0 => None,
+        last => open_row(&mut *tx, session, last)
+            .await?
+            .map(|(first, open)| Building {
+                stored: Some(first),
+                seq: first,
+                last_seq: last,
+                open,
+                body: String::new(),
+            }),
+    };
+    let mut finished = Vec::new();
+    let mut previous = done_to;
+    for event in &events {
+        let seq: i64 = event.get(0);
+        if let Some(piece) = piece(&event.get::<Value, _>(1)) {
+            let carries = current
+                .as_ref()
+                .is_some_and(|c| c.last_seq == previous && joins(&c.open, &piece));
+            if carries {
+                let c = current.as_mut().expect("it carries");
+                let added = format!("{}{}", piece.separator(), piece.text);
+                c.open.len += added.chars().count() as i64;
+                c.body.push_str(&added);
+                c.last_seq = seq;
+            } else {
+                finished.extend(current.take());
+                current = Some(Building {
+                    stored: None,
+                    seq,
+                    last_seq: seq,
+                    open: Open {
+                        len: piece.text.chars().count() as i64,
+                        role: piece.role.to_owned(),
+                        block: piece.block,
+                    },
+                    body: piece.text,
+                });
+            }
+        }
+        previous = seq;
+    }
+    finished.extend(current);
+    for building in finished {
+        building.write(&mut tx, session).await?;
+    }
+    let reached = events.last().map_or(upto, |e| e.get::<i64, _>(0));
+    // A batch that was the last of its range is done, whatever came after it that this doesn't cover.
+    let reached = if (events.len() as i64) < batch {
+        upto
+    } else {
+        reached
+    };
+    sqlx::query("update session_text_backfill set done_to = $2 where session_id = $1")
+        .bind(session)
+        .bind(reached)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(reached < upto)
+}
+
+/// Notes the sessions whose events from before need indexing, and how far each one's go: up to its last event, or
+/// before its first indexed row if it has one, so what's indexed as it's stored isn't indexed twice. Sessions that
+/// are noted already keep what they have.
+async fn register(db: &PgPool) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "insert into session_text_backfill (session_id, upto) \
+         select e.session_id, coalesce((select min(t.seq) - 1 from session_text t where t.session_id = e.session_id), max(e.seq)) \
+         from session_events e where not exists (select 1 from session_text_backfill b where b.session_id = e.session_id) \
+         group by e.session_id on conflict do nothing",
+    )
+    .execute(db)
+    .await?
+    .rows_affected();
+    REGISTERED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(done)
+}
+
+/// Indexes the events from before the index existed, in the background (migration 0048 only makes the tables): each
+/// session in batches, the most recently active first, resuming where it left off after a restart. A session's
+/// `sessions_read` works whether or not it's been indexed; a search says when it may be missing some.
+pub async fn backfill(db: PgPool) {
+    let started = std::time::Instant::now();
+    if let Err(e) = register(&db).await {
+        tracing::error!(error = %e, "noting the sessions whose history needs indexing");
+        return;
+    }
+    let sessions: Vec<Uuid> = match sqlx::query_scalar(
+        "select b.session_id from session_text_backfill b join sessions s on s.id = b.session_id \
+         where b.done_to < b.upto order by s.active_at desc",
+    )
+    .fetch_all(&db)
+    .await
+    {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::error!(error = %e, "listing the sessions whose history needs indexing");
+            return;
+        }
+    };
+    if sessions.is_empty() {
+        return;
+    }
+    tracing::info!(
+        sessions = sessions.len(),
+        "indexing the histories of earlier sessions for search"
+    );
+    let mut done = 0;
+    for session in &sessions {
+        loop {
+            match backfill_batch(&db, *session, BACKFILL_BATCH).await {
+                Ok(true) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::error!(session = %session, error = %e, "indexing a session's history; trying it again at the next start");
+                    break;
+                }
+            }
+        }
+        done += 1;
+        if done % 25 == 0 {
+            tracing::info!(done, of = sessions.len(), "indexing histories for search");
+        }
+    }
+    tracing::info!(
+        sessions = sessions.len(),
+        seconds = started.elapsed().as_secs(),
+        "indexed the histories of earlier sessions for search"
+    );
+}
+
+/// How many of these sessions' histories aren't fully indexed yet.
+async fn unindexed(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<i64> {
+    if !REGISTERED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(ids.len() as i64);
+    }
+    sqlx::query_scalar(
+        "select count(*) from session_text_backfill where session_id = any($1) and done_to < upto",
+    )
+    .bind(ids)
+    .fetch_one(db)
+    .await
 }
 
 // ---- Rendering ---------------------------------------------------------------------------------------------------
@@ -717,8 +1019,17 @@ async fn search(
     .bind(limit)
     .fetch_all(db)
     .await?;
+    let pending = unindexed(db, &ids).await?;
+    let incomplete = if pending > 0 {
+        format!(
+            "\n{pending} of the {} sessions searched aren't indexed yet, so this may be missing some; `sessions_read` reads them regardless.\n",
+            ids.len()
+        )
+    } else {
+        String::new()
+    };
     if rows.is_empty() {
-        return Ok(Ok(format!("No matches for \"{query}\".")));
+        return Ok(Ok(format!("No matches for \"{query}\".{incomplete}")));
     }
     let titles: HashMap<Uuid, &str> = sessions.iter().map(|s| (s.id, s.title.as_str())).collect();
     let mut out = format!("{} matches for \"{query}\", best first:\n\n", rows.len());
@@ -734,6 +1045,7 @@ async fn search(
             snippet.split_whitespace().collect::<Vec<_>>().join(" "),
         ));
     }
+    out.push_str(&incomplete);
     Ok(Ok(out))
 }
 
@@ -908,6 +1220,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_grant_that_has_run_out_counts_for_neither_the_grant_nor_its_repository() {
+        let past = "2020-01-01T00:00:00Z";
+        let mut expired_repo = Grant::new("repo", json!({"repo": "a/one", "access": "ro"}));
+        expired_repo.expires_at = Some(past.into());
+        let mut expired_history = Grant::new("history", json!({}));
+        expired_history.expires_at = Some(past.into());
+        let target = with("alice", &[repo("a/one")]);
+        let reader = |grants: Vec<Grant>| {
+            let mut row = row("alice");
+            row.set_grants(&grants);
+            row
+        };
+        let live = Grant::new("history", json!({}));
+        let held = Grant::new("repo", json!({"repo": "a/one", "access": "ro"}));
+        assert!(may_read(
+            &reader(vec![live.clone(), held.clone()]),
+            &target,
+            &Exposure::default()
+        ));
+        assert!(!may_read(
+            &reader(vec![live.clone(), expired_repo]),
+            &target,
+            &Exposure::default()
+        ));
+        assert!(!may_read(
+            &reader(vec![expired_history, held]),
+            &target,
+            &Exposure::default()
+        ));
+    }
     #[test]
     fn a_repository_once_held_still_bounds_who_reads_the_history() {
         let reader = with("alice", &[("history", json!({})), repo("a/one")]);
@@ -1606,16 +1949,188 @@ mod db_tests {
             "{live:?}"
         );
         assert!(live.iter().any(|r| r.5 == "one\ntwo"));
-        sqlx::query("truncate session_text")
+        // As if these were events from before the index: none of it indexed, the backfill's notes gone.
+        sqlx::query("delete from session_text")
             .execute(&db)
             .await
             .unwrap();
-        // Only the part of the migration that builds the table's rows.
-        let migration = include_str!("../migrations/0048_session_history.sql");
-        let backfill = &migration
-            [migration.find("do $$").unwrap()..migration.find("-- Sessions that existed").unwrap()];
-        sqlx::raw_sql(backfill).execute(&db).await.unwrap();
+        sqlx::query("delete from session_text_backfill")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(register(&db).await.unwrap(), 2);
+        // It stops partway, and the runtime starts again: what's done isn't done twice, and it goes on from there.
+        for session in [a.id, b.id] {
+            for _ in 0..3 {
+                assert!(backfill_batch(&db, session, 5).await.unwrap());
+            }
+        }
+        assert_eq!(register(&db).await.unwrap(), 0, "already noted");
+        for session in [a.id, b.id] {
+            while backfill_batch(&db, session, 7).await.unwrap() {}
+        }
         assert_eq!(rows(&db).await, live);
+        let behind: i64 =
+            sqlx::query_scalar("select count(*) from session_text_backfill where done_to < upto")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(behind, 0);
+        // Done is done: another pass indexes nothing.
+        assert!(!backfill_batch(&db, a.id, 7).await.unwrap());
+        assert_eq!(rows(&db).await, live);
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn events_indexed_as_they_are_stored_are_not_indexed_again_by_the_backfill(db: PgPool) {
+        let agent = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        let new = make(&db, "alice", "new", None, vec![]).await;
+        let reference = make(&db, "alice", "reference", None, vec![]).await;
+        let before = [
+            agent("old one"),
+            json!({"sessionUpdate": "usage_update"}),
+            agent("old two"),
+        ];
+        let after = [
+            json!({"sessionUpdate": "usage_update"}),
+            agent("new one"),
+            agent(" and more"),
+            json!({"sessionUpdate": "tool_call", "title": "Read it"}),
+        ];
+        for event in before.iter().chain(&after) {
+            db::append_event(&db, reference.id, event).await.unwrap();
+        }
+        for event in &before {
+            db::append_event(&db, new.id, event).await.unwrap();
+        }
+        // The runtime that wrote `before` didn't index it; the one that's started now writes `after` as it goes.
+        sqlx::query("delete from session_text where session_id = $1")
+            .bind(new.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("delete from session_text_backfill")
+            .execute(&db)
+            .await
+            .unwrap();
+        register(&db).await.unwrap();
+        for event in &after {
+            db::append_event(&db, new.id, event).await.unwrap();
+        }
+        while backfill_batch(&db, new.id, 2).await.unwrap() {}
+        let bodies = |session: Uuid| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "select body from session_text where session_id = $1 order by seq",
+                )
+                .bind(session)
+                .fetch_all(&db)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(bodies(new.id).await, bodies(reference.id).await);
+        // And a session that already has indexed rows when it's noted is covered only up to its first.
+        let live = make(&db, "alice", "live", None, vec![]).await;
+        db::append_event(&db, live.id, &agent("indexed live"))
+            .await
+            .unwrap();
+        sqlx::query("delete from session_text_backfill")
+            .execute(&db)
+            .await
+            .unwrap();
+        register(&db).await.unwrap();
+        let upto: i64 =
+            sqlx::query_scalar("select upto from session_text_backfill where session_id = $1")
+                .bind(live.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let first: i64 =
+            sqlx::query_scalar("select min(seq) from session_text where session_id = $1")
+                .bind(live.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(upto, first - 1);
+        while backfill_batch(&db, live.id, 2).await.unwrap() {}
+        assert_eq!(bodies(live.id).await, ["indexed live"]);
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_search_says_when_sessions_are_not_indexed_yet(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        say(&db, &me, "agent", "findable words").await;
+        sqlx::query("delete from session_text")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("delete from session_text_backfill")
+            .execute(&db)
+            .await
+            .unwrap();
+        register(&db).await.unwrap();
+        let behind = ask(&db, &me, SEARCH, json!({"query": "findable"}))
+            .await
+            .unwrap();
+        assert!(
+            behind.starts_with("No matches")
+                && behind.contains("1 of the 1 sessions searched aren't indexed yet"),
+            "{behind}"
+        );
+        // Reading goes to the events and works anyway.
+        assert!(
+            ask(&db, &me, READ, json!({}))
+                .await
+                .unwrap()
+                .contains("findable words")
+        );
+        while backfill_batch(&db, me.id, 10).await.unwrap() {}
+        let done = ask(&db, &me, SEARCH, json!({"query": "findable"}))
+            .await
+            .unwrap();
+        assert!(
+            done.contains("findable") && !done.contains("indexed yet"),
+            "{done}"
+        );
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_reader_does_not_count_a_repository_whose_grant_has_run_out(db: PgPool) {
+        let reader = make(&db, "alice", "reader", Some("a/one"), vec![history()]).await;
+        let target = make(&db, "alice", "target", Some("a/one"), vec![]).await;
+        say(&db, &target, "agent", "hello").await;
+        assert!(
+            ask(
+                &db,
+                &reader,
+                READ,
+                json!({"session": target.id.to_string()})
+            )
+            .await
+            .is_ok()
+        );
+        // Past its time and not swept yet, it's still a row; the reader no longer holds the repository.
+        sqlx::query("update session_grants set expires_at = now() - interval '1 second' where session_id = $1 and capability = 'repo'")
+            .bind(reader.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            ask(
+                &db,
+                &reader,
+                READ,
+                json!({"session": target.id.to_string()})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            ask(&db, &reader, READ, json!({})).await.is_ok(),
+            "its own, always"
+        );
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]

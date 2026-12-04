@@ -56,71 +56,15 @@ insert into session_repos (session_id, repo)
     where capability = 'repo' and params ? 'repo'
     on conflict do nothing;
 
--- Backfill from the events so far, the rows `history::index` writes, by the same rule: a chunk joins the row before
--- it when nothing came between them (the events of a session are numbered, so the next number follows), it has the
--- same role and block, and the row is still under ROW_CAP (100,000 characters). One pass over the table, streamed.
-do $$
-declare
-    r record;
-    cur_session uuid;
-    cur_seq bigint;
-    cur_last bigint;
-    cur_n bigint;
-    cur_role text;
-    cur_block text;
-    cur_body text;
-begin
-    for r in
-        with numbered as (
-            select session_id, seq, row_number() over (partition by session_id order by seq) as n
-            from session_events
-        ),
-        pieces as (
-            select e.session_id, e.seq, n.n,
-                case e.payload->>'sessionUpdate'
-                    when 'user_message_chunk' then
-                        case when e.payload#>>'{_meta,sloppod,notice}' = 'true' then 'notice' else 'user' end
-                    when 'agent_message_chunk' then 'agent'
-                    when 'notice' then 'notice'
-                    when 'tool_call' then 'tool'
-                end as role,
-                case e.payload->>'sessionUpdate'
-                    when 'user_message_chunk' then coalesce(e.payload->>'messageId', '')
-                    when 'agent_message_chunk' then ''
-                end as block,
-                case e.payload->>'sessionUpdate'
-                    when 'notice' then concat_ws(': ', nullif(e.payload->>'title', ''), nullif(e.payload->>'description', ''))
-                    when 'tool_call' then e.payload->>'title'
-                    else e.payload#>>'{content,text}'
-                end as body
-            from numbered n join session_events e on e.seq = n.seq
-        )
-        select * from pieces where role is not null and body is not null and body <> '' order by session_id, seq
-    loop
-        if cur_session is not null and r.session_id = cur_session and r.block is not null
-           and r.role = cur_role and r.block = cur_block and r.n = cur_n + 1 and length(cur_body) < 100000 then
-            cur_body := cur_body || case when r.role = 'agent' then '' else E'\n' end || r.body;
-            cur_last := r.seq;
-            cur_n := r.n;
-        else
-            if cur_session is not null then
-                insert into session_text (session_id, seq, last_seq, role, block, body)
-                    values (cur_session, cur_seq, cur_last, cur_role, cur_block, cur_body);
-            end if;
-            cur_session := r.session_id;
-            cur_seq := r.seq;
-            cur_last := r.seq;
-            cur_n := r.n;
-            cur_role := r.role;
-            cur_block := r.block;
-            cur_body := r.body;
-        end if;
-    end loop;
-    if cur_session is not null then
-        insert into session_text (session_id, seq, last_seq, role, block, body)
-            values (cur_session, cur_seq, cur_last, cur_role, cur_block, cur_body);
-    end if;
-end $$;
+-- Where the runtime stands in indexing the events from before this migration (`history::backfill`). That's a lot of
+-- text to index, so it's done in the background after the runtime is up, a batch of events in a transaction at a
+-- time, rather than here, where a migration that outlasts the liveness probe is a crashloop. `upto` is the last event
+-- the backfill covers, the events after it being indexed as they're stored; `done_to` the last it has indexed.
+create table session_text_backfill (
+    session_id uuid primary key references sessions on delete cascade,
+    upto bigint not null,
+    done_to bigint not null default 0
+);
 
 -- Sessions that existed before this migration may have held repositories whose grants were revoked or ran out before
 -- `session_repos` existed, and their histories still hold what was read there. That can't be reconstructed, so such a
