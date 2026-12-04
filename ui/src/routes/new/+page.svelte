@@ -45,6 +45,9 @@
   let ready = $state<WorkItem[]>([]);
   /** The work item the session is for, if one was picked: the session is linked to it from the start (ADR 30). */
   let item = $state<WorkItem | null>(null);
+  /** The repository of the issue or pull request the item links, which the card takes over the suggestion's. It's the
+   * item's, not the user's: another item, or none, gives it up again. */
+  let itemRepo: string | null = null;
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { title: false, repos: false, capabilities: false };
@@ -72,7 +75,7 @@
           shown = set;
           source = set.source;
           if (!touched.title) title = set.title;
-          if (!touched.repos) rows = suggestedRows(set.repo);
+          if (!touched.repos) rows = suggestedRows(itemRepo ?? set.repo);
           if (!touched.capabilities) capabilities = set.capabilities;
         }
         return set;
@@ -168,12 +171,16 @@
     const linked = picked.links
       .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
       .map((link) => link.target.split('#')[0].toLowerCase());
-    const repo = linked.map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean);
-    if (repo) {
-      touched.repos = true;
-      rows = [{ id: nextRow++, repo, credential: null }];
-    }
+    itemRepo = linked.map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
+    if (!touched.repos) rows = suggestedRows(itemRepo);
     textarea?.focus();
+  }
+
+  /** The session isn't for an item after all: the repository follows the suggestion again. */
+  function unpick() {
+    item = null;
+    itemRepo = null;
+    if (!touched.repos) rows = [];
   }
 
   function changeRow(id: number, change: Partial<RepoRow>) {
@@ -222,7 +229,7 @@
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion (not even matching's), no grants are sent and the runtime derives the starting set itself.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
-      const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
+      const repoRows = touched.repos || !set ? rows : suggestedRows(itemRepo ?? set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
         prompt,
@@ -272,7 +279,7 @@
             color="secondary"
             variant="ghost"
             aria-label="Not for this item"
-            onclick={() => (item = null)}
+            onclick={unpick}
           />
         </div>
       {:else if ready.length > 0}

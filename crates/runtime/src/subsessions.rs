@@ -265,6 +265,7 @@ pub async fn spawn(state: &AppState, parent: Uuid, arguments: &Value) -> Result<
             grants: &grants,
             parent: Some(parent.id),
             workspace_copied_from: copy.then_some(parent.id),
+            work_item: None,
         },
     )
     .await

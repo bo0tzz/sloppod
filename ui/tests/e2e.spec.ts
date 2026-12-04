@@ -6196,3 +6196,29 @@ test('a new session can be started for a ready work item, which it claims', asyn
   await openNewSession(page);
   await expect(page.getByTestId('new-ready').getByRole('button', { name: title })).toHaveCount(0);
 });
+
+test("an item's repository goes with it when another item is picked instead", async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const add = async (title: string) =>
+    (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title, after: null } })).json();
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const withRepo = await add(`Fix the exporter ${suffix}`);
+  await page.request.post(`/api/v1/work/items/${withRepo.id}/links`, {
+    data: { kind: 'issue', target: 'bo0tzz/memini#7', role: 'completes' },
+  });
+  const without = await add(`Think about naming ${suffix}`);
+
+  await openNewSession(page);
+  const repo = page.getByTestId('starting-card').getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' });
+  await page.getByTestId('new-ready').getByRole('button', { name: withRepo.title }).click();
+  await expect(repo).toHaveValue('bo0tzz/memini');
+  await page.getByRole('button', { name: 'Not for this item' }).click();
+  await page.getByTestId('new-ready').getByRole('button', { name: without.title }).click();
+  await expect(page.getByTestId('new-work-item')).toContainText(without.title);
+  await expect(repo).toHaveCount(0);
+
+  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const session = await (await page.request.get(`/api/v1/sessions/${page.url().split('/').pop()}`)).json();
+  expect(session.repo).toBeNull();
+});

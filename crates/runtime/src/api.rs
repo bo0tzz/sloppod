@@ -846,25 +846,14 @@ async fn create_session(
             parent: None,
             // A session the user starts isn't a sub-session, so there's no parent's workspace to copy (#478).
             workspace_copied_from: None,
+            work_item: item.as_ref().map(|item| item.id),
         },
     )
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    // Linked before its agent is up, so its prompt names the item, and claimed: the link makes the item active.
-    if let Some(item) = item {
-        let link = crate::work::NewLink {
-            kind: crate::work::rules::LinkKind::Session,
-            target: id.to_string(),
-            role: crate::work::rules::Role::Completes,
-        };
-        let actor = crate::work::Actor {
-            user: &user,
-            session: None,
-        };
-        if let Err(e) = crate::work::add_link(&state.db, actor, item.id, &link).await {
-            tracing::warn!(session = %id, item = %item.id, "linking a new session to its work item: {e:?}");
-        }
-    }
+    .map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
+        Ok(failed) => crate::work::api::work_error(failed.0),
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    })?;
     Ok((StatusCode::CREATED, Json(state.hub.session_api(&row).await)))
 }
 

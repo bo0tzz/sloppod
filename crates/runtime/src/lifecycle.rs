@@ -102,7 +102,21 @@ pub struct NewSession<'a> {
     /// The session whose workspace volume this session's starts as a copy of (#478), when its parent asked for one
     /// and the cluster can copy it.
     pub workspace_copied_from: Option<Uuid>,
+    /// The work item it's started for (ADR 30): it's claimed before the pod is placed, so the agent starts linked to it.
+    pub work_item: Option<Uuid>,
 }
+
+/// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
+#[derive(Debug)]
+pub struct ClaimFailed(pub crate::work::WorkError);
+
+impl std::fmt::Display for ClaimFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "claiming the work item: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for ClaimFailed {}
 
 /// Starts a work session: records it and its first message, and places its pod. A session whose pod can't be
 /// placed is stopped, and the error says why.
@@ -146,6 +160,18 @@ pub async fn start_session(
     // (#478), until its agent has come up on it.
     if let Some(from) = new.workspace_copied_from {
         db::set_workspace_copied_from(&state.db, id, from).await?;
+    }
+    // Claimed before its pod is placed, so its agent's prompt names the item from the first turn, and the item is off
+    // the frontier meanwhile. A session that can't have it isn't started at all.
+    if let Some(item) = new.work_item {
+        let actor = crate::work::Actor {
+            user: new.owner,
+            session: None,
+        };
+        if let Err(e) = crate::work::claim(&state.db, actor, item, id).await {
+            db::mark_deleted(&state.db, id).await?;
+            return Err(ClaimFailed(e).into());
+        }
     }
     state
         .hub
