@@ -1,8 +1,8 @@
 //! Items follow what's linked to them (ADR 30): the runtime moves a link's status as the pull request, issue,
 //! session or report it points at moves, and the rules move the item. Every change is recorded with the runtime as its
 //! author. Pull requests are followed from the PR watcher (`pulls.rs`), issues and pull requests no watcher covers by
-//! polling here until webhooks (#204), sessions from their phase and their reports, and a proposal that opens a pull
-//! request links it to the items its session is linked to.
+//! polling here until webhooks (#204), sessions from their phase and their reports, proposals from their status, and a
+//! proposal that opens a pull request links it to the items its session is linked to.
 
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -196,6 +196,40 @@ pub async fn sessions(db: &PgPool, only: Option<Uuid>) -> WorkResult<usize> {
     Ok(changed)
 }
 
+/// Brings the owner's links to proposals in line with the proposals: open while one waits or is carried out, finished
+/// once it's executed, abandoned once it's rejected, withdrawn or failed. `only` limits it to one proposal.
+pub async fn proposals(db: &PgPool, only: Option<Uuid>) -> WorkResult<usize> {
+    let linked: Vec<(String, String, String)> = sqlx::query_as(
+        "select distinct g.owner, l.target, \
+           case when p.status = 'executed' then 'finished' \
+                when p.status in ('rejected', 'withdrawn', 'failed') then 'abandoned' \
+                else 'open' end \
+         from work_links l join work_items i on i.id = l.item_id join work_graphs g on g.id = i.graph_id \
+         join proposals p on p.id::text = l.target join sessions s on s.id = p.session_id and s.owner = g.owner \
+         where l.kind = 'proposal' and ($1::uuid is null or p.id = $1)",
+    )
+    .bind(only)
+    .fetch_all(db)
+    .await?;
+    let mut changed = 0;
+    for (owner, target, status) in linked {
+        let status = match status.as_str() {
+            "finished" => LinkStatus::Finished,
+            "open" => LinkStatus::Open,
+            _ => LinkStatus::Abandoned,
+        };
+        changed += follow(db, &owner, LinkKind::Proposal, &target, status).await?;
+    }
+    Ok(changed)
+}
+
+/// Follows a proposal that was just decided or carried out. A failure is only logged: the next pass makes it up.
+pub async fn proposal_moved(db: &PgPool, proposal: Uuid) {
+    if let Err(e) = proposals(db, Some(proposal)).await {
+        tracing::warn!(%proposal, error = ?e, "following a proposal's links");
+    }
+}
+
 /// Polls the issues and pull requests open links point at, as the owner's GitHub App, and follows them.
 pub async fn issues(db: &PgPool, credentials: &Credentials) -> WorkResult<usize> {
     let linked: Vec<(String, String, String)> = sqlx::query_as(
@@ -234,13 +268,16 @@ pub async fn issues(db: &PgPool, credentials: &Credentials) -> WorkResult<usize>
     Ok(changed)
 }
 
-/// Follows linked sessions and issues every [`POLL`].
+/// Follows linked sessions, proposals and issues every [`POLL`].
 pub async fn run(state: crate::AppState) {
     let mut every = tokio::time::interval(POLL);
     loop {
         every.tick().await;
         if let Err(e) = sessions(&state.db, None).await {
             tracing::warn!(error = ?e, "following linked sessions");
+        }
+        if let Err(e) = proposals(&state.db, None).await {
+            tracing::warn!(error = ?e, "following linked proposals");
         }
         if let Err(e) = issues(&state.db, &state.credentials).await {
             tracing::warn!(error = ?e, "following linked issues");
@@ -746,6 +783,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state(&db, fix).await, State::Done.as_str());
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn proposal_links_follow_the_proposal(db: PgPool) {
+        use sloppod_protocol::api::ProposalStatus;
+
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let worker = session(&db).await;
+        let mut linked = Vec::new();
+        for status in [
+            ProposalStatus::Pending,
+            ProposalStatus::Executed,
+            ProposalStatus::Rejected,
+            ProposalStatus::Withdrawn,
+            ProposalStatus::Failed,
+        ] {
+            let proposal = crate::db::insert_proposal(
+                &db,
+                worker,
+                "github.issue.create",
+                ProposalStatus::Pending,
+                &json!({}),
+            )
+            .await
+            .unwrap();
+            let id = new_item(&db, graph, status.as_str()).await;
+            link(
+                &db,
+                id,
+                LinkKind::Proposal,
+                &proposal.id.to_string(),
+                Role::Completes,
+            )
+            .await;
+            assert_eq!(state(&db, id).await, "active");
+            sqlx::query("update proposals set status = $2 where id = $1")
+                .bind(proposal.id)
+                .bind(status.as_str())
+                .execute(&db)
+                .await
+                .unwrap();
+            linked.push((id, proposal.id));
+        }
+        // One proposal at once, as when it's decided; the rest on the next pass.
+        proposal_moved(&db, linked[1].1).await;
+        assert_eq!(state(&db, linked[1].0).await, "done");
+        assert_eq!(state(&db, linked[2].0).await, "active");
+        assert_eq!(proposals(&db, None).await.unwrap(), 3);
+        let mut states = Vec::new();
+        for (id, _) in &linked {
+            states.push(state(&db, *id).await);
+        }
+        assert_eq!(states, ["active", "done", "open", "open", "open"]);
+        assert_eq!(proposals(&db, None).await.unwrap(), 0);
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
