@@ -19,15 +19,11 @@ What bo0tzz and the sessions working on sloppod have learned about working toget
 
 ## Short sessions
 
-A session takes one batch of work and ends when it's done; the next batch starts a fresh session ([#510](https://github.com/bo0tzz/sloppod/issues/510)). Every call re-reads the whole context, cached or not: the coordinating session that ran from 2026-10-29 to 2026-12-04 averaged 550k tokens a call, and about 80% of what it cost was re-reading its own history. That holds for the coordinator as much as for the sessions it briefs.
+A session takes one batch of work and ends when it's done; the next batch starts a fresh session ([#510](https://github.com/bo0tzz/sloppod/issues/510)). The session prompt teaches the general part to every session, on any repository ([#532](https://github.com/bo0tzz/sloppod/issues/532)): to end once a batch is done, since every call re-reads the whole context, the history tools and `session:seq` pointers, and what to write down before ending (the work graph, memory, a handoff), each with the tools the session has. What's specific to working on sloppod:
 
-- **Aim under 200k of context.** Past that, finish what's in hand and end rather than take on the next thing. The session header shows how full the context is, and past 200k the session list marks it and the composer says to start afresh ([#508](https://github.com/bo0tzz/sloppod/issues/508)).
+- **It's what costs most.** The coordinating session that ran from 2026-10-29 to 2026-12-04 averaged 550k tokens a call, and about 80% of what it cost was re-reading its own history. That holds for the coordinator as much as for the sessions it briefs.
 - **A batch is what one brief would cover:** an issue, or a few small related ones, through to their pull requests merging. A coordinating session's batch is a group in the graph, or a day's worth.
-- **Start from what's written down,** not from an older session's context: the frontier (`list_work`), the item's description and links, memory (`memory_briefing`, and any handoff it points to), and earlier sessions' histories (`sessions_search`, then `sessions_read` from the `seq` it finds) for what was said or decided but not written down. A fresh session needs a `work` grant on the graph to do this; the new-session card offers it.
-- **Before ending, write down what the next session needs:**
-  - the work graph: items done or linked to what completes them, the session's link removed from anything left unfinished, and new work added as items, with the reason for their rank in the description;
-  - memory: decisions and their reasons, conventions, what went wrong and why, each with a `session:seq` pointer (this session's id and the `seq` where it was discussed) so the next session can read the discussion behind it with `sessions_read`;
-  - a handoff (memini's `/handoff`) for work that's half done: what state it's in, what's next, which branches and proposals are open. Work that's finished, or fully described by its item, needs none.
+- **Start from what's written down,** not from an older session's context: the frontier (`list_work`), the item's description and links, memory (`memory_briefing`, and any handoff it points to), and earlier sessions' histories. A fresh session needs a `work` grant on the graph to do this; the new-session card offers it.
 - **End cleanly:** park the sub-sessions it started once their work is merged or handed on, and say in the last message what's still waiting on the user, with links.
 
 ## Talking to the user
