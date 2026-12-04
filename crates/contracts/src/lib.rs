@@ -838,6 +838,10 @@ pub trait ProposalKind: Send + Sync {
     fn tool(&self) -> ToolSpec;
     /// Validates the agent's arguments and returns the payload a human reviews.
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value>;
+    /// What the agent should know about a proposal it just made, added to the tool's reply.
+    fn proposed_note(&self, _payload: &Value) -> Option<String> {
+        None
+    }
     /// Extra material for review, e.g. a diff.
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value>;
     /// What a proposal acts on, for matching standing approvals against it, e.g. a repository as `owner/name`.

@@ -28,7 +28,7 @@ pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
 pub use issue_updates::IssueUpdates;
 pub use issues::Issues;
-use pull_request::stack_layers;
+use pull_request::{Landing, stack_layers};
 pub use pull_request::{PullRequest, Stack};
 pub use pull_request_updates::PullRequestUpdates;
 pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_granted_as};
@@ -898,11 +898,34 @@ async fn carry_out(
         state.hub.notify_info(session_id, text).await;
     }
     watch_stack(state, &finished);
+    watch_landing(state, &finished);
     Ok(())
 }
 
-/// How often a stack that's set to merge itself is checked.
-const STACK_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often a pull request that waits on something to merge itself is checked: a stack set to merge, or a pull
+/// request onto another branch waiting to be on the default branch.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a watch of a session's pull requests on `repo` acts with, and the span it acts in: whoever the session acts
+/// as there (ADR 29). `None` once the session is gone.
+async fn watch_client(
+    state: &AppState,
+    session_id: Uuid,
+    repo: &str,
+) -> anyhow::Result<Option<(Arc<GitHubApp>, tracing::Span)>> {
+    let Some(session) = db::get_session(&state.db, session_id).await? else {
+        return Ok(None);
+    };
+    let context = session.context();
+    let credential = context.repo_credential(repo);
+    let app = state
+        .credentials
+        .github_as(&context.owner, credential)
+        .await?;
+    let span = crate::github::acting_span(&session_id.to_string(), None);
+    span.record("credential", credential.unwrap_or("app"));
+    Ok(Some((app, span)))
+}
 
 /// Watches a stack that's set to merge itself until it has: if a layer moves from the commit that was proposed,
 /// however it got there, its auto-merge goes off and the session hears why. Polling narrows the time a moved layer
@@ -939,24 +962,10 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
     tokio::spawn(async move {
         let layers: Vec<(u64, &str)> = layers.iter().map(|(n, sha)| (*n, sha.as_str())).collect();
         loop {
-            tokio::time::sleep(STACK_WATCH_EVERY).await;
-            let mut credential = None;
-            let app = match db::get_session(&state.db, session_id).await {
-                Ok(Some(session)) => {
-                    let context = session.context();
-                    credential = context.repo_credential(&repo).map(str::to_owned);
-                    state
-                        .credentials
-                        .github_as(&context.owner, credential.as_deref())
-                        .await
-                }
+            tokio::time::sleep(WATCH_EVERY).await;
+            let checked = match watch_client(&state, session_id, &repo).await {
                 Ok(None) => return,
-                Err(e) => Err(e.into()),
-            };
-            let checked = match app {
-                Ok(app) => {
-                    let span = crate::github::acting_span(&session_id.to_string(), None);
-                    span.record("credential", credential.as_deref().unwrap_or("app"));
+                Ok(Some((app, span))) => {
                     app.check_merging_stack(&repo, &top_node_id, &layers)
                         .instrument(span)
                         .await
@@ -990,11 +999,97 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
     });
 }
 
-/// Watches the stacks still set to merge themselves, e.g. after the runtime restarted.
-pub async fn resume_stack_watches(state: &AppState) {
+/// Watches a pull request that was approved to merge itself but opened onto another branch, until GitHub has moved
+/// it onto the default branch, then sets it to merge if its change is still the one reviewed (#531). Set to merge
+/// into the other branch, it could merge just after that branch did, before GitHub moved it, and be lost. Other
+/// proposals are left alone.
+pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
+    let result = proposal.result.clone().unwrap_or_default();
+    if proposal.kind != "github.pr.create" || result["auto_merge_waits"] != true {
+        return;
+    }
+    let Some(number) = result["number"].as_u64() else {
+        return;
+    };
+    let reviewed = result["fingerprint"].as_str().map(str::to_owned);
+    let payload = proposal.payload.clone();
+    let repo = payload["repo"].as_str().unwrap_or_default().to_owned();
+    let (state, id, session_id) = (state.clone(), proposal.id, proposal.session_id);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(WATCH_EVERY).await;
+            let landing = match watch_client(&state, session_id, &repo).await {
+                Ok(None) => return,
+                Ok(Some((app, span))) => pull_request::land(
+                    &app,
+                    &repo,
+                    number,
+                    &payload,
+                    reviewed.as_deref(),
+                    &state.pushes,
+                )
+                .instrument(span)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.0)),
+                Err(e) => Err(e),
+            };
+            let landing = match landing {
+                Ok(Landing::Waiting) => continue,
+                Ok(landing) => landing,
+                Err(e) => {
+                    tracing::warn!(proposal = %id, error = %e, "checking a pull request waiting to merge");
+                    continue;
+                }
+            };
+            let merging = matches!(landing, Landing::Merging { .. });
+            if let Err(e) = db::stop_waiting_to_merge(&state.db, id, merging).await {
+                tracing::warn!(proposal = %id, error = %e, "recording that a pull request stopped waiting to merge");
+            }
+            let pull = crate::pulls::pull_ref(&repo, number);
+            match landing {
+                Landing::Merging { note, merged_in } => {
+                    let text = format!(
+                        "sloppod: {pull} was waiting to be on the default branch to merge: {note}. It's now set to \
+                         merge once its checks pass."
+                    );
+                    // A merge pushed to its branch is something to pull; otherwise it's what was expected.
+                    if merged_in {
+                        state.hub.notify(session_id, text).await;
+                    } else {
+                        state.hub.notify_info(session_id, text).await;
+                    }
+                }
+                Landing::Off { note, why } => {
+                    state
+                        .hub
+                        .notify(
+                            session_id,
+                            format!(
+                                "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, \
+                                 so it isn't set to merge and needs merging by hand. {} It's at {}.",
+                                crate::pulls::TELL_THE_USER,
+                                crate::pulls::pull_url(&repo, number)
+                            ),
+                        )
+                        .await;
+                }
+                Landing::Waiting | Landing::Gone => {}
+            }
+            return;
+        }
+    });
+}
+
+/// Watches the stacks still set to merge themselves, and the pull requests still waiting to, e.g. after the runtime
+/// restarted.
+pub async fn resume_merge_watches(state: &AppState) {
     match db::merging_stacks(&state.db).await {
         Ok(rows) => rows.iter().for_each(|row| watch_stack(state, row)),
         Err(e) => tracing::error!(error = %e, "listing stacks set to merge"),
+    }
+    match db::pulls_waiting_to_merge(&state.db).await {
+        Ok(rows) => rows.iter().for_each(|row| watch_landing(state, row)),
+        Err(e) => tracing::error!(error = %e, "listing pull requests waiting to merge"),
     }
 }
 

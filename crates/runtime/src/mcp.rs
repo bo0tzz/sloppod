@@ -978,7 +978,13 @@ async fn propose(
     if proposal.kind == proposals::CODE_REVIEW {
         return Ok(proposals::code_review_started(&proposal));
     }
-    Ok(match proposal.status {
+    let note = state
+        .proposals
+        .get(&proposal.kind)
+        .and_then(|kind| kind.proposed_note(&proposal.payload))
+        .map(|note| format!(" {note}"))
+        .unwrap_or_default();
+    let reply = match proposal.status {
         ProposalStatus::InReview => format!(
             "Proposal {} created; another model is reviewing it before a human sees it. Its findings, if any, come \
              back to you.",
@@ -994,7 +1000,8 @@ async fn propose(
              Check its status with get_proposal.",
             proposal.id
         ),
-    })
+    };
+    Ok(format!("{reply}{note}"))
 }
 
 fn grant_list(grants: &[sloppod_protocol::api::Grant], role: &SessionRole) -> String {
