@@ -1111,9 +1111,11 @@ impl GitHubApp {
                     let blob = |f: &Value| f["sha"].as_str().unwrap_or_default().to_owned();
                     let mine = self.blob(repo, &blob(mine)).await?;
                     let other = self.blob(repo, &blob(other)).await?;
+                    // Content changed on one side only, say with the other changing its mode alone, takes that side.
+                    let both = mine != original && other != original && mine != other;
                     // Binary, which git doesn't merge: changed both ways, it conflicts.
-                    [&original, &mine, &other].iter().any(|b| b.contains(&0))
-                        || diffy::merge_bytes(&original, &mine, &other).is_err()
+                    both && ([&original, &mine, &other].iter().any(|b| b.contains(&0))
+                        || diffy::merge_bytes(&original, &mine, &other).is_err())
                 }
             };
             if conflicting {
@@ -2898,6 +2900,17 @@ pub(crate) mod tests {
 
             let binary = both_change(b"\0one", b"\0two");
             assert_eq!(conflicts("o/binary", binary).await.2, ["f"]);
+
+            // Only its mode changed on one side, its content on the other: git takes the content.
+            let mode = Fake {
+                status: "diverged",
+                ours: vec![file("f", "changed", "o1")],
+                theirs: vec![file("f", "modified", "t1")],
+                blobs: HashMap::from([("o1", &b"\0zero"[..]), ("t1", &b"\0one"[..])]),
+                original: b"\0zero",
+                ..Fake::default()
+            };
+            assert!(conflicts("o/mode", mode).await.2.is_empty());
         }
 
         #[tokio::test]

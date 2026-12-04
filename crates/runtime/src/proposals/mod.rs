@@ -316,7 +316,10 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
     })
     .await?;
     if let Some((base, found)) = conflict.into_inner().unwrap() {
-        return withdraw_for_conflict(state, proposal, &base, found).await;
+        if let Some(notice) = withdraw_for_conflict(state, proposal.id, &base, found).await? {
+            state.hub.notify(proposal.session_id, notice).await;
+        }
+        return Ok(());
     }
     let Some((row, was, (followed, again))) = followed_up else {
         // Decided, withdrawn or sent to another round meanwhile, or nothing moved.
@@ -384,45 +387,37 @@ pub(crate) async fn withdraw_if_conflicting(
     .await?;
     if let Some(row) = withdrawn {
         let base = row.payload["base"].as_str().unwrap_or_default();
-        told_withdrawn_for_conflict(state, &row, base).await;
+        let notice = withdrawn_for_conflict(state, &row, base).await;
+        state.hub.notify(row.session_id, notice).await;
     }
     Ok(())
 }
 
-/// Withdraws an undecided proposal for `conflict`, found while following what moved under it onto `base`.
-async fn withdraw_for_conflict(
+/// Withdraws undecided proposal `id` for `conflict`, found while following what moved under it onto `base`; what to
+/// tell its session, if it was still undecided.
+pub(crate) async fn withdraw_for_conflict(
     state: &AppState,
-    proposal: &db::ProposalRow,
+    id: Uuid,
     base: &str,
     conflict: String,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let withdrawn =
-        db::withdraw_while_undecided(
-            &state.db,
-            proposal.id,
-            |_| async move { Ok(Some(conflict)) },
-        )
-        .await?;
-    if let Some(row) = withdrawn {
-        told_withdrawn_for_conflict(state, &row, base).await;
-    }
-    Ok(())
+        db::withdraw_while_undecided(&state.db, id, |_| async move { Ok(Some(conflict)) }).await?;
+    Ok(match withdrawn {
+        Some(row) => Some(withdrawn_for_conflict(state, &row, base).await),
+        None => None,
+    })
 }
 
-async fn told_withdrawn_for_conflict(state: &AppState, row: &db::ProposalRow, base: &str) {
+/// What follows a withdrawal for a conflict with `base`, and what to tell the session.
+async fn withdrawn_for_conflict(state: &AppState, row: &db::ProposalRow, base: &str) -> String {
     withdrawn(state, row).await;
     let summary = state
         .proposals
         .get(&row.kind)
         .map_or_else(|| row.kind.clone(), |kind| kind.summary(&row.payload));
     let conflict = row.reason.as_deref().unwrap_or_default();
-    state
-        .hub
-        .notify(
-            row.session_id,
-            conflict_notice(row.id, &summary, base, conflict),
-        )
-        .await;
+    conflict_notice(row.id, &summary, base, conflict)
 }
 
 /// What a session is told when its proposal was withdrawn for conflicting with `base`: plainly that it's gone, so it
