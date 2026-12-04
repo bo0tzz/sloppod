@@ -54,3 +54,5 @@ memini server behaviour (v0.7.37 source), which the decisions above rely on:
 - The home is the key's bound home if it has one (the header is then ignored, with an `X-Memini-Warning`), else `X-Memini-Home`.
 - `POST /v1/handshake` resolves the namespace from what the client reports (pin, then `MEMINI_NAMESPACE`, then declared, then derived from the git remote, then key default) and ignores the header. It also returns the behaviour settings.
 - The MCP `memory_recall` tool takes only `scope` (`project`, `full` or `everywhere`), no namespace list.
+
+2026-12-04: namespaces follow a session's tags rather than projects ([ADR 31](0031-tags.md)): it writes to its first tag's namespace and reads its other tags'. Without one it writes to a holding namespace of its own, `<home>/unsorted/<session id>`, rather than a shared `<home>/unsorted`, so its memories can be moved when it's tagged.

@@ -47,3 +47,5 @@ Spike, 2026-10-26: restoring only the single `<session>.jsonl` into a fresh `CLA
 Prior art: Coder Agents, OpenHands and Claude Code cloud sessions all keep the conversation in the control plane and treat the sandbox as disposable.
 
 2026-10-29: debug bundles ([#378](https://github.com/bo0tzz/sloppod/issues/378)) read into the agent's transcript, which is otherwise kept opaque: for a Claude Code session they take each line's `timestamp`, `version`, `requestId` and `message.model`, `message.id` and `message.stop_reason`, and include the lines up to the chosen turn. That's best effort: a format change leaves those fields out of the bundle, and nothing else depends on them.
+
+2026-12-04: projects were never built, and are replaced by tags ([ADR 31](0031-tags.md)): a session carries any number of them, applied automatically from its repositories or by hand, and a tag carries what a project would have (instructions, a memory namespace). The "Projects carry context, not access" and "Choosing a project" points above stand for tags.
