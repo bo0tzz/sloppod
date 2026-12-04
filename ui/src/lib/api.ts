@@ -47,6 +47,20 @@ export type Session = {
   waiting?: Waiting;
   /** The seq of the last event the user has scrolled past in this session (#48); follows them between devices. */
   read_seq?: number;
+  /** Labels to find it by (ADR 31), in the order they were added. */
+  tags: SessionTag[];
+};
+
+export type SessionTag = { id: string; name: string };
+
+/** One of the user's tags (ADR 31): a label, with repository patterns (`owner/name`, `*` for any run) that apply it. */
+export type Tag = {
+  id: string;
+  name: string;
+  rules: string[];
+  /** How many of the user's sessions carry it. */
+  sessions: number;
+  created_at: string;
 };
 
 /** What a session has open for the user to answer. */
@@ -531,6 +545,17 @@ export const api = {
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`, change),
   revokeGrant: (id: string, grant: string) =>
     call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`),
+  listTags: () => call<Tag[]>('GET', '/tags'),
+  createTag: (body: { name: string; rules?: string[] }) => call<Tag>('POST', '/tags', body),
+  editTag: (id: string, body: { name?: string; rules?: string[] }) =>
+    call<Tag>('PATCH', `/tags/${encodeURIComponent(id)}`, body),
+  deleteTag: (id: string) => call<void>('DELETE', `/tags/${encodeURIComponent(id)}`),
+  /** `into` gains this tag's sessions and rules, and this one goes. */
+  mergeTag: (id: string, into: string) => call<Tag>('POST', `/tags/${encodeURIComponent(id)}/merge`, { into }),
+  /** Makes the tag if the user has none by that name. */
+  tagSession: (id: string, name: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/tags`, { name }),
+  untagSession: (id: string, tag: string) =>
+    call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/tags/${encodeURIComponent(tag)}`),
   listRepos: () => call<string[]>('GET', '/repos'),
   /** Who we are, and the runtime's version and the commit or tag it was built from, if it knows them. */
   me: () => call<{ user: string; version: string | null; build: string | null }>('GET', '/me'),

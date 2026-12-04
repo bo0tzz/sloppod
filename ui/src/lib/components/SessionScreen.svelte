@@ -1084,6 +1084,8 @@
           snoozed={snoozedItems}
           snoozedCount={snoozedHighlights.length}
           workDone={view.workDone}
+          session={session ?? null}
+          onSessionChange={(updated) => view.setSession(updated)}
           {docked}
           onClose={() => (sessionSidebar.choice = false)}
         />

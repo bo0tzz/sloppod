@@ -3,15 +3,21 @@
   import { mdiSourceBranch, mdiTimerSandComplete } from '@mdi/js';
   import type { Session } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, timeAgo, tokens } from '#lib/format.ts';
+  import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
+  import TagFilter from './TagFilter.svelte';
 
   let {
-    sessions,
+    sessions: all,
     activeId,
     compact = false,
     unknown = false,
   }: { sessions: Session[]; activeId?: string; compact?: boolean; unknown?: boolean } = $props();
 
+  // Narrowed to the tags chosen (ADR 31), parked sessions included: finding one again later is what tags are for.
+  const sessions = $derived(tagFilter.apply(all));
+  // The repository's tag says what the line under the title already does.
+  const shownTags = (session: Session) => session.tags.filter((tag) => tag.name.toLowerCase() !== session.repo?.toLowerCase());
   // Sub-sessions are listed under their parent, and a tree counts as running while any of it is.
   const children = $derived.by(() => {
     const ids = new Set(sessions.map((session) => session.id));
@@ -118,6 +124,13 @@
           <span class="truncate" title="Runs on {session.model}" data-testid="session-model">{session.model}</span>
         {/if}
       </div>
+      {#if shownTags(session).length > 0}
+        <div class="flex min-w-0 flex-wrap gap-1" data-testid="session-tags">
+          {#each shownTags(session) as tag (tag.id)}
+            <span class="bg-light-200 text-muted max-w-40 truncate rounded-full px-1.5 text-[0.7rem]" data-testid="session-tag">{tag.name}</span>
+          {/each}
+        </div>
+      {/if}
     </a>
     {#if children.get(session.id)?.length}
       <ul class="border-light-200 mt-0.5 ml-4 flex flex-col border-l pl-2 {compact ? 'gap-0.5' : 'gap-2 pt-2'}" data-testid="sub-sessions">
@@ -132,6 +145,7 @@
 <!-- The rows are links, focusable as they are; the handler only adds the arrow keys. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div bind:this={container} {onkeydown} class="contents">
+<TagFilter sessions={all} {compact} />
 <ul class="flex flex-col {compact ? 'gap-0.5 p-2' : 'gap-2'}" data-testid="session-list">
   {#each groups as group (group.key)}
     {@const foldable = group.key === 'working' && group.sessions.length > FOLDABLE}
