@@ -1,4 +1,5 @@
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap } from "svelte/reactivity";
+import { imageBlockSrc } from "../images.ts";
 import type {
   ContentBlock,
   ContentChunk,
@@ -10,15 +11,15 @@ import type {
   ToolCallStatus,
   ToolCallUpdate,
   ToolKind,
-} from './types.ts';
+} from "./types.ts";
 
 export type MessagePart =
-  | { type: 'text'; text: string }
-  | { type: 'image'; src: string }
-  | { type: 'link'; uri: string; name: string };
+  | { type: "text"; text: string }
+  | { type: "image"; src: string }
+  | { type: "link"; uri: string; name: string };
 
 export type MessageItem = {
-  type: 'user' | 'agent' | 'thought';
+  type: "user" | "agent" | "thought";
   key: string;
   /** The place in the session's log of the last event that touched this item, 0 where the runtime didn't say. */
   seq: number;
@@ -39,7 +40,7 @@ export type MessageItem = {
 };
 
 export type ToolItem = {
-  type: 'tool';
+  type: "tool";
   key: string;
   /** The place in the session's log of the last event that touched this item, 0 where the runtime didn't say. */
   seq: number;
@@ -60,10 +61,17 @@ export type ToolItem = {
   terminals: Record<string, string>;
 };
 
-export type PlanItem = { type: 'plan'; key: string; seq: number; firstSeq: number; addedSeq: number; entries: PlanEntry[] };
+export type PlanItem = {
+  type: "plan";
+  key: string;
+  seq: number;
+  firstSeq: number;
+  addedSeq: number;
+  entries: PlanEntry[];
+};
 
 export type CompactionItem = {
-  type: 'compaction';
+  type: "compaction";
   key: string;
   /** The place in the session's log of the last event that touched this item, 0 where the runtime didn't say. */
   seq: number;
@@ -78,7 +86,7 @@ export type CompactionItem = {
 };
 
 export type NoticeItem = {
-  type: 'notice';
+  type: "notice";
   key: string;
   /** The place in the session's log of the last event that touched this item, 0 where the runtime didn't say. */
   seq: number;
@@ -93,26 +101,31 @@ export type NoticeItem = {
   resume?: boolean;
 };
 
-export type TranscriptItem = MessageItem | ToolItem | PlanItem | CompactionItem | NoticeItem;
+export type TranscriptItem =
+  MessageItem | ToolItem | PlanItem | CompactionItem | NoticeItem;
 
 const chunkTypes = {
-  user_message_chunk: 'user',
-  agent_message_chunk: 'agent',
-  agent_thought_chunk: 'thought',
+  user_message_chunk: "user",
+  agent_message_chunk: "agent",
+  agent_thought_chunk: "thought",
 } as const;
 
 function blockToPart(block: ContentBlock): MessagePart | null {
   switch (block.type) {
-    case 'text':
-      return { type: 'text', text: block.text };
-    case 'image':
-      return { type: 'image', src: block.uri ?? `data:${block.mimeType};base64,${block.data}` };
-    case 'resource_link':
-      return { type: 'link', uri: block.uri, name: block.title ?? block.name };
-    case 'resource':
+    case "text":
+      return { type: "text", text: block.text };
+    case "image": {
+      const src = imageBlockSrc(block);
+      return src
+        ? { type: "image", src }
+        : { type: "link", uri: block.uri ?? "", name: block.uri ?? "image" };
+    }
+    case "resource_link":
+      return { type: "link", uri: block.uri, name: block.title ?? block.name };
+    case "resource":
       return block.resource.text === undefined
-        ? { type: 'link', uri: block.resource.uri, name: block.resource.uri }
-        : { type: 'text', text: block.resource.text };
+        ? { type: "link", uri: block.resource.uri, name: block.resource.uri }
+        : { type: "text", text: block.resource.text };
     default:
       return null;
   }
@@ -122,16 +135,16 @@ function blockToPart(block: ContentBlock): MessagePart | null {
 export function messageMarkdown(message: MessageItem): string {
   return message.parts
     .flatMap((part) => {
-      if (part.type === 'text') return [part.text];
-      if (part.type === 'link') return [`[${part.name}](${part.uri})`];
+      if (part.type === "text") return [part.text];
+      if (part.type === "link") return [`[${part.name}](${part.uri})`];
       return [];
     })
-    .join('\n\n');
+    .join("\n\n");
 }
 
 export function blockText(block: ContentBlock): string {
   const part = blockToPart(block);
-  return part?.type === 'text' ? part.text : '';
+  return part?.type === "text" ? part.text : "";
 }
 
 /** Folds `session/update` notifications into a list of renderable items. */
@@ -155,35 +168,36 @@ export class Transcript {
     this.#time = at;
     if (seq > this.seq) this.seq = seq;
     switch (update.sessionUpdate) {
-      case 'user_message_chunk':
-      case 'agent_message_chunk':
-      case 'agent_thought_chunk':
+      case "user_message_chunk":
+      case "agent_message_chunk":
+      case "agent_thought_chunk":
         this.#chunk(chunkTypes[update.sessionUpdate], update);
         break;
-      case 'tool_call':
+      case "tool_call":
         this.#toolCall(update);
         break;
-      case 'tool_call_update':
+      case "tool_call_update":
         this.#toolCallUpdate(update);
         break;
-      case 'plan':
+      case "plan":
         this.#planUpdate(update.entries);
         break;
-      case 'compaction_update':
+      case "compaction_update":
         this.#compaction(update.compactionId, (item) => {
           item.status = update.status;
-          if (update.summary) item.summary = update.summary.map(blockText).join('');
+          if (update.summary)
+            item.summary = update.summary.map(blockText).join("");
           if (update.error) item.error = update.error;
         });
         break;
-      case 'compaction_summary_chunk':
+      case "compaction_summary_chunk":
         this.#compaction(update.compactionId, (item) => {
           item.summary += blockText(update.content);
         });
         break;
-      case 'notice':
+      case "notice":
         this.#push<NoticeItem>({
-          type: 'notice',
+          type: "notice",
           key: this.#key(),
           severity: update.severity,
           title: update.title,
@@ -198,13 +212,20 @@ export class Transcript {
     return `i${this.#seq++}`;
   }
 
-  #push<T extends TranscriptItem>(item: Omit<T, 'seq' | 'firstSeq' | 'addedSeq'>): T {
-    this.items.push({ ...item, seq: this.#at, firstSeq: this.#at, addedSeq: this.#at } as T);
+  #push<T extends TranscriptItem>(
+    item: Omit<T, "seq" | "firstSeq" | "addedSeq">,
+  ): T {
+    this.items.push({
+      ...item,
+      seq: this.#at,
+      firstSeq: this.#at,
+      addedSeq: this.#at,
+    } as T);
     // Return the reactive proxy so later mutations are tracked.
     return this.items[this.items.length - 1] as T;
   }
 
-  #chunk(type: MessageItem['type'], chunk: ContentChunk) {
+  #chunk(type: MessageItem["type"], chunk: ContentChunk) {
     const part = blockToPart(chunk.content);
     if (!part) return;
     const messageId = chunk.messageId ?? null;
@@ -213,7 +234,7 @@ export class Transcript {
     // Without message IDs, consecutive chunks of the same kind are one message.
     if (last?.type === type && last.messageId === messageId) {
       const lastPart = last.parts.at(-1);
-      if (part.type === 'text' && lastPart?.type === 'text') {
+      if (part.type === "text" && lastPart?.type === "text") {
         lastPart.text += part.text;
       } else {
         last.parts.push(part);
@@ -223,17 +244,19 @@ export class Transcript {
       return;
     }
 
-    if (type === 'user') {
+    if (type === "user") {
       this.#plan = null;
     }
-    const sloppodMeta = chunk._meta?.sloppod as { steering?: boolean; notice?: boolean; summary?: string } | undefined;
+    const sloppodMeta = chunk._meta?.sloppod as
+      { steering?: boolean; notice?: boolean; summary?: string } | undefined;
     this.#push<MessageItem>({
       type,
       key: this.#key(),
       messageId,
       steering: sloppodMeta?.steering === true,
       notice: sloppodMeta?.notice === true,
-      summary: typeof sloppodMeta?.summary === 'string' ? sloppodMeta.summary : null,
+      summary:
+        typeof sloppodMeta?.summary === "string" ? sloppodMeta.summary : null,
       at: this.#time,
       parts: [part],
     });
@@ -246,12 +269,12 @@ export class Transcript {
       return;
     }
     const item = this.#push<ToolItem>({
-      type: 'tool',
+      type: "tool",
       key: this.#key(),
       toolCallId: call.toolCallId,
       title: call.title,
-      kind: call.kind ?? 'other',
-      status: call.status ?? 'pending',
+      kind: call.kind ?? "other",
+      status: call.status ?? "pending",
       content: call.content ?? [],
       locations: call.locations ?? [],
       rawInput: call.rawInput,
@@ -265,7 +288,10 @@ export class Transcript {
   #toolCallUpdate(update: ToolCallUpdate) {
     let item = this.#tools.get(update.toolCallId);
     if (!item) {
-      this.#toolCall({ ...update, title: update.title ?? 'Tool call' } as ToolCall);
+      this.#toolCall({
+        ...update,
+        title: update.title ?? "Tool call",
+      } as ToolCall);
       return;
     }
     item.seq = this.#at;
@@ -279,11 +305,16 @@ export class Transcript {
     this.#terminalMeta(item, update._meta);
   }
 
-  #terminalMeta(item: ToolItem, meta: Record<string, unknown> | null | undefined) {
-    for (const key of ['terminal_output', 'terminal_output_delta']) {
-      const output = meta?.[key] as { terminal_id?: string; data?: string } | undefined;
-      if (output?.terminal_id && typeof output.data === 'string') {
-        item.terminals[output.terminal_id] = (item.terminals[output.terminal_id] ?? '') + output.data;
+  #terminalMeta(
+    item: ToolItem,
+    meta: Record<string, unknown> | null | undefined,
+  ) {
+    for (const key of ["terminal_output", "terminal_output_delta"]) {
+      const output = meta?.[key] as
+        { terminal_id?: string; data?: string } | undefined;
+      if (output?.terminal_id && typeof output.data === "string") {
+        item.terminals[output.terminal_id] =
+          (item.terminals[output.terminal_id] ?? "") + output.data;
       }
     }
   }
@@ -294,7 +325,11 @@ export class Transcript {
       this.#plan.entries = entries;
       this.#plan.seq = this.#at;
     } else {
-      this.#plan = this.#push<PlanItem>({ type: 'plan', key: this.#key(), entries });
+      this.#plan = this.#push<PlanItem>({
+        type: "plan",
+        key: this.#key(),
+        entries,
+      });
     }
   }
 
@@ -302,11 +337,11 @@ export class Transcript {
     let item = this.#compactions.get(compactionId);
     if (!item) {
       item = this.#push<CompactionItem>({
-        type: 'compaction',
+        type: "compaction",
         key: this.#key(),
         compactionId,
-        status: 'in_progress',
-        summary: '',
+        status: "in_progress",
+        summary: "",
       });
       this.#compactions.set(compactionId, item);
     }
