@@ -408,7 +408,8 @@ async fn list(
 const TAKING: &str = "To take an item, take the frontier's first and link this session to it before starting \
     (`update_work`, `action: \"link\"`, `kind: \"session\"`). That makes it active, which takes it off the frontier, so \
     other sessions working from the graph leave it alone; an item that's already active is someone else's. If you stop \
-    without finishing it, set your link `abandoned` (`link_status`) so it's free again.\n";
+    working on it without finishing it, remove your link (`unlink`) so it's free again: a session link's status follows \
+    the session, so one set `abandoned` is open again while this session runs.\n";
 
 /// The order on the frontier is the user's; a session that thinks the first item shouldn't go next says so as a
 /// proposal rather than quietly working on another.

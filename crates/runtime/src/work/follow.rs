@@ -664,6 +664,31 @@ mod tests {
             .clone()
     }
 
+    /// The release a session's prompt teaches: an item a running session stops working on is free again, and stays
+    /// free after the follower's next round.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn an_item_a_running_session_lets_go_of_stays_free(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let worker = session(&db).await;
+        sqlx::query("update sessions set phase = 'running' where id = $1")
+            .bind(worker)
+            .execute(&db)
+            .await
+            .unwrap();
+        let fix = new_item(&db, graph, "fix").await;
+        let new = NewLink {
+            kind: LinkKind::Session,
+            target: worker.to_string(),
+            role: Role::Related,
+        };
+        let claim = crate::work::add_link(&db, DEV, fix, &new).await.unwrap();
+        sessions(&db, None).await.unwrap();
+        assert_eq!(state(&db, fix).await, "active");
+        crate::work::remove_link(&db, DEV, claim.id).await.unwrap();
+        sessions(&db, None).await.unwrap();
+        assert_eq!(state(&db, fix).await, "open");
+    }
+
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn session_links_follow_the_session(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
