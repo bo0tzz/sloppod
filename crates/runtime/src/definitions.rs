@@ -158,6 +158,16 @@ pub fn servers(grants: &[Grant], base: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The names of the MCP servers a session's grants give its agent, sorted, to tell one set from another.
+pub fn server_names(grants: &[Grant]) -> Vec<String> {
+    let mut names: Vec<String> = servers(grants, "")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names
+}
+
 /// `/servers/{name}` and below: a session's request to one of its MCP servers, forwarded if the session holds a
 /// grant of it: a definition's with its credential, a built-in's with none.
 pub async fn proxy(

@@ -654,6 +654,18 @@ pub mod link {
         /// What the runtime was built from; the supervisor writes it where the agent can read it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub runtime_build: Option<String>,
+        /// The endpoints the agent connects to as it starts: an MCP client that finds one down doesn't try it again.
+        /// The supervisor waits a while for them to answer before it starts the agent, and says when the ones it
+        /// started without answer after all (`EndpointsUp`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub wait_for: Vec<Endpoint>,
+    }
+
+    /// An endpoint the agent reaches through the pod's local proxy, by what it is and its URL.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Endpoint {
+        pub name: String,
+        pub url: String,
     }
 
     /// An agent that outlived the supervisor's last link, reported when it reconnects.
@@ -672,6 +684,9 @@ pub mod link {
         pub agent_session_id: String,
         /// The agent's `initialize` result.
         pub capabilities: Value,
+        /// The MCP servers of the session's grants that the agent's session was started with, by name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mcp_servers: Option<Vec<String>>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -703,6 +718,8 @@ pub mod link {
         ResyncTranscript {
             name: String,
         },
+        /// Stop the agent and end the link; the next link launches it again, e.g. to give it other MCP servers.
+        Restart,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -720,6 +737,9 @@ pub mod link {
             /// for a long session is one message tens of megabytes long (#211); older ones don't.
             #[serde(default)]
             fetch_transcript: bool,
+            /// The supervisor restarts the agent when asked (`Restart`); older ones don't.
+            #[serde(default)]
+            restart: bool,
         },
         Status {
             message: String,
@@ -773,6 +793,9 @@ pub mod link {
         ShutdownReport {
             running: Vec<RunningProcess>,
         },
+        /// The endpoints the agent was started without, since they didn't answer (`Launch::wait_for`), answer now.
+        /// Sent on each link until the agent is restarted.
+        EndpointsUp,
     }
 
     /// A command the agent started that was still running, foreground or in the background.

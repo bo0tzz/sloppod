@@ -514,9 +514,9 @@ async fn add_grant(
         (None, None) => Grant::new(capability, json!({})),
     };
     db::grant(&state.db, id, &grant, body.expires_at).await?;
-    // An agent gets its MCP servers when it starts, so a server granted now reaches it then.
+    // An agent gets its MCP servers when its session starts, so it's restarted for a server granted now.
     let later = if crate::definitions::serves(&grant) {
-        " Its MCP server reaches you when your agent next starts, e.g. after the session is parked and woken."
+        " Its MCP server reaches you once your turn ends, if one is running: your agent is restarted in place then, and carries on with this conversation."
     } else {
         ""
     };
