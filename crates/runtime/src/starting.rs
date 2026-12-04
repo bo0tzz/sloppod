@@ -165,8 +165,18 @@ impl Suggestions {
 const MIN_LENGTH: usize = 12;
 
 /// The starting set suggested for a first message. Advisory (ADR 26): the user edits it, and creating the session
-/// checks it again. While a newer draft waits, or if the judgement fails, it's what matching gives.
-pub async fn suggest(state: &AppState, owner: &str, prompt: &str) -> anyhow::Result<Value> {
+/// checks it again. While a newer draft waits, if the judgement fails, or when `quick` asks for it at once, it's what
+/// matching gives.
+pub async fn suggest(
+    state: &AppState,
+    owner: &str,
+    prompt: &str,
+    quick: bool,
+) -> anyhow::Result<Value> {
+    if quick {
+        let repos = api::accessible_repos(state, owner).await;
+        return Ok(matched(prompt, &repos, &defaults(state, owner).await?));
+    }
     // Every draft counts as the newest when it arrives, a short one too, before anything that could reorder them.
     let (asked, lock) = state.suggestions.ask(owner);
     let repos = api::accessible_repos(state, owner).await;

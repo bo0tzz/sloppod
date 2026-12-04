@@ -2631,7 +2631,9 @@ test('the card filters a repository row as you type', async ({ page }) => {
 // Holds the suggestion for `prompt` back for `ms`, as a slow runtime does.
 async function delaySuggestion(page: Page, prompt: string, ms: number) {
   await page.route('**/api/v1/sessions/suggest', async (route) => {
-    if (route.request().postDataJSON().prompt === prompt) await new Promise((resolve) => setTimeout(resolve, ms));
+    const { prompt: asked, quick } = route.request().postDataJSON();
+    // Only the judgement is slow: matching (`quick`) answers at once.
+    if (asked === prompt && !quick) await new Promise((resolve) => setTimeout(resolve, ms));
     // The page may be gone by then, after a test that doesn't wait for it.
     await route.continue().catch(() => {});
   });
@@ -2704,6 +2706,22 @@ test('a slow suggestion doesn\'t hold up starting the session', async ({ page })
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/, { timeout: 8000 });
   // Without the suggestion the runtime derives the rest, as it did before there were suggestions.
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
+});
+
+test('a slow suggestion still gives the repository when only the work graph was changed', async ({ page }) => {
+  await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 60_000);
+  await openNewSession(page);
+  const card = page.getByTestId('starting-card');
+  await card.getByTestId('starting-graph').getByRole('checkbox', { name: 'work: sloppod' }).click();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Fix the build in bo0tzz/sloppod');
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/, { timeout: 8000 });
+  // Matching fills in the repository the judgement would have; the graph left out stays out.
+  await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await expect(page.getByTestId('grants').getByTestId('grant-work')).toHaveCount(0);
 });
 
 test('choosing no repository sends none, though the message names one', async ({ page }) => {

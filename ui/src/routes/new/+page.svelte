@@ -42,7 +42,7 @@
   let graphs = $state<WorkGraph[]>([]);
   let graphsChosen = $state<string[]>([]);
   let nextRow = 0;
-  const touched = { title: false, repos: false, capabilities: false, graphs: false };
+  const touched = { title: false, repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
   /** Advances with every change to the draft, so an answer to an earlier one is dropped, debounce or not. */
   let generation = 0;
@@ -146,10 +146,8 @@
   const toggleOwn = (name: string, on: boolean) =>
     (ownChosen = on ? [...new Set([...ownChosen, name])] : ownChosen.filter((chosen) => chosen !== name));
 
-  function toggleGraph(id: string, on: boolean) {
-    touched.graphs = true;
-    graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id);
-  }
+  const toggleGraph = (id: string, on: boolean) =>
+    (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
 
   function changeRow(id: number, change: Partial<RepoRow>) {
     touched.repos = true;
@@ -179,12 +177,11 @@
     error = null;
     try {
       // A suggestion for an earlier draft isn't sent for this one: the suggestion for it is waited for, so what the
-      // user didn't change follows their message. If it doesn't come, only what they set themselves is sent, and
-      // the session starts as it always did for the rest.
+      // user didn't change follows their message.
       // What's sent comes from the suggestion for this prompt, not from the card, which the user may have kept typing
       // into meanwhile and which then shows the suggestion for a later one.
       // It's waited for briefly: a judgement can take a minute when the runtime's utility session is cold, and
-      // starting the session shouldn't. Past that, the runtime derives what the user didn't set, as before.
+      // starting the session shouldn't.
       let set = fresh ? shown : null;
       if (!fresh) {
         clearTimeout(timer);
@@ -192,11 +189,12 @@
           suggest(prompt),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), SEND_WAITS_AT_MOST)),
         ]);
+        // Too slow: what matching gives for this prompt fills in what the user didn't set, as the runtime would.
+        set ??= await api.suggestSession(prompt, true).catch(() => null);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
-      // suggestion, no grants are sent and the runtime derives the starting set as it always did: without a work graph,
-      // unless the user chose one, since grants are what carry it.
-      const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || touched.graphs;
+      // suggestion (not even matching's), no grants are sent and the runtime derives the starting set itself.
+      const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
       const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({

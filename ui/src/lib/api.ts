@@ -479,7 +479,8 @@ export const api = {
   listSessions: () => call<Session[]>('GET', '/sessions'),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
-  suggestSession: (prompt: string) => call<StartingSet>('POST', '/sessions/suggest', { prompt }),
+  /** With `quick`, what matching gives, at once and without a judgement. */
+  suggestSession: (prompt: string, quick = false) => call<StartingSet>('POST', '/sessions/suggest', { prompt, quick }),
   listCapabilities: () => call<Definition[]>('GET', '/capabilities'),
   createCapability: (body: NewDefinition) => call<Definition>('POST', '/capabilities', body),
   deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),

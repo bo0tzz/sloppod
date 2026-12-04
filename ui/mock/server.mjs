@@ -2113,6 +2113,7 @@ async function handleApi(req, res, url) {
     if (parts.length === 2 && parts[1] === 'suggest' && method === 'POST') {
       const body = await readBody(req);
       const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      if (body.quick) return json(res, 200, { title: defaultTitle(prompt), repo: deriveRepo(prompt), capabilities: startingCapabilities(), source: 'match' });
       await sleep(suggestDelay);
       // A prompt with "question:" gets what a judgement would give for one: no repository, and packages alone.
       if (/question:/i.test(prompt)) {
