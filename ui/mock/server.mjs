@@ -28,6 +28,9 @@ const { values: args } = parseArgs({
 const DELAY = Number(args.delay);
 /** How many updates a UI gets at once, as the runtime sends them. */
 const HISTORY_PAGE = 2000;
+/** The page loads and history reads use: `/_mock/history-page?size=` makes it smaller, so a test can outgrow it with a
+ * run of messages the browser renders quickly. */
+let historyPage = HISTORY_PAGE;
 /**
  * One sequence for every session, as the runtime's is (`session_events.seq`): a session's own numbers then have gaps
  * where other sessions wrote in between, which is what a UI catching one up has to work with (#93).
@@ -1525,17 +1528,22 @@ const wakeTimers = new Map();
 function snoozeHighlight(highlight, until) {
   highlight.snoozed_until = until;
   broadcastHighlight(highlight);
+  scheduleWake(highlight);
+}
+
+function scheduleWake(highlight) {
   clearTimeout(wakeTimers.get(highlight.id));
-  const delay = Date.parse(until) - Date.now();
+  wakeTimers.delete(highlight.id);
+  const delay = Date.parse(highlight.snoozed_until) - Date.now();
   if (delay > 0) wakeTimers.set(highlight.id, setTimeout(() => wakeHighlight(highlight), delay));
 }
 
 /** Its time has passed: it's in the user's list again, as the runtime's periodic check brings it back. */
 function wakeHighlight(highlight) {
   wakeTimers.delete(highlight.id);
-  if (highlight.seen_at || highlight.retracted_at) return;
-  // The runtime's check only clears what is due; a snooze pushed further out since is left alone.
-  if (!highlight.snoozed_until || Date.parse(highlight.snoozed_until) > Date.now()) return;
+  if (highlight.seen_at || highlight.retracted_at || !highlight.snoozed_until) return;
+  // A timer can fire a millisecond before its time; as the runtime's next check would, it comes back once it's due.
+  if (Date.parse(highlight.snoozed_until) > Date.now()) return scheduleWake(highlight);
   delete highlight.snoozed_until;
   broadcastHighlight(highlight);
 }
@@ -1792,8 +1800,8 @@ function handleCall(conn, message) {
       // only what came after that instead, when the log still holds the point and what follows fits in a page (#449).
       const after = params._meta?.sloppod?.after;
       const point = typeof after === 'number' ? session.log.findIndex((entry) => entry._meta.sloppod.seq === after) : -1;
-      const resumed = point !== -1 && session.log.length - point - 1 <= HISTORY_PAGE;
-      const start = resumed ? point + 1 : Math.max(0, session.log.length - HISTORY_PAGE);
+      const resumed = point !== -1 && session.log.length - point - 1 <= historyPage;
+      const start = resumed ? point + 1 : Math.max(0, session.log.length - historyPage);
       for (const entry of session.log.slice(start)) conn.notify('session/update', entry);
       // Every load as it happens, so a test can see what a reconnect was sent (`/_mock/loads`).
       loads.push({ session: session.data.id, after: after ?? null, resumed, updates: session.log.length - start });
@@ -1829,7 +1837,7 @@ function handleCall(conn, message) {
       // `before` is a sequence number, as the runtime's is: the page is the log before the first entry at or after it.
       const first = session.log.findIndex((entry) => entry._meta.sloppod.seq >= Number(params.before));
       const end = first === -1 ? session.log.length : first;
-      const start = Math.max(0, end - HISTORY_PAGE);
+      const start = Math.max(0, end - historyPage);
       const page = session.log.slice(start, end);
       conn.respond(id, {
         updates: page.map((entry) => entry.update),
@@ -3192,6 +3200,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/_mock/release-history' && req.method === 'POST') {
       holdHistory?.release();
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/history-page' && req.method === 'POST') {
+      // Without `size`, back to the default.
+      historyPage = Number(url.searchParams.get('size') ?? HISTORY_PAGE);
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/slow-loads' && req.method === 'POST') {

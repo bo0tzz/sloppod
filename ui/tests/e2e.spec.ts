@@ -1224,6 +1224,12 @@ test('the version says when the page is older than the runtime, and reloads on c
   // so the page is out of step from the start: the version shows the dot, and a click reloads into the new bundle.
   let loads = 0;
   page.on('load', () => loads++);
+  /** For each connection the page opened, whether the runtime has answered on it. */
+  const answered: boolean[] = [];
+  page.on('websocket', (socket) => {
+    const index = answered.push(false) - 1;
+    socket.on('framereceived', () => (answered[index] = true));
+  });
   // The home page is the session list, without the sidebar the version sits in.
   await page.goto('/settings');
   const stale = page.getByTestId('version-stale');
@@ -1232,8 +1238,12 @@ test('the version says when the page is older than the runtime, and reloads on c
   await expect(page.getByTestId('runtime-build')).toHaveText('sloppod 0.0.1-main.1');
 
   const before = loads;
+  const connections = answered.length;
   await stale.click();
   await expect.poll(() => loads).toBeGreaterThan(before);
+  // The reloaded page is connected before the runtime changes: a runtime redeployed before the first connection is
+  // read by the page's own first read, not by a reconnect, and that read may already be under way.
+  await expect.poll(() => answered.slice(connections).some(Boolean)).toBe(true);
 
   try {
     // A runtime built from the same build as the page is not a newer one, so the dot goes.
@@ -1580,13 +1590,15 @@ test('an update to a row already read does not mark the rows after it read', { t
   await page.mouse.wheel(0, -2000);
   await expect(page.getByText('The end.')).not.toBeInViewport();
   await page.request.post('/_mock/update', { data: plan('pending') });
-  await page.request.post(`/_mock/say?text=Below%20the%20plan.%0A%0A${LONG_SAY}`);
+  // Well over the height of the view, so that scrolling to it can't take all of it in, whatever the browser's fonts.
+  const longer = Array.from({ length: 30 }, (_, line) => `line ${line}`).join('%0A%0A');
+  await page.request.post(`/_mock/say?text=Below%20the%20plan.%0A%0A${longer}`);
   await expect(page.getByText('Below the plan.')).toBeAttached();
   // Scroll to the message first, so it's laid out at its size, then back up to the plan above it.
   await page.getByText('Below the plan.').scrollIntoViewIfNeeded();
   await page.getByTestId('plan').scrollIntoViewIfNeeded();
   await expect(page.getByTestId('plan')).toBeInViewport({ ratio: 1 });
-  await expect(page.getByText('line 11', { exact: true }).last()).not.toBeInViewport();
+  await expect(page.getByText('line 29', { exact: true }).last()).not.toBeInViewport();
   await page.request.post('/_mock/update', { data: plan('completed') });
   await readPosition(page, id, read);
 
@@ -2256,24 +2268,30 @@ test('switching back to a session that grew by more than a page keeps the whole 
   await open(backoff).click();
   await expect(page.getByText(/Done\. The tests pass/)).toBeVisible();
   // A run of messages in the session that's away, longer than the page a load replays, with the other session writing
-  // in between: one sequence serves every session, so this session's numbers are not consecutive.
-  for (let part = 0; part < 3; part++) {
-    await page.request.post(`/_mock/say?session=${long}&count=700&text=B${part}`);
-    await page.request.post(`/_mock/say?session=${backoff}&count=120&text=Noise`);
-  }
+  // in between: one sequence serves every session, so this session's numbers are not consecutive. The page is made
+  // small for it: a run longer than the usual one is thousands of messages, slow enough to render to time out (#529).
+  await page.request.post('/_mock/history-page?size=100');
+  try {
+    for (let part = 0; part < 3; part++) {
+      await page.request.post(`/_mock/say?session=${long}&count=70&text=B${part}`);
+      await page.request.post(`/_mock/say?session=${backoff}&count=12&text=Noise`);
+    }
 
-  await open(long).click();
-  await expect(page.getByText('The end.')).toBeVisible();
-  // The load lands with the latest page: waiting for the newest of what arrived means what's checked next is after it.
-  await expect(agentMessages(page).filter({ hasText: 'B2 699' })).toBeAttached();
-  // And the run between that page and what the view had is there: without it the conversation shows a hole, and one
-  // this view could never fetch, since it believes it has everything older (its boundary says so).
-  for (const said of ['B0 0', 'B0 99']) {
-    await expect(agentMessages(page).filter({ hasText: said })).toBeAttached();
+    await open(long).click();
+    await expect(page.getByText('The end.')).toBeVisible();
+    // The load lands with the latest page: waiting for the newest of what arrived means what's checked next is after it.
+    await expect(agentMessages(page).filter({ hasText: 'B2 69' })).toBeAttached();
+    // And the run between that page and what the view had is there: without it the conversation shows a hole, and one
+    // this view could never fetch, since it believes it has everything older (its boundary says so).
+    for (const said of ['B0 0', 'B0 69']) {
+      await expect(agentMessages(page).filter({ hasText: said })).toBeAttached();
+    }
+    // And nothing the view already had was joined in again: with the sequences worked out from counts, the cached page
+    // is re-added and its messages read twice.
+    await expect(agentMessages(page).filter({ hasText: 'The end.' })).toHaveCount(1);
+  } finally {
+    await page.request.post('/_mock/history-page');
   }
-  // And nothing the view already had was joined in again: with the sequences worked out from counts, the cached page is
-  // re-added and its messages read twice.
-  await expect(agentMessages(page).filter({ hasText: 'The end.' })).toHaveCount(1);
 });
 
 test('switching back keeps the reader’s place', { tag: '@scroll' }, async ({ page }) => {
@@ -5559,7 +5577,7 @@ test('items rerank by dragging, and the home page shows what is ready', async ({
 
 test('work graphs are a click away in the sidebar', async ({ page }) => {
   await page.goto('/settings');
-  await page.getByTestId('sidebar').getByRole('link', { name: 'Work' }).click();
+  await page.getByTestId('sidebar').getByRole('link', { name: 'Work', exact: true }).click();
   await expect(page).toHaveURL(/\/work$/);
   await expect(page.getByTestId('work-graphs')).toBeVisible();
 });
@@ -5569,7 +5587,7 @@ test.describe('work on a phone', () => {
 
   test('a work graph and an item fit, and change', async ({ page }) => {
     await page.goto('/');
-    await page.getByRole('link', { name: 'Work' }).click();
+    await page.getByRole('link', { name: 'Work', exact: true }).click();
     await expect(page).toHaveURL(/\/work$/);
     await workGraph(page, ['Read the issue', 'Write the fix']);
     const fits = async () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
