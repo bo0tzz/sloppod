@@ -5561,6 +5561,31 @@ test('a work graph shows what is ready first, then the rest by state, and its st
   await expect(tests).toHaveAttribute('style', /padding-inline-start: 1\.25rem/);
 });
 
+test('an item marked to run unattended says so in the ready list, and editing can clear it', async ({ page }) => {
+  await workGraph(page, ['Bump deps', 'Pick an API']);
+  const row = (title: string) => workItemIn(page, 'work-ready', title);
+  await expect(row('Bump deps').getByTestId('work-to-look-at')).toBeVisible();
+
+  const item = await openWorkItem(page, 'Bump deps');
+  await item.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
+  await expect(item.getByTestId('work-history')).toContainText('marked it ready to run unattended');
+  await page.keyboard.press('Escape');
+  await expect(row('Bump deps').getByTestId('work-unattended')).toBeVisible();
+  await expect(row('Bump deps').getByTestId('work-to-look-at')).toHaveCount(0);
+  await expect(row('Pick an API').getByTestId('work-to-look-at')).toBeVisible();
+
+  // Editing, the box starts ticked: unticked, the save clears it.
+  const again = await openWorkItem(page, 'Bump deps');
+  await again.getByRole('button', { name: 'Edit' }).click();
+  await again.getByRole('textbox', { name: 'Description' }).fill('Which major versions?');
+  await again.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
+  await again.getByRole('button', { name: 'Save' }).click();
+  await expect(again.getByTestId('work-history')).toContainText('cleared its unattended mark');
+  await expect(again.getByRole('checkbox', { name: 'Ready to run unattended' })).not.toBeChecked();
+  await page.keyboard.press('Escape');
+  await expect(row('Bump deps').getByTestId('work-to-look-at')).toBeVisible();
+});
+
 test("an item's detail links, changes and undoes from its history", async ({ page }) => {
   await workGraph(page, ['Fix the build']);
   const detail = await openWorkItem(page, 'Fix the build');
@@ -5755,22 +5780,29 @@ test('what is typed while the instructions save is kept', async ({ page }) => {
 test('a work-plan proposal reads as what it changes', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const add = async (title: string) => {
-    const created = await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } });
+    const description = title === 'Parser work' ? 'Done when it parses the spec.' : '';
+    const created = await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title, description } });
     expect(created.status()).toBe(201);
   };
   for (const title of ['Parser work', 'Write the parser', 'Old exporter']) await add(title);
   await createSession(page, 'Plan the work');
 
   const card = page.getByTestId('proposal-card');
-  await expect(card.getByTestId('proposal-card-title')).toHaveText('Plan for sloppod: move 1 item, drop 1');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Plan for sloppod: move 1 item, drop 1, mark unattended 1');
   await expect(card).toContainText('Work plan');
   await expect(card).toContainText('The parser comes first now');
   await card.getByRole('button', { name: 'Review' }).click();
 
   const dialog = page.getByRole('dialog');
-  await expect(dialog.getByTestId('proposal-title')).toHaveText('Plan for sloppod: move 1 item, drop 1');
+  await expect(dialog.getByTestId('proposal-title')).toHaveText('Plan for sloppod: move 1 item, drop 1, mark unattended 1');
   await expect(dialog.getByTestId('proposal-reason')).toHaveText('The parser comes first now, and the old exporter is superseded.');
-  await expect(dialog.getByTestId('plan-change')).toHaveText(['Move “Write the parser” to the top of “Parser work”', 'Drop “Old exporter”']);
+  await expect(dialog.getByTestId('plan-change')).toHaveText([
+    'Move “Write the parser” to the top of “Parser work”',
+    'Drop “Old exporter”',
+    /^Mark “Parser work” ready to run unattended/,
+  ]);
+  // A mark shows the description it approves.
+  await expect(dialog.getByTestId('plan-change-description')).toHaveText('Done when it parses the spec.');
   await expect(dialog.getByTestId('proposal-payload')).toHaveCount(0);
 });
 
