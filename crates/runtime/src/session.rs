@@ -3206,6 +3206,29 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
+        self.when_quiet(id, |_| replace()).await
+    }
+
+    /// Restarts a quiet session's agent in its pod (#323), as [`Hub::replace_pod`] replaces the pod: what comes in
+    /// meanwhile waits for the agent's next start, which the supervisor's next link launches. Says whether it did.
+    pub async fn restart_agent(self: &Arc<Self>, id: Uuid) -> anyhow::Result<bool> {
+        self.when_quiet(id, |agent| async move {
+            let Some(agent) = agent else {
+                anyhow::bail!("the session has no agent");
+            };
+            agent.restart();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Runs `f` with the session's agent once it has stopped getting work, if the session is quiet; see
+    /// [`Hub::replace_pod`].
+    async fn when_quiet<F, Fut>(self: &Arc<Self>, id: Uuid, f: F) -> anyhow::Result<bool>
+    where
+        F: FnOnce(Option<Arc<AgentConn>>) -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
         let idle = self
@@ -3227,7 +3250,7 @@ impl Hub {
             }
             (state.agent.clone(), state.agent_session_id.take())
         };
-        if let Err(e) = replace().await {
+        if let Err(e) = f(agent.clone()).await {
             self.unpark(id, agent, agent_session_id).await;
             return Err(e);
         }

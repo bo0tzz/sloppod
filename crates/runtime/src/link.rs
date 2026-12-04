@@ -22,7 +22,7 @@ use sloppod_contracts::capability;
 use sloppod_contracts::{AgentContext, InferenceContext, MemoryContext};
 use sloppod_protocol::api::SessionKind;
 use sloppod_protocol::link::{
-    AgentReady, FromSupervisor, Launch, Repo, RunningAgent, ToSupervisor, TranscriptFile,
+    AgentReady, Endpoint, FromSupervisor, Launch, Repo, RunningAgent, ToSupervisor, TranscriptFile,
     TranscriptRef,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -103,6 +103,12 @@ pub struct AgentConn {
     runs: Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>,
     next_run: std::sync::atomic::AtomicU64,
     closed: std::sync::atomic::AtomicBool,
+    /// The supervisor restarts the agent when asked; older ones don't.
+    restarts: std::sync::atomic::AtomicBool,
+    /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
+    servers: Mutex<Option<Vec<String>>>,
+    /// Endpoints the agent was started without, as they didn't answer, answer now.
+    late: std::sync::atomic::AtomicBool,
 }
 
 impl AgentConn {
@@ -114,6 +120,9 @@ impl AgentConn {
             runs: Mutex::default(),
             next_run: std::sync::atomic::AtomicU64::new(1),
             closed: std::sync::atomic::AtomicBool::new(false),
+            restarts: std::sync::atomic::AtomicBool::new(false),
+            servers: Mutex::default(),
+            late: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -169,7 +178,42 @@ impl AgentConn {
 
     /// Tells the supervisor the agent's session is up, so it can report the agent if the link drops.
     pub fn ready(&self, ready: AgentReady) {
+        self.started_with(ready.mcp_servers.clone());
         let _ = self.tx.send(ToSupervisor::AgentReady(ready));
+    }
+
+    pub(crate) fn allow_restart(&self) {
+        self.restarts.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
+    pub(crate) fn started_with(&self, servers: Option<Vec<String>>) {
+        *self.servers.lock().expect("servers lock") = servers;
+    }
+
+    pub(crate) fn endpoints_up(&self) {
+        self.late.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the agent ought to start again to have what it would be given now (#323): the session's grants serve
+    /// it other MCP servers than `servers`, or endpoints it started without answer now. Never for a supervisor that
+    /// can't restart it, nor for servers not known (an older supervisor's agent).
+    pub fn restart_due(&self, servers: &[String]) -> bool {
+        if !self.restarts.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.late.load(Ordering::Relaxed)
+            || self
+                .servers
+                .lock()
+                .expect("servers lock")
+                .as_deref()
+                .is_some_and(|started| started != servers)
+    }
+
+    /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
+    pub(crate) fn restart(&self) {
+        let _ = self.tx.send(ToSupervisor::Restart);
     }
 
     pub(crate) fn handle_response(&self, message: &Value) {
@@ -484,8 +528,26 @@ async fn launch_for(
         env,
         cwd: work_dir(session).to_owned(),
         runtime_build: state.config.build.clone(),
+        wait_for: wait_for(context),
     };
     Ok((launch, agent))
+}
+
+/// What the agent connects to as it starts, and wouldn't try again if it were down then: the MCP servers of the
+/// session's grants, and its memory.
+fn wait_for(context: &AgentContext) -> Vec<Endpoint> {
+    let mut endpoints: Vec<Endpoint> =
+        crate::definitions::servers(&context.session.grants, &context.endpoints)
+            .into_iter()
+            .map(|(name, url)| Endpoint { name, url })
+            .collect();
+    if let Some(memory) = &context.memory {
+        endpoints.push(Endpoint {
+            name: "memory".to_owned(),
+            url: memory.base_url.clone(),
+        });
+    }
+    endpoints
 }
 
 /// The agent's view of its session. With `local_proxy`, its supervisor serves the runtime's endpoints on localhost
@@ -588,13 +650,17 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((version, running, local_proxy, fetch_transcript)) = hello(&mut stream).await else {
+    let Some((version, running, local_proxy, fetch_transcript, restart)) = hello(&mut stream).await
+    else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
         writer.abort();
         return;
     };
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
     let agent = Arc::new(AgentConn::new(tx.clone()));
+    if restart {
+        agent.allow_restart();
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
@@ -603,6 +669,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
             });
+            agent.started_with(running.ready.mcp_servers.clone());
             state.hub.adopt_agent(session_id, &agent, running).await;
             None
         }
@@ -618,7 +685,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             match launch_for(&state, &session, &context, fetch_transcript).await {
                 Ok((launch, agent_launch)) => {
                     let _ = tx.send(ToSupervisor::Launch(Box::new(launch)));
-                    Some(agent_launch)
+                    let servers = crate::definitions::server_names(&context.session.grants);
+                    Some((agent_launch, servers))
                 }
                 Err(e) => {
                     tracing::error!(session = %session_id, error = %e, "building launch spec");
@@ -683,14 +751,14 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 }
             }
             FromSupervisor::AgentStarted => {
-                let Some(agent_launch) = agent_launch.clone() else {
+                let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
                 let (state, agent, session) = (state.clone(), agent.clone(), session.clone());
                 let start_failed = start_failed.clone();
                 tokio::spawn(async move {
                     if let Err(e) =
-                        start_agent_session(&state, &agent, &session, &agent_launch).await
+                        start_agent_session(&state, &agent, &session, &agent_launch, servers).await
                     {
                         tracing::error!(session = %session.id, error = %e, "starting agent session");
                         // A link that went down took the startup's requests with it; that isn't the agent failing.
@@ -821,6 +889,14 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
+            }
+            FromSupervisor::EndpointsUp => {
+                tracing::info!(session = %session_id, "endpoints the agent started without answer now");
+                agent.endpoints_up();
+                let state = state.clone();
+                tokio::spawn(
+                    async move { crate::lifecycle::restart_if_due(&state, session_id).await },
+                );
             }
             FromSupervisor::ShutdownReport { running } => {
                 tracing::info!(session = %session_id, commands = running.len(), "pod stopping with commands running");
@@ -999,6 +1075,7 @@ async fn start_agent_session(
     agent: &Arc<AgentConn>,
     session: &db::SessionRow,
     launch: &sloppod_contracts::AgentLaunch,
+    servers: Vec<String>,
 ) -> anyhow::Result<()> {
     let init = agent
         .request(
@@ -1058,6 +1135,7 @@ async fn start_agent_session(
     agent.ready(AgentReady {
         agent_session_id: agent_session_id.clone(),
         capabilities: init,
+        mcp_servers: Some(servers),
     });
     state
         .hub
@@ -1133,7 +1211,7 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(
     stream: &mut futures::stream::SplitStream<WebSocket>,
-) -> Option<(String, Option<RunningAgent>, bool, bool)> {
+) -> Option<(String, Option<RunningAgent>, bool, bool, bool)> {
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -1147,7 +1225,8 @@ async fn hello(
                         agent,
                         local_proxy,
                         fetch_transcript,
-                    } => Some((version, agent, local_proxy, fetch_transcript)),
+                        restart,
+                    } => Some((version, agent, local_proxy, fetch_transcript, restart)),
                     _ => None,
                 };
             }
@@ -1167,6 +1246,83 @@ fn work_instructions(deployment: Option<&str>, own: Option<&str>) -> Option<Stri
         .filter(|part| !part.is_empty())
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use sloppod_contracts::{Grant, MemoryContext, SessionContext, SessionRole, capability};
+
+    use super::*;
+
+    fn servers(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_agent_is_due_a_restart_when_its_servers_changed_or_endpoints_it_lacked_answer() {
+        let agent = AgentConn::new(mpsc::unbounded_channel().0);
+        agent.started_with(Some(servers(&["docs"])));
+        // A supervisor that can't restart it is never asked to.
+        assert!(!agent.restart_due(&servers(&["docs", "victorialogs"])));
+
+        agent.allow_restart();
+        assert!(!agent.restart_due(&servers(&["docs"])));
+        assert!(agent.restart_due(&servers(&["docs", "victorialogs"])));
+        assert!(agent.restart_due(&[]));
+
+        // An older supervisor's agent, whose servers aren't known, is left alone.
+        agent.started_with(None);
+        assert!(!agent.restart_due(&servers(&["docs", "victorialogs"])));
+
+        agent.endpoints_up();
+        assert!(agent.restart_due(&[]));
+    }
+
+    #[test]
+    fn the_agent_waits_for_its_grants_servers_and_its_memory() {
+        let context = AgentContext {
+            session: SessionContext {
+                session_id: "s".into(),
+                owner: "dev".into(),
+                grants: vec![
+                    Grant::new(capability::DOCS, json!({})),
+                    Grant::new(capability::PACKAGES, json!({})),
+                    Grant::new("victorialogs", json!({"definition": "d"})),
+                ],
+                role: SessionRole::Work,
+            },
+            workdir: WORKDIR.into(),
+            repo: None,
+            repo_dir: REPO_DIR.into(),
+            repos_dir: REPOS_DIR.into(),
+            tools_url: "http://127.0.0.1:7777/mcp".into(),
+            endpoints: "http://127.0.0.1:7777".into(),
+            instructions: None,
+            model: None,
+            inference: None,
+            memory: Some(MemoryContext {
+                base_url: "http://127.0.0.1:7777/memini".into(),
+                namespace: "dev".into(),
+            }),
+            work: None,
+        };
+        let endpoint = |name: &str, url: &str| Endpoint {
+            name: name.into(),
+            url: url.into(),
+        };
+        assert_eq!(
+            wait_for(&context),
+            [
+                endpoint("docs", "http://127.0.0.1:7777/servers/docs"),
+                endpoint("victorialogs", "http://127.0.0.1:7777/servers/victorialogs"),
+                endpoint("memory", "http://127.0.0.1:7777/memini"),
+            ]
+        );
+        assert_eq!(
+            crate::definitions::server_names(&context.session.grants),
+            ["docs", "victorialogs"]
+        );
+    }
 }
 
 #[cfg(test)]

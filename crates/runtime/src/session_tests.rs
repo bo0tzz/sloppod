@@ -71,6 +71,7 @@ impl Harness {
                     ready: AgentReady {
                         agent_session_id: "agent-session".into(),
                         capabilities: json!({}),
+                        mcp_servers: None,
                     },
                     open,
                     waiting,
@@ -1306,6 +1307,47 @@ async fn a_prompt_during_a_pod_replacement_waits_for_the_new_agent() {
 }
 
 #[tokio::test]
+async fn a_quiet_agent_is_restarted_and_a_prompt_meanwhile_waits_for_it() {
+    let mut h = Harness::ready().await;
+    assert!(h.hub.restart_agent(h.id).await.unwrap());
+    let mut asked = false;
+    while let Ok(message) = h.to_agent.try_recv() {
+        asked |= matches!(message, ToSupervisor::Restart);
+    }
+    assert!(asked, "the supervisor wasn't asked to restart the agent");
+
+    let (hub, id) = (h.hub.clone(), h.id);
+    let prompt = tokio::spawn(async move {
+        let params = json!({"sessionId": id, "prompt": [{"type": "text", "text": "Meanwhile"}]});
+        hub.prompt(id, params).await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+
+    // The supervisor's next link launches it again.
+    h.replace_agent().await;
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Meanwhile"]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    prompt.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_busy_agent_isnt_restarted() {
+    let mut h = Harness::ready().await;
+    let _turn = h.prompt("Busy");
+    h.next().await;
+    assert!(!h.hub.restart_agent(h.id).await.unwrap());
+    let h = Harness::ready().await;
+    h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
+    assert!(!h.hub.restart_agent(h.id).await.unwrap());
+    let mut to_agent = h.to_agent;
+    while let Ok(message) = to_agent.try_recv() {
+        assert!(!matches!(message, ToSupervisor::Restart));
+    }
+}
+
+#[tokio::test]
 async fn a_busy_session_keeps_its_pod() {
     let mut h = Harness::ready().await;
     let _turn = h.prompt("Busy");
@@ -2015,6 +2057,7 @@ async fn an_adopted_idle_agent_runs_the_first_message_it_never_got() {
                 ready: AgentReady {
                     agent_session_id: "agent-session".into(),
                     capabilities: json!({}),
+                    mcp_servers: None,
                 },
                 open: Vec::new(),
                 waiting: Vec::new(),
@@ -2608,6 +2651,7 @@ fn running(open: Vec<Value>) -> RunningAgent {
         ready: AgentReady {
             agent_session_id: "agent-session".into(),
             capabilities: json!({}),
+            mcp_servers: None,
         },
         open,
         waiting: Vec::new(),

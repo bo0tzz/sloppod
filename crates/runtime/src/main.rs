@@ -341,7 +341,11 @@ async fn main() -> anyhow::Result<()> {
     let checker = state.clone();
     state.hub.set_turn_ended(Arc::new(move |id| {
         let state = checker.clone();
-        Box::pin(async move { inference::check_turn_end(&state, id).await })
+        Box::pin(async move {
+            // First: the judgement waits for a report on the agent's commands, and may take a model call.
+            lifecycle::restart_if_due(&state, id).await;
+            inference::check_turn_end(&state, id).await
+        })
     }));
     state
         .install_listener()
@@ -360,6 +364,7 @@ async fn main() -> anyhow::Result<()> {
                 lifecycle::sweep_copied_workspaces(&state).await;
                 storage::release_unused(&state).await;
                 reviews::sweep_kept_reviewers(&state).await;
+                lifecycle::restart_out_of_date(&state).await;
             }
         });
     }
