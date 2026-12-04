@@ -417,10 +417,13 @@ const HANDING_BACK: &str = "An item marked `unattended` is one the user has clea
     only they can make, don't guess and don't hold it waiting: write the question into its description (`edit_item`, \
     which clears the mark), unlink this session from it, and leave it.\n";
 
-/// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
-/// one call away. `None` when it has neither.
-pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
-    let linked: Vec<(Uuid, String, String, bool, String)> = sqlx::query_as(
+/// The items a session is linked to, in its owner's graphs: id, title, state, whether unattended, and the graph's
+/// name.
+pub async fn linked(
+    db: &PgPool,
+    session: &SessionContext,
+) -> Vec<(Uuid, String, String, bool, String)> {
+    sqlx::query_as(
         "select i.id, i.title, i.state, i.unattended, g.name from work_links l join work_items i on i.id = l.item_id \
          join work_graphs g on g.id = i.graph_id \
          where l.kind = 'session' and l.target = $1 and g.owner = $2 order by g.name, i.rank",
@@ -429,7 +432,13 @@ pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
     .bind(&session.owner)
     .fetch_all(db)
     .await
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
+
+/// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
+/// one call away. `None` when it has neither.
+pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
+    let linked = linked(db, session).await;
     let grants: Vec<String> = session
         .grants
         .iter()

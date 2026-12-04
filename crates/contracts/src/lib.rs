@@ -724,6 +724,9 @@ pub struct AgentContext {
     /// What the session is told about the work graph it's granted and the items it's linked to (ADR 30).
     #[serde(default)]
     pub work: Option<String>,
+    /// Where the agent sends its OpenTelemetry, when the deployment collects any (#487).
+    #[serde(default)]
+    pub telemetry: Option<TelemetryContext>,
 }
 
 /// An Anthropic-compatible endpoint the agent's model is on, reached through the runtime, which attaches its key.
@@ -736,6 +739,45 @@ pub struct InferenceContext {
     /// Its context window in tokens, when the endpoint's provider knows it.
     #[serde(default)]
     pub context_window: Option<u64>,
+}
+
+/// OTLP/HTTP endpoints for the signals the deployment collects, under the runtime's endpoints, which forwards them on
+/// (#487); a signal that isn't collected has none. Prompts, responses and tool input are never exported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TelemetryContext {
+    pub metrics: Option<String>,
+    pub logs: Option<String>,
+    pub traces: Option<String>,
+    /// Resource attributes naming the session, its owner, parent, kind, agent, model and work items.
+    pub resource: Vec<(String, String)>,
+}
+
+impl TelemetryContext {
+    /// [`Self::resource`] as `OTEL_RESOURCE_ATTRIBUTES`: `key=value` pairs separated by commas, each value
+    /// percent-encoded outside the characters W3C Baggage allows unencoded, and `%` and `=` as well.
+    pub fn resource_attributes(&self) -> String {
+        self.resource
+            .iter()
+            .map(|(key, value)| {
+                let mut encoded = String::new();
+                for byte in value.bytes() {
+                    match byte {
+                        b'!'
+                        | b'#'
+                        | b'$'
+                        | b'&'..=b'+'
+                        | b'-'..=b':'
+                        | b'<'
+                        | b'>'..=b'['
+                        | b']'..=b'~' => encoded.push(byte as char),
+                        _ => encoded.push_str(&format!("%{byte:02X}")),
+                    }
+                }
+                format!("{key}={encoded}")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

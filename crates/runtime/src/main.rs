@@ -51,6 +51,7 @@ mod storage;
 mod store;
 mod subsessions;
 mod tags;
+mod telemetry;
 mod tls;
 mod users;
 mod vault;
@@ -450,6 +451,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             &format!("{}/{{*path}}", endpoint::PREFIX),
             any(endpoint::proxy),
+        )
+        .route(
+            &format!("{}/v1/{{signal}}", telemetry::PREFIX),
+            post(telemetry::proxy),
         )
         .route(memory::PREFIX, any(memory::proxy))
         .route(&format!("{}/{{*path}}", memory::PREFIX), any(memory::proxy))

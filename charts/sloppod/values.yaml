@@ -91,3 +91,15 @@ networkPolicy:
 # its own namespace, where the operator writes the keys it mints.
 litellm:
   namespaces: ~
+
+# Sessions' OpenTelemetry (#487): an OTLP/HTTP URL for each signal, where the runtime forwards what sessions' agents
+# export. Agents send to the runtime's sessions port, so session pods need no egress for it. A signal left empty isn't
+# collected. For the Victoria stack, see docs/deploy.md.
+telemetry:
+  otlp:
+    # e.g. http://victoria-metrics:8428/opentelemetry/v1/metrics
+    metrics: ""
+    # e.g. http://victoria-logs:9428/insert/opentelemetry/v1/logs
+    logs: ""
+    # e.g. http://victoria-traces:10428/insert/opentelemetry/v1/traces
+    traces: ""

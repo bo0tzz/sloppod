@@ -517,6 +517,12 @@ pub async fn agent_context(
     };
     let context = session.context();
     let work = crate::work::agent::prompt(&state.db, &context).await;
+    let work_items: Vec<_> = crate::work::agent::linked(&state.db, &context)
+        .await
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect();
+    let telemetry = crate::telemetry::context(&state.config.otlp, session, &work_items, &endpoints);
     let namespace = crate::capabilities::grant_with(&context, &crate::capabilities::Part::Memory)
         .and_then(|g| g.param("namespace"))
         .map(str::to_owned);
@@ -556,6 +562,7 @@ pub async fn agent_context(
         inference,
         work,
         memory,
+        telemetry,
     }
 }
 
