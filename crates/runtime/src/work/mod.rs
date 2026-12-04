@@ -953,9 +953,39 @@ pub async fn add_link(
     item: Uuid,
     new: &NewLink,
 ) -> WorkResult<Link> {
+    link_item_to(db, actor, item, new, false).await
+}
+
+/// Links a new session to the item it's started for, which claims it: refused unless the item is open, checked
+/// under the graph's lock, so two sessions started for one item don't both get it.
+pub async fn claim(db: &PgPool, actor: Actor<'_>, item: Uuid, session: Uuid) -> WorkResult<Link> {
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Completes,
+    };
+    link_item_to(db, actor, item, &new, true).await
+}
+
+async fn link_item_to(
+    db: &PgPool,
+    actor: Actor<'_>,
+    item: Uuid,
+    new: &NewLink,
+    only_open: bool,
+) -> WorkResult<Link> {
     let target = new.target.trim();
     let mut tx = db.begin().await?;
     let graph = lock_item_graph(&mut tx, actor.user, item).await?;
+    if only_open {
+        let state: String = sqlx::query_scalar("select state from work_items where id = $1")
+            .bind(item)
+            .fetch_one(&mut *tx)
+            .await?;
+        if state != "open" {
+            return conflict(format!("that item is {state}, not open"));
+        }
+    }
     let target = check_target(&mut tx, actor.user, new.kind, target).await?;
     let link: Option<Link> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "insert into work_links (id, item_id, kind, target, role) values ($1, $2, $3, $4, $5) \

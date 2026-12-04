@@ -1,10 +1,10 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { Text } from '@immich/ui';
+  import { Button, IconButton, Text } from '@immich/ui';
   import MenuButton from '#lib/components/MenuButton.svelte';
-  import { mdiCogOutline, mdiSend } from '@mdi/js';
+  import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph } from '#lib/api.ts';
+  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import Composer from '#lib/components/Composer.svelte';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
@@ -41,6 +41,14 @@
    * the user leaves it out, so a fresh session can pick up from the work graph (#510). */
   let graphs = $state<WorkGraph[]>([]);
   let graphsChosen = $state<string[]>([]);
+  /** What's ready to start in the user's graphs, the first few of each, offered as what the session is for. */
+  let ready = $state<WorkItem[]>([]);
+  /** The work item the session is for, if one was picked: the session is linked to it from the start (ADR 30). */
+  let item = $state<WorkItem | null>(null);
+  /** The repository of the issue or pull request the item links, which the card takes over the suggestion's. It's the
+   * item's, not the user's: another item, or none, gives it up again. */
+  let itemRepo: string | null = null;
+  const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { title: false, repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
@@ -56,7 +64,7 @@
   function suggest(prompt: string): Promise<StartingSet | null> {
     const mine = generation;
     pending = true;
-    return api.suggestSession(prompt).then(
+    return api.suggestSession(prompt, false, item?.id).then(
       (set) => {
         if (prompt === '') offered = set.capabilities;
         else if (offered.length === 0) loadOffered();
@@ -67,7 +75,7 @@
           shown = set;
           source = set.source;
           if (!touched.title) title = set.title;
-          if (!touched.repos) rows = suggestedRows(set.repo);
+          if (!touched.repos) rows = suggestedRows(itemRepo ?? set.repo);
           if (!touched.capabilities) capabilities = set.capabilities;
         }
         return set;
@@ -118,6 +126,9 @@
       (list) => {
         graphs = list;
         if (list.length === 1) graphsChosen = [list[0].id];
+        void Promise.all(list.map((graph) => api.workFrontier(graph.id).catch(() => []))).then(
+          (frontiers) => (ready = frontiers.flatMap((frontier) => frontier.slice(0, READY_PER_GRAPH))),
+        );
       },
       () => {},
     );
@@ -129,8 +140,10 @@
   let previous = '';
   $effect(() => {
     const prompt = text.trim();
-    if (prompt === previous) return;
-    previous = prompt;
+    // A different item asks again too, since what's suggested follows it.
+    const draft = `${item?.id ?? ''} ${prompt}`;
+    if (draft === previous) return;
+    previous = draft;
     generation++;
     fresh = false;
     pending = true;
@@ -148,6 +161,27 @@
 
   const toggleGraph = (id: string, on: boolean) =>
     (graphsChosen = on ? [...new Set([...graphsChosen, id])] : graphsChosen.filter((chosen) => chosen !== id));
+
+  /** Starts the draft for a ready item: a line asking for it (the agent reads the item itself), its graph, and the
+   * repository of the issue or pull request it links, where the GitHub App reaches it. */
+  function pick(picked: WorkItem) {
+    item = picked;
+    text = `Work on "${picked.title}".`;
+    toggleGraph(picked.graph_id, true);
+    const linked = picked.links
+      .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
+      .map((link) => link.target.split('#')[0].toLowerCase());
+    itemRepo = linked.map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
+    if (!touched.repos) rows = suggestedRows(itemRepo);
+    textarea?.focus();
+  }
+
+  /** The session isn't for an item after all: the repository follows the suggestion again. */
+  function unpick() {
+    item = null;
+    itemRepo = null;
+    if (!touched.repos) rows = [];
+  }
 
   function changeRow(id: number, change: Partial<RepoRow>) {
     touched.repos = true;
@@ -190,17 +224,18 @@
           new Promise<null>((resolve) => setTimeout(() => resolve(null), SEND_WAITS_AT_MOST)),
         ]);
         // Too slow: what matching gives for this prompt fills in what the user didn't set, as the runtime would.
-        set ??= await api.suggestSession(prompt, true).catch(() => null);
+        set ??= await api.suggestSession(prompt, true, item?.id).catch(() => null);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion (not even matching's), no grants are sent and the runtime derives the starting set itself.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
-      const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
+      const repoRows = touched.repos || !set ? rows : suggestedRows(itemRepo ?? set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
         prompt,
         title: touched.title ? title.trim() || undefined : set?.title,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
+        work_item: item?.id,
       });
       sessions.upsert(session);
       await goto(`/sessions/${session.id}`);
@@ -232,6 +267,32 @@
         <Text color="muted" size="small">
           Mention a repository to check it out, e.g. <span class="font-mono">{repos[0]}</span>.
         </Text>
+      {/if}
+      {#if item}
+        <div class="mt-4 flex items-center gap-2 text-sm" data-testid="new-work-item">
+          <Text color="muted" size="small">For the work item</Text>
+          <span class="font-medium">{item.title}</span>
+          <IconButton
+            icon={mdiClose}
+            size="small"
+            shape="round"
+            color="secondary"
+            variant="ghost"
+            aria-label="Not for this item"
+            onclick={unpick}
+          />
+        </div>
+      {:else if ready.length > 0}
+        <div class="mt-6 flex w-full flex-col items-center gap-2" data-testid="new-ready">
+          <Text color="muted" size="small">Or pick up what's ready:</Text>
+          <div class="flex flex-wrap justify-center gap-2">
+            {#each ready as candidate (candidate.id)}
+              <Button size="small" shape="round" color="secondary" variant="outline" onclick={() => pick(candidate)}>
+                {candidate.title}
+              </Button>
+            {/each}
+          </div>
+        </div>
       {/if}
       {#if suggested}
         <div class="mt-6 w-full">

@@ -429,3 +429,65 @@ async fn a_state_an_undo_restores_still_follows_its_cause(db: PgPool) {
     remove_link(&db, DEV, link.id).await.unwrap();
     assert_eq!(state(&db, item.id).await, "open");
 }
+
+async fn session(db: &PgPool) -> Uuid {
+    let id = Uuid::now_v7();
+    crate::db::insert_session(
+        db,
+        crate::db::NewSessionRow {
+            id,
+            owner: "dev",
+            title: "test",
+            custom_title: false,
+            pending_prompt: "",
+            agent: "claude-code",
+            kind: sloppod_protocol::api::SessionKind::Work,
+            review: sloppod_protocol::api::ReviewPolicy::Off,
+            model: None,
+            repo: None,
+            grants: &[],
+        },
+    )
+    .await
+    .unwrap();
+    id
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_started_for_an_item_claims_it_once(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    let fix = add(&db, graph, "fix", None).await;
+    let (first, second) = (session(&db).await, session(&db).await);
+
+    let link = claim(&db, DEV, fix.id, first).await.unwrap();
+    assert_eq!(
+        (link.kind.as_str(), link.role.as_str()),
+        ("session", "completes")
+    );
+    assert_eq!(state(&db, fix.id).await, "active");
+    assert!(ready(&db, graph).await.is_empty());
+    // Claimed, it can't be claimed again, by another session or this one.
+    for session in [second, first] {
+        assert!(matches!(
+            claim(&db, DEV, fix.id, session).await,
+            Err(WorkError::Conflict(_))
+        ));
+    }
+    // Nor someone else's item.
+    let theirs = create_graph(&db, "other", "g").await.unwrap().id;
+    let theirs = create_item(
+        &db,
+        Actor {
+            user: "other",
+            session: None,
+        },
+        theirs,
+        &new_item("theirs", None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        claim(&db, DEV, theirs.id, second).await,
+        Err(WorkError::NotFound)
+    ));
+}

@@ -32,6 +32,10 @@ pub mod api {
         /// GitHub App) and the user's own capabilities. Instead of `repo` and `capabilities`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub grants: Option<Vec<StartingGrant>>,
+        /// A work item the session is started for (ADR 30): it's linked to the item from the start, which claims it,
+        /// and holds a `work` grant of its graph. Needs `grants`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub work_item: Option<Uuid>,
     }
 
     /// One grant of a starting set: a capability, its params (`{repo}` for a repository), and the credential it acts

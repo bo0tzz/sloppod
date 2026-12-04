@@ -441,3 +441,15 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
 
 /** A graph's items, oldest first, for the mock agent's plan proposals. */
 export const itemsOf = (graph) => graphItems(graph).map(view);
+
+/** One of the user's items, as the API shows it, or undefined. */
+export const workItem = (id) => (items.has(id) ? view(items.get(id)) : undefined);
+
+/** Links a session started for an item to it, which claims it (`api::create_session`). */
+export function linkNewSession(id, session, actor) {
+  const graph = items.get(id).graph_id;
+  const link = { id: randomUUID(), item_id: id, kind: 'session', target: session, role: 'completes', status: 'open', created_at: now() };
+  links.set(link.id, link);
+  record(graph, id, actor, 'link', null, link);
+  settleFrom(graph, actor, [id]);
+}
