@@ -669,6 +669,10 @@ pub struct EgressSpec {
     pub pod_labels: BTreeMap<String, String>,
     pub intercepted_hosts: Vec<String>,
     pub direct_hosts: Vec<String>,
+    /// Hosts redirected to the listener only for links the user sent the session (#507), not already among the others:
+    /// the listener's certificate has to cover them as well.
+    #[serde(default)]
+    pub linked_hosts: Vec<String>,
 }
 
 /// Applies egress to the data plane, e.g. Cilium (ADR 11).

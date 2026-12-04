@@ -3272,18 +3272,22 @@ impl Hub {
     /// Applies the egress `spec` makes of the session as it is now, read under its egress lock: writes to a session's
     /// egress land one at a time, each with what it read, so the last to land reflects the current grants and phase.
     /// A session that isn't acting gets none, and `false` says so; waking applies its egress again.
-    pub async fn apply_egress(
+    pub async fn apply_egress<F, Fut>(
         &self,
         id: Uuid,
         enforcer: &dyn Enforcer,
-        spec: impl FnOnce(&SessionRow) -> EgressSpec,
-    ) -> anyhow::Result<bool> {
+        spec: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnOnce(SessionRow) -> Fut,
+        Fut: Future<Output = anyhow::Result<EgressSpec>>,
+    {
         let live = self.live(id);
         let _egress = live.egress.lock().await;
         match self.store.get_session(id).await? {
             Some(row) if row.not_acting().is_none() => {
                 enforcer
-                    .apply(&spec(&row))
+                    .apply(&spec(row).await?)
                     .await
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
                 Ok(true)

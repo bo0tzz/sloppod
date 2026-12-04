@@ -178,8 +178,10 @@ fn environment(context: &AgentContext, acts: bool) -> String {
     lines.push_str(&format!(
         "- Network access is limited to what this session is granted; the `list_grants` tool lists it. Other hosts \
          don't resolve, so a DNS lookup failure (e.g. `EAI_FAIL`, `ENOTFOUND`) means the host is blocked, not down; \
-         don't retry it. Credentials are attached outside the pod, so the tokens you see in the environment are \
-         placeholders; don't try to use or replace them.\n\
+         don't retry it. A link the user sends you can be fetched for a day though its host isn't granted: a `GET` \
+         of exactly that `https` URL (or its `.md` version), as you would any other (`curl`, WebFetch). Credentials \
+         are attached outside the pod, so the tokens you see in the environment are placeholders; don't try to use \
+         or replace them.\n\
          - Install tools through mise (`mise use`, `mise install`, `mise exec`) rather than apt or curl-to-shell.\n\
          - `{}/{RUNTIME_INFO}` says which sloppod runtime build your pod is connected to; it's rewritten whenever \
          the pod reconnects, e.g. after a deploy. Your session image only changes when your pod is recreated.\n",
@@ -295,8 +297,9 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
         "**Network posture**: egress is denied by default, outside the pod. The pod reaches the sloppod runtime \
          and, through an authorizing proxy that checks each request against the session's grants, the model API, \
          GitHub, the memory service and other granted services; with the `packages` grant it also reaches package \
-         registries and toolchain downloads directly. Hosts that aren't granted don't resolve. The `list_grants` \
-         tool lists what the session may reach."
+         registries and toolchain downloads directly. Hosts that aren't granted don't resolve, except that a link \
+         the user sends in a message opens that exact URL to `GET` for a day. The `list_grants` tool lists what the \
+         session may reach."
             .to_owned(),
         "**Secrets management**: credentials never enter the pod. The tokens in its environment and config \
          (`CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`, `MEMINI_API_KEY`, anything reading `sloppod-placeholder`) are \

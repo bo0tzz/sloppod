@@ -2641,3 +2641,50 @@ pub async fn finish_review_round(
     .fetch_optional(db)
     .await
 }
+
+/// Notes links the user sent a session (#507), as (host, path and query), each open until `expires_at`; one sent
+/// again stays open from then.
+pub async fn add_links(
+    db: &PgPool,
+    session: Uuid,
+    links: &[(String, String)],
+    expires_at: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    let (hosts, targets): (Vec<&str>, Vec<&str>) = links
+        .iter()
+        .map(|(host, target)| (host.as_str(), target.as_str()))
+        .unzip();
+    sqlx::query(
+        "insert into session_links (session_id, host, target, expires_at)
+         select $1, host, target, $4 from unnest($2::text[], $3::text[]) as l(host, target)
+         on conflict (session_id, host, target) do update set expires_at = greatest(session_links.expires_at, $4)",
+    )
+    .bind(session)
+    .bind(&hosts)
+    .bind(&targets)
+    .bind(expires_at)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The links on `host` a session may still fetch, by their path and query.
+pub async fn live_links(db: &PgPool, session: Uuid, host: &str) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "select target from session_links where session_id = $1 and host = $2 and expires_at > now() order by target",
+    )
+    .bind(session)
+    .bind(host)
+    .fetch_all(db)
+    .await
+}
+
+/// The hosts of the links a session may still fetch.
+pub async fn linked_hosts(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "select distinct host from session_links where session_id = $1 and expires_at > now() order by host",
+    )
+    .bind(session)
+    .fetch_all(db)
+    .await
+}

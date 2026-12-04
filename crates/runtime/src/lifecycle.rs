@@ -139,8 +139,13 @@ pub async fn start_session(
         },
     )
     .await?;
-    if let Some(parent) = new.parent {
-        db::set_parent(&state.db, id, parent).await?;
+    match new.parent {
+        Some(parent) => db::set_parent(&state.db, id, parent).await?,
+        // The first message is the user's own, not a parent's brief; placing the pod opens its links (#507).
+        None => {
+            crate::sent_links::note(state, id, &json!([{"type": "text", "text": new.prompt}]))
+                .await;
+        }
     }
     // Recorded before its pod is placed: the copy is what the placement clones and what its supervisor takes over
     // (#478), until its agent has come up on it.
@@ -170,37 +175,52 @@ pub async fn start_session(
 }
 
 /// The egress policy a session's grants call for: the deployment's `direct` package hosts for a grant with an egress
-/// part (`packages`), and every `intercepted` host through its listener.
+/// part (`packages`), and every `intercepted` host through its listener, as are the `linked` hosts of links the user
+/// sent it (#507) that it doesn't reach either way already.
 pub fn egress_spec(
     session: &db::SessionRow,
     intercepted: Vec<String>,
     direct: &[String],
+    linked: Vec<String>,
 ) -> EgressSpec {
     let id = session.id.to_string();
+    let direct_hosts = if crate::capabilities::holds(&session.context(), &Part::Egress) {
+        direct.to_vec()
+    } else {
+        Vec::new()
+    };
+    let linked_hosts = linked
+        .into_iter()
+        .filter(|host| {
+            !intercepted.contains(host)
+                && !direct_hosts
+                    .iter()
+                    .any(|pattern| crate::sent_links::host_matches(pattern, host))
+        })
+        .collect();
     EgressSpec {
         session_id: id.clone(),
         pod_labels: pod_labels(&id),
         intercepted_hosts: intercepted,
-        direct_hosts: if crate::capabilities::holds(&session.context(), &Part::Egress) {
-            direct.to_vec()
-        } else {
-            Vec::new()
-        },
+        direct_hosts,
+        linked_hosts,
     }
 }
 
-/// Applies the egress policy an acting session's grants call for, from its grants and phase as they are when the
-/// write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
-/// placed, and again when its grants change.
+/// Applies the egress policy an acting session's grants call for, from its grants, phase and links as they are when
+/// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
+/// placed, and again when its grants change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     state
         .hub
-        .apply_egress(id, &*state.enforcer, |session| {
-            egress_spec(
-                session,
+        .apply_egress(id, &*state.enforcer, |session| async move {
+            let linked = db::linked_hosts(&state.db, id).await?;
+            Ok(egress_spec(
+                &session,
                 state.policies.hosts_for(&session.context()),
                 &state.config.direct_hosts,
-            )
+                linked,
+            ))
         })
         .await
 }
@@ -221,7 +241,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 /// must not keep its direct access because the control plane was briefly unreachable. Each attempt reads the session
 /// afresh, so a retry, or an attempt that overlaps a later change, never lands an older set of grants after it. A
 /// session that stops acting needs nothing more, and startup applies every acting session's egress again anyway.
-fn reapply_egress(state: &AppState, id: Uuid) {
+pub fn reapply_egress(state: &AppState, id: Uuid) {
     let state = state.clone();
     tokio::spawn(async move {
         let mut wait = std::time::Duration::from_secs(5);
@@ -1384,8 +1404,12 @@ mod tests {
                 })
                 .collect();
             session.set_grants(&grants);
-            let spec =
-                super::egress_spec(&session, policies.hosts_for(&session.context()), &direct);
+            let spec = super::egress_spec(
+                &session,
+                policies.hosts_for(&session.context()),
+                &direct,
+                Vec::new(),
+            );
             (spec.intercepted_hosts, spec.direct_hosts)
         };
 
