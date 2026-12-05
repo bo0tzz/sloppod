@@ -149,6 +149,8 @@ class MockSession {
     this.data.phase = phase;
     // As in the runtime: settling (#509) holds only while it's parked.
     if (phase !== 'parked') delete this.data.settled_at;
+    // And being archived (ADR 25): waking resumes it.
+    if (phase !== 'parked') delete this.data.archived_at;
     this.broadcast();
   }
 
@@ -2406,6 +2408,16 @@ async function handleApi(req, res, url) {
       session.setPhase('parked');
       return json(res, 200, session.data);
     }
+    if (parts.length === 3 && parts[2] === 'archive' && method === 'POST') {
+      if (session.data.phase === 'working' || session.data.phase === 'waiting') {
+        return json(res, 409, { error: 'the session is in a turn; stop it or let it finish before parking' });
+      }
+      // The runtime archives it once its pod is gone; the mock has none to wait for.
+      session.data.archived_at ??= now();
+      delete session.data.unpushed_work;
+      session.setPhase('parked');
+      return json(res, 200, session.data);
+    }
     if (parts.length === 3 && parts[2] === 'wake' && method === 'POST' && session.data.deleted_at) {
       return json(res, 409, { error: 'the session is deleted; restore it first' });
     }
@@ -3410,6 +3422,15 @@ const server = http.createServer(async (req, res) => {
       if (!session) return json(res, 404, { error: 'session not found' });
       session.data.settled_at = now();
       session.setPhase('parked');
+      return json(res, 200, session.data);
+    }
+    // What the session's supervisor last said of its checkouts (ADR 25): `unpushed` checkouts with work not pushed.
+    if (url.pathname === '/_mock/checkouts' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      const unpushed = Number(url.searchParams.get('unpushed') ?? 0);
+      session.data.unpushed_work = unpushed ? [{ path: 'repo', head: 'abc123', uncommitted: true, unpushed }] : [];
+      session.broadcast();
       return json(res, 200, session.data);
     }
     if (url.pathname === '/_mock/fail-history' && req.method === 'POST') {

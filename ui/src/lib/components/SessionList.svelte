@@ -64,8 +64,11 @@
   let workingFolded = $state(false);
   const stopped = $derived(roots.filter((session) => !isListed(session)));
   // Settled ones, whose pull requests have all landed (#509), are done rather than put aside, so they're kept apart.
-  const parked = $derived(stopped.filter((session) => !session.settled_at));
-  const done = $derived(stopped.filter((session) => session.settled_at));
+  // Archived ones (ADR 25) are kept apart from both, folded away until asked for.
+  const archived = $derived(stopped.filter((session) => session.archived_at));
+  const parked = $derived(stopped.filter((session) => !session.settled_at && !session.archived_at));
+  const done = $derived(stopped.filter((session) => session.settled_at && !session.archived_at));
+  let archivedShown = $state(false);
 
   let container = $state<HTMLElement>();
 
@@ -122,7 +125,7 @@
             <Icon icon={mdiTimerSandComplete} size="1.1em" aria-label="Waiting for the usage limit" />
           </span>
         {/if}
-        <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={session.waiting} {unknown} />
+        <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={session.waiting} archived={Boolean(session.archived_at)} {unknown} />
       </div>
       <div class="text-muted flex min-w-0 items-center gap-1.5 text-xs">
         {#if session.repo}
@@ -140,6 +143,10 @@
         {#if session.context && session.context.used >= CONTEXT_FULL}
           <span aria-hidden="true">·</span>
           <span class="text-warning shrink-0" title="{tokens(session.context.used)} of {tokens(session.context.size)} tokens of context used" data-testid="session-context">{tokens(session.context.used)}{compact ? '' : ' context'}</span>
+        {/if}
+        {#if session.phase === 'parked' && !session.archived_at && session.unpushed_work?.length}
+          <span aria-hidden="true">·</span>
+          <span class="text-warning shrink-0" title="Work not pushed in {session.unpushed_work.map((checkout) => checkout.path).join(', ')}: it isn't archived by itself" data-testid="session-unpushed">unpushed work</span>
         {/if}
         {#if session.parent_id && session.model}
           <span aria-hidden="true">·</span>
@@ -211,6 +218,23 @@
         {@render row(session)}
       {/each}
     </ul>
+  </section>
+{/if}
+{#if archived.length > 0}
+  <section class="flex flex-col {compact ? 'px-2 pb-2' : 'mt-6 gap-2'}" data-testid="archived-sessions">
+    <div class="flex items-center justify-between {compact ? 'px-3 py-1' : ''}">
+      <Text size="tiny" color="muted" fontWeight="semi-bold">Archived ({archived.length})</Text>
+      <button type="button" class="text-muted text-xs underline" aria-expanded={archivedShown} onclick={() => (archivedShown = !archivedShown)}>
+        {archivedShown ? 'Fold' : 'Show'}
+      </button>
+    </div>
+    {#if archivedShown || archived.some((session) => session.id === activeId)}
+      <ul class="flex flex-col {compact ? 'gap-0.5' : 'gap-2'}">
+        {#each archived as session (session.id)}
+          {@render row(session)}
+        {/each}
+      </ul>
+    {/if}
   </section>
 {/if}
 </div>

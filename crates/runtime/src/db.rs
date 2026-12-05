@@ -82,6 +82,10 @@ pub struct SessionRow {
     pub pinned: bool,
     /// Its checkouts as its supervisor last said (ADR 25), a list of [`Checkout`]; null when it hasn't.
     checkouts: Option<Value>,
+    /// When it was archived (ADR 25): parked, with its pod, volume, keys and policy gone. Waking it clears it.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// When the owner asked for it to be archived, until it is.
+    pub archive_requested_at: Option<DateTime<Utc>>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
 }
@@ -126,6 +130,8 @@ impl SessionRow {
             settled_at: None,
             pinned: false,
             checkouts: None,
+            archived_at: None,
+            archive_requested_at: None,
             tags: Value::Array(Vec::new()),
         }
     }
@@ -227,6 +233,8 @@ impl SessionRow {
             settled_at: self.settled_at.map(|d| d.to_rfc3339()),
             pinned: self.pinned,
             unpushed_work: self.unpushed_work(),
+            archived_at: self.archived_at.map(|d| d.to_rfc3339()),
+            archiving: self.archive_requested_at.is_some(),
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
         }
@@ -261,7 +269,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, pinned, checkouts, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, pinned, checkouts, archived_at, archive_requested_at, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -802,6 +810,66 @@ pub async fn set_checkouts(db: &PgPool, id: Uuid, checkouts: &[Checkout]) -> sql
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// Whether a checkout report, a jsonb list of [`Checkout`]s, has work not pushed in it.
+const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(checkouts) c \
+     where (c->>'uncommitted')::boolean or (c->>'unpushed')::int > 0)";
+
+/// The parked sessions to archive (ADR 25): those the owner asked to have archived, and, with `quiet_since` given,
+/// those quiet since then that aren't pinned and whose last checkout report shows no work unpushed. One whose
+/// supervisor never reported is left: it may have work no report has shown. Not deleted ones, nor archived already.
+pub async fn due_for_archive(
+    db: &PgPool,
+    quiet_since: Option<DateTime<Utc>>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
+           and deleted_at is null and purged_at is null \
+           and (archive_requested_at is not null \
+             or (not pinned and active_at <= $1 and checkouts is not null and not {HAS_UNPUSHED_WORK}))"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// The owner asks for a parked session to be archived, which happens once its pod is gone.
+pub async fn request_archive(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set archive_requested_at = coalesce(archive_requested_at, now()) \
+         where id = $1 and archived_at is null",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Records that a parked session was archived: what was released with its volume is gone, and what it used goes with
+/// it. Waking it clears this ([`set_unarchived`]).
+pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set archived_at = now(), archive_requested_at = null, \
+         released_at = coalesce(released_at, now()), disk_used = null, disk_size = null, disk_seen_at = null, \
+         checkouts = null, checkouts_seen_at = null, updated_at = now() where id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// A session woken from its archive, or before an archive it was asked for, is an ordinary one again.
+pub async fn set_unarchived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set archived_at = null, archive_requested_at = null where id = $1 \
+         and (archived_at is not null or archive_requested_at is not null)",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// Notes that the session's agent is being nudged to push the work of its checkouts in the state `nudged` stands for,

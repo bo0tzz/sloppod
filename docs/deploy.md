@@ -247,6 +247,7 @@ What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-
 
 - **Running** (starting, idle, working, waiting): its Sandbox and pod, its workspace volume, its CiliumNetworkPolicy and CiliumEnvoyConfig listener, and its keys.
 - **Parked:** its Sandbox (suspended) and volume. A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself. The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
+- **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed. A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned or its last report shows work not pushed; the owner archives one by hand from its menu. Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
 - **Stopped** (it can't start again): its pod is ended, fenced in while it goes, and then its policy, listener and keys go. Its volume, with the suspended Sandbox that owns it, goes a week after it stopped, unless the user keeps it (Settings → Storage).
 - **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes. A review session that's done goes at once.
 

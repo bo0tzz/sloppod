@@ -116,6 +116,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_PARK_AFTER", default_value = "4h", value_parser = period)]
     pub session_park_after: Period,
 
+    /// How long a session stays parked, and quiet, before it's archived (ADR 25), e.g. `14d`; `off` never archives one
+    /// for that.
+    #[arg(long, env = "SLOPPOD_SESSION_ARCHIVE_AFTER", default_value = "14d", value_parser = period)]
+    pub session_archive_after: Period,
+
     #[arg(long, env = "SLOPPOD_SESSION_CPU")]
     pub session_cpu: Option<String>,
 

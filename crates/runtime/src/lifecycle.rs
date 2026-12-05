@@ -899,6 +899,11 @@ async fn wake_as(
         tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
         return Ok(());
     }
+    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then.
+    if news && session.archived_at.is_some() {
+        tracing::info!(session = %session.id, why, "not waking an archived session for news");
+        return Ok(());
+    }
     state
         .hub
         .wake(session.id, || async {
@@ -915,7 +920,13 @@ async fn wake_as(
                 crate::autopilot::release_held(&state.db, session.id).await?;
             }
             db::set_woken_for_news(&state.db, session.id, news).await?;
+            // An archived session is resumed: placed afresh, its repositories cloned at their session branches and
+            // its transcript restored from the runtime's copy (ADR 1).
+            if current.archived_at.is_some() {
+                await_removed(state, session.id).await;
+            }
             place(state, &current).await?;
+            db::set_unarchived(&state.db, session.id).await?;
             state
                 .events
                 .emit(session.id, crate::events::woken(why, news));
@@ -1050,6 +1061,85 @@ pub async fn park_idle(state: &AppState) {
                 tracing::info!(session = %session.id, error = %e, "not parking an idle session now")
             }
         }
+    }
+}
+
+/// Archives the parked sessions due for it (ADR 25): those the owner asked to have archived, and those parked and
+/// quiet for the cluster's `session.archiveAfter` that aren't pinned and whose last checkout report shows no work
+/// unpushed.
+pub async fn archive_parked(state: &AppState) {
+    let quiet_since = state
+        .config
+        .session_archive_after
+        .get()
+        .map(|after| chrono::Utc::now() - after);
+    let sessions = match db::due_for_archive(&state.db, quiet_since).await {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing parked sessions to archive");
+            return;
+        }
+    };
+    for session in sessions {
+        match archive(state, session.id).await {
+            Ok(true) => tracing::info!(session = %session.id, "archived a parked session"),
+            // Its pod is still going, or it woke meanwhile; the next sweep looks again.
+            Ok(false) => {}
+            Err(e) => tracing::warn!(session = %session.id, error = %e, "archiving a session"),
+        }
+    }
+}
+
+/// Archives a parked session once its pod is gone: its Sandbox and volume, egress policy and keys go, and its row,
+/// transcript, grants and proposals stay. Under its transition lock, so a wake waits for it; one that fails partway
+/// leaves the session parked, and either the next sweep finishes it or waking places it afresh. Says whether it did.
+async fn archive(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
+    let archived = state
+        .hub
+        .while_parked(id, || async {
+            let Some(session) = db::get_session(&state.db, id).await? else {
+                return Ok(false);
+            };
+            if session.archived_at.is_some() || session.deleted_at.is_some() {
+                return Ok(false);
+            }
+            if !crate::storage::pod_gone(state, id).await? {
+                return Ok(false);
+            }
+            state.placement.delete(&id.to_string()).await?;
+            state.hub.remove_egress(id, &*state.enforcer).await?;
+            remove_keys(state, &session).await?;
+            db::set_archived(&state.db, id).await?;
+            state.events.emit(id, crate::events::archived());
+            Ok(true)
+        })
+        .await?;
+    if archived == Some(true) {
+        state.hub.broadcast_session(id).await;
+    }
+    Ok(archived == Some(true))
+}
+
+/// How long resuming an archived session waits for what archiving removed to be gone.
+const REMOVAL_MAY_TAKE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Waits until the placement backend holds nothing for an archived session any more, for a while: a placement
+/// applied to a Sandbox that's still being deleted goes with it. A backend that can't tell is placed after the wait.
+async fn await_removed(state: &AppState, id: Uuid) {
+    let gone = async {
+        loop {
+            match state.placement.removed(&id.to_string()).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "asking whether an archived session's workspace is gone")
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
+    if tokio::time::timeout(REMOVAL_MAY_TAKE, gone).await.is_err() {
+        tracing::warn!(session = %id, "resuming an archived session whose old workspace may not be gone yet");
     }
 }
 

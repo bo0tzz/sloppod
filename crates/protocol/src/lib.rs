@@ -264,6 +264,13 @@ pub mod api {
         /// supervisor last said; empty when they have none, absent when it hasn't said. Such a session isn't archived.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unpushed_work: Option<Vec<super::link::Checkout>>,
+        /// When it was archived (ADR 25), while it is: parked with its pod, volume and keys gone, read-only in UIs.
+        /// Waking it (`POST /sessions/{id}/wake`, or a message) resumes it on a fresh volume and clears this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub archived_at: Option<String>,
+        /// The owner asked for it to be archived, which happens once its pod is gone.
+        #[serde(default)]
+        pub archiving: bool,
         /// Its tags, labels to find it by (ADR 31), in the order they were added.
         #[serde(default)]
         pub tags: Vec<SessionTag>,

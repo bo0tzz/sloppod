@@ -48,6 +48,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/restore", post(restore_session))
         .route("/sessions/{id}/park", post(park_session))
         .route("/sessions/{id}/wake", post(wake_session))
+        .route("/sessions/{id}/archive", post(archive_session))
         .route("/sessions/{id}/review", put(set_review))
         .route("/sessions/{id}/volume", put(set_volume))
         .route("/sessions/{id}/history/verify", post(verify_history))
@@ -1215,6 +1216,34 @@ async fn wake_session(
         ));
     }
     lifecycle::wake(&state, &session, "the user woke it").await?;
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
+}
+
+/// The owner archives a session (ADR 25): it's parked, if it isn't, and archived once its pod is gone, pinned or with
+/// work unpushed or not; the UI asks first in that case.
+async fn archive_session(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    let session = db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    if session.deleted_at.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the session is deleted; restore it first".into(),
+        ));
+    }
+    if session.archived_at.is_none() {
+        lifecycle::park(&state, &session, "archive")
+            .await
+            .map_err(park_error)?;
+        db::request_archive(&state.db, id).await?;
+    }
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(not_found)?;

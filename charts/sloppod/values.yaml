@@ -20,6 +20,10 @@ session:
   # How long a session stays idle (no turn, nothing queued, no open question or request, none of its commands
   # running) before it's parked (ADR 25), like `30m`, `4h` or `2d`; `off` never parks one for that.
   parkAfter: 4h
+  # How long a session stays parked and quiet before it's archived (ADR 25): its pod, volume, keys and egress policy
+  # go, and its transcript, grants and proposals stay. Pinned sessions, and ones whose last report shows work not
+  # pushed, aren't archived by themselves. `off` never archives one for that.
+  archiveAfter: 14d
   cpu: ""
   memory: 4Gi
   # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list. A `*`

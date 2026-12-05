@@ -4162,6 +4162,52 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await expect(parked).toHaveCount(0);
 });
 
+test('an archived session is read-only, listed apart, and resumed from its menu or the banner', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Archive me in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, id);
+  const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+
+  // Parked with work not pushed, it says so, and archiving it by hand warns that the work goes.
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Park' }).click();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
+  await page.request.post(`/_mock/checkouts?session=${id}&unpushed=2`);
+  await expect(row.getByTestId('session-unpushed')).toBeVisible();
+  await row.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Archive…' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText("work that isn't pushed, in repo");
+  await dialog.getByRole('button', { name: 'Archive' }).click();
+
+  // Archived: no composer, a banner to resume it, and listed under Archived, which unfolds for the open session.
+  await expect(page.getByTestId('archived')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveCount(0);
+  await expect(phase(page)).toHaveText('Archived');
+  const archived = page.getByTestId('archived-sessions');
+  await expect(archived.locator(`[href="/sessions/${id}"]`)).toBeVisible();
+  await expect(page.getByTestId('parked-sessions').locator(`[href="/sessions/${id}"]`)).toHaveCount(0);
+  await expect(row.getByTestId('session-unpushed')).toHaveCount(0);
+
+  await row.click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Wake' })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Archive…' })).toHaveCount(0);
+  await page.getByRole('menuitem', { name: 'Resume' }).click();
+  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  await expect(page.getByTestId('archived')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
+  await expect(archived).toHaveCount(0);
+
+  // Archived again, the banner's button resumes it too.
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Archive…' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Archive' }).click();
+  await page.getByTestId('archived').getByRole('button', { name: 'Resume' }).click();
+  await expect(page.getByTestId('archived')).toHaveCount(0);
+});
+
 test("a session's context menu in the sidebar renames, pins, parks and wakes it", async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const first = await createSession(page, 'Pin me in sloppod');

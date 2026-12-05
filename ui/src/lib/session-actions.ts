@@ -1,5 +1,14 @@
 import { modalManager, toastManager, type ActionItem } from '@immich/ui';
-import { mdiPauseCircleOutline, mdiPencilOutline, mdiPinOffOutline, mdiPinOutline, mdiPlayCircleOutline, mdiTrashCanOutline } from '@mdi/js';
+import {
+  mdiArchiveArrowDownOutline,
+  mdiArchiveArrowUpOutline,
+  mdiPauseCircleOutline,
+  mdiPencilOutline,
+  mdiPinOffOutline,
+  mdiPinOutline,
+  mdiPlayCircleOutline,
+  mdiTrashCanOutline,
+} from '@mdi/js';
 import { api, type Session } from './api.ts';
 import RenameModal from './components/RenameModal.svelte';
 import { sessions } from './sessions.svelte.ts';
@@ -17,7 +26,7 @@ function failed(title: string, error: unknown) {
 }
 
 /**
- * The lifecycle actions on a session, as they apply (ADR 25): Rename, Pin/Unpin, Park/Wake and Delete. The session's own
+ * The lifecycle actions on a session, as they apply (ADR 25): Rename, Pin/Unpin, Park/Wake, Archive/Resume and Delete. The session's own
  * menu and the sidebar's context menu offer the same ones, so they're kept here.
  */
 export function sessionActions(session: Session, on: SessionActionHandlers = {}): ActionItem[] {
@@ -58,8 +67,36 @@ export function sessionActions(session: Session, on: SessionActionHandlers = {})
     {
       title: 'Wake',
       icon: mdiPlayCircleOutline,
-      $if: () => session.phase === 'parked',
+      $if: () => session.phase === 'parked' && !session.archived_at,
       onAction: () => run("Couldn't wake the session", () => api.wakeSession(session.id)),
+    },
+    {
+      title: 'Archive…',
+      icon: mdiArchiveArrowDownOutline,
+      $if: () => !session.archived_at && !session.archiving && session.phase !== 'working' && session.phase !== 'waiting',
+      onAction: async () => {
+        const unpushed = session.unpushed_work;
+        const confirmed = await modalManager.showDialog({
+          title: 'Archive session?',
+          prompt:
+            (unpushed === undefined
+              ? "Its workspace may hold work that isn't pushed: its pod hasn't said. "
+              : unpushed.length > 0
+                ? `Its workspace has work that isn't pushed, in ${unpushed.map((checkout) => checkout.path).join(', ')}, which archiving loses. `
+                : '') +
+            'Its pod and workspace go; its transcript, grants and proposals stay. Resuming it starts it afresh from its ' +
+            'branch and transcript.',
+          confirmText: 'Archive',
+          icon: mdiArchiveArrowDownOutline,
+        });
+        if (confirmed) await run("Couldn't archive the session", () => api.archiveSession(session.id));
+      },
+    },
+    {
+      title: 'Resume',
+      icon: mdiArchiveArrowUpOutline,
+      $if: () => Boolean(session.archived_at),
+      onAction: () => run("Couldn't resume the session", () => api.wakeSession(session.id)),
     },
     {
       title: 'Delete session',

@@ -341,7 +341,7 @@ pub async fn release_unused(state: &AppState) {
 }
 
 /// Whether the session's pod is gone, as the cluster says now.
-async fn pod_gone(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
+pub(crate) async fn pod_gone(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     state
         .placement
         .pod_gone(&id.to_string())

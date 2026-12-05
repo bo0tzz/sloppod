@@ -41,6 +41,10 @@ export type Session = {
   pinned?: boolean;
   /** Its checkouts with work only in its workspace, as its supervisor last said (ADR 25); absent when it hasn't said. */
   unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number }[];
+  /** When it was archived (ADR 25): its pod, volume and keys are gone, and it's read-only until it's resumed (woken). */
+  archived_at?: string;
+  /** The owner asked for it to be archived, which happens once its pod is gone. */
+  archiving?: boolean;
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
   /** The session that spawned it, for a sub-session. */
@@ -685,6 +689,8 @@ export const api = {
   setVolumeKept: (id: string, kept: boolean) =>
     call<Session>('PUT', `/sessions/${encodeURIComponent(id)}/volume`, { kept }),
   wakeSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/wake`, {}),
+  /** Parks it if it isn't, and archives it once its pod is gone (ADR 25). */
+  archiveSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/archive`, {}),
   /** Write access to `repo`; with `credential`, one of the user's GitHub tokens, the session acts on it as them (ADR 29). */
   addSessionRepo: (id: string, repo: string, credential?: string) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/repos`, { repo, credential }),
