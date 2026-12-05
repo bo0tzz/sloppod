@@ -417,6 +417,57 @@ pub mod api {
         pub created_at: String,
     }
 
+    /// An MCP server a definition source offers every user (ADR 2, #405), to add as one of their own definitions.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct OfferedServer {
+        /// How its source names it: what adding it takes, and what a definition made from it follows.
+        pub reference: String,
+        pub name: String,
+        /// The kind of object it comes from in its source's terms (e.g. `MCPServer`), and which (`namespace/name`).
+        pub kind: String,
+        pub object: String,
+        /// Where it's reached now; empty while it has no address yet.
+        pub url: String,
+        pub available: bool,
+        /// Headers it takes from Secrets the runtime doesn't read: adding it takes a `token` credential naming one.
+        #[serde(default)]
+        pub headers: Vec<String>,
+    }
+
+    /// Adds an offered server as the caller's own definition.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct AddOfferedServer {
+        pub reference: String,
+        pub name: String,
+        pub description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub credential_id: Option<Uuid>,
+    }
+
+    /// Where a definition added from a source came from, and follows.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct DefinitionSource {
+        pub reference: String,
+        pub kind: String,
+        pub object: String,
+    }
+
+    /// Changes to a definition: what's absent stays. A sourced definition's URL isn't the owner's to change.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct DefinitionUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mcp_url: Option<String>,
+        /// `null` takes its credential off.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present"
+        )]
+        pub credential_id: Option<Option<Uuid>>,
+    }
+
     /// What's left of an inference credential's usage limits, as last reported (#140).
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Quota {

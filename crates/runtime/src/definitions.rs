@@ -13,10 +13,13 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sloppod_contracts::Grant;
+use sloppod_contracts::{Grant, ServerState};
+use sloppod_protocol::api::{AddOfferedServer, DefinitionSource, DefinitionUpdate};
 use sqlx::PgPool;
+use sqlx::types::Json as Jsonb;
 use uuid::Uuid;
 
+use crate::sources::Sources;
 use crate::{AppState, db};
 
 /// Where sessions reach their definitions' servers, on the sessions port.
@@ -33,6 +36,13 @@ pub struct Definition {
     pub mcp_url: String,
     pub credential_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    /// The object it was added from (#405), whose current URL it's served at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Jsonb<DefinitionSource>>,
+    /// For a sourced one, as the API shows it: whether its object is available now.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,11 +54,15 @@ pub struct NewDefinition {
     pub credential_id: Option<Uuid>,
 }
 
-const COLUMNS: &str = "id, name, description, mcp_url, credential_id, created_at";
+const COLUMNS: &str = "id, name, description, mcp_url, credential_id, created_at, source";
 
 /// Why a definition can't be made, for a `400`.
 pub fn invalid(new: &NewDefinition) -> Option<String> {
-    let name = new.name.as_str();
+    invalid_naming(&new.name, &new.description).or_else(|| invalid_url(&new.mcp_url))
+}
+
+/// Why a definition can't have this name and description, typed or added from a source.
+pub fn invalid_naming(name: &str, description: &str) -> Option<String> {
     let well_formed = (1..=32).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
@@ -62,12 +76,19 @@ pub fn invalid(new: &NewDefinition) -> Option<String> {
     if crate::capabilities::reserved(name) {
         return Some(format!("{name} is a built-in capability's name"));
     }
-    if new.description.trim().is_empty() {
-        return Some(
-            "say what it's for in a description: the agent and the grants list show it".into(),
-        );
-    }
-    match reqwest::Url::parse(&new.mcp_url) {
+    invalid_description(description)
+}
+
+fn invalid_description(description: &str) -> Option<String> {
+    description
+        .trim()
+        .is_empty()
+        .then(|| "say what it's for in a description: the agent and the grants list show it".into())
+}
+
+/// Why a server's URL won't do: typed by its owner, or where its source says it is now.
+pub fn invalid_url(url: &str) -> Option<String> {
+    match reqwest::Url::parse(url) {
         Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
             if !url.username().is_empty() || url.password().is_some() {
                 return Some("put a credential on the definition rather than in its URL".into());
@@ -103,9 +124,18 @@ pub async fn create(
     owner: &str,
     new: &NewDefinition,
 ) -> sqlx::Result<Option<Definition>> {
+    insert(db, owner, new, None).await
+}
+
+async fn insert(
+    db: &PgPool,
+    owner: &str,
+    new: &NewDefinition,
+    source: Option<DefinitionSource>,
+) -> sqlx::Result<Option<Definition>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "insert into capability_definitions (id, owner, name, description, mcp_url, credential_id) \
-         values ($1, $2, $3, $4, $5, $6) on conflict (owner, name) do nothing returning {COLUMNS}"
+        "insert into capability_definitions (id, owner, name, description, mcp_url, credential_id, source) \
+         values ($1, $2, $3, $4, $5, $6, $7) on conflict (owner, name) do nothing returning {COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(owner)
@@ -113,8 +143,121 @@ pub async fn create(
     .bind(new.description.trim())
     .bind(&new.mcp_url)
     .bind(new.credential_id)
+    .bind(source.map(Jsonb))
     .fetch_optional(db)
     .await
+}
+
+/// What became of adding an offered server.
+#[derive(Debug)]
+pub enum Added {
+    Done(Definition),
+    NotOffered,
+    Taken,
+    Invalid(String),
+}
+
+/// Adds a server a source offers as the owner's definition, following it (ADR 2, 2026-12-05). `credential` is the
+/// chosen `token` credential's header (`Some(None)` for one sent as `Authorization`), if one was chosen: a server that
+/// takes headers from Secrets needs one naming such a header, since the runtime doesn't read those Secrets.
+pub async fn add_offered(
+    db: &PgPool,
+    sources: &Sources,
+    owner: &str,
+    add: &AddOfferedServer,
+    credential: Option<Option<&str>>,
+) -> sqlx::Result<Added> {
+    if let Some(why) = invalid_naming(&add.name, &add.description) {
+        return Ok(Added::Invalid(why));
+    }
+    let Some(offered) = sources.find(&add.reference).await else {
+        return Ok(Added::NotOffered);
+    };
+    if !offered.headers.is_empty() {
+        let fits = credential.flatten().is_some_and(|header| {
+            offered
+                .headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(header))
+        });
+        if !fits {
+            return Ok(Added::Invalid(format!(
+                "{} takes {}: give it a token credential whose header is one of them",
+                offered.name,
+                offered.headers.join(", ")
+            )));
+        }
+    }
+    let new = NewDefinition {
+        name: add.name.clone(),
+        description: add.description.clone(),
+        mcp_url: offered.url,
+        credential_id: add.credential_id,
+    };
+    let source = DefinitionSource {
+        reference: offered.reference,
+        kind: offered.kind,
+        object: offered.object,
+    };
+    Ok(match insert(db, owner, &new, Some(source)).await? {
+        Some(definition) => Added::Done(definition),
+        None => Added::Taken,
+    })
+}
+
+/// What became of a change to a definition.
+#[derive(Debug)]
+pub enum Updated {
+    Done(Definition),
+    Missing,
+    /// It follows a source, so its URL isn't the owner's to change.
+    Sourced,
+    Invalid(String),
+}
+
+/// Changes one of the owner's definitions. Checking a new URL's address and credential is the caller's.
+pub async fn update(
+    db: &PgPool,
+    owner: &str,
+    id: Uuid,
+    update: &DefinitionUpdate,
+) -> sqlx::Result<Updated> {
+    if let Some(why) = update
+        .description
+        .as_deref()
+        .and_then(invalid_description)
+        .or_else(|| update.mcp_url.as_deref().and_then(invalid_url))
+    {
+        return Ok(Updated::Invalid(why));
+    }
+    // The source is checked in the same statement, so the refusal doesn't rest on an earlier read.
+    let updated: Option<Definition> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "update capability_definitions set description = coalesce($3, description), \
+         mcp_url = coalesce($4, mcp_url), credential_id = case when $5 then $6 else credential_id end \
+         where id = $1 and owner = $2 and ($4::text is null or source is null) returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(owner)
+    .bind(update.description.as_deref().map(str::trim))
+    .bind(update.mcp_url.as_deref())
+    .bind(update.credential_id.is_some())
+    .bind(update.credential_id.flatten())
+    .fetch_optional(db)
+    .await?;
+    if let Some(definition) = updated {
+        return Ok(Updated::Done(definition));
+    }
+    let sourced: Option<bool> = sqlx::query_scalar(
+        "select source is not null from capability_definitions where id = $1 and owner = $2",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(db)
+    .await?;
+    Ok(match sourced {
+        Some(true) => Updated::Sourced,
+        _ => Updated::Missing,
+    })
 }
 
 /// Deletes one of the owner's definitions. Grants of it stay, and stop working: the server isn't served any more.
@@ -208,9 +351,10 @@ fn refuse(status: StatusCode, message: String) -> anyhow::Result<Response> {
 /// What a refusal looks like (#480): the request a session's MCP client made is a JSON-RPC call, so what it gets back
 /// is a JSON-RPC error rather than plain text — with a null id, since the body isn't read before refusing (it may be
 /// a stream being forwarded) — and the HTTP status says the same thing for anything that isn't that client. A server
-/// the session doesn't hold is an invalid request (`-32602`); anything else is sloppod's own failure (`-32603`).
+/// the session doesn't hold is an invalid request (`-32602`); one that can't be reached or isn't available is
+/// sloppod's own failure (`-32603`).
 fn refusal(status: StatusCode, message: String) -> Value {
-    let code = if status == StatusCode::BAD_GATEWAY {
+    let code = if status.is_server_error() {
         -32603
     } else {
         -32602
@@ -244,11 +388,11 @@ async fn forward(
             format!("sloppod: this session is {why}, so it reaches no servers\n"),
         );
     }
-    let upstream =
-        match upstream(&state.db, &session.owner, &session.context().grants, name).await? {
-            Ok(upstream) => upstream,
-            Err((status, message)) => return refuse(status, message),
-        };
+    let grants = session.context().grants;
+    let upstream = match upstream(&state.db, &state.sources, &session.owner, &grants, name).await? {
+        Ok(upstream) => upstream,
+        Err((status, message)) => return refuse(status, message),
+    };
 
     let (parts, body) = request.into_parts();
     let below = parts
@@ -289,9 +433,11 @@ pub struct Upstream {
 
 /// Which server a session with `grants` reaches as `name`, or why it reaches none, as a status and a message for the
 /// agent: a built-in that's an MCP server from its URL with no credential, or the owner's definition of that name if
-/// it's the one granted.
+/// it's the one granted, at its source's current URL if it follows one. The address checks (#349) are the forwarding's,
+/// on whichever URL this gives.
 pub async fn upstream(
     db: &PgPool,
+    sources: &Sources,
     owner: &str,
     grants: &[Grant],
     name: &str,
@@ -328,10 +474,63 @@ pub async fn upstream(
             ),
         )));
     }
+    let mcp_url = match &definition.source {
+        None => definition.mcp_url,
+        Some(Jsonb(source)) => match follow(sources, source).await {
+            Ok(url) => url,
+            Err(why) => {
+                return Ok(Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("sloppod: the {name} server {why}; tell the user\n"),
+                )));
+            }
+        },
+    };
     Ok(Ok(Upstream {
-        mcp_url: definition.mcp_url,
+        mcp_url,
         credential_id: definition.credential_id,
     }))
+}
+
+/// Where a sourced definition's server is now, or why it can't be reached there.
+async fn follow(sources: &Sources, source: &DefinitionSource) -> Result<String, String> {
+    reachable_at(source, sources.resolve(&source.reference).await)
+}
+
+/// Whether a source's word on a sourced definition's object lets it be served, and where: shared by the proxy and
+/// the API, so they agree.
+fn reachable_at(source: &DefinitionSource, state: Option<ServerState>) -> Result<String, String> {
+    let object = format!("{} {}", source.kind, source.object);
+    let Some(state) = state else {
+        return Err(format!("is unavailable: its {object} is gone"));
+    };
+    if !state.available || state.url.is_empty() {
+        return Err(format!("is unavailable: its {object} isn't ready"));
+    }
+    if let Some(why) = invalid_url(&state.url) {
+        return Err(format!(
+            "is unavailable: its {object} gives a URL that won't do ({why})"
+        ));
+    }
+    Ok(state.url)
+}
+
+/// The owner's definitions as the API shows them: a sourced one at its object's current URL, and whether it's
+/// available there.
+pub async fn shown(sources: &Sources, mut definitions: Vec<Definition>) -> Vec<Definition> {
+    for definition in &mut definitions {
+        let Some(Jsonb(source)) = &definition.source else {
+            continue;
+        };
+        let state = sources.resolve(&source.reference).await;
+        if let Some(state) = &state
+            && !state.url.is_empty()
+        {
+            definition.mcp_url = state.url.clone();
+        }
+        definition.available = Some(reachable_at(source, state).is_ok());
+    }
+    definitions
 }
 
 /// Where a request goes: the server's own URL for the bare path, and paths below it for the rest (a separate SSE
@@ -427,6 +626,15 @@ mod tests {
                 .as_i64(),
             Some(-32603)
         );
+        // Nor is one whose source says it isn't available.
+        assert_eq!(
+            refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sloppod: the fetch server is unavailable\n".into()
+            )["error"]["code"]
+                .as_i64(),
+            Some(-32603)
+        );
     }
 
     fn new(name: &str, url: &str) -> NewDefinition {
@@ -506,6 +714,8 @@ mod tests {
             mcp_url: "http://vl:8080/mcp".into(),
             credential_id: None,
             created_at: Utc::now(),
+            source: None,
+            available: None,
         };
         let grants = vec![
             Grant::new(sloppod_contracts::capability::DOCS, json!({})),

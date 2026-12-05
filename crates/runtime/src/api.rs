@@ -64,7 +64,11 @@ pub fn routes() -> Router<AppState> {
             "/capabilities",
             get(list_definitions).post(create_definition),
         )
-        .route("/capabilities/{id}", delete(delete_definition))
+        .route("/capabilities/offered", get(list_offered).post(add_offered))
+        .route(
+            "/capabilities/{id}",
+            delete(delete_definition).patch(update_definition),
+        )
         .route("/credentials/{id}/default", post(default_credential))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
@@ -1262,7 +1266,10 @@ async fn list_definitions(
     State(state): State<AppState>,
     User(user): User,
 ) -> ApiResult<impl IntoResponse> {
-    Ok(Json(crate::definitions::list(&state.db, &user).await?))
+    let definitions = crate::definitions::list(&state.db, &user).await?;
+    Ok(Json(
+        crate::definitions::shown(&state.sources, definitions).await,
+    ))
 }
 
 async fn create_definition(
@@ -1292,6 +1299,94 @@ async fn create_definition(
             )
         })?;
     Ok((StatusCode::CREATED, Json(definition)))
+}
+
+/// The MCP servers the definition sources offer (#405), the same for every user.
+async fn list_offered(
+    State(state): State<AppState>,
+    User(_): User,
+) -> ApiResult<impl IntoResponse> {
+    let offered: Vec<_> = state
+        .sources
+        .offered()
+        .await
+        .into_iter()
+        .map(crate::sources::shown)
+        .collect();
+    Ok(Json(offered))
+}
+
+/// Adds an offered server as the caller's own definition, following its source.
+async fn add_offered(
+    State(state): State<AppState>,
+    User(user): User,
+    Json(add): Json<sloppod_protocol::api::AddOfferedServer>,
+) -> ApiResult<impl IntoResponse> {
+    let credential = match add.credential_id {
+        None => None,
+        Some(id) => {
+            let row = state
+                .credentials
+                .owned(&user, crate::credentials::TOKEN, &id.to_string())
+                .await?
+                .ok_or_else(|| bad_request("credential_id isn't one of your token credentials"))?;
+            Some(row.config("header").map(str::to_owned))
+        }
+    };
+    use crate::definitions::Added;
+    match crate::definitions::add_offered(
+        &state.db,
+        &state.sources,
+        &user,
+        &add,
+        credential.as_ref().map(Option::as_deref),
+    )
+    .await?
+    {
+        Added::Done(definition) => Ok((StatusCode::CREATED, Json(definition))),
+        Added::NotOffered => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no source offers {}", add.reference),
+        )),
+        Added::Taken => Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("you have a capability called {} already", add.name),
+        )),
+        Added::Invalid(why) => Err(bad_request(why)),
+    }
+}
+
+async fn update_definition(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(update): Json<sloppod_protocol::api::DefinitionUpdate>,
+) -> ApiResult<impl IntoResponse> {
+    if let Some(url) = &update.mcp_url
+        && let Some(why) = state.reach.refuses(url).await
+    {
+        return Err(bad_request(why));
+    }
+    if let Some(Some(credential)) = update.credential_id
+        && state.credentials.token(&user, credential).await?.is_none()
+    {
+        return Err(bad_request(
+            "credential_id isn't one of your token credentials",
+        ));
+    }
+    use crate::definitions::Updated;
+    match crate::definitions::update(&state.db, &user, id, &update).await? {
+        Updated::Done(definition) => {
+            let shown = crate::definitions::shown(&state.sources, vec![definition]).await;
+            Ok(Json(shown.into_iter().next()))
+        }
+        Updated::Missing => Err(not_found()),
+        Updated::Sourced => Err(ApiError(
+            StatusCode::CONFLICT,
+            "its URL is its source's: it's served wherever that says".into(),
+        )),
+        Updated::Invalid(why) => Err(bad_request(why)),
+    }
 }
 
 async fn delete_definition(

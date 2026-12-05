@@ -2100,7 +2100,7 @@ async fn only_a_session_s_grants_reach_its_servers(db: PgPool) {
     let upstream = |grants: Vec<Grant>, name: &'static str| {
         let db = db.clone();
         async move {
-            definitions::upstream(&db, "dev", &grants, name)
+            definitions::upstream(&db, &Default::default(), "dev", &grants, name)
                 .await
                 .unwrap()
                 .map_err(|(status, _)| status)
@@ -2166,6 +2166,282 @@ async fn only_a_session_s_grants_reach_its_servers(db: PgPool) {
         upstream(grants.clone(), "victorialogs").await,
         Err(StatusCode::FORBIDDEN)
     );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
+    use crate::definitions::{self, Added, Updated};
+    use crate::sources::{Fake, Sources};
+    use sloppod_protocol::api::{AddOfferedServer, DefinitionUpdate};
+
+    let fake = Arc::new(Fake::default());
+    fake.set("fetch", Some("http://fetch.tools.svc:8080/mcp"), true, &[]);
+    fake.set(
+        "search",
+        Some("https://search.example/mcp"),
+        true,
+        &["X-API-Key"],
+    );
+    let mut sources = Sources::default();
+    sources.register(fake.clone());
+
+    // Every source's servers are offered, and found by reference.
+    let mut offered: Vec<_> = sources
+        .offered()
+        .await
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    offered.sort();
+    assert_eq!(offered, ["fetch", "search"]);
+    assert!(sources.find("fake/fetch").await.is_some());
+    assert!(sources.find("fake/nothing").await.is_none());
+
+    let add = |reference: &str, name: &str| AddOfferedServer {
+        reference: reference.into(),
+        name: name.into(),
+        description: "Fetches web pages".into(),
+        credential_id: None,
+    };
+    let added = |result: Added| match result {
+        Added::Done(definition) => definition,
+        other => panic!("{other:?}"),
+    };
+    let fetch = added(
+        definitions::add_offered(&db, &sources, "dev", &add("fake/fetch", "fetch"), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fetch.mcp_url, "http://fetch.tools.svc:8080/mcp");
+    let source = &fetch.source.as_ref().expect("it records its source").0;
+    assert_eq!(
+        (
+            source.reference.as_str(),
+            source.kind.as_str(),
+            source.object.as_str()
+        ),
+        ("fake/fetch", "MCPServer", "tools/fetch")
+    );
+    assert!(matches!(
+        definitions::add_offered(&db, &sources, "dev", &add("fake/fetch", "fetch"), None)
+            .await
+            .unwrap(),
+        Added::Taken
+    ));
+    assert!(matches!(
+        definitions::add_offered(&db, &sources, "dev", &add("fake/gone", "gone"), None)
+            .await
+            .unwrap(),
+        Added::NotOffered
+    ));
+    assert!(matches!(
+        definitions::add_offered(&db, &sources, "dev", &add("fake/fetch", "Fetch!"), None)
+            .await
+            .unwrap(),
+        Added::Invalid(_)
+    ));
+
+    // A server that takes a header from a Secret needs a token credential naming it.
+    for credential in [None, Some(None), Some(Some("x-other"))] {
+        assert!(
+            matches!(
+                definitions::add_offered(
+                    &db,
+                    &sources,
+                    "dev",
+                    &add("fake/search", "search"),
+                    credential
+                )
+                .await
+                .unwrap(),
+                Added::Invalid(_)
+            ),
+            "{credential:?}"
+        );
+    }
+    added(
+        definitions::add_offered(
+            &db,
+            &sources,
+            "dev",
+            &add("fake/search", "search"),
+            Some(Some("x-api-key")),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Listed, it shows where its object is now and whether it's available; a typed one shows neither.
+    let typed = definitions::create(
+        &db,
+        "dev",
+        &definitions::NewDefinition {
+            name: "logs".into(),
+            description: "Production logs".into(),
+            mcp_url: "http://vl:8080/mcp".into(),
+            credential_id: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fake.set(
+        "fetch",
+        Some("http://fetch-2.tools.svc:8080/mcp"),
+        true,
+        &[],
+    );
+    let listed = definitions::shown(&sources, definitions::list(&db, "dev").await.unwrap()).await;
+    let by_name = |name: &str| listed.iter().find(|d| d.name == name).unwrap().clone();
+    assert_eq!(
+        by_name("fetch").mcp_url,
+        "http://fetch-2.tools.svc:8080/mcp"
+    );
+    assert_eq!(by_name("fetch").available, Some(true));
+    assert_eq!(by_name("logs").available, None);
+    // Unavailable as the proxy judges it: with a URL it won't serve, or gone.
+    fake.set("fetch", Some("ftp://fetch"), true, &[]);
+    let listed = definitions::shown(&sources, definitions::list(&db, "dev").await.unwrap()).await;
+    let fetch_now = listed.iter().find(|d| d.name == "fetch").unwrap();
+    assert_eq!(fetch_now.available, Some(false));
+    fake.remove("fetch");
+    let listed = definitions::shown(&sources, definitions::list(&db, "dev").await.unwrap()).await;
+    let fetch_now = listed.iter().find(|d| d.name == "fetch").unwrap();
+    assert_eq!(fetch_now.available, Some(false));
+
+    // Its URL isn't the owner's to edit; its description and credential are, as is a typed one's URL.
+    let url = DefinitionUpdate {
+        mcp_url: Some("http://elsewhere:8080/mcp".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        definitions::update(&db, "dev", fetch.id, &url)
+            .await
+            .unwrap(),
+        Updated::Sourced
+    ));
+    let described = DefinitionUpdate {
+        description: Some("Fetches pages".into()),
+        ..Default::default()
+    };
+    match definitions::update(&db, "dev", fetch.id, &described)
+        .await
+        .unwrap()
+    {
+        Updated::Done(definition) => {
+            assert_eq!(definition.description, "Fetches pages");
+            assert_eq!(definition.mcp_url, "http://fetch.tools.svc:8080/mcp");
+        }
+        other => panic!("{other:?}"),
+    }
+    match definitions::update(&db, "dev", typed.id, &url)
+        .await
+        .unwrap()
+    {
+        Updated::Done(definition) => assert_eq!(definition.mcp_url, "http://elsewhere:8080/mcp"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        definitions::update(&db, "other", typed.id, &described)
+            .await
+            .unwrap(),
+        Updated::Missing
+    ));
+    let bad = DefinitionUpdate {
+        mcp_url: Some("ftp://x".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        definitions::update(&db, "dev", typed.id, &bad)
+            .await
+            .unwrap(),
+        Updated::Invalid(_)
+    ));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sourced_server_is_reached_where_its_source_says_while_it_s_available(db: PgPool) {
+    use crate::definitions::{self, Added, Upstream};
+    use crate::sources::{Fake, Sources};
+    use axum::http::StatusCode;
+    use sloppod_protocol::api::AddOfferedServer;
+
+    let fake = Arc::new(Fake::default());
+    fake.set("fetch", Some("http://fetch.tools.svc:8080/mcp"), true, &[]);
+    let mut sources = Sources::default();
+    sources.register(fake.clone());
+    let Added::Done(defined) = definitions::add_offered(
+        &db,
+        &sources,
+        "dev",
+        &AddOfferedServer {
+            reference: "fake/fetch".into(),
+            name: "fetch".into(),
+            description: "Fetches web pages".into(),
+            credential_id: None,
+        },
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("added");
+    };
+    let grants = vec![definitions::grant(&defined)];
+    let upstream = async || {
+        definitions::upstream(&db, &sources, "dev", &grants, "fetch")
+            .await
+            .unwrap()
+    };
+
+    assert_eq!(
+        upstream().await,
+        Ok(Upstream {
+            mcp_url: "http://fetch.tools.svc:8080/mcp".into(),
+            credential_id: None
+        })
+    );
+    // Moved, it's reached where it is now, looked up for each request.
+    fake.set(
+        "fetch",
+        Some("http://fetch-2.tools.svc:8080/mcp"),
+        true,
+        &[],
+    );
+    assert_eq!(
+        upstream().await.map(|u| u.mcp_url),
+        Ok("http://fetch-2.tools.svc:8080/mcp".into())
+    );
+    // Not ready, with no address yet, or with one that won't do: unavailable, and the message says why.
+    for (url, available, why) in [
+        (
+            Some("http://fetch-2.tools.svc:8080/mcp"),
+            false,
+            "isn't ready",
+        ),
+        (None, true, "isn't ready"),
+        (Some("ftp://fetch"), true, "won't do"),
+    ] {
+        fake.set("fetch", url, available, &[]);
+        let Err((status, message)) = upstream().await else {
+            panic!("{url:?} {available}");
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            message.contains("unavailable") && message.contains(why),
+            "{message}"
+        );
+        assert!(message.contains("MCPServer tools/fetch"), "{message}");
+    }
+    // Gone from its source: unavailable too.
+    fake.remove("fetch");
+    let Err((status, message)) = upstream().await else {
+        panic!("gone");
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(message.contains("is gone"), "{message}");
+    // And back, it's reached again.
+    fake.set("fetch", Some("http://fetch.tools.svc:8080/mcp"), true, &[]);
+    assert!(upstream().await.is_ok());
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
