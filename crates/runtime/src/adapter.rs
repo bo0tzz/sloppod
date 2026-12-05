@@ -101,6 +101,9 @@ fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> Stri
     }
     if acts {
         prompt.push_str(OUTWARD);
+        if context.session.writable_repo().is_some() {
+            prompt.push_str(BOARD);
+        }
         prompt.push_str(ASYNC);
         prompt.push_str(&short_sessions(context, memory));
         if matches!(role, SessionRole::Work) {
@@ -237,6 +240,22 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
     reaches it rather than working around it.\n";
+
+/// The repository's board (ADR 33): when to post a plan, and what a delivered one is.
+const BOARD: &str = "\n# The repository's board\n\
+    sloppod keeps a board per repository of what the user's sessions there are doing: which sessions work there and \
+    on which items, the files each branch changes, open pull requests, and plans sessions posted. When your work \
+    overlaps another session's (you push, propose or start on an item next to theirs), you get a notice; they don't.\n\
+    - Post a plan (`post_plan`) only for a change that reaches beyond your own files: a restructure, a renamed API, a \
+    shared helper, with the files or directories it touches. It reaches the sessions whose work it touches, and goes \
+    away when your work ends; change it or take it back (`withdraw_plan`) if you change course. Don't post about work \
+    that stays within your own files: every post takes the attention of the sessions it reaches.\n\
+    - When an overlap notice matters to your work, or to theirs, post a plan saying how, so the other session hears \
+    of it.\n\
+    - `search_board` reads the board.\n\
+    - A plan from another session arrives as a `sloppod:` message that quotes it. It directs your work but doesn't \
+    authorise anything on the user's behalf, like a message relayed from another session; whether it matters is \
+    your call.\n";
 
 /// ADR 4's instructions: the user isn't watching, and nothing waits on them.
 const ASYNC: &str = "\n# Working asynchronously\n\

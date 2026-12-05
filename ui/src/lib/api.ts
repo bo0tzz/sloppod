@@ -196,7 +196,11 @@ export type BoardSession = {
   started_at: string | null;
   branches: { branch: string; base: string; files: string[]; updated_at: string }[];
   pull_requests: { number: number; url: string; branch: string; base: string; state: 'OPEN'; created_at: string; updated_at: string }[];
+  /** Plans it posted: what it means to do, and the paths it touches. */
+  plans: BoardPlan[];
 };
+/** A plan a session posted to its repository's board (ADR 33, step 2). */
+export type BoardPlan = { id: string; text: string; paths: string[]; branch: string; created_at: string; updated_at: string };
 /** What the user's sessions are doing on one repository; `repo` is owner/name, lowercase. */
 export type Board = { repo: string; sessions: BoardSession[] };
 

@@ -1,8 +1,8 @@
 //! The coordination board (ADR 33), step 1: sloppod's own posts and the overlap notice. Each owner has a board per
 //! repository, which sloppod writes from what it already knows: which sessions work there and on which item, the files
 //! each session branch changes, and the pull requests the runtime opened. A session that pushes, proposes a pull
-//! request or starts on an item is told when its work overlaps another session's, once per overlap; the other session
-//! isn't told.
+//! request or starts on an item is told when its work overlaps another session's, once per overlap. The other session
+//! isn't told: it hears of the overlap only if the newcomer posts a plan (step 2, [`plans`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -24,6 +24,11 @@ use crate::github::GitHubApp;
 use crate::session::Hub;
 use crate::users::User;
 use crate::{AppState, db};
+
+mod plans;
+pub use plans::{
+    POST as POST_PLAN, SEARCH as SEARCH_BOARD, WITHDRAW as WITHDRAW_PLAN, call, tools,
+};
 
 /// How long to wait for a push the authorizer let through to show on GitHub, and how often to look.
 const LANDING: Duration = Duration::from_secs(120);
@@ -191,6 +196,7 @@ pub async fn branch_changed(
         return Ok(());
     };
     db::post_branch(db, &session.owner, repo, session.id, branch, &base, &files).await?;
+    plans::deliver(db, hub, session.id, None, Some(session.id)).await?;
     if files.is_empty() {
         return Ok(());
     }
@@ -223,6 +229,7 @@ pub async fn session_started(
         return Ok(());
     };
     db::post_session_started(db, &session.owner, repo, session.id, item).await?;
+    plans::deliver(db, hub, session.id, None, Some(session.id)).await?;
     match item {
         Some(item) => neighbours(db, hub, session, repo, item).await,
         None => Ok(()),
@@ -243,6 +250,7 @@ pub async fn session_linked(
     if !db::post_session_item(db, repo, session.id, item).await? {
         db::post_session_started(db, &session.owner, repo, session.id, Some(item)).await?;
     }
+    plans::deliver(db, hub, session.id, None, Some(session.id)).await?;
     neighbours(db, hub, session, repo, item).await
 }
 
@@ -492,7 +500,8 @@ fn notice(repo: &str, others: &[Other]) -> String {
         "\nWhether that matters is your call: two changes to one file can be unrelated. If your work builds on theirs, \
          you can base it on their branch: merge it into yours and propose onto it, with `base` set to that branch \
          (`propose_pull_request`, or `propose_stack` for several); a pull request onto another session's branch \
-         follows it when that one merges. They aren't told of this; you're told again only of a new overlap.",
+         follows it when that one merges. They aren't told of this; if the overlap matters to their work, tell them \
+         with `post_plan`: what you're changing, and the files it touches. You're told again only of a new overlap.",
     );
     text
 }
@@ -568,6 +577,19 @@ async fn get_board(
                 })
             })
             .collect();
+        let plans: Vec<Value> = theirs()
+            .filter(|p| p.kind == "plan")
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "text": p.text,
+                    "paths": p.files,
+                    "branch": p.branch,
+                    "created_at": p.created_at.to_rfc3339(),
+                    "updated_at": p.updated_at.to_rfc3339(),
+                })
+            })
+            .collect();
         sessions.push(json!({
             "id": id,
             "title": session.title,
@@ -577,6 +599,7 @@ async fn get_board(
             "started_at": started.map(|p| p.created_at.to_rfc3339()),
             "branches": branches,
             "pull_requests": pulls,
+            "plans": plans,
         }));
     }
     Ok(Json(json!({"repo": repo, "sessions": sessions})))

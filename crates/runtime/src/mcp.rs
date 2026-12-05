@@ -742,6 +742,7 @@ fn listed(
         context,
         &crate::capabilities::Part::History,
     )));
+    tools.extend(crate::board::tools(context));
     tools.extend(work::agent::tools(context));
     tools
 }
@@ -971,6 +972,9 @@ async fn call(
                 tracing::warn!(%session, error = ?e, "posting a session's item on the board");
             }
             result
+        }
+        crate::board::POST_PLAN | crate::board::WITHDRAW_PLAN | crate::board::SEARCH_BOARD => {
+            crate::board::call(&state.db, &state.hub, &row, name, &arguments).await
         }
         _ => propose(state, session, agent, name, arguments).await,
     };

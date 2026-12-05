@@ -3275,7 +3275,7 @@ pub struct BoardPost {
     pub id: Uuid,
     pub owner: String,
     pub repo: String,
-    /// `session`, `branch` or `pull_request`.
+    /// `session`, `branch`, `pull_request` or `plan`.
     pub kind: String,
     pub session_id: Uuid,
     /// A session post's work item: the one its session is linked to now, read from the work graph, so an item handed
@@ -3286,7 +3286,10 @@ pub struct BoardPost {
     pub pull_number: Option<i64>,
     /// `OPEN`, `MERGED` or `CLOSED`, as the pull request watcher last saw it.
     pub pull_state: Option<String>,
+    /// A branch's files, or the files and directories a plan touches.
     pub files: Vec<String>,
+    /// What a plan says its session means to do.
+    pub text: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
@@ -3295,7 +3298,7 @@ pub struct BoardPost {
 const BOARD_COLUMNS: &str = "p.id, p.owner, p.repo, p.kind, p.session_id, \
      case when p.kind = 'session' then (select l.item_id from work_links l where l.kind = 'session' \
        and l.status = 'open' and l.target = p.session_id::text order by l.created_at desc limit 1) end as item_id, p.branch, p.base, p.pull_number, \
-     p.pull_state, p.files, p.created_at, p.updated_at, p.ended_at";
+     p.pull_state, p.files, p.text, p.created_at, p.updated_at, p.ended_at";
 
 /// Whether post `p` is still on the board: its work hasn't ended, nor has its session (stopped, deleted, settled or
 /// archived). A parked session's posts stay.
@@ -3410,7 +3413,7 @@ pub struct PullSeen<'a> {
 }
 
 /// Posts a pull request, and answers its post as it was before, if it had one. One that merged or closed ends, and
-/// so does its head branch's post.
+/// so do its head branch's post and the plans posted for that branch.
 pub async fn post_pull(db: &PgPool, pull: &PullSeen<'_>) -> sqlx::Result<Option<BoardPost>> {
     let mut tx = db.begin().await?;
     let before: Option<BoardPost> = sqlx::query_as(AssertSqlSafe(format!(
@@ -3443,7 +3446,7 @@ pub async fn post_pull(db: &PgPool, pull: &PullSeen<'_>) -> sqlx::Result<Option<
     if !open {
         sqlx::query(
             "update board_posts set ended_at = now(), updated_at = now() \
-             where kind = 'branch' and repo = lower($1) and branch = $2 and ended_at is null",
+             where kind in ('branch', 'plan') and repo = lower($1) and branch = $2 and ended_at is null",
         )
         .bind(pull.repo)
         .bind(pull.branch)
@@ -3480,6 +3483,16 @@ pub async fn board_posts(db: &PgPool, owner: &str, repo: &str) -> sqlx::Result<V
     .bind(owner)
     .bind(repo)
     .fetch_all(db)
+    .await
+}
+
+/// A post on a board by its id, while it's still on it.
+pub async fn board_post(db: &PgPool, id: Uuid) -> sqlx::Result<Option<BoardPost>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {BOARD_COLUMNS} from board_posts p where p.id = $1 and {BOARD_LIVE}"
+    )))
+    .bind(id)
+    .fetch_optional(db)
     .await
 }
 
@@ -3634,4 +3647,169 @@ pub async fn branch_post_base(
     .fetch_optional(db)
     .await
     .map(Option::flatten)
+}
+
+/// Posts a plan of `session`'s to the owner's board of `repo`: what it means to do and the files or directories it
+/// touches, tied to `branch`, whose pull request ends it.
+pub async fn post_plan(
+    db: &PgPool,
+    owner: &str,
+    repo: &str,
+    session: Uuid,
+    branch: &str,
+    text: &str,
+    files: &[String],
+) -> sqlx::Result<BoardPost> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with p as (insert into board_posts (id, owner, repo, kind, session_id, branch, text, files) \
+           values ($1, $2, lower($3), 'plan', $4, $5, $6, $7) returning *) select {BOARD_COLUMNS} from p"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(repo)
+    .bind(session)
+    .bind(branch)
+    .bind(text)
+    .bind(files)
+    .fetch_one(db)
+    .await
+}
+
+/// Changes a plan `session` posted that's still on the board: what it says, the files it touches, or both. `None`
+/// when it has none such.
+pub async fn edit_plan(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+    text: Option<&str>,
+    files: Option<&[String]>,
+) -> sqlx::Result<Option<BoardPost>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with p as (update board_posts p set text = coalesce($3, p.text), files = coalesce($4, p.files), \
+           updated_at = now() where p.id = $1 and p.session_id = $2 and p.kind = 'plan' and {BOARD_LIVE} \
+           returning *) select {BOARD_COLUMNS} from p"
+    )))
+    .bind(id)
+    .bind(session)
+    .bind(text)
+    .bind(files)
+    .fetch_optional(db)
+    .await
+}
+
+/// Takes a plan `session` posted off the board; answers it as it was, or `None` when it has none such on it.
+pub async fn withdraw_plan(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<BoardPost>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with p as (update board_posts p set ended_at = now(), updated_at = now() \
+           where p.id = $1 and p.session_id = $2 and p.kind = 'plan' and {BOARD_LIVE} returning *) \
+         select {BOARD_COLUMNS} from p"
+    )))
+    .bind(id)
+    .bind(session)
+    .fetch_optional(db)
+    .await
+}
+
+/// A plan on the board that reaches a session (ADR 33): it touches files the session's branches change, or it comes
+/// from a session on an item next to the session's.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct PlanReach {
+    pub post_id: Uuid,
+    pub session_id: Uuid,
+    /// The files the session's branches change that the plan touches, by name.
+    pub files: Vec<String>,
+    /// The session's item, when the plan's session is on one next to it: its id and graph.
+    pub item_id: Option<Uuid>,
+    pub graph_id: Option<Uuid>,
+    /// The plan's session's item then, and its title.
+    pub their_item_id: Option<Uuid>,
+    pub their_item_title: Option<String>,
+}
+
+/// The sessions plans on the board reach that weren't told of them as they are now: those of one plan (`plan`) or
+/// those reaching one session (`session`). `anchor` is the plan's session or that session: sessions in one tree (ADR
+/// 27) don't reach each other. A plan touches a file when it names it or a directory it's under.
+pub async fn plan_reach(
+    db: &PgPool,
+    anchor: Uuid,
+    plan: Option<Uuid>,
+    session: Option<Uuid>,
+) -> sqlx::Result<Vec<PlanReach>> {
+    let link = |alias: &str, session: &str| {
+        format!(
+            "{alias}.kind = 'session' and {alias}.status = 'open' and {alias}.target = {session}::text"
+        )
+    };
+    let live = |alias: &str| BOARD_LIVE.replace("p.", &format!("{alias}."));
+    sqlx::query_as(AssertSqlSafe(format!(
+        "{tree} select * from (select p.id as post_id, t.session_id, \
+           array(select distinct f from board_posts b, unnest(b.files) f where b.kind = 'branch' \
+             and b.session_id = t.session_id and b.repo = p.repo and {live_b} \
+             and exists (select 1 from unnest(p.files) d where f = d or starts_with(f, rtrim(d, '/') || '/')) \
+             order by 1) as files, \
+           n.item_id, n.graph_id, n.their_item_id, n.their_item_title \
+         from board_posts p \
+         join (select distinct q.owner, q.repo, q.session_id from board_posts q where {live_q}) t \
+           on t.owner = p.owner and t.repo = p.repo and t.session_id <> p.session_id \
+         left join lateral (select mine.id as item_id, mine.graph_id, theirs.id as their_item_id, \
+             theirs.title as their_item_title \
+           from work_links lt join work_items mine on mine.id = lt.item_id \
+           join work_links lp on {link_p} join work_items theirs on theirs.id = lp.item_id \
+           where {link_t} and theirs.graph_id = mine.graph_id and theirs.id <> mine.id \
+             and (theirs.parent_id = mine.parent_id \
+               or exists (select 1 from work_edges e where (e.blocker_id = theirs.id and e.blocked_id = mine.id) \
+                 or (e.blocker_id = mine.id and e.blocked_id = theirs.id))) \
+           order by lt.created_at desc, lp.created_at desc limit 1) n on true \
+         left join board_deliveries d on d.post_id = p.id and d.session_id = t.session_id \
+         where p.kind = 'plan' and {BOARD_LIVE} and ($2::uuid is null or p.id = $2) \
+           and ($3::uuid is null or t.session_id = $3) and t.session_id not in (select id from tree) \
+           and (d.version is null or d.version < p.updated_at)) r \
+         where cardinality(r.files) > 0 or r.item_id is not null \
+         order by r.post_id, r.session_id",
+        tree = session_tree("$1"),
+        live_b = live("b"),
+        live_q = live("q"),
+        link_p = link("lp", "p.session_id"),
+        link_t = link("lt", "t.session_id"),
+    )))
+    .bind(anchor)
+    .bind(plan)
+    .bind(session)
+    .fetch_all(db)
+    .await
+}
+
+/// Records that `session` was told of plan `post` as it was at `version`.
+pub async fn plan_delivered(
+    db: &PgPool,
+    post: Uuid,
+    session: Uuid,
+    version: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into board_deliveries (post_id, session_id, version) values ($1, $2, $3) \
+         on conflict (post_id, session_id) do update set version = excluded.version",
+    )
+    .bind(post)
+    .bind(session)
+    .bind(version)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The sessions told of plan `post` that are still running or parked, to hear that it was withdrawn.
+pub async fn plan_told(db: &PgPool, post: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "select d.session_id from board_deliveries d join sessions s on s.id = d.session_id \
+         where d.post_id = $1 and s.phase <> 'stopped' and s.deleted_at is null and s.settled_at is null \
+           and s.archived_at is null order by d.session_id",
+    )
+    .bind(post)
+    .fetch_all(db)
+    .await
 }
