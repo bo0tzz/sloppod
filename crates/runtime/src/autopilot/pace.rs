@@ -257,6 +257,10 @@ pub struct Pace {
     pub last_window: bool,
     /// Why it starts nothing now, when it doesn't.
     pub waiting: Option<String>,
+    /// Whether the run is done: in its last window, with no session holding a slot and too little left of the window
+    /// to see one through. Left going, it would start one anyway once its rate, with nothing in a turn, goes unmeasured.
+    #[serde(skip)]
+    pub spent: bool,
 }
 
 /// Whether a run may add a session now, with `taken` of its `slots` taken and the last one added at `last_added`,
@@ -276,6 +280,12 @@ pub fn decide(
         ((left / hours / rate).round() as i64).clamp(0, slots)
     });
     let last_window = ends_at <= window_end;
+    let short = match (last_window, measure.rate, measure.turn_time) {
+        (true, Some(rate), Some(turn)) => {
+            left < (taken + 1) as f64 * rate * turn.num_seconds() as f64 / 3600.0
+        }
+        _ => false,
+    };
     let waiting = if taken >= slots {
         Some("every slot is taken".to_owned())
     } else if measure.limited {
@@ -296,9 +306,7 @@ pub fn decide(
         && taken >= target
     {
         Some(format!("the window has room for {target} sessions"))
-    } else if let (true, Some(rate), Some(turn)) = (last_window, measure.rate, measure.turn_time)
-        && left < (taken + 1) as f64 * rate * turn.num_seconds() as f64 / 3600.0
-    {
+    } else if short {
         Some("what's left of its last window wouldn't see another session through".to_owned())
     } else {
         None
@@ -309,6 +317,7 @@ pub fn decide(
         target,
         last_window,
         waiting,
+        spent: short && taken == 0,
     }
 }
 
@@ -740,6 +749,15 @@ pub(crate) mod tests {
             decide(&slow, 20, 12, Some(at(-60)), at(LATER)).waiting,
             None
         );
+        // With sessions holding slots it waits for them; with none, it's done.
+        assert!(!decide(&slow, 20, 12, Some(at(-60)), at(10)).spent);
+        let nearly_used = Measure {
+            used: 0.97,
+            ..slow.clone()
+        };
+        let spent = decide(&nearly_used, 20, 0, Some(at(-60)), at(10));
+        assert!(spent.waiting.is_some() && spent.spent);
+        assert!(!decide(&nearly_used, 20, 0, Some(at(-60)), at(LATER)).spent);
         // No finished session to go by yet: it goes by the target alone.
         let unknown = Measure {
             turn_time: None,

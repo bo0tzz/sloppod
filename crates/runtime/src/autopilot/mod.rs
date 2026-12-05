@@ -110,7 +110,7 @@ pub struct Run {
     /// The time picked; for a run aimed at an item, [`LONGEST`] from its start.
     pub ends_at: DateTime<Utc>,
     pub stopped_at: Option<DateTime<Utc>>,
-    /// `ended` at its time, `stopped` by the owner, or for an aimed run, `done` once its target is done and `dropped`
+    /// `ended` at its time, `spent` once its last window has nothing to start, `stopped` by the owner, or for an aimed run, `done` once its target is done and `dropped`
     /// once it's dropped or gone.
     pub stop_reason: Option<String>,
     /// Whether its sessions were let go to finish when it stopped, rather than held.
@@ -1091,6 +1091,7 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
                     target: None,
                     last_window: false,
                     waiting: Some(why),
+                    spent: false,
                 },
             );
             return Ok(());
@@ -1117,7 +1118,13 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
                 run.ends_at,
             );
             let waiting = decided.waiting.is_some();
+            let spent = decided.spent;
             pace::record(run.id, decided);
+            if spent {
+                stop_locked(state, run, "spent", false).await?;
+                tracing::info!(run = %run.id, "an autopilot run ended early: its last window has nothing to start");
+                return Ok(());
+            }
             if waiting {
                 return Ok(());
             }
