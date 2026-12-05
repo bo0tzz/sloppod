@@ -37,6 +37,16 @@ export const phases: Record<Phase, { label: string; color: Color; description: s
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
+/** What waits on the user in a session, each kind counted in words, e.g. `["1 question", "2 proposals"]`. */
+export function waitingParts(waiting?: Waiting): string[] {
+  return [
+    waiting?.proposals ? plural(waiting.proposals, 'proposal', 'proposals') : '',
+    waiting?.questions ? plural(waiting.questions, 'question', 'questions') : '',
+    waiting?.permissions ? plural(waiting.permissions, 'permission request', 'permission requests') : '',
+    waiting?.highlights ? plural(waiting.highlights, 'highlight', 'highlights') : '',
+  ].filter(Boolean);
+}
+
 /**
  * How a session's phase shows. A session that's idle but has a proposal or a question open for the user is waiting on
  * them, not doing nothing (#368). An idle session whose agent still has commands running (a test run, a build) is
@@ -50,12 +60,7 @@ export function phaseShown(
 ): { label: string; color: Color; description: string } {
   const info = phases[phase] ?? { label: phase, color: 'secondary' as Color, description: '' };
   if (phase !== 'idle') return info;
-  const open = [
-    waiting?.proposals ? plural(waiting.proposals, 'proposal', 'proposals') : '',
-    waiting?.questions ? plural(waiting.questions, 'question', 'questions') : '',
-    waiting?.permissions ? plural(waiting.permissions, 'permission request', 'permission requests') : '',
-    waiting?.highlights ? plural(waiting.highlights, 'highlight', 'highlights') : '',
-  ].filter(Boolean);
+  const open = waitingParts(waiting);
   if (open.length > 0) {
     return { label: 'Waiting on you', color: 'warning', description: `Waiting for you: ${open.join(', ')}` };
   }
@@ -268,7 +273,7 @@ export function hasInput(rawInput: unknown): boolean {
 export const capabilityDescriptions: Record<string, string> = {
   github:
     "GitHub's API and git: reads of public repositories and the ones granted, pushes to the session's own branches. Other writes go through proposals.",
-  packages: 'Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise and others).',
+  packages: 'Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, public container and chart registries and others).',
   codex: "Codex's API on chatgpt.com, with your ChatGPT login.",
   subsessions: 'Start sub-sessions of its own, each with its own pod and at most this session\'s grants.',
   history: 'Search and read your other sessions\' histories, on the repositories this session holds. It can always read its own.',

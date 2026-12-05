@@ -4330,3 +4330,172 @@ async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
     hub.restore_queues().await.unwrap();
     assert_eq!(woken.recv().await, Some((h.id, WakeFor::News)));
 }
+
+fn agent_update(update: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": update}})
+}
+
+async fn doing(h: &Harness) -> Option<(sloppod_protocol::api::DoingKind, String)> {
+    let row = h.store.get_session(h.id).await.unwrap().unwrap();
+    h.hub
+        .session_api(&row)
+        .await
+        .doing
+        .map(|d| (d.kind, d.text))
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_agent_is_doing_is_told_to_the_owners_uis_a_second_at_most() {
+    use sloppod_protocol::api::DoingKind::{Message, Tool};
+    let mut h = Harness::ready().await;
+    let mut changed = h.hub.changed_sessions();
+    let turn = h.prompt("Build it");
+    let request = h.next().await;
+    while changed.try_recv().is_ok() {}
+
+    let say = |text: &str| {
+        agent_update(
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+        )
+    };
+    from_agent(&h.hub, h.id, &h.agent, say("Looking ")).await;
+    from_agent(&h.hub, h.id, &h.agent, say("around.")).await;
+    assert_eq!(doing(&h).await, Some((Message, "Looking around.".into())));
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        agent_update(json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Terminal", "status": "pending"})),
+    )
+    .await;
+    // The agent fills its call in; another call's update doesn't take its place.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        agent_update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "title": "cargo test"}),
+        ),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        agent_update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t0", "title": "older"}),
+        ),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Tool, "cargo test".into())));
+
+    // All of it is one push, a second on.
+    assert!(changed.try_recv().is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(changed.try_recv().unwrap(), h.id);
+    assert!(changed.try_recv().is_err());
+
+    // A message after the call starts afresh, and keeps only its start.
+    from_agent(&h.hub, h.id, &h.agent, say(&"word ".repeat(100))).await;
+    let (kind, text) = doing(&h).await.unwrap();
+    assert_eq!(kind, Message);
+    assert_eq!(
+        text.chars().count(),
+        199,
+        "200 characters, the trailing space trimmed"
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    // The user's next message ends it: the agent's reply to it is a message of its own.
+    let turn = h.prompt("Thanks");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, say("You're welcome.")).await;
+    assert_eq!(doing(&h).await, Some((Message, "You're welcome.".into())));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_new_message_after_a_thought_or_with_another_id_replaces_the_preview() {
+    use sloppod_protocol::api::DoingKind::Message;
+    let mut h = Harness::ready().await;
+    let turn = h.prompt("Think it over");
+    let request = h.next().await;
+    let chunk = |kind: &str, text: &str, id: Option<&str>| {
+        let mut update = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        if let Some(id) = id {
+            update["messageId"] = json!(id);
+        }
+        agent_update(update)
+    };
+
+    // A message long enough to fill the preview, a thought, then the final reply.
+    let long = "x".repeat(250);
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", &long, None),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_thought_chunk", "Hmm.", None),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "All done.", None),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "All done.".into())));
+
+    // Chunks of one message join; one with another id starts afresh.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "First ", Some("m1")),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "part.", Some("m1")),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "First part.".into())));
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "Second.", Some("m2")),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "Second.".into())));
+
+    // A full message with an id, then a reply without one: the reply is a message of its own.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", &long, Some("m3")),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "Last word.", None),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "Last word.".into())));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}

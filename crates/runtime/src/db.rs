@@ -242,6 +242,9 @@ impl SessionRow {
             }),
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
+            doing: None,
+            queued: 0,
+            work_item: None,
         }
     }
 
@@ -2602,6 +2605,26 @@ pub async fn open_highlights(db: &PgPool, session: Uuid) -> sqlx::Result<usize> 
     .fetch_one(db)
     .await?;
     Ok(count as usize)
+}
+
+/// The work item the session is for (ADR 30): one of its owner's that an open session link of it completes and that's
+/// open or active; the earliest linked, if there are several.
+pub async fn session_work_item(
+    db: &PgPool,
+    session: Uuid,
+    owner: &str,
+) -> sqlx::Result<Option<api::WorkItemRef>> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "select i.id, i.title from work_links l join work_items i on i.id = l.item_id \
+         join work_graphs g on g.id = i.graph_id \
+         where l.kind = 'session' and l.target = $1 and l.role = 'completes' and l.status = 'open' \
+         and i.state in ('open', 'active') and g.owner = $2 order by l.created_at limit 1",
+    )
+    .bind(session.to_string())
+    .bind(owner)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(id, title)| api::WorkItemRef { id, title }))
 }
 
 /// The user puts one of the session's open highlights off until `until` (#467); none if it isn't the session's, or is
