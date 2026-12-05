@@ -4,6 +4,7 @@ use sloppod_contracts::{Grant, SessionContext, SessionRole};
 use sloppod_protocol::api::{
     self, Phase, Proposal, ProposalStatus, ReviewPolicy, Session, SessionKind,
 };
+use sloppod_protocol::link::Checkout;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, FromRow, Row};
 use uuid::Uuid;
@@ -79,6 +80,8 @@ pub struct SessionRow {
     pub settled_at: Option<DateTime<Utc>>,
     /// Whether the user pinned it (ADR 25): it's never archived by itself, and the UI lists it first.
     pub pinned: bool,
+    /// Its checkouts as its supervisor last said (ADR 25), a list of [`Checkout`]; null when it hasn't.
+    checkouts: Option<Value>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
 }
@@ -122,6 +125,7 @@ impl SessionRow {
             workspace_copy_stage: None,
             settled_at: None,
             pinned: false,
+            checkouts: None,
             tags: Value::Array(Vec::new()),
         }
     }
@@ -222,9 +226,21 @@ impl SessionRow {
             history_unverified: self.history_unverified,
             settled_at: self.settled_at.map(|d| d.to_rfc3339()),
             pinned: self.pinned,
+            unpushed_work: self.unpushed_work(),
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
         }
+    }
+
+    /// Its checkouts that have work not pushed, as its supervisor last said; `None` when it hasn't said (ADR 25).
+    pub fn unpushed_work(&self) -> Option<Vec<Checkout>> {
+        let checkouts: Vec<Checkout> = serde_json::from_value(self.checkouts.clone()?).ok()?;
+        Some(
+            checkouts
+                .into_iter()
+                .filter(Checkout::has_unpushed_work)
+                .collect(),
+        )
     }
 
     pub fn phase(&self) -> Phase {
@@ -245,7 +261,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, pinned, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, pinned, checkouts, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -776,6 +792,53 @@ pub async fn set_custom_title(db: &PgPool, id: Uuid, title: &str) -> sqlx::Resul
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// Keeps the state of the session's checkouts its supervisor reported (ADR 25).
+pub async fn set_checkouts(db: &PgPool, id: Uuid, checkouts: &[Checkout]) -> sqlx::Result<()> {
+    sqlx::query("update sessions set checkouts = $2, checkouts_seen_at = now() where id = $1")
+        .bind(id)
+        .bind(serde_json::to_value(checkouts).unwrap_or_default())
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// Notes that the session's agent is being nudged to push the work of its checkouts in the state `nudged` stands for,
+/// unless it was nudged for that state already. Gives what it was nudged for before, to put back if the nudge isn't
+/// sent; `None` when it was nudged for this state already.
+pub async fn claim_checkouts_nudge(
+    db: &PgPool,
+    id: Uuid,
+    nudged: &str,
+) -> sqlx::Result<Option<Option<String>>> {
+    let before: Option<(Option<String>,)> = sqlx::query_as(
+        "update sessions s set checkouts_nudged = $2 from sessions o \
+         where s.id = $1 and o.id = $1 and s.checkouts_nudged is distinct from $2 \
+         returning o.checkouts_nudged",
+    )
+    .bind(id)
+    .bind(nudged)
+    .fetch_optional(db)
+    .await?;
+    Ok(before.map(|(before,)| before))
+}
+
+/// Puts back what the session's agent was nudged for before a nudge for `nudged` that wasn't sent, unless another
+/// nudge was noted since.
+pub async fn unclaim_checkouts_nudge(
+    db: &PgPool,
+    id: Uuid,
+    nudged: &str,
+    before: Option<&str>,
+) -> sqlx::Result<()> {
+    sqlx::query("update sessions set checkouts_nudged = $3 where id = $1 and checkouts_nudged = $2")
+        .bind(id)
+        .bind(nudged)
+        .bind(before)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Pins or unpins a session (ADR 25).

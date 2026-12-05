@@ -4,6 +4,7 @@ mod api;
 mod authz;
 mod autopilot;
 mod capabilities;
+mod checkouts;
 mod config;
 mod credentials;
 mod csp;
@@ -383,6 +384,8 @@ async fn main() -> anyhow::Result<()> {
                 .await;
                 lifecycle::restart_if_due(&restart, id).await;
             });
+            // While the prompt cache is warm, so a nudge to push costs little (ADR 25).
+            checkouts::turn_ended(&state, id).await;
             inference::check_turn_end(&state, id).await
         })
     }));

@@ -39,6 +39,8 @@ export type Session = {
   settled_at?: string;
   /** Whether the user pinned it (ADR 25): it's never archived by itself, and it's listed first. */
   pinned?: boolean;
+  /** Its checkouts with work only in its workspace, as its supervisor last said (ADR 25); absent when it hasn't said. */
+  unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number }[];
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
   /** The session that spawned it, for a sub-session. */

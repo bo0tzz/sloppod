@@ -211,6 +211,11 @@ impl AgentConn {
                 .is_some_and(|started| started != servers)
     }
 
+    /// Asks the supervisor for the state of the session's checkouts now (ADR 25).
+    pub(crate) fn report_checkouts(&self) {
+        let _ = self.tx.send(ToSupervisor::ReportCheckouts);
+    }
+
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
     pub(crate) fn restart(&self) {
         let _ = self.tx.send(ToSupervisor::Restart);
@@ -887,6 +892,15 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     .hub
                     .set_commands(session_id, &agent, running, lines)
                     .await;
+            }
+            FromSupervisor::Checkouts {
+                checkouts,
+                requested,
+            } => {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    crate::checkouts::on_report(&state, session_id, checkouts, requested).await
+                });
             }
             FromSupervisor::Disk { used, size } => {
                 let report = keep_disk(&state.db, &state.hub, session_id, used, size).await;

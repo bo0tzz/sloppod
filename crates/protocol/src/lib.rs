@@ -260,6 +260,10 @@ pub mod api {
         /// Whether the user pinned it (ADR 25): it's never archived by itself, and UIs list it first.
         #[serde(default)]
         pub pinned: bool,
+        /// Its checkouts that have work not pushed (ADR 25): changes not committed, or commits on no remote, as its
+        /// supervisor last said; empty when they have none, absent when it hasn't said. Such a session isn't archived.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unpushed_work: Option<Vec<super::link::Checkout>>,
         /// Its tags, labels to find it by (ADR 31), in the order they were added.
         #[serde(default)]
         pub tags: Vec<SessionTag>,
@@ -792,6 +796,8 @@ pub mod link {
         },
         /// Stop the agent and end the link; the next link launches it again, e.g. to give it other MCP servers.
         Restart,
+        /// Report the checkouts' state now (`Checkouts`, with `requested`), e.g. as a turn ends (ADR 25).
+        ReportCheckouts,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -845,6 +851,13 @@ pub mod link {
             used: u64,
             size: u64,
         },
+        /// The state of the session's checkouts (ADR 25), sent with each `Disk`, as the pod stops, and when asked
+        /// (`ReportCheckouts`, then with `requested`).
+        Checkouts {
+            checkouts: Vec<Checkout>,
+            #[serde(default)]
+            requested: bool,
+        },
         /// How many of the agent's commands are running, foreground or in the background; sent when it changes.
         Commands {
             running: usize,
@@ -868,6 +881,27 @@ pub mod link {
         /// The endpoints the agent was started without, since they didn't answer (`Launch::wait_for`), answer now.
         /// Sent on each link until the agent is restarted.
         EndpointsUp,
+    }
+
+    /// A repository checked out in the session's workspace, or a worktree of one, and what of its work is only there.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Checkout {
+        /// Where it is: relative to the workspace when it's in it, e.g. `repo`.
+        pub path: String,
+        /// The commit checked out; absent before the first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub head: Option<String>,
+        /// Whether it has changes, staged, unstaged or untracked, that aren't committed.
+        pub uncommitted: bool,
+        /// How many commits of its HEAD aren't on any remote-tracking branch.
+        pub unpushed: u32,
+    }
+
+    impl Checkout {
+        /// Whether it has work that removing the workspace would lose.
+        pub fn has_unpushed_work(&self) -> bool {
+            self.uncommitted || self.unpushed > 0
+        }
     }
 
     /// A command the agent started that was still running, foreground or in the background.
