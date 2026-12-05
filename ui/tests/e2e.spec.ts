@@ -4135,7 +4135,8 @@ test("a running session's card on the list page follows what it does, what waits
   await expect(card.getByTestId('session-waiting')).toHaveText('Waiting on you: 1 permission request');
   await expect(card.getByTestId('phase')).toHaveAttribute('data-phase', 'waiting');
 
-  // Its tool calls as they come, retitled as the agent fills them in, then its message, gathered from its chunks.
+  // Its tool calls as they come, retitled as the agent fills them in, then its message, gathered from its chunks and
+  // shown as plain text.
   const update = (data: object) => list.request.post(`/_mock/update?session=${id}`, { data });
   await update({ sessionUpdate: 'tool_call', toolCallId: 'card-1', title: 'Run the tests', kind: 'execute', status: 'in_progress' });
   await expect(card.getByTestId('session-doing')).toHaveAttribute('data-kind', 'tool');
@@ -4144,7 +4145,7 @@ test("a running session's card on the list page follows what it does, what waits
   await expect(doing).toHaveText('cargo test -p sloppod-runtime');
   // Another call's update doesn't take its place.
   await update({ sessionUpdate: 'tool_call_update', toolCallId: 'elsewhere', title: 'Something older' });
-  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Half way ' } });
+  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '**Half** way ' } });
   await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'there.' } });
   await expect(card.getByTestId('session-doing')).toHaveAttribute('data-kind', 'message');
   await expect(doing).toHaveText('Half way there.');

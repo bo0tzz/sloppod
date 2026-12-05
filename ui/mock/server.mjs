@@ -105,7 +105,7 @@ const sha = () => randomBytes(20).toString('hex');
  */
 function nextDoing(was, update, at) {
   const title = (update.title ?? '').trim();
-  if (update.sessionUpdate === 'user_message_chunk') {
+  if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
     if (was) was.ended = true;
     return undefined;
   }
@@ -115,12 +115,12 @@ function nextDoing(was, update, at) {
   }
   if (update.sessionUpdate !== 'agent_message_chunk') return undefined;
   const chunk = update.content?.text ?? '';
-  if (was?.kind === 'message' && !was.ended) {
+  if (was?.kind === 'message' && !was.ended && (!update.messageId || was.message === update.messageId)) {
     if (was.text.length >= 200 || !chunk) return undefined;
     return { ...was, text: (was.text + chunk).slice(0, 200), at };
   }
   if (!chunk.trim()) return undefined;
-  return { kind: 'message', text: chunk.trimStart().slice(0, 200), at };
+  return { kind: 'message', text: chunk.trimStart().slice(0, 200), at, message: update.messageId };
 }
 
 class MockSession {

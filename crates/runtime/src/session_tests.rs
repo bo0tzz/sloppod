@@ -4415,3 +4415,70 @@ async fn what_the_agent_is_doing_is_told_to_the_owners_uis_a_second_at_most() {
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_new_message_after_a_thought_or_with_another_id_replaces_the_preview() {
+    use sloppod_protocol::api::DoingKind::Message;
+    let mut h = Harness::ready().await;
+    let turn = h.prompt("Think it over");
+    let request = h.next().await;
+    let chunk = |kind: &str, text: &str, id: Option<&str>| {
+        let mut update = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        if let Some(id) = id {
+            update["messageId"] = json!(id);
+        }
+        agent_update(update)
+    };
+
+    // A message long enough to fill the preview, a thought, then the final reply.
+    let long = "x".repeat(250);
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", &long, None),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_thought_chunk", "Hmm.", None),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "All done.", None),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "All done.".into())));
+
+    // Chunks of one message join; one with another id starts afresh.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "First ", Some("m1")),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "part.", Some("m1")),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "First part.".into())));
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "Second.", Some("m2")),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "Second.".into())));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}

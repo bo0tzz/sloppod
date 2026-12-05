@@ -415,7 +415,10 @@ struct Doing {
     at: DateTime<Utc>,
     /// The tool call's id, whose later updates may retitle it.
     tool: Option<String>,
-    /// The message is over: a message from the user came after it, so the agent's next chunk starts another.
+    /// The message's id, when the agent gives one: a chunk with another id starts another message.
+    message: Option<String>,
+    /// The message is over, as the transcript separates messages: the agent thought or the user wrote since, so the
+    /// agent's next chunk starts another.
     ended: bool,
 }
 
@@ -436,6 +439,7 @@ impl Doing {
                 text: title.to_owned(),
                 at: now,
                 tool: update["toolCallId"].as_str().map(str::to_owned),
+                message: None,
                 ended: false,
             }),
             "tool_call_update"
@@ -454,10 +458,14 @@ impl Doing {
             }
             "agent_message_chunk" => {
                 let chunk = update["content"]["text"].as_str().unwrap_or_default();
+                let message = update["messageId"].as_str().map(str::to_owned);
                 match was {
-                    Some(was) if was.kind == DoingKind::Message && !was.ended => {
-                        let kept = was.text.chars().count();
-                        if kept >= DOING_MESSAGE_CHARS || chunk.is_empty() {
+                    Some(was)
+                        if was.kind == DoingKind::Message
+                            && !was.ended
+                            && (message.is_none() || was.message == message) =>
+                    {
+                        if was.text.chars().count() >= DOING_MESSAGE_CHARS || chunk.is_empty() {
                             return None;
                         }
                         let text: String = was
@@ -482,6 +490,7 @@ impl Doing {
                             .collect(),
                         at: now,
                         tool: None,
+                        message,
                         ended: false,
                     }),
                 }
@@ -964,7 +973,10 @@ impl Hub {
         let live = self.live(id);
         {
             let mut doing = live.doing.lock().expect("hub lock");
-            if update["sessionUpdate"] == "user_message_chunk" {
+            if matches!(
+                update["sessionUpdate"].as_str(),
+                Some("user_message_chunk" | "agent_thought_chunk")
+            ) {
                 if let Some(doing) = doing.as_mut() {
                     doing.ended = true;
                 }

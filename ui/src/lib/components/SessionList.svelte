@@ -10,8 +10,8 @@
     mdiTrayFull,
     mdiWrenchOutline,
   } from '@mdi/js';
-  import type { Session } from '#lib/api.ts';
-  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, timeAgo, tokens } from '#lib/format.ts';
+  import type { Doing, Session } from '#lib/api.ts';
+  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, plainLine, timeAgo, tokens } from '#lib/format.ts';
   import { waitingParts } from '#lib/presentation.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
@@ -79,6 +79,8 @@
   // it, so it can be followed without opening it, and its sub-sessions are folded under it into a line saying how they
   // stand.
   const live = (session: Session) => session.phase !== 'parked' && session.phase !== 'stopped';
+  // A message's start is Markdown; a tool call's title is shown as the agent gave it.
+  const doingText = (doing: Doing) => (doing.kind === 'message' ? plainLine(doing.text) : doing.text);
   let unfolded = $state<Record<string, boolean>>({});
   const subSummary = (session: Session): string => {
     const all = (s: Session): Session[] => (children.get(s.id) ?? []).flatMap((child) => [child, ...all(child)]);
@@ -174,7 +176,7 @@
                 class="text-muted shrink-0"
                 aria-label={session.doing.kind === 'tool' ? 'Tool call' : 'Message'}
               />
-              <span class="min-w-0 grow truncate {session.phase === 'working' ? '' : 'text-muted'}" title={session.doing.text} data-testid="session-doing-text">{session.doing.text}</span>
+              <span class="min-w-0 grow truncate {session.phase === 'working' ? '' : 'text-muted'}" title={doingText(session.doing)} data-testid="session-doing-text">{doingText(session.doing)}</span>
             {/if}
             {#if session.queued}
               <span class="text-muted ms-auto flex shrink-0 items-center gap-1 text-xs" data-testid="session-queued">
