@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { handleWork, itemsOf, linkNewSession, workGraphs, workItem } from './work.mjs';
+import { handleWork, itemsOf, linkNewSession, workGraphs, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -2933,6 +2933,16 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   try {
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname === '/_mock/wrap-up' && req.method === 'POST') {
+      // A session wraps its item up, as `update_work`'s `wrap_up` does: { item, session, note, branch? }.
+      const body = await readBody(req);
+      try {
+        return json(res, 200, wrapUp(body.item, body));
+      } catch (e) {
+        if (Array.isArray(e)) return json(res, e[0], { error: e[1] });
+        throw e;
+      }
+    }
     if (url.pathname === '/_mock/spend' && req.method === 'POST') {
       spend = await readBody(req);
       // As the runtime tells the owner's connections that their spend changed, for them to read it again.

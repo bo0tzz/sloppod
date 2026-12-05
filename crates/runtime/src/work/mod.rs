@@ -66,6 +66,8 @@ pub struct Item {
     pub rank: f64,
     /// Whether the owner has marked it ready to run unattended (#542).
     pub unattended: bool,
+    /// What the session that last wrapped it up left on it (ADR 32), until a session links it again or it's done.
+    pub wrapped_up: Option<sqlx::types::Json<WrapUp>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// What it links to.
@@ -77,6 +79,25 @@ pub struct Item {
     /// The items that block it.
     #[sqlx(skip)]
     pub blocked_by: Vec<Uuid>,
+}
+
+impl Item {
+    pub fn wrap_up(&self) -> Option<&WrapUp> {
+        self.wrapped_up.as_ref().map(|w| &w.0)
+    }
+}
+
+/// A session handing an item back unfinished (ADR 32): its note of what's done and what's left, and where it pushed,
+/// for the session that carries on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WrapUp {
+    pub note: String,
+    pub session_id: Uuid,
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    /// The autopilot run the session was held to, which doesn't start the item again.
+    pub run_id: Option<Uuid>,
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
@@ -527,6 +548,40 @@ async fn settle(
             }
         }
     }
+    clear_wrap_ups(tx, actor, graph, None).await
+}
+
+/// Clears the wrap-ups of a graph's done items, and of `linked`, an item a session has just linked (ADR 32): the work
+/// they handed back is finished, or someone has taken it up. Recorded as automatic, as the rules' own changes are.
+async fn clear_wrap_ups(
+    tx: &mut PgConnection,
+    actor: Actor<'_>,
+    graph: Uuid,
+    linked: Option<Uuid>,
+) -> sqlx::Result<()> {
+    let cleared: Vec<(Uuid, Value)> = sqlx::query_as(
+        "update work_items i set wrapped_up = null from work_items old \
+         where old.id = i.id and i.graph_id = $1 and i.wrapped_up is not null and (i.state = 'done' or i.id = $2) \
+         returning i.id, old.wrapped_up",
+    )
+    .bind(graph)
+    .bind(linked)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, was) in cleared {
+        record_as(
+            tx,
+            actor,
+            graph,
+            Some(id),
+            "wrap_up",
+            Some(json!({"wrapped_up": was, "link": null})),
+            Some(json!({"wrapped_up": null, "link": null})),
+            None,
+            true,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -579,8 +634,8 @@ async fn place(
 /// The items of a graph, or just `only`, each with its links and edges.
 async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec<Item>> {
     let mut items: Vec<Item> = sqlx::query_as(
-        "select id, graph_id, parent_id, title, description, state, rank, unattended, created_at, updated_at \
-         from work_items where graph_id = $1 and ($2::uuid is null or id = $2) order by rank, id",
+        "select id, graph_id, parent_id, title, description, state, rank, unattended, wrapped_up, created_at, \
+           updated_at from work_items where graph_id = $1 and ($2::uuid is null or id = $2) order by rank, id",
     )
     .bind(graph)
     .bind(only)
@@ -1082,9 +1137,86 @@ async fn link_item_to(
         None,
     )
     .await?;
+    if new.kind == LinkKind::Session {
+        clear_wrap_ups(&mut tx, actor, graph, Some(item)).await?;
+    }
     settle(&mut tx, actor, graph, &[item]).await?;
     tx.commit().await?;
     Ok(link)
+}
+
+/// Hands an item back unfinished (ADR 32): records `wrap_up` on it, taking the place of an earlier one, and removes
+/// the session's link, so the item is back on the frontier for the next session. The description, and with it the
+/// unattended mark, stays as it is.
+pub async fn wrap_up(
+    db: &PgPool,
+    actor: Actor<'_>,
+    item: Uuid,
+    wrap_up: &WrapUp,
+) -> WorkResult<Item> {
+    let note = wrap_up.note.trim();
+    if note.is_empty() {
+        return invalid("give a `note` of what's done and what's left");
+    }
+    if note.chars().count() > 20_000 {
+        return invalid("a note is at most 20000 characters");
+    }
+    let wrap_up = WrapUp {
+        note: note.to_owned(),
+        ..wrap_up.clone()
+    };
+    let mut tx = db.begin().await?;
+    let graph = lock_item_graph(&mut tx, actor.user, item).await?;
+    let link: Option<Link> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {LINK_COLUMNS} from work_links where item_id = $1 and kind = 'session' and target = $2"
+    )))
+    .bind(item)
+    .bind(wrap_up.session_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(link) = link else {
+        return conflict(
+            "this session isn't linked to that item; only the session working on it wraps it up",
+        );
+    };
+    let was: Option<Value> = sqlx::query_scalar("select wrapped_up from work_items where id = $1")
+        .bind(item)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("delete from work_links where id = $1")
+        .bind(link.id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("update work_items set wrapped_up = $2, updated_at = now() where id = $1")
+        .bind(item)
+        .bind(json!(wrap_up))
+        .execute(&mut *tx)
+        .await?;
+    if let Some(run) = wrap_up.run_id {
+        sqlx::query(
+            "update autopilot_run_sessions set wrapped_up_at = now(), item_id = coalesce(item_id, $3) \
+             where run_id = $1 and session_id = $2",
+        )
+        .bind(run)
+        .bind(wrap_up.session_id)
+        .bind(item)
+        .execute(&mut *tx)
+        .await?;
+    }
+    record(
+        &mut tx,
+        actor,
+        graph,
+        Some(item),
+        "wrap_up",
+        Some(json!({"wrapped_up": was, "link": link})),
+        Some(json!({"wrapped_up": wrap_up, "link": null})),
+        None,
+    )
+    .await?;
+    settle(&mut tx, actor, graph, &[item]).await?;
+    tx.commit().await?;
+    item_after(db, actor.user, item).await
 }
 
 /// Locks the graph one of the owner's links is in, and returns it with the link.
@@ -1183,6 +1315,31 @@ pub async fn remove_link(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<
     .await?;
     settle(&mut tx, actor, graph, &[link.item_id]).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Puts back a link as it was before it was removed, which an undo does; refused if the item links the same again.
+async fn restore_link(tx: &mut PgConnection, link: &Link) -> WorkResult<()> {
+    let restored = sqlx::query(
+        "insert into work_links (id, item_id, kind, target, role, status, created_at) \
+         values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing",
+    )
+    .bind(link.id)
+    .bind(link.item_id)
+    .bind(&link.kind)
+    .bind(&link.target)
+    .bind(&link.role)
+    .bind(&link.status)
+    .bind(link.created_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if restored == 0 {
+        return conflict(format!(
+            "the item already links {} {} again",
+            link.kind, link.target
+        ));
+    }
     Ok(())
 }
 
@@ -1420,28 +1577,53 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
             else {
                 return Err(WorkError::NotFound);
             };
-            let restored = sqlx::query(
-                "insert into work_links (id, item_id, kind, target, role, status, created_at) \
-                 values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing",
-            )
-            .bind(link.id)
-            .bind(link.item_id)
-            .bind(&link.kind)
-            .bind(&link.target)
-            .bind(&link.role)
-            .bind(&link.status)
-            .bind(link.created_at)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if restored == 0 {
-                return conflict(format!(
-                    "the item already links {} {} again",
-                    link.kind, link.target
-                ));
-            }
+            restore_link(&mut tx, &link).await?;
             kind = "link";
             touched.push(link.item_id);
+        }
+        "wrap_up" => {
+            let Some(current) = current else {
+                return Err(WorkError::NotFound);
+            };
+            let now: Option<Value> =
+                sqlx::query_scalar("select wrapped_up from work_items where id = $1")
+                    .bind(current.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if before.as_ref().map(|b| &b["wrapped_up"])
+                != Some(now.as_ref().unwrap_or(&Value::Null))
+            {
+                return changed_since();
+            }
+            let link_in = |change: &Option<Value>| {
+                change
+                    .as_ref()
+                    .and_then(|c| serde_json::from_value::<Link>(c["link"].clone()).ok())
+            };
+            // The session's link comes back with the wrap-up undone, and goes again with that undone.
+            if let Some(link) = link_in(&before) {
+                let removed = sqlx::query("delete from work_links where id = $1")
+                    .bind(link.id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if removed == 0 {
+                    return changed_since();
+                }
+            }
+            if let Some(link) = link_in(&after) {
+                restore_link(&mut tx, &link).await?;
+            }
+            let to = after
+                .as_ref()
+                .map(|a| a["wrapped_up"].clone())
+                .filter(|w| !w.is_null());
+            sqlx::query("update work_items set wrapped_up = $2, updated_at = now() where id = $1")
+                .bind(current.id)
+                .bind(to)
+                .execute(&mut *tx)
+                .await?;
+            touched.push(current.id);
         }
         "link_status" => {
             let Some(link) = uuid_at(&before, "link") else {

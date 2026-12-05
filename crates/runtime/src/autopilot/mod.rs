@@ -4,7 +4,9 @@
 //! a standing approval of its pull requests and stacks with auto-merge. An idle session is parked, giving up its slot
 //! but keeping its item; at the run's end its sessions are parked and held, woken only by the owner or the next run.
 //!
-//! This is step 1: a fixed number of slots and a hard end, without pacing by the account's windows or wrapping up.
+//! Twenty minutes before the end a run drains: it starts nothing more, and its sessions are told to wrap up, handing
+//! their items back with a note and their branch for the next run to carry on from. There is no pacing by the
+//! account's windows yet: a run has a fixed number of slots.
 
 pub mod api;
 #[cfg(test)]
@@ -29,6 +31,9 @@ pub const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long one of a run's sessions has to have been quiet before it's parked, giving up its slot.
 const IDLE_AFTER: chrono::Duration = chrono::Duration::minutes(5);
+
+/// How long before its end a run starts nothing more and tells its sessions to wrap up.
+pub const DRAIN: chrono::Duration = chrono::Duration::minutes(20);
 
 /// The longest a run can be set to go for.
 const LONGEST: chrono::Duration = chrono::Duration::days(7);
@@ -101,10 +106,18 @@ pub struct Run {
     pub stop_reason: Option<String>,
     /// Whether its sessions were let go to finish when it stopped, rather than held.
     pub released: bool,
+    /// When the owner stopped it to wrap its sessions up: it starts nothing more, and ends [`DRAIN`] after it.
+    pub stop_requested_at: Option<DateTime<Utc>>,
 }
 
-const RUN_COLUMNS: &str =
-    "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released";
+impl Run {
+    /// When it starts nothing more and tells its sessions to wrap up.
+    pub fn drains_at(&self) -> DateTime<Utc> {
+        self.ends_at - DRAIN
+    }
+}
+
+const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, stop_requested_at";
 
 /// A session a run started or woke.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -120,6 +133,9 @@ pub struct RunSession {
     pub added_at: DateTime<Utc>,
     /// Whether it's still the run's: not let go, settled, woken by the owner or taken over by a later run.
     pub current: bool,
+    /// When the run told it to wrap up, and when it did.
+    pub told_to_wrap_up_at: Option<DateTime<Utc>>,
+    pub wrapped_up_at: Option<DateTime<Utc>>,
 }
 
 /// What a session started by a run needs to know of it.
@@ -269,7 +285,8 @@ pub async fn going(db: &PgPool) -> sqlx::Result<Vec<Run>> {
 pub async fn run_sessions(db: &PgPool, run: Uuid) -> sqlx::Result<Vec<RunSession>> {
     sqlx::query_as(
         "select r.session_id, s.title, s.phase, s.deleted_at is not null as deleted, r.item_id, \
-           i.title as item_title, r.woken, r.added_at, s.autopilot_run is not distinct from r.run_id as current \
+           i.title as item_title, r.woken, r.added_at, s.autopilot_run is not distinct from r.run_id as current, \
+           r.told_to_wrap_up_at, r.wrapped_up_at \
          from autopilot_run_sessions r join sessions s on s.id = r.session_id \
          left join work_items i on i.id = r.item_id \
          where r.run_id = $1 order by r.added_at, r.session_id",
@@ -313,10 +330,12 @@ pub async fn start(
         .await?
         .map_err(StartError::Invalid)?;
     let now = Utc::now();
-    if ends_at <= now + chrono::Duration::minutes(1) {
-        return Err(StartError::Invalid(
-            "the end has to be in the future".into(),
-        ));
+    if ends_at <= now + DRAIN + chrono::Duration::minutes(1) {
+        return Err(StartError::Invalid(format!(
+            "the end has to be more than {} minutes away: that's when the run starts nothing more and its sessions \
+             wrap up",
+            DRAIN.num_minutes()
+        )));
     }
     if ends_at > now + LONGEST {
         return Err(StartError::Invalid("a run goes for at most a week".into()));
@@ -369,7 +388,7 @@ async fn stop_locked(
     release: bool,
 ) -> anyhow::Result<bool> {
     let stopped: Option<Uuid> = sqlx::query_scalar(
-        "update autopilot_runs set stopped_at = now(), stop_reason = $2, released = $3 \
+        "update autopilot_runs set stopped_at = now(), stop_reason = coalesce(stop_reason, $2), released = $3 \
          where id = $1 and stopped_at is null returning id",
     )
     .bind(run.id)
@@ -400,6 +419,24 @@ async fn stop_locked(
     }
     park_held(state).await;
     Ok(true)
+}
+
+/// Stops a run that's going by wrapping its sessions up (ADR 32): it starts nothing more, its sessions are told to wrap
+/// up now, and it ends [`DRAIN`] from now (or at its own end, if that's sooner), parking and holding them as at its
+/// end. Says whether it was going.
+pub async fn wind_down(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
+    let _one_at_a_time = PASS.lock().await;
+    Ok(sqlx::query(
+        "update autopilot_runs set stop_requested_at = coalesce(stop_requested_at, now()), stop_reason = 'stopped', \
+           ends_at = least(ends_at, now() + $2) \
+         where id = $1 and stopped_at is null",
+    )
+    .bind(run)
+    .bind(DRAIN)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 /// Whether a session is held after its run ended (ADR 32): only the owner or the next run on the graph wakes it.
@@ -564,14 +601,18 @@ pub enum Pick {
 }
 
 /// What a run does with its next free slot: wake the oldest session an earlier run on the graph left held, or failing
-/// that, start the first ready item marked unattended, by frontier rank, that it hasn't started already.
+/// that, start the first ready item marked unattended, by frontier rank, that it hasn't started or seen wrapped up
+/// already: wrapped-up items first. A held session that wrapped up has handed its item back, and isn't woken.
 pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
     // Only one held from the same account, or from another Claude account when this run is on one: a session's
     // model stays as it is, and one on an endpoint can't move to another account. The rest wait for the owner.
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         "select s.id, r.account from sessions s join autopilot_runs r on r.id = s.autopilot_run \
          where r.graph_id = $1 and r.stopped_at is not null and s.phase = 'parked' and s.deleted_at is null \
-           and s.settled_at is null and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
+           and s.settled_at is null \
+           and not exists (select 1 from autopilot_run_sessions x where x.run_id = r.id and x.session_id = s.id \
+             and x.wrapped_up_at is not null) \
+           and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
              and exists (select 1 from credentials c where c.id = $2 and c.kind = 'claude'))) \
          order by s.created_at limit 1",
     )
@@ -588,13 +629,22 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
     .bind(run.id)
     .fetch_all(db)
     .await?;
-    let ready = crate::work::frontier(db, &run.owner, run.graph_id)
+    let ready: Vec<crate::work::Item> = crate::work::frontier(db, &run.owner, run.graph_id)
         .await?
-        .unwrap_or_default();
-    Ok(ready
+        .unwrap_or_default()
         .into_iter()
-        .find(|item| item.unattended && !started.contains(&item.id))
-        .map_or(Pick::Nothing, |item| Pick::Start(Box::new(item))))
+        .filter(|item| {
+            item.unattended
+                && !started.contains(&item.id)
+                && item.wrap_up().is_none_or(|w| w.run_id != Some(run.id))
+        })
+        .collect();
+    // Work handed back unfinished carries on before anything new starts.
+    let first = match ready.iter().position(|item| item.wrapped_up.is_some()) {
+        Some(at) => ready.into_iter().nth(at),
+        None => ready.into_iter().next(),
+    };
+    Ok(first.map_or(Pick::Nothing, |item| Pick::Start(Box::new(item))))
 }
 
 /// The first message of a session a run starts for `item`: the item, and that nobody is there to answer.
@@ -611,6 +661,21 @@ pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String])
         .collect();
     if !links.is_empty() {
         text.push_str(&format!("It links:\n{}\n\n", links.join("\n")));
+    }
+    if let Some(wrap_up) = item.wrap_up() {
+        let from = match (&wrap_up.repo, &wrap_up.branch) {
+            (Some(repo), Some(branch)) => format!(
+                " Its work so far is on `{branch}` in {repo}: carry on from there on your own branch (e.g. `git fetch \
+                 origin {branch}` and `git reset --hard FETCH_HEAD` before you change anything)."
+            ),
+            _ => String::new(),
+        };
+        text.push_str(&format!(
+            "An earlier session ({}) worked on this and wrapped it up unfinished.{from} It left this note:\n\n{}\n\n\
+             Its history has more, if you need it (`sessions_read`).\n\n",
+            wrap_up.session_id,
+            wrap_up.note.trim()
+        ));
     }
     let except = if excluded.is_empty() {
         String::new()
@@ -797,9 +862,9 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
         return Ok(());
     };
     loop {
-        // Starting and waking take a while: the run may have reached its end meanwhile. Stopping it waits for the
+        // Starting and waking take a while: the run may have started draining meanwhile. Stopping it waits for the
         // pass, so it can't stop in between this and what follows.
-        if !still_going(&state.db, run.id).await? {
+        if !still_starting(&state.db, run.id).await? {
             return Ok(());
         }
         if slots_taken(&state.db, run.id).await? >= i64::from(settings.slots) {
@@ -838,14 +903,81 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
     }
 }
 
-/// Whether a run is going: not stopped, and short of its end.
-pub async fn still_going(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
+/// Whether a run still starts and wakes sessions: not stopped, and short of [`DRAIN`] before its end.
+pub async fn still_starting(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
-        "select exists (select 1 from autopilot_runs where id = $1 and stopped_at is null and ends_at > now())",
+        "select exists (select 1 from autopilot_runs where id = $1 and stopped_at is null and ends_at - $2 > now())",
     )
     .bind(run)
+    .bind(DRAIN)
     .fetch_one(db)
     .await
+}
+
+/// The notice a run's session gets [`DRAIN`] before its end: wrap up, with the items it's linked to.
+pub fn wrap_up_notice(ends_at: DateTime<Utc>, items: &[(Uuid, String)]) -> String {
+    let minutes = (ends_at - Utc::now()).num_minutes().max(0);
+    let mut text = format!(
+        "sloppod: this session's autopilot run ends at {} UTC, in about {minutes} minutes, and the user wants their \
+         account back then: wrap up now, and don't start anything new. If your work is proposed already and only \
+         waits on review, checks or a merge, there's nothing to wrap up: stop. Otherwise commit and push what you \
+         have, then hand the item back with `update_work`, `action: \"wrap_up\"`, its `item` and a `note` of what's \
+         done, what's left and what the next session should know; a later run starts a session on it from your branch \
+         and note. At the end, a turn still running is stopped and the session parked.",
+        ends_at.format("%H:%M"),
+    );
+    if !items.is_empty() {
+        text.push_str("\n\nThis session is linked to:");
+        for (id, title) in items {
+            text.push_str(&format!("\n- {title} ({id})"));
+        }
+    }
+    text
+}
+
+/// Tells a draining run's sessions that are up to wrap up, once each: those up when it starts draining, and any woken
+/// after.
+async fn tell_to_wrap_up(state: &AppState, run: &Run) {
+    let due: Vec<Uuid> = match sqlx::query_scalar(
+        "select s.id from sessions s join autopilot_run_sessions r on r.run_id = s.autopilot_run and r.session_id = s.id \
+         where s.autopilot_run = $1 and s.deleted_at is null and s.phase not in ('parked', 'stopped') \
+           and r.told_to_wrap_up_at is null",
+    )
+    .bind(run.id)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = %e, "listing a run's sessions to tell to wrap up");
+            return;
+        }
+    };
+    for id in due {
+        let items: Vec<(Uuid, String)> = sqlx::query_as(
+            "select i.id, i.title from work_links l join work_items i on i.id = l.item_id \
+             where l.kind = 'session' and l.target = $1 and l.status = 'open' order by i.rank",
+        )
+        .bind(id.to_string())
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        state
+            .hub
+            .notify(id, wrap_up_notice(run.ends_at, &items))
+            .await;
+        if let Err(e) = sqlx::query(
+            "update autopilot_run_sessions set told_to_wrap_up_at = now() where run_id = $1 and session_id = $2",
+        )
+        .bind(run.id)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        {
+            tracing::warn!(session = %id, error = %e, "recording that a session was told to wrap up");
+        }
+        tracing::info!(session = %id, run = %run.id, "told an autopilot session to wrap up");
+    }
 }
 
 /// Parks the sessions held after their run ended that are still up, stopping a turn first: the run ended at its time
@@ -934,8 +1066,8 @@ async fn settle_landed(state: &AppState) {
 /// Held through a pass, so two can't fill the same free slot.
 static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// One pass of the controller: ends the runs whose time has come, parks idle sessions, fills free slots, and settles
-/// and parks what earlier runs left.
+/// One pass of the controller: ends the runs whose time has come, parks idle sessions, tells those of a draining run to
+/// wrap up, fills free slots, and settles and parks what earlier runs left.
 pub async fn pass(state: &AppState) {
     let _one_at_a_time = PASS.lock().await;
     settle_landed(state).await;
@@ -954,6 +1086,9 @@ pub async fn pass(state: &AppState) {
             continue;
         }
         park_idle(state, &run).await;
+        if run.drains_at() <= Utc::now() {
+            tell_to_wrap_up(state, &run).await;
+        }
         if let Err(e) = fill(state, &run).await {
             tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
         }

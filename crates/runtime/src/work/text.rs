@@ -7,7 +7,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::rules::State;
-use super::{Event, Item, Link};
+use super::{Event, Item, Link, WrapUp};
 
 fn settled(item: &Item) -> bool {
     State::parse(&item.state).is_some_and(State::settled)
@@ -34,7 +34,26 @@ pub fn link(link: &Link) -> String {
 /// The item's id, state and title: how every line about it starts.
 fn head(item: &Item) -> String {
     let unattended = if item.unattended { ", unattended" } else { "" };
-    format!("{} [{}{unattended}] {}", item.id, item.state, item.title)
+    let wrapped = if item.wrapped_up.is_some() {
+        ", wrapped up"
+    } else {
+        ""
+    };
+    format!(
+        "{} [{}{unattended}{wrapped}] {}",
+        item.id, item.state, item.title
+    )
+}
+
+/// Where a wrapped-up item's work is, and which session left it.
+pub fn wrapped_on(wrap_up: &WrapUp) -> String {
+    match (&wrap_up.repo, &wrap_up.branch) {
+        (Some(repo), Some(branch)) => format!(
+            "pushed to `{branch}` in {repo} by session {}",
+            wrap_up.session_id
+        ),
+        _ => format!("by session {}, with no branch", wrap_up.session_id),
+    }
 }
 
 /// One line for an item in a list: its head, its links but the related ones that are over, and what still blocks it
@@ -49,6 +68,9 @@ pub fn line(item: &Item, by_id: &HashMap<Uuid, &Item>) -> String {
         .collect();
     if !links.is_empty() {
         line.push_str(&format!("; links: {}", links.join(", ")));
+    }
+    if let Some(wrap_up) = item.wrap_up() {
+        line.push_str(&format!("; wrapped up, {}", wrapped_on(wrap_up)));
     }
     let blockers: Vec<String> = item
         .blocked_by
@@ -154,6 +176,14 @@ pub fn item(item: &Item, all: &[Item], history: &[Event]) -> String {
     } else {
         out.push_str(&format!("Description:\n{}\n", item.description));
     }
+    if let Some(wrap_up) = item.wrap_up() {
+        out.push_str(&format!(
+            "Wrapped up {}, {}, with this note:\n{}\n",
+            wrap_up.at.format("%Y-%m-%d %H:%M"),
+            wrapped_on(wrap_up),
+            wrap_up.note
+        ));
+    }
     if !history.is_empty() {
         out.push_str("History, oldest first:\n");
         for event in history {
@@ -206,6 +236,7 @@ mod tests {
             state: state.into(),
             rank: n as f64,
             unattended: false,
+            wrapped_up: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             links: Vec::new(),

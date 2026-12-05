@@ -354,6 +354,7 @@ fn the_first_message_says_nobody_is_there() {
         state: "open".into(),
         rank: 1.0,
         unattended: true,
+        wrapped_up: None,
         created_at: now,
         updated_at: now,
         links: vec![work::Link {
@@ -483,15 +484,15 @@ async fn a_run_takes_over_only_what_it_can_move_onto_its_account(db: PgPool) {
 async fn a_run_stops_going_once_stopped_or_past_its_end(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     let run = new_run(&db, graph, false).await;
-    assert!(still_going(&db, run.id).await.unwrap());
+    assert!(still_starting(&db, run.id).await.unwrap());
     sqlx::query("update autopilot_runs set ends_at = now() - interval '1 second' where id = $1")
         .bind(run.id)
         .execute(&db)
         .await
         .unwrap();
-    assert!(!still_going(&db, run.id).await.unwrap());
+    assert!(!still_starting(&db, run.id).await.unwrap());
     let stopped = new_run(&db, graph, true).await;
-    assert!(!still_going(&db, stopped.id).await.unwrap());
+    assert!(!still_starting(&db, stopped.id).await.unwrap());
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -516,4 +517,125 @@ async fn a_session_that_settled_by_itself_is_let_go_and_not_taken_over(db: PgPoo
     assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
     assert_eq!(release_settled(&db).await.unwrap(), 1);
     assert!(!held(&db, id).await.unwrap());
+}
+
+async fn wrap(db: &PgPool, item: Uuid, session: Uuid, run: Option<Uuid>) {
+    work::wrap_up(
+        db,
+        Actor {
+            user: "dev",
+            session: Some(session),
+        },
+        item,
+        &work::WrapUp {
+            note: "tests pass; docs left".into(),
+            session_id: session,
+            repo: Some("bo0tzz/sloppod".into()),
+            branch: Some("sloppod/0123abcd".into()),
+            run_id: run,
+            at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn wrapped_up_items_come_first_but_not_in_the_run_that_wrapped_them(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let account = Uuid::now_v7();
+    let first = item(&db, graph, "first", true).await;
+    let second = item(&db, graph, "second", true).await;
+    let run = new_run_on(&db, graph, false, account).await;
+    // The run wakes a held session, which wraps up its item.
+    let earlier = new_run_on(&db, graph, true, account).await;
+    let id = session(&db, "parked").await;
+    work::claim(&db, DEV, second, id).await.unwrap();
+    adopt(&db, "dev", id, &start(&earlier), None).await.unwrap();
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == id));
+    hold(&db, run.id, id, None, true).await.unwrap();
+    wrap(&db, second, id, Some(run.id)).await;
+    // That run doesn't start it again.
+    assert_eq!(started_item(pick(&db, &run).await.unwrap()), Some(first));
+
+    // The next one starts it first, and doesn't wake the session that wrapped it up.
+    sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(held(&db, id).await.unwrap());
+    let next = new_run_on(&db, graph, false, account).await;
+    assert_eq!(started_item(pick(&db, &next).await.unwrap()), Some(second));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_starts_nothing_once_it_drains(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    assert!(still_starting(&db, run.id).await.unwrap());
+    sqlx::query("update autopilot_runs set ends_at = now() + interval '19 minutes' where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!still_starting(&db, run.id).await.unwrap());
+
+    // Stopped to wrap up, a run drains now and ends once its sessions have had their notice.
+    let other = new_run(
+        &db,
+        work::create_graph(&db, "dev", "h").await.unwrap().id,
+        false,
+    )
+    .await;
+    assert!(wind_down(&db, other.id).await.unwrap());
+    let wound: Run = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where id = $1"
+    )))
+    .bind(other.id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(wound.stopped_at.is_none() && wound.stop_requested_at.is_some());
+    assert!(wound.ends_at <= Utc::now() + DRAIN);
+    assert!(!still_starting(&db, other.id).await.unwrap());
+    assert_eq!(wound.stop_reason.as_deref(), Some("stopped"));
+}
+
+#[test]
+fn a_wrapped_up_item_tells_the_next_session_where_to_carry_on() {
+    let now = Utc::now();
+    let earlier = Uuid::now_v7();
+    let item = work::Item {
+        id: Uuid::now_v7(),
+        graph_id: Uuid::now_v7(),
+        parent_id: None,
+        title: "Fix the thing".into(),
+        description: String::new(),
+        state: "open".into(),
+        rank: 1.0,
+        unattended: true,
+        wrapped_up: Some(sqlx::types::Json(work::WrapUp {
+            note: "tests pass; docs left".into(),
+            session_id: earlier,
+            repo: Some("bo0tzz/sloppod".into()),
+            branch: Some("sloppod/0123abcd".into()),
+            run_id: None,
+            at: now,
+        })),
+        created_at: now,
+        updated_at: now,
+        links: vec![],
+        blocks: vec![],
+        blocked_by: vec![],
+    };
+    let text = first_message(&item, "sloppod", &[]);
+    assert!(text.contains(&format!("An earlier session ({earlier})")));
+    assert!(text.contains("`git fetch origin sloppod/0123abcd`"));
+    assert!(text.contains("tests pass; docs left"));
+
+    let notice = wrap_up_notice(now + DRAIN, &[(item.id, item.title.clone())]);
+    assert!(notice.starts_with("sloppod: "));
+    assert!(notice.contains("`action: \"wrap_up\"`"));
+    assert!(notice.contains(&format!("- Fix the thing ({})", item.id)));
 }

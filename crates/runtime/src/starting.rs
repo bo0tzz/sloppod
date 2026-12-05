@@ -417,6 +417,7 @@ mod tests {
             state: "open".into(),
             rank: 1.0,
             unattended: false,
+            wrapped_up: None,
             created_at: now,
             updated_at: now,
             links,

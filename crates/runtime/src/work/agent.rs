@@ -200,14 +200,17 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                 the description clears the item's `unattended` mark), move it \
                 between open, active and done (`set_state`), say one blocks another (`block`, `unblock`), and link \
                 an issue, pull request, session or proposal (`link`, with `role` completes or related; a session \
-                link defaults to this session) or change or remove a link (`link_status`, `unlink`). An item is \
-                done by itself once its completing links finish and its parts are done. Ranking, reparenting, \
-                dropping and reopening are plan changes: propose_work_plan.",
+                link defaults to this session) or change or remove a link (`link_status`, `unlink`). Hand back an \
+                item you leave unfinished with `wrap_up`: push your branch first, and give a `note` of what's done \
+                and what's left; it records the note and your branch on the item, for the session that carries \
+                on, and unlinks this session, leaving the description and its `unattended` mark as they are. An \
+                item is done by itself once its completing links finish and its parts are done. Ranking, \
+                reparenting, dropping and reopening are plan changes: propose_work_plan.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "graph": {"type": "string", "description": "The graph's id; defaults to the only one granted"},
-                    "action": {"type": "string", "enum": ["add_item", "edit_item", "set_state", "block", "unblock", "link", "unlink", "link_status"]},
+                    "action": {"type": "string", "enum": ["add_item", "edit_item", "set_state", "block", "unblock", "link", "unlink", "link_status", "wrap_up"]},
                     "item": {"type": "string", "description": "The item's id (every action but add_item, unlink and link_status)"},
                     "title": {"type": "string"},
                     "description": {"type": "string"},
@@ -219,6 +222,8 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "role": {"type": "string", "enum": ["completes", "related"]},
                     "link": {"type": "string", "description": "The link's id, for unlink and link_status"},
                     "status": {"type": "string", "enum": ["open", "finished", "abandoned"]},
+                    "note": {"type": "string", "description": "For wrap_up: what's done, what's left, and anything the next session should know"},
+                    "branch": {"type": "string", "description": "For wrap_up: the branch you pushed the work to, if not your session branch"},
                 },
                 "required": ["action"],
             },
@@ -348,6 +353,43 @@ pub async fn call(
                 .map_err(work_error)?;
             Ok(format!("Link {} is now: {}", link.id, text::link(&link)))
         }
+        "wrap_up" => {
+            let item = in_graph(db, owner, graph, item()?).await?;
+            let session_id = actor.session.ok_or("only a session wraps an item up")?;
+            let pushed = session.writable_repo();
+            let branch = match (text("branch"), pushed.as_ref()) {
+                (Some(branch), Some(pushed))
+                    if !crate::proposals::is_session_branch(pushed.branch, &branch) =>
+                {
+                    return Err(format!(
+                        "`branch` is your session branch, {}, or one named after it",
+                        pushed.branch
+                    ));
+                }
+                (Some(_), None) => return Err("this session can't push to a repository".into()),
+                (branch, _) => branch.or_else(|| pushed.as_ref().map(|p| p.branch.to_owned())),
+            };
+            let run_id: Option<Uuid> =
+                sqlx::query_scalar("select autopilot_run from sessions where id = $1")
+                    .bind(session_id)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .flatten();
+            let wrap_up = super::WrapUp {
+                note: text("note").unwrap_or_default(),
+                session_id,
+                repo: pushed.map(|p| p.repo.to_owned()),
+                branch,
+                run_id,
+                at: chrono::Utc::now(),
+            };
+            done(
+                super::wrap_up(db, actor, item.id, &wrap_up)
+                    .await
+                    .map_err(work_error)?,
+            )
+        }
         other => Err(format!("{other:?} isn't one of update_work's actions")),
     }
 }
@@ -417,6 +459,14 @@ const HANDING_BACK: &str = "An item marked `unattended` is one the user has clea
     only they can make, don't guess and don't hold it waiting: write the question into its description (`edit_item`, \
     which clears the mark), unlink this session from it, and leave it.\n";
 
+/// How a session autopilot started hands its item back unfinished when its run ends (ADR 32).
+const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, until a time they picked. Shortly \
+    before then you're told to wrap up. If your work is proposed already and only waits on review, checks or a merge, \
+    there's nothing to wrap up: stop. Otherwise commit and push what you have, then hand the item back with \
+    `update_work`, `action: \"wrap_up\"`, its `item` and a `note` of what's done, what's left and what the next \
+    session should know; a later run starts a session on it from your branch and note. A session that hasn't wrapped \
+    up by the end is parked still linked to its item, and a later run wakes it to carry on.\n";
+
 /// The items a session is linked to, in its owner's graphs: id, title, state, whether unattended, and the graph's
 /// name.
 pub async fn linked(
@@ -438,13 +488,26 @@ pub async fn linked(
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
 pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
-    prompt_for(session, linked(db, session).await)
+    let autopilot = match session.session_id.parse::<Uuid>() {
+        Ok(id) => sqlx::query_scalar::<_, bool>(
+            "select autopilot_run is not null from sessions where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false),
+        Err(_) => false,
+    };
+    prompt_for(session, linked(db, session).await, autopilot)
 }
 
-/// [`prompt`], given the items the session is linked to.
+/// [`prompt`], given the items the session is linked to and whether it's held to an autopilot run.
 pub fn prompt_for(
     session: &SessionContext,
     linked: Vec<(Uuid, String, String, bool, String)>,
+    autopilot: bool,
 ) -> Option<String> {
     let grants: Vec<String> = session
         .grants
@@ -476,6 +539,9 @@ pub fn prompt_for(
         {
             text.push_str(TAKING);
             text.push_str(HANDING_BACK);
+            if autopilot {
+                text.push_str(WRAPPING_UP);
+            }
         }
     }
     if !linked.is_empty() {

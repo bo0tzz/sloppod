@@ -546,3 +546,84 @@ async fn a_changed_description_clears_the_unattended_mark(db: PgPool) {
     assert_eq!(back.description, "done is green CI");
     assert!(!back.unattended);
 }
+
+fn wrapping(session: Uuid, note: &str) -> WrapUp {
+    WrapUp {
+        note: note.into(),
+        session_id: session,
+        repo: Some("bo0tzz/sloppod".into()),
+        branch: Some("sloppod/0123abcd".into()),
+        run_id: None,
+        at: chrono::Utc::now(),
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wrapped_up_item_is_handed_back_with_its_note_and_mark(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    let item = add(&db, graph, "fix", None).await;
+    mark_as_described(&db, DEV, item.id, "").await.unwrap();
+    let (first, second) = (session(&db).await, session(&db).await);
+    let as_first = Actor {
+        user: "dev",
+        session: Some(first),
+    };
+
+    // Only the session linked to it wraps it up, with a note.
+    assert!(matches!(
+        wrap_up(&db, as_first, item.id, &wrapping(first, "half done")).await,
+        Err(WorkError::Conflict(_))
+    ));
+    claim(&db, DEV, item.id, first).await.unwrap();
+    assert!(matches!(
+        wrap_up(&db, as_first, item.id, &wrapping(first, " ")).await,
+        Err(WorkError::Invalid(_))
+    ));
+    let wrapped = wrap_up(&db, as_first, item.id, &wrapping(first, " half done "))
+        .await
+        .unwrap();
+    // Unlinked and back on the frontier, its mark and description as they were.
+    assert!(wrapped.links.is_empty());
+    assert_eq!(wrapped.state, "open");
+    assert!(wrapped.unattended);
+    let note = wrapped.wrap_up().unwrap();
+    assert_eq!(
+        (note.note.as_str(), note.session_id, note.branch.as_deref()),
+        ("half done", first, Some("sloppod/0123abcd"))
+    );
+    assert_eq!(ready(&db, graph).await, ["fix"]);
+
+    // Undone, the link is back and the wrap-up gone; undone again, it's wrapped up again.
+    let history = item_history(&db, "dev", item.id).await.unwrap().unwrap();
+    let wrap = history.iter().rfind(|e| e.kind == "wrap_up").unwrap();
+    let inverse = undo(&db, DEV, wrap.id).await.unwrap();
+    let back = super::item(&db, "dev", item.id).await.unwrap().unwrap();
+    assert!(back.wrapped_up.is_none());
+    assert_eq!(back.state, "active");
+    assert_eq!(back.links[0].target, first.to_string());
+    undo(&db, DEV, inverse.id).await.unwrap();
+    let again = super::item(&db, "dev", item.id).await.unwrap().unwrap();
+    assert_eq!(again.wrap_up().map(|w| w.note.as_str()), Some("half done"));
+    assert!(again.links.is_empty());
+
+    // Another session linking it clears the wrap-up, and so does its being done.
+    claim(&db, DEV, item.id, second).await.unwrap();
+    assert!(
+        super::item(&db, "dev", item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .wrapped_up
+            .is_none()
+    );
+    let as_second = Actor {
+        user: "dev",
+        session: Some(second),
+    };
+    wrap_up(&db, as_second, item.id, &wrapping(second, "nearly"))
+        .await
+        .unwrap();
+    let done = move_state(&db, DEV, item.id, State::Done).await.unwrap();
+    assert!(done.wrapped_up.is_none());
+    assert!(done.unattended);
+}

@@ -6388,6 +6388,52 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   await expect(page.getByTestId('autopilot-slots')).toHaveValue('3');
 });
 
+test('a wrapped-up item shows where its work is, until a session takes it up again', async ({ page }) => {
+  const name = await workGraph(page, ['Half done']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const item = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.find(
+    (i: { title: string }) => i.title === 'Half done',
+  );
+  const session = await (await page.request.post('/api/v1/sessions', { data: { prompt: 'Work on it', work_item: item.id, grants: [] } })).json();
+  await page.request.post('/_mock/wrap-up', {
+    data: { item: item.id, session: session.id, note: 'The parser is done; the docs are left.', branch: 'sloppod/0123abcd' },
+  });
+  await page.reload();
+
+  // Back among what's ready, with its branch.
+  const row = workItemIn(page, 'work-ready', 'Half done');
+  await expect(row.getByTestId('work-wrapped-up')).toBeVisible();
+  await expect(row).toContainText('sloppod/0123abcd');
+  const detail = await openWorkItem(page, 'Half done');
+  await expect(detail.getByTestId('work-wrapped-up')).toContainText('The parser is done; the docs are left.');
+  await expect(detail.getByTestId('work-history')).toContainText('wrapped it up');
+  await page.keyboard.press('Escape');
+
+  // A session linking it again clears it.
+  await page.request.post('/api/v1/sessions', { data: { prompt: 'Carry on', work_item: item.id, grants: [] } });
+  await page.reload();
+  await expect(page.getByTestId('work-tree').locator('[data-testid="work-item"][data-title="Half done"]').getByTestId('work-wrapped-up')).toHaveCount(0);
+});
+
+test('a run stopped to wrap up starts nothing more and ends 20 minutes on', async ({ page }) => {
+  const name = await workGraph(page, ['Overnight']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  await page.reload();
+  const autopilot = page.getByTestId('autopilot');
+  await autopilot.getByRole('button', { name: 'Start a run' }).click();
+  const run = autopilot.getByTestId('autopilot-run');
+  await expect(run).toContainText('Running on');
+  await expect(run).not.toContainText('wrapping up');
+
+  await run.getByTestId('autopilot-wrap-up').click();
+  await expect(run).toContainText('It starts nothing more, and its sessions are wrapping up.');
+  await expect(run.getByTestId('autopilot-wrap-up')).toHaveCount(0);
+  const ends = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run.ends_at;
+  expect(Date.parse(ends) - Date.now()).toBeLessThanOrEqual(20 * 60_000);
+});
+
 test('the graph page follows the run as the runtime changes it, and keeps grants set through the API', async ({ page }) => {
   await page.clock.install();
   const name = await workGraph(page, ['Later']);

@@ -751,10 +751,14 @@ pub fn agent_state(response: &Value) -> Value {
 }
 
 /// The session prompt as agents are given it, for telemetry to name its version (#564): for each sample session, with
-/// its repository and without, with and without built-in subagents and memory, and with the work section it gets.
+/// its repository and without, with and without built-in subagents and memory, and with the work section it gets, held
+/// to an autopilot run and not.
 pub(crate) fn prompt_texts() -> Vec<String> {
     let mut texts = Vec::new();
-    for (_, session) in crate::texts::sample_sessions() {
+    for ((_, session), autopilot) in crate::texts::sample_sessions()
+        .into_iter()
+        .flat_map(|s| [(s.clone(), false), (s, true)])
+    {
         let work = crate::work::agent::prompt_for(
             &session,
             vec![(
@@ -764,6 +768,7 @@ pub(crate) fn prompt_texts() -> Vec<String> {
                 true,
                 "graph".into(),
             )],
+            autopilot,
         );
         for repo in [Some(crate::texts::SAMPLE_REPO.to_owned()), None] {
             let context = AgentContext {
