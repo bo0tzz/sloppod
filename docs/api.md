@@ -216,7 +216,10 @@ Accounts and keys the runtime uses on a user's behalf ([ADR 21](adr/0021-credent
 ```
 GET    /api/v1/capabilities       -> Definition[]
 POST   /api/v1/capabilities       -> Definition (201)  body: {name, description, mcp_url, credential_id?}; 400 for an invalid one (or one whose host is the runtime itself, loopback, unspecified or link-local), 409 for a name taken
+PATCH  /api/v1/capabilities/{id}  -> Definition   body: {description?, mcp_url?, credential_id?}; what's absent stays, a null credential_id takes it off; 400 as for POST, 404 for one not theirs, 409 for a sourced one's mcp_url
 DELETE /api/v1/capabilities/{id}  -> 204   grants of it stay, and stop working
+GET    /api/v1/capabilities/offered  -> OfferedServer[]
+POST   /api/v1/capabilities/offered  -> Definition (201)  body: {reference, name, description, credential_id?}; 400 for an invalid name or description, or a credential that doesn't fit; 404 for a server no source offers now; 409 for a name taken
 ```
 
 ```ts
@@ -224,11 +227,25 @@ type Definition = {
   id: string;
   name: string;           // 1 to 32 lowercase letters, digits and dashes, starting with a letter; not a built-in's name, "sloppod" or "memini"
   description: string;    // what it's for; the agent's list_grants and the grants list show it
-  mcp_url: string;        // the server's http(s) URL, without credentials in it
+  mcp_url: string;        // the server's http(s) URL, without credentials in it; a sourced one's is where its object is now (or was last, when it has none)
   credential_id?: string; // a "token" credential, attached to every request
   created_at: string;
+  source?: {reference: string; kind: string; object: string}; // added from a source: the object it follows
+  available?: boolean;    // a sourced one's: whether its object is available now
+};
+
+type OfferedServer = {
+  reference: string;      // how its source names it, e.g. "toolhive/MCPServer/tools/fetch"
+  name: string;           // the object's name, a suggestion for the definition's
+  kind: string;           // the source's kind of object, e.g. "MCPServer", "MCPServerEntry"
+  object: string;         // "namespace/name"
+  url: string;            // where it's reached now; "" while it has no address
+  available: boolean;     // Ready (an MCPServerEntry: Valid)
+  headers: string[];      // headers it takes from Secrets the runtime doesn't read
 };
 ```
+
+**Offered servers** (ADR 2, 2026-12-05, [#405](https://github.com/bo0tzz/sloppod/issues/405)): definition sources offer MCP servers to every user, so far the ToolHive operator's (see `docs/deploy.md`); offering grants nothing. `GET /api/v1/capabilities/offered` lists what they offer now, and `POST` adds one as the caller's own definition, with a name and description of their choosing. A server with `headers` takes them from Secrets the runtime doesn't read, so adding it takes a `token` credential whose `config.header` is one of them, holding the same value. A definition added this way records its object (`source`) and follows it: the proxy below sends each request to where the source says the object is then, and while it isn't available, or is gone from its source, a session's request gets `503` saying so (and the definition lists with `available: false`). Its URL isn't the owner's, so it can't be edited; its description and credential can.
 
 A `token` credential is a secret such a server takes: sent as `Authorization: Bearer <token>`, or, with `config.header`, as that header's value.
 
@@ -773,7 +790,7 @@ Session pods use four more endpoints, on their own port (8081, `sessions`); that
   - `request_code_review {head?, base?, repo?, focus?, whole?}` creates a `sloppod.code_review`: a review of a pushed branch (the session branch by default) against `base` (the default branch by default), or with `whole` of the whole tree at `head`, with nothing proposed. Its success text says so: no human is asked and nothing is carried out. For a whole tree it gives the tree's size, and says when that's more than the reviewer reads in one go. `request_review` takes it for the next round, with `update` limited to `{focus}`.
 - `/memini/*`: memini, for sessions with a `memory` grant, identified like `/mcp`. The runtime forwards each request to the owner's memini with the session's own key and namespace, and refuses memini's administration endpoints. The memini plugin's `MEMINI_BASE_URL` points here.
 - `/inference/*`: the Anthropic-compatible endpoint a session's model is on (#461), for sessions holding an `endpoint` grant, identified like `/mcp`. Only `POST /v1/messages` and `/v1/messages/count_tokens` are sent on, to the endpoint's URL with the path below `/inference`, with the endpoint's key as `authorization: Bearer` and `x-api-key` in place of the agent's placeholder; anything else, or a session without the grant or whose endpoint is gone, gets `403`. The request is read whole (up to 64 MiB); the answer streams back as it comes, with no limit on how long it takes, only on how long it goes quiet (10 minutes). Like `/servers/<name>`, it never reaches the runtime itself or a local address, and drops headers that say who or where a request is from. While the runtime is stopping it answers `503` with `retry-after`, and lets answers in flight finish (see docs/deploy.md). Claude Code's `ANTHROPIC_BASE_URL` points here. When the runtime traces turns (#487), the request goes on with a `traceparent` of the runtime's own `sloppod.inference` span in place of the agent's, so the endpoint's spans join the turn's trace.
-- `/servers/<name>` and below: the MCP server of a capability the user defined, or of a built-in that's one (`docs`, Context7's), for sessions granted it, identified like `/mcp`. The runtime forwards each request to the definition's `mcp_url`, or the built-in's (the bare path to the URL itself, paths below it appended), with the definition's `token` credential attached (a built-in's gets none) and the agent's own `authorization` and `cookie` headers dropped, and streams the answer back. It never goes back to the runtime itself, by its pod or Service address, or to a loopback, unspecified or link-local one: names are resolved for each connection and those addresses left out, so `502` if that leaves none. Redirects come back to the agent rather than being followed. A session without the grant gets `403`; a definition deleted, or deleted and made again under its name since it was granted, gets `404` or `403`. Each request is logged with the session and the server's name. The agent's MCP config lists each granted one under its name.
+- `/servers/<name>` and below: the MCP server of a capability the user defined, or of a built-in that's one (`docs`, Context7's), for sessions granted it, identified like `/mcp`. The runtime forwards each request to the definition's `mcp_url` (for one added from a source, the URL its source gives its object at that moment), or the built-in's (the bare path to the URL itself, paths below it appended), with the definition's `token` credential attached (a built-in's gets none) and the agent's own `authorization` and `cookie` headers dropped, and streams the answer back. It never goes back to the runtime itself, by its pod or Service address, or to a loopback, unspecified or link-local one: names are resolved for each connection and those addresses left out, so `502` if that leaves none. Redirects come back to the agent rather than being followed. A session without the grant gets `403`; a definition deleted, or deleted and made again under its name since it was granted, gets `404` or `403`; one whose source object isn't available (`Ready`, or `Valid` for an entry), is gone, or gives a URL that isn't http(s), gets `503`. Refusals are JSON-RPC errors (`-32603` for a `5xx`, `-32602` otherwise). Each request is logged with the session and the server's name. The agent's MCP config lists each granted one under its name.
 - `/otlp/v1/<signal>` (`metrics`, `logs`, `traces`): a session agent's OpenTelemetry export (#487), identified like `/mcp`, stamped with the calling session's resource attributes (any `sloppod.*` ones it sent at any level, nested key/value lists included, replaced, metrics named `sloppod.*` dropped, a `service.name` of `sloppod-runtime` replaced by the agent's name) and forwarded (up to 16 MiB) to the URL the deployment collects that signal at (`SLOPPOD_OTLP_METRICS`, `_LOGS`, `_TRACES`), without the pod's token; a signal that isn't collected gets `404`, a caller that isn't a session `403`, a body that isn't uncompressed `application/x-protobuf` `415`, or one that doesn't decode as the signal's export `400`. Sessions are pointed at it only for the signals that are collected (see docs/deploy.md).
 
 None of `/memini/*`, `/servers/<name>`, `/inference/*` and `/otlp/*` passes on headers that say who or where a request is from: `Forwarded`, `X-Real-IP`, any `X-Forwarded-*`, and the user header (`SLOPPOD_USER_HEADER`). The request comes from the runtime, so the agent could otherwise name any user to a service that trusts them.

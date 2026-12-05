@@ -126,10 +126,16 @@ async fn an_mcp_servers_question_reaches_the_user_and_its_answer_goes_back(db: s
     .unwrap()
     .expect("the definition");
     // What `/servers/logs` resolves a session's request to, grant and all.
-    let resolved = upstream(&db, "dev", &[grant(&definition)], "logs")
-        .await
-        .unwrap()
-        .expect("the session holds the grant");
+    let resolved = upstream(
+        &db,
+        &Default::default(),
+        "dev",
+        &[grant(&definition)],
+        "logs",
+    )
+    .await
+    .unwrap()
+    .expect("the session holds the grant");
     assert_eq!(resolved.mcp_url, definition.mcp_url);
 
     // The session and its agent, as the link presents them.

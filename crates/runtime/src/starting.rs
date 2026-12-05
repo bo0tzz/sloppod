@@ -536,6 +536,8 @@ mod tests {
             mcp_url: "http://vl:8080/mcp".into(),
             credential_id: None,
             created_at: chrono::Utc::now(),
+            source: None,
+            available: None,
         };
         let defs = [logs];
         let plan = WorkGraph {
