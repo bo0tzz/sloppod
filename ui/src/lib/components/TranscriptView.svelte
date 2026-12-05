@@ -158,7 +158,11 @@
         {#if item.type === 'user' && item.notice}
           <SystemNotice message={item} />
         {:else if item.type === 'user' || item.type === 'agent'}
-          <MessageView message={item} bundleUrl={item.type === 'agent' ? bundleUrl(index) : undefined} />
+          <MessageView
+            message={item}
+            bundleUrl={item.type === 'agent' ? bundleUrl(index) : undefined}
+            streaming={running && index === items.length - 1}
+          />
         {:else if item.type === 'thought'}
           <ThoughtView thought={item} active={running && index === items.length - 1} />
         {:else if item.type === 'tool' && highlighted.has(item.toolCallId) && onSeen}

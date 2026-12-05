@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { expect, test, type Page, type WebSocket as PageSocket, type WebSocketRoute } from './fixtures';
+import { expect, test, type Locator, type Page, type WebSocket as PageSocket, type WebSocketRoute } from './fixtures';
 import type { Proposal } from '../src/lib/api.ts';
 
 const FINAL = /Done\. The tests pass/;
@@ -6735,6 +6735,104 @@ async function expectInert(page: Page) {
   }
 }
 
+const FENCE = '```';
+const RICH = [
+  `${FENCE}rust\nfn main() {\n    let answer = 42;\n}\n${FENCE}`,
+  `${FENCE}\nplain text, no hint\n${FENCE}`,
+  'Inline $e^{i\\pi} + 1 = 0$ and \\(a^2 + b^2\\), and it costs $5 and $10.',
+  '$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n$$',
+  '\\[\\sqrt{x}\\]',
+  `${FENCE}mermaid\nflowchart LR\n  Start --> Finish\n${FENCE}`,
+].join('\n\n');
+
+/** What a diagram's image draws: the SVG in its `data:` URL. */
+async function diagramSvg(image: Locator) {
+  const src = (await image.getAttribute('src')) ?? '';
+  expect(src).toMatch(/^data:image\/svg\+xml;charset=utf-8,/);
+  return decodeURIComponent(src.slice(src.indexOf(',') + 1));
+}
+
+async function expectRich(message: Locator) {
+  const markdown = message.locator('.markdown');
+  const keyword = markdown.locator('code.hljs.language-rust span.hljs-keyword').first();
+  await expect(keyword).toHaveText('fn');
+  // No hint, no highlighting and no guessing.
+  const plain = markdown.locator('pre code').filter({ hasText: 'plain text, no hint' });
+  await expect(plain).not.toHaveAttribute('class', /./);
+  await expect(plain.locator('span')).toHaveCount(0);
+  // Inline, display and the bracket forms.
+  await expect(markdown.locator('.katex')).toHaveCount(4);
+  await expect(markdown.locator('.katex-display')).toHaveCount(2);
+  // Prices stay prose.
+  await expect(markdown.locator('p').filter({ hasText: 'it costs $5 and $10.' })).toHaveCount(1);
+  const diagram = markdown.locator('img.mermaid-diagram');
+  await expect(diagram).toHaveCount(1);
+  expect(await diagramSvg(diagram)).toContain('Finish');
+  return { keyword, diagram };
+}
+
+test('messages render highlighted code, maths and diagrams, in light and dark', async ({ page }) => {
+  await createSession(page, `Look at sloppod\n\n${RICH}`);
+  await finishTurn(page);
+  await page.request.post(`/_mock/say?session=${page.url().split('/').pop()}&text=${encodeURIComponent(RICH)}`);
+  const user = userMessages(page).first();
+  const agent = agentMessages(page).last();
+  await expectRich(user);
+  const { keyword, diagram } = await expectRich(agent);
+
+  const color = () => keyword.evaluate((node) => getComputedStyle(node).color);
+  const light = { keyword: await color(), diagram: await diagramSvg(diagram) };
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  await expect.poll(color).not.toBe(light.keyword);
+  await expect.poll(() => diagramSvg(diagram)).not.toBe(light.diagram);
+});
+
+test('code, maths and diagrams stay inert with hostile input', async ({ page }) => {
+  const hostile = [
+    `${FENCE}html\n<b>raw</b></code><script>window.pwned = 1</script><img src=x onerror="window.pwned = 2">\n${FENCE}`,
+    `${FENCE}\n</code></pre><script>window.pwned = 3</script>\n${FENCE}`,
+    `${FENCE}mermaid\nflowchart LR\n  A[Click me] --> B\n  click A "javascript:window.pwned = 4"\n  click B call pwn()\n  C["<img src=x onerror='window.pwned = 5'>"]\n${FENCE}`,
+    `${FENCE}mermaid\nthis is not a diagram\n${FENCE}`,
+    'Linked $\\href{javascript:window.pwned=6}{here}$ and $\\htmlClass{evil}{x}$ and $\\htmlStyle{position:fixed;inset:0}{y}$ and $\\url{javascript:alert(1)}$.',
+    'It costs $5 and $10, not more.',
+  ].join('\n\n');
+  const id = await createSession(page, 'Look at sloppod');
+  await finishTurn(page);
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent(hostile)}`);
+  const markdown = agentMessages(page).last().locator('.markdown');
+  await expect(markdown.locator('.katex')).toHaveCount(4);
+  await expect(markdown.locator('code.hljs.language-html')).toContainText('<b>raw</b></code><script>');
+  await expect(markdown.locator('pre code').filter({ hasText: '</code></pre><script>' })).toHaveCount(1);
+  // A diagram Mermaid can't read shows as its source.
+  await expect(markdown.locator('code.language-mermaid').filter({ hasText: 'this is not a diagram' })).toHaveCount(1);
+  const diagram = markdown.locator('img.mermaid-diagram');
+  await expect(diagram).toHaveCount(1);
+  const svg = await diagramSvg(diagram);
+  expect(svg).toContain('>Click<');
+  for (const banned of ['javascript:', 'onerror', 'onclick', '<script', 'foreignObject', 'pwn()']) expect(svg).not.toContain(banned);
+
+  await expect(markdown.locator('p').filter({ hasText: 'It costs $5 and $10, not more.' })).toHaveCount(1);
+  for (const selector of ['script', 'a[href^="javascript"]', '.evil', '[style*="fixed"]', 'img[onerror]', '[class*="pwn"]']) {
+    await expect(markdown.locator(selector), selector).toHaveCount(0);
+  }
+  for (const image of await markdown.locator('img').all()) expect(await image.getAttribute('src')).toMatch(/^data:/);
+  expect(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
+});
+
+test('a diagram in a message still streaming in shows as its source until the message is done', async ({ page }) => {
+  const id = await createSession(page, 'Look at sloppod');
+  // The turn waits on the user; what the agent says meanwhile is the last thing in a running turn.
+  await expect(permissionCard(page)).toBeVisible();
+  await page.request.post(
+    `/_mock/say?session=${id}&text=${encodeURIComponent(`${FENCE}mermaid\nflowchart LR\n  Half --> Way\n${FENCE}`)}`,
+  );
+  const message = agentMessages(page).filter({ hasText: 'Half --> Way' });
+  await expect(message.locator('code.language-mermaid')).toBeVisible();
+  await expect(message.locator('img.mermaid-diagram')).toHaveCount(0);
+  await finishTurn(page);
+  await expect(agentMessages(page).locator('img.mermaid-diagram')).toHaveCount(1);
+});
 test('sessions are tagged with their repository, and the list narrows to tags (ADR 31)', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   const tagged = await createSession(page, 'Tag me with the repository of sloppod');
