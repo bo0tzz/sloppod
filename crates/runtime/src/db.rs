@@ -851,7 +851,8 @@ pub async fn set_checkouts(
     taken_at: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
     let result = sqlx::query(
-        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4, checkouts_final = $5 \
+        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4, \
+         checkouts_final = $5 and (checkouts_running_since is null or $4 > checkouts_running_since) \
          where id = $1 and (checkouts_seen_at is null or checkouts_seen_at < $4)",
     )
     .bind(id)
@@ -864,9 +865,12 @@ pub async fn set_checkouts(
     Ok(result.rows_affected() > 0)
 }
 
-/// The session is being placed again: its last report no longer shows the workspace as it's left.
+/// A pod of the session is running again: its last report no longer shows the workspace as it's left, and no report
+/// taken before now, arriving late, counts as final either.
 pub async fn unfinal_checkouts(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("update sessions set checkouts_final = false where id = $1 and checkouts_final")
+    sqlx::query(
+        "update sessions set checkouts_final = false, checkouts_running_since = now() where id = $1",
+    )
         .bind(id)
         .execute(db)
         .await
