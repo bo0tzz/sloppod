@@ -17,6 +17,7 @@ mod elicitation_tests;
 mod endpoint;
 mod enforcer;
 mod events;
+mod fetch;
 mod github;
 mod grants;
 mod highlights;

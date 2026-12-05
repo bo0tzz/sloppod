@@ -451,6 +451,30 @@ test('an image removed while another is being prepared stays removed', async ({ 
   await expect(attachments).toHaveCount(1);
 });
 
+test('a message that is only a link to an image is sent as the image', async ({ page }) => {
+  await createSession(page, 'Look at my screenshots in sloppod');
+  await finishTurn(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+
+  await box.fill('https://images.example/cat.png');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(box).toHaveValue('');
+  const sent = userMessages(page).filter({ has: page.locator(`img[src="data:image/png;base64,${PIXEL}"]`) });
+  await expect(sent).toHaveCount(1);
+  await expect(sent).not.toContainText('images.example');
+
+  // While that turn runs, a link to something else is queued as it was written, as is one that can't be fetched,
+  // which says why.
+  const queued = page.getByTestId('queued-message');
+  await box.fill('https://example.com/a/page');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(queued.filter({ hasText: 'https://example.com/a/page' })).toHaveCount(1);
+  await box.fill('https://images.example/missing.png');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(queued.filter({ hasText: 'https://images.example/missing.png' })).toHaveCount(1);
+  await expect(page.getByText('the server answered 404 Not Found')).toBeVisible();
+});
+
 test('a file that is not an image is not attached', async ({ page }) => {
   await createSession(page, 'Look at my files in sloppod');
   await finishTurn(page);

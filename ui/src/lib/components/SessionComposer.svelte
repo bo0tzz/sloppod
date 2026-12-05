@@ -7,7 +7,7 @@
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
   import { queuedText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
-  import { attach, attachmentSrc, MAX_IMAGES, type Attachment } from '#lib/images.ts';
+  import { attach, attachmentSrc, imageLink, linkedImage, MAX_IMAGES, type Attachment } from '#lib/images.ts';
   import Composer from './Composer.svelte';
 
   let { view, onSend }: { view: SessionView; /** Called when a message is sent, so the chat can scroll to it (#48). */ onSend?: () => void } = $props();
@@ -146,13 +146,35 @@
     input.value = '';
   }
 
-  /** Sends the message and returns at once: its turn's outcome arrives later, as a toast if it went wrong. */
-  function send() {
-    const content = text.trim();
-    const sent = images;
+  /** A message that's only a link to an image goes as that image (#282); anything else, or a link that can't be
+   * fetched, as it was written. */
+  async function embedLink(content: string): Promise<Attachment[]> {
+    const link = view.imagesSupported ? imageLink(content) : null;
+    if (!link) return [];
+    attaching++;
+    try {
+      const image = await linkedImage(link);
+      return image ? [image] : [];
+    } catch (error) {
+      toastManager.warning({ title: "Sent the link, not the image: it couldn't be fetched", description: errorMessage(error) });
+      return [];
+    } finally {
+      attaching--;
+    }
+  }
+
+  /** Sends the message and returns once it's on its way: its turn's outcome arrives later, as a toast if it went
+   * wrong. */
+  async function send() {
     if (!canSend) return;
-    text = '';
-    images = [];
+    const written = text.trim();
+    const attached = images;
+    const embedded = attached.length ? [] : await embedLink(written);
+    const content = embedded.length ? '' : written;
+    const sent = embedded.length ? embedded : attached;
+    // What was written or added while a link was fetched stays in the box.
+    if (text.trim() === written) text = '';
+    images = images.filter((image) => !attached.includes(image));
     const id = crypto.randomUUID();
     const message: Outgoing = { id, text: content, ...(sent.length ? { images: sent } : {}) };
     onSend?.();

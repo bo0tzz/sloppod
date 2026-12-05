@@ -1,11 +1,13 @@
 import type { ToolCallContent } from '#lib/acp/types.ts';
+import { api } from '#lib/api.ts';
 
 /**
  * Images attached to a prompt, as the `image` content blocks they're sent as. They go into the session's event log
  * and the agent's context, so each is scaled down and re-encoded until it fits the model's limits.
  */
 
-export type Attachment = { mimeType: string; data: string };
+/** `uri` is where an image from a link came from. */
+export type Attachment = { mimeType: string; data: string; uri?: string };
 
 /** The longest side the model looks at; a larger image only costs more. */
 const MAX_SIDE = 1568;
@@ -49,6 +51,21 @@ export async function attach(file: File): Promise<Attachment> {
     if (blob && blob.size <= MAX_BYTES) return encode(blob);
   }
   throw new Error(`${file.name || 'That image'} is too big to send`);
+}
+
+/** The link a message is, when it's only an http(s) link: it may be to an image (#282). */
+export function imageLink(text: string): string | null {
+  if (!/^https?:\/\/\S+$/i.test(text)) return null;
+  return URL.canParse(text) ? text : null;
+}
+
+/** The image at a link as an attachment, fetched by the runtime and prepared as a pasted one; null for a link to
+ * something that isn't an image. */
+export async function linkedImage(url: string): Promise<Attachment | null> {
+  const blob = await api.imageLink(url);
+  if (!blob) return null;
+  const name = new URL(url).pathname.split('/').pop() || 'The image';
+  return { ...(await attach(new File([blob], name, { type: blob.type }))), uri: url };
 }
 
 export const attachmentSrc = (image: Attachment) => `data:${image.mimeType};base64,${image.data}`;
