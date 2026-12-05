@@ -187,6 +187,8 @@ mod tests {
             "spawn_session",
             "highlight",
             "name_session",
+            "add_tag",
+            "remove_tag",
             "ask_user",
             "list_work",
             "update_work",

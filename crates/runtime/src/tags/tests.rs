@@ -287,3 +287,72 @@ async fn a_tag_named_after_the_longest_repository_can_be_added_by_name(db: PgPoo
     add_to_session(&db, "alice", other, &repo).await.unwrap();
     assert_eq!(tags_of(&db, other).await, [repo]);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_agent_tags_its_session_with_an_existing_tag_and_takes_it_off(db: PgPool) {
+    create(&db, "alice", "UI", &[]).await.unwrap();
+    let id = session(&db, "alice", &[]).await;
+
+    let said = agent_add(&db, "alice", id, "ui").await.unwrap();
+    assert_eq!(said, "The session is tagged UI.");
+    assert_eq!(tags_of(&db, id).await, ["UI"]);
+    assert!(
+        agent_add(&db, "alice", id, " UI ")
+            .await
+            .unwrap()
+            .contains("already")
+    );
+    assert_eq!(tags_of(&db, id).await, ["UI"]);
+
+    agent_remove(&db, "alice", id, "UI").await.unwrap();
+    assert!(tags_of(&db, id).await.is_empty());
+    let err = agent_remove(&db, "alice", id, "UI").await.unwrap_err();
+    assert!(err.contains("doesn't have"), "{err}");
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_agent_cant_create_tags_or_use_anothers(db: PgPool) {
+    create(&db, "alice", "ui", &[]).await.unwrap();
+    create(&db, "alice", "homelab", &[]).await.unwrap();
+    create(&db, "bob", "secret", &[]).await.unwrap();
+    let id = session(&db, "alice", &[]).await;
+
+    for name in ["new", "secret"] {
+        let err = agent_add(&db, "alice", id, name).await.unwrap_err();
+        assert!(err.contains("homelab, ui"), "{err}");
+        assert!(
+            !err.contains("secret, ") && !err.contains(", secret"),
+            "{err}"
+        );
+        let err = agent_remove(&db, "alice", id, name).await.unwrap_err();
+        assert!(err.contains("homelab, ui"), "{err}");
+    }
+    assert_eq!(list(&db, "alice").await.unwrap().len(), 2);
+    assert!(tags_of(&db, id).await.is_empty());
+
+    let err = agent_add(&db, "carol", id, "x").await.unwrap_err();
+    assert!(err.contains("no tags"), "{err}");
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_agent_tagging_waits_for_a_delete_in_progress_and_is_then_refused(db: PgPool) {
+    create(&db, "alice", "ui", &[]).await.unwrap();
+    let id = session(&db, "alice", &[]).await;
+
+    // Another change holds the owner's lock and deletes the tag, as a merge or delete does.
+    let mut tx = db.begin().await.unwrap();
+    lock(&mut tx, "alice").await.unwrap();
+    let pool = db.clone();
+    let agent = tokio::spawn(async move { agent_add(&pool, "alice", id, "ui").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!agent.is_finished(), "the agent didn't wait for the lock");
+    sqlx::query("delete from tags where owner = 'alice'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let err = agent.await.unwrap().unwrap_err();
+    assert!(err.contains("isn't one of the owner's tags"), "{err}");
+    assert!(tags_of(&db, id).await.is_empty());
+}
