@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Button, Checkbox, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
+  import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
   import { onMount, untrack } from 'svelte';
   import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
@@ -8,13 +8,19 @@
 
   /**
    * A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to
-   * aim a run at. `onRun` hears the run going (or none) whenever it's looked at, for the page to show elsewhere.
+   * name what a run is aimed at. `onRun` hears the run going (or none) whenever it's looked at, for the page to show elsewhere.
+   * Kept while hidden, it looks at the run again each time it's `shown`, as one may have started elsewhere meanwhile.
    */
   let {
     graphId,
     items = [],
+    shown = true,
     onRun,
-  }: { graphId: string; items?: WorkItem[]; onRun?: (run: AutopilotRun | null) => void } = $props();
+  }: { graphId: string; items?: WorkItem[]; shown?: boolean; onRun?: (run: AutopilotRun | null) => void } = $props();
+
+  $effect(() => {
+    if (shown) untrack(() => void refresh());
+  });
 
   $effect(() => {
     const run = autopilot?.run ?? null;
@@ -163,39 +169,10 @@
     );
   }
 
-  /** The item a new run is aimed at, which it goes until is done; none for a run until a time. */
-  let aim = $state('');
-  /** What a run aimed at `aim` would work through, once loaded: again whenever the graph's items are, as marks, blocks and
-   * states change what it needs. */
-  let loadedNeeds = $state<{ target: string; items: WorkItem[] } | null>(null);
-  const needs = $derived(loadedNeeds && loadedNeeds.target === aim ? loadedNeeds.items : null);
-  const aimable = $derived(items.filter((i) => i.state !== 'done' && i.state !== 'dropped'));
-  $effect(() => {
-    const target = aim;
-    void items;
-    if (!target) return;
-    api
-      .autopilotNeeds(graphId, target)
-      .then((loaded) => {
-        if (aim === target) loadedNeeds = { target, items: loaded.items };
-      })
-      .catch(() => {});
-  });
-  const unmarked = $derived((needs ?? []).filter((i) => !i.unattended));
-  /** What a grooming session would get ready: the unmarked items nobody's on. */
-  const toGroom = $derived(unmarked.filter((i) => i.state === 'open'));
-  let groom = $state(true);
-
   function start(event: SubmitEvent) {
     event.preventDefault();
-    const until = aim
-      ? { target: aim, groom: groom && toGroom.length > 0 }
-      : { ends_at: autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString() };
-    void act("Couldn't start the run", async () => {
-      const started = await api.startAutopilotRun(graphId, until);
-      aim = '';
-      if (started.groom_error) toastManager.warning({ title: "The run started, but its grooming session didn't", description: started.groom_error });
-    });
+    const ends_at = autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString();
+    void act("Couldn't start the run", () => api.startAutopilotRun(graphId, { ends_at }));
   }
 
   const stop = (run: AutopilotRun, sessions: 'finish' | 'wrap_up' | 'park') =>
@@ -290,18 +267,7 @@
       <form class="flex flex-col gap-3 rounded-lg border border-light-200 p-3" onsubmit={start} data-testid="autopilot-start">
         <Heading tag="h3" size="tiny">Start a run</Heading>
         <div class="grid items-start gap-3 sm:grid-cols-2">
-          <div>
-            <Field label="Aim at" description="An item to work towards: the run starts only what it needs, until it's done.">
-              <Select
-                options={[{ value: '', label: 'Nothing: every ready item' }, ...aimable.map((i) => ({ value: i.id, label: i.title }))]}
-                value={aim}
-                onChange={(value) => (aim = String(value))}
-              />
-            </Field>
-          </div>
-          {#if aim}
-            <!-- An aimed run has no time of its own. -->
-          {:else if windows}
+          {#if windows}
             <div>
               <Field label="Until" description="The end of a five-hour window: a run fills the account's windows until then.">
                 <Select
@@ -329,11 +295,7 @@
             disabled={busy ||
               unsaved ||
               !autopilot.settings.account ||
-              (aim
-                ? needs === null || (!!windows && !windows.metrics_query)
-                : windows
-                  ? !windows.metrics_query || windows.boundaries.length === 0
-                  : !endsAt)}
+              (windows ? !windows.metrics_query || windows.boundaries.length === 0 : !endsAt)}
           >
             Start a run
           </Button>
@@ -348,25 +310,9 @@
             </Text>
           {/if}
         </div>
-        {#if aim && needs}
-          <div data-testid="autopilot-needs">
-            <Text size="small" color="muted">
-              It works through {needs.length === 1 ? 'this item' : `these ${needs.length} items`}, as each is ready, until
-              {itemTitle(aim)} is done.
-              {#if unmarked.length > 0}
-                Not marked unattended, so not started, and holding the run up until you mark or finish them:
-                {unmarked.map((i) => i.title).join(', ')}.
-              {/if}
-            </Text>
-            {#if toGroom.length > 0}
-              <label class="mt-1 flex items-center gap-2 text-sm">
-                <Checkbox bind:checked={groom} aria-label="Groom them" size="tiny" />
-                Also start a session that grooms {toGroom.length === 1 ? 'it' : 'them'}: it asks you what only you can decide,
-                and proposes marking each for you to approve.
-              </label>
-            {/if}
-          </div>
-        {/if}
+        <Text size="small" color="muted">
+          To work towards one item until it's done, start a session for it, or open it if it's under way: one that waits on others offers a run aimed at it.
+        </Text>
       </form>
     {/if}
 

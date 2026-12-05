@@ -150,7 +150,7 @@
       {/if}
       <!-- Kept while the items show, so a run being set up there keeps its choices. -->
       <div class={view === 'autopilot' ? '' : 'hidden'}>
-        <AutopilotSection {graphId} {items} onRun={(now) => (run = now)} />
+        <AutopilotSection {graphId} {items} shown={view === 'autopilot'} onRun={(now) => (run = now)} />
       </div>
       {#if view === 'items' && !graph}
         {#if !error}<div class="flex justify-center py-12"><LoadingSpinner size="large" /></div>{/if}

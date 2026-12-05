@@ -5,6 +5,7 @@
   import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import { ancestors, describeEvent, linkHref, linkKinds, linkLabel, siblings, stateColor } from '#lib/work.ts';
+  import AimedRunOffer from './AimedRunOffer.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
 
@@ -189,6 +190,9 @@
             </Button>
           {/if}
         </section>
+        {#if item.state === 'active'}
+          <AimedRunOffer {item} onStarted={onClose} />
+        {/if}
 
         {#if error}
           <Alert color="danger" size="small">{error}</Alert>

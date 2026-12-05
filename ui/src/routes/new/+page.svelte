@@ -6,6 +6,7 @@
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount, tick } from 'svelte';
   import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import Composer from '#lib/components/Composer.svelte';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
@@ -309,6 +310,7 @@
             onclick={unpick}
           />
         </div>
+        <AimedRunOffer {item} disabled={sending} />
       {:else if ready.length > 0}
         <div class="mt-6 flex w-full flex-col items-center gap-2" data-testid="new-ready">
           <Text color="muted" size="small">Or pick up what's ready:</Text>
