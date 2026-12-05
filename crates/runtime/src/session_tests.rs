@@ -2081,7 +2081,7 @@ async fn the_first_message_is_forgotten_only_once_a_turn_starts_with_it() {
             &h.agent,
             "agent-session".into(),
             json!({}),
-            Some("Hello".into()),
+            Some(vec![json!({"type": "text", "text": "Hello"})]),
         )
         .await;
     let request = loop {
@@ -2101,7 +2101,13 @@ async fn a_first_message_taken_for_a_replaced_agent_stays_stored_for_the_next() 
     let (_new, mut to_new) = replace_agent(&h).await;
     h.hub
         .clone()
-        .run_queued(h.id, old, Some("Hello".into()), Vec::new(), None)
+        .run_queued(
+            h.id,
+            old,
+            Some(vec![json!({"type": "text", "text": "Hello"})]),
+            Vec::new(),
+            None,
+        )
         .await;
     // Not run, not forgotten, and not queued in memory either: the next agent reads it from the store. With
     // nothing else to requeue, the new agent isn't sent an empty turn.
@@ -2119,7 +2125,7 @@ async fn an_adopted_idle_agent_runs_the_first_message_it_never_got() {
         .pending_prompts
         .lock()
         .unwrap()
-        .insert(h.id, "Hello".into());
+        .insert(h.id, vec![json!({"type": "text", "text": "Hello"})]);
     h.hub
         .adopt_agent(
             h.id,
@@ -2152,7 +2158,7 @@ async fn a_first_message_that_cant_be_marked_taken_isnt_run() {
         .pending_prompts
         .lock()
         .unwrap()
-        .insert(h.id, "Hello".into());
+        .insert(h.id, vec![json!({"type": "text", "text": "Hello"})]);
     h.store
         .fail_clearing
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2162,7 +2168,7 @@ async fn a_first_message_that_cant_be_marked_taken_isnt_run() {
             &h.agent,
             "agent-session".into(),
             json!({}),
-            Some("Hello".into()),
+            Some(vec![json!({"type": "text", "text": "Hello"})]),
         )
         .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2173,13 +2179,8 @@ async fn a_first_message_that_cant_be_marked_taken_isnt_run() {
         }
     }
     assert_eq!(
-        h.store
-            .pending_prompts
-            .lock()
-            .unwrap()
-            .get(&h.id)
-            .map(String::as_str),
-        Some("Hello")
+        h.store.pending_prompts.lock().unwrap().get(&h.id).cloned(),
+        Some(vec![json!({"type": "text", "text": "Hello"})])
     );
     assert_eq!(h.phase().await, "idle");
 }

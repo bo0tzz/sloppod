@@ -1,3 +1,5 @@
+import type { Attachment } from './images.ts';
+
 export type Phase = 'starting' | 'idle' | 'working' | 'waiting' | 'disconnected' | 'parked' | 'stopped';
 
 export type Session = {
@@ -125,6 +127,8 @@ export type NewSession = {
   model?: string;
   /** The work item it's for: linked from the start, which claims it, with a `work` grant of its graph. Needs `grants`. */
   work_item?: string;
+  /** Images sent with the first message; with any, `prompt` may be empty. */
+  images?: Attachment[];
 };
 
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */

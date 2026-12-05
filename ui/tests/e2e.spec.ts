@@ -475,6 +475,30 @@ test('a message that is only a link to an image is sent as the image', async ({ 
   await expect(page.getByText('the server answered 404 Not Found')).toBeVisible();
 });
 
+test("a new session's first message can be images, or a link to one", async ({ page }) => {
+  const image = `img[src="data:image/png;base64,${PIXEL}"]`;
+  await page.goto('/new');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('https://images.example/cat.png');
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const first = userMessages(page).filter({ has: page.locator(image) });
+  await expect(first).toHaveCount(1);
+  await expect(first).not.toContainText('images.example');
+  // Named for the link until the agent names it.
+  await expect(page.getByTestId('session-title')).toHaveText('https://images.example/cat.png');
+
+  // Picked, pasted or dropped, with text or alone.
+  await page.goto('/new');
+  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await handImage(page, 'paste', 'b.png');
+  await expect(page.getByTestId('attachment')).toHaveCount(2);
+  await box.fill('What do these show?');
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  await expect(userMessages(page).filter({ hasText: 'What do these show?' }).locator('img')).toHaveCount(2);
+});
+
 test('a file that is not an image is not attached', async ({ page }) => {
   await createSession(page, 'Look at my files in sloppod');
   await finishTurn(page);

@@ -36,6 +36,19 @@ pub mod api {
         /// and holds a `work` grant of its graph. Needs `grants`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub work_item: Option<Uuid>,
+        /// Images sent with the first message; with any, `prompt` may be empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub images: Vec<PromptImage>,
+    }
+
+    /// An image in a prompt, as an ACP `image` block carries it: base64 `data`, and the link it came from as `uri`.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PromptImage {
+        pub mime_type: String,
+        pub data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub uri: Option<String>,
     }
 
     /// One grant of a starting set: a capability, its params (`{repo}` for a repository), and the credential it acts

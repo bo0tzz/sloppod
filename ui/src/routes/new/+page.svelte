@@ -8,7 +8,11 @@
   import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
+  import AttachmentList from '#lib/components/AttachmentList.svelte';
   import Composer from '#lib/components/Composer.svelte';
+  import ImagePicker from '#lib/components/ImagePicker.svelte';
+  import { app } from '#lib/app-connection.svelte.ts';
+  import { Attachments } from '#lib/attachments.svelte.ts';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
@@ -18,6 +22,11 @@
   let text = $state(loadDraft(DRAFT));
   $effect(() => saveDraft(DRAFT, text));
   let sending = $state(false);
+  // Not kept as part of the draft: they're only in the box until sent.
+  const attachments = new Attachments();
+  const canSend = $derived(
+    !sending && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
+  );
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
@@ -233,10 +242,13 @@
 
   async function send() {
     const prompt = text.trim();
-    if (!prompt || sending) return;
+    if (!canSend) return;
     sending = true;
     error = null;
     try {
+      const attached = attachments.images;
+      const embedded = attached.length || !app.imagesSupported ? [] : await attachments.embedLink(prompt);
+      const images = embedded.length ? embedded : attached;
       // A suggestion for an earlier draft isn't sent for this one: the suggestion for it is waited for, so what the
       // user didn't change follows their message.
       // What's sent comes from the suggestion for this prompt, not from the card, which the user may have kept typing
@@ -259,12 +271,15 @@
       const repoRows = touched.repos || !set ? rows : suggestedRows(itemRepo ?? set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
-        prompt,
+        // A link sent as its image is sent as only that; the suggestion above was still for it.
+        prompt: embedded.length ? '' : prompt,
         title: title.trim() || undefined,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
         work_item: item?.id,
+        ...(images.length ? { images } : {}),
       });
       sessions.upsert(session);
+      attachments.images = [];
       saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
     } catch (e) {
@@ -367,12 +382,24 @@
     placeholder="Message the agent…"
     sendLabel="Send"
     sendIcon={mdiSend}
-    canSend={text.trim().length > 0 && !sending}
+    {canSend}
     {sending}
     onSend={send}
+    onFiles={app.imagesSupported ? (files) => attachments.add(files) : undefined}
+    attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
     notice={error ? notice : undefined}
-  />
+  >
+    {#snippet leading()}
+      {#if app.imagesSupported}
+        <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
+      {/if}
+    {/snippet}
+  </Composer>
 </div>
+
+{#snippet attachmentList()}
+  <AttachmentList {attachments} />
+{/snippet}
 
 {#snippet notice()}
   {#if error?.noAccount}

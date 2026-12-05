@@ -989,6 +989,7 @@ async fn launch(
             workspace_copied_from: None,
             work_item: new.work_item,
             run: new.run,
+            images: &[],
         },
     )
     .await?;

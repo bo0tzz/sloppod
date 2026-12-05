@@ -66,8 +66,8 @@ pub trait SessionStore: Send + Sync {
     async fn forget_question(&self, question: Uuid) -> sqlx::Result<()>;
     /// Every kept question, `(session, question, questions)`, oldest first, for after a restart.
     async fn questions(&self) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>>;
-    /// The session's first message, until a turn has started with it.
-    async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<String>>;
+    /// The session's first message as prompt blocks, until a turn has started with it.
+    async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<Vec<Value>>>;
     /// Forgets the session's first message, once a turn has started with it.
     async fn clear_pending_prompt(&self, id: Uuid) -> sqlx::Result<()>;
     /// Sets when the session, waiting for its usage limit, carries on; none when it isn't waiting.
@@ -163,7 +163,7 @@ impl SessionStore for PgStore {
         db::events_after(&self.0, id, after, before, limit).await
     }
 
-    async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<String>> {
+    async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<Vec<Value>>> {
         db::pending_prompt(&self.0, id).await
     }
 
@@ -229,7 +229,7 @@ pub mod memory {
         /// Questions from `ask_user`, until they're answered.
         pub questions: Mutex<Vec<(Uuid, Uuid, Value)>>,
         /// Sessions' first messages, until a turn starts with them.
-        pub pending_prompts: Mutex<HashMap<Uuid, String>>,
+        pub pending_prompts: Mutex<HashMap<Uuid, Vec<Value>>>,
         /// Sessions whose first message a turn has started with.
         pub cleared_prompts: Mutex<Vec<Uuid>>,
         /// Makes clearing a first message fail, as a lost database would.
@@ -479,7 +479,7 @@ pub mod memory {
             Ok(self.questions.lock().unwrap().clone())
         }
 
-        async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<String>> {
+        async fn pending_prompt(&self, id: Uuid) -> sqlx::Result<Option<Vec<Value>>> {
             Ok(self.pending_prompts.lock().unwrap().get(&id).cloned())
         }
 

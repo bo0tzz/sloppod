@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::json;
 use sloppod_contracts::{Grant, capability, find_repo};
 use sloppod_protocol::api::{
-    Decision, NewCredential, NewSession, NewStandingApproval, ProposalStatus, ReviewPolicy,
-    StartingGrant,
+    Decision, NewCredential, NewSession, NewStandingApproval, PromptImage, ProposalStatus,
+    ReviewPolicy, StartingGrant,
 };
 use uuid::Uuid;
 
@@ -25,7 +25,12 @@ pub fn routes() -> Router<AppState> {
         .route("/me", get(me))
         .route("/image-link", post(image_link))
         .route("/settings", get(get_settings).put(put_settings))
-        .route("/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/sessions",
+            get(list_sessions)
+                .post(create_session)
+                .layer(axum::extract::DefaultBodyLimit::max(NEW_SESSION_BYTES)),
+        )
         .route("/sessions/suggest", post(suggest_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/repos", post(add_repo))
@@ -774,15 +779,58 @@ pub(crate) fn derive_repo(prompt: &str, repos: &[String]) -> Option<String> {
     }
 }
 
+/// The most images a first message carries, as the UI allows for any message.
+const MAX_IMAGES: usize = 10;
+/// The largest image, base64-encoded, the model's API takes.
+const MAX_IMAGE_DATA: usize = 5 << 20;
+/// A new session's body: up to [`MAX_IMAGES`] images, and room for the rest.
+const NEW_SESSION_BYTES: usize = MAX_IMAGES * MAX_IMAGE_DATA + (1 << 20);
+
+/// A first message's images as ACP image blocks, or why they can't be sent.
+fn image_blocks(images: &[PromptImage]) -> Result<Vec<serde_json::Value>, String> {
+    use base64::Engine;
+    if images.len() > MAX_IMAGES {
+        return Err(format!("a message carries at most {MAX_IMAGES} images"));
+    }
+    images
+        .iter()
+        .map(|image| {
+            if !matches!(
+                image.mime_type.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                return Err(format!(
+                    "{} isn't an image type the model takes",
+                    image.mime_type
+                ));
+            }
+            if image.data.len() > MAX_IMAGE_DATA
+                || base64::engine::general_purpose::STANDARD
+                    .decode(&image.data)
+                    .is_err()
+            {
+                return Err("an image is too big or isn't base64".into());
+            }
+            let mut block =
+                json!({"type": "image", "mimeType": image.mime_type, "data": image.data});
+            if let Some(uri) = &image.uri {
+                block["uri"] = json!(uri);
+            }
+            Ok(block)
+        })
+        .collect()
+}
+
 async fn create_session(
     State(state): State<AppState>,
     User(user): User,
     Json(new): Json<NewSession>,
 ) -> ApiResult<impl IntoResponse> {
     let prompt = new.prompt.trim();
-    if prompt.is_empty() {
+    if prompt.is_empty() && new.images.is_empty() {
         return Err(bad_request("a session starts from a message"));
     }
+    let images = image_blocks(&new.images).map_err(bad_request)?;
     let agent = new.agent.as_deref().unwrap_or("claude-code");
     let Some(adapter) = state.agents.get(agent) else {
         return Err(bad_request(format!("there's no agent called {agent}")));
@@ -886,7 +934,13 @@ async fn create_session(
         .filter(|t| !t.is_empty());
     let title = custom
         .map(str::to_owned)
-        .unwrap_or_else(|| default_title(prompt));
+        .unwrap_or_else(|| match new.images.first() {
+            // An image alone is named for the link it came from, if it did.
+            Some(image) if prompt.is_empty() => {
+                default_title(image.uri.as_deref().unwrap_or("Image"))
+            }
+            _ => default_title(prompt),
+        });
     let row = lifecycle::start_session(
         &state,
         id,
@@ -905,6 +959,7 @@ async fn create_session(
             workspace_copied_from: None,
             work_item: item.as_ref().map(|item| item.id),
             run: None,
+            images: &images,
         },
     )
     .await
