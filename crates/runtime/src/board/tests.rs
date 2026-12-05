@@ -974,3 +974,59 @@ async fn a_plan_reaches_sessions_on_neighbouring_items_with_the_graphs_grant(db:
     let blocker = on("blocker", blocked.id, std::slice::from_ref(&work)).await;
     assert_eq!(plans_told(&db, blocker.id).await.len(), 1);
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_change_that_takes_a_plan_off_a_sessions_work_tells_it(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
+    let api = session(&db, "api", &[repo_grant("sloppod/api")]).await;
+    let ui = session(&db, "ui", &[repo_grant("sloppod/ui")]).await;
+    fake.changes("sloppod/api", &["src/api/auth.rs"]);
+    fake.changes("sloppod/ui", &["src/ui/page.ts"]);
+    for (s, branch) in [(&api, "sloppod/api"), (&ui, "sloppod/ui")] {
+        branch_changed(&db, &hub, &fake, s, "o/r", branch, None)
+            .await
+            .unwrap();
+    }
+    let id = plan_id(
+        &plan(
+            &db,
+            &hub,
+            &poster,
+            json!({"what": "w", "paths": ["src/api"]}),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(plans_told(&db, api.id).await.len(), 1);
+    assert!(plans_told(&db, ui.id).await.is_empty());
+
+    // Its paths move from one session's files to the other's: one hears it no longer applies, the other hears of it.
+    let answer = plan(&db, &hub, &poster, json!({"id": id, "paths": ["src/ui"]}))
+        .await
+        .unwrap();
+    assert!(
+        answer.contains("\"ui\"") && !answer.contains("\"api\""),
+        "{answer}"
+    );
+    let told = plans_told(&db, api.id).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[1].contains("no longer touches your work"),
+        "{}",
+        told[1]
+    );
+    assert_eq!(plans_told(&db, ui.id).await.len(), 1);
+
+    // A change that keeps it off the first session's work tells it nothing more; one that brings it back does.
+    plan(&db, &hub, &poster, json!({"id": id, "what": "w2"}))
+        .await
+        .unwrap();
+    assert_eq!(plans_told(&db, api.id).await.len(), 2);
+    plan(&db, &hub, &poster, json!({"id": id, "paths": ["src"]}))
+        .await
+        .unwrap();
+    let told = plans_told(&db, api.id).await;
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[2].contains("changed its plan"), "{}", told[2]);
+}

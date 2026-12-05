@@ -3803,6 +3803,17 @@ pub async fn plan_delivered(
     .map(|_| ())
 }
 
+/// Forgets that `session` was told of plan `post`, once a change took the plan off its work: it hears of the plan
+/// again if its work comes to overlap it.
+pub async fn plan_undelivered(db: &PgPool, post: Uuid, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query("delete from board_deliveries where post_id = $1 and session_id = $2")
+        .bind(post)
+        .bind(session)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// The sessions told of plan `post` that are still running or parked, to hear that it was withdrawn.
 pub async fn plan_told(db: &PgPool, post: Uuid) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(

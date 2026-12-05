@@ -35,13 +35,12 @@ pub fn tools(session: &sloppod_contracts::SessionContext) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "what": {"type": "string", "description": "What you're about to change and how it affects others' work, in a few sentences"},
-                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "The files or directories it touches, relative to the repository's root"},
+                    "what": {"type": "string", "description": "What you're about to change and how it affects others' work, in a few sentences. Required for a new plan; when changing one, give `what`, `paths` or both"},
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "The files or directories it touches, relative to the repository's root. Required for a new plan"},
                     "repo": {"type": "string", "description": "owner/name; the repository you can push to, if only one"},
                     "branch": {"type": "string", "description": "The branch the work is on, whose pull request ends the plan: your session branch (the default) or one named after it"},
                     "id": {"type": "string", "description": "A plan of yours to change instead of posting a new one"},
                 },
-                "required": ["what", "paths"],
             },
         }));
         tools.push(json!({
@@ -205,13 +204,40 @@ async fn post(
             .map_err(failed)?
         }
     };
+    let edited = arguments["id"].is_string();
     let reached = deliver(db, hub, session.id, Some(plan.id), None)
         .await
         .map_err(|e| format!("posted plan {}, but couldn't deliver it: {e}", plan.id))?;
+    // A change that takes the plan off a session's work is news to it too, as a withdrawal would be.
+    if edited {
+        let dropped = async {
+            for other in db::plan_told(db, plan.id).await? {
+                if reached.iter().any(|(id, _)| *id == other) {
+                    continue;
+                }
+                let text = format!(
+                    "sloppod: session \"{}\" ({}) changed its plan {} on the board of {}, which no longer touches \
+                     your work; what it told you of it before no longer applies.",
+                    session.title, session.id, plan.id, plan.repo
+                );
+                hub.notify_info(other, text).await;
+                db::plan_undelivered(db, plan.id, other).await?;
+            }
+            Ok::<_, sqlx::Error>(())
+        };
+        dropped.await.map_err(failed)?;
+    }
     let reached = match reached.len() {
         0 => "It overlaps no other session's work yet; a session whose work comes to overlap it hears of it then."
             .to_owned(),
-        _ => format!("It reached: {}.", reached.join(", ")),
+        _ => format!(
+            "It reached: {}.",
+            reached
+                .iter()
+                .map(|(id, title)| format!("\"{title}\" ({id})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     };
     Ok(format!(
         "Posted plan {} on the board of {}. {reached} Change it with `{POST}` and its `id`, or take it back with `{WITHDRAW}`.",
@@ -220,15 +246,15 @@ async fn post(
 }
 
 /// Tells the sessions plans reach that weren't told of them as they are now: those of `plan`, or those reaching
-/// `session`, from the anchor session's point of view (`plan`'s session, or `session`). Answers whom it told, by
-/// title.
+/// `session`, from the anchor session's point of view (`plan`'s session, or `session`). Answers whom it told: id
+/// and title.
 pub(super) async fn deliver(
     db: &PgPool,
     hub: &Arc<Hub>,
     anchor: Uuid,
     plan: Option<Uuid>,
     session: Option<Uuid>,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<Vec<(Uuid, String)>> {
     let mut told = Vec::new();
     for reach in db::plan_reach(db, anchor, plan, session).await? {
         let Some(target) = db::get_session(db, reach.session_id).await? else {
@@ -251,7 +277,7 @@ pub(super) async fn deliver(
         hub.notify_info(target.id, delivered(&post, &from, &reach.files, by_item))
             .await;
         db::plan_delivered(db, post.id, target.id, post.updated_at).await?;
-        told.push(format!("\"{}\" ({})", target.title, target.id));
+        told.push((target.id, target.title));
     }
     Ok(told)
 }
