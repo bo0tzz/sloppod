@@ -529,15 +529,20 @@ They're ordered by rank: siblings by their own, and items under different parent
 
 ### Autopilot
 
-Graph autopilot ([ADR 32](adr/0032-graph-autopilot.md), #543): the owner hands one of their accounts over until a time they pick, and the runtime starts sessions for the graph's ready items marked `unattended`. Only the owner sets it up and starts a run; no agent tool does. On a Claude account a run paces itself by the account's five-hour windows; on an endpoint it keeps its slots filled. Its sessions wrap up before its end.
+Graph autopilot ([ADR 32](adr/0032-graph-autopilot.md), #543): the owner hands one of their accounts over until a time they pick, or until an item they aim it at is done, and the runtime starts sessions for the graph's ready items marked `unattended` (for an aimed run, only those the item needs). Only the owner sets it up and starts a run; no agent tool does. On a Claude account a run paces itself by the account's five-hour windows; on an endpoint it keeps its slots filled. Its sessions wrap up before its end.
 
 ```
 GET  /api/v1/work/graphs/{id}/autopilot            -> {settings: AutopilotSettings, windows: AutopilotWindows | null, run: AutopilotRun | null, runs: AutopilotRun[]}
                                                       the run going, and the last 20 that stopped, newest first
 PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?}; 400 if they don't fit
-POST /api/v1/work/graphs/{id}/autopilot/runs       -> AutopilotRun (201)  body: {ends_at}; starts now. On a Claude account it ends at the last window
+GET  /api/v1/work/graphs/{id}/autopilot/needs/{item} -> {items: WorkItem[]}  what a run aimed at the item would work through: the item and
+                                                      what it needs, not done or dropped, in frontier order (only those marked
+                                                      `unattended` are started); empty for a done or dropped item; 404 if the graph isn't yours
+POST /api/v1/work/graphs/{id}/autopilot/runs       -> AutopilotRun (201)  body: {ends_at} or {target}; starts now. With `target`, an item of the graph that isn't
+                                                      done or dropped, it goes until that's done (see Aimed runs). On a Claude account it ends at the last window
                                                       boundary at or before `ends_at` (see Pacing). 400 without an account, on a Claude account
-                                                      without the metrics query API, or with an end that isn't between 20 minutes and a week away;
+                                                      without the metrics query API, with an end that isn't between 20 minutes and a week away, with both or
+                                                      neither of `ends_at` and `target`, or with a target that's done, dropped or not the graph's;
                                                       409 while a run goes on the graph or the account
 POST /api/v1/work/autopilot/runs/{id}/stop         -> AutopilotRun        body: {sessions: "finish" | "wrap_up" | "park"}; 409 if it has stopped already
 GET  /api/v1/autopilot/suggestions                 -> {suggestions: AutopilotSuggestion[], recheck_at: string | null}   the runs suggested now, before an
@@ -573,9 +578,10 @@ type AutopilotRun = {
   graph_id: string;
   account: string;
   started_at: string;
-  ends_at: string;            // when you want the account back
+  ends_at: string;            // when you want the account back; for an aimed run, a week from its start at most
+  target: string | null;      // the item it's aimed at: it goes until that's done
   stopped_at: string | null;
-  stop_reason: "ended" | "stopped" | null;   // at its time, or by you
+  stop_reason: "ended" | "stopped" | "done" | "dropped" | null;   // at its time, by you, or its target done or dropped
   released: boolean;          // stopped with "finish": its sessions were let go rather than held
   stop_requested_at: string | null;  // stopped with "wrap_up": it's draining, and ends at `ends_at`, 20 minutes on
   pace?: AutopilotPace | null; // the run going on a Claude account: how it paced itself at its last pass
@@ -607,6 +613,8 @@ type AutopilotSuggestion = {
 ```
 
 **Starting sessions.** Every minute, and at once when a run starts, while fewer of the run's sessions than `slots` are up (not parked, stopped or deleted), the run first wakes the sessions earlier runs on the graph left held, oldest first (those held from its own account, or from another Claude account when it runs on one, whose model grant it moves onto its own; the rest, such as one on an endpoint when the run is on a Claude account, stay held for you; a wake that fails leaves the session held, on the account it had, for the next pass; a settled one is let go, not woken), and then starts one for the first ready item marked `unattended` that it hasn't started or seen wrapped up already: wrapped-up items first, then by frontier rank. A held session that wrapped its item up isn't woken: it has handed the item back (unless it's linked to an item again, as when you undo the wrap-up). It starts it as clicking a ready item does: claimed through `work_item` before its pod is placed, with the repository of the issues and pull requests the item (or the nearest ancestor that links any, or the graph) links, the built-ins on by default, the settings' `grants`, and `work` at `track` on the graph. Its review is `required`, its model grant names only the run's account (an endpoint's session has only the endpoint's grant), and its first message is the item's title, description and links, and says nobody is there to answer; for a wrapped-up item it also gives the earlier session's id, its note, and the branch to carry on from on its own (fetched from `origin`). It gets a standing approval for its `github.pr.create` and `github.stack.create` proposals, with `auto_merge: true` and the settings' `excluded_paths`, so a reviewed change merges once its checks pass.
+
+**Aimed runs.** A run started with `target` starts and wakes only for what that item needs (`autopilot/needs`): the item, and over and over what blocks it or an item it's part of, and its parts. It starts the first of those that's ready, marked `unattended`, and not started or wrapped up in this run already, as any run does, and wakes only held sessions linked to one of them (by an open session link); slots they can't fill stay empty. A needed item that isn't marked holds it up until you mark or finish it. It has no time of its own: `ends_at` is a week from its start (on a Claude account, the last window boundary before), and it paces itself by the windows as any run. At each pass, once the target is done, it stops with `done` and lets its sessions go, as stopping with `finish` does; once it's dropped or deleted, it drains as stopping with `wrap_up` does, and ends 20 minutes later with `dropped`.
 
 **Pacing.** On a Claude account, a run fills the account's five-hour windows rather than its slots ([ADR 32](adr/0032-graph-autopilot.md)), reading how fast its sessions spend back from the quota gauges (`docs/deploy.md`) through the metrics query API. The ends offered are the windows' boundaries: the running window's reset and every five hours after it, or every five hours from now when none is running; an end between two stops at the one before it (or the one up to 5 minutes after it, as one offered a moment ago is), and one before the first stays as it is. At each pass it measures the rate, the rise of the `five_hour` utilization over the last 20 minutes (every step up, so a reset in between doesn't count against it) over the average number of sessions in a turn on the account then, per hour; it needs at least 10 minutes of readings, a session in a turn and a rise. The target is what's left of the window over the hours left in it, over the rate, rounded and capped by `slots`. Before each start or wake the run waits while: every slot is taken; the account is at its usage limit; it added a session less than 10 minutes ago and one still holds a slot; it has no rate and 2 sessions hold slots; its sessions holding slots reach the target; or, in its last window (the one its end falls in), what's left is less than its sessions holding slots and one more, times the rate, times how long its sessions whose work has landed were in a turn on average (the owner's earlier runs' when it has none yet; the controller counts each session's turn time a minute at a time). Without the query API, or while it fails, it starts and wakes nothing. `pace` on the run going says how it decided last.
 

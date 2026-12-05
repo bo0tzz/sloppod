@@ -35,7 +35,7 @@
   async function start() {
     busy = true;
     try {
-      await api.startAutopilotRun(suggestion.graph_id, suggestion.ends_at);
+      await api.startAutopilotRun(suggestion.graph_id, { ends_at: suggestion.ends_at });
       toastManager.success(`Autopilot runs on ${suggestion.graph_name} until ${clockTime(suggestion.ends_at)}`);
       await quotas.readSuggestions();
     } catch (e) {

@@ -6470,6 +6470,46 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
   await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions let go');
 });
 
+test('a run aimed at an item says what it works through, and goes until that is done', async ({ page }) => {
+  const name = await workGraph(page, ['Elsewhere', 'Design', 'Build', 'Ship']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  // Design blocks Build, which blocks Ship; Build and Ship are marked, Design isn't.
+  await page.request.post(`/api/v1/work/items/${ids.Design}/blocks`, { data: { item: ids.Build } });
+  await page.request.post(`/api/v1/work/items/${ids.Build}/blocks`, { data: { item: ids.Ship } });
+  for (const title of ['Elsewhere', 'Build', 'Ship']) await page.request.patch(`/api/v1/work/items/${ids[title]}`, { data: { unattended: true } });
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { name: string }) => c.name === 'Personal').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  await page.reload();
+
+  const autopilot = page.getByTestId('autopilot');
+  const start = autopilot.getByTestId('autopilot-start');
+  await start.getByRole('combobox', { name: 'Aim at' }).click();
+  await page.getByRole('option', { name: 'Ship' }).click();
+  // No time to pick: it goes until Ship is done, and says what that needs, and what it can't start.
+  await expect(start.getByRole('combobox', { name: 'Until' })).toHaveCount(0);
+  const needs = start.getByTestId('autopilot-needs');
+  await expect(needs).toContainText('these 3 items');
+  await expect(needs).toContainText('until you mark or finish them: Design.');
+  await expect(needs).not.toContainText('Elsewhere');
+  // Marking Design changes what it says.
+  const design = await openWorkItem(page, 'Design');
+  await design.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
+  await expect(design.getByTestId('work-history')).toContainText('marked it ready to run unattended');
+  await page.keyboard.press('Escape');
+  await expect(needs).toContainText('these 3 items');
+  await expect(needs).not.toContainText('until you mark or finish them');
+  await start.getByRole('button', { name: 'Start a run' }).click();
+  const run = autopilot.getByTestId('autopilot-run');
+  await expect(run.getByTestId('autopilot-target')).toHaveText('Ship');
+  await expect(run).toContainText("until it's done");
+  // Stopped, so the account is free for the tests after.
+  await run.getByRole('button', { name: 'Stop and park them' }).click();
+  await expect(run).toHaveCount(0);
+});
+
 test('the usage meter suggests an autopilot run before the weekly reset, started in one click', async ({ page }) => {
   const name = await workGraph(page, []);
   const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;

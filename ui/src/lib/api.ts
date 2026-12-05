@@ -259,9 +259,11 @@ export type AutopilotRun = {
   account: string;
   started_at: string;
   ends_at: string;
+  /** The item it's aimed at: it goes until that's done, `ends_at` being only the week's cap. */
+  target: string | null;
   stopped_at: string | null;
-  /** `ended` at its time, `stopped` by the user. */
-  stop_reason: 'ended' | 'stopped' | null;
+  /** `ended` at its time, `stopped` by the user, or its target `done` or `dropped`. */
+  stop_reason: 'ended' | 'stopped' | 'done' | 'dropped' | null;
   /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
   released: boolean;
   /** When you stopped it to wrap its sessions up: it starts nothing more, and ends at `ends_at`, 20 minutes on. */
@@ -659,9 +661,12 @@ export const api = {
   getAutopilot: (graph: string) => call<Autopilot>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot`),
   saveAutopilotSettings: (graph: string, settings: Omit<AutopilotSettings, 'graph_id'>) =>
     call<AutopilotSettings>('PUT', `/work/graphs/${encodeURIComponent(graph)}/autopilot/settings`, settings),
-  /** Starts a run now, until `ends_at` (RFC 3339). */
-  startAutopilotRun: (graph: string, ends_at: string) =>
-    call<AutopilotRun>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, { ends_at }),
+  /** Starts a run now, until `ends_at` (RFC 3339), or aimed at an item (`target`) until it's done. */
+  startAutopilotRun: (graph: string, until: { ends_at: string } | { target: string }) =>
+    call<AutopilotRun>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, until),
+  /** What a run aimed at the item would work through, not done or dropped; only those marked unattended are started. */
+  autopilotNeeds: (graph: string, item: string) =>
+    call<{ items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot/needs/${encodeURIComponent(item)}`),
   listAutopilotSuggestions: () =>
     call<{ suggestions: AutopilotSuggestion[]; recheck_at: string | null }>('GET', '/autopilot/suggestions'),
   /**

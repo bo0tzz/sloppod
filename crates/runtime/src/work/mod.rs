@@ -711,6 +711,33 @@ pub async fn frontier(db: &PgPool, owner: &str, graph: Uuid) -> sqlx::Result<Opt
     ))
 }
 
+/// What has to be done before an item of one of the owner's graphs is, in order (`rules::Graph::needs`), leaving out
+/// what's done or dropped. `None` when the graph isn't theirs; empty when the item isn't in it or is settled itself.
+pub async fn needs(
+    db: &PgPool,
+    owner: &str,
+    graph: Uuid,
+    target: Uuid,
+) -> sqlx::Result<Option<Vec<Item>>> {
+    let Some(all) = graph_items(db, owner, graph).await? else {
+        return Ok(None);
+    };
+    let mut conn = db.acquire().await?;
+    let rules = snapshot(&mut conn, graph).await?;
+    if rules.items.get(&target).is_none_or(|t| t.state.settled()) {
+        return Ok(Some(Vec::new()));
+    }
+    let open: Vec<Uuid> = rules
+        .needs(target)
+        .into_iter()
+        .filter(|id| rules.items.get(id).is_some_and(|i| !i.state.settled()))
+        .collect();
+    let mut by_id: HashMap<Uuid, Item> = all.into_iter().map(|i| (i.id, i)).collect();
+    Ok(Some(
+        open.iter().filter_map(|id| by_id.remove(id)).collect(),
+    ))
+}
+
 pub async fn create_item(
     db: &PgPool,
     actor: Actor<'_>,

@@ -1,13 +1,13 @@
 <script lang="ts">
   import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
   import { onMount } from 'svelte';
-  import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant } from '#lib/api.ts';
+  import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
 
-  /** A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. */
-  let { graphId }: { graphId: string } = $props();
+  /** A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to aim a run at. */
+  let { graphId, items = [] }: { graphId: string; items?: WorkItem[] } = $props();
 
   let autopilot = $state<Autopilot | null>(null);
   let accounts = $state<Credential[]>([]);
@@ -143,23 +143,49 @@
     );
   }
 
+  /** The item a new run is aimed at, which it goes until is done; none for a run until a time. */
+  let aim = $state('');
+  /** What a run aimed at `aim` would work through, once loaded: again whenever the graph's items are, as marks, blocks and
+   * states change what it needs. */
+  let loadedNeeds = $state<{ target: string; items: WorkItem[] } | null>(null);
+  const needs = $derived(loadedNeeds && loadedNeeds.target === aim ? loadedNeeds.items : null);
+  const aimable = $derived(items.filter((i) => i.state !== 'done' && i.state !== 'dropped'));
+  $effect(() => {
+    const target = aim;
+    void items;
+    if (!target) return;
+    api
+      .autopilotNeeds(graphId, target)
+      .then((loaded) => {
+        if (aim === target) loadedNeeds = { target, items: loaded.items };
+      })
+      .catch(() => {});
+  });
+  const unmarked = $derived((needs ?? []).filter((i) => !i.unattended));
+
   function start(event: SubmitEvent) {
     event.preventDefault();
-    void act("Couldn't start the run", () => api.startAutopilotRun(graphId, autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString()));
+    const until = aim
+      ? { target: aim }
+      : { ends_at: autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString() };
+    void act("Couldn't start the run", async () => {
+      await api.startAutopilotRun(graphId, until);
+      aim = '';
+    });
   }
 
   const stop = (run: AutopilotRun, sessions: 'finish' | 'wrap_up' | 'park') =>
     act("Couldn't stop the run", () => api.stopAutopilotRun(run.id, sessions));
 
   const accountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'a deleted account';
-  const ended = (run: AutopilotRun) =>
-    run.stop_reason === 'ended'
-      ? 'ended at its time'
-      : run.released
-        ? 'stopped, its sessions let go'
-        : run.stop_requested_at
-          ? 'stopped, its sessions wrapped up and parked'
-          : 'stopped, its sessions parked';
+  const itemTitle = (id: string | null) => items.find((i) => i.id === id)?.title ?? 'a deleted item';
+  function ended(run: AutopilotRun): string {
+    if (run.stop_reason === 'done') return `done, ${itemTitle(run.target)} with it`;
+    if (run.stop_reason === 'dropped') return `stopped as ${itemTitle(run.target)} was dropped, its sessions wrapped up and parked`;
+    if (run.stop_reason === 'ended') return 'ended at its time';
+    if (run.released) return 'stopped, its sessions let go';
+    return run.stop_requested_at ? 'stopped, its sessions wrapped up and parked' : 'stopped, its sessions parked';
+  }
   /** Whether it starts nothing more and has told its sessions to wrap up: 20 minutes before its end, or stopped so. */
   const draining = (run: AutopilotRun) => !!run.stop_requested_at || new Date(run.ends_at).getTime() - Date.now() <= 20 * 60_000;
 </script>
@@ -193,7 +219,7 @@
   <div class="flex flex-col gap-1">
     <Heading tag="h2" size="tiny">Autopilot</Heading>
     <Text size="small" color="muted">
-      While you're away, a run starts sessions for ready items marked unattended, on the account you hand over, until the time you pick. Their
+      While you're away, a run starts sessions for ready items marked unattended, on the account you hand over, until the time you pick, or until an item you aim it at is done. Their
       pull requests are approved once their review passes, and merge when their checks do.
     </Text>
   </div>
@@ -205,7 +231,12 @@
     {#if run}
       <div class="flex flex-col gap-2 rounded-lg border p-3" data-testid="autopilot-run">
         <Text size="small">
-          Running on {accountName(run.account)} since {clockTime(run.started_at)}, until {clockTime(run.ends_at)}.
+          {#if run.target}
+            Aimed at <span data-testid="autopilot-target">{itemTitle(run.target)}</span>: running on {accountName(run.account)} since
+            {clockTime(run.started_at)}, until it's done.
+          {:else}
+            Running on {accountName(run.account)} since {clockTime(run.started_at)}, until {clockTime(run.ends_at)}.
+          {/if}
           {#if draining(run)}
             It starts nothing more, and its sessions are wrapping up.
           {/if}
@@ -228,7 +259,18 @@
       </div>
     {:else}
       <form class="flex flex-wrap items-end gap-2" onsubmit={start} data-testid="autopilot-start">
-        {#if windows}
+        <div class="min-w-56">
+          <Field label="Aim at" description="An item to work towards: the run starts only what it needs, until it's done.">
+            <Select
+              options={[{ value: '', label: 'Nothing: every ready item' }, ...aimable.map((i) => ({ value: i.id, label: i.title }))]}
+              value={aim}
+              onChange={(value) => (aim = String(value))}
+            />
+          </Field>
+        </div>
+        {#if aim}
+          <!-- An aimed run has no time of its own. -->
+        {:else if windows}
           <div class="min-w-72">
             <Field label="Until" description="The end of a five-hour window: a run fills the account's windows until then.">
               <Select
@@ -250,7 +292,13 @@
         <Button
           type="submit"
           shape="round"
-          disabled={busy || !autopilot.settings.account || (windows ? !windows.metrics_query || windows.boundaries.length === 0 : !endsAt)}
+          disabled={busy ||
+            !autopilot.settings.account ||
+            (aim
+              ? needs === null || (!!windows && !windows.metrics_query)
+              : windows
+                ? !windows.metrics_query || windows.boundaries.length === 0
+                : !endsAt)}
         >
           Start a run
         </Button>
@@ -261,6 +309,18 @@
             A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
             (telemetry.metricsQuery).
           </Text>
+        {/if}
+        {#if aim && needs}
+          <div class="basis-full" data-testid="autopilot-needs">
+            <Text size="small" color="muted">
+              It works through {needs.length === 1 ? 'this item' : `these ${needs.length} items`}, as each is ready, until
+              {itemTitle(aim)} is done.
+              {#if unmarked.length > 0}
+                Not marked unattended, so not started, and holding the run up until you mark or finish them:
+                {unmarked.map((i) => i.title).join(', ')}.
+              {/if}
+            </Text>
+          </div>
         {/if}
       </form>
     {/if}

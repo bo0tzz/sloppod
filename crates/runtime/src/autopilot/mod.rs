@@ -96,7 +96,7 @@ pub struct SettingsChange {
     pub excluded_paths: Vec<String>,
 }
 
-/// A run: the owner's start, until the time they want the account back.
+/// A run: the owner's start, until the time they want the account back, or until the item it's aimed at is done.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Run {
     pub id: Uuid,
@@ -104,14 +104,18 @@ pub struct Run {
     pub owner: String,
     pub account: Uuid,
     pub started_at: DateTime<Utc>,
+    /// The time picked; for a run aimed at an item, [`LONGEST`] from its start.
     pub ends_at: DateTime<Utc>,
     pub stopped_at: Option<DateTime<Utc>>,
-    /// `ended` at its time, or `stopped` by the owner.
+    /// `ended` at its time, `stopped` by the owner, or for an aimed run, `done` once its target is done and `dropped`
+    /// once it's dropped or gone.
     pub stop_reason: Option<String>,
     /// Whether its sessions were let go to finish when it stopped, rather than held.
     pub released: bool,
     /// When the owner stopped it to wrap its sessions up: it starts nothing more, and ends [`DRAIN`] after it.
     pub stop_requested_at: Option<DateTime<Utc>>,
+    /// The item it's aimed at: it starts only what that needs, and ends once it's done.
+    pub target: Option<Uuid>,
 }
 
 impl Run {
@@ -121,7 +125,7 @@ impl Run {
     }
 }
 
-const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, stop_requested_at";
+const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, stop_requested_at, target";
 
 /// A session a run started or woke.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -315,12 +319,21 @@ impl<E: Into<anyhow::Error>> From<E> for StartError {
     }
 }
 
-/// Starts a run on one of the owner's graphs with its settings, until `ends_at`.
+/// How long a run goes for.
+#[derive(Debug, Clone, Copy)]
+pub enum Until {
+    /// The time the owner wants the account back.
+    Time(DateTime<Utc>),
+    /// Until this item is done: the run starts only what it needs, for at most [`LONGEST`].
+    Done(Uuid),
+}
+
+/// Starts a run on one of the owner's graphs with its settings, until a time or until an item is done.
 pub async fn start(
     state: &AppState,
     owner: &str,
     graph: Uuid,
-    ends_at: DateTime<Utc>,
+    until: Until,
 ) -> Result<Run, StartError> {
     let Some(settings) = settings(&state.db, owner, graph).await? else {
         return Err(StartError::Invalid("that isn't one of your graphs".into()));
@@ -342,11 +355,28 @@ pub async fn start(
         )));
     }
     let now = Utc::now();
+    let (ends_at, target) = match until {
+        Until::Time(at) => (at, None),
+        Until::Done(item) => {
+            let needs = crate::work::needs(&state.db, owner, graph, item).await?;
+            if needs.is_none_or(|needs| needs.is_empty()) {
+                return Err(StartError::Invalid(
+                    "a run can only aim at an item of this graph that isn't done or dropped".into(),
+                ));
+            }
+            (now + LONGEST, Some(item))
+        }
+    };
     if ends_at > now + LONGEST {
         return Err(StartError::Invalid("a run goes for at most a week".into()));
     }
     let ends_at = if metered {
-        pace::snapped_end(&state.db, account, ends_at).await?
+        let resets_at = pace::five_hour_reset(&state.db, account, now).await?;
+        if target.is_some() {
+            pace::latest_end(now, resets_at, ends_at)
+        } else {
+            pace::snap(now, resets_at, ends_at)
+        }
     } else {
         ends_at
     };
@@ -361,7 +391,7 @@ pub async fn start(
         return Err(StartError::Invalid("a run goes for at most a week".into()));
     }
     let inserted = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "insert into autopilot_runs (id, graph_id, owner, account, ends_at) values ($1, $2, $3, $4, $5) \
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target) values ($1, $2, $3, $4, $5, $6) \
          returning {RUN_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
@@ -369,6 +399,7 @@ pub async fn start(
     .bind(owner)
     .bind(account)
     .bind(ends_at)
+    .bind(target)
     .fetch_one(&state.db)
     .await;
     match inserted {
@@ -447,13 +478,19 @@ async fn stop_locked(
 /// end. Says whether it was going.
 pub async fn wind_down(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
     let _one_at_a_time = PASS.lock().await;
+    wind_down_locked(db, run, "stopped").await
+}
+
+/// [`wind_down`], under [`PASS`], ending with `reason`.
+async fn wind_down_locked(db: &PgPool, run: Uuid, reason: &str) -> sqlx::Result<bool> {
     Ok(sqlx::query(
-        "update autopilot_runs set stop_requested_at = coalesce(stop_requested_at, now()), stop_reason = 'stopped', \
-           ends_at = least(ends_at, now() + $2) \
+        "update autopilot_runs set stop_requested_at = coalesce(stop_requested_at, now()), \
+           stop_reason = coalesce(stop_reason, $3), ends_at = least(ends_at, now() + $2) \
          where id = $1 and stopped_at is null",
     )
     .bind(run)
     .bind(DRAIN)
+    .bind(reason)
     .execute(db)
     .await?
     .rows_affected()
@@ -624,8 +661,20 @@ pub enum Pick {
 /// What a run does with its next free slot: wake the oldest session an earlier run on the graph left held, or failing
 /// that, start the first ready item marked unattended, by frontier rank, that it hasn't started or seen wrapped up
 /// already: wrapped-up items first. A held session that wrapped up has handed its item back, and isn't woken unless
-/// it holds an item again, e.g. once the owner undid the wrap-up.
+/// it holds an item again, e.g. once the owner undid the wrap-up. A run aimed at an item only wakes and starts for what
+/// that item needs: a held session linked to one of those, and those items.
 pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
+    let needed: Option<Vec<Uuid>> = match run.target {
+        Some(target) => Some(
+            crate::work::needs(db, &run.owner, run.graph_id, target)
+                .await?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| item.id)
+                .collect(),
+        ),
+        None => None,
+    };
     // Only one held from the same account, or from another Claude account when this run is on one: a session's
     // model stays as it is, and one on an endpoint can't move to another account. The rest wait for the owner.
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
@@ -638,10 +687,13 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
                and l.status = 'open')) \
            and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
              and exists (select 1 from credentials c where c.id = $2 and c.kind = 'claude'))) \
+           and ($3::uuid[] is null or exists (select 1 from work_links l where l.kind = 'session' \
+             and l.target = s.id::text and l.status = 'open' and l.item_id = any($3))) \
          order by s.created_at limit 1",
     )
     .bind(run.graph_id)
     .bind(run.account)
+    .bind(&needed)
     .fetch_optional(db)
     .await?;
     if let Some((session, account)) = held {
@@ -659,6 +711,9 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
         .into_iter()
         .filter(|item| {
             item.unattended
+                && needed
+                    .as_ref()
+                    .is_none_or(|needed| needed.contains(&item.id))
                 && !started.contains(&item.id)
                 && item.wrap_up().is_none_or(|w| w.run_id != Some(run.id))
         })
@@ -1123,6 +1178,30 @@ async fn settle_landed(state: &AppState) {
     }
 }
 
+/// Ends a run aimed at `target` once that's settled, saying whether it did. Done, the run's work is all landed, so its
+/// sessions are let go; dropped or gone, they wrap up, as when the owner stops a run so, since what they're on may
+/// still be wanted.
+async fn aim_reached(state: &AppState, run: &Run, target: Uuid) -> anyhow::Result<bool> {
+    let item_state: Option<String> =
+        sqlx::query_scalar("select state from work_items where id = $1 and graph_id = $2")
+            .bind(target)
+            .bind(run.graph_id)
+            .fetch_optional(&state.db)
+            .await?;
+    match item_state.as_deref() {
+        Some("done") => {
+            stop_locked(state, run, "done", true).await?;
+            tracing::info!(run = %run.id, %target, "an autopilot run's target is done");
+            Ok(true)
+        }
+        None | Some("dropped") => {
+            wind_down_locked(&state.db, run.id, "dropped").await?;
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+    }
+}
+
 /// Held through a pass, so two can't fill the same free slot.
 static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1139,6 +1218,17 @@ pub async fn pass(state: &AppState) {
         }
     };
     for run in runs {
+        if let Some(target) = run.target
+            && run.stop_requested_at.is_none()
+        {
+            match aim_reached(state, &run, target).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(run = %run.id, error = %e, "checking an autopilot run's target")
+                }
+            }
+        }
         if run.ends_at <= Utc::now() {
             if let Err(e) = stop_locked(state, &run, "ended", false).await {
                 tracing::warn!(run = %run.id, error = %e, "ending an autopilot run");

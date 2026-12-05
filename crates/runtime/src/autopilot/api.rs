@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{Run, SettingsChange, StartError};
+use super::{Run, SettingsChange, StartError, Until};
 use crate::AppState;
 use crate::api::{ApiError, ApiResult, bad_request, not_found};
 use crate::users::User;
@@ -24,6 +24,7 @@ pub fn routes() -> Router<AppState> {
         .route("/work/graphs/{id}/autopilot", get(get_autopilot))
         .route("/work/graphs/{id}/autopilot/settings", put(put_settings))
         .route("/work/graphs/{id}/autopilot/runs", post(start_run))
+        .route("/work/graphs/{id}/autopilot/needs/{item}", get(get_needs))
         .route("/work/autopilot/runs/{id}/stop", post(stop_run))
         .route("/autopilot/suggestions", get(get_suggestions))
 }
@@ -85,10 +86,27 @@ async fn put_settings(
     Ok(Json(settings))
 }
 
+/// What a run aimed at an item would work through: the items it needs that aren't done or dropped, in order. Only those
+/// marked unattended are started.
+async fn get_needs(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((graph, item)): Path<(Uuid, Uuid)>,
+) -> ApiResult<impl IntoResponse> {
+    let items = crate::work::needs(&state.db, &user, graph, item)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(json!({ "items": items })))
+}
+
 #[derive(Deserialize)]
 struct NewRun {
     /// When the owner wants the account back (RFC 3339).
-    ends_at: DateTime<Utc>,
+    #[serde(default)]
+    ends_at: Option<DateTime<Utc>>,
+    /// The item to aim at instead: the run goes until it's done.
+    #[serde(default)]
+    target: Option<Uuid>,
 }
 
 async fn start_run(
@@ -100,7 +118,16 @@ async fn start_run(
     if crate::work::graph(&state.db, &user, graph).await?.is_none() {
         return Err(not_found());
     }
-    let run = super::start(&state, &user, graph, new.ends_at)
+    let until = match (new.ends_at, new.target) {
+        (Some(at), None) => Until::Time(at),
+        (None, Some(item)) => Until::Done(item),
+        _ => {
+            return Err(bad_request(
+                "give either ends_at or target: a run aimed at an item goes until it's done",
+            ));
+        }
+    };
+    let run = super::start(&state, &user, graph, until)
         .await
         .map_err(|e| match e {
             StartError::Invalid(why) => bad_request(why),

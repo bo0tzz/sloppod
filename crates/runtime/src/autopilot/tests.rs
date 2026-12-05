@@ -715,6 +715,63 @@ async fn a_runs_pace_counts_its_sessions_turns_and_goes_by_the_finished_ones(db:
     );
 }
 
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_aimed_at_an_item_starts_and_wakes_only_what_it_needs(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    // Unrelated ranks first; `blocker` blocks `target`, and `unmarked` blocks `blocker` without being marked.
+    let unrelated = item(&db, graph, "unrelated", true).await;
+    let unmarked = item(&db, graph, "unmarked", false).await;
+    let blocker = item(&db, graph, "blocker", true).await;
+    let target = item(&db, graph, "target", true).await;
+    work::add_block(&db, DEV, blocker, target).await.unwrap();
+    work::add_block(&db, DEV, unmarked, blocker).await.unwrap();
+    let needs: Vec<Uuid> = work::needs(&db, "dev", graph, target)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(needs, [unmarked, blocker, target]);
+
+    let account = Uuid::now_v7();
+    let earlier = new_run_on(&db, graph, true, account).await;
+    let off_aim = session(&db, "parked").await;
+    work::claim(&db, DEV, unrelated, off_aim).await.unwrap();
+    adopt(&db, "dev", off_aim, &start(&earlier), Some(unrelated))
+        .await
+        .unwrap();
+    let run: Run = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target) \
+         values ($1, $2, 'dev', $3, now() + interval '7 days', $4) returning {RUN_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(graph)
+    .bind(account)
+    .bind(target)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    // The held session is on an item the target doesn't need, and `unmarked` isn't marked: nothing to do yet.
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
+
+    // Once `unmarked` is done, `blocker` is ready and needed.
+    work::move_state(&db, DEV, unmarked, work::rules::State::Done)
+        .await
+        .unwrap();
+    assert_eq!(started_item(pick(&db, &run).await.unwrap()), Some(blocker));
+
+    // A held session linked to a needed item is woken first.
+    let on_aim = session(&db, "parked").await;
+    work::claim(&db, DEV, blocker, on_aim).await.unwrap();
+    adopt(&db, "dev", on_aim, &start(&earlier), Some(blocker))
+        .await
+        .unwrap();
+    assert!(
+        matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == on_aim)
+    );
+}
+
 /// A Claude account of dev's with a quota: the five-hour window `five_hour` used, resetting at `five_hour_reset`, and the week
 /// `week` used, resetting at `weekly_reset`.
 async fn account_with_quota(
