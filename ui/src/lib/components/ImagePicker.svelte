@@ -25,6 +25,6 @@
   icon={mdiImagePlus}
   aria-label="Add images"
   title="Add images (or paste or drop them)"
-  disabled={attachments.images.length >= MAX_IMAGES}
+  disabled={attachments.locked || attachments.images.length >= MAX_IMAGES}
   onclick={() => picker?.click()}
 />

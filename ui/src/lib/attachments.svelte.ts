@@ -8,10 +8,13 @@ export class Attachments {
   images = $state<Attachment[]>([]);
   /** How many are still being prepared, including a linked image being fetched. */
   attaching = $state(0);
+  /** While what's in the box is being sent as it was: nothing can be added or removed. */
+  locked = $state(false);
   /** Additions run one after another, so each appends to the list as it is when its image is ready. */
   #adding: Promise<void> = Promise.resolve();
 
   add(files: File[]) {
+    if (this.locked) return;
     // Images still being prepared count against the limit too.
     const room = MAX_IMAGES - this.images.length - this.attaching;
     if (files.length > room) {
@@ -34,6 +37,7 @@ export class Attachments {
   }
 
   remove(index: number) {
+    if (this.locked) return;
     this.images = this.images.filter((_, i) => i !== index);
   }
 

@@ -244,6 +244,8 @@
     const prompt = text.trim();
     if (!canSend) return;
     sending = true;
+    // What's sent is what's in the box now: no image comes or goes until it's through, or has failed.
+    attachments.locked = true;
     error = null;
     try {
       const attached = attachments.images;
@@ -280,6 +282,7 @@
       });
       sessions.upsert(session);
       attachments.images = [];
+      attachments.locked = false;
       saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
     } catch (e) {
@@ -288,6 +291,7 @@
         noAccount: e instanceof ApiError && e.status === 409,
       };
       sending = false;
+      attachments.locked = false;
     }
   }
 </script>

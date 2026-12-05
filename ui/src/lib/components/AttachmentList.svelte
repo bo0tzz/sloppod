@@ -18,6 +18,7 @@
         icon={mdiClose}
         aria-label="Remove image {index + 1}"
         class="absolute top-0.5 right-0.5"
+        disabled={attachments.locked}
         onclick={() => attachments.remove(index)}
       />
     </li>
