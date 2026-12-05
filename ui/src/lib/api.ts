@@ -179,6 +179,16 @@ export type WorkLink = {
   status: 'open' | 'finished' | 'abandoned';
   created_at: string;
 };
+/** A session's wrap-up of an item: what's done and what's left, and where it pushed its work. */
+export type WorkWrapUp = {
+  note: string;
+  session_id: string;
+  repo: string | null;
+  branch: string | null;
+  /** The autopilot run the session was held to. */
+  run_id: string | null;
+  at: string;
+};
 export type WorkItem = {
   id: string;
   graph_id: string;
@@ -189,6 +199,8 @@ export type WorkItem = {
   rank: number;
   /** Whether you marked it ready to run unattended (#542): its description says what done looks like, and nothing in it waits on you. */
   unattended: boolean;
+  /** Handed back unfinished by the session that worked on it (ADR 32), until a session links it again or it's done. */
+  wrapped_up: WorkWrapUp | null;
   links: WorkLink[];
   /** The items it blocks. */
   blocks: string[];
@@ -237,6 +249,9 @@ export type AutopilotRunSession = {
   added_at: string;
   /** Still the run's: not let go, settled, woken by the user or taken over by a later run. */
   current: boolean;
+  /** When the run told it to wrap up, and when it did. */
+  told_to_wrap_up_at: string | null;
+  wrapped_up_at: string | null;
 };
 export type AutopilotRun = {
   id: string;
@@ -249,6 +264,8 @@ export type AutopilotRun = {
   stop_reason: 'ended' | 'stopped' | null;
   /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
   released: boolean;
+  /** When you stopped it to wrap its sessions up: it starts nothing more, and ends at `ends_at`, 20 minutes on. */
+  stop_requested_at: string | null;
   sessions: AutopilotRunSession[];
   /** How the run going paces itself by its account's windows, as last decided; absent on an endpoint and once stopped. */
   pace?: AutopilotPace | null;
@@ -645,10 +662,13 @@ export const api = {
   /** Starts a run now, until `ends_at` (RFC 3339). */
   startAutopilotRun: (graph: string, ends_at: string) =>
     call<AutopilotRun>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, { ends_at }),
-  /** `finish` lets its sessions carry on as ordinary ones; `park` parks them now, held as at the run's end. */
   listAutopilotSuggestions: () =>
     call<{ suggestions: AutopilotSuggestion[]; recheck_at: string | null }>('GET', '/autopilot/suggestions'),
-  stopAutopilotRun: (run: string, sessions: 'finish' | 'park') =>
+  /**
+   * `finish` lets its sessions carry on as ordinary ones; `wrap_up` tells them to wrap up and parks them 20 minutes on;
+   * `park` parks them now, held as at the run's end.
+   */
+  stopAutopilotRun: (run: string, sessions: 'finish' | 'wrap_up' | 'park') =>
     call<AutopilotRun>('POST', `/work/autopilot/runs/${encodeURIComponent(run)}/stop`, { sessions }),
   changeGrant: (id: string, grant: string, change: GrantChange) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`, change),

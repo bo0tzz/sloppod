@@ -121,6 +121,8 @@ async fn start_run(
 enum Sessions {
     /// They carry on as ordinary sessions, no longer held to the run.
     Finish,
+    /// They're told to wrap up now, and parked and held 20 minutes later, as at the run's end.
+    WrapUp,
     /// They're parked now and held, as at the run's end.
     Park,
 }
@@ -145,13 +147,23 @@ async fn stop_run(
             "the run has stopped already".into(),
         ));
     }
-    super::stop(
-        &state,
-        &run,
-        "stopped",
-        matches!(stop.sessions, Sessions::Finish),
-    )
-    .await?;
+    match stop.sessions {
+        Sessions::WrapUp => {
+            super::wind_down(&state.db, run.id).await?;
+            // They're told now rather than at the next pass.
+            let telling = state.clone();
+            tokio::spawn(async move { super::pass(&telling).await });
+        }
+        sessions => {
+            super::stop(
+                &state,
+                &run,
+                "stopped",
+                matches!(sessions, Sessions::Finish),
+            )
+            .await?;
+        }
+    }
     let run = super::run(&state.db, &user, id)
         .await?
         .ok_or_else(not_found)?;

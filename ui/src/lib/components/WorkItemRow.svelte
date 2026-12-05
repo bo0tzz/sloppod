@@ -5,7 +5,8 @@
   import { linkHref, linkLabel, stateColor, waitingOn } from '#lib/work.ts';
 
   /**
-   * One item in a list: its title (which opens it), its state, whether it may run unattended, what it waits on now and what
+   * One item in a list: its title (which opens it), its state, whether it may run unattended or was wrapped up (with the
+   * branch its work is on), what it waits on now and what
    * it links to, and while it's open, a way to start a session for it. In the ready list (`ready`), an item not marked to
    * run unattended is one to look at first.
    */
@@ -33,6 +34,16 @@
     {:else if ready}
       <Badge color="warning" size="tiny" shape="round" class="shrink-0" data-testid="work-to-look-at">to look at</Badge>
     {/if}
+    {#if item.wrapped_up}
+      <Badge
+        color="info"
+        size="tiny"
+        shape="round"
+        class="shrink-0"
+        title={item.wrapped_up.branch ? `Its work so far is on ${item.wrapped_up.branch}` : undefined}
+        data-testid="work-wrapped-up">wrapped up</Badge
+      >
+    {/if}
     {#if item.state === 'open'}
       <IconButton
         href="/new?item={encodeURIComponent(item.id)}"
@@ -48,10 +59,13 @@
       />
     {/if}
   </div>
-  {#if waiting.length > 0 || item.links.length > 0}
+  {#if waiting.length > 0 || item.links.length > 0 || item.wrapped_up?.branch}
     <div class="text-muted flex flex-wrap gap-x-3 gap-y-1 text-xs">
       {#if waiting.length > 0}
         <span data-testid="blocked-by">Blocked by {waiting.join(', ')}</span>
+      {/if}
+      {#if item.wrapped_up?.branch}
+        <span>on <code>{item.wrapped_up.branch}</code></span>
       {/if}
       {#each item.links as link (link.id)}
         {@const href = linkHref(link)}

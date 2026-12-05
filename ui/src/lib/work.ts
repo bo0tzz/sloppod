@@ -87,6 +87,8 @@ export function describeEvent(event: WorkEvent, titleOf: (id: unknown) => string
       return `a link went ${before.status} → ${after.status}`;
     case 'unattended':
       return after.unattended ? 'marked it ready to run unattended' : 'cleared its unattended mark';
+    case 'wrap_up':
+      return after.wrapped_up ? 'wrapped it up, handing it back unfinished' : 'cleared its wrap-up';
     case 'rename':
       return `renamed the graph to ${after.name}`;
     default:

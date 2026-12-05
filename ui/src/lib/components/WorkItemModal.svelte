@@ -131,6 +131,18 @@
           {/if}
         </section>
 
+        {#if item.wrapped_up}
+          {@const wrap = item.wrapped_up}
+          <section class="flex flex-col gap-1" data-testid="work-wrapped-up">
+            <Text size="small" class="font-semibold">Wrapped up</Text>
+            <Text size="small" color="muted">
+              {clockTime(wrap.at)} by <a class="underline" href="/sessions/{wrap.session_id}">a session</a>{#if wrap.branch}, its work on
+                <code>{wrap.branch}</code>{#if wrap.repo}&nbsp;in {wrap.repo}{/if}{/if}. The next session for it carries on from there.
+            </Text>
+            <Text size="small" class="whitespace-pre-wrap">{wrap.note}</Text>
+          </section>
+        {/if}
+
         <section class="flex flex-wrap items-end gap-3">
           <div class="w-36">
             <Field label="State">

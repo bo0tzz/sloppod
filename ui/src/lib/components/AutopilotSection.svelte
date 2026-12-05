@@ -148,7 +148,7 @@
     void act("Couldn't start the run", () => api.startAutopilotRun(graphId, autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString()));
   }
 
-  const stop = (run: AutopilotRun, sessions: 'finish' | 'park') =>
+  const stop = (run: AutopilotRun, sessions: 'finish' | 'wrap_up' | 'park') =>
     act("Couldn't stop the run", () => api.stopAutopilotRun(run.id, sessions));
 
   const accountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'a deleted account';
@@ -157,7 +157,11 @@
       ? 'ended at its time'
       : run.released
         ? 'stopped, its sessions let go'
-        : 'stopped, its sessions parked';
+        : run.stop_requested_at
+          ? 'stopped, its sessions wrapped up and parked'
+          : 'stopped, its sessions parked';
+  /** Whether it starts nothing more and has told its sessions to wrap up: 20 minutes before its end, or stopped so. */
+  const draining = (run: AutopilotRun) => !!run.stop_requested_at || new Date(run.ends_at).getTime() - Date.now() <= 20 * 60_000;
 </script>
 
 {#snippet sessions(run: AutopilotRun)}
@@ -173,6 +177,11 @@
             <Text size="small" color="muted">for {session.item_title}</Text>
           {/if}
           {#if session.woken}<Text size="small" color="muted">woken from an earlier run</Text>{/if}
+          {#if session.wrapped_up_at}
+            <Text size="small" color="muted" data-testid="autopilot-wrapped-up">wrapped up</Text>
+          {:else if session.told_to_wrap_up_at && session.current}
+            <Text size="small" color="muted">told to wrap up</Text>
+          {/if}
           {#if run.stopped_at && session.current && !session.deleted}<Text size="small" color="muted">held</Text>{/if}
         </li>
       {/each}
@@ -197,6 +206,9 @@
       <div class="flex flex-col gap-2 rounded-lg border p-3" data-testid="autopilot-run">
         <Text size="small">
           Running on {accountName(run.account)} since {clockTime(run.started_at)}, until {clockTime(run.ends_at)}.
+          {#if draining(run)}
+            It starts nothing more, and its sessions are wrapping up.
+          {/if}
         </Text>
         {#if run.pace}
           <Text size="small" color="muted" data-testid="autopilot-pace">{paceLine(run.pace)}</Text>
@@ -206,7 +218,12 @@
           <Button size="small" shape="round" color="secondary" disabled={busy} onclick={() => stop(run, 'finish')}>
             Stop, let its sessions finish
           </Button>
-          <Button size="small" shape="round" color="danger" disabled={busy} onclick={() => stop(run, 'park')}>Stop and park them</Button>
+          {#if !run.stop_requested_at}
+            <Button size="small" shape="round" color="secondary" disabled={busy} onclick={() => stop(run, 'wrap_up')} data-testid="autopilot-wrap-up">
+              Stop, wrap them up
+            </Button>
+          {/if}
+          <Button size="small" shape="round" color="danger" disabled={busy} onclick={() => stop(run, 'park')}>Stop and park them now</Button>
         </div>
       </div>
     {:else}

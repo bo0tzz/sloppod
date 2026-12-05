@@ -119,6 +119,15 @@ function settleFrom(graph, actor, ids) {
       }
     }
   }
+  for (const item of graphItems(graph)) if (item.state === 'done') clearWrapUp(graph, item.id, actor);
+}
+
+/** Clears an item's wrap-up: a session has linked it again, or it's done. */
+function clearWrapUp(graph, id, actor) {
+  const item = items.get(id);
+  if (!item.wrapped_up) return;
+  record(graph, id, actor, 'wrap_up', { wrapped_up: item.wrapped_up, link: null }, { wrapped_up: null, link: null }, null, true);
+  item.wrapped_up = null;
 }
 
 /** A rank right after `after` among `parent`'s parts (`null`: first, `undefined`: last). */
@@ -208,6 +217,13 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
       if (!run) return;
       if (run.stopped_at) throw [409, 'the run has stopped already'];
       const { sessions } = await readBody(req);
+      if (sessions === 'wrap_up') {
+        // It drains now and ends 20 minutes on, its sessions wrapped up.
+        run.stop_requested_at ??= now();
+        run.stop_reason = 'stopped';
+        run.ends_at = new Date(Math.min(Date.parse(run.ends_at), Date.now() + 20 * 60_000)).toISOString();
+        return [200, run];
+      }
       run.stopped_at = now();
       run.stop_reason = 'stopped';
       run.released = sessions === 'finish';
@@ -261,6 +277,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
           state: 'open',
           rank: place(id, parent, null, 'after' in body ? body.after : undefined),
           unattended: false,
+          wrapped_up: null,
           by_rules: false,
           created_at: now(),
           updated_at: now(),
@@ -349,6 +366,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         const link = { id: randomUUID(), item_id: id, kind: body.kind, target, role: body.role, status: 'open', created_at: now() };
         links.set(link.id, link);
         record(graph, id, actor, 'link', null, link);
+        if (link.kind === 'session') clearWrapUp(graph, id, actor);
         settleFrom(graph, actor, [id]);
         return [201, link];
       }
@@ -404,7 +422,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
   async function autopilotRoute(graph, rest) {
     const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'] };
     for (const run of autopilotRuns) {
-      if (!run.stopped_at && Date.parse(run.ends_at) <= Date.now()) Object.assign(run, { stopped_at: run.ends_at, stop_reason: 'ended' });
+      if (!run.stopped_at && Date.parse(run.ends_at) <= Date.now()) Object.assign(run, { stopped_at: run.ends_at, stop_reason: run.stop_reason ?? 'ended' });
     }
     const runs = autopilotRuns.filter((r) => r.graph_id === graph).sort((a, b) => b.started_at.localeCompare(a.started_at));
     if (!rest && method === 'GET') {
@@ -428,7 +446,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
     if (rest === 'runs' && method === 'POST') {
       const { ends_at } = await readBody(req);
       if (!settings.account) throw [400, 'choose the account autopilot runs on first'];
-      if (!(Date.parse(ends_at) > Date.now() + 60_000)) throw [400, 'the end has to be in the future'];
+      if (!(Date.parse(ends_at) > Date.now() + 21 * 60_000)) throw [400, 'the end has to be more than 20 minutes away'];
       if (runs.some((r) => !r.stopped_at)) throw [409, 'a run is going on this graph already; stop it first'];
       const run = {
         id: randomUUID(),
@@ -439,6 +457,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         stopped_at: null,
         stop_reason: null,
         released: false,
+        stop_requested_at: null,
         sessions: [],
         pace: windowsOf(settings.account) ? { at: now(), rate: null, target: null, last_window: false, waiting: null } : null,
       };
@@ -541,7 +560,21 @@ export function linkNewSession(id, session, actor) {
   const link = { id: randomUUID(), item_id: id, kind: 'session', target: session, role: 'completes', status: 'open', created_at: now() };
   links.set(link.id, link);
   record(graph, id, actor, 'link', null, link);
+  clearWrapUp(graph, id, actor);
   settleFrom(graph, actor, [id]);
+}
+
+/** A session hands its item back unfinished (`update_work`'s `wrap_up`, ADR 32): its link goes, its note stays. */
+export function wrapUp(id, { session, note, repo = 'bo0tzz/sloppod', branch = null, run = null }) {
+  const item = items.get(id);
+  const link = itemLinks(id).find((l) => l.kind === 'session' && l.target === session);
+  if (!item || !link) throw [409, "this session isn't linked to that item"];
+  links.delete(link.id);
+  const wrapped = { note, session_id: session, repo, branch: branch ?? `sloppod/${session.replaceAll('-', '').slice(0, 8)}`, run_id: run, at: now() };
+  record(item.graph_id, id, 'dev', 'wrap_up', { wrapped_up: item.wrapped_up, link }, { wrapped_up: wrapped, link: null });
+  item.wrapped_up = wrapped;
+  settleFrom(item.graph_id, 'dev', [id]);
+  return view(item);
 }
 
 /** Whether a run is going on an account (ADR 32). */
