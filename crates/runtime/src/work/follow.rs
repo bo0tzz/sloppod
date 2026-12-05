@@ -73,6 +73,70 @@ pub async fn follow(
     Ok(changed)
 }
 
+/// An item that all that's left of is closing issues ([`super::rules::Graph::waits_only_on_issues`]).
+#[derive(Debug, PartialEq)]
+pub struct WaitingOnIssues {
+    pub item: Uuid,
+    pub title: String,
+    pub issues: Vec<String>,
+}
+
+/// The items of the owner's that pull request `target`, now merged, left waiting only on their issues: the items it's
+/// linked to, and those they're part of, up to the first one that isn't done. Read after [`follow`] has settled them.
+pub async fn left_to_issues(
+    db: &PgPool,
+    owner: &str,
+    target: &str,
+) -> WorkResult<Vec<WaitingOnIssues>> {
+    let linked: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "select l.item_id, i.graph_id from work_links l join work_items i on i.id = l.item_id \
+         join work_graphs g on g.id = i.graph_id \
+         where g.owner = $1 and l.kind = $2 and lower(l.target) = lower($3)",
+    )
+    .bind(owner)
+    .bind(kind_str(LinkKind::PullRequest))
+    .bind(target)
+    .fetch_all(db)
+    .await?;
+    let mut waiting: Vec<WaitingOnIssues> = Vec::new();
+    let mut conn = db.acquire().await?;
+    for (item, graph) in linked {
+        let rules = super::snapshot(&mut conn, graph).await?;
+        for ancestor in rules.ancestors(item) {
+            if rules.waits_only_on_issues(ancestor) && waiting.iter().all(|w| w.item != ancestor) {
+                let title: String =
+                    sqlx::query_scalar("select title from work_items where id = $1")
+                        .bind(ancestor)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                let issues: Vec<String> = sqlx::query_scalar(
+                    "select target from work_links where item_id = $1 and kind = $2 \
+                     and role = $3 and status = $4 order by target",
+                )
+                .bind(ancestor)
+                .bind(kind_str(LinkKind::Issue))
+                .bind(super::role_str(Role::Completes))
+                .bind(status_str(LinkStatus::Open))
+                .fetch_all(&mut *conn)
+                .await?;
+                waiting.push(WaitingOnIssues {
+                    item: ancestor,
+                    title,
+                    issues,
+                });
+            }
+            if !rules
+                .items
+                .get(&ancestor)
+                .is_some_and(|a| a.state.settled())
+            {
+                break;
+            }
+        }
+    }
+    Ok(waiting)
+}
+
 /// A pull request's link status from what GitHub says of it: open, merged (finished), or closed without merging
 /// (abandoned, so it stops counting as completing).
 pub fn pull_status(state: &str) -> LinkStatus {
@@ -511,6 +575,58 @@ mod tests {
             .map(|e| e.kind.as_str())
             .collect();
         assert_eq!(by_runtime, ["link_status", "state"]);
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn the_last_part_s_merge_leaves_its_parent_to_its_issue(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let parent = new_item(&db, graph, "telemetry").await;
+        link(&db, parent, LinkKind::Issue, "o/r#487", Role::Completes).await;
+        let mut parts = Vec::new();
+        for (title, pull) in [("step 1", "o/r#1"), ("step 2", "o/r#2")] {
+            let new = NewItem {
+                title: title.into(),
+                description: String::new(),
+                parent_id: Some(parent),
+                after: None,
+            };
+            let part = create_item(&db, DEV, graph, &new).await.unwrap().id;
+            link(&db, part, LinkKind::PullRequest, pull, Role::Completes).await;
+            parts.push(part);
+        }
+        let merged = |pull: &'static str| {
+            let db = db.clone();
+            async move {
+                follow(
+                    &db,
+                    "dev",
+                    LinkKind::PullRequest,
+                    pull,
+                    LinkStatus::Finished,
+                )
+                .await
+                .unwrap();
+                left_to_issues(&db, "dev", pull).await.unwrap()
+            }
+        };
+
+        // Step 2 is still under way.
+        assert_eq!(merged("o/r#1").await, []);
+        assert_eq!(
+            merged("o/r#2").await,
+            [WaitingOnIssues {
+                item: parent,
+                title: "telemetry".into(),
+                issues: vec!["o/r#487".into()],
+            }]
+        );
+        assert_eq!(state(&db, parent).await, "open");
+        // Once the issue is closed, the item is done and nothing's left.
+        follow(&db, "dev", LinkKind::Issue, "o/r#487", LinkStatus::Finished)
+            .await
+            .unwrap();
+        assert_eq!(state(&db, parent).await, "done");
+        assert_eq!(left_to_issues(&db, "dev", "o/r#2").await.unwrap(), []);
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
