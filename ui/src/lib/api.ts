@@ -293,8 +293,10 @@ export type AutopilotRun = {
 /** How a run paces itself (ADR 32): the rate measured, the sessions the window has room for, and why it waits. */
 export type AutopilotPace = {
   at: string;
-  /** Utilization of the five-hour window per hour, per session in a turn. */
+  /** Utilization of the five-hour window per hour, per session: holding a slot when `others` is there, in a turn otherwise. */
   rate: number | null;
+  /** Utilization per hour the account's other use takes, when the rate is by what the run's sessions spend. */
+  others?: number | null;
   target: number | null;
   last_window: boolean;
   waiting: string | null;
