@@ -3793,7 +3793,7 @@ pub async fn plan_delivered(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "insert into board_deliveries (post_id, session_id, version) values ($1, $2, $3) \
-         on conflict (post_id, session_id) do update set version = excluded.version",
+         on conflict (post_id, session_id) do update set version = greatest(board_deliveries.version, excluded.version)",
     )
     .bind(post)
     .bind(session)
@@ -3803,15 +3803,24 @@ pub async fn plan_delivered(
     .map(|_| ())
 }
 
-/// Forgets that `session` was told of plan `post`, once a change took the plan off its work: it hears of the plan
-/// again if its work comes to overlap it.
-pub async fn plan_undelivered(db: &PgPool, post: Uuid, session: Uuid) -> sqlx::Result<()> {
-    sqlx::query("delete from board_deliveries where post_id = $1 and session_id = $2")
-        .bind(post)
-        .bind(session)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Forgets that `session` was told of plan `post` if it wasn't told of it as of `version`, once a change took the
+/// plan off its work: it hears of the plan again if its work comes to overlap it. Says whether it forgot, which a
+/// delivery of that version, by whatever path, rules out.
+pub async fn plan_undelivered(
+    db: &PgPool,
+    post: Uuid,
+    session: Uuid,
+    version: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    sqlx::query(
+        "delete from board_deliveries where post_id = $1 and session_id = $2 and version < $3",
+    )
+    .bind(post)
+    .bind(session)
+    .bind(version)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() > 0)
 }
 
 /// The sessions told of plan `post` that are still running or parked, to hear that it was withdrawn.

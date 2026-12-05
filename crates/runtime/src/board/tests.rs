@@ -1030,3 +1030,42 @@ async fn a_change_that_takes_a_plan_off_a_sessions_work_tells_it(db: PgPool) {
     assert_eq!(told.len(), 3, "{told:?}");
     assert!(told[2].contains("changed its plan"), "{}", told[2]);
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_change_delivered_meanwhile_is_not_taken_back(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
+    let api = session(&db, "api", &[repo_grant("sloppod/api")]).await;
+    fake.changes("sloppod/api", &["src/api/auth.rs"]);
+    branch_changed(&db, &hub, &fake, &api, "o/r", "sloppod/api", None)
+        .await
+        .unwrap();
+    let id: Uuid = plan_id(
+        &plan(
+            &db,
+            &hub,
+            &poster,
+            json!({"what": "w", "paths": ["src/api"]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .parse()
+    .unwrap();
+
+    // The plan changes, and a push of the other session's is read before the change's own delivery runs: that tells
+    // it of the new version, which the change mustn't then take back.
+    let changed = db::edit_plan(&db, poster.id, id, Some("w2"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    branch_changed(&db, &hub, &fake, &api, "o/r", "sloppod/api", None)
+        .await
+        .unwrap();
+    plans::dropped(&db, &hub, &poster, &changed).await.unwrap();
+    let told = plans_told(&db, api.id).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("changed its plan"), "{}", told[1]);
+    assert!(!told.iter().any(|t| t.contains("no longer touches")));
+    assert_eq!(db::plan_told(&db, id).await.unwrap(), [api.id]);
+}

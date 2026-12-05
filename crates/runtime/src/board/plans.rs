@@ -210,22 +210,7 @@ async fn post(
         .map_err(|e| format!("posted plan {}, but couldn't deliver it: {e}", plan.id))?;
     // A change that takes the plan off a session's work is news to it too, as a withdrawal would be.
     if edited {
-        let dropped = async {
-            for other in db::plan_told(db, plan.id).await? {
-                if reached.iter().any(|(id, _)| *id == other) {
-                    continue;
-                }
-                let text = format!(
-                    "sloppod: session \"{}\" ({}) changed its plan {} on the board of {}, which no longer touches \
-                     your work; what it told you of it before no longer applies.",
-                    session.title, session.id, plan.id, plan.repo
-                );
-                hub.notify_info(other, text).await;
-                db::plan_undelivered(db, plan.id, other).await?;
-            }
-            Ok::<_, sqlx::Error>(())
-        };
-        dropped.await.map_err(failed)?;
+        dropped(db, hub, session, &plan).await.map_err(failed)?;
     }
     let reached = match reached.len() {
         0 => "It overlaps no other session's work yet; a session whose work comes to overlap it hears of it then."
@@ -243,6 +228,30 @@ async fn post(
         "Posted plan {} on the board of {}. {reached} Change it with `{POST}` and its `id`, or take it back with `{WITHDRAW}`.",
         plan.id, plan.repo
     ))
+}
+
+/// Tells the sessions told of an earlier version of `plan` that weren't told of this one, by any path, that it no
+/// longer touches their work, and forgets it was delivered to them. Whether a session was told of this version is the
+/// delivery record's to say, not who this call reached: a session whose branch was read meanwhile may have been told
+/// of it already.
+pub(super) async fn dropped(
+    db: &PgPool,
+    hub: &Arc<Hub>,
+    session: &SessionRow,
+    plan: &BoardPost,
+) -> sqlx::Result<()> {
+    for other in db::plan_told(db, plan.id).await? {
+        if !db::plan_undelivered(db, plan.id, other, plan.updated_at).await? {
+            continue;
+        }
+        let text = format!(
+            "sloppod: session \"{}\" ({}) changed its plan {} on the board of {}, which no longer touches your work; \
+             what it told you of it before no longer applies.",
+            session.title, session.id, plan.id, plan.repo
+        );
+        hub.notify_info(other, text).await;
+    }
+    Ok(())
 }
 
 /// Tells the sessions plans reach that weren't told of them as they are now: those of `plan`, or those reaching
