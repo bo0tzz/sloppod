@@ -404,6 +404,7 @@ async fn main() -> anyhow::Result<()> {
                 // A workspace copied from another session's that never provisioned is placed fresh (#478).
                 lifecycle::sweep_copied_workspaces(&state).await;
                 storage::release_unused(&state).await;
+                lifecycle::archive_parked(&state).await;
                 reviews::sweep_kept_reviewers(&state).await;
                 lifecycle::restart_out_of_date(&state).await;
             }

@@ -77,6 +77,8 @@ spec:
               value: {{ .Values.session.storage.maxSize | quote }}
             - name: SLOPPOD_SESSION_PARK_AFTER
               value: {{ .Values.session.parkAfter | quote }}
+            - name: SLOPPOD_SESSION_ARCHIVE_AFTER
+              value: {{ .Values.session.archiveAfter | quote }}
             {{- with .Values.session.cpu }}
             - name: SLOPPOD_SESSION_CPU
               value: {{ . | quote }}

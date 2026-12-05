@@ -1707,6 +1707,27 @@ async fn a_message_to_a_parked_session_waits_for_its_wake() {
 }
 
 #[tokio::test]
+async fn a_wake_the_session_as_it_is_under_its_lock_turns_down_leaves_it_parked() {
+    let h = Harness::ready().await;
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    // As news is for a session archived while the news waited for its lock (ADR 25).
+    h.hub
+        .wake_if(
+            h.id,
+            |row| row.phase() != sloppod_protocol::api::Phase::Parked,
+            || async { panic!("placed a session the check turned down") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.phase().await, "parked");
+    h.hub
+        .wake_if(h.id, |_| true, || async { Ok(()) })
+        .await
+        .unwrap();
+    assert_eq!(h.phase().await, "starting");
+}
+
+#[tokio::test]
 async fn a_failed_wake_leaves_the_session_parked_to_retry() {
     let h = Harness::ready().await;
     h.hub.park(h.id, || async { Ok(()) }).await.unwrap();

@@ -25,7 +25,7 @@
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
   import { api, type Proposal } from '#lib/api.ts';
-  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, tokens } from '#lib/format.ts';
+  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, timeAgo, tokens } from '#lib/format.ts';
   import { toolTitle } from '#lib/presentation.ts';
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
@@ -690,6 +690,22 @@
     }
   }
 
+  let resumingArchive = $state(false);
+  /** Resumes an archived session (ADR 25): it's placed afresh, so this takes a while. */
+  async function resumeArchive() {
+    resumingArchive = true;
+    try {
+      view.setSession(await api.wakeSession(id));
+    } catch (error) {
+      toastManager.danger({
+        title: "Couldn't resume the session",
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      resumingArchive = false;
+    }
+  }
+
   async function verifyHistory() {
     const confirmed = await modalManager.showDialog({
       title: 'Let other sessions read this one?',
@@ -802,7 +818,7 @@
     <ChatHeader {title} subtitle={session ? (session.repo ?? 'No repository') : undefined} mono={Boolean(session?.repo)}>
       {#snippet actions()}
         {#if session}
-          <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={waitingOnYou} unknown={showReconnecting} />
+          <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={waitingOnYou} archived={Boolean(session.archived_at)} unknown={showReconnecting} />
           {#if session.disk}
             <span
               class="text-muted hidden shrink-0 text-xs sm:inline"
@@ -1026,6 +1042,15 @@
           </div>
         {/if}
 
+        {#if session?.archived_at}
+          <div class="border-light-200 flex shrink-0 flex-wrap items-center justify-center gap-3 border-t px-4 py-3 text-sm" role="status" data-testid="archived">
+            <Text size="small" color="muted">
+              Archived <time datetime={session.archived_at} title={absoluteTime(session.archived_at)}>{timeAgo(session.archived_at, now)}</time>: its
+              workspace is gone. Resuming it starts it afresh from its branch and transcript.
+            </Text>
+            <Button size="small" shape="round" onclick={resumeArchive} loading={resumingArchive}>Resume</Button>
+          </div>
+        {:else}
         <SessionComposer
           {view}
           onSend={() => {
@@ -1038,6 +1063,7 @@
             scrollToBottom();
           }}
         />
+        {/if}
       </div>
       {#if sidebarOpen}
         <SessionSidebar

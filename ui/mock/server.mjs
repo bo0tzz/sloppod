@@ -190,9 +190,11 @@ class MockSession {
   setPhase(phase) {
     this.data.phase = phase;
     // As in the runtime: settling (#509) holds only while it's parked.
+    // And being archived (ADR 25): waking resumes it.
     if (phase !== 'parked') {
       delete this.data.settled_at;
       delete this.data.finished;
+      delete this.data.archived_at;
     }
     this.broadcast();
   }
@@ -1868,7 +1870,7 @@ function failStart(session) {
     session.data.agent_error = error;
     session.emit({ sessionUpdate: 'notice', severity: 'error', title: "The session's pod couldn't start the agent", description: error });
     session.broadcast();
-  }, 1000);
+  }, 2500);
 }
 
 /** Like a pod the cluster can't place for a while for lack of memory (#454). */
@@ -1881,7 +1883,9 @@ function waitForRoom(session) {
   }, 1500);
 }
 
-const startupDelay = (prompt) => (/slow start|failing start|no room/i.test(prompt) ? 3000 : DELAY * 8);
+// A failing start shows its cloning for long enough to be seen on a slow runner, and its retry after that.
+const startupDelay = (prompt) =>
+  /failing start/i.test(prompt) ? 6000 : /slow start|no room/i.test(prompt) ? 3000 : DELAY * 8;
 
 function cancelTurn(session) {
   if (session.turn) session.turn.cancelled = true;
@@ -2475,6 +2479,16 @@ async function handleApi(req, res, url) {
       if (session.data.phase === 'working' || session.data.phase === 'waiting') {
         return json(res, 409, { error: 'the session is in a turn; stop it or let it finish before parking' });
       }
+      session.setPhase('parked');
+      return json(res, 200, session.data);
+    }
+    if (parts.length === 3 && parts[2] === 'archive' && method === 'POST') {
+      if (session.data.phase === 'working' || session.data.phase === 'waiting') {
+        return json(res, 409, { error: 'the session is in a turn; stop it or let it finish before parking' });
+      }
+      // The runtime archives it once its pod is gone; the mock has none to wait for.
+      session.data.archived_at ??= now();
+      delete session.data.unpushed_work;
       session.setPhase('parked');
       return json(res, 200, session.data);
     }
@@ -3538,6 +3552,15 @@ const server = http.createServer(async (req, res) => {
       const summary = url.searchParams.get('summary');
       if (summary) session.data.finished = { at: now(), summary };
       session.setPhase('parked');
+      return json(res, 200, session.data);
+    }
+    // What the session's supervisor last said of its checkouts (ADR 25): `unpushed` checkouts with work not pushed.
+    if (url.pathname === '/_mock/checkouts' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      const unpushed = Number(url.searchParams.get('unpushed') ?? 0);
+      session.data.unpushed_work = unpushed ? [{ path: 'repo', head: 'abc123', uncommitted: true, unpushed }] : [];
+      session.broadcast();
       return json(res, 200, session.data);
     }
     if (url.pathname === '/_mock/fail-history' && req.method === 'POST') {

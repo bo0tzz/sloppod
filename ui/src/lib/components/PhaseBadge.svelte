@@ -8,6 +8,7 @@
     commands = null,
     commandLines = [],
     waiting,
+    archived = false,
     unknown = false,
     size = 'tiny',
   }: {
@@ -17,12 +18,16 @@
     waiting?: Waiting;
     /** The connection is down: the state was last heard as `phase`, and may have changed since. */
     unknown?: boolean;
+    /** It's archived (ADR 25), which its phase, parked, doesn't say. */
+    archived?: boolean;
     size?: 'tiny' | 'small';
   } = $props();
 
   const info = $derived(
     unknown
       ? { label: 'Unknown', color: 'secondary' as const, description: "The connection is down: what it's doing shows again once it's back" }
+      : archived && phase === 'parked'
+        ? { label: 'Archived', color: 'secondary' as const, description: 'Archived: its workspace is gone. Resuming it starts it afresh from its branch and transcript' }
       : phaseShown(phase, commands, commandLines, waiting),
   );
   const live = $derived(!unknown && (phase === 'working' || phase === 'starting'));

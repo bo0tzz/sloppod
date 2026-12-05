@@ -908,9 +908,18 @@ async fn wake_as(
         tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
         return Ok(());
     }
+    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. Decided on
+    // the row under the transition lock, so an archive that begins after `session` was read holds it back too.
+    let may = |current: &db::SessionRow| {
+        let archived = current.archived_at.is_some() || current.archive_started_at.is_some();
+        if news && archived {
+            tracing::info!(session = %current.id, why, "not waking an archived session for news");
+        }
+        !(news && archived)
+    };
     state
         .hub
-        .wake(session.id, || async {
+        .wake_if(session.id, may, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
             // Under the session's transition lock, which deleting parks it under too.
             let current = db::get_session(&state.db, session.id)
@@ -918,6 +927,18 @@ async fn wake_as(
                 .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
             if current.deleted_at.is_some() {
                 anyhow::bail!("the session is deleted; restore it from Settings first");
+            }
+            // An archived session is resumed: placed afresh, once what archiving removed is gone, its repositories
+            // cloned at their session branches and its transcript restored from the runtime's copy (ADR 1). One whose
+            // archiving didn't finish is archived first. Either can fail, leaving it archived for another try.
+            if current.archive_started_at.is_some() {
+                finish_archive(&*state.placement, &state.db, session.id, |archived| {
+                    release_archived(state, archived)
+                })
+                .await?;
+            }
+            if current.archived_at.is_some() || current.archive_started_at.is_some() {
+                await_removed(&*state.placement, session.id, REMOVAL_MAY_TAKE).await?;
             }
             // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
             if !news {
@@ -927,6 +948,7 @@ async fn wake_as(
             // Woken, it has more to do, and declares itself done again once it has.
             db::set_finished(&state.db, session.id, None).await?;
             place(state, &current).await?;
+            db::set_unarchived(&state.db, session.id).await?;
             state
                 .events
                 .emit(session.id, crate::events::woken(why, news));
@@ -1069,6 +1091,143 @@ pub async fn park_idle(state: &AppState) {
             }
         }
     }
+}
+
+/// Archives the parked sessions due for it (ADR 25): those the owner asked to have archived, those whose archiving
+/// began and didn't finish, and those parked and quiet for the cluster's `session.archiveAfter` that aren't pinned
+/// and whose last checkout report read every checkout and shows no work unpushed.
+pub async fn archive_parked(state: &AppState) {
+    let quiet_since = archive_quiet_since(state);
+    let sessions = match db::due_for_archive(&state.db, quiet_since).await {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing parked sessions to archive");
+            return;
+        }
+    };
+    for session in sessions {
+        match archive(state, session.id, quiet_since).await {
+            Ok(true) => tracing::info!(session = %session.id, "archived a parked session"),
+            // Its pod is still going, it isn't due any more, or it woke meanwhile; the next sweep looks again.
+            Ok(false) => {}
+            Err(e) => tracing::warn!(session = %session.id, error = %e, "archiving a session"),
+        }
+    }
+}
+
+/// How long ago a parked session has to have gone quiet to be archived by time; `None` when that's off.
+fn archive_quiet_since(state: &AppState) -> Option<chrono::DateTime<chrono::Utc>> {
+    state
+        .config
+        .session_archive_after
+        .get()
+        .map(|after| chrono::Utc::now() - after)
+}
+
+/// Archives a parked session if it's due ([`archive_now`]), under its transition lock, so a wake waits for it.
+async fn archive(
+    state: &AppState,
+    id: Uuid,
+    quiet_since: Option<chrono::DateTime<chrono::Utc>>,
+) -> anyhow::Result<bool> {
+    let archived = state
+        .hub
+        .while_parked(id, || {
+            archive_now(&*state.placement, &state.db, id, quiet_since, |session| {
+                release_archived(state, session)
+            })
+        })
+        .await?;
+    if archived == Some(true) {
+        state.events.emit(id, crate::events::archived());
+        state.hub.broadcast_session(id).await;
+    }
+    Ok(archived == Some(true))
+}
+
+/// Archives a parked session once its pod is gone, if it's still due for it as its row is now ([`db::begin_archive`]):
+/// its Sandbox and volume go, then `release` removes its egress policy and keys, and its row, transcript, grants and
+/// proposals stay. Archiving is noted as begun before anything is removed, so a step that fails leaves it to be
+/// finished, by the next sweep or before the session is placed again, rather than a parked session whose workspace is
+/// being deleted under it. Says whether it archived it.
+async fn archive_now<R, Fut>(
+    placement: &dyn sloppod_contracts::PlacementBackend,
+    db: &sqlx::PgPool,
+    id: Uuid,
+    quiet_since: Option<chrono::DateTime<chrono::Utc>>,
+    release: R,
+) -> anyhow::Result<bool>
+where
+    R: FnOnce(db::SessionRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if !placement.pod_gone(&id.to_string()).await? {
+        return Ok(false);
+    }
+    if !db::begin_archive(db, id, quiet_since).await? {
+        return Ok(false);
+    }
+    finish_archive(placement, db, id, release).await?;
+    Ok(true)
+}
+
+/// The removals of archiving, after it's noted as begun; each can be done again.
+async fn finish_archive<R, Fut>(
+    placement: &dyn sloppod_contracts::PlacementBackend,
+    db: &sqlx::PgPool,
+    id: Uuid,
+    release: R,
+) -> anyhow::Result<()>
+where
+    R: FnOnce(db::SessionRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let session = db::get_session(db, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
+    placement.delete(&id.to_string()).await?;
+    release(session).await?;
+    db::set_archived(db, id).await?;
+    Ok(())
+}
+
+/// What archiving removes besides the Sandbox and its volume: the egress policy and the keys.
+async fn release_archived(state: &AppState, session: db::SessionRow) -> anyhow::Result<()> {
+    state
+        .hub
+        .remove_egress(session.id, &*state.enforcer)
+        .await?;
+    remove_keys(state, &session).await
+}
+
+/// How long resuming an archived session waits for what archiving removed to be gone.
+const REMOVAL_MAY_TAKE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Waits, up to `wait`, until the placement backend holds nothing for an archived session any more: a placement
+/// applied to a Sandbox that's still being deleted goes with it. Fails if it isn't gone by then, leaving the session
+/// archived for the owner to resume again.
+async fn await_removed(
+    placement: &dyn sloppod_contracts::PlacementBackend,
+    id: Uuid,
+    wait: std::time::Duration,
+) -> anyhow::Result<()> {
+    let gone = async {
+        loop {
+            match placement.removed(&id.to_string()).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "asking whether an archived session's workspace is gone")
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
+    tokio::time::timeout(wait, gone).await.map_err(|_| {
+        anyhow::anyhow!(
+            "the archived session's old workspace is still being removed; resume it again in a minute"
+        )
+    })
 }
 
 /// Stops a session and deletes its pod, volume, egress policy and keys.
@@ -1779,5 +1938,143 @@ mod tests {
             crate::db::running_in_tree(&db, root).await.unwrap(),
             crate::subsessions::MAX_RUNNING
         );
+    }
+
+    /// A backend whose sessions' pods are gone, which records what it deletes and says whether it holds anything.
+    #[derive(Default)]
+    struct Archiving {
+        deleted: std::sync::Mutex<Vec<String>>,
+        removed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl sloppod_contracts::PlacementBackend for Archiving {
+        fn manifest(&self) -> sloppod_contracts::Manifest {
+            sloppod_contracts::Manifest::builtin("archiving")
+        }
+        async fn ensure(
+            &self,
+            _spec: &sloppod_contracts::PlacementSpec,
+        ) -> sloppod_contracts::Result<()> {
+            unreachable!("nothing places a pod here")
+        }
+        async fn suspend(&self, _session_id: &str) -> sloppod_contracts::Result<()> {
+            unreachable!("nothing suspends a pod here")
+        }
+        async fn replace_pod(&self, _session_id: &str) -> sloppod_contracts::Result<()> {
+            unreachable!("nothing replaces a pod here")
+        }
+        async fn delete(&self, session_id: &str) -> sloppod_contracts::Result<()> {
+            self.deleted.lock().unwrap().push(session_id.to_owned());
+            Ok(())
+        }
+        async fn pod_gone(&self, _session_id: &str) -> sloppod_contracts::Result<bool> {
+            Ok(true)
+        }
+        async fn removed(&self, _session_id: &str) -> sloppod_contracts::Result<bool> {
+            Ok(self.removed.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    async fn parked_session(db: &sqlx::PgPool) -> uuid::Uuid {
+        let id = uuid::Uuid::now_v7();
+        crate::db::insert_session(
+            db,
+            crate::db::NewSessionRow {
+                id,
+                owner: "dev",
+                title: "test",
+                custom_title: false,
+                pending_prompt: "",
+                agent: "claude-code",
+                kind: sloppod_protocol::api::SessionKind::Work,
+                review: sloppod_protocol::api::ReviewPolicy::Off,
+                model: None,
+                repo: None,
+                grants: &[],
+            },
+        )
+        .await
+        .unwrap();
+        crate::db::set_phase(db, id, sloppod_protocol::api::Phase::Parked)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Archiving that fails after the Sandbox's deletion was asked for is left begun, not as an ordinary parked
+    /// session whose workspace is going: the next sweep finishes it.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn archiving_that_fails_partway_is_finished_later(db: sqlx::PgPool) {
+        let placement = Archiving::default();
+        let id = parked_session(&db).await;
+        crate::db::request_archive(&db, id).await.unwrap();
+        let failed = super::archive_now(&placement, &db, id, None, |_| async {
+            anyhow::bail!("the enforcer is down")
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(*placement.deleted.lock().unwrap(), [id.to_string()]);
+        let row = crate::db::get_session(&db, id).await.unwrap().unwrap();
+        assert!(row.archive_started_at.is_some() && row.archived_at.is_none());
+
+        // Begun, it's finished even if the owner's request has gone meanwhile.
+        sqlx::query("update sessions set archive_requested_at = null where id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let due: Vec<_> = crate::db::due_for_archive(&db, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(due, [id]);
+        assert!(
+            super::archive_now(&placement, &db, id, None, |_| async { Ok(()) })
+                .await
+                .unwrap()
+        );
+        let row = crate::db::get_session(&db, id).await.unwrap().unwrap();
+        assert!(row.archived_at.is_some() && row.archive_started_at.is_none());
+    }
+
+    /// A session pinned after it was listed for archiving isn't archived: the decision is made on the row as it is.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_session_pinned_after_it_was_listed_is_not_archived(db: sqlx::PgPool) {
+        let placement = Archiving::default();
+        let id = parked_session(&db).await;
+        crate::db::set_checkouts(&db, id, &[], true, true, chrono::Utc::now())
+            .await
+            .unwrap();
+        let quiet_since = Some(chrono::Utc::now() + chrono::Duration::minutes(1));
+        assert_eq!(
+            crate::db::due_for_archive(&db, quiet_since)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        crate::db::set_pinned(&db, id, true).await.unwrap();
+        assert!(
+            !super::archive_now(&placement, &db, id, quiet_since, |_| async { Ok(()) })
+                .await
+                .unwrap()
+        );
+        assert!(placement.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Resuming waits for what archiving removed to be gone, and fails, to be tried again, if it isn't.
+    #[tokio::test]
+    async fn resuming_fails_while_the_old_workspace_is_still_there() {
+        let placement = Archiving::default();
+        let id = uuid::Uuid::now_v7();
+        let wait = std::time::Duration::from_millis(50);
+        assert!(super::await_removed(&placement, id, wait).await.is_err());
+        placement
+            .removed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(super::await_removed(&placement, id, wait).await.is_ok());
     }
 }

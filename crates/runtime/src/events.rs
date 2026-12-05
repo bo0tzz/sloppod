@@ -218,6 +218,11 @@ pub fn parked(why: &'static str) -> Event {
     Event::new("sloppod.session.parked").label("sloppod.park.why", why)
 }
 
+/// A parked session archived (ADR 25): its pod, volume, keys and policy removed.
+pub fn archived() -> Event {
+    Event::new("sloppod.session.archived")
+}
+
 /// A parked session woken; `news` when it's for news it has to act on, to park again once it has.
 pub fn woken(why: &str, news: bool) -> Event {
     Event::new("sloppod.session.woken")

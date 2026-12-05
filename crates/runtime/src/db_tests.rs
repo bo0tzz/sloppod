@@ -4204,6 +4204,109 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pushed(db: PgPool) {
+    use sloppod_protocol::link::Checkout;
+    let due = |db: PgPool, quiet_since: Option<DateTime<Utc>>| async move {
+        db::due_for_archive(&db, quiet_since)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    let later = Some(Utc::now() + Duration::minutes(1));
+    let checkout = |uncommitted, unpushed| Checkout {
+        path: "repo".to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted,
+        unpushed,
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    assert!(due(db.clone(), later).await.is_empty(), "never reported");
+    db::set_checkouts(&db, s, &[checkout(true, 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "changes not committed"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 1)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "a commit on no remote"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], false, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "a checkout that could not be read"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(due(db.clone(), later).await, [s]);
+    // Placed again, it may have changed its workspace after its last report: one that stopped without a final report
+    // (its pod killed, say) isn't archived on the strength of a clean one from before.
+    db::unfinal_checkouts(&db, s).await.unwrap();
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "no report from as its pod stopped"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(due(db.clone(), later).await, [s]);
+    assert!(
+        due(db.clone(), Some(Utc::now() - Duration::minutes(1)))
+            .await
+            .is_empty(),
+        "not quiet for long enough"
+    );
+    assert!(due(db.clone(), None).await.is_empty(), "turned off");
+
+    db::set_pinned(&db, s, true).await.unwrap();
+    assert!(due(db.clone(), later).await.is_empty(), "pinned");
+    // The owner's asking archives it all the same, even with archiving turned off.
+    db::set_checkouts(&db, s, &[checkout(true, 3)], true, true, Utc::now())
+        .await
+        .unwrap();
+    db::request_archive(&db, s).await.unwrap();
+    assert_eq!(due(db.clone(), None).await, [s]);
+
+    db::set_archived(&db, s).await.unwrap();
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    assert!(row.archived_at.is_some() && row.archive_requested_at.is_none());
+    assert_eq!(row.unpushed_work(), None, "its checkouts went with it");
+    assert!(due(db.clone(), None).await.is_empty(), "archived already");
+
+    db::set_unarchived(&db, s).await.unwrap();
+    assert!(
+        db::get_session(&db, s)
+            .await
+            .unwrap()
+            .unwrap()
+            .archived_at
+            .is_none()
+    );
+
+    // Only parked ones.
+    let idle = session(&db, "dev").await;
+    db::set_phase(&db, idle, Phase::Idle).await.unwrap();
+    db::set_checkouts(&db, idle, &[], true, true, Utc::now())
+        .await
+        .unwrap();
+    db::request_archive(&db, idle).await.unwrap();
+    assert!(due(db.clone(), later).await.is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(db: PgPool) {
     use crate::definitions::{self, Added};
     use crate::sources::{Fake, Sources};
