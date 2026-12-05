@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sloppod_contracts::Grant;
+use sloppod_contracts::{Grant, ServerState};
 use sloppod_protocol::api::{AddOfferedServer, DefinitionSource, DefinitionUpdate};
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
@@ -494,8 +494,14 @@ pub async fn upstream(
 
 /// Where a sourced definition's server is now, or why it can't be reached there.
 async fn follow(sources: &Sources, source: &DefinitionSource) -> Result<String, String> {
+    reachable_at(source, sources.resolve(&source.reference).await)
+}
+
+/// Whether a source's word on a sourced definition's object lets it be served, and where: shared by the proxy and
+/// the API, so they agree.
+fn reachable_at(source: &DefinitionSource, state: Option<ServerState>) -> Result<String, String> {
     let object = format!("{} {}", source.kind, source.object);
-    let Some(state) = sources.resolve(&source.reference).await else {
+    let Some(state) = state else {
         return Err(format!("is unavailable: its {object} is gone"));
     };
     if !state.available || state.url.is_empty() {
@@ -522,7 +528,7 @@ pub async fn shown(sources: &Sources, mut definitions: Vec<Definition>) -> Vec<D
         {
             definition.mcp_url = state.url.clone();
         }
-        definition.available = Some(state.is_some_and(|s| s.available && !s.url.is_empty()));
+        definition.available = Some(reachable_at(source, state).is_ok());
     }
     definitions
 }

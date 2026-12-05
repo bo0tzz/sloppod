@@ -2299,6 +2299,11 @@ async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
     );
     assert_eq!(by_name("fetch").available, Some(true));
     assert_eq!(by_name("logs").available, None);
+    // Unavailable as the proxy judges it: with a URL it won't serve, or gone.
+    fake.set("fetch", Some("ftp://fetch"), true, &[]);
+    let listed = definitions::shown(&sources, definitions::list(&db, "dev").await.unwrap()).await;
+    let fetch_now = listed.iter().find(|d| d.name == "fetch").unwrap();
+    assert_eq!(fetch_now.available, Some(false));
     fake.remove("fetch");
     let listed = definitions::shown(&sources, definitions::list(&db, "dev").await.unwrap()).await;
     let fetch_now = listed.iter().find(|d| d.name == "fetch").unwrap();
