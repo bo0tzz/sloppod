@@ -1,5 +1,8 @@
 import { app } from './app-connection.svelte.ts';
-import { api, type Quota } from './api.ts';
+import { api, type AutopilotSuggestion, type Quota } from './api.ts';
+
+/** How long after a quota changes the suggested runs are read again: at most this often, as quotas change a lot. */
+const SUGGESTIONS_AFTER = 60_000;
 
 /**
  * The owner's quotas for the usage meters, kept current while one is shown. The runtime pushes each change over the app's
@@ -8,6 +11,9 @@ import { api, type Quota } from './api.ts';
  */
 class QuotaStore {
   list = $state<Quota[]>([]);
+  /** Runs suggested before an account's weekly reset (ADR 32): read with the quotas, and again a while after they change. */
+  suggestions = $state<AutopilotSuggestion[]>([]);
+  #suggestionsTimer: ReturnType<typeof setTimeout> | undefined;
 
   #subscribers = 0;
   #unregister: (() => void) | undefined;
@@ -29,6 +35,15 @@ class QuotaStore {
     else this.list = [...others, quota].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
   }
 
+  /** Reads the suggested runs again; one that can't be read leaves them as they were. */
+  async readSuggestions() {
+    try {
+      this.suggestions = await api.listAutopilotSuggestions();
+    } catch {
+      // Kept as they were: they're read again with the next change.
+    }
+  }
+
   subscribe() {
     this.#subscribers++;
     if (this.#subscribers === 1) {
@@ -45,6 +60,7 @@ class QuotaStore {
             if (generation !== this.#generation) return;
             this.list = list;
             for (const [credentialId, quota] of during) this.apply(credentialId, quota);
+            void this.readSuggestions();
           } finally {
             if (this.#duringFetch === during) this.#duringFetch = undefined;
           }
@@ -54,6 +70,10 @@ class QuotaStore {
           const { credentialId, quota } = params as { credentialId: string; quota: Quota | null };
           this.#duringFetch?.push([credentialId, quota]);
           this.apply(credentialId, quota);
+          this.#suggestionsTimer ??= setTimeout(() => {
+            this.#suggestionsTimer = undefined;
+            void this.readSuggestions();
+          }, SUGGESTIONS_AFTER);
         },
       });
     }
@@ -62,6 +82,8 @@ class QuotaStore {
       if (this.#subscribers === 0) {
         this.#unregister?.();
         this.#unregister = undefined;
+        clearTimeout(this.#suggestionsTimer);
+        this.#suggestionsTimer = undefined;
       }
     };
   }

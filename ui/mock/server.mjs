@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { handleWork, itemsOf, linkNewSession, workGraphs, workItem } from './work.mjs';
+import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, workItem } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -46,7 +46,7 @@ const MODELS = [
   { value: 'haiku', name: 'Haiku' },
 ];
 /** The user's defaults for new sessions. `models` fills in once a session has offered them. */
-const settings = { model: null, sub_session_model: null, models: [], review: 'off', timezone: null, instructions: null, session_budget: null };
+const settings = { model: null, sub_session_model: null, models: [], review: 'off', timezone: null, instructions: null, session_budget: null, autopilot_suggest_hours: 24, autopilot_suggest_left: 0.3 };
 const CANCELLED = Symbol('cancelled');
 
 /** @type {Map<string, MockSession>} */
@@ -62,6 +62,8 @@ const credentials = [];
 const definitions = [];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
+/** Set by `/_mock/suggestions`: the runs `GET /api/v1/autopilot/suggestions` suggests, less those on an account a run is going on. */
+let suggestions = [];
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -2075,6 +2077,9 @@ async function handleApi(req, res, url) {
   if (parts[0] === 'capabilities') return handleCapabilities(req, res, parts);
   if (parts[0] === 'work') return handleWork(req, res, parts, { json, readBody, user: req.headers['x-forwarded-user'] ?? 'bo0tzz', accounts: () => ({ credentials, quotas }) });
   if (parts[0] === 'quotas' && parts.length === 1 && method === 'GET') return json(res, 200, quotas);
+  if (parts[0] === 'autopilot' && parts[1] === 'suggestions' && method === 'GET') {
+    return json(res, 200, suggestions.filter((s) => !autopilotGoing(s.account)));
+  }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
   if (parts[0] === 'tags') return handleTags(req, res, parts, { json, readBody, sessions });
@@ -2131,6 +2136,15 @@ async function handleApi(req, res, url) {
           return json(res, 400, { error: `${body.timezone} isn't a timezone, e.g. Europe/Amsterdam` });
         }
         settings.timezone = body.timezone;
+      }
+      for (const [field, most] of [
+        ['autopilot_suggest_hours', 168],
+        ['autopilot_suggest_left', 1],
+      ]) {
+        if (!(field in body)) continue;
+        const value = body[field];
+        if (!(typeof value === 'number' && value >= 0 && value <= most)) return json(res, 400, { error: `${field} is 0 to ${most}` });
+        settings[field] = value;
       }
       return json(res, 200, settings);
     }
@@ -2937,6 +2951,10 @@ const server = http.createServer(async (req, res) => {
       spend = await readBody(req);
       // As the runtime tells the owner's connections that their spend changed, for them to read it again.
       for (const conn of connections) conn.notify('_sloppod/spend', {});
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/suggestions' && req.method === 'POST') {
+      suggestions = await readBody(req);
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/quotas' && req.method === 'POST') {
