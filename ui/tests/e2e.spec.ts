@@ -6607,3 +6607,40 @@ test('a suggestion comes and goes with the clock, with no quota changing', async
   await page.clock.fastForward('20:30:02');
   await expect(suggested).toHaveCount(0);
 });
+
+test('an aimed run can start with a session that grooms what it needs that is not marked', async ({ page }) => {
+  const name = await workGraph(page, ['Design', 'Ship']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  // Design blocks Ship; only Ship is marked.
+  await page.request.post(`/api/v1/work/items/${ids.Design}/blocks`, { data: { item: ids.Ship } });
+  await page.request.patch(`/api/v1/work/items/${ids.Ship}`, { data: { unattended: true } });
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { name: string }) => c.name === 'Personal').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  await page.reload();
+
+  const autopilot = page.getByTestId('autopilot');
+  const start = autopilot.getByTestId('autopilot-start');
+  await start.getByRole('combobox', { name: 'Aim at' }).click();
+  await page.getByRole('option', { name: 'Ship' }).click();
+  const groom = start.getByRole('checkbox', { name: 'Groom them' });
+  await expect(groom).toBeChecked();
+  await start.getByRole('button', { name: 'Start a run' }).click();
+  const run = autopilot.getByTestId('autopilot-run');
+  await expect(run.getByTestId('autopilot-groomer')).toContainText('A session is grooming');
+  await expect(run.getByTestId('autopilot-groomer').getByRole('link')).toHaveAttribute('href', /^\/sessions\/[0-9a-f-]+$/);
+
+  // Without it, the run starts alone.
+  await run.getByRole('button', { name: 'Stop, let its sessions finish' }).click();
+  await start.getByRole('combobox', { name: 'Aim at' }).click();
+  await page.getByRole('option', { name: 'Ship' }).click();
+  await groom.click();
+  await start.getByRole('button', { name: 'Start a run' }).click();
+  await expect(run.getByTestId('autopilot-target')).toHaveText('Ship');
+  await expect(run.getByTestId('autopilot-groomer')).toHaveCount(0);
+  // Free the mock account for the tests after.
+  await run.getByRole('button', { name: 'Stop, let its sessions finish' }).click();
+  await expect(run).toHaveCount(0);
+});

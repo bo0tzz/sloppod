@@ -324,7 +324,7 @@ fn a_runs_session_starts_with_its_items_repository_the_settings_grants_and_track
         grant("work", json!({"graph": other.to_string(), "level": "read"})),
         grant("packages", serde_json::Value::Null),
     ];
-    let wanted = starting_set(Some("bo0tzz/sloppod"), &["github"], &extra, graph);
+    let wanted = starting_set(Some("bo0tzz/sloppod"), &["github"], &extra, graph, "track");
     let named: Vec<String> = wanted
         .iter()
         .map(|g| format!("{} {}", g.capability, g.params))
@@ -770,6 +770,46 @@ async fn a_run_aimed_at_an_item_starts_and_wakes_only_what_it_needs(db: PgPool) 
     assert!(
         matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == on_aim)
     );
+}
+
+#[test]
+fn a_groomer_gets_the_open_needed_items_that_are_not_marked() {
+    let now = Utc::now();
+    let item = |title: &str, state: &str, unattended: bool| work::Item {
+        id: Uuid::now_v7(),
+        graph_id: Uuid::nil(),
+        parent_id: None,
+        title: title.into(),
+        description: String::new(),
+        state: state.into(),
+        rank: 1.0,
+        unattended,
+        wrapped_up: None,
+        created_at: now,
+        updated_at: now,
+        links: vec![],
+        blocks: vec![],
+        blocked_by: vec![],
+    };
+    let needs = [
+        item("unmarked", "open", false),
+        item("marked", "open", true),
+        item("someone's", "active", false),
+        item("target", "open", false),
+    ];
+    let groomed = to_groom(&needs);
+    let titles: Vec<&str> = groomed.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["unmarked", "target"]);
+
+    let text = grooming_message(&needs[3], &groomed, "sloppod");
+    assert!(text.starts_with("Groom what \"target\" needs"), "{text}");
+    assert!(text.contains(&format!("- {} unmarked\n", needs[0].id)));
+    assert!(!text.contains(&needs[1].id.to_string()));
+    assert!(!text.contains(&needs[2].id.to_string()));
+    assert!(text.contains("mark_unattended"));
+    assert!(text.contains("Don't link this session to the items"));
+    assert!(text.contains("The parts you split an item into are needed too"));
+    assert!(text.contains("Before you stop, look at the target and what it waits on again"));
 }
 
 /// A Claude account of dev's with a quota: the five-hour window `five_hour` used, resetting at `five_hour_reset`, and the week

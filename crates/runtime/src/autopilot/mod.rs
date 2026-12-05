@@ -116,6 +116,8 @@ pub struct Run {
     pub stop_requested_at: Option<DateTime<Utc>>,
     /// The item it's aimed at: it starts only what that needs, and ends once it's done.
     pub target: Option<Uuid>,
+    /// The session started alongside an aimed run to groom what its target needs that isn't marked unattended.
+    pub groomer: Option<Uuid>,
 }
 
 impl Run {
@@ -125,7 +127,7 @@ impl Run {
     }
 }
 
-const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, stop_requested_at, target";
+const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, stop_requested_at, target, groomer";
 
 /// A session a run started or woke.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -788,6 +790,146 @@ async fn start_for(
     settings: &Settings,
     item: &crate::work::Item,
 ) -> anyhow::Result<Uuid> {
+    let graph_name = graph_name(state, run).await?;
+    let prompt = first_message(item, &graph_name, &settings.excluded_paths);
+    launch(
+        state,
+        run,
+        settings,
+        Launch {
+            about: item,
+            prompt: &prompt,
+            title: &item.title,
+            level: "track",
+            work_item: Some(item.id),
+            run: Some(RunStart {
+                id: run.id,
+                excluded_paths: settings.excluded_paths.clone(),
+            }),
+        },
+    )
+    .await
+}
+
+async fn graph_name(state: &AppState, run: &Run) -> sqlx::Result<String> {
+    Ok(crate::work::graph(&state.db, &run.owner, run.graph_id)
+        .await?
+        .map(|g| g.name)
+        .unwrap_or_default())
+}
+
+/// What a grooming session gets ready among what an aimed run needs: the open items that aren't marked unattended,
+/// which hold the run up. One that's active is someone's already.
+pub fn to_groom(needs: &[crate::work::Item]) -> Vec<&crate::work::Item> {
+    needs
+        .iter()
+        .filter(|item| !item.unattended && item.state == "open")
+        .collect()
+}
+
+/// The first message of the session that grooms `items` for a run aimed at `target`: get each ready to run without
+/// the owner, and propose marking it, which only the owner approves (ADR 30).
+pub fn grooming_message(
+    target: &crate::work::Item,
+    items: &[&crate::work::Item],
+    graph: &str,
+) -> String {
+    let list: Vec<String> = items
+        .iter()
+        .map(|item| format!("- {} {}", item.id, item.title))
+        .collect();
+    format!(
+        "Groom what \"{}\" needs, so autopilot can run it.\n\n\
+         The user started an autopilot run aimed at \"{}\" (id {}) in the graph `{graph}`. The run works through what \
+         the item needs, on the same account as this session, but only starts items marked `unattended`, and these \
+         aren't, so they hold it up:\n{}\n\n\
+         Get each ready to run without the user. Read it (`list_work` with `view: \"item\"`), what it links, and the \
+         code and ADRs it touches. Make its description say what done looks like (`edit_item`), and split one that's \
+         too big for one session into parts (`add_item` with `parent_id`). Ask the user the decisions only they can \
+         make (`ask_user`, a few questions at a time), and write their answers into the description. Once nothing in \
+         an item waits on them, propose marking it (`propose_work_plan` with `mark_unattended`): the run starts it as \
+         soon as they approve. Don't edit an item after proposing its mark, since a changed description clears the \
+         mark and the proposal is refused. Take the items in the order listed, each after what it waits on, which is \
+         the order the run can finish them in.\n\n\
+         The parts you split an item into are needed too, and start unmarked: groom them as well and propose their \
+         marks, since the run starts parts and their parent is done once they are, so it's the parts that need the \
+         mark. The same goes for any item you add that one of these waits on.\n\n\
+         Don't link this session to the items or work on them yourself: a linked item is claimed, and the run \
+         wouldn't start it. Before you stop, look at the target and what it waits on again (`list_work`), for \
+         anything it needs that's open and neither marked nor proposed. Once every one is proposed, or waits only on \
+         the user's answers, stop.",
+        target.title,
+        target.title,
+        target.id,
+        list.join("\n"),
+    )
+}
+
+/// Starts the session that grooms what `run`'s target needs that isn't marked unattended, on the run's account, and
+/// records it on the run. Not one of the run's sessions: it holds no slot and has no standing approval. `None` when
+/// nothing needs grooming.
+pub async fn groom(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> {
+    let Some(target) = run.target else {
+        return Ok(None);
+    };
+    let settings = settings(&state.db, &run.owner, run.graph_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the graph is gone"))?;
+    let needs = crate::work::needs(&state.db, &run.owner, run.graph_id, target)
+        .await?
+        .unwrap_or_default();
+    let items = to_groom(&needs);
+    let Some(target) = needs.iter().find(|item| item.id == target) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let prompt = grooming_message(target, &items, &graph_name(state, run).await?);
+    let id = launch(
+        state,
+        run,
+        &settings,
+        Launch {
+            about: target,
+            prompt: &prompt,
+            title: &format!("Groom what {} needs", target.title),
+            level: "plan",
+            work_item: None,
+            run: None,
+        },
+    )
+    .await?;
+    sqlx::query("update autopilot_runs set groomer = $2 where id = $1")
+        .bind(run.id)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    Ok(Some(id))
+}
+
+/// A session [`launch`] starts on a run's account.
+struct Launch<'a> {
+    /// The item whose repository it starts with.
+    about: &'a crate::work::Item,
+    prompt: &'a str,
+    title: &'a str,
+    /// Its `work` grant's level on the graph.
+    level: &'a str,
+    /// The item it claims.
+    work_item: Option<Uuid>,
+    /// The run it's held to, with the run's standing approval.
+    run: Option<RunStart>,
+}
+
+/// Starts a session on `run`'s account and the settings' model, with the repository of the item it's about, the
+/// built-ins on by default, the settings' grants and `work` on the graph, and review required.
+async fn launch(
+    state: &AppState,
+    run: &Run,
+    settings: &Settings,
+    new: Launch<'_>,
+) -> anyhow::Result<Uuid> {
     let owner = run.owner.as_str();
     let adapter = state
         .agents
@@ -800,12 +942,8 @@ async fn start_for(
     let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
         .await?
         .unwrap_or_default();
-    let graph_name = crate::work::graph(&state.db, owner, run.graph_id)
-        .await?
-        .map(|g| g.name)
-        .unwrap_or_default();
     let accessible = crate::api::accessible_repos(state, owner).await;
-    let repo = crate::starting::item_repos(item, &graph_items)
+    let repo = crate::starting::item_repos(new.about, &graph_items)
         .into_iter()
         .find_map(|wanted| find_repo(&accessible, wanted).cloned());
     let wanted = starting_set(
@@ -813,6 +951,7 @@ async fn start_for(
         &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),
         &settings.starting_grants(),
         run.graph_id,
+        new.level,
     );
     let id = Uuid::new_v4();
     let (mut grants, repo) = crate::starting::from_grants(state, owner, &wanted, id)
@@ -830,14 +969,13 @@ async fn start_for(
             json!({"credentials": [run.account.to_string()]}),
         ));
     }
-    let prompt = first_message(item, &graph_name, &settings.excluded_paths);
     lifecycle::start_session(
         state,
         id,
         lifecycle::NewSession {
             owner,
-            prompt: &prompt,
-            title: &item.title,
+            prompt: new.prompt,
+            title: new.title,
             custom_title: true,
             agent: AGENT,
             model: model.as_deref(),
@@ -846,11 +984,8 @@ async fn start_for(
             grants: &grants,
             parent: None,
             workspace_copied_from: None,
-            work_item: Some(item.id),
-            run: Some(RunStart {
-                id: run.id,
-                excluded_paths: settings.excluded_paths.clone(),
-            }),
+            work_item: new.work_item,
+            run: new.run,
         },
     )
     .await?;
@@ -858,12 +993,13 @@ async fn start_for(
 }
 
 /// A run's session's starting set: the item's repository, the built-ins on by default, the settings' grants (less any
-/// for the same repository or this graph), and `track` on the graph.
+/// for the same repository or this graph), and `work` on the graph at `level`.
 fn starting_set(
     repo: Option<&str>,
     built_ins: &[&str],
     extra: &[StartingGrant],
     graph: Uuid,
+    level: &str,
 ) -> Vec<StartingGrant> {
     let mut wanted: Vec<StartingGrant> = Vec::new();
     if let Some(repo) = repo {
@@ -895,7 +1031,7 @@ fn starting_set(
     );
     wanted.push(StartingGrant {
         capability: capability::WORK.into(),
-        params: json!({"graph": graph, "level": "track"}),
+        params: json!({"graph": graph, "level": level}),
         credential: None,
     });
     wanted

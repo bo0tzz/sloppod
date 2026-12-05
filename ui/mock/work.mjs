@@ -468,9 +468,10 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
     }
     if (rest === 'needs' && item && method === 'GET') return [200, { items: needs(graph, item).map(view) }];
     if (rest === 'runs' && method === 'POST') {
-      const { ends_at, target = null } = await readBody(req);
+      const { ends_at, target = null, groom = false } = await readBody(req);
       if (!settings.account) throw [400, 'choose the account autopilot runs on first'];
       if (!ends_at === !target) throw [400, "give either ends_at or target: a run aimed at an item goes until it's done"];
+      if (groom && !target) throw [400, 'only a run aimed at an item grooms what it needs'];
       if (target && needs(graph, target).length === 0) throw [400, "a run can only aim at an item of this graph that isn't done or dropped"];
       if (!target && !(Date.parse(ends_at) > Date.now() + 21 * 60_000)) throw [400, 'the end has to be more than 20 minutes away'];
       if (runs.some((r) => !r.stopped_at)) throw [409, 'a run is going on this graph already; stop it first'];
@@ -481,6 +482,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         started_at: now(),
         ends_at: new Date(target ? Date.now() + 7 * 24 * 3600_000 : ends_at).toISOString(),
         target,
+        groomer: groom && needs(graph, target).some((i) => i.state === 'open' && !i.unattended) ? randomUUID() : null,
         stopped_at: null,
         stop_reason: null,
         released: false,
