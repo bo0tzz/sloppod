@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -99,6 +99,30 @@ const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha = () => randomBytes(20).toString('hex');
 
+/**
+ * What the agent did last after `update`, as the runtime keeps it on the session (`doing`): its latest tool call's
+ * title, or the first 200 characters of its latest message; undefined when the update changes nothing.
+ */
+function nextDoing(was, update, at) {
+  const title = (update.title ?? '').trim();
+  if (update.sessionUpdate === 'user_message_chunk') {
+    if (was) was.ended = true;
+    return undefined;
+  }
+  if (update.sessionUpdate === 'tool_call' && title) return { kind: 'tool', text: title, at, tool: update.toolCallId };
+  if (update.sessionUpdate === 'tool_call_update' && title && was?.tool && was.tool === update.toolCallId && was.text !== title) {
+    return { ...was, text: title, at };
+  }
+  if (update.sessionUpdate !== 'agent_message_chunk') return undefined;
+  const chunk = update.content?.text ?? '';
+  if (was?.kind === 'message' && !was.ended) {
+    if (was.text.length >= 200 || !chunk) return undefined;
+    return { ...was, text: (was.text + chunk).slice(0, 200), at };
+  }
+  if (!chunk.trim()) return undefined;
+  return { kind: 'message', text: chunk.trimStart().slice(0, 200), at };
+}
+
 class MockSession {
   constructor(data) {
     this.data = data;
@@ -116,6 +140,9 @@ class MockSession {
         };
       },
     });
+    // Like `waiting`, kept live by the runtime and read when the session is sent.
+    Object.defineProperty(data, 'queued', { enumerable: true, get: () => (this.waiting ?? []).length });
+    Object.defineProperty(data, 'work_item', { enumerable: true, get: () => sessionWorkItem(data.id) });
     /** Every `session/update` params object, replayed by `session/load`. */
     this.log = [];
     /** @type {Set<Connection>} */
@@ -138,6 +165,11 @@ class MockSession {
     this.log.push(params);
     this.data.active_at = now();
     for (const conn of this.subscribers) conn.notify('session/update', params);
+    const doing = nextDoing(this.data.doing, update, at);
+    if (doing) {
+      this.data.doing = doing;
+      this.push();
+    }
     // Like the runtime, it keeps how full the context is with the session (#508).
     if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && typeof update.size === 'number') {
       this.data.context = { used: update.used, size: update.size };
@@ -1739,6 +1771,7 @@ const waitingPrompt = ({ text, prompt }) => prompt ?? [{ type: 'text', text }];
 function broadcastQueue(session, conns = session.subscribers) {
   const messages = waitingList(session).map((message) => ({ id: message.id, prompt: waitingPrompt(message) }));
   for (const conn of conns ?? []) conn.notify('_sloppod/queue', { sessionId: session.data.id, messages });
+  session.push();
 }
 
 /** Like the runtime, runs the next queued message once a turn ends. */
@@ -3302,10 +3335,11 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/update' && req.method === 'POST') {
-      // Any session update, as the agent might send it, in every session: the body is the update.
+      // Any session update, as the agent might send it, in every session (or in `?session=`): the body is the update.
       const update = await readBody(req);
+      const only = sessions.get(url.searchParams.get('session') ?? '');
       // `?at=` says when it was recorded.
-      for (const session of sessions.values()) session.emit(update, url.searchParams.get('at') ?? undefined);
+      for (const session of only ? [only] : sessions.values()) session.emit(update, url.searchParams.get('at') ?? undefined);
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/spawn' && req.method === 'POST') {

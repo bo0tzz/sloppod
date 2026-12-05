@@ -272,6 +272,40 @@ pub mod api {
         /// (`PUT /sessions/{id}/read`); absent until one has (#48).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub read_seq: Option<i64>,
+        /// What the agent did last: its latest tool call's title, or the start of its latest message. Kept live, not
+        /// stored, so a list of sessions can say what each is doing without loading it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub doing: Option<Doing>,
+        /// How many messages wait behind the running turn.
+        #[serde(default)]
+        pub queued: usize,
+        /// The work item the session is for (ADR 30): one its open session link completes, still open or active.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub work_item: Option<WorkItemRef>,
+    }
+
+    /// What a session's agent did last (`Session::doing`).
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Doing {
+        pub kind: DoingKind,
+        /// The tool call's title, or the start of the message.
+        pub text: String,
+        /// When it last changed.
+        pub at: String,
+    }
+
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DoingKind {
+        Tool,
+        Message,
+    }
+
+    /// A work item, as a session names the one it's for.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WorkItemRef {
+        pub id: Uuid,
+        pub title: String,
     }
 
     /// What the cluster holds for sloppod's sessions, as Settings → Storage shows it (`GET /storage`).
