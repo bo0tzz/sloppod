@@ -22,8 +22,8 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use sloppod_protocol::link::{
-    AgentReady, Checkout, File, FromSupervisor, Launch, PATH, RUNTIME_INFO, Repo, RunningAgent,
-    ToSupervisor, TranscriptRef,
+    AgentReady, File, FromSupervisor, Launch, PATH, RUNTIME_INFO, Repo, RunningAgent, ToSupervisor,
+    TranscriptRef,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::TcpStream;
@@ -357,13 +357,12 @@ async fn run(
     let (results_tx, mut results) =
         tokio::sync::mpsc::unbounded_channel::<(u64, Result<String, String>)>();
     // Checkout reports, made off the loop since git may take a while; with whether the runtime asked for them.
-    let (checkouts_tx, mut checkouts) =
-        tokio::sync::mpsc::unbounded_channel::<(Vec<Checkout>, bool)>();
+    let (checkouts_tx, mut checkouts) = tokio::sync::mpsc::unbounded_channel::<FromSupervisor>();
     let (checkout_env, workdir) = (a.env.clone(), args.workdir.clone());
     let report_checkouts = |requested: bool| {
         let (env, workdir, tx) = (checkout_env.clone(), workdir.clone(), checkouts_tx.clone());
         tokio::spawn(async move {
-            let _ = tx.send((checkouts::report(&env, &workdir).await, requested));
+            let _ = tx.send(checkouts::message(&env, &workdir, requested).await);
         });
     };
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
@@ -434,8 +433,8 @@ async fn run(
                     Some(Ok(_)) => {}
                 }
             },
-            Some((checkouts, requested)) = checkouts.recv() => {
-                if send(&mut sink, &FromSupervisor::Checkouts { checkouts, requested }).await.is_err() {
+            Some(report) = checkouts.recv() => {
+                if send(&mut sink, &report).await.is_err() {
                     break Event::LinkEnded;
                 }
             }
@@ -528,15 +527,8 @@ async fn run(
                 let _ = send(&mut sink, &FromSupervisor::Disk { used, size }).await;
             }
             // And of the checkouts, which the runtime keeps to decide whether the session can be archived (ADR 25).
-            let checkouts = checkouts::report(&a.env, &args.workdir).await;
-            let _ = send(
-                &mut sink,
-                &FromSupervisor::Checkouts {
-                    checkouts,
-                    requested: false,
-                },
-            )
-            .await;
+            let report = checkouts::message(&a.env, &args.workdir, false).await;
+            let _ = send(&mut sink, &report).await;
             Ending::Terminate
         }
         // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.

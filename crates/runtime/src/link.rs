@@ -896,10 +896,18 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             FromSupervisor::Checkouts {
                 checkouts,
                 requested,
+                complete,
+                taken_at,
             } => {
                 let state = state.clone();
+                let report = crate::checkouts::Report {
+                    checkouts,
+                    requested,
+                    complete,
+                    taken_at,
+                };
                 tokio::spawn(async move {
-                    crate::checkouts::on_report(&state, session_id, checkouts, requested).await
+                    crate::checkouts::on_report(&state, session_id, report).await
                 });
             }
             FromSupervisor::Disk { used, size } => {

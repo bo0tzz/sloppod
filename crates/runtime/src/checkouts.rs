@@ -21,24 +21,46 @@ pub async fn turn_ended(state: &AppState, id: Uuid) {
     }
 }
 
-/// A report from the session's supervisor: kept, and, when the runtime asked for it as a turn ended, the agent nudged
-/// to push the work in it.
-pub async fn on_report(state: &AppState, id: Uuid, checkouts: Vec<Checkout>, requested: bool) {
+/// A report of a session's checkouts, as its supervisor sent it.
+pub struct Report {
+    pub checkouts: Vec<Checkout>,
+    /// The runtime asked for it as a turn ended.
+    pub requested: bool,
+    /// Every checkout could be read.
+    pub complete: bool,
+    /// When the supervisor started taking it, in milliseconds since the epoch; 0 for now.
+    pub taken_at: u64,
+}
+
+/// A report from the session's supervisor: kept unless one taken later is, and, when the runtime asked for it as a
+/// turn ended, the agent nudged to push the work in it.
+pub async fn on_report(state: &AppState, id: Uuid, report: Report) {
     let Ok(Some(session)) = db::get_session(&state.db, id).await else {
         return;
     };
-    if let Err(e) = db::set_checkouts(&state.db, id, &checkouts).await {
-        tracing::warn!(session = %id, error = %e, "keeping the state of the session's checkouts");
-        return;
+    let taken_at = chrono::DateTime::from_timestamp_millis(report.taken_at as i64)
+        .filter(|_| report.taken_at > 0)
+        .unwrap_or_else(chrono::Utc::now);
+    match db::set_checkouts(&state.db, id, &report.checkouts, report.complete, taken_at).await {
+        Ok(true) => {}
+        // A report taken later is kept already, and says more about now than this one.
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(session = %id, error = %e, "keeping the state of the session's checkouts");
+            return;
+        }
     }
-    let unpushed: Vec<Checkout> = checkouts
+    let unpushed: Vec<Checkout> = report
+        .checkouts
         .into_iter()
         .filter(Checkout::has_unpushed_work)
         .collect();
-    if session.unpushed_work().as_ref() != Some(&unpushed) {
+    if session.unpushed_work().as_ref() != Some(&unpushed)
+        || session.checkouts_complete != report.complete
+    {
         state.hub.broadcast_session(id).await;
     }
-    if requested
+    if report.requested
         && !unpushed.is_empty()
         && session.kind == SessionKind::Work
         && session.deleted_at.is_none()

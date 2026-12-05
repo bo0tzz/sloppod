@@ -7,17 +7,42 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use sloppod_protocol::link::Checkout;
+use sloppod_protocol::link::{Checkout, FromSupervisor};
 use tokio::process::Command;
 
-/// How long one git command may take; a checkout that doesn't answer in time is left out.
+/// How long one git command may take; a checkout that doesn't answer in time makes the report incomplete.
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a report found, and whether it's all there is: a repository or checkout that couldn't be read (a git command
+/// failed or timed out) makes it incomplete, and the runtime then can't take it as showing nothing unpushed.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub checkouts: Vec<Checkout>,
+    pub complete: bool,
+}
+
+/// A `Checkouts` message: a report taken now.
+pub async fn message(env: &[(String, String)], workdir: &Path, requested: bool) -> FromSupervisor {
+    let taken_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let Report {
+        checkouts,
+        complete,
+    } = report(env, workdir).await;
+    FromSupervisor::Checkouts {
+        checkouts,
+        requested,
+        complete,
+        taken_at,
+    }
+}
 
 /// The state of each repository directly under `workdir`, and of each of its worktrees, wherever they are. Clones
 /// further down (scratch clones in `tmp`, say) aren't the session's work.
-pub async fn report(env: &[(String, String)], workdir: &Path) -> Vec<Checkout> {
+pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
     let Ok(entries) = std::fs::read_dir(workdir) else {
-        return Vec::new();
+        return Report::default();
     };
     let mut repos: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -25,30 +50,38 @@ pub async fn report(env: &[(String, String)], workdir: &Path) -> Vec<Checkout> {
         .filter(|path| path.join(".git").exists())
         .collect();
     repos.sort();
+    let mut complete = true;
     // A worktree directly under `workdir` is listed by its repository too.
     let mut trees = BTreeSet::new();
     for repo in repos {
-        trees.extend(worktrees(env, &repo).await);
+        match worktrees(env, &repo).await {
+            Some(listed) => trees.extend(listed),
+            None => complete = false,
+        }
     }
     let mut checkouts = Vec::new();
     for tree in trees {
-        if let Some(checkout) = state(env, workdir, &tree).await {
-            checkouts.push(checkout);
+        match state(env, workdir, &tree).await {
+            Some(checkout) => checkouts.push(checkout),
+            None => complete = false,
         }
     }
-    checkouts
+    Report {
+        checkouts,
+        complete,
+    }
 }
 
-/// The repository's worktrees, its main one included.
-async fn worktrees(env: &[(String, String)], repo: &Path) -> Vec<PathBuf> {
-    let Some(list) = git(env, repo, &["worktree", "list", "--porcelain"]).await else {
-        return Vec::new();
-    };
-    list.lines()
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .map(PathBuf::from)
-        .filter(|path| path.exists())
-        .collect()
+/// The repository's worktrees, its main one included; `None` when git can't list them.
+async fn worktrees(env: &[(String, String)], repo: &Path) -> Option<Vec<PathBuf>> {
+    let list = git(env, repo, &["worktree", "list", "--porcelain"]).await?;
+    Some(
+        list.lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .collect(),
+    )
 }
 
 async fn state(env: &[(String, String)], workdir: &Path, tree: &Path) -> Option<Checkout> {
@@ -126,8 +159,11 @@ mod tests {
         assert!(git(&env(), cwd, args).await.is_some(), "git {args:?}");
     }
 
-    fn summary(checkouts: &[Checkout]) -> Vec<(&str, bool, u32)> {
-        checkouts
+    /// A complete report's checkouts, as path, uncommitted and unpushed.
+    fn summary(report: &Report) -> Vec<(&str, bool, u32)> {
+        assert!(report.complete, "{report:?}");
+        report
+            .checkouts
             .iter()
             .map(|c| (c.path.as_str(), c.uncommitted, c.unpushed))
             .collect()
@@ -169,7 +205,7 @@ mod tests {
         let env = env();
         let report = || report(&env, &workdir);
         assert_eq!(summary(&report().await), [("repo", false, 0)]);
-        assert!(report().await[0].head.is_some());
+        assert!(report().await.checkouts[0].head.is_some());
 
         std::fs::write(repo.join("new"), "untracked\n").unwrap();
         assert_eq!(summary(&report().await), [("repo", true, 0)]);
@@ -205,6 +241,35 @@ mod tests {
             summary(&report().await),
             [("repo", false, 0), ("wt/other", false, 0)]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_checkout_git_cannot_read_makes_the_report_incomplete() {
+        let root = scratch("checkouts-broken");
+        let workdir = root.join("workspace");
+        let repo = workdir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-b", "main"]).await;
+        std::fs::write(repo.join("file"), "one\n").unwrap();
+        run(&repo, &["add", "."]).await;
+        run(&repo, &["commit", "-m", "first"]).await;
+        let complete = report(&env(), &workdir).await;
+        assert!(complete.complete);
+        assert_eq!(complete.checkouts.len(), 1);
+
+        // Its index is garbage: git can't say what's changed, so nothing is known, rather than "clean".
+        std::fs::write(repo.join(".git/index"), "not an index").unwrap();
+        let broken = report(&env(), &workdir).await;
+        assert!(!broken.complete, "{broken:?}");
+        assert!(broken.checkouts.is_empty());
+
+        // A `.git` that isn't a repository can't list its worktrees either.
+        std::fs::write(repo.join(".git/index"), "").unwrap();
+        let other = workdir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(".git"), "gitdir: /nowhere\n").unwrap();
+        assert!(!report(&env(), &workdir).await.complete);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
