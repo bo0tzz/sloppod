@@ -39,6 +39,12 @@ async function finishTurn(page: Page) {
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
 }
 
+/** Rejects the proposal a finished turn leaves, so nothing in the session waits on the user. */
+async function rejectProposal(page: Page, session: string) {
+  const proposals: { id: string; status: string }[] = await (await page.request.get(`/api/v1/proposals?session=${session}`)).json();
+  await page.request.post(`/api/v1/proposals/${proposals.find((p) => p.status === 'pending')!.id}/reject`, { data: {} });
+}
+
 test('creates a session and streams the agent output', async ({ page }) => {
   const chunkFrames: string[] = [];
   page.on('websocket', (socket) =>
@@ -4008,8 +4014,10 @@ test('a message from another session shows folded under its summary', async ({ p
 
 test('parks a session and wakes it by sending a message', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
-  await createSession(page, 'Park me in sloppod');
+  const id = await createSession(page, 'Park me in sloppod');
   await finishTurn(page);
+  // One that waits on the user is listed with the running ones, parked or not.
+  await rejectProposal(page, id);
 
   await page.getByRole('button', { name: 'Session actions' }).click();
   await page.getByRole('menuitem', { name: 'Park' }).click();
@@ -4029,6 +4037,7 @@ test('a settled session shows under Done, and a message wakes it back into the l
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Land my pull request in sloppod');
   await finishTurn(page);
+  await rejectProposal(page, id);
   await page.request.post(`/_mock/settle?session=${id}`);
   await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
   const done = page.getByTestId('done-sessions');
@@ -4042,6 +4051,27 @@ test('a settled session shows under Done, and a message wakes it back into the l
   await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
   await expect(done.getByTestId('session-row').filter({ hasText: 'Land my pull' })).toHaveCount(0);
   await expect(page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Land my pull' })).toBeVisible();
+});
+
+test('a settled session whose snoozed highlight comes back is listed as waiting on the user, not under Done', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  const id = await createSession(page, 'Highlight: Check the CI run in sloppod');
+  await expect(page.getByTestId('side-panel').getByTestId('highlight-item')).toHaveCount(1);
+  const [highlight] = await (await page.request.get(`/api/v1/sessions/${id}/highlights`)).json();
+  await page.request.post(`/api/v1/sessions/${id}/highlights/${highlight.id}/snooze`, {
+    data: { until: new Date(Date.now() + 3000).toISOString() },
+  });
+  await page.request.post(`/_mock/settle?session=${id}`);
+  const done = page.getByTestId('done-sessions').getByTestId('session-row').filter({ hasText: 'Check the CI run' });
+  const listed = page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Check the CI run' });
+  // Put aside while it's snoozed.
+  await expect(done).toBeVisible();
+  await expect(listed).toHaveCount(0);
+
+  // Back in the list once its time passes, parked as it is.
+  await expect(listed).toBeVisible();
+  await expect(done).toHaveCount(0);
+  await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
 });
 
 test('wakes a parked session from the session menu', async ({ page }) => {

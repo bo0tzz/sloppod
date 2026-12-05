@@ -45,7 +45,10 @@
           : 2;
     return Math.min(own, ...(children.get(session.id) ?? []).map(rank));
   };
-  const running = $derived(roots.filter(isRunning).sort((a, b) => rank(a) - rank(b)));
+  // A parked or settled session that something waits in, such as a snoozed highlight come back, is listed with the
+  // running ones rather than put aside, or it would wait out of sight.
+  const isListed = (session: Session): boolean => isRunning(session) || rank(session) === 0;
+  const running = $derived(roots.filter(isListed).sort((a, b) => rank(a) - rank(b)));
   const groups = $derived(
     [
       { key: 'waiting', title: 'Waiting on you', sessions: running.filter((s) => rank(s) === 0) },
@@ -56,7 +59,7 @@
   // Only told apart by a heading when there's more than one group; a long working group can be folded away.
   const FOLDABLE = 5;
   let workingFolded = $state(false);
-  const stopped = $derived(roots.filter((session) => !isRunning(session)));
+  const stopped = $derived(roots.filter((session) => !isListed(session)));
   // Settled ones, whose pull requests have all landed (#509), are done rather than put aside, so they're kept apart.
   const parked = $derived(stopped.filter((session) => !session.settled_at));
   const done = $derived(stopped.filter((session) => session.settled_at));
