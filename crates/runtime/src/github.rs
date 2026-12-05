@@ -940,6 +940,38 @@ impl GitHubApp {
         }))
     }
 
+    /// The files `head` changes against `base` (both sides of a rename), from the one comparison call
+    /// [`GitHubApp::compare_if_found`] starts with; `None` when either isn't on GitHub. GitHub lists at most 300.
+    pub async fn changed_paths(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let range = format!(
+            "/compare/{}...{}",
+            branch_in_path(base),
+            branch_in_path(head)
+        );
+        let response = self
+            .repo_get(repo, &range, "application/vnd.github+json")
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let info: Value = response.error_for_status()?.json().await?;
+        let mut paths: Vec<String> = info["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|f| [&f["filename"], &f["previous_filename"]])
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(Some(paths))
+    }
+
     /// The commit a branch (or commit) points to.
     pub async fn branch_sha(&self, repo: &str, reference: &str) -> anyhow::Result<String> {
         let commit: Value = self

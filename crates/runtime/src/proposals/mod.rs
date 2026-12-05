@@ -598,6 +598,17 @@ pub async fn propose(
     {
         tracing::warn!(proposal = %row.id, error = %e, "keeping the span a proposal was made in");
     }
+    if !crate::board::proposed_branches(&row.kind, &payload).is_empty() {
+        let (state, session, kind, payload) = (
+            state.clone(),
+            session.clone(),
+            row.kind.clone(),
+            payload.clone(),
+        );
+        tokio::spawn(
+            async move { crate::board::proposed(&state, &session, &kind, &payload).await },
+        );
+    }
     let proposal = row.to_api();
     state.hub.broadcast_proposal(&proposal);
     state.events.emit(

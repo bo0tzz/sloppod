@@ -3,6 +3,7 @@ mod adapter;
 mod api;
 mod authz;
 mod autopilot;
+mod board;
 mod capabilities;
 mod checkouts;
 mod config;
@@ -233,12 +234,14 @@ async fn main() -> anyhow::Result<()> {
     );
     let pushes = Arc::new(github::PushLog::default());
     let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone());
+    let (board_pushes, pushes_to_board) = board::Pushes::new();
     policies.register(
         Part::Github,
         Arc::new(GitHubPolicy::new(
             credentials.clone(),
             pushes.clone(),
             rechecks.clone(),
+            board_pushes,
         )),
     );
 
@@ -447,6 +450,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tokio::spawn(rebases::run(state.clone(), pushes_to_recheck));
+    tokio::spawn(board::run(state.clone(), pushes_to_board));
     tokio::spawn(pulls::run(state.clone()));
     tokio::spawn(highlights::run(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));

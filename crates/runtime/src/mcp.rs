@@ -962,7 +962,15 @@ async fn call(
             history::call(&state.db, &row, name, &arguments).await
         }
         work::agent::LIST | work::agent::UPDATE => {
-            work::agent::call(&state.db, &row.context(), name, &arguments).await
+            let result = work::agent::call(&state.db, &row.context(), name, &arguments).await;
+            if result.is_ok()
+                && let Some(item) = work::agent::linked_itself(&row.context(), &arguments)
+                && let Err(e) =
+                    crate::board::session_linked(&state.db, &state.hub, &row, item).await
+            {
+                tracing::warn!(%session, error = ?e, "posting a session's item on the board");
+            }
+            result
         }
         _ => propose(state, session, agent, name, arguments).await,
     };

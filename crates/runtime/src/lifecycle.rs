@@ -200,6 +200,10 @@ pub async fn start_session(
     let row = db::get_session(&state.db, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("session {id} vanished"))?;
+    if let Err(e) = crate::board::session_started(&state.db, &state.hub, &row, new.work_item).await
+    {
+        tracing::warn!(session = %id, error = ?e, "posting a session on the board");
+    }
     if let Err(e) = place(state, &row).await {
         state
             .hub

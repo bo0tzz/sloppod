@@ -95,6 +95,7 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/reject", post(reject))
         .merge(crate::work::api::routes())
         .merge(crate::autopilot::api::routes())
+        .merge(crate::board::routes())
         .merge(crate::tags::routes())
 }
 

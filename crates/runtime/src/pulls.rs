@@ -49,7 +49,7 @@ pub struct Seen {
 }
 
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
-    pullRequest(number: $number) { state mergeable reviews { totalCount } comments { totalCount } \
+    pullRequest(number: $number) { state mergeable headRefName baseRefName reviews { totalCount } comments { totalCount } \
     reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid statusCheckRollup { state \
     contexts(first: 100) { nodes { __typename ... on CheckRun { name conclusion } \
     ... on StatusContext { context state } } } } } } } } } }";
@@ -321,6 +321,23 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
         );
     }
     let now = observe(before.as_ref(), found);
+    // Its post on the board, and the files its branch changes against its base when that's new (ADR 33).
+    if let (Some(branch), Some(base)) =
+        (found["headRefName"].as_str(), found["baseRefName"].as_str())
+    {
+        let seen = db::PullSeen {
+            owner: &pull.owner,
+            repo: &pull.repo,
+            session: pull.session_id,
+            number: pull.number,
+            branch,
+            base,
+            state: &now.state,
+        };
+        if let Err(e) = crate::board::pull_seen(&state.db, &state.hub, &*app, &seen).await {
+            tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "posting a pull request on the board");
+        }
+    }
     let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
     // Items linked to it move with it (ADR 30).
     let target = pull_ref(&pull.repo, pull.number as u64);
