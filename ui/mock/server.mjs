@@ -1847,7 +1847,7 @@ function failStart(session) {
     session.data.agent_error = error;
     session.emit({ sessionUpdate: 'notice', severity: 'error', title: "The session's pod couldn't start the agent", description: error });
     session.broadcast();
-  }, 1000);
+  }, 2500);
 }
 
 /** Like a pod the cluster can't place for a while for lack of memory (#454). */
@@ -1860,7 +1860,9 @@ function waitForRoom(session) {
   }, 1500);
 }
 
-const startupDelay = (prompt) => (/slow start|failing start|no room/i.test(prompt) ? 3000 : DELAY * 8);
+// A failing start shows its cloning for long enough to be seen on a slow runner, and its retry after that.
+const startupDelay = (prompt) =>
+  /failing start/i.test(prompt) ? 6000 : /slow start|no room/i.test(prompt) ? 3000 : DELAY * 8;
 
 function cancelTurn(session) {
   if (session.turn) session.turn.cancelled = true;
