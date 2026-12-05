@@ -4307,9 +4307,12 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   await finishTurn(page);
   await rejectProposal(page, second);
   const row = (id: string) => page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  // Waking moves the row as the session starts, so a right click can land on one being replaced: it's tried again.
   const menu = async (id: string) => {
-    await row(id).click({ button: 'right' });
-    await expect(page.getByRole('menu')).toBeVisible();
+    await expect(async () => {
+      await row(id).click({ button: 'right' });
+      await expect(page.getByRole('menu')).toBeVisible({ timeout: 2000 });
+    }).toPass();
   };
   const order = async () => {
     const hrefs = await page.getByTestId('session-row').evaluateAll((rows) => rows.map((row) => row.getAttribute('href')));
