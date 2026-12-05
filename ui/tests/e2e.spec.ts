@@ -6763,6 +6763,8 @@ async function expectRich(message: Locator) {
   // Inline, display and the bracket forms.
   await expect(markdown.locator('.katex')).toHaveCount(4);
   await expect(markdown.locator('.katex-display')).toHaveCount(2);
+  // KaTeX draws a root's sign as SVG.
+  await expect(markdown.locator('.katex svg path').first()).toBeAttached();
   // Prices stay prose.
   await expect(markdown.locator('p').filter({ hasText: 'it costs $5 and $10.' })).toHaveCount(1);
   const diagram = markdown.locator('img.mermaid-diagram');
