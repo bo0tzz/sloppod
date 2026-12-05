@@ -143,7 +143,11 @@ pub async fn owned(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<Option<Ta
 }
 
 /// The owner's tag called `name`, without regard to case.
-async fn named(db: &PgPool, owner: &str, name: &str) -> sqlx::Result<Option<Tag>> {
+async fn named(
+    db: impl sqlx::PgExecutor<'_>,
+    owner: &str,
+    name: &str,
+) -> sqlx::Result<Option<Tag>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {TAG_COLUMNS} from tags t where t.owner = $1 and lower(t.name) = lower($2)"
     )))
@@ -154,22 +158,20 @@ async fn named(db: &PgPool, owner: &str, name: &str) -> sqlx::Result<Option<Tag>
 }
 
 /// What the agent's tag tools say when `name` isn't one of the owner's tags: the tags it can choose among.
-async fn unknown(db: &PgPool, owner: &str, name: &str) -> Result<Tag, String> {
-    let tags: Vec<String> = list(db, owner)
-        .await
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|t| t.name)
-        .collect();
+async fn unknown(db: &PgPool, owner: &str, name: &str) -> String {
+    let tags: Vec<String> = match list(db, owner).await {
+        Ok(tags) => tags.into_iter().map(|t| t.name).collect(),
+        Err(e) => return e.to_string(),
+    };
     let choices = if tags.is_empty() {
         "the owner has no tags".to_owned()
     } else {
         format!("the owner's tags are: {}", tags.join(", "))
     };
-    Err(format!(
+    format!(
         "{:?} isn't one of the owner's tags, and you can't create tags; {choices}",
         name.trim()
-    ))
+    )
 }
 
 /// The agent tags its own session with one of its owner's tags (`add_tag`). It can't create tags, and every tag is a
@@ -180,20 +182,27 @@ pub async fn agent_add(
     session: Uuid,
     name: &str,
 ) -> Result<String, String> {
-    let tag = match named(db, owner, name).await.map_err(|e| e.to_string())? {
-        Some(tag) => tag,
-        None => unknown(db, owner, name).await?,
+    // Under the owner's lock, like every change that races a merge or delete of the tag.
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    lock(&mut tx, owner).await.map_err(|e| e.to_string())?;
+    let Some(tag) = named(&mut *tx, owner, name)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        drop(tx);
+        return Err(unknown(db, owner, name).await);
     };
     let added = sqlx::query(
         "insert into session_tags (session_id, tag_id) values ($1, $2) on conflict do nothing",
     )
     .bind(session)
     .bind(tag.id)
-    .execute(db)
+    .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?
     .rows_affected()
         > 0;
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(if added {
         format!("The session is tagged {}.", tag.name)
     } else {
@@ -208,14 +217,25 @@ pub async fn agent_remove(
     session: Uuid,
     name: &str,
 ) -> Result<String, String> {
-    let tag = match named(db, owner, name).await.map_err(|e| e.to_string())? {
-        Some(tag) => tag,
-        None => unknown(db, owner, name).await?,
-    };
-    if remove_from_session(db, session, tag.id)
+    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+    lock(&mut tx, owner).await.map_err(|e| e.to_string())?;
+    let Some(tag) = named(&mut *tx, owner, name)
         .await
         .map_err(|e| e.to_string())?
-    {
+    else {
+        drop(tx);
+        return Err(unknown(db, owner, name).await);
+    };
+    let removed = sqlx::query("delete from session_tags where session_id = $1 and tag_id = $2")
+        .bind(session)
+        .bind(tag.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected()
+        > 0;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    if removed {
         Ok(format!("The tag {} is off the session.", tag.name))
     } else {
         Err(format!("The session doesn't have the tag {}.", tag.name))
