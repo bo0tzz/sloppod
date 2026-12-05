@@ -226,8 +226,8 @@
     loadAutoApprovals().catch(() => {});
     view.start();
     return () => {
-      clearTimeout(readTimer);
       reportRead();
+      clearTimeout(readTimer);
       view.stop();
     };
   });
@@ -533,15 +533,21 @@
    * Reports what's been scrolled past as read: the last event of the rows fully above the bottom of the view, but never
    * beyond the first event of the row below them. An update to a row that is already read (a plan, a tool call) comes
    * later in the log than rows after it that haven't been seen.
+   *
+   * A row that has come into view but isn't rendered yet still has its guessed size, and a tall message can look short
+   * enough to be all on screen: it counts as below the view, and the view is measured again shortly.
    */
   function reportRead() {
     if (!positioned || !scroller || !reading) return;
-    const bottom = scroller.getBoundingClientRect().bottom + 1;
+    const { top, bottom } = scroller.getBoundingClientRect();
     let seq = 0;
     let below = Infinity;
     for (const row of rowElements()) {
-      if (row.getBoundingClientRect().bottom > bottom) {
+      const rect = row.getBoundingClientRect();
+      const guessed = rect.bottom > top && !rendered(row);
+      if (guessed || rect.bottom > bottom + 1) {
         below = Number(row.dataset.firstSeq);
+        if (guessed) scheduleRead();
         break;
       }
       seq = Math.max(seq, Number(row.dataset.seq));
@@ -549,6 +555,9 @@
     seq = Math.min(seq, below - 1);
     if (seq > 0) view.markRead(seq);
   }
+
+  /** Whether a row's contents are laid out, rather than skipped by `content-visibility` with its size a guess. */
+  const rendered = (row: HTMLElement) => row.firstElementChild?.checkVisibility({ contentVisibilityAuto: true }) ?? true;
 
   /**
    * Measures once the view has settled for a moment: rows off screen are laid out at a guess until they come near, so
