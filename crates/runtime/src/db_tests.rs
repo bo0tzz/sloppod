@@ -4127,33 +4127,48 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
     assert_eq!(unpushed(db.clone()).await, None, "not reported yet");
     let at = |minutes| Utc::now() - Duration::minutes(10) + Duration::minutes(minutes);
     assert!(
-        db::set_checkouts(&db, s, &[checkout(false, 0)], true, at(0))
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, at(0))
             .await
             .unwrap()
     );
     assert_eq!(unpushed(db.clone()).await, Some(Vec::new()));
     assert!(
-        db::set_checkouts(&db, s, &[checkout(true, 2)], true, at(2))
+        db::set_checkouts(&db, s, &[checkout(true, 2)], true, false, at(2))
             .await
             .unwrap()
     );
     assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
     // A clean report taken before the dirty one, arriving after it, doesn't replace it.
     assert!(
-        !db::set_checkouts(&db, s, &[checkout(false, 0)], true, at(1))
+        !db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, at(1))
             .await
             .unwrap()
     );
     assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
     // One that couldn't read every checkout and found nothing isn't taken as clean.
-    assert!(db::set_checkouts(&db, s, &[], false, at(3)).await.unwrap());
+    assert!(
+        db::set_checkouts(&db, s, &[], false, false, at(3))
+            .await
+            .unwrap()
+    );
     assert_eq!(unpushed(db.clone()).await, None);
     assert!(
-        db::set_checkouts(&db, s, &[checkout(true, 2)], false, at(4))
+        db::set_checkouts(&db, s, &[checkout(true, 2)], false, false, at(4))
             .await
             .unwrap()
     );
     assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
+    // Only the report taken as the pod stops is the workspace as it's left, until the session is placed again.
+    let row = |db: PgPool| async move { db::get_session(&db, s).await.unwrap().unwrap() };
+    assert!(!row(db.clone()).await.checkouts_final);
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, at(5))
+            .await
+            .unwrap()
+    );
+    assert!(row(db.clone()).await.checkouts_final);
+    db::unfinal_checkouts(&db, s).await.unwrap();
+    assert!(!row(db.clone()).await.checkouts_final);
 
     assert_eq!(
         db::claim_checkouts_nudge(&db, s, "a").await.unwrap(),

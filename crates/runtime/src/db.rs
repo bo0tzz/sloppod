@@ -84,6 +84,9 @@ pub struct SessionRow {
     checkouts: Option<Value>,
     /// Whether that report could read every checkout; an incomplete one can't show the work is all pushed.
     pub checkouts_complete: bool,
+    /// Whether that report was taken as the pod stopped, so nothing has changed the workspace since; cleared when the
+    /// session is placed again.
+    pub checkouts_final: bool,
     /// When it was archived (ADR 25): parked, with its pod, volume, keys and policy gone. Waking it clears it.
     pub archived_at: Option<DateTime<Utc>>,
     /// When the owner asked for it to be archived, until it is.
@@ -139,6 +142,7 @@ impl SessionRow {
             pinned: false,
             checkouts: None,
             checkouts_complete: false,
+            checkouts_final: false,
             archived_at: None,
             archive_requested_at: None,
             archive_started_at: None,
@@ -288,7 +292,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, archived_at, archive_requested_at, archive_started_at, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -843,21 +847,30 @@ pub async fn set_checkouts(
     id: Uuid,
     checkouts: &[Checkout],
     complete: bool,
+    last: bool,
     taken_at: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
     let result = sqlx::query(
-        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4 \
+        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4, checkouts_final = $5 \
          where id = $1 and (checkouts_seen_at is null or checkouts_seen_at < $4)",
     )
     .bind(id)
     .bind(serde_json::to_value(checkouts).unwrap_or_default())
     .bind(complete)
     .bind(taken_at)
+    .bind(last)
     .execute(db)
     .await?;
     Ok(result.rows_affected() > 0)
 }
 
+/// The session is being placed again: its last report no longer shows the workspace as it's left.
+pub async fn unfinal_checkouts(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update sessions set checkouts_final = false where id = $1 and checkouts_final")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
 /// Whether a checkout report, a jsonb list of [`Checkout`]s, has work not pushed in it.
 const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(checkouts) c \
      where (c->>'uncommitted')::boolean or (c->>'unpushed')::int > 0)";

@@ -898,6 +898,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 requested,
                 complete,
                 taken_at,
+                last,
             } => {
                 let state = state.clone();
                 let report = crate::checkouts::Report {
@@ -905,6 +906,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     requested,
                     complete,
                     taken_at,
+                    last,
                 };
                 tokio::spawn(async move {
                     crate::checkouts::on_report(&state, session_id, report).await

@@ -21,8 +21,13 @@ pub struct Report {
     pub complete: bool,
 }
 
-/// A `Checkouts` message: a report taken now.
-pub async fn message(env: &[(String, String)], workdir: &Path, requested: bool) -> FromSupervisor {
+/// A `Checkouts` message: a report taken now; `last` as the pod stops, once the agent has.
+pub async fn message(
+    env: &[(String, String)],
+    workdir: &Path,
+    requested: bool,
+    last: bool,
+) -> FromSupervisor {
     let taken_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
@@ -35,6 +40,7 @@ pub async fn message(env: &[(String, String)], workdir: &Path, requested: bool) 
         requested,
         complete,
         taken_at,
+        last,
     }
 }
 

@@ -30,6 +30,8 @@ pub struct Report {
     pub complete: bool,
     /// When the supervisor started taking it, in milliseconds since the epoch; 0 for now.
     pub taken_at: u64,
+    /// Taken as the pod stopped, once its agent had.
+    pub last: bool,
 }
 
 /// A report from the session's supervisor: kept unless one taken later is, and, when the runtime asked for it as a
@@ -41,7 +43,16 @@ pub async fn on_report(state: &AppState, id: Uuid, report: Report) {
     let taken_at = chrono::DateTime::from_timestamp_millis(report.taken_at as i64)
         .filter(|_| report.taken_at > 0)
         .unwrap_or_else(chrono::Utc::now);
-    match db::set_checkouts(&state.db, id, &report.checkouts, report.complete, taken_at).await {
+    match db::set_checkouts(
+        &state.db,
+        id,
+        &report.checkouts,
+        report.complete,
+        report.last,
+        taken_at,
+    )
+    .await
+    {
         Ok(true) => {}
         // A report taken later is kept already, and says more about now than this one.
         Ok(false) => return,

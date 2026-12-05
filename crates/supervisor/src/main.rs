@@ -362,7 +362,7 @@ async fn run(
     let report_checkouts = |requested: bool| {
         let (env, workdir, tx) = (checkout_env.clone(), workdir.clone(), checkouts_tx.clone());
         tokio::spawn(async move {
-            let _ = tx.send(checkouts::message(&env, &workdir, requested).await);
+            let _ = tx.send(checkouts::message(&env, &workdir, requested, false).await);
         });
     };
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
@@ -527,7 +527,7 @@ async fn run(
                 let _ = send(&mut sink, &FromSupervisor::Disk { used, size }).await;
             }
             // And of the checkouts, which the runtime keeps to decide whether the session can be archived (ADR 25).
-            let report = checkouts::message(&a.env, &args.workdir, false).await;
+            let report = checkouts::message(&a.env, &args.workdir, false, true).await;
             let _ = send(&mut sink, &report).await;
             Ending::Terminate
         }
