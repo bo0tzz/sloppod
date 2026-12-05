@@ -164,6 +164,29 @@ function rankPath(id) {
   return [...ancestors(id).reverse(), id].map((at) => items.get(at).rank);
 }
 
+/** What has to be done before `target` is, not done or dropped, in the frontier's order (`autopilot/needs`). */
+function needs(graph, target) {
+  const item = items.get(target);
+  if (item?.graph_id !== graph || settled(item.state)) return [];
+  const seen = new Set([target]);
+  for (const pending = [target]; pending.length > 0; ) {
+    for (const next of waitsOn(pending.pop())) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        pending.push(next);
+      }
+    }
+  }
+  return [...seen]
+    .map((id) => items.get(id))
+    .filter((i) => !settled(i.state))
+    .sort((a, b) => {
+      const [x, y] = [rankPath(a.id), rankPath(b.id)];
+      for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+      return x.length - y.length || a.id.localeCompare(b.id);
+    });
+}
+
 function frontier(graph) {
   const blocked = (id) => [id, ...ancestors(id)].some((at) => edges.some(([b, x]) => x === at && !settled(items.get(b)?.state)));
   return graphItems(graph)
@@ -259,7 +282,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         }
         return;
       }
-      if (sub === 'autopilot') return autopilotRoute(id, other);
+      if (sub === 'autopilot') return autopilotRoute(id, other, parts[5]);
       if (sub === 'frontier' && method === 'GET') return [200, frontier(id).map(view)];
       if (sub === 'history' && method === 'GET') return [200, events.filter((e) => e.graph_id === id)];
       if (sub === 'items' && method === 'POST') {
@@ -419,7 +442,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
   }
 
   /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */
-  async function autopilotRoute(graph, rest) {
+  async function autopilotRoute(graph, rest, item) {
     const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'] };
     for (const run of autopilotRuns) {
       if (!run.stopped_at && Date.parse(run.ends_at) <= Date.now()) Object.assign(run, { stopped_at: run.ends_at, stop_reason: run.stop_reason ?? 'ended' });
@@ -443,17 +466,21 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
       autopilotSettings.set(graph, saved);
       return [200, saved];
     }
+    if (rest === 'needs' && item && method === 'GET') return [200, { items: needs(graph, item).map(view) }];
     if (rest === 'runs' && method === 'POST') {
-      const { ends_at } = await readBody(req);
+      const { ends_at, target = null } = await readBody(req);
       if (!settings.account) throw [400, 'choose the account autopilot runs on first'];
-      if (!(Date.parse(ends_at) > Date.now() + 21 * 60_000)) throw [400, 'the end has to be more than 20 minutes away'];
+      if (!ends_at === !target) throw [400, "give either ends_at or target: a run aimed at an item goes until it's done"];
+      if (target && needs(graph, target).length === 0) throw [400, "a run can only aim at an item of this graph that isn't done or dropped"];
+      if (!target && !(Date.parse(ends_at) > Date.now() + 21 * 60_000)) throw [400, 'the end has to be more than 20 minutes away'];
       if (runs.some((r) => !r.stopped_at)) throw [409, 'a run is going on this graph already; stop it first'];
       const run = {
         id: randomUUID(),
         graph_id: graph,
         account: settings.account,
         started_at: now(),
-        ends_at: new Date(ends_at).toISOString(),
+        ends_at: new Date(target ? Date.now() + 7 * 24 * 3600_000 : ends_at).toISOString(),
+        target,
         stopped_at: null,
         stop_reason: null,
         released: false,

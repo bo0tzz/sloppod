@@ -120,7 +120,7 @@
           {/if}
         {/each}
 
-        <AutopilotSection {graphId} />
+        <AutopilotSection {graphId} {items} />
 
         <section class="flex flex-col gap-1" data-testid="work-tree">
           <Heading tag="h2" size="tiny">Structure</Heading>

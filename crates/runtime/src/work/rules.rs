@@ -3,7 +3,7 @@
 //! API, and later agents' tools and the watchers that move links) applies the same ones.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -345,7 +345,7 @@ impl Graph {
     /// whose parts are all done or dropped, and that no done or dropped item contains. Ranks order siblings, and
     /// across the graph an item comes where its ancestors do.
     pub fn frontier(&self) -> Vec<Uuid> {
-        let mut ready: Vec<(Vec<f64>, Uuid)> = self
+        let ready = self
             .items
             .values()
             .filter(|item| item.state == State::Open)
@@ -356,14 +356,39 @@ impl Graph {
                     .all(|a| self.items.get(a).is_some_and(|a| !a.state.settled()))
             })
             .filter(|item| !self.blocked(item.id))
-            .map(|item| (self.rank_path(item.id), item.id))
-            .collect();
-        ready.sort_by(|(a, x), (b, y)| {
+            .map(|item| item.id);
+        self.by_rank(ready)
+    }
+
+    /// What has to be done before `target` is: the target itself, and over and over what each of those waits on (what
+    /// blocks it or an item it's part of, and its parts), settled or not, in the frontier's order. What an autopilot
+    /// run aimed at `target` may start (ADR 32).
+    pub fn needs(&self, target: Uuid) -> Vec<Uuid> {
+        if !self.items.contains_key(&target) {
+            return Vec::new();
+        }
+        let mut seen = HashSet::from([target]);
+        let mut pending = vec![target];
+        while let Some(at) = pending.pop() {
+            for next in self.waits_on(at) {
+                if seen.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        self.by_rank(seen)
+    }
+
+    /// Items in the frontier's order: siblings by rank, and across the graph an item where its ancestors are.
+    fn by_rank(&self, ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
+        let mut ranked: Vec<(Vec<f64>, Uuid)> =
+            ids.into_iter().map(|id| (self.rank_path(id), id)).collect();
+        ranked.sort_by(|(a, x), (b, y)| {
             a.partial_cmp(b)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| x.cmp(y))
         });
-        ready.into_iter().map(|(_, id)| id).collect()
+        ranked.into_iter().map(|(_, id)| id).collect()
     }
 }
 
@@ -596,6 +621,45 @@ mod tests {
         graph.items.get_mut(&id(1)).unwrap().state = Done;
         // 2 ranks first among the top level.
         assert_eq!(graph.frontier(), [id(2), id(5), id(4)]);
+    }
+
+    #[test]
+    fn an_item_needs_its_blockers_its_parts_and_what_blocks_its_parents() {
+        // 3 contains 4 and 5; 1 blocks 3, and 2 blocks 1; 6 contains 7, and blocks 4; 8 blocks 6, the parent of 9's
+        // blocker. 10 has nothing to do with 4.
+        let graph = Graph::new(
+            vec![
+                item(1, None, Done, 1.0),
+                item(2, None, Open, 2.0),
+                item(3, None, Open, 3.0),
+                item(4, Some(3), Open, 2.0),
+                item(5, Some(3), Open, 1.0),
+                item(6, None, Open, 4.0),
+                item(7, Some(6), Open, 1.0),
+                item(8, None, Open, 5.0),
+                item(9, None, Open, 6.0),
+                item(10, None, Open, 0.5),
+            ],
+            vec![
+                (id(1), id(3)),
+                (id(2), id(1)),
+                (id(6), id(4)),
+                (id(8), id(6)),
+                (id(7), id(9)),
+            ],
+            vec![],
+        );
+        // 4 waits on what blocks 3, its parent, and on 6, whose part 7 and blocker 8 come with it; settled 1 too.
+        assert_eq!(
+            graph.needs(id(4)),
+            [id(1), id(2), id(4), id(6), id(7), id(8)]
+        );
+        assert_eq!(
+            graph.needs(id(3)),
+            [id(1), id(2), id(3), id(5), id(4), id(6), id(7), id(8)]
+        );
+        assert_eq!(graph.needs(id(10)), [id(10)]);
+        assert!(graph.needs(id(11)).is_empty());
     }
 
     #[test]
