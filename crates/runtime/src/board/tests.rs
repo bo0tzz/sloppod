@@ -11,6 +11,10 @@ use super::*;
 struct Fake {
     files: Mutex<HashMap<String, Vec<String>>>,
     compared: Mutex<Vec<(String, String)>>,
+    /// How many comparisons fail before they work.
+    failing: Mutex<u32>,
+    /// Branches GitHub says are gone.
+    gone: Mutex<BTreeSet<String>>,
 }
 
 impl Fake {
@@ -38,11 +42,20 @@ impl Source for Fake {
             .lock()
             .unwrap()
             .push((base.to_owned(), head.to_owned()));
+        let mut failing = self.failing.lock().unwrap();
+        if *failing > 0 {
+            *failing -= 1;
+            anyhow::bail!("GitHub is down");
+        }
         Ok(self.files.lock().unwrap().get(head).cloned())
     }
 
     async fn branch_sha(&self, _: &str, _: &str) -> anyhow::Result<String> {
         Ok("abc".into())
+    }
+
+    async fn branch_exists(&self, _: &str, branch: &str) -> anyhow::Result<bool> {
+        Ok(!self.gone.lock().unwrap().contains(branch))
     }
 }
 
@@ -493,4 +506,155 @@ fn proposals_name_the_branches_they_would_open_from() {
         ]
     );
     assert!(proposed_branches("github.issue.create", &json!({})).is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_pull_requests_branch_is_read_again_until_reading_it_works(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let ours = session(&db, "ours", &[]).await;
+    fake.changes("sloppod/ours", &["f"]);
+    *fake.failing.lock().unwrap() = 1;
+    let seen = db::PullSeen {
+        owner: "dev",
+        repo: "o/r",
+        session: ours.id,
+        number: 3,
+        branch: "sloppod/ours",
+        base: "main",
+        state: "OPEN",
+    };
+    assert!(pull_seen(&db, &hub, &fake, &seen).await.is_err());
+    assert!(
+        db::board_posts(&db, "dev", "o/r")
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.kind != "branch")
+    );
+    pull_seen(&db, &hub, &fake, &seen).await.unwrap();
+    pull_seen(&db, &hub, &fake, &seen).await.unwrap();
+    assert_eq!(
+        fake.compared.lock().unwrap().len(),
+        2,
+        "not again once it worked"
+    );
+    let posts = db::board_posts(&db, "dev", "o/r").await.unwrap();
+    let branch = posts.iter().find(|p| p.kind == "branch").unwrap();
+    assert_eq!(branch.files, ["f"]);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_deleted_branch_goes_only_once_github_says_it_is_gone(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let ours = session(&db, "ours", &[]).await;
+    db::post_branch(
+        &db,
+        "dev",
+        "o/r",
+        ours.id,
+        "sloppod/ours",
+        "main",
+        &files(&["f"]),
+    )
+    .await
+    .unwrap();
+    let deletion = Pushed {
+        owner: "dev".into(),
+        credential: None,
+        session: ours.id,
+        repo: "o/r".into(),
+        branch: "sloppod/ours".into(),
+        sha: "0".repeat(40),
+    };
+    // GitHub refused the deletion: the branch is still there.
+    push_landing(&db, &hub, &fake, &deletion, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(db::board_posts(&db, "dev", "o/r").await.unwrap().len(), 1);
+    fake.gone.lock().unwrap().insert("sloppod/ours".into());
+    push_landing(&db, &hub, &fake, &deletion, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(db::board_posts(&db, "dev", "o/r").await.unwrap().is_empty());
+
+    // A push is read once it has landed, not before.
+    let push = Pushed {
+        sha: "def".into(),
+        ..deletion
+    };
+    fake.changes("sloppod/ours", &["f"]);
+    push_landing(&db, &hub, &fake, &push, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(fake.compared.lock().unwrap().is_empty());
+    push_landing(
+        &db,
+        &hub,
+        &fake,
+        &Pushed {
+            sha: "abc".into(),
+            ..push
+        },
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(db::board_posts(&db, "dev", "o/r").await.unwrap().len(), 1);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_item_handed_back_leaves_the_board(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let actor = crate::work::Actor {
+        user: "dev",
+        session: None,
+    };
+    let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap();
+    let item = crate::work::create_item(
+        &db,
+        actor,
+        graph.id,
+        &crate::work::NewItem {
+            title: "the feature".into(),
+            description: String::new(),
+            parent_id: None,
+            after: None,
+        },
+    )
+    .await
+    .unwrap();
+    let grant = Grant::new(
+        capability::WORK,
+        json!({"graph": graph.id, "name": "g", "level": "track"}),
+    );
+    let theirs = session(&db, "theirs", std::slice::from_ref(&grant)).await;
+    let link = crate::work::claim(&db, actor, item.id, theirs.id)
+        .await
+        .unwrap();
+    session_started(&db, &hub, &theirs, Some(item.id))
+        .await
+        .unwrap();
+    fake.changes("sloppod/theirs", &["f"]);
+    branch_changed(&db, &hub, &fake, &theirs, "o/r", "sloppod/theirs", None)
+        .await
+        .unwrap();
+    let item_on_board = |posts: Vec<db::BoardPost>| posts.iter().find_map(|p| p.item_id);
+    assert_eq!(
+        item_on_board(db::board_posts(&db, "dev", "o/r").await.unwrap()),
+        Some(item.id)
+    );
+
+    crate::work::remove_link(&db, actor, link.id).await.unwrap();
+    assert_eq!(
+        item_on_board(db::board_posts(&db, "dev", "o/r").await.unwrap()),
+        None
+    );
+    let ours = session(&db, "ours", std::slice::from_ref(&grant)).await;
+    fake.changes("sloppod/ours", &["f"]);
+    branch_changed(&db, &hub, &fake, &ours, "o/r", "sloppod/ours", None)
+        .await
+        .unwrap();
+    let notices = told(&db, ours.id).await;
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].contains("the feature"), "{}", notices[0]);
 }

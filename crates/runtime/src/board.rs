@@ -77,6 +77,8 @@ pub trait Source: Send + Sync {
         head: &str,
     ) -> anyhow::Result<Option<Vec<String>>>;
     async fn branch_sha(&self, repo: &str, branch: &str) -> anyhow::Result<String>;
+    /// Whether `branch` is on GitHub; an error when GitHub can't say.
+    async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool>;
 }
 
 #[async_trait]
@@ -97,6 +99,10 @@ impl Source for GitHubApp {
     async fn branch_sha(&self, repo: &str, branch: &str) -> anyhow::Result<String> {
         GitHubApp::branch_sha(self, repo, branch).await
     }
+
+    async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool> {
+        GitHubApp::branch_exists(self, repo, branch).await
+    }
 }
 
 /// Reads each push once it has landed: the files its branch changes now, and whom that overlaps.
@@ -116,49 +122,51 @@ pub async fn run(state: AppState, mut pushes: mpsc::UnboundedReceiver<Pushed>) {
 }
 
 async fn after_push(state: &AppState, pushed: &Pushed) -> anyhow::Result<()> {
-    if pushed.sha.bytes().all(|b| b == b'0') {
-        return Ok(db::end_branch_post(&state.db, &pushed.repo, &pushed.branch).await?);
-    }
-    let Some(session) = db::get_session(&state.db, pushed.session).await? else {
-        return Ok(());
-    };
     crate::github::record_credential(pushed.credential.as_deref());
     let app = state
         .credentials
         .github_as(&pushed.owner, pushed.credential.as_deref())
         .await?;
-    if !landed(&*app, &pushed.repo, &pushed.branch, &pushed.sha).await {
-        tracing::debug!(repo = %pushed.repo, branch = %pushed.branch, "a push didn't land in time for the board");
-        return Ok(());
-    }
-    branch_changed(
-        &state.db,
-        &state.hub,
-        &*app,
-        &session,
-        &pushed.repo,
-        &pushed.branch,
-        None,
-    )
-    .await
+    push_landing(&state.db, &state.hub, &*app, pushed, LANDING).await
 }
 
-/// Whether `branch` gets to `sha` on GitHub within [`LANDING`].
-async fn landed(source: &dyn Source, repo: &str, branch: &str, sha: &str) -> bool {
-    let until = tokio::time::Instant::now() + LANDING;
+/// Waits up to `within` for a push to show on GitHub, which may still refuse it, and updates the board once it has:
+/// a deleted branch's post ends once GitHub says the branch is gone, and a pushed branch is read again.
+async fn push_landing(
+    db: &PgPool,
+    hub: &Arc<Hub>,
+    source: &dyn Source,
+    pushed: &Pushed,
+    within: Duration,
+) -> anyhow::Result<()> {
+    let (repo, branch) = (pushed.repo.as_str(), pushed.branch.as_str());
+    let deletion = pushed.sha.bytes().all(|b| b == b'0');
+    let until = tokio::time::Instant::now() + within;
     loop {
-        if source
-            .branch_sha(repo, branch)
-            .await
-            .is_ok_and(|now| now == sha)
-        {
-            return true;
+        let landed = if deletion {
+            source.branch_exists(repo, branch).await.is_ok_and(|e| !e)
+        } else {
+            source
+                .branch_sha(repo, branch)
+                .await
+                .is_ok_and(|now| now == pushed.sha)
+        };
+        if landed {
+            break;
         }
         if tokio::time::Instant::now() >= until {
-            return false;
+            tracing::debug!(%repo, %branch, "a push didn't land in time for the board");
+            return Ok(());
         }
         tokio::time::sleep(POLL).await;
     }
+    if deletion {
+        return Ok(db::end_branch_post(db, repo, branch).await?);
+    }
+    let Some(session) = db::get_session(db, pushed.session).await? else {
+        return Ok(());
+    };
+    branch_changed(db, hub, source, &session, repo, branch, None).await
 }
 
 /// Reads the files `branch` changes against `base` (or its open pull request's base, or the default branch), posts
@@ -266,17 +274,21 @@ fn granted_graphs(session: &db::SessionRow) -> BTreeSet<Uuid> {
         .collect()
 }
 
-/// A pull request the watcher saw: its post, and, when it's new or its base moved, the files its branch changes
-/// against that base.
+/// A pull request the watcher saw: its post, and, while its branch wasn't read against its base (it's new, its base
+/// moved, or reading it failed), the files its branch changes against that base.
 pub async fn pull_seen(
     db: &PgPool,
     hub: &Arc<Hub>,
     source: &dyn Source,
     pull: &db::PullSeen<'_>,
 ) -> anyhow::Result<()> {
-    let before = db::post_pull(db, pull).await?;
-    let moved = before.is_none_or(|before| before.base.as_deref() != Some(pull.base));
-    if pull.state != "OPEN" || !moved {
+    db::post_pull(db, pull).await?;
+    if pull.state != "OPEN"
+        || db::branch_post_base(db, pull.repo, pull.branch)
+            .await?
+            .as_deref()
+            == Some(pull.base)
+    {
         return Ok(());
     }
     let Some(session) = db::get_session(db, pull.session).await? else {

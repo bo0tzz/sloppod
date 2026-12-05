@@ -3278,6 +3278,8 @@ pub struct BoardPost {
     /// `session`, `branch` or `pull_request`.
     pub kind: String,
     pub session_id: Uuid,
+    /// A session post's work item: the one its session is linked to now, read from the work graph, so an item handed
+    /// back leaves it. `board_posts.item_id` keeps the one it started for.
     pub item_id: Option<Uuid>,
     pub branch: Option<String>,
     pub base: Option<String>,
@@ -3290,7 +3292,9 @@ pub struct BoardPost {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
-const BOARD_COLUMNS: &str = "p.id, p.owner, p.repo, p.kind, p.session_id, p.item_id, p.branch, p.base, p.pull_number, \
+const BOARD_COLUMNS: &str = "p.id, p.owner, p.repo, p.kind, p.session_id, \
+     case when p.kind = 'session' then (select l.item_id from work_links l where l.kind = 'session' \
+       and l.status = 'open' and l.target = p.session_id::text order by l.created_at desc limit 1) end as item_id, p.branch, p.base, p.pull_number, \
      p.pull_state, p.files, p.created_at, p.updated_at, p.ended_at";
 
 /// Whether post `p` is still on the board: its work hasn't ended, nor has its session (stopped, deleted, settled or
@@ -3516,8 +3520,8 @@ pub async fn board_overlaps(
            (select pr.pull_number from board_posts pr where pr.kind = 'pull_request' and pr.repo = p.repo \
               and pr.branch = p.branch and pr.ended_at is null order by pr.pull_number desc limit 1) as pull_number, \
            array(select unnest(p.files) intersect select unnest($4::text[]) order by 1) as files, \
-           (select sp.item_id from board_posts sp where sp.kind = 'session' and sp.repo = p.repo \
-              and sp.session_id = p.session_id) as item_id \
+           (select l.item_id from work_links l where l.kind = 'session' and l.status = 'open' \
+              and l.target = p.session_id::text order by l.created_at desc limit 1) as item_id \
          from board_posts p where p.kind = 'branch' and p.owner = $2 and p.repo = lower($3) and p.files && $4::text[] \
            and {BOARD_LIVE} and p.session_id not in (select id from tree) \
          order by p.session_id, p.branch",
@@ -3614,4 +3618,20 @@ pub async fn board_items(
     .bind(owner)
     .fetch_all(db)
     .await
+}
+
+/// The base `branch` was last read against, whether or not its post is still on the board: none when it never was.
+pub async fn branch_post_base(
+    db: &PgPool,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "select base from board_posts where kind = 'branch' and repo = lower($1) and branch = $2",
+    )
+    .bind(repo)
+    .bind(branch)
+    .fetch_optional(db)
+    .await
+    .map(Option::flatten)
 }

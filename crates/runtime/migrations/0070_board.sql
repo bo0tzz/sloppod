@@ -1,5 +1,6 @@
 -- The coordination board (ADR 33): what each session on a repository is doing, as sloppod sees it. `repo` is
--- `owner/name` in lowercase. A `session` post says the session started (with its work item, if any); a `branch` post
+-- `owner/name` in lowercase. A `session` post says the session started (`item_id`: the work item it started for, or
+-- linked itself to later; the board reads the item it's linked to now from `work_links`); a `branch` post
 -- lists the files a branch changes against its base; a `pull_request` post is a pull request the runtime opened, with
 -- its head (`branch`) and base. `ended_at`: the work ended (its pull request merged or closed, its branch changes
 -- nothing any more). A post whose session has ended (stopped, deleted, settled or archived) has gone too, whatever
