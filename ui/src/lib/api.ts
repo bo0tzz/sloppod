@@ -55,7 +55,15 @@ export type Session = {
   read_seq?: number;
   /** Labels to find it by (ADR 31), in the order they were added. */
   tags: SessionTag[];
+  /** What the agent did last: its latest tool call's title, or the start of its latest message; kept live, not stored. */
+  doing?: Doing;
+  /** How many messages wait behind the running turn. */
+  queued?: number;
+  /** The work item the session is for (ADR 30), while it's open or active. */
+  work_item?: { id: string; title: string };
 };
+
+export type Doing = { kind: 'tool' | 'message'; text: string; at: string };
 
 export type SessionTag = { id: string; name: string };
 

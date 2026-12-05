@@ -90,3 +90,14 @@ export function tokens(n: number): string {
  * so: in the session list, and as a hint to start a fresh session (#508, docs/practice.md's "Short sessions").
  */
 export const CONTEXT_FULL = 200_000;
+
+/** Markdown as one line of plain text, for a preview: no emphasis, code ticks, headings, quotes or list markers, links as their text. */
+export function plainLine(markdown: string): string {
+  return markdown
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gm, '')
+    .replace(/(\*\*|__|`+|~~)/g, '')
+    .replace(/(^|\W)[*_](\S[^*_]*?)[*_](?=\W|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}

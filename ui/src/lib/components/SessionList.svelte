@@ -1,8 +1,18 @@
 <script lang="ts">
   import { Icon, Text } from '@immich/ui';
-  import { mdiSourceBranch, mdiTimerSandComplete } from '@mdi/js';
-  import type { Session } from '#lib/api.ts';
-  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, timeAgo, tokens } from '#lib/format.ts';
+  import {
+    mdiChevronDown,
+    mdiChevronRight,
+    mdiFileTreeOutline,
+    mdiMessageTextOutline,
+    mdiSourceBranch,
+    mdiTimerSandComplete,
+    mdiTrayFull,
+    mdiWrenchOutline,
+  } from '@mdi/js';
+  import type { Doing, Session } from '#lib/api.ts';
+  import { absoluteTime, bytes, clockTime, CONTEXT_FULL, plainLine, timeAgo, tokens } from '#lib/format.ts';
+  import { waitingParts } from '#lib/presentation.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
   import TagFilter from './TagFilter.svelte';
@@ -64,6 +74,27 @@
   // put aside, so they're kept apart.
   const parked = $derived(stopped.filter((session) => !session.settled_at));
   const done = $derived(stopped.filter((session) => session.settled_at));
+
+  // As cards (the list page, not the sidebar), a running session says what it's doing and what waits on the user in
+  // it, so it can be followed without opening it, and its sub-sessions are folded under it into a line saying how they
+  // stand.
+  const live = (session: Session) => session.phase !== 'parked' && session.phase !== 'stopped';
+  // A message's start is Markdown; a tool call's title is shown as the agent gave it.
+  const doingText = (doing: Doing) => (doing.kind === 'message' ? plainLine(doing.text) : doing.text);
+  let unfolded = $state<Record<string, boolean>>({});
+  const subSummary = (session: Session): string => {
+    const all = (s: Session): Session[] => (children.get(s.id) ?? []).flatMap((child) => [child, ...all(child)]);
+    const tree = all(session);
+    const waiting = tree.filter((s) => s.phase === 'waiting' || waitingParts(s.waiting).length > 0).length;
+    const working = tree.filter((s) => s.phase === 'working' || s.phase === 'starting').length;
+    return [
+      `${tree.length} ${tree.length === 1 ? 'sub-session' : 'sub-sessions'}`,
+      waiting ? `${waiting} waiting on you` : '',
+      working ? `${working} working` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  };
 
   let container = $state<HTMLElement>();
 
@@ -131,6 +162,36 @@
           <span class="truncate" title="Runs on {session.model}" data-testid="session-model">{session.model}</span>
         {/if}
       </div>
+      {#if !compact}
+        {@const open = waitingParts(session.waiting)}
+        {#if open.length > 0}
+          <p class="text-warning truncate text-sm" data-testid="session-waiting">Waiting on you: {open.join(', ')}</p>
+        {/if}
+        {#if live(session) && (session.doing || session.queued)}
+          <div class="flex min-w-0 items-center gap-1.5 text-sm" data-testid="session-doing" data-kind={session.doing?.kind}>
+            {#if session.doing}
+              <Icon
+                icon={session.doing.kind === 'tool' ? mdiWrenchOutline : mdiMessageTextOutline}
+                size="1.1em"
+                class="text-muted shrink-0"
+                aria-label={session.doing.kind === 'tool' ? 'Tool call' : 'Message'}
+              />
+              <span class="min-w-0 grow truncate {session.phase === 'working' ? '' : 'text-muted'}" title={doingText(session.doing)} data-testid="session-doing-text">{doingText(session.doing)}</span>
+            {/if}
+            {#if session.queued}
+              <span class="text-muted ms-auto flex shrink-0 items-center gap-1 text-xs" data-testid="session-queued">
+                <Icon icon={mdiTrayFull} size="1.1em" aria-hidden />{session.queued} queued
+              </span>
+            {/if}
+          </div>
+        {/if}
+        {#if session.work_item}
+          <div class="text-muted flex min-w-0 items-center gap-1.5 text-xs" data-testid="session-work-item">
+            <Icon icon={mdiFileTreeOutline} size="1.1em" class="shrink-0" aria-label="Work item" />
+            <span class="truncate">{session.work_item.title}</span>
+          </div>
+        {/if}
+      {/if}
       {#if session.settled_at && session.finished?.summary}
         <p class="text-muted line-clamp-2 text-xs" title={session.finished.summary} data-testid="session-finish-summary">{session.finished.summary}</p>
       {/if}
@@ -142,7 +203,19 @@
         </div>
       {/if}
     </a>
-    {#if children.get(session.id)?.length}
+    {#if children.get(session.id)?.length && !compact}
+      <button
+        type="button"
+        class="text-muted hover:text-primary mt-1 ml-4 flex items-center gap-1 text-xs"
+        aria-expanded={!!unfolded[session.id]}
+        onclick={() => (unfolded[session.id] = !unfolded[session.id])}
+        data-testid="sub-sessions-toggle"
+      >
+        <Icon icon={unfolded[session.id] ? mdiChevronDown : mdiChevronRight} size="1.2em" aria-hidden />
+        {subSummary(session)}
+      </button>
+    {/if}
+    {#if children.get(session.id)?.length && (compact || unfolded[session.id])}
       <ul class="border-light-200 mt-0.5 ml-4 flex flex-col border-l pl-2 {compact ? 'gap-0.5' : 'gap-2 pt-2'}" data-testid="sub-sessions">
         {#each children.get(session.id) ?? [] as child (child.id)}
           {@render row(child)}
