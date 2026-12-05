@@ -88,6 +88,8 @@ pub struct SessionRow {
     pub archived_at: Option<DateTime<Utc>>,
     /// When the owner asked for it to be archived, until it is.
     pub archive_requested_at: Option<DateTime<Utc>>,
+    /// When archiving began removing what it holds, until it's done: it's finished before the session is placed again.
+    pub archive_started_at: Option<DateTime<Utc>>,
     /// When its agent declared it done (`finish_session`), and what it said it did: it settles once quiet, as when its
     /// pull requests have landed. Waking it, a new turn or the user writing to it clears both.
     pub finished_at: Option<DateTime<Utc>>,
@@ -139,6 +141,7 @@ impl SessionRow {
             checkouts_complete: false,
             archived_at: None,
             archive_requested_at: None,
+            archive_started_at: None,
             finished_at: None,
             finish_summary: None,
             tags: Value::Array(Vec::new()),
@@ -282,7 +285,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, archived_at, archive_requested_at, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, archived_at, archive_requested_at, archive_started_at, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -856,22 +859,51 @@ pub async fn set_checkouts(
 const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(checkouts) c \
      where (c->>'uncommitted')::boolean or (c->>'unpushed')::int > 0)";
 
-/// The parked sessions to archive (ADR 25): those the owner asked to have archived, and, with `quiet_since` given,
-/// those quiet since then that aren't pinned and whose last checkout report shows no work unpushed. One whose
-/// supervisor never reported is left: it may have work no report has shown. Not deleted ones, nor archived already.
+/// Which parked sessions are to be archived (ADR 25), with `$1` the time they have to have been quiet since (null
+/// when archiving by time is off): one whose archiving began and didn't finish, one the owner asked to have archived,
+/// and one quiet since then that isn't pinned and whose last checkout report read every checkout and shows no work
+/// unpushed. One whose supervisor never reported is left: it may have work no report has shown. Not deleted ones,
+/// nor archived already.
+fn archive_due() -> String {
+    format!(
+        "phase = 'parked' and archived_at is null and deleted_at is null and purged_at is null \
+         and (archive_started_at is not null or archive_requested_at is not null \
+           or (not pinned and active_at <= $1 and checkouts is not null and checkouts_complete \
+               and not {HAS_UNPUSHED_WORK}))"
+    )
+}
+
+/// The parked sessions to archive ([`archive_due`]).
 pub async fn due_for_archive(
     db: &PgPool,
     quiet_since: Option<DateTime<Utc>>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
-           and deleted_at is null and purged_at is null \
-           and (archive_requested_at is not null \
-             or (not pinned and active_at <= $1 and checkouts is not null and not {HAS_UNPUSHED_WORK}))"
+        "select {SESSION_COLUMNS} from sessions where {}",
+        archive_due()
     )))
     .bind(quiet_since)
     .fetch_all(db)
     .await
+}
+
+/// Notes that archiving a session begins, if it's still due for it ([`archive_due`], decided on the row as it is now,
+/// so a pin or a report of unpushed work that came in since it was listed holds it back), and says whether it is. From
+/// here it's finished whatever fails, by the next sweep or before the session is placed again.
+pub async fn begin_archive(
+    db: &PgPool,
+    id: Uuid,
+    quiet_since: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let result = sqlx::query(AssertSqlSafe(format!(
+        "update sessions set archive_started_at = coalesce(archive_started_at, now()) where id = $2 and {}",
+        archive_due()
+    )))
+    .bind(quiet_since)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// The owner asks for a parked session to be archived, which happens once its pod is gone.
@@ -890,9 +922,9 @@ pub async fn request_archive(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 /// it. Waking it clears this ([`set_unarchived`]).
 pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set archived_at = now(), archive_requested_at = null, \
+        "update sessions set archived_at = now(), archive_requested_at = null, archive_started_at = null, \
          released_at = coalesce(released_at, now()), disk_used = null, disk_size = null, disk_seen_at = null, \
-         checkouts = null, checkouts_seen_at = null, updated_at = now() where id = $1",
+         checkouts = null, checkouts_complete = false, checkouts_seen_at = null, updated_at = now() where id = $1",
     )
     .bind(id)
     .execute(db)
@@ -900,11 +932,12 @@ pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     .map(|_| ())
 }
 
-/// A session woken from its archive, or before an archive it was asked for, is an ordinary one again.
+/// A session placed again after its archive, or before an archive it was asked for, is an ordinary one again.
 pub async fn set_unarchived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
-        "update sessions set archived_at = null, archive_requested_at = null where id = $1 \
-         and (archived_at is not null or archive_requested_at is not null)",
+        "update sessions set archived_at = null, archive_requested_at = null, archive_started_at = null \
+         where id = $1 \
+         and (archived_at is not null or archive_requested_at is not null or archive_started_at is not null)",
     )
     .bind(id)
     .execute(db)
