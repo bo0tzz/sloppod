@@ -8,19 +8,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::{
     Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, Patch, PatchParams,
 };
-use kube::runtime::reflector::{self, Store};
-use kube::runtime::{WatchStreamExt, watcher};
+use kube::runtime::reflector::Store;
 use serde_json::{Value, json};
 use sloppod_contracts::{
     Error, Grant, Manifest, ModelProvider, ModelTarget, OfferedModel, Result, SessionContext,
 };
 
 use crate::endpoint::EndpointModel;
+use crate::watches::{self, Operator, absent};
 
 const GROUP: &str = "litellm.home-operations.com";
 const VERSION: &str = "v1alpha1";
@@ -308,86 +307,26 @@ pub struct Catalog {
     models: Vec<Store<DynamicObject>>,
 }
 
-/// How long a watch whose resources aren't there waits before looking again: the operator may be installed later.
-const LOOK_AGAIN: Duration = Duration::from_secs(600);
+const OPERATOR: Operator = Operator {
+    name: "LiteLLM operator",
+    offers: "LiteLLM models",
+};
 
-/// What listing a kind of resource says about watching it.
-#[derive(Debug, PartialEq)]
-enum Found {
-    /// It's there: watch it.
-    Yes,
-    /// Not installed (404) or not allowed (403): look again later, quietly.
-    Absent(&'static str),
-    /// Something else went wrong; the watch's own retries cover it.
-    Error,
-}
-
-/// Why the operator's resources can't be had at all, if that's what an error says: they aren't installed (404), or the
-/// runtime may not read them (403).
-fn absent(e: &kube::Error) -> Option<&'static str> {
-    match e {
-        kube::Error::Api(e) if e.code == 404 => {
-            Some("LiteLLM operator CRDs not found; no LiteLLM models")
-        }
-        kube::Error::Api(e) if e.code == 403 => {
-            Some("not allowed to read the LiteLLM operator's resources; no LiteLLM models")
-        }
-        _ => None,
-    }
+/// Watches one kind of the operator's resources in one namespace.
+fn watch(api: Api<DynamicObject>, kind: &ApiResource, what: &'static str) -> Store<DynamicObject> {
+    watches::watch(api, kind, what, &OPERATOR)
 }
 
 /// No virtual keys, when the operator isn't installed or its resources can't be read: the hourly sweep then has
 /// nothing to do, rather than a warning to give every hour. Other errors are errors.
 fn nothing_if_absent<T>(e: kube::Error) -> anyhow::Result<Vec<T>> {
-    match absent(&e) {
+    match absent(&e, &OPERATOR) {
         Some(why) => {
             tracing::debug!("{why}; no virtual keys to sweep");
             Ok(Vec::new())
         }
         None => Err(e.into()),
     }
-}
-fn found(listed: &kube::Result<kube::core::ObjectList<DynamicObject>>) -> Found {
-    match listed {
-        Ok(_) => Found::Yes,
-        Err(e) => absent(e).map_or(Found::Error, Found::Absent),
-    }
-}
-
-/// Watches one kind of the operator's resources in one namespace. Where the operator isn't installed (or the runtime
-/// may not read its resources there), it says so once, at info, and looks again every 10 minutes, quietly, so the
-/// operator can be installed later without a restart.
-fn watch(api: Api<DynamicObject>, kind: &ApiResource, what: &'static str) -> Store<DynamicObject> {
-    let writer = reflector::store::Writer::new(kind.clone());
-    let store = writer.as_reader();
-    tokio::spawn(async move {
-        let mut told = false;
-        loop {
-            match found(&api.list(&kube::api::ListParams::default().limit(1)).await) {
-                Found::Yes | Found::Error => break,
-                Found::Absent(why) => {
-                    if !told {
-                        tracing::info!(what, "{why}");
-                        told = true;
-                    }
-                    tokio::time::sleep(LOOK_AGAIN).await;
-                }
-            }
-        }
-        if told {
-            tracing::info!(what, "LiteLLM operator resources found; watching them");
-        }
-        let stream = reflector::reflector(writer, watcher(api, watcher::Config::default()))
-            .default_backoff()
-            .applied_objects();
-        futures::pin_mut!(stream);
-        while let Some(event) = stream.next().await {
-            if let Err(e) = event {
-                tracing::warn!(error = %e, what, "LiteLLM operator watch");
-            }
-        }
-    });
-    store
 }
 
 impl Catalog {
@@ -595,7 +534,10 @@ impl ModelProvider for LiteLlm {
 
 #[cfg(test)]
 mod tests {
+    use kube::runtime::reflector;
     use kube::runtime::watcher::Event;
+
+    use crate::watches::{Found, found};
 
     use super::*;
 
@@ -1037,13 +979,16 @@ mod tests {
             ))
         };
         assert!(
-            matches!(found(&api_error(404)), Found::Absent(why) if why.contains("CRDs not found"))
+            matches!(found(&api_error(404), &OPERATOR), Found::Absent(why) if why.contains("CRDs not found"))
         );
-        assert!(matches!(found(&api_error(403)), Found::Absent(_)));
-        assert_eq!(found(&api_error(500)), Found::Error);
+        assert!(matches!(
+            found(&api_error(403), &OPERATOR),
+            Found::Absent(_)
+        ));
+        assert_eq!(found(&api_error(500), &OPERATOR), Found::Error);
         let listed: kube::core::ObjectList<DynamicObject> =
             serde_json::from_value(json!({"metadata": {}, "items": []})).unwrap();
-        assert_eq!(found(&Ok(listed)), Found::Yes);
+        assert_eq!(found(&Ok(listed), &OPERATOR), Found::Yes);
         // Nor does the hourly sweep warn about keys it can't list for the same reasons.
         let error = |code: u16| {
             kube::Error::Api(

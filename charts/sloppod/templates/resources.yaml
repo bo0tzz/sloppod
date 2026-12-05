@@ -140,3 +140,34 @@ subjects:
     name: {{ include "sloppod.serviceAccountName" $ }}
     namespace: {{ $.Release.Namespace }}
 {{- end }}
+{{- range .Values.toolhive.namespaces }}
+---
+# The ToolHive operator's MCP servers here are offered to owners to add as definitions (#405).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "sloppod.fullname" $ }}-toolhive
+  namespace: {{ . }}
+  labels:
+    {{- include "sloppod.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [toolhive.stacklok.dev]
+    resources: [mcpservers, mcpremoteproxies, virtualmcpservers, mcpserverentries]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "sloppod.fullname" $ }}-toolhive
+  namespace: {{ . }}
+  labels:
+    {{- include "sloppod.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "sloppod.fullname" $ }}-toolhive
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "sloppod.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}

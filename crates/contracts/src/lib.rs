@@ -535,6 +535,45 @@ pub trait ModelProvider: Send + Sync {
     }
 }
 
+/// An MCP server a definition source offers (ADR 2, #405), for an owner to add as a definition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OfferedServer {
+    /// How the source names it, which it alone owns (the first part says which source): what a definition records to
+    /// follow it, and what `resolve` takes.
+    pub reference: String,
+    pub name: String,
+    /// What kind of object it comes from in the source's terms, e.g. `MCPServer`, and which object (`namespace/name`).
+    pub kind: String,
+    pub object: String,
+    /// Where it can be reached now; empty while it has none yet.
+    pub url: String,
+    /// Whether its source says it's up (or, for a declaration with nothing running, usable).
+    pub available: bool,
+    /// Names of the headers a credential for it will carry, e.g. one an operator's server takes from a Secret.
+    #[serde(default)]
+    pub headers: Vec<String>,
+}
+
+/// A source's current word on a server a definition follows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerState {
+    pub url: String,
+    pub available: bool,
+}
+
+/// Offers MCP servers that owners add as definitions (ADR 2, #405): an operator's resources, or a catalog. Each names
+/// its servers by references only it owns; the core lists what every source offers and never knows which it has.
+#[async_trait]
+pub trait DefinitionSource: Send + Sync {
+    fn manifest(&self) -> Manifest;
+    /// Whether a server reference is one of this source's.
+    fn owns(&self, reference: &str) -> bool;
+    /// The servers it offers, the same for every user.
+    async fn servers(&self) -> Result<Vec<OfferedServer>>;
+    /// Where a server is now and whether it's available, by reference; `None` when it's gone.
+    async fn resolve(&self, reference: &str) -> Result<Option<ServerState>>;
+}
+
 /// What a placement backend needs to run one session pod.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlacementSpec {

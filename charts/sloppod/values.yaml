@@ -82,6 +82,15 @@ networkPolicy:
 litellm:
   namespaces: ~
 
+# The ToolHive operator (stacklok/toolhive, #405): owners are offered the MCPServer, MCPRemoteProxy, VirtualMCPServer
+# and MCPServerEntry resources (toolhive.stacklok.dev/v1beta1) in these namespaces to add as definitions in Settings.
+# Offering grants nothing: every user sees them, and each session is granted a server it's given like any other.
+# Off by default; list the namespaces the servers are in to turn it on. Where the operator isn't installed, the runtime
+# says so once and looks again every 10 minutes. The chart grants the runtime get, list and watch on the four kinds
+# in each namespace.
+toolhive:
+  namespaces: []
+
 # Sessions' OpenTelemetry (#487): an OTLP/HTTP URL for each signal, where the runtime forwards what sessions' agents
 # export, and sends its own metrics and events. Agents send to the runtime's sessions port, so session pods need no egress
 # for it. A signal left empty isn't collected. For the Victoria stack, see docs/deploy.md.

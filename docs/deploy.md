@@ -144,6 +144,17 @@ spec:
 
 Sessions reach the proxy's Service (`main.ai.svc.cluster.local:4000` here) through the runtime, so the runtime pod needs to reach it; a session's own egress doesn't change. A model is offered as soon as the operator would bind it to a proxy, and isn't any more once it wouldn't. Each session's spend, from its key's `/key/info`, shows next to the usage meters with the user's total, and a budget per session set in Settings (Defaults for new sessions) is set as each new key's `maxBudget`, which LiteLLM enforces.
 
+## MCP servers from the ToolHive operator
+
+With the [ToolHive operator](https://github.com/stacklok/toolhive) installed, the MCP servers it manages can be found by the runtime ([#405](https://github.com/bo0tzz/sloppod/issues/405), [ADR 2](adr/0002-capabilities.md)). It's off by default: list the namespaces the servers are in under `toolhive.namespaces`. The runtime then watches `MCPServer`, `MCPRemoteProxy`, `VirtualMCPServer` and `MCPServerEntry` (`toolhive.stacklok.dev/v1beta1`) there, and the chart grants it `get`, `list` and `watch` on those four in each namespace. Where the operator isn't installed, the runtime logs once, at info, that it found no ToolHive operator CRDs, and looks again every 10 minutes.
+
+```yaml
+toolhive:
+  namespaces: [toolhive]
+```
+
+The first three run a proxy and give its in-cluster URL in `status.url`; each is available while its `status.phase` is `Ready`. An `MCPServerEntry` is a remote server nobody here runs (`spec.remoteUrl`) and is available while its phase is `Valid`. Entry headers that come from Secrets (`headerForward.addHeadersFromSecret`) are reported by name, since the runtime doesn't read the Secrets. Every user is offered every server; offering grants nothing.
+
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):

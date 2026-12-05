@@ -110,6 +110,10 @@ spec:
             # Always set: empty turns the watch off, where unset would mean the runtime's own namespace.
             - name: SLOPPOD_LITELLM_NAMESPACES
               value: {{ join "," (include "sloppod.litellmNamespaces" . | fromJsonArray) | quote }}
+            {{- with .Values.toolhive.namespaces }}
+            - name: SLOPPOD_TOOLHIVE_NAMESPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with .Values.memory.namespacePrefix }}
             - name: SLOPPOD_MEMINI_NAMESPACE_PREFIX
               value: {{ . | quote }}
