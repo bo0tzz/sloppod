@@ -1324,6 +1324,18 @@ pub async fn has_event(db: &PgPool, id: Uuid, seq: i64) -> sqlx::Result<bool> {
     .is_some())
 }
 
+/// Whether any of the session's events holds `text`: a clipboard card is kept nowhere but in the session's log (#53),
+/// so this is how its id is known to be the session's.
+pub async fn log_mentions(db: &PgPool, id: Uuid, text: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_events where session_id = $1 and strpos(payload::text, $2) > 0)",
+    )
+    .bind(id)
+    .bind(text)
+    .fetch_one(db)
+    .await
+}
+
 /// Up to `limit` of the session's events after `after` and before `before`, oldest first, each with when it was
 /// recorded.
 pub async fn events_after(

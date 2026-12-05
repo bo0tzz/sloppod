@@ -10,16 +10,17 @@ const isHighlightCall = (item: TranscriptItem): item is ToolItem =>
 const RESULT_ID = /highlight ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
 
 /**
- * The id of the highlight a call made, from its result: `Highlighted (highlight <id>). …`. Claude Code puts a result
- * in `content`; Codex gives it as `rawOutput` (`{result: {content: […]}, error}`), so that's searched too.
+ * The id a call's result names, by `pattern`'s first group; by default the highlight it made: `Highlighted (highlight
+ * <id>). …`. Claude Code puts a result in `content`; Codex gives it as `rawOutput` (`{result: {content: […]}, error}`),
+ * so that's searched too.
  */
-function resultId(item: ToolItem): string | undefined {
+export function resultId(item: ToolItem, pattern = RESULT_ID): string | undefined {
   for (const block of item.content) {
     const text = block.type === 'content' && block.content.type === 'text' ? block.content.text : '';
-    const id = RESULT_ID.exec(text)?.[1];
+    const id = pattern.exec(text)?.[1];
     if (id) return id;
   }
-  return item.rawOutput === undefined ? undefined : RESULT_ID.exec(JSON.stringify(item.rawOutput))?.[1];
+  return item.rawOutput === undefined ? undefined : pattern.exec(JSON.stringify(item.rawOutput))?.[1];
 }
 
 /** What the call asked to highlight: `rawInput.text`, or `rawInput.arguments.text` where Codex wraps it with the server and tool. */

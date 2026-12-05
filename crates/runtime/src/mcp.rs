@@ -592,6 +592,7 @@ fn review_tools() -> Vec<Value> {
 
 const HIGHLIGHT: &str = "highlight";
 const COPY_TO_CLIPBOARD: &str = "copy_to_clipboard";
+const RETRACT_CLIPBOARD: &str = "retract_clipboard";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
 const NAME_SESSION: &str = "name_session";
@@ -705,6 +706,7 @@ fn listed(
         tools.push(highlight_tool());
         tools.push(retract_highlight_tool());
         tools.push(copy_to_clipboard_tool());
+        tools.push(retract_clipboard_tool());
     }
     // A title someone chose stays theirs.
     if !custom_title {
@@ -782,7 +784,7 @@ const CLIPBOARD_LIMIT: usize = 20_000;
 fn copy_to_clipboard_tool() -> Value {
     json!({
         "name": COPY_TO_CLIPBOARD,
-        "description": "Give the user text to copy: it shows in the chat as a card with the text and a Copy button that puts it on their clipboard (a browser lets only the user's click do that, so nothing is copied until they click). For something they'll paste elsewhere: a command for them to run, a value for a form or a config file, a snippet. Not for something to read: write that in a reply. The card stays in the chat, to copy again later; nothing waits on it and you aren't told whether they copied it.",
+        "description": "Give the user text to copy: it shows in the chat as a card with the text and a Copy button that puts it on their clipboard (a browser lets only the user's click do that, so nothing is copied until they click). For something they'll paste elsewhere: a command for them to run, a value for a form or a config file, a snippet. Not for something to read: write that in a reply. The card stays in the chat, to copy again later; nothing waits on it and you aren't told whether they copied it. If it turns out wrong, take it back with `retract_clipboard`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -790,6 +792,21 @@ fn copy_to_clipboard_tool() -> Value {
                 "label": {"type": "string", "description": "What it is, a few words, e.g. \"Command to add the credential\""},
             },
             "required": ["text"],
+        },
+    })
+}
+
+fn retract_clipboard_tool() -> Value {
+    json!({
+        "name": RETRACT_CLIPBOARD,
+        "description": "Take back text you gave the user to copy with `copy_to_clipboard` that turned out wrong or no longer applies, saying why. Its card stays in the chat, muted, with \"Retracted: <reason>\", and can't be copied any more. If it changed, retract it and offer the new text.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "The card's id, from `copy_to_clipboard`'s result"},
+                "reason": {"type": "string", "description": "Why it no longer applies, a line; the user sees it"},
+            },
+            "required": ["id", "reason"],
         },
     })
 }
@@ -881,6 +898,7 @@ async fn call(
         HIGHLIGHT => highlight(state, session, &arguments).await,
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
+        RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
         ADD_TAG | REMOVE_TAG => tag_session(state, &row, name, &arguments).await,
@@ -928,7 +946,8 @@ async fn highlight(state: &AppState, session: Uuid, arguments: &Value) -> Result
     ))
 }
 
-/// Nothing to keep: the UI draws the card from the call's own input, which the transcript keeps.
+/// Nothing to keep: the UI draws the card from the call's own input, which the transcript keeps. The id in the result
+/// is what a `retract_clipboard` call names, and what ties it to the card, as for highlights.
 fn copy_to_clipboard(arguments: &Value) -> Result<String, String> {
     let text = arguments["text"]
         .as_str()
@@ -942,7 +961,29 @@ fn copy_to_clipboard(arguments: &Value) -> Result<String, String> {
     if arguments.get("label").is_some_and(|l| !l.is_string()) {
         return Err("`label` is a few words of text".into());
     }
-    Ok("Shown to the user as a card with a Copy button; it stays in the chat. Nothing waits on it.".into())
+    Ok(format!(
+        "Shown to the user as a card with a Copy button (clip {}); it stays in the chat. Nothing waits on it.",
+        Uuid::new_v4()
+    ))
+}
+
+async fn retract_clipboard(
+    state: &AppState,
+    session: Uuid,
+    arguments: &Value,
+) -> Result<String, String> {
+    let id =
+        proposal_id(arguments).ok_or("give the card's id, as `copy_to_clipboard` returned it")?;
+    reason(arguments)?;
+    // The card is the call in the session's log, and its result there names the id: an id that's nowhere in it isn't
+    // one of this session's cards.
+    let shown = db::log_mentions(&state.db, session, &format!("(clip {id})"))
+        .await
+        .map_err(|e| e.to_string())?;
+    if !shown {
+        return Err("no such card of yours".into());
+    }
+    Ok("Retracted: its card stays in the chat, muted, with your reason, and can't be copied. If it changed, offer the new text.".into())
 }
 
 async fn tag_session(
@@ -1302,6 +1343,7 @@ mod tests {
         assert_eq!(highlight_tool()["name"], HIGHLIGHT);
         assert_eq!(retract_highlight_tool()["name"], RETRACT_HIGHLIGHT);
         assert_eq!(copy_to_clipboard_tool()["name"], COPY_TO_CLIPBOARD);
+        assert_eq!(retract_clipboard_tool()["name"], RETRACT_CLIPBOARD);
         assert_eq!(withdraw_question_tool()["name"], WITHDRAW_QUESTION);
     }
 

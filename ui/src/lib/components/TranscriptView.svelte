@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { MessageItem, ToolItem, TranscriptItem } from '#lib/acp/transcript.svelte.ts';
   import type { Highlight } from '#lib/api.ts';
-  import { clipboardText } from '#lib/clipboard.ts';
+  import { clipboardCards } from '#lib/clipboard.ts';
   import { matchHighlights } from '#lib/highlights.ts';
   import { toolImages } from '#lib/images.ts';
   import ClipboardCard from './ClipboardCard.svelte';
@@ -41,18 +41,19 @@
     unreadAfter?: number | null;
   } = $props();
   const highlighted = $derived(matchHighlights(items, highlights));
+  const clips = $derived(clipboardCards(items));
 
   /** The sloppod tools that put something in front of the user: a question, a proposal, a report. */
   const ASKS = /(^|__|\.)(ask_user|AskUserQuestion|propose_[a-z_]+|request_repository|request_owner_identity|report_done)$/;
   /** What stays out of a fold because the user needs to see it: a highlight, text to copy, a failed call, a permission request, an image... */
   const needsUser = (item: ToolItem) =>
     highlighted.has(item.toolCallId) ||
-    clipboardText(item) !== undefined ||
+    clips.has(item.toolCallId) ||
     item.status === 'failed' ||
     awaiting.has(item.toolCallId) ||
     ASKS.test(item.title) ||
     toolImages(item.content).length > 0 ||
-    /(^|__|\.)(highlight|retract_highlight)$/.test(item.title);
+    /(^|__|\.)(highlight|retract_highlight|retract_clipboard)$/.test(item.title);
 
   /**
    * What's drawn: each item as it is, except that a run with two or more tool calls folds into one block (#446). A run is
@@ -162,8 +163,8 @@
           <ThoughtView thought={item} active={running && index === items.length - 1} />
         {:else if item.type === 'tool' && highlighted.has(item.toolCallId) && onSeen}
           <HighlightCard highlight={highlighted.get(item.toolCallId)!} {onSeen} {onSnooze} />
-        {:else if item.type === 'tool' && clipboardText(item)}
-          <ClipboardCard clip={clipboardText(item)!} />
+        {:else if item.type === 'tool' && clips.has(item.toolCallId)}
+          <ClipboardCard clip={clips.get(item.toolCallId)!} />
         {:else if item.type === 'tool'}
           <ToolCallView tool={item} />
         {:else if item.type === 'plan'}

@@ -3367,6 +3367,19 @@ test('text the agent gives to copy shows as a card whose Copy button puts it on 
   await expect(page.getByTestId('clipboard-card').getByRole('status')).toHaveText("Couldn't copy: the browser refused");
 });
 
+test('text to copy the agent took back stays in the chat, muted with the reason, and has no Copy button', async ({ page }) => {
+  const id = await createSession(page, 'Copy (retract): Command to run | rm -rf build | That would delete the wrong directory');
+  const card = page.getByTestId('clipboard-card');
+  await expect(card).toHaveAttribute('data-retracted', 'true');
+  await expect(card.getByTestId('clipboard-retraction')).toHaveText('Retracted: That would delete the wrong directory');
+  await expect(card.getByTestId('clipboard-text')).toHaveText('rm -rf build');
+  await expect(card.getByRole('button', { name: 'Copy' })).toHaveCount(0);
+
+  await page.reload();
+  await expect(page).toHaveURL(new RegExp(id));
+  await expect(page.getByTestId('clipboard-card')).toHaveAttribute('data-retracted', 'true');
+});
+
 test('several highlights are open at once, each until it is marked seen, and marking one starts no turn', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   const prompt = 'Highlight: Merge pull request 12 by hand | Re-run the nightly job';
