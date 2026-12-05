@@ -250,8 +250,33 @@ export type AutopilotRun = {
   /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
   released: boolean;
   sessions: AutopilotRunSession[];
+  /** How the run going paces itself by its account's windows, as last decided; absent on an endpoint and once stopped. */
+  pace?: AutopilotPace | null;
 };
-export type Autopilot = { settings: AutopilotSettings; run: AutopilotRun | null; runs: AutopilotRun[] };
+/** How a run paces itself (ADR 32): the rate measured, the sessions the window has room for, and why it waits. */
+export type AutopilotPace = {
+  at: string;
+  /** Utilization of the five-hour window per hour, per session in a turn. */
+  rate: number | null;
+  target: number | null;
+  last_window: boolean;
+  waiting: string | null;
+};
+/** The windows a run on the settings' account can end at; null for an endpoint, which has none. */
+export type AutopilotWindows = {
+  /** When each five-hour window from now resets. */
+  boundaries: string[];
+  /** Windows after it spend the next week's quota. */
+  weekly_reset: string | null;
+  /** Whether the deployment has the metrics query API a run on this account needs. */
+  metrics_query: boolean;
+};
+export type Autopilot = {
+  settings: AutopilotSettings;
+  windows: AutopilotWindows | null;
+  run: AutopilotRun | null;
+  runs: AutopilotRun[];
+};
 
 export type ProposalStatus =
   | 'in_review'
