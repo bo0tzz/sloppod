@@ -382,6 +382,9 @@ pub async fn place(state: &AppState, session: &db::SessionRow) -> anyhow::Result
     }
     // Its policy is back, so it isn't released any more (#455).
     db::set_released(&state.db, session.id, false).await?;
+    // Running again, it can change its workspace, so the report taken as its pod last stopped no longer stands for it
+    // (ADR 25).
+    db::unfinal_checkouts(&state.db, session.id).await?;
     // A sub-session whose workspace starts as a copy of its parent's (#478): the parent's volume has to be there to
     // copy, and a copy that can't be made is forgotten rather than pretended.
     let copy = clone_from(state, session).await;

@@ -4108,6 +4108,102 @@ async fn a_first_message_with_images_is_its_text_then_its_images(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool) {
+    use sloppod_protocol::link::Checkout;
+    let checkout = |uncommitted, unpushed| Checkout {
+        path: "repo".to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted,
+        unpushed,
+    };
+    let s = session(&db, "dev").await;
+    let unpushed = |db: PgPool| async move {
+        db::get_session(&db, s)
+            .await
+            .unwrap()
+            .unwrap()
+            .unpushed_work()
+    };
+    assert_eq!(unpushed(db.clone()).await, None, "not reported yet");
+    let at = |minutes| Utc::now() - Duration::minutes(10) + Duration::minutes(minutes);
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, at(0))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, Some(Vec::new()));
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(true, 2)], true, false, at(2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
+    // A clean report taken before the dirty one, arriving after it, doesn't replace it.
+    assert!(
+        !db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, at(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
+    // One that couldn't read every checkout and found nothing isn't taken as clean.
+    assert!(
+        db::set_checkouts(&db, s, &[], false, false, at(3))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, None);
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(true, 2)], false, false, at(4))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
+    // Only the report taken as the pod stops is the workspace as it's left, until the session is placed again.
+    let row = |db: PgPool| async move { db::get_session(&db, s).await.unwrap().unwrap() };
+    assert!(!row(db.clone()).await.checkouts_final);
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, at(5))
+            .await
+            .unwrap()
+    );
+    assert!(row(db.clone()).await.checkouts_final);
+    db::unfinal_checkouts(&db, s).await.unwrap();
+    assert!(!row(db.clone()).await.checkouts_final);
+    // A final report taken before the pod ran again, arriving after, is kept but doesn't count as final.
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, at(6))
+            .await
+            .unwrap()
+    );
+    assert!(!row(db.clone()).await.checkouts_final);
+    // One taken after does.
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert!(row(db.clone()).await.checkouts_final);
+
+    assert_eq!(
+        db::claim_checkouts_nudge(&db, s, "a").await.unwrap(),
+        Some(None)
+    );
+    assert_eq!(db::claim_checkouts_nudge(&db, s, "a").await.unwrap(), None);
+    assert_eq!(
+        db::claim_checkouts_nudge(&db, s, "b").await.unwrap(),
+        Some(Some("a".to_owned()))
+    );
+    // A nudge that wasn't sent is taken back, so the same state can be raised again.
+    db::unclaim_checkouts_nudge(&db, s, "b", Some("a"))
+        .await
+        .unwrap();
+    assert_eq!(
+        db::claim_checkouts_nudge(&db, s, "b").await.unwrap(),
+        Some(Some("a".to_owned()))
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(db: PgPool) {
     use crate::definitions::{self, Added};
     use crate::sources::{Fake, Sources};

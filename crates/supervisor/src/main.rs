@@ -1,6 +1,7 @@
 //! The session pod's entrypoint (ADR 17): connects outward to the runtime, prepares the pod and bridges the
 //! agent's ACP stdio over the link.
 
+mod checkouts;
 mod endpoints;
 mod guard;
 mod proxy;
@@ -355,6 +356,15 @@ async fn run(
     // Results of commands the runtime asked to run, sent back on this link.
     let (results_tx, mut results) =
         tokio::sync::mpsc::unbounded_channel::<(u64, Result<String, String>)>();
+    // Checkout reports, made off the loop since git may take a while; with whether the runtime asked for them.
+    let (checkouts_tx, mut checkouts) = tokio::sync::mpsc::unbounded_channel::<FromSupervisor>();
+    let (checkout_env, workdir) = (a.env.clone(), args.workdir.clone());
+    let report_checkouts = |requested: bool| {
+        let (env, workdir, tx) = (checkout_env.clone(), workdir.clone(), checkouts_tx.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(checkouts::message(&env, &workdir, requested, false).await);
+        });
+    };
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(deadline);
     let event = loop {
@@ -415,6 +425,7 @@ async fn run(
                             });
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
+                        Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
@@ -422,6 +433,11 @@ async fn run(
                     Some(Ok(_)) => {}
                 }
             },
+            Some(report) = checkouts.recv() => {
+                if send(&mut sink, &report).await.is_err() {
+                    break Event::LinkEnded;
+                }
+            }
             Some((id, result)) = results.recv() => {
                 let (output, error) = match result {
                     Ok(output) => (Some(output), None),
@@ -450,6 +466,7 @@ async fn run(
                 }
             }
             _ = disk.tick() => {
+                report_checkouts(false);
                 if let Some((used, size)) = disk_use(&args.workdir).await
                     && send(&mut sink, &FromSupervisor::Disk { used, size }).await.is_err()
                 {
@@ -509,6 +526,9 @@ async fn run(
             if let Some((used, size)) = disk_use(&args.workdir).await {
                 let _ = send(&mut sink, &FromSupervisor::Disk { used, size }).await;
             }
+            // And of the checkouts, which the runtime keeps to decide whether the session can be archived (ADR 25).
+            let report = checkouts::message(&a.env, &args.workdir, false, true).await;
+            let _ = send(&mut sink, &report).await;
             Ending::Terminate
         }
         // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.

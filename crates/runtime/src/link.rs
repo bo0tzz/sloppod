@@ -211,6 +211,11 @@ impl AgentConn {
                 .is_some_and(|started| started != servers)
     }
 
+    /// Asks the supervisor for the state of the session's checkouts now (ADR 25).
+    pub(crate) fn report_checkouts(&self) {
+        let _ = self.tx.send(ToSupervisor::ReportCheckouts);
+    }
+
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
     pub(crate) fn restart(&self) {
         let _ = self.tx.send(ToSupervisor::Restart);
@@ -667,6 +672,11 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         return;
     };
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
+    // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
+    // can't say (ADR 25). Here as well as on placing, for a pod the cluster replaced by itself.
+    if let Err(e) = db::unfinal_checkouts(&state.db, session_id).await {
+        tracing::warn!(session = %session_id, error = %e, "noting the session's workspace is in use again");
+    }
     let agent = Arc::new(AgentConn::new(tx.clone()));
     if restart {
         agent.allow_restart();
@@ -887,6 +897,25 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     .hub
                     .set_commands(session_id, &agent, running, lines)
                     .await;
+            }
+            FromSupervisor::Checkouts {
+                checkouts,
+                requested,
+                complete,
+                taken_at,
+                last,
+            } => {
+                let state = state.clone();
+                let report = crate::checkouts::Report {
+                    checkouts,
+                    requested,
+                    complete,
+                    taken_at,
+                    last,
+                };
+                tokio::spawn(async move {
+                    crate::checkouts::on_report(&state, session_id, report).await
+                });
             }
             FromSupervisor::Disk { used, size } => {
                 let report = keep_disk(&state.db, &state.hub, session_id, used, size).await;
