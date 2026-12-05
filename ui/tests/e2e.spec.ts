@@ -6505,6 +6505,9 @@ test('a run aimed at an item says what it works through, and goes until that is 
   const run = autopilot.getByTestId('autopilot-run');
   await expect(run.getByTestId('autopilot-target')).toHaveText('Ship');
   await expect(run).toContainText("until it's done");
+  // Stopped, so the account is free for the tests after.
+  await run.getByRole('button', { name: 'Stop and park them' }).click();
+  await expect(run).toHaveCount(0);
 });
 
 test('the usage meter suggests an autopilot run before the weekly reset, started in one click', async ({ page }) => {
