@@ -4262,3 +4262,98 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
     db::request_archive(&db, idle).await.unwrap();
     assert!(due(db.clone(), later).await.is_empty());
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(db: PgPool) {
+    use crate::definitions::{self, Added};
+    use crate::sources::{Fake, Sources};
+
+    let fake = Arc::new(Fake::default());
+    fake.set("fetch", Some("http://fetch.tools.svc:8080/mcp"), true, &[]);
+    fake.set("pages", Some("http://pages.tools.svc:8080/mcp"), true, &[]);
+    fake.set(
+        "search",
+        Some("https://search.example/mcp"),
+        true,
+        &["X-API-Key"],
+    );
+    let mut sources = Sources::default();
+    sources.register(fake.clone());
+    let adopt = |name: &'static str, reference: &'static str| {
+        let (db, sources) = (db.clone(), &sources);
+        async move {
+            definitions::adopt(&db, sources, "dev", name, reference)
+                .await
+                .unwrap()
+        }
+    };
+    let listed = || async { definitions::list(&db, "dev").await.unwrap() };
+
+    // Working out the grant writes nothing: a request refused for another reason leaves nothing behind.
+    let fetch = adopt("fetch", "fake/fetch").await.unwrap();
+    assert!(fetch.new);
+    assert_eq!(
+        fetch.definition.description,
+        "The fetch MCP server (MCPServer tools/fetch)"
+    );
+    assert!(listed().await.is_empty());
+
+    // Adding is all or none: a name taken meanwhile takes back the others.
+    let pages = adopt("pages", "fake/pages").await.unwrap();
+    definitions::create(
+        &db,
+        "dev",
+        &definitions::NewDefinition {
+            name: "pages".into(),
+            description: "Typed meanwhile".into(),
+            mcp_url: "https://pages.example/mcp".into(),
+            credential_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let refused = definitions::add_adopted(&db, "dev", &[fetch.clone(), pages])
+        .await
+        .unwrap();
+    assert!(refused.unwrap_err().contains("pages"));
+    assert_eq!(
+        listed()
+            .await
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["pages"]
+    );
+
+    // Once added, it follows its object, and later grants find it whatever name they ask for.
+    definitions::add_adopted(&db, "dev", std::slice::from_ref(&fetch))
+        .await
+        .unwrap()
+        .unwrap();
+    let again = adopt("other", "fake/fetch").await.unwrap();
+    assert!(!again.new);
+    assert_eq!(again.definition.id, fetch.definition.id);
+    assert_eq!(
+        again.definition.source.as_ref().unwrap().reference,
+        "fake/fetch"
+    );
+
+    // One that takes a credential is added in Settings first; one nobody offers can't be; nor a name taken or kept.
+    assert!(matches!(
+        adopt("search", "fake/search").await,
+        Err(Added::Invalid(_))
+    ));
+    assert!(matches!(
+        adopt("gone", "fake/gone").await,
+        Err(Added::NotOffered)
+    ));
+    fake.set("more", Some("http://more.tools.svc:8080/mcp"), true, &[]);
+    assert!(matches!(
+        adopt("pages", "fake/more").await,
+        Err(Added::Taken)
+    ));
+    assert!(matches!(
+        adopt("github", "fake/more").await,
+        Err(Added::Invalid(_))
+    ));
+}

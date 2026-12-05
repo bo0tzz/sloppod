@@ -4121,6 +4121,87 @@ test('lists sub-sessions under their parent', async ({ page }) => {
   await expect(list.getByTestId('session-row').filter({ hasText: 'Fix the docs' })).toHaveCount(1);
 });
 
+const sessionCard = (page: Page, id: string) =>
+  page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+
+test("a running session's card on the list page follows what it does, what waits on the user, and its turn ending", async ({ page, context }) => {
+  const id = await createSession(page, 'Follow me from the list page');
+  const list = await context.newPage();
+  await list.goto('/');
+  const card = sessionCard(list, id);
+  const doing = card.getByTestId('session-doing-text');
+
+  // The turn reads files on its way to asking to edit one, which waits on the user.
+  await expect(card.getByTestId('session-waiting')).toHaveText('Waiting on you: 1 permission request');
+  await expect(card.getByTestId('phase')).toHaveAttribute('data-phase', 'waiting');
+
+  // Its tool calls as they come, retitled as the agent fills them in, then its message, gathered from its chunks and
+  // shown as plain text.
+  const update = (data: object) => list.request.post(`/_mock/update?session=${id}`, { data });
+  await update({ sessionUpdate: 'tool_call', toolCallId: 'card-1', title: 'Run the tests', kind: 'execute', status: 'in_progress' });
+  await expect(card.getByTestId('session-doing')).toHaveAttribute('data-kind', 'tool');
+  await expect(doing).toHaveText('Run the tests');
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'card-1', title: 'cargo test -p sloppod-runtime' });
+  await expect(doing).toHaveText('cargo test -p sloppod-runtime');
+  // Another call's update doesn't take its place.
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'elsewhere', title: 'Something older' });
+  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '**Half** way ' } });
+  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'there.' } });
+  await expect(card.getByTestId('session-doing')).toHaveAttribute('data-kind', 'message');
+  await expect(doing).toHaveText('Half way there.');
+
+  // The turn ends: the card goes idle, with what the agent said last, and nothing waits on the user any more.
+  await finishTurn(page);
+  await expect(card.getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
+  await expect(doing).toContainText(FINAL);
+  await expect(card.getByTestId('session-waiting')).toHaveCount(0);
+});
+
+test("a session's card says how many messages wait behind its turn, and the work item it's for", async ({ page }) => {
+  const name = await workGraph(page, ['Cards for sessions']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const item = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.find(
+    (i: { title: string }) => i.title === 'Cards for sessions',
+  );
+  const session = await (await page.request.post('/api/v1/sessions', { data: { prompt: 'Build the cards', work_item: item.id, grants: [] } })).json();
+  await page.goto('/');
+  const card = sessionCard(page, session.id);
+  await expect(card.getByTestId('session-work-item')).toHaveText('Cards for sessions');
+
+  // Its turn asks permission, and a message waits behind it.
+  await expect(card.getByTestId('session-waiting')).toHaveText('Waiting on you: 1 permission request');
+  await page.request.post(`/_mock/queue-image?session=${session.id}`);
+  await expect(card.getByTestId('session-queued')).toHaveText('1 queued');
+
+  // In the sidebar, rows stay short.
+  await page.goto(`/sessions/${session.id}`);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const row = page.getByRole('navigation', { name: 'Sessions' }).locator(`[data-testid="session-row"][href="/sessions/${session.id}"]`);
+  await expect(row).toBeVisible();
+  await expect(row.getByTestId('session-work-item')).toHaveCount(0);
+  await expect(row.getByTestId('session-doing')).toHaveCount(0);
+});
+
+test('the list page folds sub-sessions under their parent into a line saying how they stand', async ({ page }) => {
+  await createSession(page, 'Fan out the cards in sloppod');
+  await finishTurn(page);
+  const parent = page.url().split('/').pop()!;
+  await rejectProposal(page, parent);
+  const child = await (await page.request.post(`/_mock/spawn?parent=${parent}&task=Fix%20the%20card%20docs`)).json();
+
+  await page.goto('/');
+  const toggle = page.getByTestId('session-list').locator('li').filter({ has: page.locator(`[data-testid="session-row"][href="/sessions/${parent}"]`) }).getByTestId('sub-sessions-toggle');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(sessionCard(page, child.id)).toHaveCount(0);
+  await expect(toggle).toContainText(/^\s*1 sub-session\b/);
+  // A question from the child shows on the line.
+  await page.request.post(`/_mock/ask?session=${child.id}`);
+  await expect(toggle).toContainText('1 waiting on you');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${child.id}"]`)).toBeVisible();
+});
+
 test('deleting a session deletes its sub-sessions, also below one already deleted', async ({ page }) => {
   await createSession(page, 'Root of a tree in sloppod');
   const a = page.url().split('/').pop();
@@ -4902,6 +4983,60 @@ test('an offered server that takes a header from a Secret is added with a token 
   await tokens.getByRole('button', { name: 'Delete kubesearch key' }).click();
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(tokens.getByTestId('credential')).toHaveCount(0);
+});
+
+/** Deletes the user's capabilities, e.g. those granting an offered server added. */
+async function deleteCapabilities(page: Page) {
+  const listed: { id: string }[] = await (await page.request.get('/api/v1/capabilities')).json();
+  for (const definition of listed) await page.request.delete(`/api/v1/capabilities/${definition.id}`);
+}
+
+test("an offered server that needs no credential is granted straight away, and added as the user's then", async ({ page }) => {
+  try {
+    await createSession(page, 'Look at the traces');
+    await page.getByRole('button', { name: 'Session actions' }).click();
+    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    const grants = page.getByTestId('grants');
+    await grants.getByTestId('add-grant').getByRole('combobox', { name: 'Grant' }).click();
+    // One that takes a header from a Secret, or isn't available, has to be added in Settings first.
+    await expect(page.getByRole('option', { name: /kubesearch/ })).toHaveCount(0);
+    await expect(page.getByRole('option', { name: /notion/ })).toHaveCount(0);
+    // One named like a built-in is added under another name in Settings first.
+    await expect(page.getByRole('option', { name: 'github (offered)' })).toHaveCount(0);
+    await page.getByRole('option', { name: 'victoriatraces (offered)' }).click();
+    await grants.getByTestId('add-grant').getByRole('button', { name: 'Grant' }).click();
+    await expect(grants.getByTestId('grant-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
+
+    await page.goto('/settings');
+    const section = page.getByTestId('capabilities');
+    const listed = section.getByTestId('capability');
+    await expect(listed).toHaveCount(1);
+    await expect(listed.getByTestId('capability-source')).toContainText('Follows MCPServer observability/victoriatraces');
+    await expect(section.getByTestId('offered-server').filter({ hasText: 'victoriatraces' })).toContainText('Added as victoriatraces');
+  } finally {
+    await deleteCapabilities(page);
+  }
+});
+
+test("the card starts a session with an offered server, added as the user's", async ({ page }) => {
+  try {
+    await openNewSession(page);
+    const card = page.getByTestId('starting-card');
+    await expect(card.getByTestId('capability-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
+    await expect(card.getByTestId('capability-kubesearch')).toHaveCount(0);
+    await expect(card.getByTestId('capability-github')).toHaveCount(1);
+    await card.getByTestId('capability-victoriatraces').getByRole('checkbox').click();
+    await page.getByRole('textbox', { name: 'Prompt' }).fill('Look at the traces');
+    await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+    await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+    await page.getByRole('button', { name: 'Session actions' }).click();
+    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await expect(page.getByTestId('grants').getByTestId('grant-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
+    const listed: { name: string; source?: { reference: string } }[] = await (await page.request.get('/api/v1/capabilities')).json();
+    expect(listed.map((d) => [d.name, d.source?.reference])).toEqual([['victoriatraces', 'toolhive/MCPServer/observability/victoriatraces']]);
+  } finally {
+    await deleteCapabilities(page);
+  }
 });
 
 test('reviews and approves updates to existing issues', async ({ page }) => {

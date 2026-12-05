@@ -4,7 +4,8 @@
   /** One of the user's GitHub tokens, with the repositories it reaches (`more`: it reaches others it doesn't list) and
    * which of them it can push to (`writable`, absent on a credential added before the runtime kept it). */
   export type TokenChoice = { id: string; label: string; repositories: string[]; writable?: string[]; more: boolean };
-  export type OwnCapability = { name: string; description: string };
+  /** One of the user's capabilities, or a server the cluster offers (`offered`, its reference), added as theirs once granted. */
+  export type OwnCapability = { name: string; description: string; offered?: string };
   export type GraphChoice = { id: string; name: string };
 </script>
 

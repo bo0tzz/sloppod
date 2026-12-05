@@ -70,8 +70,8 @@ pub fn describe(grant: &Grant) -> String {
         capability::GITHUB => "GitHub's API and git: reads of public repositories and the ones granted below, pushes to \
                      granted session branches. Other writes go through proposals."
             .into(),
-        capability::PACKAGES => "Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise and \
-                       others)."
+        capability::PACKAGES => "Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, \
+                       public container and chart registries and others)."
             .into(),
         capability::CODEX => "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.".into(),
         capability::ENDPOINT => "The inference API of the owner's model endpoint this grant names, which the session's model is on, through the runtime with its key; it follows the model.".into(),

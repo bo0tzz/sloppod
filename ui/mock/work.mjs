@@ -608,3 +608,11 @@ export function wrapUp(id, { session, note, repo = 'bo0tzz/sloppod', branch = nu
 
 /** Whether a run is going on an account (ADR 32). */
 export const autopilotGoing = (account) => autopilotRuns.some((r) => r.account === account && !r.stopped_at && Date.parse(r.ends_at) > Date.now());
+
+/** The item a session is for, as the runtime names it on the session: one an open link of it completes, still open or active. */
+export function sessionWorkItem(session) {
+  const link = [...links.values()].find(
+    (l) => l.kind === 'session' && l.target === session && l.role === 'completes' && l.status === 'open' && ['open', 'active'].includes(items.get(l.item_id)?.state),
+  );
+  return link ? { id: link.item_id, title: items.get(link.item_id).title } : undefined;
+}

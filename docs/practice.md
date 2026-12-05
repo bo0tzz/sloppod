@@ -34,6 +34,7 @@ A session takes one batch of work and ends when it's done; the next batch starts
 - **Make GitHub actions links,** e.g. the pull request to merge.
 - **Don't treat your own recommendation as the user's decision.** If they haven't answered, it's still open.
 - **Keep updates short:** what changed, what's waiting on them, and nothing they already know.
+- **Show new UI:** a change to what the UI looks like comes with screenshots in the chat, without being asked: a scratch Playwright spec against the mock runtime that sets the scene through `/_mock/*` and saves them, then read the image files so they show. Light and dark, and a phone width where the layout changes.
 
 ## Running sub-sessions
 

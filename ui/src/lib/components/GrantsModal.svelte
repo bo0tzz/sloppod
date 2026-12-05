@@ -7,6 +7,7 @@
   import { onMount } from 'svelte';
   import { api, type Credential, type Grant, type GrantChange, type Session, type WorkGraph, type WorkLevel } from '#lib/api.ts';
   import { absoluteTime, clockTime } from '#lib/format.ts';
+  import { grantableOffers, type GrantableOffer } from '#lib/offered.ts';
 
   /** A session's grants, each changeable on its line, and new ones; a repository is added through `onAddRepo`. */
   let {
@@ -20,14 +21,19 @@
   const builtIn = ['model', 'github', 'packages', 'docs', 'codex', 'work', 'subsessions', 'history'];
   /** The user's own capabilities, offered by name after the built-ins; without them, only the built-ins. */
   let own = $state<string[]>([]);
+  /** Servers the cluster offers that need no credential and aren't the user's yet: granting one adds it as theirs. */
+  let offers = $state<GrantableOffer[]>([]);
   /** The user's work graphs (ADR 30), for a `work` grant: one per graph. */
   let graphs = $state<WorkGraph[]>([]);
   /** The user's credentials, for the accounts a model grant names (ADR 29). */
   let credentials = $state<Credential[]>([]);
   let credentialsLoaded = $state(false);
   onMount(() => {
-    api.listCapabilities().then(
-      (definitions) => (own = definitions.map((definition) => definition.name)),
+    Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
+      ([definitions, offered]) => {
+        own = definitions.map((definition) => definition.name);
+        offers = grantableOffers(offered, definitions);
+      },
       () => {},
     );
     api.listWorkGraphs().then(
@@ -68,6 +74,11 @@
       capability === 'work' ? ungranted.length > 0 : !session.grants.some((grant) => grant.capability === capability),
     ),
   );
+  /** What the picker offers: the capabilities by name, then the offered servers, by a value no capability's name has. */
+  const options = $derived([
+    ...missing.map((name) => ({ value: name, label: name })),
+    ...offers.map((offer) => ({ value: `offered:${offer.reference}`, label: `${offer.name} (offered)` })),
+  ]);
   let capability = $state<string>();
   let lasts = $state('never');
   let busy = $state(false);
@@ -129,8 +140,14 @@
   async function add() {
     const chosen = capability;
     if (!chosen || (chosen === 'work' && !graph)) return;
-    const params = chosen === 'work' && graph ? { graph, level } : undefined;
-    if (await act(() => api.grantSession(session.id, chosen, expiry(lasts) ?? undefined, params))) {
+    const offer = offers.find((o) => `offered:${o.reference}` === chosen);
+    const name = offer?.name ?? chosen;
+    const params = chosen === 'work' && graph ? { graph, level } : offer ? { offered: offer.reference } : undefined;
+    if (await act(() => api.grantSession(session.id, name, expiry(lasts) ?? undefined, params))) {
+      if (offer) {
+        offers = offers.filter((o) => o !== offer);
+        own = [...own, name];
+      }
       capability = undefined;
       graph = undefined;
     }
@@ -228,7 +245,7 @@
           </li>
         {/each}
       </ul>
-      {#if changeable && (missing.length > 0 || onAddRepo)}
+      {#if changeable && (options.length > 0 || onAddRepo)}
         <div class="flex flex-col gap-2 rounded-lg bg-light-50 p-3" data-testid="add-grant">
           <div class="flex items-center gap-2">
             <Text size="small" class="grow font-semibold">Add a grant</Text>
@@ -236,11 +253,11 @@
               <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiSourceRepository} onclick={onAddRepo}>Add a repository…</Button>
             {/if}
           </div>
-          {#if missing.length > 0}
+          {#if options.length > 0}
             <div class="flex flex-wrap items-end gap-2">
               <div class="min-w-40 grow">
                 <Field label="Grant">
-                  <Select size="small" options={missing.map((name) => ({ value: name, label: name }))} bind:value={capability} placeholder="Capability" />
+                  <Select size="small" {options} bind:value={capability} placeholder="Capability" />
                 </Field>
               </div>
               {#if capability === 'work'}

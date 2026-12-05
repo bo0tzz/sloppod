@@ -79,6 +79,28 @@ pub fn invalid_naming(name: &str, description: &str) -> Option<String> {
     invalid_description(description)
 }
 
+/// An object's name as a definition's: lowercase letters, digits and dashes, starting with a letter, up to 32. None
+/// when that leaves nothing, or a name no definition can take.
+pub fn suggested_name(name: &str) -> Option<String> {
+    let mut suggested = String::new();
+    for c in name.to_ascii_lowercase().chars() {
+        match c {
+            'a'..='z' | '0'..='9' | '-' => suggested.push(c),
+            _ if !suggested.ends_with('-') => suggested.push('-'),
+            _ => {}
+        }
+    }
+    let suggested: String = suggested
+        .trim_start_matches(|c: char| !c.is_ascii_lowercase())
+        .chars()
+        .take(32)
+        .collect();
+    let suggested = suggested.trim_end_matches('-').to_owned();
+    invalid_naming(&suggested, "-")
+        .is_none()
+        .then_some(suggested)
+}
+
 fn invalid_description(description: &str) -> Option<String> {
     description
         .trim()
@@ -124,12 +146,13 @@ pub async fn create(
     owner: &str,
     new: &NewDefinition,
 ) -> sqlx::Result<Option<Definition>> {
-    insert(db, owner, new, None).await
+    insert(db, owner, Uuid::now_v7(), new, None).await
 }
 
 async fn insert(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     owner: &str,
+    id: Uuid,
     new: &NewDefinition,
     source: Option<DefinitionSource>,
 ) -> sqlx::Result<Option<Definition>> {
@@ -137,7 +160,7 @@ async fn insert(
         "insert into capability_definitions (id, owner, name, description, mcp_url, credential_id, source) \
          values ($1, $2, $3, $4, $5, $6, $7) on conflict (owner, name) do nothing returning {COLUMNS}"
     )))
-    .bind(Uuid::now_v7())
+    .bind(id)
     .bind(owner)
     .bind(&new.name)
     .bind(new.description.trim())
@@ -199,10 +222,108 @@ pub async fn add_offered(
         kind: offered.kind,
         object: offered.object,
     };
-    Ok(match insert(db, owner, &new, Some(source)).await? {
-        Some(definition) => Added::Done(definition),
-        None => Added::Taken,
-    })
+    Ok(
+        match insert(db, owner, Uuid::now_v7(), &new, Some(source)).await? {
+            Some(definition) => Added::Done(definition),
+            None => Added::Taken,
+        },
+    )
+}
+
+/// A server granted straight from the offer, as the owner's definition following it (ADR 2, 2026-12-05).
+#[derive(Debug, Clone)]
+pub struct Adoption {
+    pub definition: Definition,
+    /// It's to be added (with [`add_adopted`]) once the rest of the request is found good; else the owner has it.
+    pub new: bool,
+}
+
+/// The owner's definition following an offered server, for granting it straight from the offer: the one they have,
+/// or else one to add under `name`, described by its object, for a server that needs no credential. Nothing is
+/// written, so a request refused for another reason leaves nothing behind. Refused as `add_offered` would say.
+pub async fn adopt(
+    db: &PgPool,
+    sources: &Sources,
+    owner: &str,
+    name: &str,
+    reference: &str,
+) -> sqlx::Result<Result<Adoption, Added>> {
+    if let Some(definition) = list(db, owner)
+        .await?
+        .into_iter()
+        .find(|d| d.source.as_ref().is_some_and(|s| s.reference == reference))
+    {
+        return Ok(Ok(Adoption {
+            definition,
+            new: false,
+        }));
+    }
+    let Some(offered) = sources.find(reference).await else {
+        return Ok(Err(Added::NotOffered));
+    };
+    if !offered.headers.is_empty() {
+        return Ok(Err(Added::Invalid(format!(
+            "{} takes {}: add it in Settings with a token credential for it first",
+            offered.name,
+            offered.headers.join(", ")
+        ))));
+    }
+    let description = format!(
+        "The {} MCP server ({} {})",
+        offered.name, offered.kind, offered.object
+    );
+    if let Some(why) = invalid_naming(name, &description) {
+        return Ok(Err(Added::Invalid(why)));
+    }
+    if named(db, owner, name).await?.is_some() {
+        return Ok(Err(Added::Taken));
+    }
+    Ok(Ok(Adoption {
+        definition: Definition {
+            id: Uuid::now_v7(),
+            name: name.to_owned(),
+            description,
+            mcp_url: offered.url,
+            credential_id: None,
+            created_at: Utc::now(),
+            source: Some(Jsonb(DefinitionSource {
+                reference: offered.reference,
+                kind: offered.kind,
+                object: offered.object,
+            })),
+            available: None,
+        },
+        new: true,
+    }))
+}
+
+/// Adds the new ones of `adoptions`, all or none: none if a name was taken meanwhile, saying which.
+pub async fn add_adopted(
+    db: &PgPool,
+    owner: &str,
+    adoptions: &[Adoption],
+) -> sqlx::Result<Result<(), String>> {
+    let mut tx = db.begin().await?;
+    for Adoption { definition, .. } in adoptions.iter().filter(|a| a.new) {
+        let new = NewDefinition {
+            name: definition.name.clone(),
+            description: definition.description.clone(),
+            mcp_url: definition.mcp_url.clone(),
+            credential_id: None,
+        };
+        let source = definition.source.as_ref().map(|s| s.0.clone());
+        if insert(&mut *tx, owner, definition.id, &new, source)
+            .await?
+            .is_none()
+        {
+            return Ok(Err(format!(
+                "you have a capability called {} already",
+                definition.name
+            )));
+        }
+    }
+    tx.commit().await?;
+    Ok(Ok(()))
 }
 
 /// What became of a change to a definition.
@@ -643,6 +764,22 @@ mod tests {
             description: "Production logs".into(),
             mcp_url: url.into(),
             credential_id: None,
+        }
+    }
+
+    #[test]
+    fn an_object_s_name_is_suggested_as_a_definition_s_unless_sloppod_keeps_it() {
+        assert_eq!(
+            suggested_name("victoriametrics").as_deref(),
+            Some("victoriametrics")
+        );
+        assert_eq!(
+            suggested_name("2 Fetch_Tool!").as_deref(),
+            Some("fetch-tool")
+        );
+        assert_eq!(suggested_name(&"a".repeat(40)).map(|n| n.len()), Some(32));
+        for kept in ["github", "work", "docs", "sloppod", "memini", "123"] {
+            assert_eq!(suggested_name(kept), None, "{kept}");
         }
     }
 

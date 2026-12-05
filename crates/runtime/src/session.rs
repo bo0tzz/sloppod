@@ -9,7 +9,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{EgressSpec, Enforcer};
-use sloppod_protocol::api::{Phase, Proposal};
+use sloppod_protocol::api::{DoingKind, Phase, Proposal};
 use sloppod_protocol::link::{COMMANDS_EVERY, RunningAgent};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use uuid::Uuid;
@@ -59,6 +59,11 @@ pub(crate) struct Queued {
 /// so a queue of nothing but those is not a reason to start a turn or to wake a session.
 pub(crate) fn asks_for_agent(queue: &[Queued]) -> bool {
     queue.iter().any(|q| !q.ride_along)
+}
+
+/// How many messages wait behind the running turn, as `_sloppod/queue` lists them.
+fn waiting_behind(queue: &[Queued]) -> usize {
+    queue.iter().filter(|q| q.id.is_some()).count()
 }
 
 /// Whether the message `id` waits in the queue, or is held on its way to the agent.
@@ -377,6 +382,12 @@ pub struct Live {
     /// How many questions and permission requests are open, as `state.permissions` last said; kept apart for the
     /// same reason as `commands` (#368).
     asks: StdMutex<(usize, usize)>,
+    /// What the agent did last (`Session::doing`), kept apart for the same reason.
+    doing: StdMutex<Option<Doing>>,
+    /// How many messages wait behind the running turn, as the queue last told its UIs.
+    queued: StdMutex<usize>,
+    /// A push of the session to its owner's UIs is due, gathering the changes to what it's doing until then.
+    push_due: std::sync::atomic::AtomicBool,
 }
 
 /// A session's workspace-volume reports (#479): one at a time, in the order they came in. Two a session's supervisor
@@ -394,6 +405,107 @@ struct Reports {
 pub struct RunningCommands {
     pub running: usize,
     pub lines: Vec<String>,
+}
+
+/// What the agent did last, for `Session::doing`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Doing {
+    kind: DoingKind,
+    text: String,
+    at: DateTime<Utc>,
+    /// The tool call's id, whose later updates may retitle it.
+    tool: Option<String>,
+    /// The message's id, when the agent gives one: a chunk with another id starts another message.
+    message: Option<String>,
+    /// The message is over, as the transcript separates messages: the agent thought or the user wrote since, so the
+    /// agent's next chunk starts another.
+    ended: bool,
+}
+
+/// How much of the agent's message `Session::doing` keeps, in characters.
+const DOING_MESSAGE_CHARS: usize = 200;
+
+/// How long changes to what a session is doing gather before its owner's UIs are told, so a stream of message chunks
+/// and tool calls is one push a second at most.
+const DOING_PUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Doing {
+    /// What the agent is doing after `update`, from what it was doing; `None` when the update changes nothing.
+    fn after(was: Option<&Doing>, update: &Value, now: DateTime<Utc>) -> Option<Doing> {
+        let title = update["title"].as_str().map(str::trim).unwrap_or_default();
+        match update["sessionUpdate"].as_str()? {
+            "tool_call" if !title.is_empty() => Some(Doing {
+                kind: DoingKind::Tool,
+                text: title.to_owned(),
+                at: now,
+                tool: update["toolCallId"].as_str().map(str::to_owned),
+                message: None,
+                ended: false,
+            }),
+            "tool_call_update"
+                if !title.is_empty()
+                    && was.is_some_and(|was| {
+                        was.tool.is_some()
+                            && was.tool.as_deref() == update["toolCallId"].as_str()
+                            && was.text != title
+                    }) =>
+            {
+                Some(Doing {
+                    text: title.to_owned(),
+                    at: now,
+                    ..was?.clone()
+                })
+            }
+            "agent_message_chunk" => {
+                let chunk = update["content"]["text"].as_str().unwrap_or_default();
+                let message = update["messageId"].as_str().map(str::to_owned);
+                match was {
+                    Some(was)
+                        if was.kind == DoingKind::Message
+                            && !was.ended
+                            && was.message == message =>
+                    {
+                        if was.text.chars().count() >= DOING_MESSAGE_CHARS || chunk.is_empty() {
+                            return None;
+                        }
+                        let text: String = was
+                            .text
+                            .chars()
+                            .chain(chunk.chars())
+                            .take(DOING_MESSAGE_CHARS)
+                            .collect();
+                        Some(Doing {
+                            text,
+                            at: now,
+                            ..was.clone()
+                        })
+                    }
+                    _ if chunk.trim().is_empty() => None,
+                    _ => Some(Doing {
+                        kind: DoingKind::Message,
+                        text: chunk
+                            .trim_start()
+                            .chars()
+                            .take(DOING_MESSAGE_CHARS)
+                            .collect(),
+                        at: now,
+                        tool: None,
+                        message,
+                        ended: false,
+                    }),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn to_api(&self) -> sloppod_protocol::api::Doing {
+        sloppod_protocol::api::Doing {
+            kind: self.kind,
+            text: self.text.trim_end().to_owned(),
+            at: event_time(self.at),
+        }
+    }
 }
 
 /// What `run_queued` does with its batch.
@@ -705,6 +817,9 @@ impl Hub {
                     heard_at: StdMutex::default(),
                     commands: StdMutex::default(),
                     asks: StdMutex::default(),
+                    doing: StdMutex::default(),
+                    queued: StdMutex::default(),
+                    push_due: Default::default(),
                 })
             })
             .clone()
@@ -853,9 +968,43 @@ impl Hub {
         )
     }
 
+    /// Keeps what the agent is doing after `update` (`Session::doing`), and has the owner's UIs told when it changed.
+    fn note_doing(&self, id: Uuid, update: &Value) {
+        let live = self.live(id);
+        {
+            let mut doing = live.doing.lock().expect("hub lock");
+            if matches!(
+                update["sessionUpdate"].as_str(),
+                Some("user_message_chunk" | "agent_thought_chunk")
+            ) {
+                if let Some(doing) = doing.as_mut() {
+                    doing.ended = true;
+                }
+                return;
+            }
+            match Doing::after(doing.as_ref(), update, self.now()) {
+                Some(now) => *doing = Some(now),
+                None => return,
+            }
+        }
+        if !live
+            .push_due
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let touched = self.touched.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(DOING_PUSH_EVERY).await;
+                live.push_due
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = touched.send(live.id);
+            });
+        }
+    }
+
     /// Appends an update to the event log and sends it to every UI.
     pub async fn record(&self, id: Uuid, update: Value) {
         self.heard_at(id).await;
+        self.note_doing(id, &update);
         match self.store.append_event(id, &update).await {
             Ok((seq, at)) => self.broadcast(
                 id,
@@ -967,7 +1116,27 @@ impl Hub {
                 session.commands = Some(commands.running);
                 session.command_lines = commands.lines;
             }
+            session.doing = live
+                .doing
+                .lock()
+                .expect("hub lock")
+                .as_ref()
+                .map(Doing::to_api);
+            // The queue is taken in many places, not all of which tell the UIs; read it here when it's free, and
+            // otherwise go by what was last read.
+            if let Ok(state) = live.state.try_lock() {
+                *live.queued.lock().expect("hub lock") = waiting_behind(&state.queue);
+            }
+            session.queued = *live.queued.lock().expect("hub lock");
         }
+        session.work_item = self
+            .store
+            .work_item(row.id, &row.owner)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(session = %row.id, error = %e, "reading the session's work item");
+                None
+            });
         session
     }
 
@@ -1577,12 +1746,19 @@ impl Hub {
     }
 
     async fn broadcast_queue(&self, id: Uuid) {
-        let message = {
+        let (message, changed) = {
             let live = self.live(id);
             let state = live.state.lock().await;
-            Self::queue_notification(id, &state.queue)
+            let message = Self::queue_notification(id, &state.queue);
+            let queued = waiting_behind(&state.queue);
+            let changed =
+                std::mem::replace(&mut *live.queued.lock().expect("hub lock"), queued) != queued;
+            (message, changed)
         };
         self.broadcast(id, UiEvent::Notification { seq: None, message });
+        if changed {
+            let _ = self.touched.send(id);
+        }
     }
 
     pub async fn set_loading(&self, id: Uuid, loading: bool) {

@@ -957,7 +957,11 @@ async fn launch(
         new.level,
     );
     let id = Uuid::new_v4();
-    let (mut grants, repo) = crate::starting::from_grants(state, owner, &wanted, id)
+    let crate::starting::Starting {
+        mut grants,
+        repo,
+        adoptions,
+    } = crate::starting::from_grants(state, owner, &wanted, id)
         .await?
         .map_err(anyhow::Error::msg)?;
     let inference = adapter.inference_capability();
@@ -972,6 +976,9 @@ async fn launch(
             json!({"credentials": [run.account.to_string()]}),
         ));
     }
+    crate::definitions::add_adopted(&state.db, owner, &adoptions)
+        .await?
+        .map_err(anyhow::Error::msg)?;
     lifecycle::start_session(
         state,
         id,

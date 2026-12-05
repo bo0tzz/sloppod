@@ -8,6 +8,12 @@ objects.githubusercontent.com,release-assets.githubusercontent.com,raw.githubuse
 registry.npmjs.org,nodejs.org,pypi.org,files.pythonhosted.org,mise.jdx.dev,mise-versions.jdx.dev,\
 dl.k8s.io,get.helm.sh,proxy.golang.org,sum.golang.org,storage.googleapis.com,dl.google.com,go.dev,golang.org,\
 ghcr.io,pkg-containers.githubusercontent.com,\
+registry.k8s.io,*-docker.pkg.dev,gcr.io,mirror.gcr.io,\
+quay.io,cdn*.quay.io,quayio-production-s3.s3.amazonaws.com,\
+docker.io,index.docker.io,registry-1.docker.io,auth.docker.io,production.cloudflare.docker.com,\
+docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com,docker-images-prod.s3.dualstack.us-east-1.amazonaws.com,\
+public.ecr.aws,d2glxqk2uabbnd.cloudfront.net,d5l0dvt14r5h8.cloudfront.net,\
+factory.talos.dev,artifacthub.io,\
 results-receiver.actions.githubusercontent.com,pipelines.actions.githubusercontent.com,productionresultssa*.blob.core.windows.net,\
 cdn.playwright.dev,playwright.download.prss.microsoft.com,tuf-repo-cdn.sigstore.dev";
 
