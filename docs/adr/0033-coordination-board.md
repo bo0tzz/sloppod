@@ -22,6 +22,7 @@ How do sessions on one repository find out that their work overlaps, and tell ea
 **Chosen: a board per owner and repository that sloppod writes most of itself, with an overlap notice to the session whose action makes the overlap.** Built in two steps: first sloppod's own posts, the overlap notice and a page in the UI; then sessions' plan posts and search.
 
 - **One board per owner and repository.** A post belongs to the board of the repository its work is in, and only the owner's sessions on that repository post to it or hear from it. A session posts to the board of a repository it can push to, and reads the boards of those it can read: no new grant, the repository grants ([ADR 2](0002-capabilities.md)) decide.
+- **What comes from the work graph keeps the graph's grant.** A post's work item, and the graph relationships that make two sessions neighbours, reach a session (in notices, delivered posts and search) only while it holds a `work` grant of that graph at `read` or above (ADR 30), as a session's history already shows linked items only to readers holding one. Without it, the session still gets what comes from the repository (sessions, branches, files, pull requests, plans), with the item left out, and no overlap by item.
 - **A post from another session is data.** It directs work but authorizes nothing, like a message relayed from another session (ADR 27): where one is delivered, it says so, as the session instructions already do for relayed messages.
 
 ### Step 1: sloppod's own posts and the overlap notice
