@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
   import { onMount, untrack } from 'svelte';
-  import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
+  import { api, type Autopilot, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
+  import { draining, paceLine } from '#lib/autopilot.ts';
   import { clockTime } from '#lib/format.ts';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
@@ -132,15 +133,6 @@
     return `${clockTime(at)} (${windows}${after})`;
   }
 
-  /** How a run going paces itself, in a line. */
-  function paceLine(pace: AutopilotPace): string {
-    const rate = pace.rate === null ? 'no rate measured yet' : `${(pace.rate * 100).toFixed(1)}% of the window an hour per session`;
-    const room = pace.target === null ? '' : `, room for ${pace.target}`;
-    const last = pace.last_window ? ', in its last window' : '';
-    const waiting = pace.waiting ? `. Starting nothing now: ${pace.waiting}.` : '.';
-    return `Pacing: ${rate}${room}${last}${waiting}`;
-  }
-
   async function act(what: string, change: () => Promise<unknown>) {
     busy = true;
     try {
@@ -187,8 +179,6 @@
     if (run.released) return 'stopped, its sessions let go';
     return run.stop_requested_at ? 'stopped, its sessions wrapped up and parked' : 'stopped, its sessions parked';
   }
-  /** Whether it starts nothing more and has told its sessions to wrap up: 20 minutes before its end, or stopped so. */
-  const draining = (run: AutopilotRun) => !!run.stop_requested_at || new Date(run.ends_at).getTime() - Date.now() <= 20 * 60_000;
 </script>
 
 {#snippet sessions(run: AutopilotRun)}

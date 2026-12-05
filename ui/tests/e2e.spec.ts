@@ -6488,7 +6488,7 @@ test("an item's repository goes with it when another item is picked instead", as
 });
 
 test('a work graph hands an account to autopilot until a time, and stops it', async ({ page }) => {
-  await workGraph(page, ['Overnight']);
+  const name = await workGraph(page, ['Overnight']);
   await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
   const start = autopilot.getByTestId('autopilot-start');
@@ -6517,6 +6517,17 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   await expect(run).toContainText('Running on Personal');
   await expect(run.getByTestId('autopilot-pace')).toContainText('no rate measured yet');
   await expect(run).toContainText('No sessions.');
+
+  // The home page has the run in brief, how it paces itself and not what it runs, a click from the graph's autopilot.
+  const graphUrl = page.url();
+  await page.goto('/');
+  const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
+  await expect(overview).toContainText('On Personal until');
+  await expect(overview).toContainText('with 0 sessions');
+  await expect(overview.getByTestId('autopilot-overview-pace')).toContainText('no rate measured yet');
+  await overview.click();
+  await expect(page).toHaveURL(/view=autopilot/);
+  await page.goto(graphUrl);
 
   await run.getByRole('button', { name: 'Stop and park them' }).click();
   await expect(run).toHaveCount(0);

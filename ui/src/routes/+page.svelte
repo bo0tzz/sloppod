@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { api } from '#lib/api.ts';
   import AppIcon from '#lib/components/AppIcon.svelte';
+  import AutopilotOverview from '#lib/components/AutopilotOverview.svelte';
   import QuotaMeters from '#lib/components/QuotaMeters.svelte';
   import SessionList from '#lib/components/SessionList.svelte';
   import WorkFrontier from '#lib/components/WorkFrontier.svelte';
@@ -49,6 +50,8 @@
 
   <!-- The sidebar, where they are elsewhere, isn't on this page, and on a phone it isn't anywhere. -->
   <QuotaMeters framed />
+
+  <AutopilotOverview />
 
   <WorkFrontier />
 
