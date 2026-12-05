@@ -186,6 +186,7 @@ mod tests {
             "submit_review",
             "spawn_session",
             "highlight",
+            "copy_to_clipboard",
             "name_session",
             "add_tag",
             "remove_tag",

@@ -3334,6 +3334,39 @@ test('a highlight shows as a card in the chat and in the for-you list, and is st
   await expect(phase(page)).toHaveText('Waiting on you');
 });
 
+test('text the agent gives to copy shows as a card whose Copy button puts it on the clipboard', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const lines = Array.from({ length: 10 }, (_, i) => `echo ${i + 1}`);
+  const id = await createSession(page, `Copy: Commands to run | ${lines.join('\\n')}`);
+  const card = page.getByTestId('clipboard-card');
+  await expect(card.getByTestId('clipboard-label')).toHaveText('Commands to run');
+  // Its first lines show; the rest unfold.
+  await expect(card.getByTestId('clipboard-text')).toContainText('echo 8');
+  await expect(card.getByTestId('clipboard-text')).not.toContainText('echo 9');
+  await card.getByRole('button', { name: 'Show all 10 lines' }).click();
+  await expect(card.getByTestId('clipboard-text')).toContainText('echo 10');
+  // The tool call is the card, not another row beside it, and nothing waits on the user.
+  await expect(page.getByTestId('tool-call').filter({ hasText: 'copy_to_clipboard' })).toHaveCount(0);
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  await expect(phase(page)).not.toHaveText('Waiting on you');
+
+  await card.getByRole('button', { name: 'Copy' }).click();
+  await expect(card.getByRole('status')).toHaveText('Copied to your clipboard');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(lines.join('\n'));
+
+  // It stays in the chat, to copy again later.
+  await page.reload();
+  await expect(page).toHaveURL(new RegExp(id));
+  await expect(page.getByTestId('clipboard-card').getByRole('button', { name: 'Copy' })).toBeVisible();
+
+  // A denied clipboard says so.
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
+  });
+  await page.getByTestId('clipboard-card').getByRole('button', { name: 'Copy' }).click();
+  await expect(page.getByTestId('clipboard-card').getByRole('status')).toHaveText("Couldn't copy: the browser refused");
+});
+
 test('several highlights are open at once, each until it is marked seen, and marking one starts no turn', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   const prompt = 'Highlight: Merge pull request 12 by hand | Re-run the nightly job';

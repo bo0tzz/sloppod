@@ -841,6 +841,21 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // The agent gives the user text to copy (#53): `Copy: <label> | <text>`, `\n` in the text standing for a line break.
+  if (/^copy:/i.test(prompt)) {
+    const [label, text] = prompt.replace(/^copy:\s*/i, '').split('|').map((t) => t.trim().replaceAll('\\n', '\n'));
+    await step(1);
+    const id = randomUUID();
+    tool({ toolCallId: id, title: 'mcp__sloppod__copy_to_clipboard', kind: 'other', status: 'pending', rawInput: { text, label } });
+    await step(1);
+    update(id, {
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Shown to the user as a card with a Copy button; it stays in the chat. Nothing waits on it.' } }],
+    });
+    await say("That's the command to run.");
+    return;
+  }
+
   // The agent highlights something for the user, one call for each of the texts after `Highlight:`, split by |.
   // With `Highlight (codex):` the calls are reported as codex-acp does: its own title, the input wrapped with the server and
   // tool, and the result as `rawOutput` rather than content.

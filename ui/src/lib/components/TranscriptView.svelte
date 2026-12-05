@@ -1,8 +1,10 @@
 <script lang="ts">
   import type { MessageItem, ToolItem, TranscriptItem } from '#lib/acp/transcript.svelte.ts';
   import type { Highlight } from '#lib/api.ts';
+  import { clipboardText } from '#lib/clipboard.ts';
   import { matchHighlights } from '#lib/highlights.ts';
   import { toolImages } from '#lib/images.ts';
+  import ClipboardCard from './ClipboardCard.svelte';
   import CompactionView from './CompactionView.svelte';
   import HighlightCard from './HighlightCard.svelte';
   import MessageView from './MessageView.svelte';
@@ -42,9 +44,10 @@
 
   /** The sloppod tools that put something in front of the user: a question, a proposal, a report. */
   const ASKS = /(^|__|\.)(ask_user|AskUserQuestion|propose_[a-z_]+|request_repository|request_owner_identity|report_done)$/;
-  /** What stays out of a fold because the user needs to see it: a highlight, a failed call, a permission request, an image... */
+  /** What stays out of a fold because the user needs to see it: a highlight, text to copy, a failed call, a permission request, an image... */
   const needsUser = (item: ToolItem) =>
     highlighted.has(item.toolCallId) ||
+    clipboardText(item) !== undefined ||
     item.status === 'failed' ||
     awaiting.has(item.toolCallId) ||
     ASKS.test(item.title) ||
@@ -159,6 +162,8 @@
           <ThoughtView thought={item} active={running && index === items.length - 1} />
         {:else if item.type === 'tool' && highlighted.has(item.toolCallId) && onSeen}
           <HighlightCard highlight={highlighted.get(item.toolCallId)!} {onSeen} {onSnooze} />
+        {:else if item.type === 'tool' && clipboardText(item)}
+          <ClipboardCard clip={clipboardText(item)!} />
         {:else if item.type === 'tool'}
           <ToolCallView tool={item} />
         {:else if item.type === 'plan'}

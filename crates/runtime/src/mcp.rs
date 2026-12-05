@@ -591,6 +591,7 @@ fn review_tools() -> Vec<Value> {
 }
 
 const HIGHLIGHT: &str = "highlight";
+const COPY_TO_CLIPBOARD: &str = "copy_to_clipboard";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
 const NAME_SESSION: &str = "name_session";
@@ -703,6 +704,7 @@ fn listed(
     if highlight_offered(&context.role) {
         tools.push(highlight_tool());
         tools.push(retract_highlight_tool());
+        tools.push(copy_to_clipboard_tool());
     }
     // A title someone chose stays theirs.
     if !custom_title {
@@ -768,6 +770,24 @@ fn highlight_tool() -> Value {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "What the user should see, in Markdown, a few lines"},
+            },
+            "required": ["text"],
+        },
+    })
+}
+
+/// What the agent may offer to copy at most, in characters: a command or a value, not a file.
+const CLIPBOARD_LIMIT: usize = 20_000;
+
+fn copy_to_clipboard_tool() -> Value {
+    json!({
+        "name": COPY_TO_CLIPBOARD,
+        "description": "Give the user text to copy: it shows in the chat as a card with the text and a Copy button that puts it on their clipboard (a browser lets only the user's click do that, so nothing is copied until they click). For something they'll paste elsewhere: a command for them to run, a value for a form or a config file, a snippet. Not for something to read: write that in a reply. The card stays in the chat, to copy again later; nothing waits on it and you aren't told whether they copied it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Exactly what's copied, as it's to be pasted"},
+                "label": {"type": "string", "description": "What it is, a few words, e.g. \"Command to add the credential\""},
             },
             "required": ["text"],
         },
@@ -860,6 +880,7 @@ async fn call(
         "ask_user" => ask_user(state, session, &arguments).await,
         HIGHLIGHT => highlight(state, session, &arguments).await,
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
+        COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
         ADD_TAG | REMOVE_TAG => tag_session(state, &row, name, &arguments).await,
@@ -905,6 +926,23 @@ async fn highlight(state: &AppState, session: Uuid, arguments: &Value) -> Result
         "Highlighted (highlight {}). It stays in the user's list until they mark it seen; nothing waits on it.",
         row.id
     ))
+}
+
+/// Nothing to keep: the UI draws the card from the call's own input, which the transcript keeps.
+fn copy_to_clipboard(arguments: &Value) -> Result<String, String> {
+    let text = arguments["text"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or("give the `text` to copy")?;
+    if text.chars().count() > CLIPBOARD_LIMIT {
+        return Err(format!(
+            "keep what's copied under {CLIPBOARD_LIMIT} characters; a longer text belongs in a file or a pull request"
+        ));
+    }
+    if arguments.get("label").is_some_and(|l| !l.is_string()) {
+        return Err("`label` is a few words of text".into());
+    }
+    Ok("Shown to the user as a card with a Copy button; it stays in the chat. Nothing waits on it.".into())
 }
 
 async fn tag_session(
@@ -1263,7 +1301,20 @@ mod tests {
         assert!(!highlight_offered(&SessionRole::Utility));
         assert_eq!(highlight_tool()["name"], HIGHLIGHT);
         assert_eq!(retract_highlight_tool()["name"], RETRACT_HIGHLIGHT);
+        assert_eq!(copy_to_clipboard_tool()["name"], COPY_TO_CLIPBOARD);
         assert_eq!(withdraw_question_tool()["name"], WITHDRAW_QUESTION);
+    }
+
+    #[test]
+    fn copy_to_clipboard_takes_text_within_its_limit() {
+        assert!(
+            copy_to_clipboard(&json!({"text": "kubectl get pods", "label": "Command"})).is_ok()
+        );
+        assert!(copy_to_clipboard(&json!({"text": "  "})).is_err());
+        assert!(copy_to_clipboard(&json!({})).is_err());
+        assert!(copy_to_clipboard(&json!({"text": "x", "label": 3})).is_err());
+        let long = "x".repeat(CLIPBOARD_LIMIT + 1);
+        assert!(copy_to_clipboard(&json!({ "text": long })).is_err());
     }
 
     /// `get_proposal` says where a proposal stands as text, without echoing the payload the agent wrote (#552).
