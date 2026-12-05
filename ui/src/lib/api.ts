@@ -365,6 +365,8 @@ export type ProposalEdits = {
   updates?: IssueUpdate[];
   /** `sloppod.repo.act_as_owner`: which of the user's GitHub tokens to act with. */
   credential?: string;
+  /** `sloppod.grant.request`: when the grant runs out, or `null` for never. */
+  expires_at?: string | null;
 };
 
 export type Proposal = {

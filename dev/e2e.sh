@@ -82,8 +82,17 @@ out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_too
 echo "$out" | tail -3
 grep -q 'status=000 exit=6' <<<"$out" || fail "the name wasn't refused (6 is curl's for a name it couldn't resolve)"
 
-step "and allowed with one"
-post "sessions/$id/grants" '{"capability": "packages"}' >/dev/null
+step "and allowed once the session's request for it is approved"
+ctl wait "$id" --timeout 120
+tools=$(jq -nc '[["request_grant", {capability: "packages", reason: "e2e: npm is blocked"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'requested: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+request=$(get "proposals?session=$id&status=pending" | jq -r '[.[] | select(.kind == "sloppod.grant.request")][0].id // empty')
+[[ -n $request ]] || fail "no pending grant request"
+ctl approve "$request" >/dev/null
+until_ok "get proposals/$request | jq -e '.status == \"executed\"'" 60 || fail "the grant request wasn't carried out"
+get "sessions/$id" | jq -e '[.grants[].capability] | index("packages")' >/dev/null || fail "packages wasn't granted"
+ctl wait "$id" --timeout 120
 retrying=${curl_npm/curl /curl --retry 10 --retry-delay 3 --retry-all-errors }
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_tool "$retrying")")" --allow)
 echo "$out" | tail -3

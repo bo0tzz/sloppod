@@ -2,6 +2,7 @@
 
 mod act_as;
 mod code_review;
+mod grant_request;
 mod issue_updates;
 mod issues;
 mod pull_request;
@@ -26,6 +27,7 @@ use crate::{AppState, db, events, lifecycle, reviews};
 
 pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
+pub use grant_request::GrantRequest;
 pub use issue_updates::IssueUpdates;
 pub use issues::Issues;
 use pull_request::{Landing, stack_layers};
@@ -1066,6 +1068,15 @@ async fn carry_out(
                 }
             }
         }
+    }
+    // A proposal that changed the session's grants, like a granted request: its egress, tools and agent follow them
+    // before it hears the outcome.
+    if proposal
+        .result
+        .as_ref()
+        .is_some_and(|result| result["grants_changed"] == true)
+    {
+        lifecycle::follow_grants(state, session_id).await;
     }
     state.hub.broadcast_session(session_id).await;
     // The session heard how its review ended already, and there was nothing else to do.

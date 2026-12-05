@@ -233,7 +233,10 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     squashed) and tells you what moved. Don't withdraw and propose it again for that. Once open, a pull request onto \
     another branch doesn't merge by itself until that branch has merged and it's on the default branch, so changes \
     that build on each other go through `propose_stack`.\n\
-    - For write access to another repository, call `request_repository`.\n";
+    - For write access to another repository, call `request_repository`.\n\
+    - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
+    that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
+    reaches it rather than working around it.\n";
 
 /// ADR 4's instructions: the user isn't watching, and nothing waits on them.
 const ASYNC: &str = "\n# Working asynchronously\n\
@@ -413,8 +416,8 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
          external system, and calling them is routine. The `propose_*` tools submit proposals that a person \
          reviews before sloppod carries them out; `ask_user` queues a question for the user; `spawn_session` starts \
          a sub-session in a sandboxed pod of its own, with at most this session's grants; `message_session`, \
-         `park_session`, `report_done`, `request_code_review`, `request_repository` and `list_grants` coordinate \
-         within sloppod."
+         `park_session`, `report_done`, `request_code_review`, `request_repository`, `request_grant` and `list_grants` \
+         coordinate within sloppod."
             .to_owned(),
         "**Messages from sloppod**: user turns that start with `sloppod:`, or with a `[sloppod: …]` time line, are \
          written by the runtime: what became of proposals, notices, nudges, messages relayed from other sessions. \

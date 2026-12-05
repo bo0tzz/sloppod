@@ -264,15 +264,21 @@ pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
 /// After a session's grants changed (`what`, for the agent): its egress policy follows them, its agent and UIs are
 /// told. A session that isn't acting gets its egress at its next placement.
 pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
-    reapply_egress(state, id);
-    crate::mcp::tools_changed(state, id).await;
     // Before the notice, so a quiet agent hears it once it's back with its new servers.
-    restart_if_due(state, id).await;
-    state.hub.broadcast_session(id).await;
+    follow_grants(state, id).await;
     state
         .hub
         .notify_info(id, format!("sloppod: {what} See them with `list_grants`."))
         .await;
+}
+
+/// What [`grants_changed`] does but tell the agent, for a change it hears of another way, like the outcome of its
+/// own `request_grant`.
+pub async fn follow_grants(state: &AppState, id: Uuid) {
+    reapply_egress(state, id);
+    crate::mcp::tools_changed(state, id).await;
+    restart_if_due(state, id).await;
+    state.hub.broadcast_session(id).await;
 }
 
 /// Restarts a session's agent in its pod if it's out of date (`AgentConn::restart_due`): its grants now serve it

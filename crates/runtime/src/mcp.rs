@@ -1142,7 +1142,23 @@ async fn retract_highlight(
 
 async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, String> {
     match db::get_session(&state.db, session).await {
-        Ok(Some(row)) => Ok(grant_list(&row.to_api().grants, &row.role())),
+        Ok(Some(row)) => {
+            let requestable = match row.role() {
+                SessionRole::Review => Vec::new(),
+                _ => crate::grants::requestable_lines(
+                    &state.db,
+                    &state.credentials,
+                    &state.config.direct_hosts,
+                    &row.context(),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(%session, error = %e, "listing what a session can ask for");
+                    Vec::new()
+                }),
+            };
+            Ok(grant_list(&row.to_api().grants, &requestable, &row.role()))
+        }
         _ => Err("couldn't load the session".into()),
     }
 }
@@ -1275,7 +1291,11 @@ async fn propose(
     Ok(format!("{reply}{note}"))
 }
 
-fn grant_list(grants: &[sloppod_protocol::api::Grant], role: &SessionRole) -> String {
+fn grant_list(
+    grants: &[sloppod_protocol::api::Grant],
+    requestable: &[String],
+    role: &SessionRole,
+) -> String {
     let mut lines: Vec<String> = grants
         .iter()
         .map(|g| {
@@ -1291,6 +1311,10 @@ fn grant_list(grants: &[sloppod_protocol::api::Grant], role: &SessionRole) -> St
             )
         })
         .collect();
+    if !requestable.is_empty() {
+        lines.push("You can ask for these with `request_grant`:".into());
+        lines.extend(requestable.iter().cloned());
+    }
     let next = role
         .repo_advice()
         .map(|advice| format!("; for another repository, {advice}"))
@@ -1451,14 +1475,26 @@ mod tests {
 
     #[test]
     fn the_grant_list_points_to_request_repository_only_where_it_exists() {
-        assert!(grant_list(&[], &SessionRole::Work).contains("request_repository"));
-        let sub = grant_list(&[], &SessionRole::SubSession { parent: "p".into() });
+        assert!(grant_list(&[], &[], &SessionRole::Work).contains("request_repository"));
+        let sub = grant_list(&[], &[], &SessionRole::SubSession { parent: "p".into() });
         assert!(!sub.contains("request_repository"), "{sub}");
         assert!(sub.contains("your report"), "{sub}");
         assert_eq!(
-            grant_list(&[], &SessionRole::Review),
+            grant_list(&[], &[], &SessionRole::Review),
             "Anything else is refused."
         );
+    }
+
+    #[test]
+    fn the_grant_list_says_what_can_be_asked_for_with_request_grant() {
+        let list = grant_list(&[], &["- packages: crates.io.".into()], &SessionRole::Work);
+        assert!(
+            list.starts_with(
+                "You can ask for these with `request_grant`:\n- packages: crates.io.\n"
+            ),
+            "{list}"
+        );
+        assert!(!grant_list(&[], &[], &SessionRole::Work).contains("request_grant"));
     }
 
     /// A session whose tools a test sets, with the runtime's own change tracking.

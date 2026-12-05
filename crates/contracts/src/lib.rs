@@ -988,6 +988,16 @@ pub trait ProposalKind: Send + Sync {
     ) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Checks the target a standing approval for this kind names (`None`: it covers every target). By default a
+    /// repository as `owner/name`, or none.
+    fn standing_target(&self, target: Option<&str>) -> Result<()> {
+        match target {
+            Some(target) if target.split('/').count() != 2 => {
+                Err(Error::new("give the target repository as owner/name"))
+            }
+            _ => Ok(()),
+        }
+    }
     /// Applies the reviewer's edits, sent along with the approval, to the payload.
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {
         match edits.as_object() {
