@@ -22,6 +22,7 @@ Concepts:
 - [5. Sessions can be parked and woken](docs/adr/0005-park-and-wake.md)
 - [25. Sessions move through their lifecycle by themselves](docs/adr/0025-session-lifecycle.md)
 - [27. Sessions fan out work to sub-sessions](docs/adr/0027-sub-sessions.md)
+- [33. Sessions hear about overlapping work through a board per repository](docs/adr/0033-coordination-board.md)
 - [30. Work is tracked in sloppod as a graph of items](docs/adr/0030-work-items.md)
 - [31. Sessions are organised by tags](docs/adr/0031-tags.md)
 - [32. Autopilot fills an account's windows with work from the graph](docs/adr/0032-graph-autopilot.md)
