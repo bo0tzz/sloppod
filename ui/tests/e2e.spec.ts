@@ -4312,9 +4312,13 @@ test('grants, narrows, times and revokes the grants of a running session', async
   const repo = grants.getByTestId('grant-repo');
   // The description is Markdown: the branch shows as code, not as backticks (#292).
   await expect(repo.locator('code').first()).toContainText('sloppod/');
-  await repo.getByRole('button', { name: 'Make read only' }).click();
+  await repo.getByRole('button', { name: 'Change repo' }).click();
+  await page.getByRole('menuitem', { name: 'Make read only' }).click();
   await expect(repo).toContainText('bo0tzz/sloppod: read only.');
-  await expect(repo.getByRole('button', { name: 'Make read only' })).toHaveCount(0);
+  await repo.getByRole('button', { name: 'Change repo' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Runs out in a day' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Make read only' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
 
   await grants.getByTestId('grant-packages').getByRole('button', { name: 'Revoke' }).click();
   await expect(grants.getByTestId('grant-packages')).toHaveCount(0);
@@ -4386,8 +4390,11 @@ test('a grant gets a new expiry, and a refused change can be tried again', async
   await page.getByRole('menuitem', { name: 'Grants' }).click();
   const model = page.getByTestId('grants').getByTestId('grant-model');
 
-  await model.getByRole('combobox').click();
-  await page.getByRole('option', { name: 'In a day' }).click();
+  const runsOut = async (choice: string) => {
+    await model.getByRole('button', { name: 'Change model' }).click();
+    await page.getByRole('menuitem', { name: choice }).click();
+  };
+  await runsOut('Runs out in a day');
   await expect(model).toContainText('Runs out');
 
   let refused = false;
@@ -4396,14 +4403,11 @@ test('a grant gets a new expiry, and a refused change can be tried again', async
     refused = true;
     await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'try again' }) });
   });
-  await model.getByRole('combobox').click();
-  await page.getByRole('option', { name: 'Never' }).click();
+  await runsOut('Never runs out');
   await expect(page.getByTestId('grants').getByText('try again')).toBeVisible();
   await expect(model).toContainText('Runs out');
-  await expect(model.getByRole('combobox')).toContainText('Change when it runs out');
 
-  await model.getByRole('combobox').click();
-  await page.getByRole('option', { name: 'Never' }).click();
+  await runsOut('Never runs out');
   await expect(model).not.toContainText('Runs out');
 });
 
@@ -5456,7 +5460,7 @@ test.describe('on a phone', () => {
     expect(await lines.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
   });
 
-  test('the model selector and Revoke fit', async ({ page }) => {
+  test("the model selector, and Revoke with its grant's menu, fit", async ({ page }) => {
     await createSession(page, 'Add backoff to the reconnect logic in sloppod');
     const model = page.getByTestId('model-select').getByRole('combobox');
     await expect(model).toContainText('Default · Sonnet');
@@ -5465,9 +5469,8 @@ test.describe('on a phone', () => {
     await page.getByRole('button', { name: 'Session actions' }).click();
     await page.getByRole('menuitem', { name: 'Grants' }).click();
     const revoke = page.getByTestId('grants').getByRole('button', { name: 'Revoke' }).first();
-    const row = revoke.locator('xpath=ancestor::div[contains(@class, "flex-wrap")][1]');
-    const select = row.getByRole('combobox');
-    const [revokeBox, selectBox] = [await revoke.boundingBox(), await select.boundingBox()];
+    const menu = page.getByTestId('grants').getByRole('button', { name: 'Change model' });
+    const [revokeBox, selectBox] = [await revoke.boundingBox(), await menu.boundingBox()];
     expect(Math.abs(revokeBox!.y + revokeBox!.height / 2 - (selectBox!.y + selectBox!.height / 2))).toBeLessThan(8);
   });
 });

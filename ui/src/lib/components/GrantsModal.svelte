@@ -1,17 +1,20 @@
 <script lang="ts">
-  import { Alert, Button, Field, ModalBody, Select, Text } from '@immich/ui';
+  import { Alert, Badge, Button, Field, ModalBody, Select, Text, type MenuItems } from '@immich/ui';
+  import MenuButton from './MenuButton.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
-  import { mdiShieldKeyOutline } from '@mdi/js';
+  import { mdiClockOutline, mdiEyeOutline, mdiShieldKeyOutline, mdiSourceRepository } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api, type Credential, type Grant, type GrantChange, type Session, type WorkGraph, type WorkLevel } from '#lib/api.ts';
   import { absoluteTime, clockTime } from '#lib/format.ts';
 
+  /** A session's grants, each changeable on its line, and new ones; a repository is added through `onAddRepo`. */
   let {
     session,
     onChange,
+    onAddRepo,
     onClose,
-  }: { session: Session; onChange: (session: Session) => void; onClose: () => void } = $props();
+  }: { session: Session; onChange: (session: Session) => void; onAddRepo?: () => void; onClose: () => void } = $props();
 
   /** What can be granted while a session runs; repositories are added on their own. */
   const builtIn = ['model', 'github', 'packages', 'docs', 'codex', 'work', 'subsessions', 'history'];
@@ -73,6 +76,20 @@
   let error = $state<string | null>(null);
 
   const narrowable = (grant: Grant) => grant.capability === 'repo' && grant.params.access === 'rw';
+  /** The changes a grant's menu offers: when it runs out, and for a repository that can push, to read only. */
+  const changes = (grant: Grant): MenuItems => [
+    ...runsOut
+      .filter((choice) => choice.value !== 'never' || grant.expires_at)
+      .map((choice) => ({
+        title: choice.value === 'never' ? 'Never runs out' : `Runs out ${choice.label.toLowerCase()}`,
+        icon: mdiClockOutline,
+        onAction: () => void change(grant, { expires_at: expiry(choice.value) }),
+      })),
+    ...(narrowable(grant) ? [{ title: 'Make read only', icon: mdiEyeOutline, onAction: () => void change(grant, { narrow: true }) }] : []),
+  ];
+  /** What a grant is of, beside its capability: a repository or a graph. */
+  const target = (grant: Grant) =>
+    grant.capability === 'repo' ? String(grant.params.repo ?? '') : grant.capability === 'work' ? String(grant.params.name ?? '') : '';
 
   /** The kind of account a model grant names (`capabilities::account_kind`). */
   const accountKinds: Record<string, string> = { model: 'claude', codex: 'chatgpt' };
@@ -120,128 +137,133 @@
   }
 </script>
 
+{#snippet expiryLine(grant: Grant)}
+  {#if grant.expires_at}
+    <span title={absoluteTime(grant.expires_at)}>Runs out {clockTime(grant.expires_at)}</span>
+  {:else}
+    <span>Doesn't run out</span>
+  {/if}
+{/snippet}
+
 <Dialog title="Grants" icon={mdiShieldKeyOutline} size="medium" {onClose}>
   <ModalBody>
-    <div class="flex flex-col gap-3 pb-4" data-testid="grants">
+    <div class="flex flex-col gap-4 pb-4" data-testid="grants">
       <Text color="muted" size="small">What this session can reach and change. Anything else is refused.</Text>
-      <ul class="flex flex-col gap-3">
+      {#if error}
+        <Alert color="danger" size="small">{error}</Alert>
+      {/if}
+      <ul class="flex flex-col divide-y divide-light-200 rounded-lg border border-light-200">
         {#each session.grants as grant, index (grant.id ?? index)}
-          <li class="flex flex-col gap-1" data-testid="grant-{grant.capability}">
-            <span class="font-mono text-sm font-medium">{grant.capability}</span>
-            <!-- The runtime writes it as Markdown, with code in backticks (#292). -->
-            <Markdown text={grant.description ?? ''} class="text-sm" />
-            {#if accountKinds[grant.capability]}
-              <ol class="flex flex-col gap-1 text-sm" data-testid="grant-accounts">
-                {#each accountsOf(grant) as id, index (id)}
-                  {@const live = liveAccounts(grant)}
-                  <li class="flex flex-wrap items-center gap-2" data-testid="grant-account">
-                    {#if live.includes(id)}
-                      <span>{accountName(id) ?? ''}</span>
-                      {#if live[0] === id}
-                        <Text color="muted" size="small">used first, the next while it's at its limit</Text>
-                      {/if}
-                    {:else}
-                      <Text color="danger" size="small">A deleted account</Text>
-                    {/if}
-                    {#if changeable && grant.id}
-                      {#if live.includes(id) && live[0] !== id}
-                        <Button size="tiny" variant="ghost" shape="round" disabled={busy} onclick={() => useFirst(grant, id)}>
-                          Use first
-                        </Button>
-                      {/if}
-                      <!-- A grant keeps at least one account; a deleted one goes whenever another is left. -->
-                      {#if live.filter((other) => other !== id).length > 0}
-                        <Button size="tiny" variant="ghost" shape="round" disabled={busy} onclick={() => remove(grant, id)}>
-                          Remove
-                        </Button>
-                      {/if}
-                    {/if}
-                  </li>
-                {:else}
-                  <li data-testid="grant-account-default"><Text color="muted" size="small">Your default account</Text></li>
-                {/each}
-              </ol>
-              {#if changeable && grant.id && addable(grant).length > 0}
-                <div class="w-52">
-                  {#key settled}
-                    <Field disabled={busy}>
-                      <Select
-                        size="tiny"
-                        options={addable(grant).map((c) => ({ value: c.id, label: c.name }))}
-                        placeholder="Add an account"
-                        title="Add an account to {grant.capability}"
-                        onChange={(value) => void setAccounts(grant, [...liveAccounts(grant), value as string])}
-                      />
-                    </Field>
-                  {/key}
+          <li class="flex flex-col gap-1 px-3 py-2.5" data-testid="grant-{grant.capability}">
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span class="font-mono text-sm font-semibold">{grant.capability}</span>
+              {#if target(grant)}<span class="text-sm">{target(grant)}</span>{/if}
+              {#if grant.capability === 'repo'}
+                <Badge size="tiny" shape="round" color={grant.params.access === 'rw' ? 'primary' : 'secondary'}>
+                  {grant.params.access === 'rw' ? 'read and push' : 'read only'}
+                </Badge>
+              {:else if grant.capability === 'work' && grant.params.level}
+                <Badge size="tiny" shape="round" color="secondary">{grant.params.level}</Badge>
+              {/if}
+              <span class="text-muted text-xs">{@render expiryLine(grant)}</span>
+              {#if changeable && grant.id}
+                <div class="ms-auto flex shrink-0 items-center">
+                  <Button size="tiny" variant="ghost" color="danger" shape="round" disabled={busy} onclick={() => revoke(grant)}>Revoke</Button>
+                  <MenuButton aria-label="Change {grant.capability}" items={changes(grant)} />
                 </div>
               {/if}
-            {/if}
-            {#if grant.expires_at}
-              <Text color="muted" size="small" title={absoluteTime(grant.expires_at)}>Runs out {clockTime(grant.expires_at)}</Text>
-            {:else if changeable && grant.id}
-              <Text color="muted" size="small">Doesn't run out</Text>
-            {/if}
-            {#if changeable && grant.id}
+            </div>
+            <!-- The runtime writes it as Markdown, with code in backticks (#292). -->
+            <Markdown text={grant.description ?? ''} class="text-muted text-xs" />
+            {#if accountKinds[grant.capability]}
               <div class="flex flex-wrap items-center gap-2">
-                <div class="w-52">
-                  {#key settled}
-                    <Field disabled={busy}>
-                      <Select
-                        size="tiny"
-                        options={runsOut}
-                        placeholder="Change when it runs out"
-                        title="When {grant.capability} runs out"
-                        onChange={(value) => void change(grant, { expires_at: expiry(value as string) })}
-                      />
-                    </Field>
-                  {/key}
-                </div>
-                <!-- Together, so Revoke never wraps onto a line of its own (#374). -->
-                <div class="flex shrink-0 items-center gap-1">
-                  {#if narrowable(grant)}
-                    <Button size="tiny" variant="ghost" shape="round" disabled={busy} onclick={() => change(grant, { narrow: true })}>
-                      Make read only
-                    </Button>
-                  {/if}
-                  <Button size="tiny" variant="ghost" color="danger" shape="round" disabled={busy} onclick={() => revoke(grant)}>
-                    Revoke
-                  </Button>
-                </div>
+                <ol class="flex flex-wrap items-center gap-1 text-sm" data-testid="grant-accounts">
+                  {#each accountsOf(grant) as id, index (id)}
+                    {@const live = liveAccounts(grant)}
+                    <li
+                      class="flex items-center gap-1 rounded-full border border-light-200 py-0.5 ps-2.5 pe-1 {live[0] === id ? 'border-primary/40 bg-primary/5' : ''}"
+                      data-testid="grant-account"
+                    >
+                      {#if live.includes(id)}
+                        <span class="text-xs">{accountName(id) ?? ''}</span>
+                        {#if live[0] === id}
+                          <span class="text-muted text-xs" title="The next is used while it's at its limit">used first</span>
+                        {/if}
+                      {:else}
+                        <Text color="danger" size="tiny">A deleted account</Text>
+                      {/if}
+                      {#if changeable && grant.id}
+                        {#if live.includes(id) && live[0] !== id}
+                          <Button size="tiny" variant="ghost" shape="round" disabled={busy} onclick={() => useFirst(grant, id)}>Use first</Button>
+                        {/if}
+                        <!-- A grant keeps at least one account; a deleted one goes whenever another is left. -->
+                        {#if live.filter((other) => other !== id).length > 0}
+                          <Button size="tiny" variant="ghost" shape="round" color="secondary" disabled={busy} onclick={() => remove(grant, id)}>
+                            Remove
+                          </Button>
+                        {/if}
+                      {/if}
+                    </li>
+                  {:else}
+                    <li data-testid="grant-account-default"><Text color="muted" size="tiny">Your default account</Text></li>
+                  {/each}
+                </ol>
+                {#if changeable && grant.id && addable(grant).length > 0}
+                  <div class="w-44">
+                    {#key settled}
+                      <Field disabled={busy}>
+                        <Select
+                          size="tiny"
+                          options={addable(grant).map((c) => ({ value: c.id, label: c.name }))}
+                          placeholder="Add an account"
+                          title="Add an account to {grant.capability}"
+                          onChange={(value) => void setAccounts(grant, [...liveAccounts(grant), value as string])}
+                        />
+                      </Field>
+                    {/key}
+                  </div>
+                {/if}
               </div>
             {/if}
           </li>
         {/each}
       </ul>
-      {#if changeable && missing.length > 0}
-        <div class="flex flex-wrap items-end gap-2 border-t pt-3" data-testid="add-grant">
-          <div class="w-40">
-            <Field label="Grant">
-              <Select options={missing} bind:value={capability} placeholder="Capability" />
-            </Field>
+      {#if changeable && (missing.length > 0 || onAddRepo)}
+        <div class="flex flex-col gap-2 rounded-lg bg-light-50 p-3" data-testid="add-grant">
+          <div class="flex items-center gap-2">
+            <Text size="small" class="grow font-semibold">Add a grant</Text>
+            {#if onAddRepo}
+              <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiSourceRepository} onclick={onAddRepo}>Add a repository…</Button>
+            {/if}
           </div>
-          {#if capability === 'work'}
-            <div class="w-40">
-              <Field label="Graph">
-                <Select options={ungranted.map((g) => ({ value: g.id, label: g.name }))} bind:value={graph} placeholder="Work graph" />
-              </Field>
-            </div>
-            <div class="w-32">
-              <Field label="Level">
-                <Select options={levels} bind:value={level} />
-              </Field>
+          {#if missing.length > 0}
+            <div class="flex flex-wrap items-end gap-2">
+              <div class="min-w-40 grow">
+                <Field label="Grant">
+                  <Select size="small" options={missing.map((name) => ({ value: name, label: name }))} bind:value={capability} placeholder="Capability" />
+                </Field>
+              </div>
+              {#if capability === 'work'}
+                <div class="w-40">
+                  <Field label="Graph">
+                    <Select size="small" options={ungranted.map((g) => ({ value: g.id, label: g.name }))} bind:value={graph} placeholder="Work graph" />
+                  </Field>
+                </div>
+                <div class="w-28">
+                  <Field label="Level">
+                    <Select size="small" options={levels} bind:value={level} />
+                  </Field>
+                </div>
+              {/if}
+              <div class="w-36">
+                <Field label="Runs out">
+                  <Select size="small" options={runsOut} bind:value={lasts} />
+                </Field>
+              </div>
+              <Button size="small" shape="round" disabled={!capability || (capability === 'work' && !graph) || busy} onclick={add}>Grant</Button>
             </div>
           {/if}
-          <div class="w-40">
-            <Field label="Runs out">
-              <Select options={runsOut} bind:value={lasts} />
-            </Field>
-          </div>
-          <Button shape="round" disabled={!capability || (capability === 'work' && !graph) || busy} onclick={add}>Grant</Button>
         </div>
-      {/if}
-      {#if error}
-        <Alert color="danger" size="small">{error}</Alert>
       {/if}
     </div>
   </ModalBody>
