@@ -66,6 +66,9 @@ type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 
 /// How long the link may be silent before it counts as dead; the runtime pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long opening the TCP connection may take, apart from the handshake: in a runtime rollout a
+/// connection can reach the old pod as it goes away and be dropped without an answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Touched whenever the runtime is heard from; the pod's liveness probe (`--check`) reads it.
 const HEARTBEAT: &str = "/tmp/sloppod-link";
@@ -234,12 +237,27 @@ async fn run(
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(256 << 20))
         .max_frame_size(Some(256 << 20));
+    let uri = request.uri();
+    let host = uri
+        .host()
+        .context("the runtime's URL has no host")?
+        .to_owned();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+        .await
+        .context("connecting timed out")??;
     let (socket, _) = tokio::time::timeout(
         LINK_TIMEOUT,
-        tokio_tungstenite::connect_async_with_config(request, Some(config), false),
+        tokio_tungstenite::client_async_tls_with_config(request, tcp, Some(config), None),
     )
     .await
-    .context("connecting timed out")??;
+    .context("the handshake timed out")??;
     let (mut sink, mut stream) = socket.split();
     heartbeat();
 
