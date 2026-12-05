@@ -496,7 +496,8 @@ fn label<'a>(metric: &'a serde_json::Map<String, Value>, name: &str) -> Option<&
 }
 
 /// What one series of Claude Code's cost counter says was spent: the session it's stamped with, the account it spent
-/// on, and every step up of it, so a process that starts over doesn't count against it.
+/// on, and how much it rose between readings: a reading below the one before is a process that started over, so all of
+/// it was spent since.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spent {
     pub session: Option<Uuid>,
@@ -613,7 +614,10 @@ impl Query<'_> {
                 account: uuid(&metric, "sloppod.credential.id"),
                 steps: readings
                     .windows(2)
-                    .map(|pair| (pair[1].0, (pair[1].1 - pair[0].1).max(0.0)))
+                    .map(|pair| {
+                        let (before, now) = (pair[0].1, pair[1].1);
+                        (pair[1].0, if now < before { now } else { now - before })
+                    })
                     .collect(),
             })
             .collect())
@@ -1292,7 +1296,11 @@ pub(crate) mod tests {
         assert_eq!(spent[0].session, Some(session));
         assert_eq!(spent[0].account, Some(account));
         // The process started over after 1.5: its 0.25 since counts.
-        assert_eq!(spent[0].steps, minutes(&[(10, 0.5), (20, 0.0), (30, 0.75)]));
+        assert_eq!(
+            spent[0].steps,
+            minutes(&[(10, 0.5), (20, 0.25), (30, 0.75)])
+        );
+        assert_eq!(spent[0].total(), 1.5);
         assert_eq!(spent[1].account, None);
         assert_eq!(spent[1].total(), 0.5);
     }
