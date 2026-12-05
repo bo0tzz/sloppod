@@ -107,6 +107,9 @@ struct NewRun {
     /// The item to aim at instead: the run goes until it's done.
     #[serde(default)]
     target: Option<Uuid>,
+    /// With a target, also start a session that grooms what it needs that isn't marked unattended.
+    #[serde(default)]
+    groom: bool,
 }
 
 async fn start_run(
@@ -127,7 +130,12 @@ async fn start_run(
             ));
         }
     };
-    let run = super::start(&state, &user, graph, until)
+    if new.groom && new.target.is_none() {
+        return Err(bad_request(
+            "only a run aimed at an item grooms what it needs",
+        ));
+    }
+    let mut run = super::start(&state, &user, graph, until)
         .await
         .map_err(|e| match e {
             StartError::Invalid(why) => bad_request(why),
@@ -137,10 +145,22 @@ async fn start_run(
     // Its first sessions start now rather than at the next pass.
     let starting = state.clone();
     tokio::spawn(async move { super::pass(&starting).await });
-    Ok((
-        StatusCode::CREATED,
-        Json(with_sessions(&state, &run).await?),
-    ))
+    // The run stands whether or not its groomer starts: it works through what's marked meanwhile.
+    let mut groom_error = None;
+    if new.groom {
+        match super::groom(&state, &run).await {
+            Ok(groomer) => run.groomer = groomer,
+            Err(e) => {
+                tracing::warn!(run = %run.id, "starting a run's grooming session: {e:#}");
+                groom_error = Some(format!("{e:#}"));
+            }
+        }
+    }
+    let mut value = with_sessions(&state, &run).await?;
+    if let Some(error) = groom_error {
+        value["groom_error"] = json!(error);
+    }
+    Ok((StatusCode::CREATED, Json(value)))
 }
 
 #[derive(Deserialize)]

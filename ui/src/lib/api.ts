@@ -261,6 +261,8 @@ export type AutopilotRun = {
   ends_at: string;
   /** The item it's aimed at: it goes until that's done, `ends_at` being only the week's cap. */
   target: string | null;
+  /** The session started with an aimed run to groom what its target needs that isn't marked unattended. */
+  groomer: string | null;
   stopped_at: string | null;
   /** `ended` at its time, `stopped` by the user, or its target `done` or `dropped`. */
   stop_reason: 'ended' | 'stopped' | 'done' | 'dropped' | null;
@@ -662,8 +664,8 @@ export const api = {
   saveAutopilotSettings: (graph: string, settings: Omit<AutopilotSettings, 'graph_id'>) =>
     call<AutopilotSettings>('PUT', `/work/graphs/${encodeURIComponent(graph)}/autopilot/settings`, settings),
   /** Starts a run now, until `ends_at` (RFC 3339), or aimed at an item (`target`) until it's done. */
-  startAutopilotRun: (graph: string, until: { ends_at: string } | { target: string }) =>
-    call<AutopilotRun>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, until),
+  startAutopilotRun: (graph: string, until: { ends_at: string } | { target: string; groom?: boolean }) =>
+    call<AutopilotRun & { groom_error?: string }>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, until),
   /** What a run aimed at the item would work through, not done or dropped; only those marked unattended are started. */
   autopilotNeeds: (graph: string, item: string) =>
     call<{ items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot/needs/${encodeURIComponent(item)}`),

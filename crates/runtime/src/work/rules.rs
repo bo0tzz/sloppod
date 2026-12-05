@@ -379,6 +379,20 @@ impl Graph {
         self.by_rank(seen)
     }
 
+    /// `ids`, in the order they can be finished: each after what it waits on among them (what blocks it or an item it's
+    /// part of, and its parts), and otherwise in the order given.
+    pub fn prerequisites_first(&self, ids: &[Uuid]) -> Vec<Uuid> {
+        let mut left: Vec<Uuid> = ids.to_vec();
+        let mut ordered = Vec::with_capacity(left.len());
+        while !left.is_empty() {
+            let waiting = |id: &Uuid| self.waits_on(*id).iter().any(|w| left.contains(w));
+            // The graph has no cycles (`deadlocked`), so one is always free; the first stands in should that change.
+            let at = left.iter().position(|id| !waiting(id)).unwrap_or(0);
+            ordered.push(left.remove(at));
+        }
+        ordered
+    }
+
     /// Items in the frontier's order: siblings by rank, and across the graph an item where its ancestors are.
     fn by_rank(&self, ids: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
         let mut ranked: Vec<(Vec<f64>, Uuid)> =
@@ -660,6 +674,13 @@ mod tests {
         );
         assert_eq!(graph.needs(id(10)), [id(10)]);
         assert!(graph.needs(id(11)).is_empty());
+
+        // In the order they can be finished: 1 after its blocker 2; 7 after 8, which blocks its parent 6; 6 after its
+        // part; 4 after 6 and what blocks 3; 3 after its parts.
+        assert_eq!(
+            graph.prerequisites_first(&graph.needs(id(3))),
+            [id(2), id(1), id(5), id(8), id(7), id(6), id(4), id(3)]
+        );
     }
 
     #[test]

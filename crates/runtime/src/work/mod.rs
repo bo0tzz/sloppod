@@ -711,7 +711,8 @@ pub async fn frontier(db: &PgPool, owner: &str, graph: Uuid) -> sqlx::Result<Opt
     ))
 }
 
-/// What has to be done before an item of one of the owner's graphs is, in order (`rules::Graph::needs`), leaving out
+/// What has to be done before an item of one of the owner's graphs is (`rules::Graph::needs`), each after what it waits
+/// on and otherwise in the frontier's order (`rules::Graph::prerequisites_first`), leaving out
 /// what's done or dropped. `None` when the graph isn't theirs; empty when the item isn't in it or is settled itself.
 pub async fn needs(
     db: &PgPool,
@@ -732,6 +733,7 @@ pub async fn needs(
         .into_iter()
         .filter(|id| rules.items.get(id).is_some_and(|i| !i.state.settled()))
         .collect();
+    let open = rules.prerequisites_first(&open);
     let mut by_id: HashMap<Uuid, Item> = all.into_iter().map(|i| (i.id, i)).collect();
     Ok(Some(
         open.iter().filter_map(|id| by_id.remove(id)).collect(),

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
+  import { Alert, Button, Checkbox, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
   import { onMount } from 'svelte';
   import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
@@ -162,15 +162,19 @@
       .catch(() => {});
   });
   const unmarked = $derived((needs ?? []).filter((i) => !i.unattended));
+  /** What a grooming session would get ready: the unmarked items nobody's on. */
+  const toGroom = $derived(unmarked.filter((i) => i.state === 'open'));
+  let groom = $state(true);
 
   function start(event: SubmitEvent) {
     event.preventDefault();
     const until = aim
-      ? { target: aim }
+      ? { target: aim, groom: groom && toGroom.length > 0 }
       : { ends_at: autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString() };
     void act("Couldn't start the run", async () => {
-      await api.startAutopilotRun(graphId, until);
+      const started = await api.startAutopilotRun(graphId, until);
       aim = '';
+      if (started.groom_error) toastManager.warning({ title: "The run started, but its grooming session didn't", description: started.groom_error });
     });
   }
 
@@ -241,6 +245,11 @@
             It starts nothing more, and its sessions are wrapping up.
           {/if}
         </Text>
+        {#if run.groomer}
+          <Text size="small" data-testid="autopilot-groomer">
+            <a class="underline" href="/sessions/{run.groomer}">A session is grooming</a> what it needs that isn't marked: approve its proposals to mark them, and the run starts them.
+          </Text>
+        {/if}
         {#if run.pace}
           <Text size="small" color="muted" data-testid="autopilot-pace">{paceLine(run.pace)}</Text>
         {/if}
@@ -320,6 +329,13 @@
                 {unmarked.map((i) => i.title).join(', ')}.
               {/if}
             </Text>
+            {#if toGroom.length > 0}
+              <label class="mt-1 flex items-center gap-2 text-sm">
+                <Checkbox bind:checked={groom} aria-label="Groom them" size="tiny" />
+                Also start a session that grooms {toGroom.length === 1 ? 'it' : 'them'}: it asks you what only you can decide,
+                and proposes marking each for you to approve.
+              </label>
+            {/if}
           </div>
         {/if}
       </form>
