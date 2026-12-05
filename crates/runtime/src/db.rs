@@ -3766,7 +3766,8 @@ pub async fn plan_reach(
            order by lt.created_at desc, lp.created_at desc limit 1) n on true \
          left join board_deliveries d on d.post_id = p.id and d.session_id = t.session_id \
          where p.kind = 'plan' and {BOARD_LIVE} and ($2::uuid is null or p.id = $2) \
-           and ($3::uuid is null or t.session_id = $3) and t.session_id not in (select id from tree) \
+           and ($3::uuid is null or t.session_id = $3) \
+           and not (p.session_id in (select id from tree) and t.session_id in (select id from tree)) \
            and (d.version is null or d.version < p.updated_at)) r \
          where cardinality(r.files) > 0 or r.item_id is not null \
          order by r.post_id, r.session_id",

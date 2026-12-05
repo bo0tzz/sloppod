@@ -674,7 +674,12 @@ async fn plans_told(db: &PgPool, id: Uuid) -> Vec<String> {
         .into_iter()
         .filter(|(session, _)| *session == id)
         .flat_map(|(_, queue)| queue)
-        .map(|message| message.to_string())
+        .map(|message| {
+            message["blocks"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
         .filter(|text| text.contains(" plan "))
         .collect()
 }
@@ -744,6 +749,22 @@ async fn a_plan_reaches_the_sessions_whose_files_it_touches(db: PgPool) {
             .unwrap();
     }
     assert_eq!(plans_told(&db, late.id).await.len(), 1);
+    // Not the poster's own sub-session, which its parent coordinates.
+    let child = session(&db, "child", &[repo_grant("sloppod/poster-child")]).await;
+    db::set_parent(&db, child.id, poster.id).await.unwrap();
+    fake.changes("sloppod/poster-child", &["src/api/routes.rs"]);
+    branch_changed(
+        &db,
+        &hub,
+        &fake,
+        &child,
+        "o/r",
+        "sloppod/poster-child",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(plans_told(&db, child.id).await.is_empty());
 
     // Changed: told again. Only its own session may change or withdraw it.
     assert!(
