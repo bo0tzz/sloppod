@@ -614,8 +614,33 @@ pub async fn settled_after_pulls(
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with opened as ({OPENED_PULLS}) \
-         select {SESSION_COLUMNS} from sessions where kind = 'work' and parent_id is null and phase = 'idle' \
-           and deleted_at is null and active_at <= $1 \
+         select {SESSION_COLUMNS} from sessions where phase = 'idle' and active_at <= $1 and {}",
+        work_landed()
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// The parked work sessions held to an autopilot run, during it or after it (ADR 32), whose work has landed as
+/// [`settled_after_pulls`] has it: parked already, they settle without having to go quiet.
+pub async fn landed_in_runs(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with opened as ({OPENED_PULLS}) \
+         select {SESSION_COLUMNS} from sessions where phase = 'parked' and autopilot_run is not null \
+           and settled_at is null and {}",
+        work_landed()
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// A work session, not a sub-session, whose work has landed (#509): it opened at least one pull request (`opened`, as
+/// [`OPENED_PULLS`] lists them) and every one was last seen merged or closed, nothing of its is on its way to becoming
+/// another, and nothing waits on the user.
+fn work_landed() -> String {
+    format!(
+        "kind = 'work' and parent_id is null and deleted_at is null \
            and exists (select 1 from opened o where o.session_id = sessions.id) \
            and not exists (select 1 from opened o \
              left join pull_watches w on w.repo = o.repo and w.number = o.number \
@@ -624,10 +649,7 @@ pub async fn settled_after_pulls(
              and p.status in ('in_review', 'changes_requested', 'approved')) \
            and {}",
         nothing_for_the_user()
-    )))
-    .bind(quiet_since)
-    .fetch_all(db)
-    .await
+    )
 }
 
 /// Notes that the session settled (#509), or that the park meant to follow didn't happen: cleared again unless it's
@@ -1486,6 +1508,8 @@ pub struct StandingApprovalRow {
     pub edits: Value,
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// Paths it leaves out: a change touching one waits for the owner.
+    pub excluded_paths: Vec<String>,
 }
 
 impl StandingApprovalRow {
@@ -1498,12 +1522,13 @@ impl StandingApprovalRow {
             edits: self.edits.clone(),
             expires_at: self.expires_at.map(|d| d.to_rfc3339()),
             created_at: self.created_at.to_rfc3339(),
+            excluded_paths: self.excluded_paths.clone(),
         }
     }
 }
 
 const STANDING_APPROVAL_COLUMNS: &str =
-    "id, kind, target, session_id, edits, expires_at, created_at";
+    "id, kind, target, session_id, edits, expires_at, created_at, excluded_paths";
 
 /// The owner's standing approvals that are neither revoked nor expired.
 pub async fn standing_approvals(
@@ -1519,26 +1544,33 @@ pub async fn standing_approvals(
     .await
 }
 
+/// A standing approval to make: what [`insert_standing_approval`] takes.
+pub struct NewStandingApproval<'a> {
+    pub owner: &'a str,
+    pub kind: &'a str,
+    pub target: Option<&'a str>,
+    pub session_id: Option<Uuid>,
+    pub edits: &'a Value,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub excluded_paths: &'a [String],
+}
+
 pub async fn insert_standing_approval(
     db: &PgPool,
-    owner: &str,
-    kind: &str,
-    target: Option<&str>,
-    session_id: Option<Uuid>,
-    edits: &Value,
-    expires_at: Option<DateTime<Utc>>,
+    new: NewStandingApproval<'_>,
 ) -> sqlx::Result<StandingApprovalRow> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "insert into standing_approvals (id, owner, kind, target, session_id, edits, expires_at) \
-         values ($1, $2, $3, $4, $5, $6, $7) returning {STANDING_APPROVAL_COLUMNS}"
+        "insert into standing_approvals (id, owner, kind, target, session_id, edits, expires_at, excluded_paths) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8) returning {STANDING_APPROVAL_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
-    .bind(owner)
-    .bind(kind)
-    .bind(target)
-    .bind(session_id)
-    .bind(edits)
-    .bind(expires_at)
+    .bind(new.owner)
+    .bind(new.kind)
+    .bind(new.target)
+    .bind(new.session_id)
+    .bind(new.edits)
+    .bind(new.expires_at)
+    .bind(new.excluded_paths)
     .fetch_one(db)
     .await
 }

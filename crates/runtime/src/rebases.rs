@@ -44,6 +44,96 @@ pub fn fingerprint(diff: &str) -> Option<String> {
     Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The files a diff touches, from its `diff --git a/<old> b/<new>` headers: both sides of a rename. Git quotes a name
+/// with unusual characters (`"a/caf\303\251.md"`), which is unescaped. An unquoted header where a name has `" b/"` in
+/// it can be split more than one way, so every way is listed: a standing approval that leaves paths out errs towards
+/// leaving one out. `None` for a header that can't be read, which the caller takes as touching anything.
+pub fn paths(diff: &str) -> Option<Vec<String>> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut add = |path: String| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    for line in diff.lines() {
+        let Some(names) = line.strip_prefix("diff --git ") else {
+            continue;
+        };
+        if names.starts_with('"') || names.ends_with('"') {
+            let (old, rest) = git_name(names)?;
+            let (new, rest) = git_name(rest.strip_prefix(' ')?)?;
+            if !rest.is_empty() {
+                return None;
+            }
+            add(old.strip_prefix("a/")?.to_owned());
+            add(new.strip_prefix("b/")?.to_owned());
+            continue;
+        }
+        let names = names.strip_prefix("a/")?;
+        let mut split = false;
+        for (at, _) in names.match_indices(" b/") {
+            add(names[..at].to_owned());
+            add(names[at + 3..].to_owned());
+            split = true;
+        }
+        if !split {
+            return None;
+        }
+    }
+    Some(paths)
+}
+
+/// One name of a `diff --git` header, quoted or not, and what follows it. An unquoted one runs to the next space,
+/// which is only used where the other name is quoted.
+fn git_name(text: &str) -> Option<(String, &str)> {
+    let Some(quoted) = text.strip_prefix('"') else {
+        return match text.find(' ') {
+            Some(at) if text[at + 1..].starts_with('"') => {
+                Some((text[..at].to_owned(), &text[at..]))
+            }
+            Some(_) => None,
+            None => Some((text.to_owned(), "")),
+        };
+    };
+    let mut bytes = Vec::new();
+    let mut chars = quoted.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                return Some((
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    &quoted[at + 1..],
+                ));
+            }
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                let byte = match escaped {
+                    'a' => 7,
+                    'b' => 8,
+                    't' => b'\t',
+                    'n' => b'\n',
+                    'v' => 11,
+                    'f' => 12,
+                    'r' => b'\r',
+                    '"' => b'"',
+                    '\\' => b'\\',
+                    '0'..='7' => {
+                        let mut value = escaped.to_digit(8)?;
+                        for _ in 0..2 {
+                            value = value * 8 + chars.next()?.1.to_digit(8)?;
+                        }
+                        u8::try_from(value).ok()?
+                    }
+                    _ => return None,
+                };
+                bytes.push(byte);
+            }
+            c => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    None
+}
+
 /// A push the authorizer let through to the head of pull requests whose auto-merge it turned off.
 #[derive(Debug, Clone)]
 pub struct Recheck {
@@ -386,6 +476,31 @@ index 1111111..2222222 100644
      done();
  }
 ";
+
+    #[test]
+    fn a_diff_names_the_files_it_touches_both_sides_of_a_rename() {
+        let renamed =
+            "diff --git a/docs/adr/0001-x.md b/docs/old/0001-x.md\nsimilarity index 100%\n";
+        assert_eq!(paths(REVIEWED).unwrap(), ["src/a.rs"]);
+        assert_eq!(
+            paths(&format!("{REVIEWED}{renamed}")).unwrap(),
+            ["src/a.rs", "docs/adr/0001-x.md", "docs/old/0001-x.md"]
+        );
+        // Git quotes unusual names, escaping their bytes.
+        let quoted = "diff --git \"a/docs/adr/caf\\303\\251 \\\"x\\\".md\" \"b/docs/adr/caf\\303\\251 \\\"x\\\".md\"\n";
+        assert_eq!(paths(quoted).unwrap(), ["docs/adr/café \"x\".md"]);
+        let one_quoted = "diff --git a/plain.md \"b/tab\\there.md\"\n";
+        assert_eq!(paths(one_quoted).unwrap(), ["plain.md", "tab\there.md"]);
+        // A name with " b/" in it can be split more than one way: every way is listed.
+        let spaced = "diff --git a/x b/y b/x b/y\n";
+        assert_eq!(
+            paths(spaced).unwrap(),
+            ["x", "y b/x b/y", "x b/y", "x b/y b/x", "y"]
+        );
+        // What can't be read isn't taken for nothing.
+        assert_eq!(paths("diff --git \"a/unterminated\n"), None);
+        assert_eq!(paths("diff --git \"a/x\\q\" \"b/x\"\n"), None);
+    }
 
     /// The same change on a base that moved: other line numbers, index and context.
     const REBASED: &str = "diff --git a/src/a.rs b/src/a.rs

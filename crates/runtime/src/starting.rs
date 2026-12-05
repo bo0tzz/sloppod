@@ -26,7 +26,7 @@ pub async fn offered(state: &AppState, owner: &str) -> anyhow::Result<Vec<&'stat
 }
 
 /// Those of `offered` a session starts with unless the user leaves them out.
-fn on_by_default(offered: &[&'static str]) -> Vec<&'static str> {
+pub fn on_by_default(offered: &[&'static str]) -> Vec<&'static str> {
     offered
         .iter()
         .copied()
@@ -217,14 +217,22 @@ pub async fn suggest(
 }
 
 /// What a starting set is suggested from for a session started for a work item (ADR 30): the draft, then the item's
-/// title, description and the repositories it's about, which the draft only names: those of the issues and pull
-/// requests it links; for an item that links none, its nearest ancestor's that does; failing that, the graph's, if all
-/// its items link the one repository. `graph` is all the items of the item's graph.
+/// title, description and the repositories it's about ([`item_repos`]), which the draft only names.
 pub fn with_item(draft: &str, item: &crate::work::Item, graph: &[crate::work::Item]) -> String {
     let mut text = format!("{draft}\n\nThe work item: {}\n", item.title);
     if !item.description.trim().is_empty() {
         text.push_str(&format!("{}\n", item.description.trim()));
     }
+    for repo in item_repos(item, graph) {
+        text.push_str(&format!("Repository: {repo}\n"));
+    }
+    text
+}
+
+/// The repositories a work item is about: those of the issues and pull requests it links; for an item that links
+/// none, its nearest ancestor's that does; failing that, the graph's, if all its items link the one repository.
+/// `graph` is all the items of the item's graph.
+pub fn item_repos<'a>(item: &'a crate::work::Item, graph: &'a [crate::work::Item]) -> Vec<&'a str> {
     let mut repos = linked_repos(std::slice::from_ref(item));
     let mut parent = item.parent_id;
     while repos.is_empty()
@@ -239,10 +247,7 @@ pub fn with_item(draft: &str, item: &crate::work::Item, graph: &[crate::work::It
             repos.clear();
         }
     }
-    for repo in repos {
-        text.push_str(&format!("Repository: {repo}\n"));
-    }
-    text
+    repos
 }
 
 /// The repositories of the issues and pull requests `items` link, each once.

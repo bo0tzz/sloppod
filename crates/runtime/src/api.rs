@@ -78,6 +78,7 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/approve", post(approve))
         .route("/proposals/{id}/reject", post(reject))
         .merge(crate::work::api::routes())
+        .merge(crate::autopilot::api::routes())
         .merge(crate::tags::routes())
 }
 
@@ -849,6 +850,7 @@ async fn create_session(
             // A session the user starts isn't a sub-session, so there's no parent's workspace to copy (#478).
             workspace_copied_from: None,
             work_item: item.as_ref().map(|item| item.id),
+            run: None,
         },
     )
     .await
@@ -1366,14 +1368,19 @@ async fn create_standing_approval(
         ),
         None => None,
     };
+    let excluded_paths =
+        crate::proposals::clean_excluded_paths(&new.excluded_paths).map_err(bad_request)?;
     let row = db::insert_standing_approval(
         &state.db,
-        &user,
-        &new.kind,
-        target,
-        new.session_id,
-        &edits,
-        expires_at,
+        db::NewStandingApproval {
+            owner: &user,
+            kind: &new.kind,
+            target,
+            session_id: new.session_id,
+            edits: &edits,
+            expires_at,
+            excluded_paths: &excluded_paths,
+        },
     )
     .await?;
     Ok((StatusCode::CREATED, Json(row.to_api())))

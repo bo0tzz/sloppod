@@ -536,6 +536,9 @@ pub mod api {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expires_at: Option<String>,
         pub created_at: String,
+        /// Paths it leaves out (a directory ends in `/`): a change touching one waits for the owner.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub excluded_paths: Vec<String>,
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -550,6 +553,8 @@ pub mod api {
         /// RFC 3339.
         #[serde(default)]
         pub expires_at: Option<String>,
+        #[serde(default)]
+        pub excluded_paths: Vec<String>,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -104,6 +104,8 @@ pub struct NewSession<'a> {
     pub workspace_copied_from: Option<Uuid>,
     /// The work item it's started for (ADR 30): it's claimed before the pod is placed, so the agent starts linked to it.
     pub work_item: Option<Uuid>,
+    /// The autopilot run that starts it (ADR 32): it's held to the run, and gets the run's standing approval.
+    pub run: Option<crate::autopilot::RunStart>,
 }
 
 /// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
@@ -177,6 +179,9 @@ pub async fn start_session(
             db::mark_deleted(&state.db, id).await?;
             return Err(ClaimFailed(e).into());
         }
+    }
+    if let Some(run) = &new.run {
+        crate::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;
     }
     state
         .hub
@@ -884,6 +889,11 @@ async fn wake_as(
     why: &str,
     news: bool,
 ) -> anyhow::Result<()> {
+    // Once its autopilot run has ended, only the owner or the next run wakes it (ADR 32); the news waits for then.
+    if news && crate::autopilot::held(&state.db, session.id).await? {
+        tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
+        return Ok(());
+    }
     state
         .hub
         .wake(session.id, || async {
@@ -894,6 +904,10 @@ async fn wake_as(
                 .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
             if current.deleted_at.is_some() {
                 anyhow::bail!("the session is deleted; restore it from Settings first");
+            }
+            // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
+            if !news {
+                crate::autopilot::release_held(&state.db, session.id).await?;
             }
             db::set_woken_for_news(&state.db, session.id, news).await?;
             place(state, &current).await?;

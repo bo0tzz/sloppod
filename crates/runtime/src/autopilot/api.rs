@@ -1,0 +1,150 @@
+//! The owner's REST API for graph autopilot (`docs/api.md`, "Autopilot"). No agent tool starts or changes a run: only
+//! the owner decides what runs while they're away (ADR 32).
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{Run, SettingsChange, StartError};
+use crate::AppState;
+use crate::api::{ApiError, ApiResult, bad_request, not_found};
+use crate::users::User;
+
+/// How many past runs a graph's autopilot shows.
+const PAST_RUNS: i64 = 20;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/work/graphs/{id}/autopilot", get(get_autopilot))
+        .route("/work/graphs/{id}/autopilot/settings", put(put_settings))
+        .route("/work/graphs/{id}/autopilot/runs", post(start_run))
+        .route("/work/autopilot/runs/{id}/stop", post(stop_run))
+}
+
+/// A run with what it started or woke.
+async fn with_sessions(state: &AppState, run: &Run) -> ApiResult<serde_json::Value> {
+    let sessions = super::run_sessions(&state.db, run.id).await?;
+    let mut value = json!(run);
+    value["sessions"] = json!(sessions);
+    Ok(value)
+}
+
+/// A graph's settings, the run going and past runs.
+async fn get_autopilot(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(graph): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    let settings = super::settings(&state.db, &user, graph)
+        .await?
+        .ok_or_else(not_found)?;
+    let mut current = None;
+    let mut past = Vec::new();
+    for run in super::runs(&state.db, graph, PAST_RUNS + 1).await? {
+        let value = with_sessions(&state, &run).await?;
+        if run.stopped_at.is_none() {
+            current = Some(value);
+        } else if past.len() < PAST_RUNS as usize {
+            past.push(value);
+        }
+    }
+    Ok(Json(json!({
+        "settings": settings,
+        "run": current,
+        "runs": past,
+    })))
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(graph): Path<Uuid>,
+    Json(change): Json<SettingsChange>,
+) -> ApiResult<impl IntoResponse> {
+    if crate::work::graph(&state.db, &user, graph).await?.is_none() {
+        return Err(not_found());
+    }
+    let settings = super::save_settings(&state, &user, graph, change)
+        .await?
+        .map_err(bad_request)?;
+    Ok(Json(settings))
+}
+
+#[derive(Deserialize)]
+struct NewRun {
+    /// When the owner wants the account back (RFC 3339).
+    ends_at: DateTime<Utc>,
+}
+
+async fn start_run(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(graph): Path<Uuid>,
+    Json(new): Json<NewRun>,
+) -> ApiResult<impl IntoResponse> {
+    if crate::work::graph(&state.db, &user, graph).await?.is_none() {
+        return Err(not_found());
+    }
+    let run = super::start(&state, &user, graph, new.ends_at)
+        .await
+        .map_err(|e| match e {
+            StartError::Invalid(why) => bad_request(why),
+            StartError::Conflict(why) => ApiError(StatusCode::CONFLICT, why),
+            StartError::Failed(e) => ApiError::from(format!("{e:#}")),
+        })?;
+    // Its first sessions start now rather than at the next pass.
+    let starting = state.clone();
+    tokio::spawn(async move { super::pass(&starting).await });
+    Ok((
+        StatusCode::CREATED,
+        Json(with_sessions(&state, &run).await?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Sessions {
+    /// They carry on as ordinary sessions, no longer held to the run.
+    Finish,
+    /// They're parked now and held, as at the run's end.
+    Park,
+}
+
+#[derive(Deserialize)]
+struct Stop {
+    sessions: Sessions,
+}
+
+async fn stop_run(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(stop): Json<Stop>,
+) -> ApiResult<impl IntoResponse> {
+    let run = super::run(&state.db, &user, id)
+        .await?
+        .ok_or_else(not_found)?;
+    if run.stopped_at.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the run has stopped already".into(),
+        ));
+    }
+    super::stop(
+        &state,
+        &run,
+        "stopped",
+        matches!(stop.sessions, Sessions::Finish),
+    )
+    .await?;
+    let run = super::run(&state.db, &user, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(with_sessions(&state, &run).await?))
+}
