@@ -55,7 +55,12 @@
       .join(', ');
     structured = s.grants.filter((g) => !plain(g));
     excluded = s.excluded_paths.join(', ');
+    savedForm = formState();
   }
+
+  /** The form as fill() left it, compared as typed rather than parsed, since a saved path may hold a space. */
+  let savedForm = $state<string | null>(null);
+  const formState = () => JSON.stringify([account, slots, model, extra, excluded]);
 
   async function load() {
     try {
@@ -141,6 +146,9 @@
       busy = false;
     }
   }
+
+  /** Whether the settings form differs from what's saved, which is what a run starts with. */
+  const unsaved = $derived(savedForm !== null && formState() !== savedForm);
 
   function save(event: SubmitEvent) {
     event.preventDefault();
@@ -319,6 +327,7 @@
             type="submit"
             shape="round"
             disabled={busy ||
+              unsaved ||
               !autopilot.settings.account ||
               (aim
                 ? needs === null || (!!windows && !windows.metrics_query)
@@ -328,8 +337,10 @@
           >
             Start a run
           </Button>
-          {#if !autopilot.settings.account}
-            <Text size="small" color="muted">Choose the account it runs on first.</Text>
+          {#if unsaved}
+            <Text size="small" color="muted" data-testid="autopilot-unsaved">Save the settings below first: a run starts with them as saved.</Text>
+          {:else if !autopilot.settings.account}
+            <Text size="small" color="muted">Choose the account it runs on below, and save it, first.</Text>
           {:else if windows && !windows.metrics_query}
             <Text size="small" color="muted" data-testid="autopilot-no-metrics">
               A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
