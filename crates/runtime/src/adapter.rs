@@ -253,7 +253,10 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     - To show the user an image (a screenshot, a chart you made), read the image file with your file-reading tool: \
     an image in a tool's output shows in the chat.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
-    it, so the user finds it in their list.\n";
+    it, so the user finds it in their list.\n\
+    - If you have `add_tag` and `remove_tag`, the user's tags are labels they find sessions by: once you know what \
+    the session is about, add the user's existing tag that fits (you can't create tags; an unknown name is refused \
+    with their list), and take one off if the work turned out not to be about it.\n";
 
 /// Working in short sessions (#532): a long context re-reads itself on every call, so what the next session needs is
 /// written down rather than kept in context. Each part goes only to a session that has its tools.

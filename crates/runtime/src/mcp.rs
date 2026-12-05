@@ -594,6 +594,8 @@ const HIGHLIGHT: &str = "highlight";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
 const NAME_SESSION: &str = "name_session";
+const ADD_TAG: &str = "add_tag";
+const REMOVE_TAG: &str = "remove_tag";
 
 /// Whether a session has `highlight`: only one the user talks to, so not a sub-session, whose report reaches its
 /// parent (ADR 27), nor a reviewer.
@@ -707,6 +709,8 @@ fn listed(
         tools.push(name_session_tool());
     }
     tools.push(withdraw_question_tool());
+    tools.push(tag_tool(ADD_TAG, "Tag this session with one of the user's existing tags, labels they find sessions by (UI work, say, once you know the session is about it). You can't create tags or change what they mean; an unknown name is refused with the list of the user's tags. The user sees the tag in the session and can take it off."));
+    tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it."));
     tools.push(json!({
         "name": "request_review",
         "description": "After a review asked for changes to your proposal or to a branch you asked `request_code_review` for, ask for the next round once you've pushed fixes. The proposal is re-pinned to your branch's new head.",
@@ -817,6 +821,20 @@ fn name_session_tool() -> Value {
     })
 }
 
+fn tag_tool(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "The tag's name, as in the user's list of tags"},
+            },
+            "required": ["name"],
+        },
+    })
+}
+
 fn text(text: String, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
@@ -844,6 +862,7 @@ async fn call(
         RETRACT_HIGHLIGHT => retract_highlight(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
+        ADD_TAG | REMOVE_TAG => tag_session(state, &row, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
         "withdraw_proposal" => withdraw_proposal(state, session, &arguments).await,
@@ -886,6 +905,25 @@ async fn highlight(state: &AppState, session: Uuid, arguments: &Value) -> Result
         "Highlighted (highlight {}). It stays in the user's list until they mark it seen; nothing waits on it.",
         row.id
     ))
+}
+
+async fn tag_session(
+    state: &AppState,
+    row: &db::SessionRow,
+    tool: &str,
+    arguments: &Value,
+) -> Result<String, String> {
+    let name = arguments["name"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .ok_or("give the tag's `name`")?;
+    let message = if tool == ADD_TAG {
+        crate::tags::agent_add(&state.db, &row.owner, row.id, name).await?
+    } else {
+        crate::tags::agent_remove(&state.db, &row.owner, row.id, name).await?
+    };
+    state.hub.broadcast_session(row.id).await;
+    Ok(message)
 }
 
 async fn name_session(
