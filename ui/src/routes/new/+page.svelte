@@ -31,18 +31,18 @@
   let repos = $state<string[]>([]);
   let textarea = $state<HTMLTextAreaElement | null>(null);
 
-  // The starting set (#232): suggested while the message is written, shown as a card the user edits. A field they
+  // The starting set (#232): suggested while the message is written, shown as a card the user edits. A suggestion
+  // is the defaults plus a repository the message or the item names; it never takes anything away. A field the user
   // changed keeps their value when a later suggestion arrives; the others follow it.
-  const SUGGEST_AFTER = 800;
-  /** How long sending waits for the suggestion for the message being sent. */
-  const SEND_WAITS_AT_MOST = 3000;
+  const SUGGEST_AFTER = 300;
   /** What can be chosen at all, from whichever answer came last. */
   let offered = $state<string[]>([]);
   let suggested = $state(false);
   /** The suggestion shown was made for the draft as it is now. */
   let fresh = $state(false);
   let pending = $state(false);
-  let source = $state<StartingSet['source'] | null>(null);
+  /** Why the card's repository is there, while it's the suggestion's. */
+  let added = $state<string | null>(null);
   let title = $state('');
   // The starting set is a list of grants: repositories, each with who it acts as, and the capabilities chosen. A
   // suggestion fills in the repository and the built-ins; the user's own capabilities and the identity a repository
@@ -63,13 +63,17 @@
   /** The repository of the issue or pull request the item links, which the card takes over the suggestion's. It's the
    * item's, not the user's: another item, or none, gives it up again. */
   let itemRepo: string | null = null;
-  /** The draft picking the item wrote. Until the user changes it, what's suggested is matched from the item, not
-   * judged: the item already says what the session is about. */
-  let pickedDraft: string | null = null;
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
+  /** Fills the card's repository in from the item or the suggestion, unless the user changed it. */
+  function suggestRepo(repo: string | null) {
+    if (touched.repos) return;
+    const chosen = itemRepo ?? repo;
+    rows = suggestedRows(chosen);
+    added = !chosen ? null : itemRepo ? `Added ${chosen}, linked from the work item` : `Added ${chosen}, named in your message`;
+  }
   /** Advances with every change to the draft, so an answer to an earlier one is dropped, debounce or not. */
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -82,14 +86,14 @@
   function suggest(prompt: string): Promise<StartingSet | null> {
     const mine = generation;
     pending = true;
-    return api.suggestSession(prompt, matchOnly(prompt), item?.id).then(
+    return api.suggestSession(prompt, item?.id).then(
       (set) => {
         offered = set.offered;
         if (mine !== generation && !suggested) {
           // An answer for an earlier draft still brings up the card, so the user can edit it while the one for
           // theirs is on its way.
           suggested = true;
-          if (!touched.repos) rows = suggestedRows(itemRepo);
+          suggestRepo(null);
           if (!touched.capabilities) capabilities = set.capabilities;
         }
         if (mine === generation) {
@@ -97,8 +101,7 @@
           fresh = true;
           suggested = true;
           shown = set;
-          source = set.source;
-          if (!touched.repos) rows = suggestedRows(itemRepo ?? set.repo);
+          suggestRepo(set.repo);
           if (!touched.capabilities) capabilities = set.capabilities;
         }
         return set;
@@ -109,8 +112,6 @@
       },
     );
   }
-
-  const matchOnly = (prompt: string) => item !== null && prompt === pickedDraft;
 
   onMount(() => {
     if (!matchMedia('(pointer: coarse)').matches) textarea?.focus();
@@ -159,7 +160,7 @@
       },
       () => {},
     );
-    // Once with the empty draft, which also warms the runtime up for the first real one.
+    // Once with the empty draft, for what can be chosen.
     void suggest('');
     return () => clearTimeout(timer);
   });
@@ -175,7 +176,7 @@
     fresh = false;
     pending = true;
     clearTimeout(timer);
-    timer = setTimeout(() => void suggest(prompt), matchOnly(prompt) ? 0 : SUGGEST_AFTER);
+    timer = setTimeout(() => void suggest(prompt), SUGGEST_AFTER);
   });
 
   function toggle(capability: string, on: boolean) {
@@ -193,13 +194,13 @@
    * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
   function pick(picked: WorkItem, draft = true) {
     item = picked;
-    if (draft) text = pickedDraft = `Work on "${picked.title}".`;
+    if (draft) text = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
     const linked = picked.links
       .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
       .map((link) => link.target.split('#')[0].toLowerCase());
     itemRepo = linked.map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
-    if (!touched.repos) rows = suggestedRows(itemRepo);
+    suggestRepo(null);
     textarea?.focus();
   }
 
@@ -215,8 +216,7 @@
   function unpick() {
     item = null;
     itemRepo = null;
-    pickedDraft = null;
-    if (!touched.repos) rows = [];
+    suggestRepo(null);
   }
 
   function changeRow(id: number, change: Partial<RepoRow>) {
@@ -255,20 +255,14 @@
       // user didn't change follows their message.
       // What's sent comes from the suggestion for this prompt, not from the card, which the user may have kept typing
       // into meanwhile and which then shows the suggestion for a later one.
-      // It's waited for briefly: a judgement can take a minute when the runtime's utility session is cold, and
-      // starting the session shouldn't.
+      // Making it takes no longer than creating the session, which looks up the same repositories.
       let set = fresh ? shown : null;
       if (!fresh) {
         clearTimeout(timer);
-        set = await Promise.race([
-          suggest(prompt),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), SEND_WAITS_AT_MOST)),
-        ]);
-        // Too slow: what matching gives for this prompt fills in what the user didn't set, as the runtime would.
-        set ??= await api.suggestSession(prompt, true, item?.id).catch(() => null);
+        set = await suggest(prompt);
       }
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
-      // suggestion (not even matching's), no grants are sent and the runtime derives the starting set itself.
+      // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
       const repoRows = touched.repos || !set ? rows : suggestedRows(itemRepo ?? set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
@@ -358,7 +352,7 @@
             {tokens}
             {repos}
             {pending}
-            source={text.trim() === '' ? null : source}
+            {added}
             onTitle={(value) => (title = value)}
             onAddRepo={() => {
               touched.repos = true;

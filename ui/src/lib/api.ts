@@ -140,14 +140,13 @@ export type StartingGrant = {
   credential?: string;
 };
 
-/** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. */
+/** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. It's
+ * the defaults plus a repository the message names, never less. */
 export type StartingSet = {
   repo: string | null;
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
-  /** A judgement made it, or matching the message's words did (the fallback). */
-  source: 'judgement' | 'match';
 };
 
 export type Grant = {
@@ -656,10 +655,9 @@ export const api = {
   listSessions: () => call<Session[]>('GET', '/sessions'),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
-  /** With `quick`, what matching gives, at once and without a judgement. */
   /** With `workItem`, what's suggested follows that item too. */
-  suggestSession: (prompt: string, quick = false, workItem?: string) =>
-    call<StartingSet>('POST', '/sessions/suggest', { prompt, quick, ...(workItem ? { work_item: workItem } : {}) }),
+  suggestSession: (prompt: string, workItem?: string) =>
+    call<StartingSet>('POST', '/sessions/suggest', { prompt, ...(workItem ? { work_item: workItem } : {}) }),
   listCapabilities: () => call<Definition[]>('GET', '/capabilities'),
   createCapability: (body: NewDefinition) => call<Definition>('POST', '/capabilities', body),
   updateCapability: (id: string, body: DefinitionUpdate) =>

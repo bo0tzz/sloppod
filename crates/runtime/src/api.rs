@@ -997,15 +997,12 @@ async fn free_item(
 #[derive(Deserialize)]
 struct Draft {
     prompt: String,
-    /// What matching gives, at once, without waiting for a judgement: for a client that couldn't wait for one.
-    #[serde(default)]
-    quick: bool,
     /// The work item the session is for: what's suggested follows the item, not only the draft.
     #[serde(default)]
     work_item: Option<Uuid>,
 }
 
-/// The starting set suggested for a first message as it's written (#232): `{title, repo, capabilities, source}`.
+/// The starting set suggested for a first message as it's written (#232): `{repo, capabilities, offered}`.
 async fn suggest_session(
     State(state): State<AppState>,
     User(user): User,
@@ -1024,7 +1021,7 @@ async fn suggest_session(
         None => draft.prompt,
     };
     Ok(Json(
-        crate::starting::suggest(&state, &user, &prompt, draft.quick).await?,
+        crate::starting::suggest(&state, &user, &prompt).await?,
     ))
 }
 

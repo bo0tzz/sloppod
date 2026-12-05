@@ -1648,7 +1648,7 @@ const startingCapabilities = () => ['github', 'packages', 'history', ...(credent
 /** Those a session has unless the user leaves them out: codex only when chosen. */
 const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
 /** A suggestion, as `starting::suggestion` makes it. */
-const suggestion = (repo, capabilities, source) => ({ repo, capabilities, offered: startingCapabilities(), source });
+const suggestion = (repo) => ({ repo, capabilities: onByDefault(), offered: startingCapabilities() });
 
 /** How long a suggestion takes, so a test can see the pending hint and a later suggestion overtaking an edit. */
 const suggestDelay = 60;
@@ -2238,13 +2238,8 @@ async function handleApi(req, res, url) {
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
         prompt = [prompt, '', `The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
       }
-      if (body.quick) return json(res, 200, suggestion(deriveRepo(prompt), onByDefault(), 'match'));
       await sleep(suggestDelay);
-      // A prompt with "question:" gets what a judgement would give for one: no repository, and packages alone.
-      if (/question:/i.test(prompt)) {
-        return json(res, 200, suggestion(null, ['packages'], 'judgement'));
-      }
-      return json(res, 200, suggestion(deriveRepo(prompt), onByDefault(), 'match'));
+      return json(res, 200, suggestion(deriveRepo(prompt)));
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
