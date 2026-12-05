@@ -567,6 +567,16 @@ async fn wrapped_up_items_come_first_but_not_in_the_run_that_wrapped_them(db: Pg
     assert!(held(&db, id).await.unwrap());
     let next = new_run_on(&db, graph, false, account).await;
     assert_eq!(started_item(pick(&db, &next).await.unwrap()), Some(second));
+
+    // The owner undoes the wrap-up: the session holds its item again, so the next run wakes it rather than leave the
+    // item claimed by a session nobody wakes.
+    let history = work::item_history(&db, "dev", second)
+        .await
+        .unwrap()
+        .unwrap();
+    let wrapped = history.iter().rfind(|e| e.kind == "wrap_up").unwrap();
+    work::undo(&db, DEV, wrapped.id).await.unwrap();
+    assert!(matches!(pick(&db, &next).await.unwrap(), Pick::Wake { session, .. } if session == id));
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]

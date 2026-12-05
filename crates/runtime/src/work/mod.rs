@@ -1192,17 +1192,7 @@ pub async fn wrap_up(
         .bind(json!(wrap_up))
         .execute(&mut *tx)
         .await?;
-    if let Some(run) = wrap_up.run_id {
-        sqlx::query(
-            "update autopilot_run_sessions set wrapped_up_at = now(), item_id = coalesce(item_id, $3) \
-             where run_id = $1 and session_id = $2",
-        )
-        .bind(run)
-        .bind(wrap_up.session_id)
-        .bind(item)
-        .execute(&mut *tx)
-        .await?;
-    }
+    mark_run_wrap_up(&mut tx, &wrap_up, item).await?;
     record(
         &mut tx,
         actor,
@@ -1316,6 +1306,23 @@ pub async fn remove_link(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<
     settle(&mut tx, actor, graph, &[link.item_id]).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Records on a wrap-up's autopilot run that the session wrapped up, and the item, for a session the run woke.
+async fn mark_run_wrap_up(tx: &mut PgConnection, wrap_up: &WrapUp, item: Uuid) -> sqlx::Result<()> {
+    let Some(run) = wrap_up.run_id else {
+        return Ok(());
+    };
+    sqlx::query(
+        "update autopilot_run_sessions set wrapped_up_at = now(), item_id = coalesce(item_id, $3) \
+         where run_id = $1 and session_id = $2",
+    )
+    .bind(run)
+    .bind(wrap_up.session_id)
+    .bind(item)
+    .execute(&mut *tx)
+    .await
+    .map(|_| ())
 }
 
 /// Puts back a link as it was before it was removed, which an undo does; refused if the item links the same again.

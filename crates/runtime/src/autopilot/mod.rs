@@ -602,7 +602,8 @@ pub enum Pick {
 
 /// What a run does with its next free slot: wake the oldest session an earlier run on the graph left held, or failing
 /// that, start the first ready item marked unattended, by frontier rank, that it hasn't started or seen wrapped up
-/// already: wrapped-up items first. A held session that wrapped up has handed its item back, and isn't woken.
+/// already: wrapped-up items first. A held session that wrapped up has handed its item back, and isn't woken unless
+/// it holds an item again, e.g. once the owner undid the wrap-up.
 pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
     // Only one held from the same account, or from another Claude account when this run is on one: a session's
     // model stays as it is, and one on an endpoint can't move to another account. The rest wait for the owner.
@@ -610,8 +611,10 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
         "select s.id, r.account from sessions s join autopilot_runs r on r.id = s.autopilot_run \
          where r.graph_id = $1 and r.stopped_at is not null and s.phase = 'parked' and s.deleted_at is null \
            and s.settled_at is null \
-           and not exists (select 1 from autopilot_run_sessions x where x.run_id = r.id and x.session_id = s.id \
+           and not (exists (select 1 from autopilot_run_sessions x where x.run_id = r.id and x.session_id = s.id \
              and x.wrapped_up_at is not null) \
+             and not exists (select 1 from work_links l where l.kind = 'session' and l.target = s.id::text \
+               and l.status = 'open')) \
            and (r.account = $2 or (exists (select 1 from credentials c where c.id = r.account and c.kind = 'claude') \
              and exists (select 1 from credentials c where c.id = $2 and c.kind = 'claude'))) \
          order by s.created_at limit 1",
