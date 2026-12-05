@@ -871,6 +871,32 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // The agent gives the user text to copy (#53): `Copy: <label> | <text>`, `\n` in the text standing for a line break.
+  // With `Copy (retract): <label> | <text> | <reason>` it then takes it back (`retract_clipboard`).
+  if (/^copy( \(retract\))?:/i.test(prompt)) {
+    const [label, text, reason] = prompt.replace(/^copy( \(retract\))?:\s*/i, '').split('|').map((t) => t.trim().replaceAll('\\n', '\n'));
+    await step(1);
+    const id = randomUUID();
+    const clip = randomUUID();
+    tool({ toolCallId: id, title: 'mcp__sloppod__copy_to_clipboard', kind: 'other', status: 'pending', rawInput: { text, label } });
+    await step(1);
+    update(id, {
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `Shown to the user as a card with a Copy button (clip ${clip}); it stays in the chat. Nothing waits on it.` } }],
+    });
+    if (reason !== undefined) {
+      await step(1);
+      const retractId = randomUUID();
+      tool({ toolCallId: retractId, title: 'mcp__sloppod__retract_clipboard', kind: 'other', status: 'pending', rawInput: { id: clip, reason } });
+      await step(1);
+      update(retractId, { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Retracted.' } }] });
+      await say('I took that command back.');
+      return;
+    }
+    await say("That's the command to run.");
+    return;
+  }
+
   // The agent highlights something for the user, one call for each of the texts after `Highlight:`, split by |.
   // With `Highlight (codex):` the calls are reported as codex-acp does: its own title, the input wrapped with the server and
   // tool, and the result as `rawOutput` rather than content.

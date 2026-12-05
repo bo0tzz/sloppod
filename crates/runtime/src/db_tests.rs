@@ -768,6 +768,17 @@ async fn a_session_log_reads_back_from_its_latest(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_session_log_mentions_only_what_its_own_events_hold(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let other = session(&db, "dev").await;
+    let result = json!({"update": {"content": [{"text": "Shown (clip abc); it stays"}]}});
+    db::append_event(&db, s, &result).await.unwrap();
+    assert!(db::log_mentions(&db, s, "(clip abc)").await.unwrap());
+    assert!(!db::log_mentions(&db, s, "(clip abd)").await.unwrap());
+    assert!(!db::log_mentions(&db, other, "(clip abc)").await.unwrap());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_session_log_has_a_last_event(db: PgPool) {
     let s = session(&db, "dev").await;
     assert_eq!(db::last_event(&db, s).await.unwrap(), 0);
