@@ -79,6 +79,19 @@
                   <a class="underline" href="/work/{encodeURIComponent(session.item.graph_id)}?item={encodeURIComponent(session.item.id)}">{session.item.title}</a>
                 </Text>
               {/if}
+              {#each session.plans as plan (plan.id)}
+                <div class="flex flex-col gap-1 rounded-md bg-light-100 px-3 py-2" data-testid="board-plan">
+                  <Text size="tiny" color="muted" title={absoluteTime(plan.updated_at)}>
+                    Plan{#if plan.updated_at !== plan.created_at}, changed{/if} {timeAgo(plan.updated_at)}, on <code>{plan.branch}</code>
+                  </Text>
+                  <Text size="small" class="whitespace-pre-wrap">{plan.text}</Text>
+                  <ul class="text-muted ms-3 font-mono text-xs break-all">
+                    {#each plan.paths as path (path)}
+                      <li>{path}</li>
+                    {/each}
+                  </ul>
+                </div>
+              {/each}
               {#each session.pull_requests as pr (pr.number)}
                 <div class="flex flex-wrap items-baseline gap-x-2 text-sm" data-testid="board-pr">
                   <a class="underline" href={pr.url} target="_blank" rel="noreferrer">#{pr.number}</a>
@@ -117,7 +130,8 @@
         </ul>
         <Text size="tiny" color="muted">
           sloppod writes this from what it tracks: the sessions on the repository with their work items, the files each branch
-          changes, and open pull requests. Work leaves it once it merges, closes or its session ends.
+          changes and open pull requests, along with the plans sessions post for changes no diff shows yet. Work leaves it once it
+          merges, closes or its session ends.
         </Text>
         {#if others.length > 0}
           <section class="flex flex-col gap-1" data-testid="board-others">

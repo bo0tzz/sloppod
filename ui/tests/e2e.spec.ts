@@ -7324,7 +7324,7 @@ test('an active item that still waits on others offers a run aimed at it in its 
   await expect(run).toHaveCount(0);
 });
 
-test("a repository's board shows its sessions with their items, branches and pull requests, linked from sessions and items (ADR 33)", async ({ page }) => {
+test("a repository's board shows its sessions with their items, branches, pull requests and plans, linked from sessions and items (ADR 33)", async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Restyle the landing page ${Math.random().toString(36).slice(2, 8)}`;
   const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
@@ -7341,6 +7341,7 @@ test("a repository's board shows its sessions with their items, branches and pul
     data: {
       branches: [{ branch: session.branch, files }],
       pull_requests: [{ number: 77, branch: session.branch }],
+      plans: [{ text: 'Moving the routes under one layout.\nRenaming load().', paths: ['src/routes', 'src/lib/load.ts'], branch: session.branch }],
     },
   });
 
@@ -7357,6 +7358,11 @@ test("a repository's board shows its sessions with their items, branches and pul
   await expect(branch.getByText('src/routes/page-9.svelte')).toBeHidden();
   await branch.getByText('2 more').click();
   await expect(branch.getByText('src/routes/page-9.svelte')).toBeVisible();
+  // So is the plan it posted, with the paths it touches.
+  const plan = row.getByTestId('board-plan');
+  await expect(plan).toContainText(`on ${session.branch}`);
+  await expect(plan).toContainText('Renaming load().');
+  await expect(plan.getByText('src/lib/load.ts')).toBeVisible();
 
   // Its item opens in its graph, and the item leads back to the board of the repository it names.
   await row.getByTestId('board-item').getByRole('link', { name: title }).click();

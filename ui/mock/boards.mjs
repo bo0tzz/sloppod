@@ -3,18 +3,19 @@
 // mock has no GitHub to compare branches against.
 import { sessionWorkItem, workItem } from './work.mjs';
 
-/** Branch and pull request posts by session id: { repo?, branches: [...], pull_requests: [...] }. */
+/** Branch, pull request and plan posts by session id: { repo?, branches: [...], pull_requests: [...], plans: [...] }. */
 const posts = new Map();
 
 const ended = (data) => data.deleted_at || data.archived_at || data.settled_at || data.phase === 'stopped';
 
-/** Sets a session's branch and pull request posts, as pushes and the pull request watcher would. */
-export function setBoardPosts(session, { repo, branches = [], pull_requests = [] }) {
+/** Sets a session's branch, pull request and plan posts, as pushes, the pull request watcher and `post_plan` would. */
+export function setBoardPosts(session, { repo, branches = [], pull_requests = [], plans = [] }) {
   const now = new Date().toISOString();
   posts.set(session.data.id, {
     repo: (repo ?? session.data.repo ?? '').toLowerCase(),
     branches: branches.map((b) => ({ base: 'main', files: [], updated_at: now, ...b })),
     pull_requests: pull_requests.map((pr) => ({ base: 'main', state: 'OPEN', created_at: now, updated_at: now, ...pr })),
+    plans: plans.map((p, i) => ({ id: `plan-${i}`, paths: [], created_at: now, updated_at: now, ...p })),
   });
 }
 
@@ -39,6 +40,7 @@ function board(repo, sessions) {
         url: `https://github.com/${repo}/pull/${pr.number}`,
         ...pr,
       })),
+      plans: pushed?.plans ?? [],
       first: own ? data.created_at : (pushed.branches[0]?.updated_at ?? data.created_at),
     });
   }

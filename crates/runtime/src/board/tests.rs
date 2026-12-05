@@ -658,3 +658,414 @@ async fn an_item_handed_back_leaves_the_board(db: PgPool) {
     assert_eq!(notices.len(), 1);
     assert!(!notices[0].contains("the feature"), "{}", notices[0]);
 }
+
+fn repo_grant(branch: &str) -> Grant {
+    Grant::new(
+        capability::REPO,
+        json!({"repo": "o/r", "access": "rw", "branch": branch}),
+    )
+}
+
+/// The plans waiting for the session's agent, as text.
+async fn plans_told(db: &PgPool, id: Uuid) -> Vec<String> {
+    db::queues(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(session, _)| *session == id)
+        .flat_map(|(_, queue)| queue)
+        .map(|message| {
+            message["blocks"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .filter(|text| text.contains(" plan "))
+        .collect()
+}
+
+async fn plan(
+    db: &PgPool,
+    hub: &Arc<Hub>,
+    session: &db::SessionRow,
+    arguments: Value,
+) -> Result<String, String> {
+    call(db, hub, session, POST_PLAN, &arguments).await
+}
+
+fn plan_id(answer: &str) -> String {
+    answer
+        .split_whitespace()
+        .nth(2)
+        .expect("Posted plan <id> …")
+        .to_owned()
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_plan_reaches_the_sessions_whose_files_it_touches(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
+    let near = session(&db, "near", &[repo_grant("sloppod/near")]).await;
+    let apart = session(&db, "apart", &[repo_grant("sloppod/apart")]).await;
+    fake.changes("sloppod/near", &["src/api/routes.rs"]);
+    fake.changes("sloppod/apart", &["docs/guide.md", "src/apiary.rs"]);
+    for (s, branch) in [(&near, "sloppod/near"), (&apart, "sloppod/apart")] {
+        branch_changed(&db, &hub, &fake, s, "o/r", branch, None)
+            .await
+            .unwrap();
+    }
+
+    let answer = plan(
+        &db,
+        &hub,
+        &poster,
+        json!({"what": "Moving the API routes into one module.\nRename `routes()`.", "paths": ["./src/api/"]}),
+    )
+    .await
+    .unwrap();
+    assert!(answer.contains("\"near\""), "{answer}");
+    assert!(!answer.contains("\"apart\""), "{answer}");
+    let id = plan_id(&answer);
+    let told = plans_told(&db, near.id).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    for part in [
+        "\"poster\"",
+        &id,
+        "`src/api/routes.rs`, which your work changes",
+        "> Rename `routes()`.",
+        "authorizes nothing",
+    ] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    assert!(plans_told(&db, apart.id).await.is_empty(), "nothing shared");
+    assert!(plans_told(&db, poster.id).await.is_empty());
+
+    // A session whose work comes to overlap it later hears of it then, once.
+    let late = session(&db, "late", &[repo_grant("sloppod/late")]).await;
+    fake.changes("sloppod/late", &["src/api/auth.rs"]);
+    for _ in 0..2 {
+        branch_changed(&db, &hub, &fake, &late, "o/r", "sloppod/late", None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(plans_told(&db, late.id).await.len(), 1);
+    // Not the poster's own sub-session, which its parent coordinates.
+    let child = session(&db, "child", &[repo_grant("sloppod/poster-child")]).await;
+    db::set_parent(&db, child.id, poster.id).await.unwrap();
+    fake.changes("sloppod/poster-child", &["src/api/routes.rs"]);
+    branch_changed(
+        &db,
+        &hub,
+        &fake,
+        &child,
+        "o/r",
+        "sloppod/poster-child",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(plans_told(&db, child.id).await.is_empty());
+
+    // Changed: told again. Only its own session may change or withdraw it.
+    assert!(
+        plan(
+            &db,
+            &hub,
+            &near,
+            json!({"id": id, "what": "mine now", "paths": ["x"]})
+        )
+        .await
+        .is_err()
+    );
+    plan(
+        &db,
+        &hub,
+        &poster,
+        json!({"id": id, "what": "Moving them into `src/api/mod.rs`."}),
+    )
+    .await
+    .unwrap();
+    let told = plans_told(&db, near.id).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("changed its plan"), "{}", told[1]);
+    assert!(
+        call(&db, &hub, &near, WITHDRAW_PLAN, &json!({"id": id}))
+            .await
+            .is_err()
+    );
+
+    // The board shows it, and search finds it by its words and by path.
+    let search = |arguments: Value| {
+        let (db, hub, near) = (&db, &hub, &near);
+        async move { call(db, hub, near, SEARCH_BOARD, &arguments).await.unwrap() }
+    };
+    let all = search(json!({})).await;
+    assert!(all.contains(&format!("plan {id}")), "{all}");
+    assert!(
+        all.contains("branch `sloppod/apart`"),
+        "sloppod's own too: {all}"
+    );
+    assert!(search(json!({"query": "SRC/API/MOD"})).await.contains(&id));
+    let by_path = search(json!({"path": "src/api"})).await;
+    assert!(
+        by_path.contains(&id) && !by_path.contains("sloppod/apart"),
+        "{by_path}"
+    );
+    assert!(
+        call(
+            &db,
+            &hub,
+            &near,
+            SEARCH_BOARD,
+            &json!({"repo": "else/where"})
+        )
+        .await
+        .is_err(),
+        "a repository it doesn't hold"
+    );
+
+    // Withdrawn: the sessions it reached hear so, and it's gone.
+    call(&db, &hub, &poster, WITHDRAW_PLAN, &json!({"id": id}))
+        .await
+        .unwrap();
+    let told = plans_told(&db, near.id).await;
+    assert!(told[2].contains("withdrew its plan"), "{}", told[2]);
+    assert!(!search(json!({})).await.contains(&id));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_plan_goes_away_with_its_work(db: PgPool) {
+    let hub = hub(&db);
+    let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
+    let plans = || async {
+        db::board_posts(&db, "dev", "o/r")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.kind == "plan")
+            .map(|p| p.branch.unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        plan(
+            &db,
+            &hub,
+            &poster,
+            json!({"what": "w", "paths": ["a"], "branch": "main"})
+        )
+        .await
+        .is_err(),
+        "only its own branches"
+    );
+    assert!(
+        plan(&db, &hub, &poster, json!({"what": "w", "paths": ["../a"]}))
+            .await
+            .is_err()
+    );
+    for branch in ["sloppod/poster", "sloppod/poster-docs"] {
+        plan(
+            &db,
+            &hub,
+            &poster,
+            json!({"what": "w", "paths": ["a"], "branch": branch}),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(plans().await, ["sloppod/poster", "sloppod/poster-docs"]);
+
+    // The pull request from its branch merges: that branch's plan ends.
+    db::post_pull(
+        &db,
+        &db::PullSeen {
+            owner: "dev",
+            repo: "o/r",
+            session: poster.id,
+            number: 3,
+            branch: "sloppod/poster-docs",
+            base: "main",
+            state: "MERGED",
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(plans().await, ["sloppod/poster"]);
+
+    // The session ends: the rest go.
+    db::mark_deleted(&db, poster.id).await.unwrap();
+    assert!(plans().await.is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_plan_reaches_sessions_on_neighbouring_items_with_the_graphs_grant(db: PgPool) {
+    let hub = hub(&db);
+    let actor = crate::work::Actor {
+        user: "dev",
+        session: None,
+    };
+    let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap();
+    let item = |title: &str, parent_id: Option<Uuid>| crate::work::NewItem {
+        title: title.into(),
+        description: String::new(),
+        parent_id,
+        after: None,
+    };
+    let parent = crate::work::create_item(&db, actor, graph.id, &item("feature", None))
+        .await
+        .unwrap();
+    let mut steps = Vec::new();
+    for title in ["first", "second", "third"] {
+        steps.push(
+            crate::work::create_item(&db, actor, graph.id, &item(title, Some(parent.id)))
+                .await
+                .unwrap(),
+        );
+    }
+    let elsewhere = crate::work::create_item(&db, actor, graph.id, &item("elsewhere", None))
+        .await
+        .unwrap();
+    let work = Grant::new(
+        capability::WORK,
+        json!({"graph": graph.id, "name": "g", "level": "track"}),
+    );
+    let on = async |title: &str, item: Uuid, grants: &[Grant]| {
+        let s = session(&db, title, grants).await;
+        crate::work::claim(&db, actor, item, s.id).await.unwrap();
+        session_started(&db, &hub, &s, Some(item)).await.unwrap();
+        s
+    };
+    let sibling = on("sibling", steps[1].id, std::slice::from_ref(&work)).await;
+    let blind = on("blind", steps[2].id, &[]).await;
+    let apart = on("apart", elsewhere.id, std::slice::from_ref(&work)).await;
+    let poster = on(
+        "poster",
+        steps[0].id,
+        &[work.clone(), repo_grant("sloppod/poster")],
+    )
+    .await;
+
+    plan(
+        &db,
+        &hub,
+        &poster,
+        json!({"what": "Renaming the shared helper.", "paths": ["src/shared.rs"]}),
+    )
+    .await
+    .unwrap();
+    let told = plans_told(&db, sibling.id).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("\"first\""), "{}", told[0]);
+    assert!(
+        plans_told(&db, blind.id).await.is_empty(),
+        "no grant of the graph"
+    );
+    assert!(
+        plans_told(&db, apart.id).await.is_empty(),
+        "not a neighbour"
+    );
+
+    // A session starting on a neighbouring item later hears of it as it starts.
+    let blocked = crate::work::create_item(&db, actor, graph.id, &item("after", None))
+        .await
+        .unwrap();
+    crate::work::add_block(&db, actor, blocked.id, steps[0].id)
+        .await
+        .unwrap();
+    let blocker = on("blocker", blocked.id, std::slice::from_ref(&work)).await;
+    assert_eq!(plans_told(&db, blocker.id).await.len(), 1);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_change_that_takes_a_plan_off_a_sessions_work_tells_it(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
+    let api = session(&db, "api", &[repo_grant("sloppod/api")]).await;
+    let ui = session(&db, "ui", &[repo_grant("sloppod/ui")]).await;
+    fake.changes("sloppod/api", &["src/api/auth.rs"]);
+    fake.changes("sloppod/ui", &["src/ui/page.ts"]);
+    for (s, branch) in [(&api, "sloppod/api"), (&ui, "sloppod/ui")] {
+        branch_changed(&db, &hub, &fake, s, "o/r", branch, None)
+            .await
+            .unwrap();
+    }
+    let id = plan_id(
+        &plan(
+            &db,
+            &hub,
+            &poster,
+            json!({"what": "w", "paths": ["src/api"]}),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(plans_told(&db, api.id).await.len(), 1);
+    assert!(plans_told(&db, ui.id).await.is_empty());
+
+    // Its paths move from one session's files to the other's: one hears it no longer applies, the other hears of it.
+    let answer = plan(&db, &hub, &poster, json!({"id": id, "paths": ["src/ui"]}))
+        .await
+        .unwrap();
+    assert!(
+        answer.contains("\"ui\"") && !answer.contains("\"api\""),
+        "{answer}"
+    );
+    let told = plans_told(&db, api.id).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[1].contains("no longer touches your work"),
+        "{}",
+        told[1]
+    );
+    assert_eq!(plans_told(&db, ui.id).await.len(), 1);
+
+    // A change that keeps it off the first session's work tells it nothing more; one that brings it back does.
+    plan(&db, &hub, &poster, json!({"id": id, "what": "w2"}))
+        .await
+        .unwrap();
+    assert_eq!(plans_told(&db, api.id).await.len(), 2);
+    plan(&db, &hub, &poster, json!({"id": id, "paths": ["src"]}))
+        .await
+        .unwrap();
+    let told = plans_told(&db, api.id).await;
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[2].contains("changed its plan"), "{}", told[2]);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_change_delivered_meanwhile_is_not_taken_back(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
+    let api = session(&db, "api", &[repo_grant("sloppod/api")]).await;
+    fake.changes("sloppod/api", &["src/api/auth.rs"]);
+    branch_changed(&db, &hub, &fake, &api, "o/r", "sloppod/api", None)
+        .await
+        .unwrap();
+    let id: Uuid = plan_id(
+        &plan(
+            &db,
+            &hub,
+            &poster,
+            json!({"what": "w", "paths": ["src/api"]}),
+        )
+        .await
+        .unwrap(),
+    )
+    .parse()
+    .unwrap();
+
+    // The plan changes, and a push of the other session's is read before the change's own delivery runs: that tells
+    // it of the new version, which the change mustn't then take back.
+    let changed = db::edit_plan(&db, poster.id, id, Some("w2"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    branch_changed(&db, &hub, &fake, &api, "o/r", "sloppod/api", None)
+        .await
+        .unwrap();
+    plans::dropped(&db, &hub, &poster, &changed).await.unwrap();
+    let told = plans_told(&db, api.id).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("changed its plan"), "{}", told[1]);
+    assert!(!told.iter().any(|t| t.contains("no longer touches")));
+    assert_eq!(db::plan_told(&db, id).await.unwrap(), [api.id]);
+}

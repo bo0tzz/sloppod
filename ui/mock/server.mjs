@@ -3541,7 +3541,7 @@ const server = http.createServer(async (req, res) => {
       if (!session) return json(res, 404, { error: 'session not found' });
       return json(res, 200, createHighlight(session, url.searchParams.get('text') ?? 'Look at this'));
     }
-    // Sets a session's branch and pull request posts on a board (ADR 33): { repo?, branches, pull_requests }.
+    // Sets a session's branch, pull request and plan posts on a board (ADR 33): { repo?, branches, pull_requests, plans }.
     if (url.pathname === '/_mock/board' && req.method === 'POST') {
       const session = sessions.get(url.searchParams.get('session') ?? '');
       if (!session) return json(res, 404, { error: 'session not found' });
