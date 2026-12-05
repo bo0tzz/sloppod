@@ -44,6 +44,7 @@ Extension points so far:
 | Placement backend | Creates, suspends and deletes session pods ([ADR 16](0016-agent-sandbox.md)) |
 | Memory provider | Memory storage and recall ([ADR 8](0008-shared-memory-service.md)) |
 | Model provider | Offers models of Anthropic-compatible endpoints, and gives a session on one its grant, key and endpoint (#461) |
+| Definition source | Offers MCP servers that owners add as definitions: from an operator's resources (ToolHive first) or a catalog (the MCP Registry API) ([ADR 2](0002-capabilities.md), #405) |
 
 ### Consequences
 
