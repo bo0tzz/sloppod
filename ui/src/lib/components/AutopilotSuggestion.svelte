@@ -51,7 +51,7 @@
     <p>
       The week resets {clockTime(suggestion.weekly_reset)} with {percent(suggestion.left)} left{#if suggestion.estimate !== null},
         and {windows} before then could use about {percent(suggestion.estimate)}{/if}. Run autopilot on
-      <a class="underline" href="/work/{suggestion.graph_id}">{suggestion.graph_name}</a> until {clockTime(suggestion.ends_at)}?
+      <a class="underline" href="/work/{suggestion.graph_id}?view=autopilot">{suggestion.graph_name}</a> until {clockTime(suggestion.ends_at)}?
     </p>
     <div class="flex gap-2">
       <Button size="tiny" shape="round" loading={busy} onclick={start} data-testid="autopilot-suggestion-start">

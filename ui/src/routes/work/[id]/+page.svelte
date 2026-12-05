@@ -1,14 +1,18 @@
 <script lang="ts">
-  import { Alert, Button, Field, Heading, Input, LoadingSpinner, Select, Text } from '@immich/ui';
+  import { Alert, Button, Checkbox, Field, Heading, Input, LoadingSpinner, Select, Text } from '@immich/ui';
   import { page } from '$app/state';
-  import { api, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { api, type AutopilotRun, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { clockTime } from '#lib/format.ts';
   import AutopilotSection from '#lib/components/AutopilotSection.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import WorkItemModal from '#lib/components/WorkItemModal.svelte';
   import WorkItemRow from '#lib/components/WorkItemRow.svelte';
-  import { siblings, states, tree } from '#lib/work.ts';
+  import { readStored, writeStored } from '#lib/storage.ts';
+  import { settled, siblings, visibleTree } from '#lib/work.ts';
 
   const graphId = $derived(page.params.id ?? '');
+  /** The graph's items, or its autopilot (ADR 32), each a view of its own. */
+  const view = $derived(page.url.searchParams.get('view') === 'autopilot' ? 'autopilot' : 'items');
   let graph = $state<(WorkGraph & { items: WorkItem[] }) | null>(null);
   let ready = $state<WorkItem[]>([]);
   let error = $state<string | null>(null);
@@ -19,6 +23,9 @@
   /** The item being dragged to a new rank. */
   let dragging = $state<string | null>(null);
 
+  /** The autopilot run going, said on the items view too, so a run isn't out of sight there. */
+  let run = $state<AutopilotRun | null>(null);
+
   async function load() {
     try {
       [graph, ready] = await Promise.all([api.getWorkGraph(graphId), api.workFrontier(graphId)]);
@@ -28,13 +35,64 @@
     }
   }
 
+  function loadRun() {
+    api.getAutopilot(graphId).then(
+      (autopilot) => (run = autopilot.run),
+      () => (run = null),
+    );
+  }
+  $effect(() => {
+    if (graphId && view === 'items') loadRun();
+  });
+
   $effect(() => {
     if (graphId) void load();
   });
 
   const items = $derived(graph?.items ?? []);
-  const readyIds = $derived(new Set(ready.map((i) => i.id)));
+  // A link to one item ('?item=<id>', as the home page's ready list has) opens it.
+  $effect(() => {
+    const linked = page.url.searchParams.get('item');
+    if (linked) opened = linked;
+  });
   const open = (item: WorkItem) => (opened = item.id);
+
+  /** How many of the ready items show before "Show all". */
+  const READY_SHOWN = 8;
+  let allReady = $state(false);
+
+  /** Done and dropped items are left out of the tree unless asked for; most of a graph that's been worked on is. */
+  let finished = $state(false);
+  let filter = $state('');
+  const finishedCount = $derived(items.filter(settled).length);
+
+  /** The items whose parts are folded away, kept per graph in the browser. */
+  let collapsed = $state(new Set<string>());
+  const collapsedKey = $derived(`sloppod.work.collapsed.${graphId}`);
+  $effect(() => {
+    try {
+      collapsed = new Set(JSON.parse(readStored(collapsedKey) ?? '[]') as string[]);
+    } catch {
+      collapsed = new Set();
+    }
+  });
+  function toggle(item: WorkItem) {
+    const next = new Set(collapsed);
+    if (!next.delete(item.id)) next.add(item.id);
+    collapsed = next;
+    writeStored(collapsedKey, next.size > 0 ? JSON.stringify([...next]) : null);
+  }
+
+  const rows = $derived(visibleTree(items, { finished, collapsed, filter }));
+  const parentOptions = $derived([
+    { value: '', label: 'Top level' },
+    ...items.filter((i) => !settled(i)).map((i) => ({ value: i.id, label: i.title })),
+  ]);
+
+  function addPart(item: WorkItem) {
+    parent = item.id;
+    document.querySelector<HTMLInputElement>('[data-testid="work-new-title"] input')?.focus();
+  }
 
   async function act(change: () => Promise<unknown>) {
     busy = true;
@@ -67,6 +125,11 @@
     const at = without.findIndex((i) => i.id === target.id) + (from < to ? 1 : 0);
     void act(() => api.moveWorkItem(moving.id, { after: at === 0 ? null : without[at - 1].id }));
   }
+
+  const views = [
+    { id: 'items', label: 'Items', href: '?' },
+    { id: 'autopilot', label: 'Autopilot', href: '?view=autopilot' },
+  ];
 </script>
 
 <svelte:head>
@@ -76,57 +139,68 @@
 <div class="flex h-full min-h-0 flex-col">
   <ChatHeader title={graph?.name ?? 'Work graph'} subtitle="Work graph" mono={false} />
   <div class="min-h-0 grow overflow-y-auto">
-    <div class="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6">
+    <div class="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-4">
+      <div class="flex gap-1 border-b border-light-200" role="tablist" aria-label="Graph views">
+        {#each views as tab (tab.id)}
+          <a
+            href={tab.href}
+            role="tab"
+            aria-selected={view === tab.id}
+            class="-mb-px border-b-2 px-3 py-2 text-sm font-medium {view === tab.id
+              ? 'border-primary text-primary'
+              : 'text-muted border-transparent hover:text-current'}"
+            data-sveltekit-replacestate
+            data-sveltekit-noscroll>{tab.label}</a
+          >
+        {/each}
+      </div>
+
       {#if error}
         <Alert color="danger" size="small">{error}</Alert>
       {/if}
-      {#if !graph}
+      <!-- Kept while the items show, so a run being set up there keeps its choices. -->
+      <div class={view === 'autopilot' ? '' : 'hidden'}>
+        <AutopilotSection {graphId} {items} />
+      </div>
+      {#if view === 'items' && !graph}
         {#if !error}<div class="flex justify-center py-12"><LoadingSpinner size="large" /></div>{/if}
-      {:else}
-        <form
-          class="flex flex-wrap items-end gap-2"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void add();
-          }}
-        >
-          <div class="w-64"><Field label="New item"><Input bind:value={title} placeholder="What to get done" /></Field></div>
-          <div class="w-48">
-            <Field label="Part of">
-              <Select options={[{ value: '', label: 'Top level' }, ...items.map((i) => ({ value: i.id, label: i.title }))]} bind:value={parent} />
-            </Field>
-          </div>
-          <Button type="submit" shape="round" disabled={busy || !title.trim()}>Add</Button>
-        </form>
-
+      {:else if view === 'items'}
+        {#if run}
+          <a href="?view=autopilot" class="rounded-lg border border-primary/40 bg-primary/5 px-3 py-2 text-sm hover:underline" data-testid="work-autopilot-running">
+            Autopilot is running{run.target ? `, aimed at ${items.find((i) => i.id === run!.target)?.title ?? 'an item'}` : ` until ${clockTime(run.ends_at)}`}, with
+            {run.sessions.filter((s) => s.current).length} sessions.
+          </a>
+        {/if}
         <section class="flex flex-col gap-1" data-testid="work-ready">
-          <Heading tag="h2" size="tiny">Ready</Heading>
-          {#each ready as item (item.id)}
-            <WorkItemRow {item} {items} ready onOpen={open} />
+          <div class="flex items-baseline gap-2">
+            <Heading tag="h2" size="tiny">Up next</Heading>
+            <Text size="tiny" color="muted">{ready.length} ready, by rank</Text>
+          </div>
+          {#each allReady ? ready : ready.slice(0, READY_SHOWN) as item (item.id)}
+            <WorkItemRow {item} {items} ready path onOpen={open} />
           {:else}
             <Text size="small" color="muted">Nothing is ready to start.</Text>
           {/each}
+          {#if ready.length > READY_SHOWN}
+            <div>
+              <Button size="tiny" shape="round" variant="ghost" onclick={() => (allReady = !allReady)}>
+                {allReady ? 'Show fewer' : `Show all ${ready.length}`}
+              </Button>
+            </div>
+          {/if}
         </section>
 
-        {#each states as { state, label } (state)}
-          {@const inState = items.filter((i) => i.state === state && !readyIds.has(i.id))}
-          {#if inState.length > 0}
-            <section class="flex flex-col gap-1" data-testid="work-{state}">
-              <Heading tag="h2" size="tiny">{label}</Heading>
-              {#each inState as item (item.id)}
-                <WorkItemRow {item} {items} onOpen={open} />
-              {/each}
-            </section>
-          {/if}
-        {/each}
-
-        <AutopilotSection {graphId} {items} />
-
-        <section class="flex flex-col gap-1" data-testid="work-tree">
-          <Heading tag="h2" size="tiny">Structure</Heading>
-          <Text size="small" color="muted">Parts under what they're part of, by rank. Drag an item onto a sibling to rerank it.</Text>
+        <section class="flex flex-col gap-2" data-testid="work-tree">
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <Heading tag="h2" size="tiny" class="grow">All items</Heading>
+            <div class="w-56"><Input bind:value={filter} size="small" placeholder="Filter by title" aria-label="Filter items" /></div>
+            <label class="flex items-center gap-2 text-sm">
+              <Checkbox bind:checked={finished} size="tiny" aria-label="Show done and dropped items" />
+              Done and dropped ({finishedCount})
+            </label>
+          </div>
           <ol class="flex flex-col">
-            {#each tree(items) as { item, depth } (item.id)}
+            {#each rows as { item, depth, parts } (item.id)}
               <li
                 draggable="true"
                 class="rounded {dragging === item.id ? 'opacity-50' : ''}"
@@ -142,10 +216,39 @@
                   drop(item);
                 }}
               >
-                <WorkItemRow {item} {items} {depth} onOpen={open} />
+                <WorkItemRow
+                  {item}
+                  {items}
+                  {depth}
+                  {parts}
+                  collapsed={collapsed.has(item.id) && !filter.trim()}
+                  onToggle={toggle}
+                  onAddPart={addPart}
+                  onOpen={open}
+                />
               </li>
+            {:else}
+              <Text size="small" color="muted">{filter.trim() ? 'Nothing matches.' : 'No items yet.'}</Text>
             {/each}
           </ol>
+          <Text size="tiny" color="muted">Drag an item onto a sibling to rerank it, or open it to move it.</Text>
+          <form
+            class="flex flex-wrap items-end gap-2 border-t border-light-200 pt-3"
+            onsubmit={(event) => {
+              event.preventDefault();
+              void add();
+            }}
+          >
+            <div class="min-w-56 grow" data-testid="work-new-title">
+              <Field label="New item"><Input bind:value={title} size="small" placeholder="What to get done" /></Field>
+            </div>
+            <div class="w-56">
+              <Field label="Part of">
+                <Select size="small" options={parentOptions} bind:value={parent} />
+              </Field>
+            </div>
+            <Button type="submit" size="small" shape="round" disabled={busy || !title.trim()}>Add</Button>
+          </form>
         </section>
       {/if}
     </div>
@@ -153,5 +256,5 @@
 </div>
 
 {#if opened && graph}
-  <WorkItemModal itemId={opened} {items} onChanged={load} onClose={() => (opened = null)} />
+  <WorkItemModal itemId={opened} {items} onChanged={load} onOpen={(id) => (opened = id)} onClose={() => (opened = null)} />
 {/if}
