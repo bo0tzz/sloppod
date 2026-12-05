@@ -265,7 +265,7 @@ export type AutopilotRun = {
   groomer: string | null;
   stopped_at: string | null;
   /** `ended` at its time, `stopped` by the user, or its target `done` or `dropped`. */
-  stop_reason: 'ended' | 'stopped' | 'done' | 'dropped' | null;
+  stop_reason: 'ended' | 'spent' | 'stopped' | 'done' | 'dropped' | null;
   /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
   released: boolean;
   /** When you stopped it to wrap its sessions up: it starts nothing more, and ends at `ends_at`, 20 minutes on. */

@@ -176,6 +176,7 @@
     if (run.stop_reason === 'done') return `done, ${itemTitle(run.target)} with it`;
     if (run.stop_reason === 'dropped') return `stopped as ${itemTitle(run.target)} was dropped, its sessions wrapped up and parked`;
     if (run.stop_reason === 'ended') return 'ended at its time';
+    if (run.stop_reason === 'spent') return 'ended early, its last window too short for another session';
     if (run.released) return 'stopped, its sessions let go';
     return run.stop_requested_at ? 'stopped, its sessions wrapped up and parked' : 'stopped, its sessions parked';
   }
