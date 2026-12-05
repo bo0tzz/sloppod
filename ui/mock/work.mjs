@@ -193,7 +193,7 @@ function checkTarget(kind, target) {
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Handles `/api/v1/work/…`; `user` is who asks. */
-export async function handleWork(req, res, parts, { json, readBody, user }) {
+export async function handleWork(req, res, parts, { json, readBody, user, accounts }) {
   const method = req.method;
   const actor = user;
   try {
@@ -406,6 +406,18 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
     }
   }
 
+  /** The windows a run on `account` can end at: every five hours from the running window's reset, or from now. */
+  function windowsOf(account) {
+    const { credentials, quotas } = accounts();
+    if (credentials.find((c) => c.id === account)?.kind !== 'claude') return null;
+    const windows = quotas.find((q) => q.credential_id === account)?.windows ?? [];
+    const reset = (name) => windows.find((w) => w.window === name)?.resets_at ?? null;
+    const running = reset('five_hour') && Date.parse(reset('five_hour')) > Date.now() ? Date.parse(reset('five_hour')) : null;
+    const first = running ?? Date.now() + 5 * 3600_000;
+    const boundaries = Array.from({ length: 12 }, (_, k) => new Date(first + k * 5 * 3600_000).toISOString());
+    return { boundaries, weekly_reset: reset('seven_day'), metrics_query: true };
+  }
+
   /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */
   async function autopilotRoute(graph, rest) {
     const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'] };
@@ -414,7 +426,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
     }
     const runs = autopilotRuns.filter((r) => r.graph_id === graph).sort((a, b) => b.started_at.localeCompare(a.started_at));
     if (!rest && method === 'GET') {
-      return [200, { settings, run: runs.find((r) => !r.stopped_at) ?? null, runs: runs.filter((r) => r.stopped_at) }];
+      return [200, { settings, windows: windowsOf(settings.account), run: runs.find((r) => !r.stopped_at) ?? null, runs: runs.filter((r) => r.stopped_at) }];
     }
     if (rest === 'settings' && method === 'PUT') {
       const body = await readBody(req);
@@ -447,6 +459,7 @@ export async function handleWork(req, res, parts, { json, readBody, user }) {
         released: false,
         stop_requested_at: null,
         sessions: [],
+        pace: windowsOf(settings.account) ? { at: now(), rate: null, target: null, last_window: false, waiting: null } : null,
       };
       autopilotRuns.push(run);
       return [201, run];

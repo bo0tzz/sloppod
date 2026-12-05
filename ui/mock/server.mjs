@@ -2073,7 +2073,7 @@ async function handleApi(req, res, url) {
 
   if (parts[0] === 'credentials') return handleCredentials(req, res, parts);
   if (parts[0] === 'capabilities') return handleCapabilities(req, res, parts);
-  if (parts[0] === 'work') return handleWork(req, res, parts, { json, readBody, user: req.headers['x-forwarded-user'] ?? 'bo0tzz' });
+  if (parts[0] === 'work') return handleWork(req, res, parts, { json, readBody, user: req.headers['x-forwarded-user'] ?? 'bo0tzz', accounts: () => ({ credentials, quotas }) });
   if (parts[0] === 'quotas' && parts.length === 1 && method === 'GET') return json(res, 200, quotas);
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);

@@ -6375,9 +6375,14 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   await settings.getByRole('button', { name: 'Save' }).click();
 
   await expect(start.getByRole('button', { name: 'Start a run' })).toBeEnabled();
+  // A Claude account has windows: the run ends at the end of one of them, picked by how many.
+  await start.getByRole('combobox', { name: 'Until' }).click();
+  await expect(page.getByRole('option', { name: '(1 window)' })).toBeVisible();
+  await page.getByRole('option', { name: '(2 windows)' }).click();
   await start.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
   await expect(run).toContainText('Running on Personal');
+  await expect(run.getByTestId('autopilot-pace')).toContainText('no rate measured yet');
   await expect(run).toContainText('No sessions.');
 
   await run.getByRole('button', { name: 'Stop and park them' }).click();
