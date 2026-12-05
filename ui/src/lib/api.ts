@@ -136,8 +136,9 @@ export type NewSession = {
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
   capability: string;
-  /** For `repo`, which repository; for `work`, which of the user's graphs, by id, and at which level (`track` if not given). */
-  params?: { repo?: string; graph?: string; level?: 'read' | 'track' | 'plan' };
+  /** For `repo`, which repository; for `work`, which of the user's graphs, by id, and at which level (`track` if not
+   * given); for a server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
+  params?: { repo?: string; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
   /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
   credential?: string;
 };
@@ -517,8 +518,11 @@ export type DefinitionUpdate = { description?: string; mcp_url?: string; credent
 export type OfferedServer = {
   /** How its source names it, e.g. `toolhive/MCPServer/tools/fetch`: what adding it takes. */
   reference: string;
-  /** The object's name, a suggestion for the definition's. */
+  /** The object's name. */
   name: string;
+  /** Its name as a definition's: what it's added under when granted straight away, and suggested when added. None when
+   * sloppod keeps that name. */
+  grant_as?: string;
   /** The source's kind of object (`MCPServer`, `MCPServerEntry`, …), and which (`namespace/name`). */
   kind: string;
   object: string;
@@ -683,8 +687,8 @@ export const api = {
   /** Write access to `repo`; with `credential`, one of the user's GitHub tokens, the session acts on it as them (ADR 29). */
   addSessionRepo: (id: string, repo: string, credential?: string) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/repos`, { repo, credential }),
-  /** `params` for `work`: the graph and the level (ADR 30). */
-  grantSession: (id: string, capability: string, expires_at?: string, params?: { graph: string; level: WorkLevel }) =>
+  /** `params` for `work`: the graph and the level (ADR 30); for a server a source offers, its reference. */
+  grantSession: (id: string, capability: string, expires_at?: string, params?: { graph: string; level: WorkLevel } | { offered: string }) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
   listWorkGraphs: () => call<WorkGraph[]>('GET', '/work/graphs'),
   createWorkGraph: (name: string) => call<WorkGraph>('POST', '/work/graphs', { name }),

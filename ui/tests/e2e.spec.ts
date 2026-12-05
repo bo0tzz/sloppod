@@ -4809,6 +4809,60 @@ test('an offered server that takes a header from a Secret is added with a token 
   await expect(tokens.getByTestId('credential')).toHaveCount(0);
 });
 
+/** Deletes the user's capabilities, e.g. those granting an offered server added. */
+async function deleteCapabilities(page: Page) {
+  const listed: { id: string }[] = await (await page.request.get('/api/v1/capabilities')).json();
+  for (const definition of listed) await page.request.delete(`/api/v1/capabilities/${definition.id}`);
+}
+
+test("an offered server that needs no credential is granted straight away, and added as the user's then", async ({ page }) => {
+  try {
+    await createSession(page, 'Look at the traces');
+    await page.getByRole('button', { name: 'Session actions' }).click();
+    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    const grants = page.getByTestId('grants');
+    await grants.getByTestId('add-grant').getByRole('combobox', { name: 'Grant' }).click();
+    // One that takes a header from a Secret, or isn't available, has to be added in Settings first.
+    await expect(page.getByRole('option', { name: /kubesearch/ })).toHaveCount(0);
+    await expect(page.getByRole('option', { name: /notion/ })).toHaveCount(0);
+    // One named like a built-in is added under another name in Settings first.
+    await expect(page.getByRole('option', { name: 'github (offered)' })).toHaveCount(0);
+    await page.getByRole('option', { name: 'victoriatraces (offered)' }).click();
+    await grants.getByTestId('add-grant').getByRole('button', { name: 'Grant' }).click();
+    await expect(grants.getByTestId('grant-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
+
+    await page.goto('/settings');
+    const section = page.getByTestId('capabilities');
+    const listed = section.getByTestId('capability');
+    await expect(listed).toHaveCount(1);
+    await expect(listed.getByTestId('capability-source')).toContainText('Follows MCPServer observability/victoriatraces');
+    await expect(section.getByTestId('offered-server').filter({ hasText: 'victoriatraces' })).toContainText('Added as victoriatraces');
+  } finally {
+    await deleteCapabilities(page);
+  }
+});
+
+test("the card starts a session with an offered server, added as the user's", async ({ page }) => {
+  try {
+    await openNewSession(page);
+    const card = page.getByTestId('starting-card');
+    await expect(card.getByTestId('capability-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
+    await expect(card.getByTestId('capability-kubesearch')).toHaveCount(0);
+    await expect(card.getByTestId('capability-github')).toHaveCount(1);
+    await card.getByTestId('capability-victoriatraces').getByRole('checkbox').click();
+    await page.getByRole('textbox', { name: 'Prompt' }).fill('Look at the traces');
+    await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+    await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+    await page.getByRole('button', { name: 'Session actions' }).click();
+    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await expect(page.getByTestId('grants').getByTestId('grant-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
+    const listed: { name: string; source?: { reference: string } }[] = await (await page.request.get('/api/v1/capabilities')).json();
+    expect(listed.map((d) => [d.name, d.source?.reference])).toEqual([['victoriatraces', 'toolhive/MCPServer/observability/victoriatraces']]);
+  } finally {
+    await deleteCapabilities(page);
+  }
+});
+
 test('reviews and approves updates to existing issues', async ({ page }) => {
   await createSession(page, 'Tidy the issues in sloppod');
   const card = page.getByTestId('proposal-card');

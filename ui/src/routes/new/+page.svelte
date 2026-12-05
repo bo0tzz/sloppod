@@ -15,6 +15,7 @@
   import { Attachments } from '#lib/attachments.svelte.ts';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
+  import { grantableOffers } from '#lib/offered.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
 
   /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
@@ -141,8 +142,13 @@
       );
     }
     // What the card can add beyond the suggestion; without them it offers the App's repositories and built-ins alone.
-    api.listCapabilities().then(
-      (list) => (own = list.map((definition) => ({ name: definition.name, description: definition.description }))),
+    Promise.all([api.listCapabilities(), api.listOfferedServers().catch(() => [])]).then(
+      ([list, offered]) => {
+        own = [
+          ...list.map((definition) => ({ name: definition.name, description: definition.description })),
+          ...grantableOffers(offered, list).map((offer) => ({ name: offer.name, description: offer.description, offered: offer.reference })),
+        ];
+      },
       () => {},
     );
     api.listCredentials().then(
@@ -246,7 +252,10 @@
           ...(row.credential ? { credential: row.credential } : {}),
         })),
       ...builtIns.map((capability) => ({ capability })),
-      ...ownChosen.map((capability) => ({ capability })),
+      ...ownChosen.map((capability): StartingGrant => {
+        const offered = own.find((o) => o.name === capability)?.offered;
+        return offered ? { capability, params: { offered } } : { capability };
+      }),
       ...graphsChosen.map((graph): StartingGrant => ({ capability: 'work', params: { graph, level: 'plan' } })),
     ];
   }
