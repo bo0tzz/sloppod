@@ -4125,13 +4125,34 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
             .unpushed_work()
     };
     assert_eq!(unpushed(db.clone()).await, None, "not reported yet");
-    db::set_checkouts(&db, s, &[checkout(false, 0)])
-        .await
-        .unwrap();
+    let at = |minutes| Utc::now() - Duration::minutes(10) + Duration::minutes(minutes);
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, at(0))
+            .await
+            .unwrap()
+    );
     assert_eq!(unpushed(db.clone()).await, Some(Vec::new()));
-    db::set_checkouts(&db, s, &[checkout(true, 2)])
-        .await
-        .unwrap();
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(true, 2)], true, at(2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
+    // A clean report taken before the dirty one, arriving after it, doesn't replace it.
+    assert!(
+        !db::set_checkouts(&db, s, &[checkout(false, 0)], true, at(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
+    // One that couldn't read every checkout and found nothing isn't taken as clean.
+    assert!(db::set_checkouts(&db, s, &[], false, at(3)).await.unwrap());
+    assert_eq!(unpushed(db.clone()).await, None);
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(true, 2)], false, at(4))
+            .await
+            .unwrap()
+    );
     assert_eq!(unpushed(db.clone()).await, Some(vec![checkout(true, 2)]));
 
     assert_eq!(

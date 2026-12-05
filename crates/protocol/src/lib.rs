@@ -869,6 +869,13 @@ pub mod link {
             checkouts: Vec<Checkout>,
             #[serde(default)]
             requested: bool,
+            /// Whether every checkout could be read; an incomplete report can't show the work is all pushed.
+            #[serde(default)]
+            complete: bool,
+            /// When the supervisor started taking it, in milliseconds since the epoch: of two reports, the one
+            /// taken later stands, whichever arrives last.
+            #[serde(default)]
+            taken_at: u64,
         },
         /// How many of the agent's commands are running, foreground or in the background; sent when it changes.
         Commands {

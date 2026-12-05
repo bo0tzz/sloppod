@@ -82,6 +82,8 @@ pub struct SessionRow {
     pub pinned: bool,
     /// Its checkouts as its supervisor last said (ADR 25), a list of [`Checkout`]; null when it hasn't.
     checkouts: Option<Value>,
+    /// Whether that report could read every checkout; an incomplete one can't show the work is all pushed.
+    pub checkouts_complete: bool,
     /// When its agent declared it done (`finish_session`), and what it said it did: it settles once quiet, as when its
     /// pull requests have landed. Waking it, a new turn or the user writing to it clears both.
     pub finished_at: Option<DateTime<Utc>>,
@@ -130,6 +132,7 @@ impl SessionRow {
             settled_at: None,
             pinned: false,
             checkouts: None,
+            checkouts_complete: false,
             finished_at: None,
             finish_summary: None,
             tags: Value::Array(Vec::new()),
@@ -242,15 +245,15 @@ impl SessionRow {
         }
     }
 
-    /// Its checkouts that have work not pushed, as its supervisor last said; `None` when it hasn't said (ADR 25).
+    /// Its checkouts that have work not pushed, as its supervisor last said; `None` when it hasn't said (ADR 25), or
+    /// its last report couldn't read every checkout and found none: that isn't knowing there's none.
     pub fn unpushed_work(&self) -> Option<Vec<Checkout>> {
         let checkouts: Vec<Checkout> = serde_json::from_value(self.checkouts.clone()?).ok()?;
-        Some(
-            checkouts
-                .into_iter()
-                .filter(Checkout::has_unpushed_work)
-                .collect(),
-        )
+        let unpushed: Vec<Checkout> = checkouts
+            .into_iter()
+            .filter(Checkout::has_unpushed_work)
+            .collect();
+        (self.checkouts_complete || !unpushed.is_empty()).then_some(unpushed)
     }
 
     pub fn phase(&self) -> Phase {
@@ -271,7 +274,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -818,14 +821,27 @@ pub async fn set_custom_title(db: &PgPool, id: Uuid, title: &str) -> sqlx::Resul
     .map(|_| ())
 }
 
-/// Keeps the state of the session's checkouts its supervisor reported (ADR 25).
-pub async fn set_checkouts(db: &PgPool, id: Uuid, checkouts: &[Checkout]) -> sqlx::Result<()> {
-    sqlx::query("update sessions set checkouts = $2, checkouts_seen_at = now() where id = $1")
-        .bind(id)
-        .bind(serde_json::to_value(checkouts).unwrap_or_default())
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Keeps the state of the session's checkouts its supervisor reported (ADR 25), taken at `taken_at`, unless it has
+/// one taken later: reports taken one after the other may arrive, or be handled, the other way round. Says whether it
+/// kept it.
+pub async fn set_checkouts(
+    db: &PgPool,
+    id: Uuid,
+    checkouts: &[Checkout],
+    complete: bool,
+    taken_at: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4 \
+         where id = $1 and (checkouts_seen_at is null or checkouts_seen_at < $4)",
+    )
+    .bind(id)
+    .bind(serde_json::to_value(checkouts).unwrap_or_default())
+    .bind(complete)
+    .bind(taken_at)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Notes that the session's agent is being nudged to push the work of its checkouts in the state `nudged` stands for,
