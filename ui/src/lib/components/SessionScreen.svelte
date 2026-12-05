@@ -27,6 +27,7 @@
   import { api, type Proposal } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, timeAgo, tokens } from '#lib/format.ts';
   import { toolTitle } from '#lib/presentation.ts';
+  import { boardHref } from '#lib/repos.ts';
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
   import { sessionSidebar } from '#lib/session-sidebar.svelte.ts';
@@ -815,7 +816,12 @@
   </div>
 {:else}
   <div class="flex h-full min-h-0 flex-col" data-testid="session-screen">
-    <ChatHeader {title} subtitle={session ? (session.repo ?? 'No repository') : undefined} mono={Boolean(session?.repo)}>
+    <ChatHeader
+      {title}
+      subtitle={session ? (session.repo ?? 'No repository') : undefined}
+      subtitleHref={session?.repo ? boardHref(session.repo) : undefined}
+      mono={Boolean(session?.repo)}
+    >
       {#snippet actions()}
         {#if session}
           <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={waitingOnYou} archived={Boolean(session.archived_at)} unknown={showReconnecting} />

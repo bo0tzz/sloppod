@@ -17,6 +17,7 @@
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import { linkedRepositories } from '#lib/work.ts';
 
   /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
   const DRAFT = 'new';
@@ -213,10 +214,7 @@
     item = picked;
     if (draft) text = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
-    const linked = picked.links
-      .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
-      .map((link) => link.target.split('#')[0].toLowerCase());
-    itemRepo = linked.map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
+    itemRepo = linkedRepositories(picked).map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
     suggestRepo(null);
     textarea?.focus();
   }

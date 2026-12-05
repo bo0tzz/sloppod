@@ -14,6 +14,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
+import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
 import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
@@ -2237,6 +2238,7 @@ async function handleApi(req, res, url) {
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
   if (parts[0] === 'tags') return handleTags(req, res, parts, { json, readBody, sessions });
+  if (parts[0] === 'boards') return handleBoards(req, res, parts, { json, sessions });
 
   if (parts[0] === 'storage' && parts.length === 1 && method === 'GET') {
     // Every session has a volume, of 20 GB, deleted ones too; and one whose session nobody knows.
@@ -3193,6 +3195,9 @@ async function seed() {
   third.data.created_at = ago(40);
   third.data.updated_at = ago(3);
   third.data.active_at = ago(3);
+  setBoardPosts(third, {
+    branches: [{ branch: third.data.branch, files: ['mise.toml', 'crates/runtime/src/crd.rs'], updated_at: ago(5) }],
+  });
 
   const fourth = seeded({ prompt: 'What does park and wake mean for a session?', title: 'Park and wake' });
   reply(
@@ -3535,6 +3540,13 @@ const server = http.createServer(async (req, res) => {
       const session = sessions.get(url.searchParams.get('session') ?? '');
       if (!session) return json(res, 404, { error: 'session not found' });
       return json(res, 200, createHighlight(session, url.searchParams.get('text') ?? 'Look at this'));
+    }
+    // Sets a session's branch and pull request posts on a board (ADR 33): { repo?, branches, pull_requests }.
+    if (url.pathname === '/_mock/board' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      setBoardPosts(session, await readBody(req));
+      return json(res, 200, {});
     }
     // Puts a session in a phase, as if its agent were there: for tests of lists of sessions.
     if (url.pathname === '/_mock/phase' && req.method === 'POST') {

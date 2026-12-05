@@ -7,9 +7,10 @@
   let {
     title,
     subtitle,
+    subtitleHref,
     mono = true,
     actions,
-  }: { title: string; subtitle?: string; mono?: boolean; actions?: Snippet } = $props();
+  }: { title: string; subtitle?: string; /** Where the subtitle leads, if anywhere. */ subtitleHref?: string; mono?: boolean; actions?: Snippet } = $props();
 </script>
 
 <header class="border-light-200 flex h-14 shrink-0 items-center gap-1 border-b ps-1 pe-2 md:gap-2 md:ps-2">
@@ -36,7 +37,9 @@
   {/if}
   <div class="flex min-w-0 grow flex-col">
     <h1 class="truncate text-sm leading-tight font-semibold md:text-base" data-testid="session-title">{title}</h1>
-    {#if subtitle}
+    {#if subtitle && subtitleHref}
+      <a href={subtitleHref} class="text-muted truncate text-xs hover:underline {mono ? 'font-mono' : ''}" data-testid="session-subtitle">{subtitle}</a>
+    {:else if subtitle}
       <span class="text-muted truncate text-xs {mono ? 'font-mono' : ''}" data-testid="session-subtitle">{subtitle}</span>
     {/if}
   </div>

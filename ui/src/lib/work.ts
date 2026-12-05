@@ -171,3 +171,23 @@ export function waitingOn(item: WorkItem, items: WorkItem[]): { blocker: WorkIte
   }
   return waiting;
 }
+
+/** The repositories of the issues and pull requests an item links, lowercase, in link order. */
+export function linkedRepositories(item: Pick<WorkItem, 'links'>): string[] {
+  const repos = item.links
+    .filter((link) => link.kind === 'issue' || link.kind === 'pull_request')
+    .map((link) => link.target.split('#')[0].toLowerCase());
+  return [...new Set(repos)];
+}
+
+/**
+ * The repositories an item names: those of the issues and pull requests it links and where its wrap-up left its work,
+ * or, for one that names none, the nearest item it's part of that does.
+ */
+export function itemRepositories(item: WorkItem, items: WorkItem[]): string[] {
+  for (const at of [item, ...ancestors(item, items).reverse()]) {
+    const named = [...linkedRepositories(at), ...(at.wrapped_up?.repo ? [at.wrapped_up.repo.toLowerCase()] : [])];
+    if (named.length > 0) return [...new Set(named)];
+  }
+  return [];
+}

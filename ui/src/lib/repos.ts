@@ -16,3 +16,8 @@ export function offeredRepositories(repositories: string[], writable?: string[])
     ...readOnly.map((repo) => ({ value: repo, label: `${repo} (read-only)` })),
   ];
 }
+
+/** The page of a repository's board (ADR 33), for `owner/name`. */
+export function boardHref(repo: string): string {
+  return `/repos/${repo.split('/').map(encodeURIComponent).join('/')}`;
+}
