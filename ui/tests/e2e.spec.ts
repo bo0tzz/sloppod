@@ -4656,6 +4656,22 @@ test('a draft survives a page reload', async ({ page }) => {
   await expect(box).toHaveValue('');
 });
 
+test("a new session's draft is kept while the user looks elsewhere, until it's sent", async ({ page }) => {
+  await page.goto('/new');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Half a new thought');
+  await page.goto('/settings');
+  await page.getByRole('link', { name: 'New session' }).click();
+  await expect(page).toHaveURL(/\/new$/);
+  await expect(box).toHaveValue('Half a new thought');
+
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  await page.getByRole('link', { name: 'New session' }).click();
+  await expect(page).toHaveURL(/\/new$/);
+  await expect(box).toHaveValue('');
+});
+
 test('a message a reload cut off is sent once the session loads', async ({ page }) => {
   const id = await createSession(page, 'Send what I left unconfirmed in sloppod');
   await finishTurn(page);

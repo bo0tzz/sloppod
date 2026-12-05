@@ -9,9 +9,13 @@
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import Composer from '#lib/components/Composer.svelte';
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
+  import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
 
-  let text = $state('');
+  /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
+  const DRAFT = 'new';
+  let text = $state(loadDraft(DRAFT));
+  $effect(() => saveDraft(DRAFT, text));
   let sending = $state(false);
   let error = $state<{ message: string; noAccount: boolean } | null>(null);
   let repos = $state<string[]>([]);
@@ -260,6 +264,7 @@
         work_item: item?.id,
       });
       sessions.upsert(session);
+      saveDraft(DRAFT, '');
       await goto(`/sessions/${session.id}`);
     } catch (e) {
       error = {
