@@ -596,6 +596,7 @@ const RETRACT_CLIPBOARD: &str = "retract_clipboard";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
 const NAME_SESSION: &str = "name_session";
+const FINISH_SESSION: &str = "finish_session";
 const ADD_TAG: &str = "add_tag";
 const REMOVE_TAG: &str = "remove_tag";
 
@@ -707,6 +708,10 @@ fn listed(
         tools.push(retract_highlight_tool());
         tools.push(copy_to_clipboard_tool());
         tools.push(retract_clipboard_tool());
+    }
+    // A sub-session's `report_done` says it's done, to its parent; a reviewer's verdict ends its round.
+    if matches!(context.role, SessionRole::Work) {
+        tools.push(finish_session_tool());
     }
     // A title someone chose stays theirs.
     if !custom_title {
@@ -841,6 +846,49 @@ fn withdraw_question_tool() -> Value {
     })
 }
 
+/// How long a finished session's summary may be, in characters: it's read in the list of done sessions.
+const FINISH_LIMIT: usize = 1000;
+
+fn finish_session_tool() -> Value {
+    json!({
+        "name": FINISH_SESSION,
+        "description": "Declare this session done, once its work is finished and written down (the work graph, memory, a handoff where it's needed): for a session whose work isn't a pull request (research, a question, planning, a review), or one whose pull requests are all proposed. It doesn't park the session there and then: it settles, parked and listed under Done with your summary, once every pull request it opened has merged or closed, nothing of yours waits on review or the user (no proposal in review, pending or approved, no open highlight or question), and it has been quiet for 5 minutes. Anything that reaches you after (a message, news, the user writing) takes it back, as does waking the session: call it again once you've dealt with that. Its work-graph links count as finished once it settles, so don't call it to leave work unfinished: hand that back with `wrap_up`, or unlink.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "What the session did, a line or two, for the user's list of done sessions"},
+            },
+            "required": ["summary"],
+        },
+    })
+}
+
+async fn finish_session(
+    state: &AppState,
+    session: Uuid,
+    arguments: &Value,
+) -> Result<String, String> {
+    let summary = finish_summary(arguments)?;
+    db::set_finished(&state.db, session, Some(summary))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok("Noted: the session settles once it has been quiet for 5 minutes, with every pull request it opened merged or closed and nothing of yours waiting on review or the user. Anything that reaches you before then takes this back.".into())
+}
+
+fn finish_summary(arguments: &Value) -> Result<&str, String> {
+    let summary = arguments["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("give a `summary` of what the session did")?;
+    if summary.chars().count() > FINISH_LIMIT {
+        return Err(format!(
+            "keep the summary under {FINISH_LIMIT} characters: it's read in a list"
+        ));
+    }
+    Ok(summary)
+}
+
 /// How long a session's name may be, in characters: it's read in the session list.
 pub(crate) const NAME_LIMIT: usize = 80;
 
@@ -901,6 +949,7 @@ async fn call(
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
+        FINISH_SESSION => finish_session(state, session, &arguments).await,
         ADD_TAG | REMOVE_TAG => tag_session(state, &row, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
@@ -1345,6 +1394,19 @@ mod tests {
         assert_eq!(copy_to_clipboard_tool()["name"], COPY_TO_CLIPBOARD);
         assert_eq!(retract_clipboard_tool()["name"], RETRACT_CLIPBOARD);
         assert_eq!(withdraw_question_tool()["name"], WITHDRAW_QUESTION);
+    }
+
+    #[test]
+    fn a_finish_takes_a_summary_within_its_limit() {
+        assert_eq!(finish_session_tool()["name"], FINISH_SESSION);
+        assert_eq!(
+            finish_summary(&json!({"summary": " Answered it "})),
+            Ok("Answered it")
+        );
+        assert!(finish_summary(&json!({"summary": "  "})).is_err());
+        assert!(finish_summary(&json!({})).is_err());
+        let long = "x".repeat(FINISH_LIMIT + 1);
+        assert!(finish_summary(&json!({ "summary": long })).is_err());
     }
 
     #[test]
