@@ -4479,6 +4479,23 @@ async fn a_new_message_after_a_thought_or_with_another_id_replaces_the_preview()
     )
     .await;
     assert_eq!(doing(&h).await, Some((Message, "Second.".into())));
+
+    // A full message with an id, then a reply without one: the reply is a message of its own.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", &long, Some("m3")),
+    )
+    .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("agent_message_chunk", "Last word.", None),
+    )
+    .await;
+    assert_eq!(doing(&h).await, Some((Message, "Last word.".into())));
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
 }

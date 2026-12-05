@@ -115,7 +115,7 @@ function nextDoing(was, update, at) {
   }
   if (update.sessionUpdate !== 'agent_message_chunk') return undefined;
   const chunk = update.content?.text ?? '';
-  if (was?.kind === 'message' && !was.ended && (!update.messageId || was.message === update.messageId)) {
+  if (was?.kind === 'message' && !was.ended && was.message === update.messageId) {
     if (was.text.length >= 200 || !chunk) return undefined;
     return { ...was, text: (was.text + chunk).slice(0, 200), at };
   }

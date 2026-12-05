@@ -463,7 +463,7 @@ impl Doing {
                     Some(was)
                         if was.kind == DoingKind::Message
                             && !was.ended
-                            && (message.is_none() || was.message == message) =>
+                            && was.message == message =>
                     {
                         if was.text.chars().count() >= DOING_MESSAGE_CHARS || chunk.is_empty() {
                             return None;
