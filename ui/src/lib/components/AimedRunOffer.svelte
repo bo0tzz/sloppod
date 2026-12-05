@@ -4,10 +4,11 @@
   import { api, type Autopilot, type Credential, type WorkItem } from '#lib/api.ts';
 
   /**
-   * Offered where a session is started for an item that waits on others (its blockers, or its parts): an autopilot run
-   * aimed at it (ADR 32), which works through what it needs until it's done, instead of one session.
+   * Offered where a session is started for an item that waits on others (its blockers, or its parts), and on an active
+   * item that still does: an autopilot run aimed at it (ADR 32), which works through what it needs until it's done.
+   * `onStarted` hears the run start, before the page goes to the graph's autopilot.
    */
-  let { item, disabled = false }: { item: WorkItem; disabled?: boolean } = $props();
+  let { item, disabled = false, onStarted }: { item: WorkItem; disabled?: boolean; onStarted?: () => void } = $props();
 
   let needs = $state<WorkItem[] | null>(null);
   let autopilot = $state<Autopilot | null>(null);
@@ -15,10 +16,15 @@
   let busy = $state(false);
   let groom = $state(true);
 
+  // Again whenever the item is, as its marks, blocks and state change what it needs; another item starts afresh.
+  let shownFor = '';
   $effect(() => {
     const { id, graph_id: graph } = item;
-    needs = null;
-    autopilot = null;
+    if (id !== shownFor) {
+      shownFor = id;
+      needs = null;
+      autopilot = null;
+    }
     void Promise.all([api.autopilotNeeds(graph, id), api.getAutopilot(graph), api.listCredentials()]).then(
       ([loaded, pilot, credentials]) => {
         if (item.id !== id) return;
@@ -42,7 +48,10 @@
     try {
       const started = await api.startAutopilotRun(item.graph_id, { target: item.id, groom: groom && toGroom.length > 0 });
       if (started.groom_error) toastManager.warning({ title: "The run started, but its grooming session didn't", description: started.groom_error });
-      await goto(settingsHref);
+      // Closing what it shows in may unmount this, so where it goes is taken first.
+      const to = settingsHref;
+      onStarted?.();
+      await goto(to);
     } catch (e) {
       toastManager.danger({ title: "Couldn't start the run", description: e instanceof Error ? e.message : String(e) });
       busy = false;

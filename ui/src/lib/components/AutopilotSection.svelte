@@ -9,12 +9,18 @@
   /**
    * A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to
    * name what a run is aimed at. `onRun` hears the run going (or none) whenever it's looked at, for the page to show elsewhere.
+   * Kept while hidden, it looks at the run again each time it's `shown`, as one may have started elsewhere meanwhile.
    */
   let {
     graphId,
     items = [],
+    shown = true,
     onRun,
-  }: { graphId: string; items?: WorkItem[]; onRun?: (run: AutopilotRun | null) => void } = $props();
+  }: { graphId: string; items?: WorkItem[]; shown?: boolean; onRun?: (run: AutopilotRun | null) => void } = $props();
+
+  $effect(() => {
+    if (shown) untrack(() => void refresh());
+  });
 
   $effect(() => {
     const run = autopilot?.run ?? null;
@@ -305,7 +311,7 @@
           {/if}
         </div>
         <Text size="small" color="muted">
-          To work towards one item until it's done, start a session for it: one that waits on others offers a run aimed at it.
+          To work towards one item until it's done, start a session for it, or open it if it's under way: one that waits on others offers a run aimed at it.
         </Text>
       </form>
     {/if}

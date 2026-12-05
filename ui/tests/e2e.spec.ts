@@ -6791,3 +6791,29 @@ test('an aimed run can start with a session that grooms what it needs that is no
   await run.getByRole('button', { name: 'Stop, let its sessions finish' }).click();
   await expect(run).toHaveCount(0);
 });
+
+test('an active item that still waits on others offers a run aimed at it in its dialog', async ({ page }) => {
+  const name = await workGraph(page, ['Epic']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const epic = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.find((i: { title: string }) => i.title === 'Epic').id;
+  // Epic is under way, and its part isn't done yet.
+  const part = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title: 'Part', parent_id: epic } })).json();
+  await page.request.patch(`/api/v1/work/items/${part.id}`, { data: { unattended: true } });
+  await page.request.post(`/api/v1/work/items/${epic}/state`, { data: { state: 'active' } });
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { name: string }) => c.name === 'Personal').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  await page.reload();
+
+  const detail = await openWorkItem(page, 'Epic');
+  await expect(detail.getByRole('link', { name: 'Start a session' })).toHaveCount(0);
+  const offer = detail.getByTestId('aimed-run-offer');
+  await expect(offer).toContainText('It waits on another item');
+  await offer.getByRole('button', { name: "Run autopilot until it's done" }).click();
+  await expect(page).toHaveURL(new RegExp(`/work/${graph}\\?view=autopilot$`));
+  await expect(page.getByTestId('work-item-detail')).toHaveCount(0);
+  const run = page.getByTestId('autopilot').getByTestId('autopilot-run');
+  await expect(run.getByTestId('autopilot-target')).toHaveText('Epic');
+  // Free the mock account for the tests after.
+  await run.getByRole('button', { name: 'Stop, let its sessions finish' }).click();
+  await expect(run).toHaveCount(0);
+});
