@@ -1,8 +1,11 @@
 <script lang="ts">
   import { Icon, Text } from '@immich/ui';
-  import { mdiSourceBranch, mdiTimerSandComplete } from '@mdi/js';
+  import { goto } from '$app/navigation';
+  import { mdiPin, mdiSourceBranch, mdiTimerSandComplete } from '@mdi/js';
   import type { Session } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, timeAgo, tokens } from '#lib/format.ts';
+  import { openMenu } from '#lib/menu.ts';
+  import { sessionActions } from '#lib/session-actions.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
   import TagFilter from './TagFilter.svelte';
@@ -77,6 +80,15 @@
     rows[Math.min(Math.max(index + step, 0), rows.length - 1)].focus();
   }
 
+  /** A session's lifecycle actions (ADR 25), on a right click or the keyboard's menu key. */
+  function oncontextmenu(event: MouseEvent, session: Session) {
+    event.preventDefault();
+    const deleted = () => {
+      if (session.id === activeId) void goto('/');
+    };
+    void openMenu(event.currentTarget as HTMLElement, sessionActions(session, { deleted }), event.button !== 2, 'top-left');
+  }
+
   let now = $state(Date.now());
   $effect(() => {
     const timer = setInterval(() => (now = Date.now()), 30_000);
@@ -91,6 +103,7 @@
       href="/sessions/{session.id}"
       aria-current={active ? 'page' : undefined}
       data-testid="session-row"
+      oncontextmenu={(event) => oncontextmenu(event, session)}
       class="flex flex-col gap-1 transition-colors {compact
         ? 'rounded-xl px-3 py-2'
         : 'border-light-200 bg-light-50 rounded-2xl border px-4 py-3'} {active
@@ -98,6 +111,9 @@
         : 'hover:bg-light-100'}"
     >
       <div class="flex items-center gap-2">
+        {#if session.pinned}
+          <Icon icon={mdiPin} size="1em" class="text-muted shrink-0" aria-label="Pinned" data-testid="session-pinned" />
+        {/if}
         <span class="min-w-0 grow truncate font-medium {compact ? 'text-sm' : ''}">
           {session.title || 'New session'}
         </span>

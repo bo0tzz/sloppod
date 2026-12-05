@@ -15,15 +15,12 @@
     mdiChevronDown,
     mdiCheckDecagramOutline,
     mdiCogOutline,
-    mdiPauseCircleOutline,
-    mdiPlayCircleOutline,
     mdiMagnifyScan,
     mdiPageLayoutSidebarRight,
     mdiShieldKeyOutline,
     mdiSourcePull,
     mdiSourceRepository,
     mdiTimerSandComplete,
-    mdiTrashCanOutline,
   } from '@mdi/js';
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
@@ -33,6 +30,7 @@
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
   import { sessionSidebar } from '#lib/session-sidebar.svelte.ts';
+  import { sessionActions } from '#lib/session-actions.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import AddRepoModal from './AddRepoModal.svelte';
   import ChatHeader from './ChatHeader.svelte';
@@ -692,17 +690,6 @@
     }
   }
 
-  async function setParked(parked: boolean) {
-    try {
-      view.setSession(await (parked ? api.parkSession(id) : api.wakeSession(id)));
-    } catch (error) {
-      toastManager.danger({
-        title: parked ? "Couldn't park the session" : "Couldn't wake the session",
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
   async function verifyHistory() {
     const confirmed = await modalManager.showDialog({
       title: 'Let other sessions read this one?',
@@ -719,28 +706,6 @@
     } catch (error) {
       toastManager.danger({
         title: "Couldn't open the session's history",
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  async function deleteSession() {
-    const confirmed = await modalManager.showDialog({
-      title: 'Delete session?',
-      prompt:
-        'It stops and leaves your sessions. For a week you can restore it from Settings, with its files, branch and ' +
-        'memory; after that it is gone for good. To just stop it for now, park it instead.',
-      confirmText: 'Delete',
-      icon: mdiTrashCanOutline,
-    });
-    if (!confirmed) return;
-    try {
-      await api.deleteSession(id);
-      sessions.remove(id);
-      await goto('/');
-    } catch (error) {
-      toastManager.danger({
-        title: "Couldn't delete the session",
         description: error instanceof Error ? error.message : String(error),
       });
     }
@@ -909,20 +874,8 @@
               $if: () => session?.kind === 'work',
               onAction: () => setAutoApproval(autoApprovals.length === 0),
             },
-            {
-              title: 'Park',
-              icon: mdiPauseCircleOutline,
-              $if: () => session?.phase === 'idle' || session?.phase === 'disconnected',
-              onAction: () => setParked(true),
-            },
-            {
-              title: 'Wake',
-              icon: mdiPlayCircleOutline,
-              $if: () => session?.phase === 'parked',
-              onAction: () => setParked(false),
-            },
             { title: 'Settings', icon: mdiCogOutline, href: '/settings' },
-            { title: 'Delete session', icon: mdiTrashCanOutline, color: 'danger', onAction: deleteSession },
+            ...(session ? sessionActions(session, { changed: (updated) => view.setSession(updated), deleted: () => void goto('/') }) : []),
           ]}
         />
       {/snippet}

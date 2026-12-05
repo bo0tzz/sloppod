@@ -112,6 +112,10 @@ pub struct Config {
     )]
     pub session_storage_max_size: u64,
 
+    /// How long a session stays idle before it's parked (ADR 25), e.g. `4h`; `off` never parks one for that.
+    #[arg(long, env = "SLOPPOD_SESSION_PARK_AFTER", default_value = "4h", value_parser = period)]
+    pub session_park_after: Period,
+
     #[arg(long, env = "SLOPPOD_SESSION_CPU")]
     pub session_cpu: Option<String>,
 
@@ -259,6 +263,38 @@ fn quantity(given: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("a storage quantity, e.g. 100Gi: {given}"))
 }
 
+/// A length of time a runtime setting waits, or none where it's turned off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period(Option<chrono::Duration>);
+
+impl Period {
+    pub fn get(self) -> Option<chrono::Duration> {
+        self.0
+    }
+}
+
+/// A period like `30m`, `4h` or `14d`; `off`, `0` or nothing for none.
+fn period(given: &str) -> Result<Period, String> {
+    let given = given.trim();
+    if matches!(given, "" | "0" | "off") {
+        return Ok(Period(None));
+    }
+    let wrong = || format!("a period like 30m, 4h or 14d, or off: {given}");
+    let unit = given.len() - given.chars().last().map_or(0, char::len_utf8);
+    let amount = given[..unit]
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(wrong)?;
+    let duration = match &given[unit..] {
+        "m" => chrono::Duration::minutes(amount),
+        "h" => chrono::Duration::hours(amount),
+        "d" => chrono::Duration::days(amount),
+        _ => return Err(wrong()),
+    };
+    Ok(Period(Some(duration)))
+}
+
 fn litellm_namespaces(given: Option<&str>, own: &str) -> Vec<String> {
     match given {
         None => vec![own.to_owned()],
@@ -285,6 +321,29 @@ mod tests {
             litellm_namespaces(Some(""), "sloppod").is_empty(),
             "empty turns it off"
         );
+    }
+
+    #[test]
+    fn a_period_is_minutes_hours_or_days_or_off() {
+        use super::period;
+        assert_eq!(
+            period("4h").unwrap().get(),
+            Some(chrono::Duration::hours(4))
+        );
+        assert_eq!(
+            period("14d").unwrap().get(),
+            Some(chrono::Duration::days(14))
+        );
+        assert_eq!(
+            period("30m").unwrap().get(),
+            Some(chrono::Duration::minutes(30))
+        );
+        for off in ["", "0", "off"] {
+            assert_eq!(period(off).unwrap().get(), None, "{off:?} turns it off");
+        }
+        for wrong in ["4", "h", "-1h", "4w", "1.5h", "4hé"] {
+            assert!(period(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

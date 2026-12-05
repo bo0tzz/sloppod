@@ -1028,6 +1028,31 @@ pub async fn park_settled(state: &AppState) {
     }
 }
 
+/// Parks the work sessions idle for longer than the cluster's `session.parkAfter` (ADR 25): no turn, nothing queued,
+/// no open question or permission request, and none of the agent's commands running. Pinned ones too: parking keeps
+/// everything, and a message wakes them. No turn is taken for it.
+pub async fn park_idle(state: &AppState) {
+    let Some(after) = state.config.session_park_after.get() else {
+        return;
+    };
+    let sessions = match db::idle_since(&state.db, chrono::Utc::now() - after).await {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing idle sessions to park");
+            return;
+        }
+    };
+    for session in sessions {
+        match park_quiet(state, &session, "idle").await {
+            Ok(true) => tracing::info!(session = %session.id, "parked an idle session"),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::info!(session = %session.id, error = %e, "not parking an idle session now")
+            }
+        }
+    }
+}
+
 /// Stops a session and deletes its pod, volume, egress policy and keys.
 pub async fn remove_session(state: &AppState, session: &db::SessionRow) -> anyhow::Result<()> {
     let id = session.id;

@@ -471,6 +471,7 @@ async fn main() -> anyhow::Result<()> {
                 inference::park_idle(&state).await;
                 subsessions::park_finished(&state).await;
                 lifecycle::park_settled(&state).await;
+                lifecycle::park_idle(&state).await;
             }
         });
     }
