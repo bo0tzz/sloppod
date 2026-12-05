@@ -77,6 +77,10 @@ pub struct SessionRow {
     /// When it settled (#509): parked once every pull request it opened had merged or closed. Any change of phase
     /// clears it.
     pub settled_at: Option<DateTime<Utc>>,
+    /// When its agent declared it done (`finish_session`), and what it said it did: it settles once quiet, as when its
+    /// pull requests have landed. Waking it, a new turn or the user writing to it clears both.
+    pub finished_at: Option<DateTime<Utc>>,
+    pub finish_summary: Option<String>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
 }
@@ -119,6 +123,8 @@ impl SessionRow {
             workspace_copied_from: None,
             workspace_copy_stage: None,
             settled_at: None,
+            finished_at: None,
+            finish_summary: None,
             tags: Value::Array(Vec::new()),
         }
     }
@@ -218,6 +224,10 @@ impl SessionRow {
             volume_kept: self.volume_kept,
             history_unverified: self.history_unverified,
             settled_at: self.settled_at.map(|d| d.to_rfc3339()),
+            finished: self.finished_at.map(|at| api::Finished {
+                at: at.to_rfc3339(),
+                summary: self.finish_summary.clone().unwrap_or_default(),
+            }),
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
         }
@@ -241,7 +251,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -604,8 +614,8 @@ pub async fn settled_after_news(
     .await
 }
 
-/// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request and
-/// every one of them was last seen merged or closed, nothing of theirs is on its way to becoming another (in review,
+/// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request or
+/// declared themselves done, every one they opened was last seen merged or closed, nothing of theirs is on its way to becoming another (in review,
 /// sent back, pending or approved), they're idle and have been quiet since `quiet_since`, and nothing waits on the
 /// user.
 pub async fn settled_after_pulls(
@@ -636,12 +646,12 @@ pub async fn landed_in_runs(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
 }
 
 /// A work session, not a sub-session, whose work has landed (#509): it opened at least one pull request (`opened`, as
-/// [`OPENED_PULLS`] lists them) and every one was last seen merged or closed, nothing of its is on its way to becoming
-/// another, and nothing waits on the user.
+/// [`OPENED_PULLS`] lists them) or declared itself done (`finished_at`), every one it opened was last seen merged or
+/// closed, nothing of its is on its way to becoming another, and nothing waits on the user.
 fn work_landed() -> String {
     format!(
         "kind = 'work' and parent_id is null and deleted_at is null \
-           and exists (select 1 from opened o where o.session_id = sessions.id) \
+           and (finished_at is not null or exists (select 1 from opened o where o.session_id = sessions.id)) \
            and not exists (select 1 from opened o \
              left join pull_watches w on w.repo = o.repo and w.number = o.number \
              where o.session_id = sessions.id and coalesce(w.observed->>'state', 'OPEN') = 'OPEN') \
@@ -661,6 +671,20 @@ pub async fn set_settled(db: &PgPool, session: Uuid, settled: bool) -> sqlx::Res
     )
     .bind(session)
     .bind(settled)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Notes that the session's agent declared it done (`finish_session`), with what it said it did, or with `None` takes
+/// that back.
+pub async fn set_finished(db: &PgPool, session: Uuid, summary: Option<&str>) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set finished_at = case when $2::text is null then null else now() end, finish_summary = $2 \
+         where id = $1 and (finished_at is not null or $2::text is not null)",
+    )
+    .bind(session)
+    .bind(summary)
     .execute(db)
     .await?;
     Ok(())
