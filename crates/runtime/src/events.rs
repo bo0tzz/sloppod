@@ -413,7 +413,7 @@ fn logger_provider(config: &Config) -> Option<SdkLoggerProvider> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use opentelemetry_sdk::logs::InMemoryLogExporter;
@@ -476,11 +476,11 @@ mod tests {
         counts
     }
 
-    #[sqlx::test(migrator = "db::MIGRATOR")]
-    async fn a_judgement_and_a_decision_come_out_with_the_sessions_attributes(db: PgPool) {
+    /// A work session on a model, linked to a work item: its id and the item's.
+    async fn session_on_an_item(db: &PgPool) -> (Uuid, Uuid) {
         let session = Uuid::now_v7();
         db::insert_session(
-            &db,
+            db,
             NewSessionRow {
                 id: session,
                 owner: "dev",
@@ -500,7 +500,7 @@ mod tests {
         let (graph, item) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
             .bind(graph)
-            .execute(&db)
+            .execute(db)
             .await
             .unwrap();
         sqlx::query(
@@ -508,7 +508,7 @@ mod tests {
         )
         .bind(item)
         .bind(graph)
-        .execute(&db)
+        .execute(db)
         .await
         .unwrap();
         sqlx::query(
@@ -517,9 +517,15 @@ mod tests {
         .bind(Uuid::now_v7())
         .bind(item)
         .bind(session.to_string())
-        .execute(&db)
+        .execute(db)
         .await
         .unwrap();
+        (session, item)
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_judgement_and_a_decision_come_out_with_the_sessions_attributes(db: PgPool) {
+        let (session, item) = session_on_an_item(&db).await;
 
         let logs = InMemoryLogExporter::default();
         let metrics = InMemoryMetricExporter::default();
@@ -600,5 +606,89 @@ mod tests {
             .find(|(attributes, _)| attributes["event.name"] == "sloppod.turn_end.judged")
             .expect("the judgement is counted");
         assert_eq!(judged.0["sloppod.prompt.judge"], "1a1a");
+    }
+
+    /// What the runtime emits: each event's name and attribute keys, and each metric's, for checking what the chart's
+    /// dashboards and alert rules query (#563).
+    pub(crate) struct Emitted {
+        pub events: Vec<(String, Vec<String>)>,
+        pub metrics: Vec<(String, Vec<String>)>,
+    }
+
+    /// Records one of every event, about a session with every attribute, and returns what came out.
+    pub(crate) async fn emitted(db: PgPool) -> Emitted {
+        let (session, _) = session_on_an_item(&db).await;
+        let logs = InMemoryLogExporter::default();
+        let metrics = InMemoryMetricExporter::default();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(metrics.clone()).build())
+            .build();
+        let texts = Arc::new(Texts {
+            session: "5e55".into(),
+            tools: "7001".into(),
+            judge: "1a1a".into(),
+            review: "2b2b".into(),
+            version: Some("v1.0.0".into()),
+        });
+        let events = Events::with(
+            db,
+            texts,
+            Some(
+                SdkLoggerProvider::builder()
+                    .with_simple_exporter(logs.clone())
+                    .build(),
+            ),
+            Some(meter_provider.clone()),
+        );
+        let took = chrono::Duration::seconds(1);
+        let id = Uuid::now_v7();
+        for event in [
+            judged(Some(true), false, false),
+            answered(true),
+            proposal_made(id, "github.pr.create", true),
+            proposal_reviewed(id, "github.pr.create", 1, "pass", &[]),
+            proposal_decided(id, "github.pr.create", true, "user", took),
+            proposal_carried_out(id, "github.pr.create", true),
+            checks("o/r", 1, "passed"),
+            pull_request_ended("o/r", 1, true, took),
+            pull_request_ended("o/r", 1, false, took),
+            sub_session_reported("pass", 1, true, took),
+            parked("user"),
+            woken("user", false),
+            restarted("agent", "agent_exited"),
+            unschedulable(&["cpu".to_owned()], "short of cpu".to_owned()),
+            volume_grown(1, 2),
+        ] {
+            events.record(session, event).await;
+        }
+        meter_provider.force_flush().unwrap();
+
+        let events = exported(&logs)
+            .into_iter()
+            .map(|(name, attributes)| (name, attributes.into_keys().collect()))
+            .collect();
+        let mut emitted = Vec::new();
+        for resource in metrics.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let keys = match metric.data() {
+                        AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
+                            .data_points()
+                            .flat_map(|p| p.attributes().map(|kv| kv.key.to_string()))
+                            .collect(),
+                        AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
+                            .data_points()
+                            .flat_map(|p| p.attributes().map(|kv| kv.key.to_string()))
+                            .collect(),
+                        _ => panic!("{} is neither a count nor a histogram", metric.name()),
+                    };
+                    emitted.push((metric.name().to_owned(), keys));
+                }
+            }
+        }
+        Emitted {
+            events,
+            metrics: emitted,
+        }
     }
 }

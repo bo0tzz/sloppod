@@ -206,7 +206,7 @@ fn epoch_seconds(at: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use chrono::Duration;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
@@ -245,15 +245,15 @@ mod tests {
         gauges
     }
 
-    #[sqlx::test(migrator = "db::MIGRATOR")]
-    async fn a_usage_report_sets_the_quota_gauges(db: PgPool) {
+    /// An account with a quota reported on two windows, the first with when it starts over: its id and that time.
+    async fn reported(db: &PgPool) -> (Uuid, DateTime<Utc>) {
         let credential = Uuid::now_v7();
         sqlx::query(
             "insert into credentials (id, owner, kind, name, secret, is_default) \
              values ($1, 'dev', 'claude', 'mine', '\\x00', true)",
         )
         .bind(credential)
-        .execute(&db)
+        .execute(db)
         .await
         .unwrap();
         let resets_at = Utc::now() + Duration::hours(3);
@@ -281,18 +281,43 @@ mod tests {
             ]
             .into(),
         };
-        quota::store(&db, credential, &report).await.unwrap();
+        quota::store(db, credential, &report).await.unwrap();
+        (credential, resets_at)
+    }
 
-        let quotas = quota::all(&db, Utc::now()).await.unwrap();
-        let in_turn = HashMap::from([(credential, 2)]);
-        let read = Arc::new(Mutex::new(readings(&quotas, &in_turn)));
+    /// The gauges' values for what's stored, with `in_turn` sessions in a turn on each account, as exported.
+    async fn gauges(db: &PgPool, in_turn: &HashMap<Uuid, u64>) -> HashMap<String, Points> {
+        let quotas = quota::all(db, Utc::now()).await.unwrap();
+        let read = Arc::new(Mutex::new(readings(&quotas, in_turn)));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
         register(&provider.meter("sloppod"), read);
         provider.force_flush().unwrap();
-        let gauges = exported(&exporter);
+        exported(&exporter)
+    }
+
+    /// Each gauge's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
+    pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
+        reported(db).await;
+        gauges(db, &HashMap::new())
+            .await
+            .into_iter()
+            .map(|(name, points)| {
+                let keys = points
+                    .into_iter()
+                    .flat_map(|(a, _)| a.into_keys())
+                    .collect();
+                (name, keys)
+            })
+            .collect()
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_usage_report_sets_the_quota_gauges(db: PgPool) {
+        let (credential, resets_at) = reported(&db).await;
+        let gauges = gauges(&db, &HashMap::from([(credential, 2)])).await;
 
         let account = |window: Option<&str>| {
             let mut attributes = HashMap::from([

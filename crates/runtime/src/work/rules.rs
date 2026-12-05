@@ -228,6 +228,26 @@ impl Graph {
         completing.all(|link| link.status == LinkStatus::Finished)
     }
 
+    /// Whether all that's left of the item is closing issues: it has parts, all done or dropped, nothing works on it,
+    /// and its unfinished completing links are all issues. Its parts' pull requests rightly didn't close the issue
+    /// each was a step of, so whoever finished the last one is told to.
+    pub fn waits_only_on_issues(&self, id: Uuid) -> bool {
+        let unsettled = self
+            .items
+            .get(&id)
+            .is_some_and(|item| !item.state.settled());
+        let mut unfinished = self
+            .completing(id)
+            .filter(|link| link.status != LinkStatus::Finished)
+            .peekable();
+        unsettled
+            && self.has_children(id)
+            && self.children_settled(id)
+            && !self.worked_on(id)
+            && unfinished.peek().is_some()
+            && unfinished.all(|link| link.kind == LinkKind::Issue)
+    }
+
     /// Whether something linked is working on the item: a session, or a completing pull request or proposal that's
     /// open.
     fn worked_on(&self, id: Uuid) -> bool {
@@ -488,6 +508,38 @@ mod tests {
         assert_eq!(was_finished.settle(id(1)), Open);
         was_finished.items.get_mut(&id(1)).unwrap().state = Active;
         assert_eq!(was_finished.settle(id(1)), Open);
+    }
+
+    #[test]
+    fn an_item_whose_parts_are_done_can_wait_only_on_its_issue() {
+        let issue = |status| link(1, Issue, Completes, status);
+        let graph = |links, b| {
+            Graph::new(
+                vec![
+                    item(1, None, Open, 1.0),
+                    item(2, Some(1), Done, 1.0),
+                    item(3, Some(1), b, 2.0),
+                ],
+                vec![],
+                links,
+            )
+        };
+        assert!(graph(vec![issue(LinkStatus::Open)], Dropped).waits_only_on_issues(id(1)));
+        // A part still open, the issue closed, or something else left to finish or working on it: not yet, or not
+        // only.
+        assert!(!graph(vec![issue(LinkStatus::Open)], Open).waits_only_on_issues(id(1)));
+        assert!(!graph(vec![issue(Finished)], Done).waits_only_on_issues(id(1)));
+        let pr = link(1, PullRequest, Completes, LinkStatus::Open);
+        assert!(!graph(vec![issue(LinkStatus::Open), pr], Done).waits_only_on_issues(id(1)));
+        let session = link(1, Session, Related, LinkStatus::Open);
+        assert!(!graph(vec![issue(LinkStatus::Open), session], Done).waits_only_on_issues(id(1)));
+        // Nor is an item without parts: its own work closes its issue.
+        let alone = Graph::new(
+            vec![item(1, None, Open, 1.0)],
+            vec![],
+            vec![issue(LinkStatus::Open)],
+        );
+        assert!(!alone.waits_only_on_issues(id(1)));
     }
 
     #[test]

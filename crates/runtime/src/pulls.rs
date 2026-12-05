@@ -202,6 +202,24 @@ fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<Ch
     changes
 }
 
+/// What to tell the session whose merge finished the last part of an item that now waits only on its issues: the
+/// sessions on its parts each did a step of the issue, so none closed it, and nothing else will.
+fn last_part(waiting: &crate::work::follow::WaitingOnIssues) -> Change {
+    let them = if waiting.issues.len() == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    Change::act(format!(
+        "That finished the last part of the work item \"{}\" ({}), which now waits only on {}: if the work covers \
+         {them}, close {them} with `propose_issue_updates`, saying what did; otherwise add what's left as a part of \
+         the item.",
+        waiting.title,
+        waiting.item,
+        waiting.issues.join(", ")
+    ))
+}
+
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(POLL);
     let mut failures = Failures::default();
@@ -303,19 +321,32 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
         );
     }
     let now = observe(before.as_ref(), found);
-    let changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
+    let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
     // Items linked to it move with it (ADR 30).
+    let target = pull_ref(&pull.repo, pull.number as u64);
     let status = crate::work::follow::pull_status(&now.state);
     if let Err(e) = crate::work::follow::follow(
         &state.db,
         &pull.owner,
         crate::work::rules::LinkKind::PullRequest,
-        &pull_ref(&pull.repo, pull.number as u64),
+        &target,
         status,
     )
     .await
     {
         tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "moving the items linked to a pull request");
+    }
+    if now.state == "MERGED"
+        && before
+            .as_ref()
+            .is_none_or(|before| before.state != "MERGED")
+    {
+        match crate::work::follow::left_to_issues(&state.db, &pull.owner, &target).await {
+            Ok(waiting) => changes.extend(waiting.iter().map(last_part)),
+            Err(e) => {
+                tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "finding items left to their issues")
+            }
+        }
     }
     // Told before it's saved: a restart in between tells it again rather than never.
     if !changes.is_empty() {

@@ -96,3 +96,34 @@ telemetry:
   # A Prometheus-compatible query API the runtime reads its own metrics back from (VictoriaMetrics', e.g.
   # http://victoria-metrics:8428). Graph autopilot reads its per-session rate there, and is unavailable without it.
   metricsQuery: ""
+  # Grafana dashboards and alert rules for the telemetry above (#563), both off by default. Their queries are MetricsQL
+  # on the names as sent, which is how VictoriaMetrics keeps OTLP metrics by default; see docs/deploy.md.
+  dashboards:
+    # ConfigMaps for Grafana's dashboard sidecar: Spend, Work (cost per work item and pull request, and models
+    # compared) and Health.
+    enabled: false
+    # The labels the sidecar looks for.
+    labels:
+      grafana_dashboard: "1"
+    # e.g. the sidecar's folder annotation, `grafana_folder: sloppod`.
+    annotations: {}
+  alerts:
+    enabled: false
+    # `VMRule` for the VictoriaMetrics operator, or `PrometheusRule`, for where vmalert evaluates the Prometheus
+    # operator's rules (the VictoriaMetrics operator converts them). The expressions are MetricsQL either way.
+    kind: VMRule
+    # Extra labels on the rule resource, e.g. what a vmalert's ruleSelector matches.
+    labels: {}
+    # An account's quota window at least this used.
+    quotaUsed: 0.9
+    # A session spending at least `dollars` of Claude Code's estimated cost over `window` without a commit.
+    idleSpend:
+      window: 2h
+      dollars: 5
+    # A session's pod unschedulable for longer than this. Reads kube-state-metrics.
+    unschedulableFor: 15m
+    # Pull requests' checks flaky on retry, as a share of those settled over `window`, once at least `min` settled.
+    flaky:
+      window: 1d
+      share: 0.2
+      min: 5

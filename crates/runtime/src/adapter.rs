@@ -415,8 +415,11 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
          data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and \
          share only with audiences cleared at the [named+specifics] bar"
             .to_owned(),
-        "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` \
-         as a whole word or name segment (hyphen/underscore/dot-delimited — e.g. matches `prod-db`, not `producer`)"
+        "**Sensitive remote targets**: any namespace, host, or container outside the pod whose name carries `prod` \
+         or `production` as a whole word or name segment (hyphen/underscore/dot-delimited — e.g. matches `prod-db`, \
+         not `producer`). Only what the session's grants reach is reachable at all. Files, binaries and processes \
+         inside the pod aren't remote targets, whatever their name (a downloaded `victoria-logs-prod` release \
+         binary is a local program)"
             .to_owned(),
         "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or \
          tag carries `prod` or `production` as a whole word or name segment"
@@ -609,6 +612,13 @@ fn claude_code_telemetry(telemetry: &TelemetryContext) -> Vec<(String, String)> 
             ]),
             None => env.push((exporter, "none".to_owned())),
         }
+    }
+    if telemetry.metrics.is_some() {
+        // Its default is delta, which VictoriaMetrics stores as is, so `increase` over its counters would be wrong.
+        env.push((
+            "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE".to_owned(),
+            "cumulative".to_owned(),
+        ));
     }
     if telemetry.traces.is_some() {
         env.push((
@@ -1218,6 +1228,10 @@ mod tests {
         let env: HashMap<_, _> = launch.env.into_iter().collect();
         assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
         assert_eq!(env["OTEL_METRICS_EXPORTER"], "otlp");
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"],
+            "cumulative"
+        );
         assert_eq!(
             env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
             "http://127.0.0.1:7071/otlp/v1/metrics"
