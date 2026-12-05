@@ -233,13 +233,15 @@ async fn insert_link(
 
 /// Brings the owner's links to sessions in line with the sessions: open while one acts, finished once it has
 /// reported its work done (a sub-session's executed report) or settled with its pull requests merged or closed
-/// (#509), abandoned once it's parked, stopped or deleted otherwise. `only` limits it to one session.
+/// (#509), abandoned once it's parked, stopped or deleted otherwise. A session parked under an autopilot run, idle
+/// during it or held after it, keeps its item (ADR 32): its link stays open. `only` limits it to one session.
 pub async fn sessions(db: &PgPool, only: Option<Uuid>) -> WorkResult<usize> {
     let linked: Vec<(String, String, String)> = sqlx::query_as(
         "select distinct g.owner, l.target, \
            case when exists (select 1 from proposals p where p.session_id = s.id \
                              and p.kind = 'sloppod.session.report' and p.status = 'executed') then 'finished' \
                 when s.deleted_at is null and s.phase = 'parked' and s.settled_at is not null then 'finished' \
+                when s.deleted_at is null and s.phase = 'parked' and s.autopilot_run is not null then 'open' \
                 when s.deleted_at is null and s.phase not in ('parked', 'stopped') then 'open' \
                 else 'abandoned' end \
          from work_links l join work_items i on i.id = l.item_id join work_graphs g on g.id = i.graph_id \

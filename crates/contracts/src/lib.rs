@@ -911,6 +911,15 @@ pub trait ProposalKind: Send + Sync {
     fn standing_approves(&self, _payload: &Value) -> bool {
         true
     }
+    /// The files a proposal's change touches, for a standing approval that leaves paths out: one touching any of them
+    /// waits for a person. `None` for a kind that changes no files.
+    async fn touched_paths(
+        &self,
+        _session: &SessionContext,
+        _payload: &Value,
+    ) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     /// Whether a later proposal of the same change can carry its review over (#247), like a sub-session's report,
     /// whose branch its parent then proposes: its reviewer is kept, parked, once it passes, instead of deleted.
     fn reviewed_again(&self) -> bool {

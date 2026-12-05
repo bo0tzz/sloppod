@@ -44,10 +44,21 @@ async fn approval(
     target: Option<&str>,
     session_id: Option<Uuid>,
 ) -> Uuid {
-    db::insert_standing_approval(db, owner, kind, target, session_id, &json!({}), None)
-        .await
-        .unwrap()
-        .id
+    db::insert_standing_approval(
+        db,
+        db::NewStandingApproval {
+            owner,
+            kind,
+            target,
+            session_id,
+            edits: &json!({}),
+            expires_at: None,
+            excluded_paths: &[],
+        },
+    )
+    .await
+    .unwrap()
+    .id
 }
 
 async fn matching(db: &PgPool, owner: &str, target: &str, session_id: Uuid) -> Option<Uuid> {
@@ -86,12 +97,15 @@ async fn the_oldest_live_standing_approval_matches(db: PgPool) {
     let revoked = approval(&db, "dev", "github.pr.create", None, None).await;
     db::insert_standing_approval(
         &db,
-        "dev",
-        "github.pr.create",
-        None,
-        None,
-        &json!({}),
-        Some(Utc::now() - Duration::minutes(1)),
+        db::NewStandingApproval {
+            owner: "dev",
+            kind: "github.pr.create",
+            target: None,
+            session_id: None,
+            edits: &json!({}),
+            expires_at: Some(Utc::now() - Duration::minutes(1)),
+            excluded_paths: &[],
+        },
     )
     .await
     .unwrap();

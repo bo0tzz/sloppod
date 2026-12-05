@@ -700,6 +700,25 @@ async fn apply_standing_approval(
     let Some(standing) = standing else {
         return Ok(proposal);
     };
+    // A change touching a path it leaves out waits for the owner, as does one whose files can't be read now.
+    if !standing.excluded_paths.is_empty() {
+        let touched = kind
+            .touched_paths(&session.context(), &proposal.payload)
+            .await;
+        let left_out = match &touched {
+            Ok(Some(paths)) => paths
+                .iter()
+                .any(|path| leaves_out(&standing.excluded_paths, path)),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(proposal = %proposal.id, error = %e, "reading what a proposal touches");
+                true
+            }
+        };
+        if left_out {
+            return Ok(proposal);
+        }
+    }
     let decided_by = format!("standing-approval:{}", standing.id);
     match decide(
         state,
@@ -716,6 +735,43 @@ async fn apply_standing_approval(
         // Left for a human to review, like any other proposal.
         Ok(None) | Err(_) => Ok(proposal),
     }
+}
+
+/// Whether a standing approval leaving out `excluded` leaves out `path`: one that ends in `/` is a directory and
+/// leaves out everything in it; another leaves out that file, or everything in it if it's a directory.
+pub fn leaves_out(excluded: &[String], path: &str) -> bool {
+    excluded
+        .iter()
+        .any(|pattern| match pattern.strip_suffix('/') {
+            Some(dir) => path.starts_with(pattern) || path == dir,
+            None => {
+                path == pattern
+                    || path
+                        .strip_prefix(pattern.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
+}
+
+/// Paths for a standing approval to leave out, as the owner wrote them: trimmed, relative to the repository's root,
+/// each once.
+pub fn clean_excluded_paths(paths: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut clean: Vec<String> = Vec::new();
+    for path in paths {
+        let path = path.trim().trim_start_matches("./");
+        if path.is_empty() {
+            continue;
+        }
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            return Err(format!(
+                "{path} isn't a path in the repository; give one like docs/adr/"
+            ));
+        }
+        if !clean.iter().any(|p| p == path) {
+            clean.push(path.to_owned());
+        }
+    }
+    Ok(clean)
 }
 
 pub enum Verdict {
@@ -1645,5 +1701,25 @@ mod tests {
                 .unwrap(),
             "sloppod/parent"
         );
+    }
+
+    #[test]
+    fn a_standing_approval_leaves_out_its_paths_and_what_is_in_them() {
+        let excluded = vec!["docs/adr/".to_owned(), "Containerfile".to_owned()];
+        assert!(leaves_out(&excluded, "docs/adr/0032-graph-autopilot.md"));
+        assert!(leaves_out(&excluded, "docs/adr"));
+        assert!(leaves_out(&excluded, "Containerfile"));
+        assert!(!leaves_out(&excluded, "docs/api.md"));
+        assert!(!leaves_out(&excluded, "docs/adrs.md"));
+        assert!(!leaves_out(&excluded, "Containerfile.old"));
+        let dir = vec!["charts".to_owned()];
+        assert!(leaves_out(&dir, "charts/sloppod/values.yaml"));
+        assert!(!leaves_out(&dir, "charts.md"));
+        assert_eq!(
+            clean_excluded_paths(&[" ./docs/adr/ ".into(), "".into(), "docs/adr/".into()]),
+            Ok(vec!["docs/adr/".to_owned()])
+        );
+        assert!(clean_excluded_paths(&["/etc".into()]).is_err());
+        assert!(clean_excluded_paths(&["docs/../src".into()]).is_err());
     }
 }

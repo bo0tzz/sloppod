@@ -180,6 +180,16 @@ impl ProposalKind for PullRequest {
         conflict_with_base(&*self.app(session, repo).await?, repo, base, head, head_sha).await
     }
 
+    async fn touched_paths(
+        &self,
+        session: &SessionContext,
+        payload: &Value,
+    ) -> Result<Option<Vec<String>>> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let app = self.app(session, repo).await?;
+        touched(&app, repo, &payload["base"], &payload["head_sha"]).await
+    }
+
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {
         edit_pull_request(payload, edits)
     }
@@ -293,6 +303,22 @@ impl Stack {
     async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
         super::github_for(&self.credentials, session, repo).await
     }
+}
+
+/// The files a change from `base` to the commit `head_sha` touches, from the same diff its fingerprint is taken from.
+async fn touched(
+    app: &GitHubApp,
+    repo: &str,
+    base: &Value,
+    head_sha: &Value,
+) -> Result<Option<Vec<String>>> {
+    let (Some(base), Some(head_sha)) = (base.as_str(), head_sha.as_str()) else {
+        return Err(Error::new("the proposal doesn't say what it changes"));
+    };
+    let diff = app.diff_to(repo, base, head_sha).await.map_err(err)?;
+    crate::rebases::paths(&diff)
+        .map(Some)
+        .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
 }
 
 pub(super) fn stack_layers(payload: &Value) -> &[Value] {
@@ -544,6 +570,20 @@ impl ProposalKind for Stack {
             return Ok(None);
         };
         conflict_with_base(&*self.app(session, repo).await?, repo, base, head, head_sha).await
+    }
+
+    /// The whole stack's: from its base to its top layer.
+    async fn touched_paths(
+        &self,
+        session: &SessionContext,
+        payload: &Value,
+    ) -> Result<Option<Vec<String>>> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let top = stack_layers(payload)
+            .last()
+            .map_or(&Value::Null, |top| &top["head_sha"]);
+        let app = self.app(session, repo).await?;
+        touched(&app, repo, &payload["base"], top).await
     }
 
     fn edit(&self, payload: &Value, edits: &Value) -> Result<Value> {

@@ -281,6 +281,7 @@ pub async fn spawn(
             parent: Some(parent.id),
             workspace_copied_from: copy.then_some(parent.id),
             work_item: None,
+            run: None,
         },
     )
     .await

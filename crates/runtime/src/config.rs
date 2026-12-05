@@ -164,8 +164,8 @@ pub struct Config {
     pub otlp: Otlp,
 
     /// A Prometheus-compatible query API the runtime reads its own metrics back from, e.g. VictoriaMetrics'
-    /// `http://vm:8428` (#487). Graph autopilot (#543) reads its per-session rate there, and is unavailable without
-    /// it.
+    /// `http://vm:8428` (#487). Graph autopilot (#543) is to read its per-session rate there, to
+    /// pace a run; it doesn't yet.
     #[arg(long, env = "SLOPPOD_METRICS_QUERY")]
     pub metrics_query: Option<String>,
 
