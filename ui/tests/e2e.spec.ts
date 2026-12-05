@@ -6437,6 +6437,9 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   await expect(run.getByTestId('autopilot-wrap-up')).toHaveCount(0);
   const ends = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run.ends_at;
   expect(Date.parse(ends) - Date.now()).toBeLessThanOrEqual(20 * 60_000);
+  // Parked now, it stops holding the account, which other tests use.
+  await run.getByRole('button', { name: 'Stop and park them now' }).click();
+  await expect(run).toHaveCount(0);
 });
 
 test('the graph page follows the run as the runtime changes it, and keeps grants set through the API', async ({ page }) => {
@@ -6465,4 +6468,102 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
   await page.clock.fastForward(16_000);
   await expect(autopilot.getByTestId('autopilot-run')).toHaveCount(0);
   await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions let go');
+});
+
+test('the usage meter suggests an autopilot run before the weekly reset, started in one click', async ({ page }) => {
+  const name = await workGraph(page, []);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude');
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account: account.id, slots: 3 } });
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  await page.request.post('/_mock/quotas', {
+    data: [
+      {
+        credential_id: account.id,
+        kind: 'claude',
+        name: account.name,
+        limited: false,
+        resets_at: null,
+        windows: [
+          { window: 'five_hour', utilization: 0.2, resets_at: at(2), status: 'allowed' },
+          { window: 'seven_day', utilization: 0.55, resets_at: at(14), status: 'allowed' },
+        ],
+        observed_at: new Date().toISOString(),
+      },
+    ],
+  });
+  const suggestion = { account: account.id, graph_id: graph, graph_name: name, weekly_reset: at(14), left: 0.45, ends_at: at(12), windows: 3 };
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [{ ...suggestion, estimate: 0.26 }] } });
+
+  // The sidebar's meter: the home page has another.
+  await page.goto('/settings');
+  const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
+  await expect(suggested).toContainText('with 45% left, and the 3 windows before then could use about 26%');
+  await expect(suggested).toContainText(`Run autopilot on ${name} until`);
+  await suggested.getByTestId('autopilot-suggestion-start').click();
+  await expect(suggested).toHaveCount(0);
+  const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
+  expect(Date.parse(run.ends_at)).toBe(Date.parse(suggestion.ends_at));
+  await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
+
+  // Without an estimate, it says only what's left; put off, it stays off until that reset.
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [{ ...suggestion, estimate: null }] } });
+  await page.reload();
+  await expect(suggested).toContainText('with 45% left. Run autopilot');
+  await suggested.getByRole('button', { name: 'Not now' }).click();
+  await expect(suggested).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId('quota')).toHaveCount(1);
+  await expect(suggested).toHaveCount(0);
+});
+
+test('when autopilot is suggested is a setting', async ({ page }) => {
+  await page.goto('/settings');
+  const setting = page.getByTestId('autopilot-suggestion-setting');
+  await expect(setting.getByTestId('autopilot-suggest-hours')).toHaveValue('24');
+  await expect(setting.getByTestId('autopilot-suggest-left')).toHaveValue('30');
+  await setting.getByTestId('autopilot-suggest-hours').fill('12');
+  await setting.getByTestId('autopilot-suggest-left').fill('50');
+  await setting.getByRole('button', { name: 'Save' }).click();
+  await expect
+    .poll(async () => (await (await page.request.get('/api/v1/settings')).json()))
+    .toMatchObject({ autopilot_suggest_hours: 12, autopilot_suggest_left: 0.5 });
+  await setting.getByTestId('autopilot-suggest-left').fill('120');
+  await expect(setting.getByRole('button', { name: 'Save' })).toBeDisabled();
+});
+
+test('a suggestion comes and goes with the clock, with no quota changing', async ({ page }) => {
+  await page.clock.install();
+  const name = await workGraph(page, []);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude');
+  const at = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+  await page.request.post('/_mock/quotas', {
+    data: [
+      {
+        credential_id: account.id,
+        kind: 'claude',
+        name: account.name,
+        limited: false,
+        resets_at: null,
+        windows: [{ window: 'seven_day', utilization: 0.5, resets_at: at(25), status: 'allowed' }],
+        observed_at: new Date().toISOString(),
+      },
+    ],
+  });
+  // A day and an hour off: none yet, and the runtime says when to look again.
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [], recheck_at: at(1) } });
+  await page.goto('/settings');
+  const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
+  await expect(page.getByTestId('quota')).toHaveCount(1);
+  await expect(suggested).toHaveCount(0);
+
+  const suggestion = { account: account.id, graph_id: graph, graph_name: name, weekly_reset: at(25), left: 0.5, ends_at: at(22), windows: 4, estimate: null };
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [suggestion], recheck_at: at(21.5) } });
+  await page.clock.fastForward('01:00:02');
+  await expect(suggested).toHaveCount(1);
+  // And gone once its run would be too short.
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [] } });
+  await page.clock.fastForward('20:30:02');
+  await expect(suggested).toHaveCount(0);
 });

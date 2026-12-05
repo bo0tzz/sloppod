@@ -102,7 +102,7 @@ pub fn query_url(state: &AppState) -> Option<&str> {
 }
 
 /// A window of an account's quota as it stands now: how much is used and when it resets.
-fn window(
+pub(super) fn window(
     quota: Option<&sloppod_protocol::api::Quota>,
     name: &str,
 ) -> (f64, Option<DateTime<Utc>>) {
@@ -163,6 +163,15 @@ pub async fn snapped_end(
 /// One reading of a gauge: seconds since the epoch, and its value.
 pub type Reading = (f64, f64);
 
+/// How much a window's utilization rose over `readings`: every step up, so a window that resets in between doesn't
+/// count against it.
+pub fn rise(readings: &[Reading]) -> f64 {
+    readings
+        .windows(2)
+        .map(|pair| (pair[1].1 - pair[0].1).max(0.0))
+        .sum()
+}
+
 /// How fast one session in a turn spends the five-hour window, in utilization per hour, from the window's utilization
 /// and the number of sessions in a turn on the account over the same time. The rise is every step up, so a window
 /// that resets in between doesn't count against it. `None` without enough to measure it by: readings over less than
@@ -173,10 +182,7 @@ pub fn rate(utilization: &[Reading], in_turn: &[Reading]) -> Option<f64> {
     if hours * 3600.0 < LEAST_MEASURED.num_seconds() as f64 {
         return None;
     }
-    let rise: f64 = utilization
-        .windows(2)
-        .map(|pair| (pair[1].1 - pair[0].1).max(0.0))
-        .sum();
+    let rise = rise(utilization);
     let counted: Vec<f64> = in_turn
         .iter()
         .filter(|(at, _)| *at >= first.0 && *at <= last.0)
@@ -307,13 +313,22 @@ pub fn forget(run: Uuid) {
     PACES.lock().unwrap().remove(&run);
 }
 
+/// The utilization gauge's name under either spelling.
+const UTILIZATION: &str = "sloppod[._]quota[._]utilization(_ratio)?";
+
+/// The gauge of sessions in a turn on an account, under either spelling.
+const IN_TURN: &str = "sloppod[._]quota[._]sessions[._]in[._]turn";
+
+/// The most readings of a series a range query asks for.
+const MOST_READINGS: i64 = 1000;
+
 /// A Prometheus-compatible query API (`/api/v1/query_range`).
 pub struct Query<'a> {
     pub http: &'a reqwest::Client,
     pub base: &'a str,
 }
 
-static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub(super) static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -330,7 +345,7 @@ fn label<'a>(metric: &'a serde_json::Map<String, Value>, name: &str) -> Option<&
 }
 
 impl Query<'_> {
-    /// A gauge's readings for an account from `start` to `end`, a minute apart, for one window of it if `window`
+    /// A gauge's readings for an account from `start` to `end`, a minute apart or more, for one window of it if `window`
     /// says which. `name` is a regex of the gauge's name under either spelling. Series that differ in other labels
     /// are merged, keeping the highest reading at each time.
     async fn readings(
@@ -341,13 +356,15 @@ impl Query<'_> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Reading>> {
+        // Further apart over a long span, so it stays within what a store answers for one series.
+        let step = ((end - start).num_seconds() / MOST_READINGS).max(60);
         let url = reqwest::Url::parse_with_params(
             &format!("{}/api/v1/query_range", self.base.trim_end_matches('/')),
             &[
                 ("query", format!("{{__name__=~\"{name}\"}}")),
                 ("start", start.timestamp().to_string()),
                 ("end", end.timestamp().to_string()),
-                ("step", "60".to_owned()),
+                ("step", step.to_string()),
             ],
         )?;
         let body: Value = self
@@ -387,27 +404,30 @@ impl Query<'_> {
             .collect())
     }
 
+    /// An account's five-hour and weekly utilization, and its sessions in a turn, from `start` to `end`.
+    pub async fn usage(
+        &self,
+        account: Uuid,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<(Vec<Reading>, Vec<Reading>, Vec<Reading>)> {
+        let five_hour = self
+            .readings(UTILIZATION, account, Some("five_hour"), start, end)
+            .await?;
+        let seven_day = self
+            .readings(UTILIZATION, account, Some("seven_day"), start, end)
+            .await?;
+        let in_turn = self.readings(IN_TURN, account, None, start, end).await?;
+        Ok((five_hour, seven_day, in_turn))
+    }
+
     /// An account's rate per session in a turn over the last [`MEASURED_OVER`] before `now`.
     pub async fn rate(&self, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Option<f64>> {
         let start = now - MEASURED_OVER;
         let utilization = self
-            .readings(
-                "sloppod[._]quota[._]utilization(_ratio)?",
-                account,
-                Some("five_hour"),
-                start,
-                now,
-            )
+            .readings(UTILIZATION, account, Some("five_hour"), start, now)
             .await?;
-        let in_turn = self
-            .readings(
-                "sloppod[._]quota[._]sessions[._]in[._]turn",
-                account,
-                None,
-                start,
-                now,
-            )
-            .await?;
+        let in_turn = self.readings(IN_TURN, account, None, start, now).await?;
         Ok(rate(&utilization, &in_turn))
     }
 }
@@ -494,14 +514,14 @@ pub async fn count_turns(db: &PgPool, every: std::time::Duration) -> sqlx::Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::extract::Query as Params;
     use axum::routing::get;
     use serde_json::json;
 
     use super::*;
 
-    fn at(minutes: i64) -> DateTime<Utc> {
+    pub(crate) fn at(minutes: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minutes)
     }
 
@@ -708,7 +728,7 @@ mod tests {
     }
 
     /// A query API answering a range query for the utilization or the sessions in a turn with those of `series`.
-    async fn query_api(series: Vec<Value>) -> String {
+    pub(crate) async fn query_api(series: Vec<Value>) -> String {
         let app = axum::Router::new().route(
             "/api/v1/query_range",
             get(move |Params(params): Params<HashMap<String, String>>| {
@@ -738,7 +758,7 @@ mod tests {
         base
     }
 
-    fn series(metric: Value, values: &[(i64, f64)]) -> Value {
+    pub(crate) fn series(metric: Value, values: &[(i64, f64)]) -> Value {
         json!({
             "metric": metric,
             "values": values
@@ -808,6 +828,36 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!((rate - 0.18).abs() < 1e-9, "{rate}");
+    }
+
+    #[tokio::test]
+    async fn an_accounts_usage_is_each_window_and_its_sessions_in_a_turn() {
+        let account = Uuid::now_v7();
+        let id = account.to_string();
+        let base = query_api(vec![
+            series(
+                json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": "five_hour"}),
+                &[(0, 0.5), (100, 0.9)],
+            ),
+            series(
+                json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": "seven_day"}),
+                &[(0, 0.30), (100, 0.42)],
+            ),
+            series(
+                json!({"__name__": "sloppod.quota.sessions_in_turn", "sloppod.credential.id": id}),
+                &[(0, 2.0), (100, 1.0)],
+            ),
+        ])
+        .await;
+        let http = reqwest::Client::new();
+        let query = Query {
+            http: &http,
+            base: &base,
+        };
+        let (five_hour, seven_day, in_turn) = query.usage(account, at(0), at(100)).await.unwrap();
+        assert_eq!(five_hour, minutes(&[(0, 0.5), (100, 0.9)]));
+        assert_eq!(seven_day, minutes(&[(0, 0.30), (100, 0.42)]));
+        assert_eq!(in_turn, minutes(&[(0, 2.0), (100, 1.0)]));
     }
 
     #[tokio::test]
