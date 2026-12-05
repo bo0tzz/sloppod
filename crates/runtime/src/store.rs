@@ -25,6 +25,10 @@ pub trait SessionStore: Send + Sync {
         Ok(None)
     }
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>>;
+    /// Clears the session's declaration that it's done (`finish_session`), as something reaches its agent.
+    async fn unfinish(&self, _id: Uuid) -> sqlx::Result<()> {
+        Ok(())
+    }
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
     /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
@@ -110,6 +114,10 @@ impl SessionStore for PgStore {
 
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
         db::set_phase(&self.0, id, phase).await
+    }
+
+    async fn unfinish(&self, id: Uuid) -> sqlx::Result<()> {
+        db::set_finished(&self.0, id, None).await
     }
 
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool> {
