@@ -1,9 +1,13 @@
 //! Pacing a run by its account's five-hour windows (ADR 32, step 3). A run on an account with usage limits reads how
-//! fast its sessions spend back from the quota gauges the runtime exports (`crate::metrics`), through the deployment's
-//! Prometheus-compatible query API (`telemetry.metricsQuery`), and starts sessions only as fast as the window has room
-//! for. A run on an endpoint has no windows: it fills its slots.
+//! fast its sessions spend back from the quota gauges the runtime exports (`crate::metrics`) and from Claude Code's
+//! own cost counter, through the deployment's Prometheus-compatible query API (`telemetry.metricsQuery`), and starts
+//! sessions only as fast as the window has room for. A run on an endpoint has no windows: it fills its slots.
+//!
+//! How much of the window a dollar of spend takes, and how much the account's use outside sloppod takes, is fitted
+//! from the account's past days ([`fit`]); a session's rate is then what the run's own sessions spend. Until the fit
+//! has enough to go by, the rate is the account's whole rise over its sessions in a turn ([`rate`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
@@ -33,6 +37,32 @@ const UNMEASURED_MOST: i64 = 2;
 
 /// The window boundaries offered as ends, at most.
 const BOUNDARIES_OFFERED: usize = 12;
+
+/// How far back an account's spend is fitted to its five-hour window's rise.
+const FITTED_OVER: Duration = Duration::days(3);
+
+/// The least span of the intervals the fit compares spend and rise over: the window catches up with spend a few
+/// minutes late, which over shorter intervals would look like spend that took nothing.
+const FIT_INTERVAL: Duration = Duration::minutes(30);
+
+/// The least time a fit's intervals cover.
+const LEAST_FITTED: Duration = Duration::hours(4);
+
+/// The least the account's sessions spent over a fit's intervals, in dollars.
+const LEAST_FITTED_SPEND: f64 = 1.0;
+
+/// How far the spend has to vary apart from the time it's spent over, for the fit to tell what each takes: 0 when
+/// the sessions spent the same every interval, 1 when spend and time are unrelated.
+const LEAST_VARIATION: f64 = 0.05;
+
+/// The least utilization a dollar takes for a fit to count: less is spend that took nothing, but for rounding.
+const LEAST_PER_DOLLAR: f64 = 1e-6;
+
+/// How long a fit is used before it's fitted again.
+const FIT_KEPT: Duration = Duration::minutes(15);
+
+/// How far back what the run's sessions spend is measured.
+const SPENT_OVER: Duration = Duration::minutes(30);
 
 /// The windows an account's run can end at, for the owner's end picker. `None` for an endpoint, which has none.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -210,6 +240,86 @@ pub fn rate(utilization: &[Reading], in_turn: &[Reading]) -> Option<f64> {
     (rise > 0.0 && in_turn > 0.0).then(|| rise / in_turn / hours)
 }
 
+/// What an account's five-hour window takes for its sloppod sessions' spend and for everything else.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    /// Utilization per dollar the sessions spend.
+    pub per_dollar: f64,
+    /// Utilization per hour the account's use outside sloppod takes.
+    pub baseline: f64,
+}
+
+/// How the five-hour window's rise follows the dollars the account's sloppod sessions spent (`spent`: when, and how
+/// much since the reading before), as rise ≈ per_dollar × dollars + baseline × hours, by least squares over intervals
+/// of at least [`FIT_INTERVAL`]. An interval the window resets in is left out. A negative baseline fits as none.
+/// `None` without enough to go by: under [`LEAST_FITTED`] of intervals or [`LEAST_FITTED_SPEND`] spent, spend that
+/// hardly varies apart from time ([`LEAST_VARIATION`]), or no rise for it.
+pub fn fit(utilization: &[Reading], spent: &[Reading]) -> Option<Fit> {
+    let mut spent = spent.to_vec();
+    spent.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut sums = Vec::with_capacity(spent.len());
+    let mut sum = 0.0;
+    for (_, dollars) in &spent {
+        sum += dollars;
+        sums.push(sum);
+    }
+    // What was spent up to and including `at`.
+    let spent_by = |at: f64| match spent.partition_point(|(t, _)| *t <= at) {
+        0 => 0.0,
+        n => sums[n - 1],
+    };
+    let (mut xx, mut tt, mut xt, mut xy, mut ty) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut hours, mut dollars) = (0.0, 0.0);
+    let mut from = 0;
+    for to in 1..utilization.len() {
+        let (start, end) = (utilization[from], utilization[to]);
+        if end.0 - start.0 < FIT_INTERVAL.num_seconds() as f64 {
+            continue;
+        }
+        let interval = &utilization[from..=to];
+        from = to;
+        if interval.windows(2).any(|pair| pair[1].1 < pair[0].1) {
+            continue;
+        }
+        let x = spent_by(end.0) - spent_by(start.0);
+        let t = (end.0 - start.0) / 3600.0;
+        let y = end.1 - start.1;
+        (xx, tt, xt, xy, ty) = (xx + x * x, tt + t * t, xt + x * t, xy + x * y, ty + t * y);
+        (hours, dollars) = (hours + t, dollars + x);
+    }
+    if hours * 3600.0 < LEAST_FITTED.num_seconds() as f64 || dollars < LEAST_FITTED_SPEND {
+        return None;
+    }
+    let det = xx * tt - xt * xt;
+    if det <= LEAST_VARIATION * xx * tt {
+        return None;
+    }
+    let baseline = (xx * ty - xt * xy) / det;
+    let fit = if baseline >= 0.0 {
+        Fit {
+            per_dollar: (xy * tt - ty * xt) / det,
+            baseline,
+        }
+    } else {
+        Fit {
+            per_dollar: xy / xx,
+            baseline: 0.0,
+        }
+    };
+    (fit.per_dollar > LEAST_PER_DOLLAR).then_some(fit)
+}
+
+/// Dollars an hour a session holding one of a run's slots spends: what its sessions `spent` over the time its slots
+/// were taken, from the gauge of them. Each reading holds until the next. `None` under [`LEAST_MEASURED`] of
+/// session time, or with nothing spent.
+pub fn per_slot(spent: f64, slots_taken: &[Reading]) -> Option<f64> {
+    let hours: f64 = slots_taken
+        .windows(2)
+        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0) / 3600.0)
+        .sum();
+    (hours * 3600.0 >= LEAST_MEASURED.num_seconds() as f64 && spent > 0.0).then(|| spent / hours)
+}
+
 /// What the controller knows of a run's account at a pass, to pace it by.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Measure {
@@ -220,10 +330,15 @@ pub struct Measure {
     pub resets_at: Option<DateTime<Utc>>,
     /// Whether the account's provider refuses it now.
     pub limited: bool,
-    /// Utilization per hour per session in a turn, once measured.
+    /// Utilization per hour per session, once measured: per session holding a slot by what the run's sessions spend,
+    /// or per session in a turn by the account's whole rise until the account's spend is fitted.
     pub rate: Option<f64>,
-    /// How long the run's finished sessions were in a turn on average (earlier runs' when it has none yet).
-    pub turn_time: Option<Duration>,
+    /// Utilization per hour the account's use other than the run's sessions takes, when the rate is by spend; `None`
+    /// otherwise, as the account's whole rise counts it already.
+    pub others: Option<f64>,
+    /// How much of the window a session takes to see it through, from the run's finished sessions (earlier runs' when
+    /// it has none yet).
+    pub need: Option<f64>,
 }
 
 impl Measure {
@@ -249,8 +364,10 @@ impl Measure {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Pace {
     pub at: DateTime<Utc>,
-    /// Utilization per hour per session in a turn, once measured.
+    /// Utilization per hour per session, once measured ([`Measure::rate`]).
     pub rate: Option<f64>,
+    /// Utilization per hour the account's other use takes, when the rate is by the run's sessions' spend.
+    pub others: Option<f64>,
     /// How many sessions the window has room for, capped by the slots, once there's a rate.
     pub target: Option<i64>,
     /// Whether the window running now is the run's last.
@@ -274,18 +391,17 @@ pub fn decide(
 ) -> Pace {
     let now = measure.now;
     let window_end = measure.window_end();
-    let left = measure.left();
-    let target = measure.rate.map(|rate| {
-        let hours = (window_end - now).num_seconds().max(60) as f64 / 3600.0;
-        ((left / hours / rate).round() as i64).clamp(0, slots)
-    });
+    let hours = (window_end - now).num_seconds().max(60) as f64 / 3600.0;
+    // What's left of the window for the run, once the account's other use has had its share.
+    let left = (measure.left() - measure.others.unwrap_or(0.0) * hours).max(0.0);
+    let target = measure
+        .rate
+        .map(|rate| ((left / hours / rate).round() as i64).clamp(0, slots));
     let last_window = ends_at <= window_end;
-    let short = match (last_window, measure.rate, measure.turn_time) {
-        (true, Some(rate), Some(turn)) => {
-            left < (taken + 1) as f64 * rate * turn.num_seconds() as f64 / 3600.0
-        }
-        _ => false,
-    };
+    let short = last_window
+        && measure
+            .need
+            .is_some_and(|need| left < (taken + 1) as f64 * need);
     let waiting = if taken >= slots {
         Some("every slot is taken".to_owned())
     } else if measure.limited {
@@ -305,7 +421,10 @@ pub fn decide(
     } else if let Some(target) = target
         && taken >= target
     {
-        Some(format!("the window has room for {target} sessions"))
+        Some(format!(
+            "the window has room for {target} session{}",
+            if target == 1 { "" } else { "s" }
+        ))
     } else if short {
         Some("what's left of its last window wouldn't see another session through".to_owned())
     } else {
@@ -314,6 +433,7 @@ pub fn decide(
     Pace {
         at: now,
         rate: measure.rate,
+        others: measure.others,
         target,
         last_window,
         waiting,
@@ -343,6 +463,13 @@ const UTILIZATION: &str = "sloppod[._]quota[._]utilization(_ratio)?";
 /// The gauge of sessions in a turn on an account, under either spelling.
 const IN_TURN: &str = "sloppod[._]quota[._]sessions[._]in[._]turn";
 
+/// The gauge of the slots taken of the run going on an account, under either spelling.
+const SLOTS_TAKEN: &str = "sloppod[._]autopilot[._]slots[._]taken";
+
+/// Claude Code's counter of what a session spent, in dollars, under either spelling (as converted to Prometheus'
+/// naming, with its unit and `_total`).
+const COST: &str = "claude_code[._]cost[._]usage(_USD)?(_total)?";
+
 /// The most readings of a series a range query asks for.
 const MOST_READINGS: i64 = 1000;
 
@@ -368,18 +495,34 @@ fn label<'a>(metric: &'a serde_json::Map<String, Value>, name: &str) -> Option<&
         .and_then(Value::as_str)
 }
 
+/// What one series of Claude Code's cost counter says was spent: the session it's stamped with, the account it spent
+/// on, and every step up of it, so a process that starts over doesn't count against it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spent {
+    pub session: Option<Uuid>,
+    pub account: Option<Uuid>,
+    /// When, and how many dollars since the reading before.
+    pub steps: Vec<Reading>,
+}
+
+impl Spent {
+    fn total(&self) -> f64 {
+        self.steps.iter().map(|(_, dollars)| dollars).sum()
+    }
+}
+
+/// A series' labels and readings.
+type Series = (serde_json::Map<String, Value>, Vec<Reading>);
+
 impl Query<'_> {
-    /// A gauge's readings for an account from `start` to `end`, a minute apart or more, for one window of it if `window`
-    /// says which. `name` is a regex of the gauge's name under either spelling. Series that differ in other labels
-    /// are merged, keeping the highest reading at each time.
-    async fn readings(
+    /// Every series of a metric from `start` to `end`, a minute apart or more. `name` is a regex of its name under
+    /// either spelling.
+    async fn series(
         &self,
         name: &str,
-        account: Uuid,
-        window: Option<&str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> anyhow::Result<Vec<Reading>> {
+    ) -> anyhow::Result<Vec<Series>> {
         // Further apart over a long span, so it stays within what a store answers for one series.
         let step = ((end - start).num_seconds() / MOST_READINGS).max(60);
         let url = reqwest::Url::parse_with_params(
@@ -402,29 +545,77 @@ impl Query<'_> {
         if body["status"] != "success" {
             anyhow::bail!("the query failed: {}", body["error"]);
         }
-        let account = account.to_string();
-        let mut merged: BTreeMap<i64, f64> = BTreeMap::new();
+        let mut found = Vec::new();
         for series in body["data"]["result"].as_array().into_iter().flatten() {
             let Some(metric) = series["metric"].as_object() else {
                 continue;
             };
-            if label(metric, "sloppod.credential.id") != Some(account.as_str())
-                || window.is_some_and(|w| label(metric, "sloppod.quota.window") != Some(w))
+            let readings = series["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|point| {
+                    let at = point[0].as_f64()?;
+                    let value = point[1].as_str()?.parse::<f64>().ok()?;
+                    Some((at, value))
+                })
+                .collect();
+            found.push((metric.clone(), readings));
+        }
+        Ok(found)
+    }
+
+    /// A gauge's readings for an account from `start` to `end`, a minute apart or more, for one window of it if `window`
+    /// says which. `name` is a regex of the gauge's name under either spelling. Series that differ in other labels
+    /// are merged, keeping the highest reading at each time.
+    async fn readings(
+        &self,
+        name: &str,
+        account: Uuid,
+        window: Option<&str>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Reading>> {
+        let account = account.to_string();
+        let mut merged: BTreeMap<i64, f64> = BTreeMap::new();
+        for (metric, readings) in self.series(name, start, end).await? {
+            if label(&metric, "sloppod.credential.id") != Some(account.as_str())
+                || window.is_some_and(|w| label(&metric, "sloppod.quota.window") != Some(w))
             {
                 continue;
             }
-            for point in series["values"].as_array().into_iter().flatten() {
-                let at = point[0].as_f64();
-                let value = point[1].as_str().and_then(|v| v.parse::<f64>().ok());
-                if let (Some(at), Some(value)) = (at, value) {
-                    let kept = merged.entry(at as i64).or_insert(value);
-                    *kept = kept.max(value);
-                }
+            for (at, value) in readings {
+                let kept = merged.entry(at as i64).or_insert(value);
+                *kept = kept.max(value);
             }
         }
         Ok(merged
             .into_iter()
             .map(|(at, value)| (at as f64, value))
+            .collect())
+    }
+
+    /// What every session spent from `start` to `end`, by Claude Code's cost counter, a series at a time.
+    pub async fn spent(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Spent>> {
+        let uuid = |metric: &serde_json::Map<String, Value>, name| {
+            label(metric, name).and_then(|id| Uuid::parse_str(id).ok())
+        };
+        Ok(self
+            .series(COST, start, end)
+            .await?
+            .into_iter()
+            .map(|(metric, readings)| Spent {
+                session: uuid(&metric, "sloppod.session.id"),
+                account: uuid(&metric, "sloppod.credential.id"),
+                steps: readings
+                    .windows(2)
+                    .map(|pair| (pair[1].0, (pair[1].1 - pair[0].1).max(0.0)))
+                    .collect(),
+            })
             .collect())
     }
 
@@ -500,9 +691,36 @@ pub async fn measure(
     let now = Utc::now();
     let quota = crate::quota::for_credential(&state.db, run.account, now).await?;
     let (used, resets_at) = window(quota.as_ref(), "five_hour");
-    let rate = match (Query { http: &HTTP, base }).rate(run.account, now).await {
-        Ok(rate) => rate,
-        Err(e) => return Ok(Err(format!("reading the metrics: {e:#}"))),
+    let query = Query { http: &HTTP, base };
+    let by_spend = match by_spend(&state.db, &query, run, now).await {
+        Ok(by_spend) => by_spend,
+        Err(e) => {
+            tracing::warn!(run = %run.id, error = format!("{e:#}"), "reading what an autopilot run's sessions spend");
+            None
+        }
+    };
+    let turn_hours = turn_time(&state.db, run)
+        .await?
+        .map(|turn| turn.num_seconds() as f64 / 3600.0);
+    let (rate, others, need) = match by_spend {
+        Some(by_spend) => (
+            Some(by_spend.rate),
+            Some(by_spend.others),
+            by_spend
+                .need
+                .or_else(|| turn_hours.map(|hours| by_spend.rate * hours)),
+        ),
+        None => {
+            let rate = match query.rate(run.account, now).await {
+                Ok(rate) => rate,
+                Err(e) => return Ok(Err(format!("reading the metrics: {e:#}"))),
+            };
+            (
+                rate,
+                None,
+                rate.zip(turn_hours).map(|(rate, hours)| rate * hours),
+            )
+        }
     };
     Ok(Ok(Some(Measure {
         now,
@@ -510,8 +728,149 @@ pub async fn measure(
         resets_at,
         limited: quota.is_some_and(|q| q.limited),
         rate,
-        turn_time: turn_time(&state.db, run).await?,
+        others,
+        need,
     })))
+}
+
+/// An account's [`fit`] over the [`FITTED_OVER`] before a time, and what each session spent over it in all.
+#[derive(Debug, Clone, Default)]
+pub struct Fitted {
+    pub fit: Option<Fit>,
+    pub totals: HashMap<Uuid, f64>,
+}
+
+impl Query<'_> {
+    /// An account's [`Fitted`] at `now`.
+    pub async fn fitted(&self, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Fitted> {
+        let start = now - FITTED_OVER;
+        let utilization = self
+            .readings(UTILIZATION, account, Some("five_hour"), start, now)
+            .await?;
+        let spent = self.spent(start, now).await?;
+        let mut totals: HashMap<Uuid, f64> = HashMap::new();
+        for series in &spent {
+            if let Some(session) = series.session {
+                *totals.entry(session).or_default() += series.total();
+            }
+        }
+        let steps: Vec<Reading> = spent
+            .iter()
+            .filter(|series| series.account == Some(account))
+            .flat_map(|series| series.steps.iter().copied())
+            .collect();
+        Ok(Fitted {
+            fit: fit(&utilization, &steps),
+            totals,
+        })
+    }
+}
+
+type FittedAt = (DateTime<Utc>, Fitted);
+
+/// Each account's last [`Fitted`], and when it was read: fitting reads days of every session's spend, so it's done
+/// every [`FIT_KEPT`] rather than every pass.
+static FITTED: LazyLock<Mutex<HashMap<Uuid, FittedAt>>> = LazyLock::new(Default::default);
+
+async fn fitted(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Fitted> {
+    if let Some((at, fitted)) = FITTED.lock().unwrap().get(&account)
+        && now < *at + FIT_KEPT
+    {
+        return Ok(fitted.clone());
+    }
+    let fitted = query.fitted(account, now).await?;
+    FITTED
+        .lock()
+        .unwrap()
+        .insert(account, (now, fitted.clone()));
+    Ok(fitted)
+}
+
+/// A run's pace by what its sessions spend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BySpend {
+    rate: f64,
+    others: f64,
+    need: Option<f64>,
+}
+
+/// A run's [`BySpend`] at `now`: its sessions' spend over the last [`SPENT_OVER`] per hour a session held a slot, and
+/// the account's other sessions' over the same time, in utilization by the account's [`fit`], with its baseline
+/// added to the others; and what its finished sessions (the owner's earlier runs' when it has none yet) spent each on
+/// average, in all. `None` until the account's spend is fitted and the run's sessions have spent.
+async fn by_spend(
+    db: &PgPool,
+    query: &Query<'_>,
+    run: &Run,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<BySpend>> {
+    let fitted = fitted(query, run.account, now).await?;
+    let Some(fit) = fitted.fit else {
+        return Ok(None);
+    };
+    let start = now - SPENT_OVER;
+    let own: HashSet<Uuid> =
+        sqlx::query_scalar("select session_id from autopilot_run_sessions where run_id = $1")
+            .bind(run.id)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect();
+    let (mut spent, mut others) = (0.0, 0.0);
+    for series in query.spent(start, now).await? {
+        if series.session.is_some_and(|id| own.contains(&id)) {
+            spent += series.total();
+        } else if series.account == Some(run.account) {
+            others += series.total();
+        }
+    }
+    let slots_taken = query
+        .readings(SLOTS_TAKEN, run.account, None, start, now)
+        .await?;
+    let Some(per_slot) = per_slot(spent, &slots_taken) else {
+        return Ok(None);
+    };
+    let hours = SPENT_OVER.num_seconds() as f64 / 3600.0;
+    let mut need = None;
+    for only_this_run in [true, false] {
+        let finished = finished(db, run, only_this_run, now - FITTED_OVER).await?;
+        let totals: Vec<f64> = finished
+            .iter()
+            .filter_map(|id| fitted.totals.get(id).copied())
+            .filter(|total| *total > 0.0)
+            .collect();
+        if !totals.is_empty() {
+            need = Some(fit.per_dollar * totals.iter().sum::<f64>() / totals.len() as f64);
+            break;
+        }
+    }
+    Ok(Some(BySpend {
+        rate: fit.per_dollar * per_slot,
+        others: fit.baseline + fit.per_dollar * others / hours,
+        need,
+    }))
+}
+
+/// The sessions autopilot started or woke since `since` that have finished, their work landed: the run's own, or the
+/// owner's runs' with `only_this_run` false.
+async fn finished(
+    db: &PgPool,
+    run: &Run,
+    only_this_run: bool,
+    since: DateTime<Utc>,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "select distinct r.session_id from autopilot_run_sessions r \
+         join sessions s on s.id = r.session_id join autopilot_runs a on a.id = r.run_id \
+         where s.settled_at is not null and a.owner = $1 and r.added_at > $4 \
+           and (not $3 or r.run_id = $2)",
+    )
+    .bind(&run.owner)
+    .bind(run.id)
+    .bind(only_this_run)
+    .bind(since)
+    .fetch_all(db)
+    .await
 }
 
 /// When a run last added a session, started or woken.
@@ -656,7 +1015,9 @@ pub(crate) mod tests {
             resets_at: Some(at(120)),
             limited: false,
             rate,
-            turn_time: Some(Duration::minutes(30)),
+            others: None,
+            // Half an hour at the rate.
+            need: rate.map(|rate| rate / 2.0),
         }
     }
 
@@ -759,10 +1120,7 @@ pub(crate) mod tests {
         assert!(spent.waiting.is_some() && spent.spent);
         assert!(!decide(&nearly_used, 20, 0, Some(at(-60)), at(LATER)).spent);
         // No finished session to go by yet: it goes by the target alone.
-        let unknown = Measure {
-            turn_time: None,
-            ..slow
-        };
+        let unknown = Measure { need: None, ..slow };
         assert_eq!(
             decide(&unknown, 20, 12, Some(at(-60)), at(10)).waiting,
             None
@@ -783,23 +1141,179 @@ pub(crate) mod tests {
         );
     }
 
-    /// A query API answering a range query for the utilization or the sessions in a turn with those of `series`.
+    /// Readings every 30 minutes, from what each interval spent and how much the window rose in it.
+    fn intervals(each: &[(f64, f64)]) -> (Vec<Reading>, Vec<Reading>) {
+        let mut utilization = vec![(at(0).timestamp() as f64, 0.0)];
+        let mut spent = Vec::new();
+        for (i, (dollars, rise)) in each.iter().enumerate() {
+            let end = at(30 * (i as i64 + 1)).timestamp() as f64;
+            utilization.push((end, utilization.last().unwrap().1 + rise));
+            spent.push((end, *dollars));
+        }
+        (utilization, spent)
+    }
+
+    #[test]
+    fn the_fit_tells_the_sessions_spend_from_the_accounts_other_use() {
+        // 1% a dollar, and 2% an hour from outside sloppod: 1% each half hour.
+        let each: Vec<(f64, f64)> = [0.0, 2.0, 5.0, 1.0, 0.0, 4.0, 3.0, 6.0, 2.0, 0.0]
+            .iter()
+            .map(|dollars| (*dollars, 0.01 * dollars + 0.01))
+            .collect();
+        let (utilization, spent) = intervals(&each);
+        let fit = fit(&utilization, &spent).unwrap();
+        assert!((fit.per_dollar - 0.01).abs() < 1e-9, "{fit:?}");
+        assert!((fit.baseline - 0.02).abs() < 1e-9, "{fit:?}");
+
+        // Readings closer together are taken half an hour at a time, and spend between them counts where it falls.
+        let mut close = vec![];
+        for (at, used) in &utilization {
+            close.push((*at, *used));
+            close.push((at + 600.0, *used));
+        }
+        close.pop();
+        let fit = super::fit(&close, &spent).unwrap();
+        assert!((fit.per_dollar - 0.01).abs() < 1e-9, "{fit:?}");
+
+        // A negative baseline fits as none.
+        let each: Vec<(f64, f64)> = [1.0, 2.0, 5.0, 1.0, 1.0, 4.0, 3.0, 6.0, 2.0, 1.0]
+            .iter()
+            .map(|dollars| (*dollars, (0.01 * dollars - 0.005_f64).max(0.0)))
+            .collect();
+        let (utilization, spent) = intervals(&each);
+        let fit = super::fit(&utilization, &spent).unwrap();
+        assert_eq!(fit.baseline, 0.0);
+    }
+
+    #[test]
+    fn an_interval_the_window_resets_in_is_left_out_of_the_fit() {
+        let each: Vec<(f64, f64)> = [0.0, 2.0, 5.0, 1.0, 0.0, 4.0, 3.0, 6.0, 2.0, 0.0]
+            .iter()
+            .map(|dollars| (*dollars, 0.01 * dollars + 0.01))
+            .collect();
+        let (mut utilization, mut spent) = intervals(&each);
+        // A reset in an eleventh interval, with a lot spent in it.
+        let end = at(330).timestamp() as f64;
+        utilization.push((end - 60.0, 0.0));
+        utilization.push((end, 0.01));
+        spent.push((end, 20.0));
+        let fit = fit(&utilization, &spent).unwrap();
+        assert!((fit.per_dollar - 0.01).abs() < 1e-9, "{fit:?}");
+    }
+
+    #[test]
+    fn there_is_no_fit_without_enough_to_go_by() {
+        let fitted = |each: &[(f64, f64)]| {
+            let (utilization, spent) = intervals(each);
+            fit(&utilization, &spent)
+        };
+        // Under four hours.
+        assert_eq!(fitted(&[(2.0, 0.03); 7]), None);
+        // The same spend every interval: which of spend and time takes the rise can't be told.
+        assert_eq!(fitted(&[(2.0, 0.03); 10]), None);
+        // Next to nothing spent.
+        let little: Vec<(f64, f64)> = (0..10).map(|i| ((i % 2) as f64 * 0.1, 0.01)).collect();
+        assert_eq!(fitted(&little), None);
+        // Spend that takes nothing.
+        let free: Vec<(f64, f64)> = (0..10).map(|i| ((i % 3) as f64, 0.01)).collect();
+        assert_eq!(fitted(&free), None);
+    }
+
+    #[test]
+    fn a_slots_spend_is_over_the_time_slots_were_taken() {
+        // Two slots for 20 minutes, then one for 10: 50 session-minutes. $5 is $6 an hour a session.
+        let taken = minutes(&[(0, 2.0), (20, 1.0), (30, 1.0)]);
+        let per_slot = per_slot(5.0, &taken).unwrap();
+        assert!((per_slot - 6.0).abs() < 1e-9, "{per_slot}");
+        assert_eq!(super::per_slot(0.0, &taken), None);
+        assert_eq!(super::per_slot(5.0, &minutes(&[(0, 1.0), (5, 1.0)])), None);
+    }
+
+    #[test]
+    fn the_accounts_other_use_comes_off_whats_left() {
+        // 60% left over 2 hours, of which others take 10% an hour: 20% an hour for the run, at 10% a session, 2.
+        let busy = Measure {
+            others: Some(0.1),
+            ..measure(Some(0.1))
+        };
+        let pace = decide(&busy, 8, 2, Some(at(-30)), at(LATER));
+        assert_eq!(pace.target, Some(2));
+        assert_eq!(pace.others, Some(0.1));
+        // Others taking it all leave no room.
+        let all = Measure {
+            others: Some(0.5),
+            ..busy.clone()
+        };
+        assert_eq!(decide(&all, 8, 0, None, at(LATER)).target, Some(0));
+        // One session's room says so.
+        let one = Measure {
+            others: Some(0.2),
+            ..busy
+        };
+        assert_eq!(
+            decide(&one, 8, 1, Some(at(-30)), at(LATER))
+                .waiting
+                .as_deref(),
+            Some("the window has room for 1 session")
+        );
+        assert_eq!(
+            decide(&measure(Some(0.1)), 8, 0, None, at(LATER)).others,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn what_sessions_spent_is_each_series_steps_up() {
+        let account = Uuid::now_v7();
+        let session = Uuid::now_v7();
+        let base = query_api(vec![
+            series(
+                json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": session.to_string(), "sloppod.credential.id": account.to_string(), "model": "opus"}),
+                &[(0, 1.0), (10, 1.5), (20, 0.25), (30, 1.0)],
+            ),
+            series(
+                json!({"__name__": "claude_code_cost_usage_USD_total", "sloppod_session_id": session.to_string(), "model": "haiku"}),
+                &[(0, 0.0), (30, 0.5)],
+            ),
+            series(
+                json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": account.to_string(), "sloppod_quota_window": "five_hour"}),
+                &[(0, 0.5)],
+            ),
+        ])
+        .await;
+        let http = reqwest::Client::new();
+        let query = Query {
+            http: &http,
+            base: &base,
+        };
+        let mut spent = query.spent(at(0), at(30)).await.unwrap();
+        spent.sort_by_key(|s| s.account.is_none());
+        assert_eq!(spent.len(), 2);
+        assert_eq!(spent[0].session, Some(session));
+        assert_eq!(spent[0].account, Some(account));
+        // The process started over after 1.5: its 0.25 since counts.
+        assert_eq!(spent[0].steps, minutes(&[(10, 0.5), (20, 0.0), (30, 0.75)]));
+        assert_eq!(spent[1].account, None);
+        assert_eq!(spent[1].total(), 0.5);
+    }
+
+    /// A query API answering a range query for the utilization, the sessions in a turn, the slots taken or the cost
+    /// with those of `series`.
     pub(crate) async fn query_api(series: Vec<Value>) -> String {
         let app = axum::Router::new().route(
             "/api/v1/query_range",
             get(move |Params(params): Params<HashMap<String, String>>| {
                 let series = series.clone();
                 async move {
-                    let utilization = params["query"].contains("utilization");
+                    let kind = |name: &str| {
+                        ["utilization", "turn", "slots", "cost"]
+                            .into_iter()
+                            .find(|kind| name.contains(kind))
+                    };
+                    let asked = kind(&params["query"]);
                     let result: Vec<Value> = series
                         .into_iter()
-                        .filter(|s| {
-                            s["metric"]["__name__"]
-                                .as_str()
-                                .unwrap()
-                                .contains("utilization")
-                                == utilization
-                        })
+                        .filter(|s| kind(s["metric"]["__name__"].as_str().unwrap()) == asked)
                         .collect();
                     axum::Json(json!({
                         "status": "success",

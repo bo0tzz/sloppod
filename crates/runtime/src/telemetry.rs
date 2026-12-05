@@ -139,6 +139,26 @@ pub(crate) async fn session_resource(
     Ok(Some(resource(&row, &work_items, texts)))
 }
 
+/// The resource a session's export of `signal` is stamped with: [`session_resource`], and on metrics the account the
+/// session spends now (`sloppod.credential.id`), so autopilot can read what each account's sessions spend
+/// (`crate::autopilot::pace`).
+async fn forwarded_resource(
+    state: &AppState,
+    session: Uuid,
+    signal: Signal,
+) -> sqlx::Result<Option<Vec<(String, String)>>> {
+    let Some(mut resource) = session_resource(&state.db, session, &state.texts).await? else {
+        return Ok(None);
+    };
+    if signal == Signal::Metrics
+        && let Some(row) = db::get_session(&state.db, session).await?
+        && let Some(account) = crate::metrics::account(state, &row).await?
+    {
+        resource.push(("sloppod.credential.id".to_owned(), account.to_string()));
+    }
+    Ok(Some(resource))
+}
+
 /// Forwards a session's OTLP export to where the deployment collects that signal, stamped with the session's
 /// resource ([`stamp`]). Only OTLP/HTTP's protobuf encoding, uncompressed, can be stamped, which is what the agents
 /// are set up to send.
@@ -183,7 +203,7 @@ pub async fn proxy(
         )
             .into_response();
     }
-    let resource = match session_resource(&state.db, session, &state.texts).await {
+    let resource = match forwarded_resource(&state, session, signal).await {
         Ok(Some(resource)) => resource,
         Ok(None) => {
             return (StatusCode::FORBIDDEN, "sloppod: no such session\n").into_response();

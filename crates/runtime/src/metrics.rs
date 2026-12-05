@@ -1,7 +1,8 @@
 //! The runtime's own metrics (#487), exported over OTLP to where the deployment collects metrics, the same URL
 //! sessions' agents export theirs to. For now each usage-limited account's quota: how much of each window it has
-//! used and when that resets, whether its provider refuses it now, and how many sessions are in a turn on it. Graph
-//! autopilot (#543) reads its per-session rate back from these, rather than the runtime keeping a history of its own.
+//! used and when that resets, whether its provider refuses it now, how many sessions are in a turn on it, and how many
+//! hold the slots of the autopilot run going on it. Graph autopilot (#543) reads its per-session rate back from these,
+//! rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,7 @@ struct Readings {
     resets_at: Vec<Reading>,
     limited: Vec<Reading>,
     in_turn: Vec<Reading>,
+    slots_taken: Vec<Reading>,
 }
 
 /// What the runtime's own metrics and events say they come from.
@@ -137,6 +139,12 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
         "{session}",
         |r| &r.in_turn,
     );
+    gauge(
+        "sloppod.autopilot.slots_taken",
+        "How many sessions hold the slots of the autopilot run going on an account",
+        "{session}",
+        |r| &r.slots_taken,
+    );
 }
 
 /// What the gauges say now: every reported quota, as it stands, and the sessions in a turn on each account.
@@ -144,26 +152,54 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     let quotas = crate::quota::all(&state.db, Utc::now()).await?;
     let mut in_turn: HashMap<Uuid, u64> = HashMap::new();
     for session in db::active_sessions(&state.db).await? {
-        if session.phase != "working"
-            || crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default())
-                .is_some()
-        {
+        if session.phase != "working" {
             continue;
         }
-        let Some(agent) = state.agents.get(&session.agent) else {
-            continue;
-        };
-        let kind = agent.credential().kind;
-        if let Some(credential) = state.credentials.used(&session.context(), &kind).await? {
-            *in_turn.entry(credential.id).or_default() += 1;
+        if let Some(account) = account(state, &session).await? {
+            *in_turn.entry(account).or_default() += 1;
         }
     }
-    Ok(readings(&quotas, &in_turn))
+    let slots_taken: HashMap<Uuid, u64> = sqlx::query_as::<_, (Uuid, i64)>(
+        "select a.account, count(s.id) from autopilot_runs a \
+         left join sessions s on s.autopilot_run = a.id and s.deleted_at is null \
+           and s.phase not in ('parked', 'stopped') \
+         where a.stopped_at is null group by a.account",
+    )
+    .fetch_all(&state.db)
+    .await?
+    .into_iter()
+    .map(|(account, taken)| (account, taken as u64))
+    .collect();
+    Ok(readings(&quotas, &in_turn, &slots_taken))
 }
 
-/// The gauges' values from each owner's quotas and the number of sessions in a turn on each account. An account
-/// with none in a turn says 0, so a series doesn't just stop.
-fn readings(quotas: &[(String, Quota)], in_turn: &HashMap<Uuid, u64>) -> Readings {
+/// The usage-limited account a session spends now, unless it's on an endpoint.
+pub(crate) async fn account(
+    state: &AppState,
+    session: &db::SessionRow,
+) -> sqlx::Result<Option<Uuid>> {
+    if crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default()).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(agent) = state.agents.get(&session.agent) else {
+        return Ok(None);
+    };
+    let kind = agent.credential().kind;
+    Ok(state
+        .credentials
+        .used(&session.context(), &kind)
+        .await?
+        .map(|credential| credential.id))
+}
+
+/// The gauges' values from each owner's quotas, the number of sessions in a turn on each account, and the slots taken
+/// of the run going on each. An account with none in a turn says 0, so a series doesn't just stop.
+fn readings(
+    quotas: &[(String, Quota)],
+    in_turn: &HashMap<Uuid, u64>,
+    slots_taken: &HashMap<Uuid, u64>,
+) -> Readings {
     let mut readings = Readings::default();
     for (owner, quota) in quotas {
         let account = vec![
@@ -191,6 +227,12 @@ fn readings(quotas: &[(String, Quota)], in_turn: &HashMap<Uuid, u64>) -> Reading
             attributes: account.clone(),
             value: if quota.limited { 1.0 } else { 0.0 },
         });
+        if let Some(taken) = slots_taken.get(&quota.credential_id) {
+            readings.slots_taken.push(Reading {
+                attributes: account.clone(),
+                value: *taken as f64,
+            });
+        }
         readings.in_turn.push(Reading {
             attributes: account,
             value: in_turn.get(&quota.credential_id).copied().unwrap_or(0) as f64,
@@ -288,7 +330,7 @@ pub(crate) mod tests {
     /// The gauges' values for what's stored, with `in_turn` sessions in a turn on each account, as exported.
     async fn gauges(db: &PgPool, in_turn: &HashMap<Uuid, u64>) -> HashMap<String, Points> {
         let quotas = quota::all(db, Utc::now()).await.unwrap();
-        let read = Arc::new(Mutex::new(readings(&quotas, in_turn)));
+        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, &HashMap::new())));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -354,8 +396,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let quotas = quota::all(&db, Utc::now()).await.unwrap();
-        let limited = readings(&quotas, &HashMap::new());
+        let limited = readings(&quotas, &HashMap::new(), &HashMap::new());
         assert_eq!(limited.limited[0].value, 1.0);
         assert_eq!(limited.in_turn[0].value, 0.0);
+        // Slots taken only while a run goes on the account.
+        assert!(limited.slots_taken.is_empty());
+        let running = readings(&quotas, &HashMap::new(), &HashMap::from([(credential, 3)]));
+        assert_eq!(running.slots_taken[0].value, 3.0);
+        assert_eq!(
+            running.slots_taken[0].attributes,
+            running.in_turn[0].attributes
+        );
     }
 }

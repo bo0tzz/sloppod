@@ -1096,6 +1096,7 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
                 pace::Pace {
                     at: Utc::now(),
                     rate: None,
+                    others: None,
                     target: None,
                     last_window: false,
                     waiting: Some(why),
