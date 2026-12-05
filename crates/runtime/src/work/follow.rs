@@ -102,34 +102,30 @@ pub async fn left_to_issues(
     let mut conn = db.acquire().await?;
     for (item, graph) in linked {
         let rules = super::snapshot(&mut conn, graph).await?;
-        for ancestor in rules.ancestors(item) {
-            if rules.waits_only_on_issues(ancestor) && waiting.iter().all(|w| w.item != ancestor) {
+        for at in std::iter::once(item).chain(rules.ancestors(item)) {
+            if rules.waits_only_on_issues(at) && waiting.iter().all(|w| w.item != at) {
                 let title: String =
                     sqlx::query_scalar("select title from work_items where id = $1")
-                        .bind(ancestor)
+                        .bind(at)
                         .fetch_one(&mut *conn)
                         .await?;
                 let issues: Vec<String> = sqlx::query_scalar(
                     "select target from work_links where item_id = $1 and kind = $2 \
                      and role = $3 and status = $4 order by target",
                 )
-                .bind(ancestor)
+                .bind(at)
                 .bind(kind_str(LinkKind::Issue))
                 .bind(super::role_str(Role::Completes))
                 .bind(status_str(LinkStatus::Open))
                 .fetch_all(&mut *conn)
                 .await?;
                 waiting.push(WaitingOnIssues {
-                    item: ancestor,
+                    item: at,
                     title,
                     issues,
                 });
             }
-            if !rules
-                .items
-                .get(&ancestor)
-                .is_some_and(|a| a.state.settled())
-            {
+            if !rules.items.get(&at).is_some_and(|a| a.state.settled()) {
                 break;
             }
         }
@@ -629,6 +625,28 @@ mod tests {
             .unwrap();
         assert_eq!(state(&db, parent).await, "done");
         assert_eq!(left_to_issues(&db, "dev", "o/r#2").await.unwrap(), []);
+
+        // A pull request linked to the item itself, its parts already done, leaves it to its issue just the same.
+        let item = new_item(&db, graph, "quota").await;
+        link(&db, item, LinkKind::Issue, "o/r#500", Role::Completes).await;
+        link(&db, item, LinkKind::PullRequest, "o/r#3", Role::Completes).await;
+        let new = NewItem {
+            title: "step".into(),
+            description: String::new(),
+            parent_id: Some(item),
+            after: None,
+        };
+        let part = create_item(&db, DEV, graph, &new).await.unwrap().id;
+        link(&db, part, LinkKind::PullRequest, "o/r#4", Role::Completes).await;
+        assert_eq!(merged("o/r#4").await, []);
+        assert_eq!(
+            merged("o/r#3").await,
+            [WaitingOnIssues {
+                item,
+                title: "quota".into(),
+                issues: vec!["o/r#500".into()],
+            }]
+        );
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
