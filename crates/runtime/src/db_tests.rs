@@ -4054,12 +4054,6 @@ async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(d
         "fake/fetch"
     );
 
-    // Taking it back, for a session that didn't start, removes only what was added.
-    definitions::remove_adopted(&db, "dev", std::slice::from_ref(&fetch))
-        .await
-        .unwrap();
-    assert_eq!(listed().await.len(), 1);
-
     // One that takes a credential is added in Settings first; one nobody offers can't be; nor a name taken or kept.
     assert!(matches!(
         adopt("search", "fake/search").await,
@@ -4069,12 +4063,13 @@ async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(d
         adopt("gone", "fake/gone").await,
         Err(Added::NotOffered)
     ));
+    fake.set("more", Some("http://more.tools.svc:8080/mcp"), true, &[]);
     assert!(matches!(
-        adopt("pages", "fake/fetch").await,
+        adopt("pages", "fake/more").await,
         Err(Added::Taken)
     ));
     assert!(matches!(
-        adopt("github", "fake/fetch").await,
+        adopt("github", "fake/more").await,
         Err(Added::Invalid(_))
     ));
 }

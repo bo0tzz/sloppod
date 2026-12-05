@@ -979,7 +979,7 @@ async fn launch(
     crate::definitions::add_adopted(&state.db, owner, &adoptions)
         .await?
         .map_err(anyhow::Error::msg)?;
-    let started = lifecycle::start_session(
+    lifecycle::start_session(
         state,
         id,
         lifecycle::NewSession {
@@ -999,11 +999,7 @@ async fn launch(
             images: &[],
         },
     )
-    .await;
-    if started.is_err() {
-        crate::definitions::remove_adopted(&state.db, owner, &adoptions).await?;
-    }
-    started?;
+    .await?;
     Ok(id)
 }
 

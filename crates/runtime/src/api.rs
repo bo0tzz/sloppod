@@ -961,10 +961,11 @@ async fn create_session(
             }
             _ => default_title(prompt),
         });
+    // Added for good: a session whose pod fails to start is kept, stopped, with grants of them.
     crate::definitions::add_adopted(&state.db, &user, &adoptions)
         .await?
         .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
-    let started = lifecycle::start_session(
+    let row = lifecycle::start_session(
         &state,
         id,
         lifecycle::NewSession {
@@ -985,14 +986,8 @@ async fn create_session(
             images: &images,
         },
     )
-    .await;
-    // A session that didn't start leaves no definitions added for it.
-    if started.is_err()
-        && let Err(e) = crate::definitions::remove_adopted(&state.db, &user, &adoptions).await
-    {
-        tracing::warn!(error = %e, "taking back the definitions added for a session that didn't start");
-    }
-    let row = started.map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
+    .await
+    .map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
         Ok(failed) => crate::work::api::work_error(failed.0),
         Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     })?;

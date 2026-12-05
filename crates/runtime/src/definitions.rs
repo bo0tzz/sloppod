@@ -326,14 +326,6 @@ pub async fn add_adopted(
     Ok(Ok(()))
 }
 
-/// Takes back what [`add_adopted`] added, for a request that failed after it.
-pub async fn remove_adopted(db: &PgPool, owner: &str, adoptions: &[Adoption]) -> sqlx::Result<()> {
-    for Adoption { definition, .. } in adoptions.iter().filter(|a| a.new) {
-        delete(db, owner, definition.id).await?;
-    }
-    Ok(())
-}
-
 /// What became of a change to a definition.
 #[derive(Debug)]
 pub enum Updated {
