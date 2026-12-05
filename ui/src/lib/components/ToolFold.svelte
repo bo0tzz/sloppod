@@ -9,7 +9,8 @@
   /**
    * A run of tool calls, and the thoughts between them, folded into one block (#446): "12 tool calls" and, while one
    * is running, its label. Expanded on click; its calls are only drawn then, so a long run costs nothing while it's
-   * folded. What needs the user (a failed call, a highlight, a question or a permission request) isn't in a fold.
+   * folded. What needs the user (a failed call, a highlight, a question, a permission request or an image) isn't in a
+   * fold.
    */
   let { items }: { items: (ToolItem | MessageItem)[] } = $props();
   const calls = $derived(items.filter((item): item is ToolItem => item.type === 'tool'));

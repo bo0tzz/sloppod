@@ -1,3 +1,5 @@
+import type { ToolCallContent } from '#lib/acp/types.ts';
+
 /**
  * Images attached to a prompt, as the `image` content blocks they're sent as. They go into the session's event log
  * and the agent's context, so each is scaled down and re-encoded until it fits the model's limits.
@@ -72,4 +74,12 @@ export function imageBlockSrc(block: {
 }): string | null {
   if (block.data) return `data:${block.mimeType};base64,${block.data}`;
   return block.uri && inlineImage(block.uri) ? block.uri : null;
+}
+
+/** The images a tool's output shows in the chat, e.g. a screenshot the agent read: the inline ones, as their `src`. */
+export function toolImages(content: ToolCallContent[]): string[] {
+  return content.flatMap((block) => {
+    const src = block.type === 'content' && block.content.type === 'image' ? imageBlockSrc(block.content) : null;
+    return src ? [src] : [];
+  });
 }

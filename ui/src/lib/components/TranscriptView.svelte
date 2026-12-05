@@ -2,6 +2,7 @@
   import type { MessageItem, ToolItem, TranscriptItem } from '#lib/acp/transcript.svelte.ts';
   import type { Highlight } from '#lib/api.ts';
   import { matchHighlights } from '#lib/highlights.ts';
+  import { toolImages } from '#lib/images.ts';
   import CompactionView from './CompactionView.svelte';
   import HighlightCard from './HighlightCard.svelte';
   import MessageView from './MessageView.svelte';
@@ -41,12 +42,13 @@
 
   /** The sloppod tools that put something in front of the user: a question, a proposal, a report. */
   const ASKS = /(^|__|\.)(ask_user|AskUserQuestion|propose_[a-z_]+|request_repository|request_owner_identity|report_done)$/;
-  /** What stays out of a fold because the user needs to see it: a highlight, a failed call, a permission request... */
+  /** What stays out of a fold because the user needs to see it: a highlight, a failed call, a permission request, an image... */
   const needsUser = (item: ToolItem) =>
     highlighted.has(item.toolCallId) ||
     item.status === 'failed' ||
     awaiting.has(item.toolCallId) ||
     ASKS.test(item.title) ||
+    toolImages(item.content).length > 0 ||
     /(^|__|\.)(highlight|retract_highlight)$/.test(item.title);
 
   /**

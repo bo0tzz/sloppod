@@ -250,6 +250,8 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     merged fast.\n\
     - Keep updates short: what changed, what waits on the user, with links to act on. Leave out what they already \
     know.\n\
+    - To show the user an image (a screenshot, a chart you made), read the image file with your file-reading tool: \
+    an image in a tool's output shows in the chat.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
     it, so the user finds it in their list.\n";
 
