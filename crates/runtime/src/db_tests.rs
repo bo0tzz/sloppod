@@ -3778,6 +3778,64 @@ async fn a_session_woken_for_news_settles_once_quiet_with_nothing_for_the_user(d
     assert!(settled(db.clone()).await.is_empty());
 }
 
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_idle_work_session_is_due_for_parking_once_quiet_with_no_question_open(db: PgPool) {
+    let idle = |db: PgPool, quiet_since| async move {
+        db::idle_since(&db, quiet_since)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    let later = Utc::now() + Duration::minutes(1);
+    let s = session(&db, "dev").await;
+    assert!(idle(db.clone(), later).await.is_empty(), "still starting");
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    assert_eq!(idle(db.clone(), later).await, [s]);
+    assert!(
+        idle(db.clone(), Utc::now() - Duration::minutes(1))
+            .await
+            .is_empty(),
+        "not quiet for long enough"
+    );
+
+    // Pinned ones park too.
+    db::set_pinned(&db, s, true).await.unwrap();
+    assert_eq!(idle(db.clone(), later).await, [s]);
+
+    // A question open for the user keeps it up; its answer would otherwise have to wake it.
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert!(idle(db.clone(), later).await.is_empty());
+    db::forget_question(&db, question).await.unwrap();
+    assert_eq!(idle(db.clone(), later).await, [s]);
+
+    // Only work sessions that aren't deleted.
+    let reviewer = session_of_kind(&db, "dev", SessionKind::Review).await;
+    db::set_phase(&db, reviewer, Phase::Idle).await.unwrap();
+    sqlx::query("update sessions set deleted_at = now() where id = $1")
+        .bind(s)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(idle(db.clone(), later).await.is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_title_the_user_chooses_holds_against_the_agent(db: PgPool) {
+    let s = session(&db, "dev").await;
+    assert!(db::set_agent_title(&db, s, "Agent's").await.unwrap());
+    db::set_custom_title(&db, s, "Mine").await.unwrap();
+    assert!(!db::set_agent_title(&db, s, "Agent's again").await.unwrap());
+    assert!(!db::set_auto_title(&db, s, "Adapter's").await.unwrap());
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    assert_eq!(row.title, "Mine");
+    assert!(row.custom_title);
+}
+
 #[sqlx::test]
 async fn the_agents_name_outranks_its_adapters_title_and_a_chosen_one_outranks_both(db: PgPool) {
     let title = |id| {

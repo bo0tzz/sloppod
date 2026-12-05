@@ -4268,6 +4268,60 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await expect(parked).toHaveCount(0);
 });
 
+test("a session's context menu in the sidebar renames, pins, parks and wakes it", async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const first = await createSession(page, 'Pin me in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, first);
+  const second = await createSession(page, 'Leave me in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, second);
+  const row = (id: string) => page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  // Waking moves the row as the session starts, so a right click can land on one being replaced: it's tried again.
+  const menu = async (id: string) => {
+    await expect(async () => {
+      await row(id).click({ button: 'right' });
+      await expect(page.getByRole('menu')).toBeVisible({ timeout: 2000 });
+    }).toPass();
+  };
+  const order = async () => {
+    const hrefs = await page.getByTestId('session-row').evaluateAll((rows) => rows.map((row) => row.getAttribute('href')));
+    return hrefs.indexOf(`/sessions/${first}`) < hrefs.indexOf(`/sessions/${second}`) ? [first, second] : [second, first];
+  };
+  // The newer one is listed first, until the other is pinned.
+  await expect.poll(order).toEqual([second, first]);
+
+  await menu(first);
+  await expect(page.getByRole('menuitem', { name: 'Wake' })).toHaveCount(0);
+  await page.getByRole('menuitem', { name: 'Pin', exact: true }).click();
+  await expect(row(first).getByTestId('session-pinned')).toBeVisible();
+  await expect.poll(order).toEqual([first, second]);
+
+  await menu(first);
+  await page.getByRole('menuitem', { name: 'Rename…' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('textbox').fill('Pinned and renamed');
+  await dialog.getByRole('textbox').press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(row(first)).toContainText('Pinned and renamed');
+
+  // Parking from the menu of a session that isn't open.
+  await menu(first);
+  await page.getByRole('menuitem', { name: 'Park' }).click();
+  await expect(page.getByTestId('parked-sessions').locator(`[href="/sessions/${first}"]`)).toBeVisible();
+  await menu(first);
+  await expect(page.getByRole('menuitem', { name: 'Unpin' })).toBeVisible();
+  await page.getByRole('menuitem', { name: 'Wake' }).click();
+  await expect(page.getByTestId('parked-sessions')).toHaveCount(0);
+  await expect(page.getByTestId('session-list').locator(`[href="/sessions/${first}"]`)).toBeVisible();
+  // Once it has started: a row that moves to another group takes its open menu with it.
+  await expect(row(first).getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
+
+  await menu(first);
+  await page.getByRole('menuitem', { name: 'Unpin' }).click();
+  await expect(row(first).getByTestId('session-pinned')).toHaveCount(0);
+});
+
 test('a settled session shows under Done, and a message wakes it back into the list', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   const id = await createSession(page, 'Land my pull request in sloppod');

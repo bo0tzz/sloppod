@@ -17,6 +17,9 @@ session:
     # expansion (`allowVolumeExpansion`); where it doesn't, or the maximum is reached, the session is told once that
     # it can't grow and should clean up.
     maxSize: 100Gi
+  # How long a session stays idle (no turn, nothing queued, no open question or request, none of its commands
+  # running) before it's parked (ADR 25), like `30m`, `4h` or `2d`; `off` never parks one for that.
+  parkAfter: 4h
   cpu: ""
   memory: 4Gi
   # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list

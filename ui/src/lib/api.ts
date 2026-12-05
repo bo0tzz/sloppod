@@ -37,6 +37,8 @@ export type Session = {
   history_unverified?: boolean;
   /** When it settled, while it's parked for that: its pull requests had all merged or closed, or it declared itself done, and it went quiet (#509). */
   settled_at?: string;
+  /** Whether the user pinned it (ADR 25): it's never archived by itself, and it's listed first. */
+  pinned?: boolean;
   /** While its agent's declaration that it's done stands (`finish_session`): when, and what it said it did. */
   finished?: { at: string; summary: string };
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
@@ -685,6 +687,9 @@ export const api = {
   deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),
   listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
   addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
+  /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
+  updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
+    call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),
   deleteSession: (id: string) => call<void>('DELETE', `/sessions/${encodeURIComponent(id)}`),
   listDeletedSessions: () => call<Session[]>('GET', '/sessions/deleted'),
   restoreSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restore`, {}),
@@ -840,8 +845,11 @@ export function newerProposal(current: Proposal | undefined, incoming: Proposal)
   return incoming;
 }
 
+/** Pinned sessions first (ADR 25), then the most recently active. */
 export function sortSessions(sessions: Session[]): Session[] {
-  return [...sessions].sort((a, b) => Date.parse(b.active_at) - Date.parse(a.active_at));
+  return [...sessions].sort(
+    (a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || Date.parse(b.active_at) - Date.parse(a.active_at),
+  );
 }
 
 /** A session's workspace volume in the cluster: its claim's name and size, and its session, absent when unknown. */

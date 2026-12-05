@@ -890,7 +890,7 @@ fn finish_summary(arguments: &Value) -> Result<&str, String> {
 }
 
 /// How long a session's name may be, in characters: it's read in the session list.
-const NAME_LIMIT: usize = 80;
+pub(crate) const NAME_LIMIT: usize = 80;
 
 fn name_session_tool() -> Value {
     json!({

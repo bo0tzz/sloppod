@@ -258,6 +258,9 @@ pub mod api {
         /// waking it included, clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub settled_at: Option<String>,
+        /// Whether the user pinned it (ADR 25): it's never archived by itself, and UIs list it first.
+        #[serde(default)]
+        pub pinned: bool,
         /// While its agent's declaration that it's done stands (`finish_session`): it settles once quiet, as when its pull
         /// requests have landed. Anything that reaches the agent after, or waking it, clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]

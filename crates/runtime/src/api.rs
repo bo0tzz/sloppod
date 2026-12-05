@@ -32,7 +32,12 @@ pub fn routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(NEW_SESSION_BYTES)),
         )
         .route("/sessions/suggest", post(suggest_session))
-        .route("/sessions/{id}", get(get_session).delete(delete_session))
+        .route(
+            "/sessions/{id}",
+            get(get_session)
+                .patch(update_session)
+                .delete(delete_session),
+        )
         .route("/sessions/{id}/repos", post(add_repo))
         .route("/sessions/{id}/grants", post(add_grant))
         .route(
@@ -390,6 +395,48 @@ struct GrantChange {
     /// The accounts a model grant acts with, in order (ADR 29): putting another first is the account switch of ADR 20.
     #[serde(default)]
     credentials: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct SessionChange {
+    /// A title the user chose; the agent doesn't rename the session after this.
+    title: Option<String>,
+    /// Pins or unpins it (ADR 25).
+    pinned: Option<bool>,
+}
+
+/// Renames, pins or unpins a session.
+async fn update_session(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SessionChange>,
+) -> ApiResult<impl IntoResponse> {
+    db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    let title = body.title.as_deref().map(str::trim);
+    if let Some(title) = title
+        && (title.is_empty()
+            || title.contains('\n')
+            || title.chars().count() > crate::mcp::NAME_LIMIT)
+    {
+        return Err(bad_request(format!(
+            "a title is one line of 1 to {} characters",
+            crate::mcp::NAME_LIMIT
+        )));
+    }
+    if let Some(title) = title {
+        db::set_custom_title(&state.db, id, title).await?;
+    }
+    if let Some(pinned) = body.pinned {
+        db::set_pinned(&state.db, id, pinned).await?;
+    }
+    state.hub.broadcast_session(id).await;
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
 }
 
 #[derive(Deserialize)]

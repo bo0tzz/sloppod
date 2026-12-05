@@ -2370,6 +2370,19 @@ async function handleApi(req, res, url) {
       if (Date.now() < slowSessionsUntil) await sleep(slowSessionsUntil - Date.now());
       return json(res, 200, session.data);
     }
+    if (parts.length === 2 && method === 'PATCH') {
+      const body = await readBody(req);
+      if (body.title !== undefined) {
+        const title = typeof body.title === 'string' ? body.title.trim() : '';
+        if (!title || title.includes('\n') || title.length > 80) {
+          return json(res, 400, { error: 'a title is one line of 1 to 80 characters' });
+        }
+        session.data.title = title;
+      }
+      if (typeof body.pinned === 'boolean') session.data.pinned = body.pinned;
+      session.broadcast();
+      return json(res, 200, session.data);
+    }
     if (parts.length === 4 && parts[2] === 'history' && parts[3] === 'verify' && method === 'POST') {
       if (!session.data.history_unverified) return json(res, 409, { error: "its history isn't waiting to be verified" });
       session.data.history_unverified = false;

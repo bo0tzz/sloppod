@@ -77,6 +77,8 @@ pub struct SessionRow {
     /// When it settled (#509): parked once every pull request it opened had merged or closed. Any change of phase
     /// clears it.
     pub settled_at: Option<DateTime<Utc>>,
+    /// Whether the user pinned it (ADR 25): it's never archived by itself, and the UI lists it first.
+    pub pinned: bool,
     /// When its agent declared it done (`finish_session`), and what it said it did: it settles once quiet, as when its
     /// pull requests have landed. Waking it, a new turn or the user writing to it clears both.
     pub finished_at: Option<DateTime<Utc>>,
@@ -123,6 +125,7 @@ impl SessionRow {
             workspace_copied_from: None,
             workspace_copy_stage: None,
             settled_at: None,
+            pinned: false,
             finished_at: None,
             finish_summary: None,
             tags: Value::Array(Vec::new()),
@@ -224,6 +227,7 @@ impl SessionRow {
             volume_kept: self.volume_kept,
             history_unverified: self.history_unverified,
             settled_at: self.settled_at.map(|d| d.to_rfc3339()),
+            pinned: self.pinned,
             finished: self.finished_at.map(|at| api::Finished {
                 at: at.to_rfc3339(),
                 summary: self.finish_summary.clone().unwrap_or_default(),
@@ -254,7 +258,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -617,6 +621,20 @@ pub async fn settled_after_news(
     .await
 }
 
+/// The work sessions, sub-sessions included, idle since `quiet_since` with no question open for the user: what idle
+/// parking (ADR 25) looks at. Whether a turn, the queue, a permission request or a command keeps one up is the hub's
+/// to say as it parks it.
+pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {SESSION_COLUMNS} from sessions where kind = 'work' and phase = 'idle' and deleted_at is null \
+           and active_at <= $1 \
+           and not exists (select 1 from session_questions q where q.session_id = sessions.id)"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
 /// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request or
 /// declared themselves done, every one they opened was last seen merged or closed, nothing of theirs is on its way to becoming another (in review,
 /// sent back, pending or approved), they're idle and have been quiet since `quiet_since`, and nothing waits on the
@@ -773,6 +791,28 @@ pub async fn set_auto_title(db: &PgPool, id: Uuid, title: &str) -> sqlx::Result<
     .execute(db)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Sets the title the user chose: neither the agent's adapter nor the agent itself changes it after this.
+pub async fn set_custom_title(db: &PgPool, id: Uuid, title: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set title = $2, custom_title = true, updated_at = now() where id = $1",
+    )
+    .bind(id)
+    .bind(title)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Pins or unpins a session (ADR 25).
+pub async fn set_pinned(db: &PgPool, id: Uuid, pinned: bool) -> sqlx::Result<()> {
+    sqlx::query("update sessions set pinned = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(pinned)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Sets the title the agent named its session with (`name_session`), unless the person chose one; returns whether the
