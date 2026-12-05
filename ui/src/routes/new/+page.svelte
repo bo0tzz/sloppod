@@ -60,21 +60,23 @@
   let ready = $state<WorkItem[]>([]);
   /** The work item the session is for, if one was picked: the session is linked to it from the start (ADR 30). */
   let item = $state<WorkItem | null>(null);
-  /** The repository of the issue or pull request the item links, which the card takes over the suggestion's. It's the
-   * item's, not the user's: another item, or none, gives it up again. */
+  /** The repository of the issue or pull request the item links, which the card shows until the suggestion for the
+   * draft arrives. It's the item's, not the user's: another item, or none, gives it up again. */
   let itemRepo: string | null = null;
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
-  /** Fills the card's repository in from the item or the suggestion, unless the user changed it. */
+  /** Fills the card's repository in from the suggestion, unless the user changed it. Until the one for the draft as it
+   * is now arrives, the item's stands in; the suggestion has the last word, since a repository the message names comes
+   * before the item's. */
   function suggestRepo(set: StartingSet | null) {
     if (touched.repos) return;
-    const chosen = itemRepo ?? set?.repo ?? null;
+    const chosen = set ? set.repo : itemRepo;
     rows = suggestedRows(chosen);
     added = !chosen
       ? null
-      : itemRepo || set?.repo_from === 'work_item'
+      : (set ? set.repo_from === 'work_item' : true)
         ? `Added ${chosen}, from the work item`
         : `Added ${chosen}, named in your message`;
   }
@@ -273,7 +275,7 @@
       // What the user set is sent as they set it, the rest from the suggestion for this prompt. With nothing set and no
       // suggestion, no grants are sent and the runtime derives the starting set itself, the same way.
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
-      const repoRows = touched.repos || !set ? rows : suggestedRows(itemRepo ?? set.repo);
+      const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
       const session = await api.createSession({
         // A link sent as its image is sent as only that; the suggestion above was still for it.

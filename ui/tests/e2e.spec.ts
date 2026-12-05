@@ -6652,6 +6652,29 @@ test('a repository only the work item names is added as the work item\'s', async
   await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, from the work item');
 });
 
+test('a repository the message names comes before the one the work item links', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Bump the parser ${Math.random().toString(36).slice(2, 8)}`;
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  await page.request.post(`/api/v1/work/items/${item.id}/links`, {
+    data: { kind: 'issue', target: 'bo0tzz/sloppod#77', role: 'completes' },
+  });
+  await page.goto(`/new?item=${item.id}`);
+  const card = page.getByTestId('starting-card');
+  const repo = card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' });
+  await expect(repo).toHaveValue('bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, from the work item');
+
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill(`Work on "${title}", in bo0tzz/memini.`);
+  await expect(repo).toHaveValue('bo0tzz/memini');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, named in your message');
+  const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+  await box.press('Enter');
+  const grants: { capability: string; params?: { repo?: string } }[] = (await created).postDataJSON().grants;
+  expect(grants.filter((grant) => grant.capability === 'repo').map((grant) => grant.params?.repo)).toEqual(['bo0tzz/memini']);
+});
+
 test('a draft typed while the item it was opened for loads is kept', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Trim the logs ${Math.random().toString(36).slice(2, 8)}`;
