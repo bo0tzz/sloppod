@@ -122,6 +122,16 @@ fn graph_for(
     }
 }
 
+/// The item an `update_work` call links the calling session to, if that's what it does.
+pub fn linked_itself(session: &SessionContext, arguments: &Value) -> Option<Uuid> {
+    let target = arguments["target"].as_str().unwrap_or(&session.session_id);
+    (arguments["action"] == "link"
+        && arguments["kind"] == "session"
+        && target == session.session_id)
+        .then(|| uuid_arg(arguments, "item").ok())
+        .flatten()
+}
+
 fn uuid_arg(arguments: &Value, key: &str) -> std::result::Result<Uuid, String> {
     arguments[key]
         .as_str()

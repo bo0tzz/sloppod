@@ -3268,3 +3268,350 @@ pub async fn linked_hosts(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<String
     .fetch_all(db)
     .await
 }
+
+/// A post on a repository's board (ADR 33), as `board_posts` keeps it.
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct BoardPost {
+    pub id: Uuid,
+    pub owner: String,
+    pub repo: String,
+    /// `session`, `branch` or `pull_request`.
+    pub kind: String,
+    pub session_id: Uuid,
+    pub item_id: Option<Uuid>,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub pull_number: Option<i64>,
+    /// `OPEN`, `MERGED` or `CLOSED`, as the pull request watcher last saw it.
+    pub pull_state: Option<String>,
+    pub files: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+const BOARD_COLUMNS: &str = "p.id, p.owner, p.repo, p.kind, p.session_id, p.item_id, p.branch, p.base, p.pull_number, \
+     p.pull_state, p.files, p.created_at, p.updated_at, p.ended_at";
+
+/// Whether post `p` is still on the board: its work hasn't ended, nor has its session (stopped, deleted, settled or
+/// archived). A parked session's posts stay.
+const BOARD_LIVE: &str = "p.ended_at is null and exists (select 1 from sessions s where s.id = p.session_id \
+     and s.phase <> 'stopped' and s.deleted_at is null and s.settled_at is null and s.archived_at is null)";
+
+/// `tree`: the sessions in `$tree_param`'s tree, its root and every session below it (ADR 27).
+fn session_tree(param: &str) -> String {
+    format!(
+        "with recursive up as (select id, parent_id from sessions where id = {param} \
+           union all select s.id, s.parent_id from sessions s join up on s.id = up.parent_id), \
+         tree as (select id from up where parent_id is null \
+           union all select s.id from sessions s join tree on s.parent_id = tree.id)"
+    )
+}
+
+/// Posts that a session started on `repo`, with the work item it's linked to, if any.
+pub async fn post_session_started(
+    db: &PgPool,
+    owner: &str,
+    repo: &str,
+    session: Uuid,
+    item: Option<Uuid>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into board_posts (id, owner, repo, kind, session_id, item_id) values ($1, $2, lower($3), 'session', $4, $5) \
+         on conflict (session_id, repo) where kind = 'session' \
+         do update set item_id = coalesce(excluded.item_id, board_posts.item_id), updated_at = now(), ended_at = null",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(repo)
+    .bind(session)
+    .bind(item)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// The work item on a session's post on `repo`, once the session has linked itself to one later.
+pub async fn post_session_item(
+    db: &PgPool,
+    repo: &str,
+    session: Uuid,
+    item: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query(
+        "update board_posts set item_id = $3, updated_at = now() \
+         where kind = 'session' and repo = lower($1) and session_id = $2",
+    )
+    .bind(repo)
+    .bind(session)
+    .bind(item)
+    .execute(db)
+    .await
+    .map(|r| r.rows_affected() > 0)
+}
+
+/// Posts the files `branch` changes against `base`. A branch that changes nothing has no post: it's ended, and comes
+/// back when a push changes something again.
+pub async fn post_branch(
+    db: &PgPool,
+    owner: &str,
+    repo: &str,
+    session: Uuid,
+    branch: &str,
+    base: &str,
+    files: &[String],
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into board_posts (id, owner, repo, kind, session_id, branch, base, files, ended_at) \
+         values ($1, $2, lower($3), 'branch', $4, $5, $6, $7, case when cardinality($7) = 0 then now() end) \
+         on conflict (repo, branch) where kind = 'branch' \
+         do update set session_id = excluded.session_id, base = excluded.base, files = excluded.files, updated_at = now(), \
+           ended_at = case when cardinality(excluded.files) = 0 then coalesce(board_posts.ended_at, now()) end",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner)
+    .bind(repo)
+    .bind(session)
+    .bind(branch)
+    .bind(base)
+    .bind(files)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Ends `branch`'s post, e.g. once the branch is deleted.
+pub async fn end_branch_post(db: &PgPool, repo: &str, branch: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "update board_posts set ended_at = now(), updated_at = now() \
+         where kind = 'branch' and repo = lower($1) and branch = $2 and ended_at is null",
+    )
+    .bind(repo)
+    .bind(branch)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// A pull request the runtime watches, as the watcher saw it.
+pub struct PullSeen<'a> {
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub session: Uuid,
+    pub number: i64,
+    pub branch: &'a str,
+    pub base: &'a str,
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    pub state: &'a str,
+}
+
+/// Posts a pull request, and answers its post as it was before, if it had one. One that merged or closed ends, and
+/// so does its head branch's post.
+pub async fn post_pull(db: &PgPool, pull: &PullSeen<'_>) -> sqlx::Result<Option<BoardPost>> {
+    let mut tx = db.begin().await?;
+    let before: Option<BoardPost> = sqlx::query_as(AssertSqlSafe(format!(
+        "select {BOARD_COLUMNS} from board_posts p where p.kind = 'pull_request' and p.repo = lower($1) \
+         and p.pull_number = $2"
+    )))
+    .bind(pull.repo)
+    .bind(pull.number)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let open = pull.state == "OPEN";
+    sqlx::query(
+        "insert into board_posts (id, owner, repo, kind, session_id, branch, base, pull_number, pull_state, ended_at) \
+         values ($1, $2, lower($3), 'pull_request', $4, $5, $6, $7, $8, case when $9 then null else now() end) \
+         on conflict (repo, pull_number) where kind = 'pull_request' \
+         do update set branch = excluded.branch, base = excluded.base, pull_state = excluded.pull_state, \
+           updated_at = now(), ended_at = case when $9 then null else coalesce(board_posts.ended_at, now()) end",
+    )
+    .bind(Uuid::now_v7())
+    .bind(pull.owner)
+    .bind(pull.repo)
+    .bind(pull.session)
+    .bind(pull.branch)
+    .bind(pull.base)
+    .bind(pull.number)
+    .bind(pull.state)
+    .bind(open)
+    .execute(&mut *tx)
+    .await?;
+    if !open {
+        sqlx::query(
+            "update board_posts set ended_at = now(), updated_at = now() \
+             where kind = 'branch' and repo = lower($1) and branch = $2 and ended_at is null",
+        )
+        .bind(pull.repo)
+        .bind(pull.branch)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(before)
+}
+
+/// The base of the open pull request whose head is `branch`, if there is one on the board.
+pub async fn board_pull_base(
+    db: &PgPool,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "select p.base from board_posts p where p.kind = 'pull_request' and p.repo = lower($1) and p.branch = $2 \
+         and {BOARD_LIVE} order by p.pull_number desc limit 1"
+    )))
+    .bind(repo)
+    .bind(branch)
+    .fetch_optional(db)
+    .await
+    .map(Option::flatten)
+}
+
+/// The posts on the owner's board of `repo` that are still on it, oldest first.
+pub async fn board_posts(db: &PgPool, owner: &str, repo: &str) -> sqlx::Result<Vec<BoardPost>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {BOARD_COLUMNS} from board_posts p where p.owner = $1 and p.repo = lower($2) and {BOARD_LIVE} \
+         order by p.created_at, p.id"
+    )))
+    .bind(owner)
+    .bind(repo)
+    .fetch_all(db)
+    .await
+}
+
+/// The repositories with posts on the owner's boards, each with how many sessions post there, by name.
+pub async fn board_repos(db: &PgPool, owner: &str) -> sqlx::Result<Vec<(String, i64)>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select p.repo, count(distinct p.session_id) from board_posts p where p.owner = $1 and {BOARD_LIVE} \
+         group by p.repo order by p.repo"
+    )))
+    .bind(owner)
+    .fetch_all(db)
+    .await
+}
+
+/// Another session's branch that changes files a session's does (ADR 33).
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct BoardOverlap {
+    pub session_id: Uuid,
+    pub branch: String,
+    /// Its open pull request, if it has one.
+    pub pull_number: Option<i64>,
+    /// The files both change, by name.
+    pub files: Vec<String>,
+    /// The work item on the other session's post.
+    pub item_id: Option<Uuid>,
+}
+
+/// The branches on the owner's board of `repo` that change any of `files`, of sessions outside `session`'s tree.
+pub async fn board_overlaps(
+    db: &PgPool,
+    owner: &str,
+    repo: &str,
+    session: Uuid,
+    files: &[String],
+) -> sqlx::Result<Vec<BoardOverlap>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "{} select p.session_id, p.branch, \
+           (select pr.pull_number from board_posts pr where pr.kind = 'pull_request' and pr.repo = p.repo \
+              and pr.branch = p.branch and pr.ended_at is null order by pr.pull_number desc limit 1) as pull_number, \
+           array(select unnest(p.files) intersect select unnest($4::text[]) order by 1) as files, \
+           (select sp.item_id from board_posts sp where sp.kind = 'session' and sp.repo = p.repo \
+              and sp.session_id = p.session_id) as item_id \
+         from board_posts p where p.kind = 'branch' and p.owner = $2 and p.repo = lower($3) and p.files && $4::text[] \
+           and {BOARD_LIVE} and p.session_id not in (select id from tree) \
+         order by p.session_id, p.branch",
+        session_tree("$1")
+    )))
+    .bind(session)
+    .bind(owner)
+    .bind(repo)
+    .bind(files)
+    .fetch_all(db)
+    .await
+}
+
+/// An active item next to a session's in the graph, with a session on it that posts to the same board (ADR 33).
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct BoardNeighbour {
+    pub item_id: Uuid,
+    pub title: String,
+    pub graph_id: Uuid,
+    pub session_id: Uuid,
+    /// Whether it blocks the session's item; otherwise they share a parent.
+    pub blocks: bool,
+}
+
+/// The active items next to `item` (the same parent, or blocking it) that a session outside `session`'s tree is
+/// linked to and posts on the owner's board of `repo`.
+pub async fn board_neighbours(
+    db: &PgPool,
+    owner: &str,
+    repo: &str,
+    session: Uuid,
+    item: Uuid,
+) -> sqlx::Result<Vec<BoardNeighbour>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "{} select distinct i.id as item_id, i.title, i.graph_id, p.session_id, \
+           exists (select 1 from work_edges e where e.blocker_id = i.id and e.blocked_id = me.id) as blocks \
+         from work_items me \
+         join work_graphs g on g.id = me.graph_id and g.owner = $2 \
+         join work_items i on i.graph_id = me.graph_id and i.id <> me.id and i.state = 'active' \
+           and (i.parent_id = me.parent_id \
+             or exists (select 1 from work_edges e where e.blocker_id = i.id and e.blocked_id = me.id)) \
+         join work_links l on l.item_id = i.id and l.kind = 'session' and l.status = 'open' \
+         join board_posts p on p.kind = 'session' and p.owner = $2 and p.repo = lower($3) \
+           and p.session_id::text = l.target \
+         where me.id = $4 and {BOARD_LIVE} and p.session_id not in (select id from tree) \
+         order by i.id, p.session_id",
+        session_tree("$1")
+    )))
+    .bind(session)
+    .bind(owner)
+    .bind(repo)
+    .bind(item)
+    .fetch_all(db)
+    .await
+}
+
+/// Records that `session` was told of its overlap with `other`: sharing `files`, and whether their items are
+/// neighbours. Says whether that's news to it: another session, more files, or neighbouring items it wasn't told of.
+pub async fn board_note_told(
+    db: &PgPool,
+    session: Uuid,
+    other: Uuid,
+    files: &[String],
+    item: bool,
+) -> sqlx::Result<bool> {
+    let new: Option<bool> = sqlx::query_scalar(
+        "insert into board_notices (session_id, other_id, files, item) values ($1, $2, $3, $4) \
+         on conflict (session_id, other_id) do update set \
+           files = array(select unnest(board_notices.files) union select unnest(excluded.files) order by 1), \
+           item = board_notices.item or excluded.item, updated_at = now() \
+         where not (excluded.files <@ board_notices.files) or (excluded.item and not board_notices.item) \
+         returning true",
+    )
+    .bind(session)
+    .bind(other)
+    .bind(files)
+    .bind(item)
+    .fetch_optional(db)
+    .await?;
+    Ok(new.is_some())
+}
+
+/// The titles and graphs of the owner's work items among `ids`, for the board to name them.
+pub async fn board_items(
+    db: &PgPool,
+    owner: &str,
+    ids: &[Uuid],
+) -> sqlx::Result<Vec<(Uuid, String, Uuid)>> {
+    sqlx::query_as(
+        "select i.id, i.title, i.graph_id from work_items i join work_graphs g on g.id = i.graph_id \
+         where i.id = any($1) and g.owner = $2",
+    )
+    .bind(ids)
+    .bind(owner)
+    .fetch_all(db)
+    .await
+}

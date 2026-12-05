@@ -695,6 +695,49 @@ type Tag = {
 };
 ```
 
+### Boards
+
+What your sessions are doing on each repository ([ADR 33](adr/0033-coordination-board.md)), as the runtime writes it from what it already tracks: one board per owner and repository. A board has posts of three kinds, stored as rows (`board_posts`, migration 0070) and served grouped by session:
+
+- **Session started:** a work session about a repository (`Session.repo`) posts when it starts, with the work item it's started for; a session that links itself to an item later (`update_work`'s `link`) names it then.
+- **Branch changes files:** the files a session branch (or `<session branch>-<name>`) changes against its base, from GitHub's comparison (at most 300, as GitHub lists them; both sides of a rename): the base is its open pull request's, or the default branch. Read once a push through the git proxy has landed on GitHub (up to two minutes after the authorizer let it through), when a pull request or stack is proposed from it (against the base it would merge into), and when the pull request watcher first sees its pull request or sees its base change. A branch that changes nothing has no post until it changes something again; a deleted branch's goes.
+- **Pull request:** each pull request the runtime opened and watches, with its head branch, base and state, from the watcher's polls (every minute).
+
+Posts go with the work: a pull request's and its branch's once it merges or closes, and all of a session's once the session ends (stopped, deleted, settled or archived). A parked session's stay.
+
+```
+GET /api/v1/boards                  -> {repo: string; sessions: number}[]   repositories with posts, by name
+GET /api/v1/boards/{owner}/{name}   -> Board                               empty `sessions` for a repository with none
+```
+
+```ts
+type Board = {
+  repo: string;                   // owner/name, lowercase
+  sessions: BoardSession[];       // by their first post
+};
+
+type BoardSession = {
+  id: string;
+  title: string;
+  phase: string;                  // as Session.phase
+  parent_id: string | null;       // a sub-session's parent (ADR 27)
+  item: {id: string; title: string; graph_id: string} | null;   // the work item it's on
+  started_at: string | null;      // its session post; null for a session that only pushes there
+  branches: {branch: string; base: string; files: string[]; updated_at: string}[];
+  pull_requests: {
+    number: number;
+    url: string;
+    branch: string;               // its head
+    base: string;
+    state: "OPEN";                // merged and closed ones have gone
+    created_at: string;
+    updated_at: string;
+  }[];
+};
+```
+
+**The overlap notice.** A session hears, as news it acts on, when its work overlaps another session's on the same board: when a branch of its shares a changed file with another session's branch (and its pull request, if it has one), read after a push or a proposal as above, or when it starts on an item, or links itself to one, that is next to an active item another session on the board is linked to: one with the same parent, or one that blocks it. Sessions in one tree (a parent and its sub-sessions) aren't overlaps of each other. The notice names each other session (title and id), its work item, its branches with their pull requests, and the shared files (up to 20, then a count), and says the session can base its work on that branch by proposing onto it (`base` in `propose_pull_request` or `propose_stack`). It's given once per overlap: again only for another session, more shared files, or a neighbouring item it wasn't told of (`board_notices`). The other session isn't told. Work items, and overlaps by item, reach a session only while it holds a `work` grant of their graph.
+
 ## ACP at `/acp`
 
 A WebSocket carrying [ACP](https://agentclientprotocol.com) JSON-RPC 2.0, one message per text frame. The runtime is the agent from the UI's point of view. ACP `sessionId`s are runtime session IDs. Sessions are created through REST, not `session/new`. Like any write through the REST API, a browser can only open it from sloppod's own pages: a request whose `Origin` is neither the scheme and host it was made to (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host`) nor one of `SLOPPOD_ALLOWED_ORIGINS` gets 403. Clients that send no `Origin`, like `sloppodctl`, are unaffected.

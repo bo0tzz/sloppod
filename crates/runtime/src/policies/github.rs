@@ -25,6 +25,7 @@ pub struct GitHubPolicy {
     credentials: Arc<Credentials>,
     pushes: Arc<PushLog>,
     rechecks: Arc<Rechecks>,
+    board: Arc<crate::board::Pushes>,
 }
 
 fn err(e: impl std::fmt::Display) -> Error {
@@ -36,11 +37,13 @@ impl GitHubPolicy {
         credentials: Arc<Credentials>,
         pushes: Arc<PushLog>,
         rechecks: Arc<Rechecks>,
+        board: Arc<crate::board::Pushes>,
     ) -> Self {
         Self {
             credentials,
             pushes,
             rechecks,
+            board,
         }
     }
 
@@ -161,6 +164,7 @@ impl GitHubPolicy {
                 };
                 // Before the guard, which may refuse the push, so every push made as the user is logged.
                 audit(session, &app, repo, request);
+                let mut landing: Vec<(String, String)> = Vec::new();
                 if !git.advertisement {
                     match pushed_refs(&request.body) {
                         Some(push) if !push.refs.is_empty() => {
@@ -185,6 +189,7 @@ impl GitHubPolicy {
                                 let Some(pushed) = name.strip_prefix("refs/heads/") else {
                                     continue;
                                 };
+                                landing.push((pushed.to_owned(), new.clone()));
                                 self.pushes.admit(repo, pushed);
                                 // Holds the branch until this push is decided, and from now on no recheck of an earlier
                                 // push turns auto-merge back on.
@@ -251,6 +256,19 @@ impl GitHubPolicy {
                     }
                 }
                 let token = app.push_token(repo).await.map_err(err)?;
+                // The board reads each pushed branch once the push has landed (ADR 33).
+                if let Ok(session_id) = session.session_id.parse() {
+                    for (branch, sha) in landing {
+                        self.board.send(crate::board::Pushed {
+                            owner: session.owner.clone(),
+                            credential: session.repo_credential(repo).map(str::to_owned),
+                            session: session_id,
+                            repo: repo.to_owned(),
+                            branch,
+                            sha,
+                        });
+                    }
+                }
                 Ok(Decision::allow_with(
                     vec![("authorization".into(), basic(&token))],
                     Vec::new(),
@@ -833,7 +851,12 @@ mod tests {
                 .await
                 .unwrap();
         let (rechecks, _) = Rechecks::new(db);
-        let policy = GitHubPolicy::new(Arc::new(credentials), Arc::default(), rechecks);
+        let policy = GitHubPolicy::new(
+            Arc::new(credentials),
+            Arc::default(),
+            rechecks,
+            Arc::default(),
+        );
         let fetch = HttpRequest {
             method: "GET".into(),
             host: "github.com".into(),
@@ -898,7 +921,12 @@ mod tests {
             users.push(id.to_string());
         }
         let (rechecks, _) = Rechecks::new(db);
-        let policy = GitHubPolicy::new(Arc::new(credentials), Arc::default(), rechecks);
+        let policy = GitHubPolicy::new(
+            Arc::new(credentials),
+            Arc::default(),
+            rechecks,
+            Arc::default(),
+        );
         (policy, fake, users)
     }
 
