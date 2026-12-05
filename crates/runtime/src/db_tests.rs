@@ -4169,6 +4169,20 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
     assert!(row(db.clone()).await.checkouts_final);
     db::unfinal_checkouts(&db, s).await.unwrap();
     assert!(!row(db.clone()).await.checkouts_final);
+    // A final report taken before the pod ran again, arriving after, is kept but doesn't count as final.
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, at(6))
+            .await
+            .unwrap()
+    );
+    assert!(!row(db.clone()).await.checkouts_final);
+    // One taken after does.
+    assert!(
+        db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert!(row(db.clone()).await.checkouts_final);
 
     assert_eq!(
         db::claim_checkouts_nudge(&db, s, "a").await.unwrap(),

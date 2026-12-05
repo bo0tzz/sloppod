@@ -672,6 +672,11 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         return;
     };
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
+    // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
+    // can't say (ADR 25). Here as well as on placing, for a pod the cluster replaced by itself.
+    if let Err(e) = db::unfinal_checkouts(&state.db, session_id).await {
+        tracing::warn!(session = %session_id, error = %e, "noting the session's workspace is in use again");
+    }
     let agent = Arc::new(AgentConn::new(tx.clone()));
     if restart {
         agent.allow_restart();
