@@ -84,6 +84,9 @@ pub struct SessionRow {
     checkouts: Option<Value>,
     /// Whether that report could read every checkout; an incomplete one can't show the work is all pushed.
     pub checkouts_complete: bool,
+    /// Whether that report was taken as the pod stopped, so nothing has changed the workspace since; cleared when the
+    /// session is placed again.
+    pub checkouts_final: bool,
     /// When its agent declared it done (`finish_session`), and what it said it did: it settles once quiet, as when its
     /// pull requests have landed. Waking it, a new turn or the user writing to it clears both.
     pub finished_at: Option<DateTime<Utc>>,
@@ -133,6 +136,7 @@ impl SessionRow {
             pinned: false,
             checkouts: None,
             checkouts_complete: false,
+            checkouts_final: false,
             finished_at: None,
             finish_summary: None,
             tags: Value::Array(Vec::new()),
@@ -277,7 +281,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -832,19 +836,30 @@ pub async fn set_checkouts(
     id: Uuid,
     checkouts: &[Checkout],
     complete: bool,
+    last: bool,
     taken_at: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
     let result = sqlx::query(
-        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4 \
+        "update sessions set checkouts = $2, checkouts_complete = $3, checkouts_seen_at = $4, checkouts_final = $5 \
          where id = $1 and (checkouts_seen_at is null or checkouts_seen_at < $4)",
     )
     .bind(id)
     .bind(serde_json::to_value(checkouts).unwrap_or_default())
     .bind(complete)
     .bind(taken_at)
+    .bind(last)
     .execute(db)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// The session is being placed again: its last report no longer shows the workspace as it's left.
+pub async fn unfinal_checkouts(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update sessions set checkouts_final = false where id = $1 and checkouts_final")
+        .bind(id)
+        .execute(db)
+        .await
+        .map(|_| ())
 }
 
 /// Notes that the session's agent is being nudged to push the work of its checkouts in the state `nudged` stands for,

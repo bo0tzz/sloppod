@@ -914,6 +914,9 @@ pub mod link {
             /// taken later stands, whichever arrives last.
             #[serde(default)]
             taken_at: u64,
+            /// Taken as the pod stops, after the agent has: the workspace as it's left, which nothing changes after.
+            #[serde(default)]
+            last: bool,
         },
         /// How many of the agent's commands are running, foreground or in the background; sent when it changes.
         Commands {
