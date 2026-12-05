@@ -323,6 +323,9 @@ pub async fn start(
         )));
     }
     let now = Utc::now();
+    if ends_at > now + LONGEST {
+        return Err(StartError::Invalid("a run goes for at most a week".into()));
+    }
     let ends_at = if metered {
         pace::snapped_end(&state.db, account, ends_at).await?
     } else {
@@ -836,9 +839,7 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
             return Ok(());
         }
         let taken = slots_taken(&state.db, run.id).await?;
-        if taken >= i64::from(settings.slots) {
-            return Ok(());
-        }
+        // A paced run decides with its slots full too, so what it shows is how it stands now.
         if let Some(measure) = &measure {
             let last_added = pace::last_added(&state.db, run.id).await?;
             let decided = pace::decide(
@@ -856,6 +857,8 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
             if waiting {
                 return Ok(());
             }
+        } else if taken >= i64::from(settings.slots) {
+            return Ok(());
         }
         match pick(&state.db, run).await? {
             Pick::Wake {

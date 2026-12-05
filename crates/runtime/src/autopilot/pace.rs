@@ -64,15 +64,26 @@ pub fn boundaries(
 /// How far past a boundary an end still picks it: one offered while no window was running moves on with the clock.
 const SNAP_SLACK: Duration = Duration::minutes(5);
 
-/// Where a run picked to end at `ends_at` ends: at the last boundary at or before it (or within [`SNAP_SLACK`] after it),
-/// or at `ends_at` itself when it comes before the first one.
-pub fn snap(ends_at: DateTime<Utc>, boundaries: &[DateTime<Utc>]) -> DateTime<Utc> {
-    boundaries
-        .iter()
-        .rev()
-        .find(|at| **at <= ends_at + SNAP_SLACK)
-        .copied()
-        .unwrap_or(ends_at)
+/// Where a run picked to end at `ends_at` ends: at the last of the [`boundaries`] at or before it (or within
+/// [`SNAP_SLACK`] after it), or at `ends_at` itself when it comes before the first one. Worked out rather than listed, so
+/// an end however far off costs nothing.
+pub fn snap(
+    now: DateTime<Utc>,
+    resets_at: Option<DateTime<Utc>>,
+    ends_at: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let first = match resets_at {
+        Some(at) if at > now => at,
+        _ => now + WINDOW,
+    };
+    let Some(latest) = ends_at.checked_add_signed(SNAP_SLACK) else {
+        return ends_at;
+    };
+    if latest < first {
+        return ends_at;
+    }
+    let windows = (latest - first).num_seconds() / WINDOW.num_seconds();
+    first + Duration::seconds(windows * WINDOW.num_seconds())
 }
 
 /// Whether runs on an account are paced: it has windows, unlike an endpoint.
@@ -146,10 +157,7 @@ pub async fn snapped_end(
     let now = Utc::now();
     let quota = crate::quota::for_credential(db, account, now).await?;
     let (_, resets_at) = window(quota.as_ref(), "five_hour");
-    Ok(snap(
-        ends_at,
-        &boundaries(now, resets_at, ends_at + SNAP_SLACK),
-    ))
+    Ok(snap(now, resets_at, ends_at))
 }
 
 /// One reading of a gauge: seconds since the epoch, and its value.
@@ -511,15 +519,25 @@ mod tests {
 
     #[test]
     fn an_end_between_boundaries_stops_at_the_one_before_it() {
-        let bounds = [at(40), at(340), at(640)];
-        assert_eq!(snap(at(500), &bounds), at(340));
-        assert_eq!(snap(at(340), &bounds), at(340));
-        assert_eq!(snap(at(900), &bounds), at(640));
+        let snap = |ends_at| snap(at(0), Some(at(40)), ends_at);
+        assert_eq!(snap(at(500)), at(340));
+        assert_eq!(snap(at(340)), at(340));
+        assert_eq!(snap(at(900)), at(640));
         // Before the first: as picked.
-        assert_eq!(snap(at(20), &bounds), at(20));
+        assert_eq!(snap(at(20)), at(20));
         // A boundary offered a little earlier, while no window was running, still picks the one it was.
-        assert_eq!(snap(at(337), &bounds), at(340));
-        assert_eq!(snap(at(334), &bounds), at(40));
+        assert_eq!(snap(at(337)), at(340));
+        assert_eq!(snap(at(334)), at(40));
+        // With no window running, from five hours from now.
+        assert_eq!(super::snap(at(0), None, at(650)), at(600));
+        assert_eq!(super::snap(at(0), Some(at(-5)), at(290)), at(290));
+        // However far off, it's worked out, not listed.
+        let far = DateTime::<Utc>::MAX_UTC;
+        assert_eq!(super::snap(at(0), None, far), far);
+        let year_9999 = DateTime::parse_from_rfc3339("9999-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert!(super::snap(at(0), None, year_9999) <= year_9999);
     }
 
     fn minutes(values: &[(i64, f64)]) -> Vec<Reading> {
