@@ -2610,7 +2610,7 @@ test('the new-session page suggests a starting set, and sends the one the user e
   const title = card.getByRole('textbox', { name: 'Title' });
   await expect(title).toHaveValue('');
   await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
-  await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
   // The rows' own "Repository" labels say what they are: no "Repositories" heading above them (#292).
   await expect(card.getByText('Repositories', { exact: true })).toHaveCount(0);
 
@@ -2741,9 +2741,8 @@ test('the card filters a repository row as you type', async ({ page }) => {
 // Holds the suggestion for `prompt` back for `ms`, as a slow runtime does.
 async function delaySuggestion(page: Page, prompt: string, ms: number) {
   await page.route('**/api/v1/sessions/suggest', async (route) => {
-    const { prompt: asked, quick } = route.request().postDataJSON();
-    // Only the judgement is slow: matching (`quick`) answers at once.
-    if (asked === prompt && !quick) await new Promise((resolve) => setTimeout(resolve, ms));
+    const { prompt: asked } = route.request().postDataJSON();
+    if (asked === prompt) await new Promise((resolve) => setTimeout(resolve, ms));
     // The page may be gone by then, after a test that doesn't wait for it.
     await route.continue().catch(() => {});
   });
@@ -2752,11 +2751,13 @@ async function delaySuggestion(page: Page, prompt: string, ms: number) {
 test('what can be chosen comes from the empty draft, however late it answers', async ({ page }) => {
   await delaySuggestion(page, '', 2500);
   await openNewSession(page);
-  await page.getByRole('textbox', { name: 'Prompt' }).fill('question: how does the library behave?');
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Fix the build in bo0tzz/sloppod');
   const card = page.getByTestId('starting-card');
-  await expect(card.getByTestId('starting-source')).toHaveText('Suggested by the model');
-  // The judgement came first, with packages alone; the empty draft's answer still says what else can be chosen.
-  await expect(card.getByTestId('capability-github').getByRole('checkbox')).not.toBeChecked();
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
+  // The answer for the draft came first; the empty draft's, later, changes nothing.
+  await page.waitForTimeout(2500);
+  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
+  await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
   await expect(card.getByTestId('capability-packages').getByRole('checkbox')).toBeChecked();
 });
 
@@ -2784,7 +2785,7 @@ test('codex is offered in the card, but off unless chosen', async ({ page }) => 
     await codex.click();
     const box = page.getByRole('textbox', { name: 'Prompt' });
     await box.fill('Fix the build in bo0tzz/sloppod');
-    await expect(card.getByTestId('starting-source')).toHaveText('Matched from your message');
+    await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
     await expect(codex).toBeChecked();
     const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
     await box.press('Enter');
@@ -2806,10 +2807,10 @@ test('an answer for an earlier draft never replaces the card for a later one', a
   await page.waitForRequest((request) => request.url().endsWith('/sessions/suggest') && request.postDataJSON().prompt.startsWith('Fix'));
   // Typed again while the first answer is on its way, so that it lands while the new draft waits to be asked about.
   await page.waitForTimeout(1500);
-  await box.fill('question: how does the library behave?');
+  await box.fill('Tidy up bo0tzz/memini');
   await earlier;
-  await expect(card.getByTestId('starting-source')).toHaveText('Suggested by the model');
-  await expect(card.getByTestId('starting-repo')).toHaveCount(0);
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, named in your message');
+  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/memini');
 });
 
 test('sending before the suggestion for the message is in uses that suggestion', async ({ page }) => {
@@ -2834,28 +2835,26 @@ test('a session starts with the suggestion for the message sent, though the draf
   await box.fill('Fix the build in bo0tzz/sloppod');
   await box.press('Enter');
   // The suggestion for that message is slow; typing another one meanwhile gets its own, which comes first.
-  await box.fill('question: how does the library behave?');
-  await expect(page.getByTestId('starting-source')).toHaveText('Suggested by the model');
+  await box.fill('Tidy up bo0tzz/memini');
+  await expect(page.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, named in your message');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
   await expect(page.getByTestId('session-title')).toHaveText('Fix the build in bo0tzz/sloppod');
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
 });
 
-test('a slow suggestion doesn\'t hold up starting the session', async ({ page }) => {
-  // A cold judgement can take a minute; sending waits for it only a few seconds.
-  await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 60_000);
+test('sending waits for a slow suggestion for the message', async ({ page }) => {
+  await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 2000);
   await openNewSession(page);
   await expect(page.getByTestId('starting-card')).toBeVisible();
   const box = page.getByRole('textbox', { name: 'Prompt' });
   await box.fill('Fix the build in bo0tzz/sloppod');
   await box.press('Enter');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/, { timeout: 8000 });
-  // Without the suggestion the runtime derives the rest, as it did before there were suggestions.
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
 });
 
 test('a slow suggestion still gives the repository when only the work graph was changed', async ({ page }) => {
-  await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 60_000);
+  await delaySuggestion(page, 'Fix the build in bo0tzz/sloppod', 2000);
   await openNewSession(page);
   const card = page.getByTestId('starting-card');
   await card.getByTestId('starting-graph').getByRole('checkbox', { name: 'work: sloppod' }).click();
@@ -2863,7 +2862,7 @@ test('a slow suggestion still gives the repository when only the work graph was 
   await box.fill('Fix the build in bo0tzz/sloppod');
   await box.press('Enter');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/, { timeout: 8000 });
-  // Matching fills in the repository the judgement would have; the graph left out stays out.
+  // The suggestion fills in the repository; the graph left out stays out.
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
   await page.getByRole('button', { name: 'Session actions' }).click();
   await page.getByRole('menuitem', { name: 'Grants' }).click();
@@ -2875,20 +2874,30 @@ test('choosing no repository sends none, though the message names one', async ({
   const card = page.getByTestId('starting-card');
   await page.getByRole('textbox', { name: 'Prompt' }).fill('Fix the build in bo0tzz/sloppod');
   await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
   await card.getByRole('button', { name: 'Remove repository' }).click();
+  // It's no longer there, so the card no longer says it added it.
+  await expect(card.getByTestId('starting-source')).toHaveText('');
   await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
   await expect(page.getByTestId('session-subtitle')).toHaveText('No repository');
 });
 
-test('a judgement of the first message shows as its source, and gives the card its repository and grants', async ({ page }) => {
+test('a suggestion never leaves out a grant that is on by default', async ({ page }) => {
   await openNewSession(page);
   const card = page.getByTestId('starting-card');
+  const answered = page.waitForResponse((response) => response.url().endsWith('/sessions/suggest') && response.request().postDataJSON().prompt.startsWith('question'));
   await page.getByRole('textbox', { name: 'Prompt' }).fill('question: how does the library behave?');
-  await expect(card.getByTestId('starting-source')).toHaveText('Suggested by the model');
+  await answered;
+  // A question names no repository, so nothing is added; GitHub and packages stay on all the same.
+  await expect(card.getByTestId('starting-source')).toHaveText('');
   await expect(card.getByTestId('starting-repo')).toHaveCount(0);
   await expect(card.getByTestId('capability-packages').getByRole('checkbox')).toBeChecked();
-  await expect(card.getByTestId('capability-github').getByRole('checkbox')).not.toBeChecked();
+  await expect(card.getByTestId('capability-github').getByRole('checkbox')).toBeChecked();
+  const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+  const grants: { capability: string }[] = (await created).postDataJSON().grants;
+  expect(grants.map((grant) => grant.capability)).toEqual(expect.arrayContaining(['github', 'packages']));
 });
 
 test('adds a repository from the session menu', async ({ page }) => {
@@ -6582,12 +6591,7 @@ test('a new session can be started for a ready work item, which it claims', asyn
   expect(linked.status()).toBe(201);
 
   await openNewSession(page);
-  // Picking it starts the session at once, matched only: the item says what the session is about, so it isn't judged.
-  const judged: string[] = [];
-  page.on('request', (request) => {
-    const body = request.url().endsWith('/sessions/suggest') ? request.postDataJSON() : null;
-    if (body && body.prompt !== '' && !body.quick) judged.push(body.prompt);
-  });
+  // Picking it starts the session at once, with the repository the item links.
   const posted = page.waitForRequest((request) => request.method() === 'POST' && request.url().endsWith('/api/v1/sessions'));
   await page.getByTestId('new-ready').getByRole('button', { name: title }).click();
   const sent = (await posted).postDataJSON();
@@ -6596,7 +6600,6 @@ test('a new session can be started for a ready work item, which it claims', asyn
   expect(sent.grants).toContainEqual({ capability: 'repo', params: { repo: 'bo0tzz/sloppod' } });
   expect(sent.grants).toContainEqual({ capability: 'work', params: { graph, level: 'plan' } });
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
-  expect(judged).toEqual([]);
   const session = page.url().split('/').pop();
   const claimed = await (await page.request.get(`/api/v1/work/items/${item.id}`)).json();
   expect(claimed.state).toBe('active');
@@ -6633,6 +6636,43 @@ test('a session can be started for any open item from its graph', async ({ page 
   // Claimed, it can't be started again from the graph.
   await page.goto(`/work/${graph}`);
   await expect(page.getByRole('link', { name: `Start a session for ${title}` })).toHaveCount(0);
+});
+
+test('a repository only the work item names is added as the work item\'s', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Prune the cache ${Math.random().toString(36).slice(2, 8)}`;
+  // It links no issue: the repository is only in its description.
+  const item = await (
+    await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title, description: 'In bo0tzz/memini.' } })
+  ).json();
+  await page.goto(`/new?item=${item.id}`);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(`Work on "${title}".`);
+  const card = page.getByTestId('starting-card');
+  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/memini');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, from the work item');
+});
+
+test('a repository the message names comes before the one the work item links', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Bump the parser ${Math.random().toString(36).slice(2, 8)}`;
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  await page.request.post(`/api/v1/work/items/${item.id}/links`, {
+    data: { kind: 'issue', target: 'bo0tzz/sloppod#77', role: 'completes' },
+  });
+  await page.goto(`/new?item=${item.id}`);
+  const card = page.getByTestId('starting-card');
+  const repo = card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' });
+  await expect(repo).toHaveValue('bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, from the work item');
+
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill(`Work on "${title}", in bo0tzz/memini.`);
+  await expect(repo).toHaveValue('bo0tzz/memini');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, named in your message');
+  const created = page.waitForRequest((request) => request.url().endsWith('/api/v1/sessions') && request.method() === 'POST');
+  await box.press('Enter');
+  const grants: { capability: string; params?: { repo?: string } }[] = (await created).postDataJSON().grants;
+  expect(grants.filter((grant) => grant.capability === 'repo').map((grant) => grant.params?.repo)).toEqual(['bo0tzz/memini']);
 });
 
 test('a draft typed while the item it was opened for loads is kept', async ({ page }) => {

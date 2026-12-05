@@ -997,21 +997,18 @@ async fn free_item(
 #[derive(Deserialize)]
 struct Draft {
     prompt: String,
-    /// What matching gives, at once, without waiting for a judgement: for a client that couldn't wait for one.
-    #[serde(default)]
-    quick: bool,
     /// The work item the session is for: what's suggested follows the item, not only the draft.
     #[serde(default)]
     work_item: Option<Uuid>,
 }
 
-/// The starting set suggested for a first message as it's written (#232): `{title, repo, capabilities, source}`.
+/// The starting set suggested for a first message as it's written (#232): `{repo, repo_from, capabilities, offered}`.
 async fn suggest_session(
     State(state): State<AppState>,
     User(user): User,
     Json(draft): Json<Draft>,
 ) -> ApiResult<impl IntoResponse> {
-    let prompt = match draft.work_item {
+    let item = match draft.work_item {
         Some(id) => {
             let item = crate::work::item(&state.db, &user, id)
                 .await?
@@ -1019,12 +1016,12 @@ async fn suggest_session(
             let graph = crate::work::graph_items(&state.db, &user, item.graph_id)
                 .await?
                 .unwrap_or_default();
-            crate::starting::with_item(&draft.prompt, &item, &graph)
+            Some(crate::starting::with_item(&item, &graph))
         }
-        None => draft.prompt,
+        None => None,
     };
     Ok(Json(
-        crate::starting::suggest(&state, &user, &prompt, draft.quick).await?,
+        crate::starting::suggest(&state, &user, &draft.prompt, item.as_deref()).await?,
     ))
 }
 
