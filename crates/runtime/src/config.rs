@@ -136,6 +136,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_LITELLM_NAMESPACES")]
     pub litellm_namespaces: Option<String>,
 
+    /// Namespaces whose ToolHive operator MCP servers owners are offered to add as definitions (#405), separated by
+    /// commas: unset or empty, none, which leaves the operator alone.
+    #[arg(long, env = "SLOPPOD_TOOLHIVE_NAMESPACES", value_delimiter = ',')]
+    pub toolhive_namespaces: Vec<String>,
+
     /// User for requests without the header; unset, such requests are refused.
     #[arg(long, env = "SLOPPOD_DEFAULT_USER")]
     pub default_user: Option<String>,
@@ -223,6 +228,15 @@ impl Config {
     /// The namespaces LiteLLM operator resources are watched in: as given, or the runtime's own when nothing is.
     pub fn litellm_namespaces(&self) -> Vec<String> {
         litellm_namespaces(self.litellm_namespaces.as_deref(), &self.namespace)
+    }
+
+    /// The namespaces ToolHive operator resources are watched in, without blanks.
+    pub fn toolhive_namespaces(&self) -> Vec<String> {
+        self.toolhive_namespaces
+            .iter()
+            .map(|ns| ns.trim().to_owned())
+            .filter(|ns| !ns.is_empty())
+            .collect()
     }
 }
 

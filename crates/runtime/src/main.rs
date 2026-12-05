@@ -50,6 +50,7 @@ mod sent_links;
 mod session;
 #[cfg(test)]
 mod session_tests;
+mod sources;
 mod spend;
 mod starting;
 mod storage;
@@ -59,9 +60,11 @@ mod tags;
 mod telemetry;
 mod texts;
 mod tls;
+mod toolhive;
 mod traces;
 mod users;
 mod vault;
+mod watches;
 mod work;
 mod work_done;
 
@@ -104,6 +107,8 @@ pub struct Inner {
     pub endpoint: Arc<EndpointPolicy>,
     /// The model providers for endpoint models (#461): the owner's own endpoints, and the LiteLLM operator's proxies.
     pub providers: Arc<endpoint::Providers>,
+    /// The definition sources (#405): where owners find MCP servers to add, such as the ToolHive operator's.
+    pub sources: Arc<sources::Sources>,
     pub proposals: ProposalKinds,
     pub placement: Arc<dyn PlacementBackend>,
     pub enforcer: Arc<dyn Enforcer>,
@@ -207,6 +212,15 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
     let providers = Arc::new(providers);
+    let mut sources = sources::Sources::default();
+    let toolhive_namespaces = config.toolhive_namespaces();
+    if !toolhive_namespaces.is_empty() {
+        sources.register(Arc::new(toolhive::ToolHive::new(toolhive::Servers::watch(
+            &kube,
+            &toolhive_namespaces,
+        ))));
+    }
+    let sources = Arc::new(sources);
     let mut policies = Policies::default();
     policies.register(
         Part::Model(Provider::Anthropic),
@@ -303,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         memory: Arc::new(MeminiPolicy::new(credentials.clone())),
         endpoint: Arc::new(EndpointPolicy::new(providers.clone())),
         providers,
+        sources,
         credentials,
         policies,
         proposals,
