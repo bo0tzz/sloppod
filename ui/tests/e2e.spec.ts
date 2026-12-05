@@ -5637,6 +5637,37 @@ test('an item marked to run unattended says so in the ready list, and editing ca
   await expect(row('Bump deps').getByTestId('work-to-look-at')).toBeVisible();
 });
 
+test("an item opened from another's detail shows its own history, whichever answers last", async ({ page }) => {
+  const name = await workGraph(page, ['Parent', 'Child']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  await page.request.post(`/api/v1/work/items/${ids.Child}/move`, { data: { parent_id: ids.Parent } });
+  await page.request.patch(`/api/v1/work/items/${ids.Parent}`, { data: { unattended: true } });
+  await page.reload();
+
+  // Parent's history answers only after Child's.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(`**/api/v1/work/items/${ids.Parent}/history`, async (route) => {
+    await held;
+    await route.continue();
+  });
+  const parent = await openWorkItem(page, 'Parent');
+  await parent.getByTestId('work-history').getByText('History').click();
+  await parent.getByTestId('work-parts').getByRole('button', { name: 'Child' }).click();
+  const child = page.getByTestId('work-item-detail');
+  await expect(child.getByTestId('work-item-path')).toContainText('Parent');
+  await child.getByTestId('work-history').getByText('History').click();
+  await expect(child.getByTestId('work-event')).toHaveCount(2);
+  const late = page.waitForResponse(`**/api/v1/work/items/${ids.Parent}/history`);
+  release();
+  await late;
+  await expect(child.getByTestId('work-history')).not.toContainText('marked it ready to run unattended');
+  await expect(child.getByTestId('work-event')).toHaveCount(2);
+});
+
 test("an item's detail links, changes and undoes from its history", async ({ page }) => {
   await workGraph(page, ['Fix the build']);
   const detail = await openWorkItem(page, 'Fix the build');
@@ -6507,10 +6538,15 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
 
   await autopilot.getByRole('button', { name: 'Start a run' }).click();
   await expect(autopilot.getByTestId('autopilot-run')).toBeVisible();
-  // Stopped elsewhere, it's shown as past once the page looks again, without a reload.
+  // The items view says it's running.
+  await page.getByRole('tab', { name: 'Items' }).click();
+  await expect(page.getByTestId('work-autopilot-running')).toContainText('Autopilot is running');
+  // Stopped elsewhere, it's shown as past once the page looks again, without a reload, and the items view stops saying so.
   const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
   await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
   await page.clock.fastForward(16_000);
+  await expect(page.getByTestId('work-autopilot-running')).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   await expect(autopilot.getByTestId('autopilot-run')).toHaveCount(0);
   await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions let go');
 });

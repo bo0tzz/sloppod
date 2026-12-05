@@ -41,12 +41,16 @@
   let linkTarget = $state('');
   let linkRole = $state<'completes' | 'related'>('completes');
 
+  /** Loads the history of the item shown; an answer for an item no longer shown is dropped. */
   async function loadHistory() {
+    const asked = itemId;
+    let loaded: WorkEvent[] = [];
     try {
-      history = await api.workItemHistory(itemId);
+      loaded = await api.workItemHistory(asked);
     } catch {
-      history = [];
+      // Shown as empty.
     }
+    if (asked === itemId) history = loaded;
   }
   // Again for another item opened in this one's place, which starts afresh.
   $effect(() => {
@@ -54,6 +58,7 @@
     untrack(() => {
       editing = addingLink = addingBlocker = false;
       error = null;
+      history = [];
       void loadHistory();
     });
   });
@@ -339,22 +344,24 @@
           {/if}
         </section>
 
-        <details class="group" data-testid="work-history">
-          <summary class="cursor-pointer text-sm font-semibold">History ({history.length})</summary>
-          <div class="mt-2 flex flex-col gap-1">
-            {#each [...history].reverse() as event (event.id)}
-              <div class="flex flex-wrap items-center gap-x-2 text-sm" data-testid="work-event">
-                <span class="text-muted text-xs">{clockTime(event.at)}</span>
-                <span>{event.actor}{event.automatic ? ' (by the rules)' : ''}: {describeEvent(event, titleOf)}</span>
-                {#if !event.automatic && !undone.has(event.id)}
-                  <Button size="tiny" shape="round" variant="ghost" disabled={busy} onclick={() => void act(() => api.undoWorkEvent(event.id))}>
-                    Undo
-                  </Button>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        </details>
+        {#key itemId}
+          <details class="group" data-testid="work-history">
+            <summary class="cursor-pointer text-sm font-semibold">History ({history.length})</summary>
+            <div class="mt-2 flex flex-col gap-1">
+              {#each [...history].reverse() as event (event.id)}
+                <div class="flex flex-wrap items-center gap-x-2 text-sm" data-testid="work-event">
+                  <span class="text-muted text-xs">{clockTime(event.at)}</span>
+                  <span>{event.actor}{event.automatic ? ' (by the rules)' : ''}: {describeEvent(event, titleOf)}</span>
+                  {#if !event.automatic && !undone.has(event.id)}
+                    <Button size="tiny" shape="round" variant="ghost" disabled={busy} onclick={() => void act(() => api.undoWorkEvent(event.id))}>
+                      Undo
+                    </Button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </details>
+        {/key}
       </div>
     {:else}
       <Text color="muted">This item is gone.</Text>

@@ -23,7 +23,7 @@
   /** The item being dragged to a new rank. */
   let dragging = $state<string | null>(null);
 
-  /** The autopilot run going, said on the items view too, so a run isn't out of sight there. */
+  /** The autopilot run going, as its view last looked (it does every 15 seconds, hidden or not), said on the items view too. */
   let run = $state<AutopilotRun | null>(null);
 
   async function load() {
@@ -34,16 +34,6 @@
       error = e instanceof Error ? e.message : String(e);
     }
   }
-
-  function loadRun() {
-    api.getAutopilot(graphId).then(
-      (autopilot) => (run = autopilot.run),
-      () => (run = null),
-    );
-  }
-  $effect(() => {
-    if (graphId && view === 'items') loadRun();
-  });
 
   $effect(() => {
     if (graphId) void load();
@@ -160,7 +150,7 @@
       {/if}
       <!-- Kept while the items show, so a run being set up there keeps its choices. -->
       <div class={view === 'autopilot' ? '' : 'hidden'}>
-        <AutopilotSection {graphId} {items} />
+        <AutopilotSection {graphId} {items} onRun={(now) => (run = now)} />
       </div>
       {#if view === 'items' && !graph}
         {#if !error}<div class="flex justify-center py-12"><LoadingSpinner size="large" /></div>{/if}

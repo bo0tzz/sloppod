@@ -1,13 +1,25 @@
 <script lang="ts">
   import { Alert, Button, Checkbox, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
 
-  /** A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to aim a run at. */
-  let { graphId, items = [] }: { graphId: string; items?: WorkItem[] } = $props();
+  /**
+   * A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to
+   * aim a run at. `onRun` hears the run going (or none) whenever it's looked at, for the page to show elsewhere.
+   */
+  let {
+    graphId,
+    items = [],
+    onRun,
+  }: { graphId: string; items?: WorkItem[]; onRun?: (run: AutopilotRun | null) => void } = $props();
+
+  $effect(() => {
+    const run = autopilot?.run ?? null;
+    untrack(() => onRun?.(run));
+  });
 
   let autopilot = $state<Autopilot | null>(null);
   let accounts = $state<Credential[]>([]);
