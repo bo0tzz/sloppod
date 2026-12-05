@@ -543,3 +543,6 @@ export function linkNewSession(id, session, actor) {
   record(graph, id, actor, 'link', null, link);
   settleFrom(graph, actor, [id]);
 }
+
+/** Whether a run is going on an account (ADR 32). */
+export const autopilotGoing = (account) => autopilotRuns.some((r) => r.account === account && !r.stopped_at && Date.parse(r.ends_at) > Date.now());

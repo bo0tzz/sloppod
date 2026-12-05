@@ -37,7 +37,7 @@ POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {
 GET    /api/v1/repos                -> string[]    repositories sessions can be granted, e.g. ["bo0tzz/sloppod"]
 GET    /api/v1/me                   -> {user: string, version: string | null, build: string | null}   version: the release, e.g. 0.1.2-main.153 (SLOPPOD_VERSION, the chart's version); build: the commit or tag it was built from (SLOPPOD_BUILD, which the image it runs was built with)
 GET    /api/v1/settings             -> Settings
-PUT    /api/v1/settings             -> Settings    body: {model?: string | null, sub_session_model?: string | null, review?: "off" | "required", timezone?: string, instructions?: string | null, session_budget?: number | null}; fields left out stay as they are; 400 for a timezone that isn't one, instructions over 32 KiB, or a session_budget that isn't a number of dollars above 0
+PUT    /api/v1/settings             -> Settings    body: {model?: string | null, sub_session_model?: string | null, review?: "off" | "required", timezone?: string, instructions?: string | null, session_budget?: number | null, autopilot_suggest_hours?: number, autopilot_suggest_left?: number}; fields left out stay as they are; 400 for a timezone that isn't one, instructions over 32 KiB, a session_budget that isn't a number of dollars above 0, autopilot_suggest_hours outside 0 to 168 or autopilot_suggest_left outside 0 to 1
 ```
 
 ```ts
@@ -62,6 +62,8 @@ type Settings = {
   review: "off" | "required";
   timezone: string | null;
   instructions: string | null;
+  autopilot_suggest_hours: number;  // a run is suggested when an account's week resets within this many hours, 0 for never (see Autopilot)
+  autopilot_suggest_left: number;   // with at least this much of it left, 0 to 1
 };
 ```
 
@@ -528,6 +530,8 @@ POST /api/v1/work/graphs/{id}/autopilot/runs       -> AutopilotRun (201)  body: 
                                                       without the metrics query API, or with an end that isn't between a minute and a week away;
                                                       409 while a run goes on the graph or the account
 POST /api/v1/work/autopilot/runs/{id}/stop         -> AutopilotRun        body: {sessions: "finish" | "park"}; 409 if it has stopped already
+GET  /api/v1/autopilot/suggestions                 -> {suggestions: AutopilotSuggestion[], recheck_at: string | null}   the runs suggested now, before an
+                                                      account's weekly reset, and the next time the clock alone changes them (below)
 ```
 
 ```ts
@@ -576,6 +580,17 @@ type AutopilotRun = {
     current: boolean;         // still the run's: not let go, settled, woken by you or taken over by a later run
   }[];
 };
+
+type AutopilotSuggestion = {
+  account: string;            // the Claude account
+  graph_id: string;           // the graph a run would go on, and its name
+  graph_name: string;
+  weekly_reset: string;       // when the account's week resets
+  left: number;               // how much of the week is left, 0 to 1
+  ends_at: string;            // where the run would end: the last window boundary before the reset
+  windows: number;            // how many five-hour windows it runs into
+  estimate: number | null;    // how much of the week they could use, from the account's past week; null when that doesn't say
+};
 ```
 
 **Starting sessions.** Every minute, and at once when a run starts, while fewer of the run's sessions than `slots` are up (not parked, stopped or deleted), the run first wakes the sessions earlier runs on the graph left held, oldest first (those held from its own account, or from another Claude account when it runs on one, whose model grant it moves onto its own; the rest, such as one on an endpoint when the run is on a Claude account, stay held for you; a wake that fails leaves the session held, on the account it had, for the next pass; a settled one is let go, not woken), and then starts one for the first ready item marked `unattended`, by frontier rank, that it hasn't started already. It starts it as clicking a ready item does: claimed through `work_item` before its pod is placed, with the repository of the issues and pull requests the item (or the nearest ancestor that links any, or the graph) links, the built-ins on by default, the settings' `grants`, and `work` at `track` on the graph. Its review is `required`, its model grant names only the run's account (an endpoint's session has only the endpoint's grant), and its first message is the item's title, description and links, and says nobody is there to answer. It gets a standing approval for its `github.pr.create` and `github.stack.create` proposals, with `auto_merge: true` and the settings' `excluded_paths`, so a reviewed change merges once its checks pass.
@@ -585,6 +600,8 @@ type AutopilotRun = {
 **Slots and parking.** A run's session that has been idle for 5 minutes, with nothing queued and none of its commands running, is parked, whatever it waits for, and gives up its slot. Parked under a run, during it or held after it, its work-graph link stays `open`, so its item stays claimed. Its pull requests landing settles it (`settled_at`), parked as it is, which finishes its link and lets it go from the run.
 
 **The end.** At `ends_at`, or when you stop the run with `park`, it starts nothing more, once a start or wake under way has finished, so that session is stopped with the rest; a running turn is stopped, its sessions are parked, and any wait for a usage limit's reset is dropped. From then on they're held: news doesn't wake them (it's kept for when they wake), only you do, from the session or by writing to it, which lets one go from the run, or the next run on the graph. Stopped with `finish`, its sessions carry on as ordinary sessions, no longer held to it.
+
+**Suggesting a run.** Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes. A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with at least `autopilot_suggest_left` of it left (0.3 until set), no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary at or before the reset, at least 30 minutes away (none when there's no such boundary). Its `estimate` is read from the account's quota gauges over the past week each time, earlier runs and all other use of it alike: the rise of its `five_hour` and `seven_day` utilization (every step up) over the hours its sessions were in a turn, a rate per session-hour for each. It's `null` when the query API fails, or the week has fewer than two readings of either window, no time in a turn or no rise of the five-hour window. Then each window before the end is given what's left of it (the running one) or all of it, or what the graph's `slots` spend in it at the five-hour rate if that's less, and the week's share of that in proportion to the two rates, capped by what's left.
 
 ### Tags
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Quota, QuotaWindow } from '#lib/api.ts';
   import { absoluteTime, timeAgo } from '#lib/format.ts';
+  import AutopilotSuggestion from './AutopilotSuggestion.svelte';
   import { quotas } from '#lib/quotas.svelte.ts';
   import { spending } from '#lib/spend.svelte.ts';
   import { onMount } from 'svelte';
@@ -89,6 +90,9 @@
               <div class="h-full rounded-full {bar[shown]}" style:width="{Math.min(100, percent(window))}%"></div>
             </div>
           </div>
+        {/each}
+        {#each quotas.suggestions.filter((s) => s.account === quota.credential_id) as suggestion (suggestion.graph_id)}
+          <AutopilotSuggestion {suggestion} />
         {/each}
       </li>
     {/each}

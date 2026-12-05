@@ -170,6 +170,7 @@ async fn settings(state: &AppState, user: &str) -> ApiResult<serde_json::Value> 
     let sub_session_model = db::user_sub_session_model(&state.db, user).await?;
     let instructions = db::user_instructions(&state.db, user).await?;
     let session_budget = db::user_session_budget(&state.db, user).await?;
+    let suggest = crate::autopilot::suggest::prefs(&state.db, user).await?;
     // Each agent's own models, from a session of it: a session on an endpoint's model offers its agent's (#461).
     let mut agent_models = serde_json::Map::new();
     for agent in state.agents.names() {
@@ -178,7 +179,7 @@ async fn settings(state: &AppState, user: &str) -> ApiResult<serde_json::Value> 
         }
     }
     Ok(
-        json!({"model": model, "sub_session_model": sub_session_model, "models": models, "agent_models": agent_models, "review": review, "timezone": timezone, "instructions": instructions, "session_budget": session_budget}),
+        json!({"model": model, "sub_session_model": sub_session_model, "models": models, "agent_models": agent_models, "review": review, "timezone": timezone, "instructions": instructions, "session_budget": session_budget, "autopilot_suggest_hours": suggest.within_hours, "autopilot_suggest_left": suggest.least_left}),
     )
 }
 
@@ -220,6 +221,10 @@ struct SettingsUpdate {
     /// The most a session on an endpoint's model may spend, in dollars (#461); `null` for no limit.
     #[serde(default, deserialize_with = "present")]
     session_budget: Option<Option<f64>>,
+    /// When a run is suggested before an account's weekly reset (ADR 32): the reset within this many hours, 0 for never.
+    autopilot_suggest_hours: Option<i32>,
+    /// And at least this much of the week left, 0 to 1.
+    autopilot_suggest_left: Option<f64>,
 }
 
 async fn put_settings(
@@ -245,6 +250,20 @@ async fn put_settings(
                 .map_err(|_| bad_request(format!("{name} isn't a timezone, e.g. Europe/Amsterdam")))
         })
         .transpose()?;
+    let suggest =
+        if update.autopilot_suggest_hours.is_some() || update.autopilot_suggest_left.is_some() {
+            let current = crate::autopilot::suggest::prefs(&state.db, &user).await?;
+            let prefs = crate::autopilot::suggest::Prefs {
+                within_hours: update
+                    .autopilot_suggest_hours
+                    .unwrap_or(current.within_hours),
+                least_left: update.autopilot_suggest_left.unwrap_or(current.least_left),
+            };
+            crate::autopilot::suggest::check_prefs(prefs).map_err(bad_request)?;
+            Some(prefs)
+        } else {
+            None
+        };
     let instructions = match &update.instructions {
         Some(Some(text)) if text.len() > MAX_INSTRUCTIONS => {
             return Err(bad_request(format!(
@@ -274,6 +293,9 @@ async fn put_settings(
     }
     if let Some(instructions) = instructions {
         db::set_user_instructions(&state.db, &user, instructions).await?;
+    }
+    if let Some(prefs) = suggest {
+        crate::autopilot::suggest::save_prefs(&state.db, &user, prefs).await?;
     }
     Ok(Json(settings(&state, &user).await?))
 }

@@ -10,6 +10,7 @@
   import TimezoneSetting from '#lib/components/TimezoneSetting.svelte';
   import InstructionsSetting from '#lib/components/InstructionsSetting.svelte';
   import StandingApprovals from '#lib/components/StandingApprovals.svelte';
+  import AutopilotSuggestionSetting from '#lib/components/AutopilotSuggestionSetting.svelte';
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
   import StorageSection from '#lib/components/StorageSection.svelte';
   import TagsSection from '#lib/components/TagsSection.svelte';
@@ -73,6 +74,7 @@
         <TimezoneSetting />
         <InstructionsSetting />
         <StandingApprovals />
+        <AutopilotSuggestionSetting />
       </section>
       {#if error}
         <Alert color="danger" size="small" title="Couldn't load credentials">{error}</Alert>
