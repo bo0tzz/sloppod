@@ -523,8 +523,12 @@ impl AgentAdapter for ClaudeCode {
                     ));
                 }
             }
-            (None, Some(model)) => env.push(("ANTHROPIC_MODEL".to_owned(), model.clone())),
-            (None, None) => {}
+            // Claude Code lists `default` among its models, meaning its own pick for the account, which it doesn't
+            // take as a model id.
+            (None, Some(model)) if model != "default" => {
+                env.push(("ANTHROPIC_MODEL".to_owned(), model.clone()))
+            }
+            (None, _) => {}
         }
         let mut plugins = Vec::new();
         if let Some(memory) = &context.memory {
@@ -1221,6 +1225,11 @@ mod tests {
             env.contains_key("CLAUDE_CODE_OAUTH_TOKEN") && !env.contains_key("ANTHROPIC_BASE_URL")
         );
         assert!(!env.contains_key("CLAUDE_CODE_AUTO_MODE_SERVER"));
+        // Its own `default` leaves the choice to it.
+        let mut by_default = context();
+        by_default.model = Some("default".into());
+        let env: HashMap<String, String> = ClaudeCode.launch(&by_default).env.into_iter().collect();
+        assert!(!env.contains_key("ANTHROPIC_MODEL"));
     }
 
     fn with_telemetry(mut context: AgentContext) -> AgentContext {
