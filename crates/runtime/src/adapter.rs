@@ -62,9 +62,16 @@ fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> Stri
     // Whether it may start sub-sessions of its own (#495): every top-level session may, a sub-session only when its
     // parent allowed it.
     let spawns = crate::capabilities::holds(&context.session, &crate::capabilities::Part::Spawn);
-    let mut prompt = String::from(
-        "You are running in a sloppod session: a sandboxed Kubernetes pod.\n\n# Your environment\n",
-    );
+    let mut prompt =
+        String::from("You are running in a sloppod session: a sandboxed Kubernetes pod.\n");
+    if acts {
+        prompt.push_str(
+            "Most sessions are about code, but not all: some are research, writing, planning or a plain question, \
+             and one that starts without a repository may get one later. Work the way the request calls for; what \
+             follows about branches and pull requests applies when there's code to change.\n",
+        );
+    }
+    prompt.push_str("\n# Your environment\n");
     prompt.push_str(&environment(context, acts));
     prompt.push_str(if acts { MESSAGES } else { REVIEW_MESSAGES });
     if let SessionRole::SubSession { parent } = role {
@@ -900,6 +907,8 @@ mod tests {
         assert!(work.contains("follows it when that branch's pull request merges"));
         assert!(work.contains("act on that answer as the user's decision"));
         assert!(!work.contains("# You're a sub-session"));
+        // Not every session is about code, and one without a repository may get one later.
+        assert!(work.contains("Most sessions are about code, but not all"));
         assert!(
             work.contains("# Highlighting for the user")
                 && work.contains("Each one costs them too")
