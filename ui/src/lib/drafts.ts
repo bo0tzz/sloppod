@@ -1,5 +1,6 @@
 /**
- * What the browser keeps per session across a page reload: the message box's text, and messages sent but not yet
+ * What the browser keeps per session across a page reload: the message box's text (the new session page's as
+ * session `new`), and messages sent but not yet
  * confirmed by the runtime, so a reload in between doesn't lose them. Both live in `localStorage`, which only ever
  * helps: when it's full, denied or missing, everything works as before, without surviving a reload.
  */
