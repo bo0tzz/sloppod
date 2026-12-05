@@ -705,6 +705,8 @@ What your sessions are doing on each repository ([ADR 33](adr/0033-coordination-
 
 Posts go with the work: a pull request's and its branch's once it merges or closes, and all of a session's once the session ends (stopped, deleted, settled or archived). A parked session's stay.
 
+The web UI shows a board at `/repos/{owner}/{name}`, reloading it every 30 seconds while it's visible: each session with its phase, work item (opening it in its graph), open pull requests, and the files each branch changes, then links to the other boards `GET /boards` lists. A session's repository in its header leads there, as does each repository a work item names in its dialog: those of the issues and pull requests it links and where its wrap-up left its work, or else the nearest item it's part of that names any.
+
 ```
 GET /api/v1/boards                  -> {repo: string; sessions: number}[]   repositories with posts, by name
 GET /api/v1/boards/{owner}/{name}   -> Board                               empty `sessions` for a repository with none

@@ -185,6 +185,21 @@ export type Grant = {
  * acts with, in order (ADR 29). */
 export type GrantChange = { expires_at?: string | null; narrow?: true; credentials?: string[] };
 
+/** One session's work on a repository's board (ADR 33, `docs/api.md` "Boards"). */
+export type BoardSession = {
+  id: string;
+  title: string;
+  phase: Phase;
+  parent_id: string | null;
+  item: { id: string; title: string; graph_id: string } | null;
+  /** Its session post; null for a session that only pushes there. */
+  started_at: string | null;
+  branches: { branch: string; base: string; files: string[]; updated_at: string }[];
+  pull_requests: { number: number; url: string; branch: string; base: string; state: 'OPEN'; created_at: string; updated_at: string }[];
+};
+/** What the user's sessions are doing on one repository; `repo` is owner/name, lowercase. */
+export type Board = { repo: string; sessions: BoardSession[] };
+
 /** One of the user's work graphs (ADR 30). */
 export type WorkGraph = { id: string; name: string; created_at: string };
 /** What a `work` grant lets a session do with its graph. */
@@ -715,6 +730,9 @@ export const api = {
   /** `params` for `work`: the graph and the level (ADR 30); for a server a source offers, its reference. */
   grantSession: (id: string, capability: string, expires_at?: string, params?: { graph: string; level: WorkLevel } | { offered: string }) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
+  /** The repositories whose boards have posts, with how many sessions each. */
+  listBoards: () => call<{ repo: string; sessions: number }[]>('GET', '/boards'),
+  getBoard: (repo: string) => call<Board>('GET', `/boards/${repo.split('/').map(encodeURIComponent).join('/')}`),
   listWorkGraphs: () => call<WorkGraph[]>('GET', '/work/graphs'),
   createWorkGraph: (name: string) => call<WorkGraph>('POST', '/work/graphs', { name }),
   getWorkGraph: (id: string) => call<WorkGraph & { items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(id)}`),

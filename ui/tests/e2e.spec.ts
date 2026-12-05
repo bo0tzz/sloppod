@@ -7323,3 +7323,52 @@ test('an active item that still waits on others offers a run aimed at it in its 
   await run.getByRole('button', { name: 'Stop, let its sessions finish' }).click();
   await expect(run).toHaveCount(0);
 });
+
+test("a repository's board shows its sessions with their items, branches and pull requests, linked from sessions and items (ADR 33)", async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Restyle the landing page ${Math.random().toString(36).slice(2, 8)}`;
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  await page.request.post(`/api/v1/work/items/${item.id}/links`, {
+    data: { kind: 'issue', target: 'immich-app/static-pages#12', role: 'completes' },
+  });
+  const session = await (
+    await page.request.post('/api/v1/sessions', {
+      data: { prompt: `Work on "${title}".`, work_item: item.id, grants: [{ capability: 'repo', params: { repo: 'immich-app/static-pages' } }] },
+    })
+  ).json();
+  const files = Array.from({ length: 10 }, (_, i) => `src/routes/page-${i}.svelte`);
+  await page.request.post(`/_mock/board?session=${session.id}`, {
+    data: {
+      branches: [{ branch: session.branch, files }],
+      pull_requests: [{ number: 77, branch: session.branch }],
+    },
+  });
+
+  // The session's repository leads to its board.
+  await page.goto(`/sessions/${session.id}`);
+  await page.getByTestId('session-subtitle').getByText('immich-app/static-pages').click();
+  await expect(page).toHaveURL(/\/repos\/immich-app\/static-pages$/);
+  const row = page.getByTestId('board-session').filter({ hasText: title });
+  await expect(row.getByRole('link', { name: '#77' })).toHaveAttribute('href', 'https://github.com/immich-app/static-pages/pull/77');
+  await expect(row.getByTestId('board-pr')).toContainText(`${session.branch} → main`);
+  const branch = row.getByTestId('board-branch');
+  await expect(branch).toContainText('changes 10 files against main, #77');
+  await expect(branch.getByText('src/routes/page-0.svelte')).toBeVisible();
+  await expect(branch.getByText('src/routes/page-9.svelte')).toBeHidden();
+  await branch.getByText('2 more').click();
+  await expect(branch.getByText('src/routes/page-9.svelte')).toBeVisible();
+
+  // Its item opens in its graph, and the item leads back to the board of the repository it names.
+  await row.getByTestId('board-item').getByRole('link', { name: title }).click();
+  const detail = page.getByTestId('work-item-detail');
+  await expect(detail).toBeVisible();
+  await detail.getByTestId('work-item-boards').getByRole('link', { name: 'immich-app/static-pages' }).click();
+  await expect(page).toHaveURL(/\/repos\/immich-app\/static-pages$/);
+  await expect(page.getByTestId('board-session').filter({ hasText: title })).toBeVisible();
+
+  // Its work leaves the board once the session ends.
+  await page.request.post(`/_mock/settle?session=${session.id}`);
+  await page.reload();
+  await expect(page.getByTestId('board-sessions')).toBeVisible();
+  await expect(page.getByTestId('board-session').filter({ hasText: title })).toHaveCount(0);
+});

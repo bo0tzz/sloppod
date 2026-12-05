@@ -4,7 +4,8 @@
   import { untrack } from 'svelte';
   import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
-  import { ancestors, describeEvent, linkHref, linkKinds, linkLabel, siblings, stateColor } from '#lib/work.ts';
+  import { boardHref } from '#lib/repos.ts';
+  import { ancestors, describeEvent, itemRepositories, linkHref, linkKinds, linkLabel, siblings, stateColor } from '#lib/work.ts';
   import AimedRunOffer from './AimedRunOffer.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
@@ -27,6 +28,8 @@
   const others = $derived(items.filter((i) => i.id !== itemId));
   const parts = $derived(items.filter((i) => i.parent_id === itemId).sort((a, b) => a.rank - b.rank));
   const path = $derived(item ? ancestors(item, items) : []);
+  /** The repositories it names, each with a board (ADR 33). */
+  const repos = $derived(item ? itemRepositories(item, items) : []);
 
   let history = $state<WorkEvent[]>([]);
   let busy = $state(false);
@@ -240,6 +243,14 @@
             </Text>
             <Text size="small" class="whitespace-pre-wrap">{wrap.note}</Text>
           </section>
+        {/if}
+
+        {#if repos.length > 0}
+          <Text size="small" data-testid="work-item-boards">
+            <span class="text-muted">{repos.length === 1 ? 'Repository' : 'Repositories'}:</span>
+            {#each repos as repo, index (repo)}{#if index > 0},
+              {/if}<a class="underline" href={boardHref(repo)} title="What your sessions are doing on {repo}">{repo}</a>{/each}
+          </Text>
         {/if}
 
         {#if parts.length > 0}
