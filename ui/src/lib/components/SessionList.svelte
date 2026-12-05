@@ -63,7 +63,8 @@
   const FOLDABLE = 5;
   let workingFolded = $state(false);
   const stopped = $derived(roots.filter((session) => !isListed(session)));
-  // Settled ones, whose pull requests have all landed (#509), are done rather than put aside, so they're kept apart.
+  // Settled ones, whose pull requests have all landed or that declared themselves done (#509), are done rather than
+  // put aside, so they're kept apart.
   const parked = $derived(stopped.filter((session) => !session.settled_at));
   const done = $derived(stopped.filter((session) => session.settled_at));
 
@@ -146,6 +147,9 @@
           <span class="truncate" title="Runs on {session.model}" data-testid="session-model">{session.model}</span>
         {/if}
       </div>
+      {#if session.settled_at && session.finished?.summary}
+        <p class="text-muted line-clamp-2 text-xs" title={session.finished.summary} data-testid="session-finish-summary">{session.finished.summary}</p>
+      {/if}
       {#if shownTags(session).length > 0}
         <div class="flex min-w-0 flex-wrap gap-1" data-testid="session-tags">
           {#each shownTags(session) as tag (tag.id)}

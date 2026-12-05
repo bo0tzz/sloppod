@@ -254,7 +254,8 @@ pub mod api {
         #[serde(default)]
         pub history_unverified: bool,
         /// When it settled, while it's parked for that (#509): a work session parks by itself once every pull request
-        /// it opened has merged or closed and it has gone quiet. Any change of phase, waking it included, clears it.
+        /// it opened has merged or closed, or it declared itself done, and it has gone quiet. Any change of phase,
+        /// waking it included, clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub settled_at: Option<String>,
         /// Whether the user pinned it (ADR 25): it's never archived by itself, and UIs list it first.
@@ -264,6 +265,10 @@ pub mod api {
         /// supervisor last said; empty when they have none, absent when it hasn't said. Such a session isn't archived.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub unpushed_work: Option<Vec<super::link::Checkout>>,
+        /// While its agent's declaration that it's done stands (`finish_session`): it settles once quiet, as when its pull
+        /// requests have landed. Anything that reaches the agent after, or waking it, clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub finished: Option<Finished>,
         /// Its tags, labels to find it by (ADR 31), in the order they were added.
         #[serde(default)]
         pub tags: Vec<SessionTag>,
@@ -307,6 +312,13 @@ pub mod api {
         pub used: u64,
         pub size: u64,
         pub seen_at: String,
+    }
+
+    /// A session's declaration that it's done (`finish_session`): when, and what its agent said it did.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Finished {
+        pub at: String,
+        pub summary: String,
     }
 
     /// A session's context: tokens used, and how many it holds.

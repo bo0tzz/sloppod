@@ -273,13 +273,6 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
          from what this one wrote down, since every call re-reads the whole context. That's about where to stop, not \
          how much to do: give the batch the care it needs.\n",
     );
-    if matches!(session.role, SessionRole::Work) {
-        // Settling (#509) is a work session's; a sub-session parks after its report.
-        text.push_str(
-            "Once every pull request this session opened has merged or closed and nothing waits on the user, it's \
-             parked as done by itself; a message wakes it.\n",
-        );
-    }
     if history {
         text.push_str(&format!(
             "- Earlier sessions' histories can be searched: `sessions_search` finds what was said or decided, each \
@@ -312,6 +305,15 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
         text.push_str(
             "  - a handoff (`/handoff`) for work that's half done: what state it's in, what's next, which branches \
              and proposals are open. Finished work, or work its item fully describes, needs none.\n",
+        );
+    }
+    if matches!(session.role, SessionRole::Work) {
+        // Settling (#509) and `finish_session` are a work session's; a sub-session parks after its report.
+        text.push_str(
+            "- Once the batch is done and written down, call `finish_session` with a line on what it did, whether or \
+             not it opened pull requests. The session is then parked as done by itself once those have merged or \
+             closed and nothing waits on the user. Anything that reaches you meanwhile takes that back; a message \
+             wakes a parked session.\n",
         );
     }
     text
@@ -1039,12 +1041,12 @@ mod tests {
         let memory = session_prompt(&context(), true, true);
         assert!(memory.contains("memory: decisions") && !memory.contains("session:seq"));
 
-        // A work session settles once its pull requests land (#509); a sub-session parks after its report instead.
-        assert!(bare.contains("parked as done by itself"));
+        // A work session declares itself done and settles (#509); a sub-session parks after its report instead.
+        assert!(bare.contains("`finish_session`"));
         let mut child = context();
         child.session.role = SessionRole::SubSession { parent: "p".into() };
         let child = session_prompt(&child, true, false);
-        assert!(child.contains("# Short sessions") && !child.contains("parked as done by itself"));
+        assert!(child.contains("# Short sessions") && !child.contains("`finish_session`"));
 
         // A reviewer doesn't act, so it isn't told.
         let mut review = context();

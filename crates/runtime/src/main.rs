@@ -126,7 +126,6 @@ pub struct Inner {
     pub agents: adapter::Agents,
     /// The runtime's own small model calls (ADR 26).
     pub inference: inference::Inference,
-    pub suggestions: starting::Suggestions,
     /// Pushes to heads of pull requests set to merge themselves, waiting to be rechecked (#106).
     pub rechecks: Arc<rebases::Rechecks>,
     /// When the authorizer let pushes through, for work that needs branches to hold still.
@@ -333,7 +332,6 @@ async fn main() -> anyhow::Result<()> {
         authz_addr,
         agents,
         inference: inference::Inference::default(),
-        suggestions: starting::Suggestions::default(),
         tool_streams: mcp::ToolStreams::default(),
         traces: traces::Traces::start(&config),
         rechecks,
