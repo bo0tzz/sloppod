@@ -12,6 +12,7 @@ import {
   mdiFileDocumentOutline,
   mdiFileMoveOutline,
   mdiFileTreeOutline,
+  mdiKeyOutline,
   mdiLightbulbOutline,
   mdiMagnify,
   mdiPencilOutline,
@@ -122,6 +123,7 @@ export const proposalKinds: Record<string, { title: string; plural: string; exec
   'github.pr.update': { title: 'Pull request updates', plural: 'Pull request updates', executed: 'Updated' },
   'sloppod.repo.grant': { title: 'Repository access', plural: 'Repository access', executed: 'Granted' },
   'sloppod.repo.act_as_owner': { title: 'Acting as you', plural: 'Acting as you', executed: 'Granted' },
+  'sloppod.grant.request': { title: 'Grant request', plural: 'Grant requests', executed: 'Granted' },
   'sloppod.session.report': { title: 'Report to the parent session', plural: 'Reports', executed: 'Delivered' },
   'sloppod.code_review': { title: 'Code review', plural: 'Code reviews', executed: 'Reviewed' },
   'sloppod.work.plan': { title: 'Work plan', plural: 'Work plans', executed: 'Changed' },
@@ -244,6 +246,16 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         detail: payloadText(payload.reason) || undefined,
         icon: mdiSourceRepository,
       };
+    case 'sloppod.grant.request': {
+      const params = (payload.params ?? {}) as Record<string, unknown>;
+      const graph = payloadText(params.name);
+      return {
+        label: 'Grant request',
+        title: `Grant ${payloadText(payload.capability)}${graph ? ` on ${graph} at ${payloadText(params.level)}` : ''}`,
+        detail: payloadText(payload.reason) || undefined,
+        icon: mdiKeyOutline,
+      };
+    }
     case 'sloppod.work.plan':
       return {
         label: 'Work plan',

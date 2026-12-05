@@ -1230,6 +1230,29 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  if (/ask for packages/i.test(prompt)) {
+    await step(2);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.grant.request',
+      status: 'pending',
+      payload: {
+        capability: 'packages',
+        params: {},
+        description: grantable.packages,
+        reason: "`npm ci` fails: registry.npmjs.org doesn't resolve.",
+        expires_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      },
+      summary: 'the grant of packages',
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've asked for **packages**. I'll carry on once you approve it.");
+    return;
+  }
+
   if (!session.data.repo && /request a repository/i.test(prompt)) {
     const repo = availableRepos().at(-1) ?? REPOS.at(-1);
     const reason = 'The change you asked for lives in that repository, and this session has none yet.';
@@ -2749,6 +2772,16 @@ function approve(proposal, body, decidedBy) {
       notice = `On ${repo} you now act as ${token.config.login}.`;
       ack = `Thanks, on ${repo} I now act as ${token.config.login}.`;
     }
+  } else if (proposal.kind === 'sloppod.grant.request') {
+    if ('expires_at' in body) proposal.payload.expires_at = body.expires_at;
+    const { capability, params, description, expires_at } = proposal.payload;
+    proposal.status = 'executed';
+    if (session) {
+      session.data.grants.push(newGrant(capability, params, description, expires_at ?? undefined));
+      session.broadcast();
+    }
+    notice = `This session now has ${capability}: ${description}`;
+    ack = `Thanks, I have ${capability} now.`;
   } else if (proposal.kind === 'sloppod.repo.grant') {
     proposal.status = 'executed';
     if (session) grantRepo(session, proposal.payload.repo);

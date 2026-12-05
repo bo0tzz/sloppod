@@ -4143,3 +4143,218 @@ async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(d
         Err(Added::Invalid(_))
     ));
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: PgPool) {
+    use sloppod_contracts::ProposalKind;
+
+    let kind = crate::proposals::GrantRequest::new(db.clone());
+    let id = session(&db, "dev").await;
+    let context = || async { db::get_session(&db, id).await.unwrap().unwrap().context() };
+    let ask = |args: Value| async { kind.prepare(&context().await, args).await };
+    let refused = |e: sloppod_contracts::Error| e.0;
+
+    // What isn't asked for this way.
+    let unknown = refused(
+        ask(json!({"capability": "teleport", "reason": "r"}))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        unknown.contains("no capability called teleport"),
+        "{unknown}"
+    );
+    let repo = refused(
+        ask(json!({"capability": "repo", "reason": "r"}))
+            .await
+            .unwrap_err(),
+    );
+    assert!(repo.contains("request_repository"), "{repo}");
+    for model in ["model", "endpoint"] {
+        let refusal = refused(
+            ask(json!({"capability": model, "reason": "r"}))
+                .await
+                .unwrap_err(),
+        );
+        assert!(refusal.contains("follows the session's model"), "{refusal}");
+    }
+    let memory = ask(json!({"capability": "memory", "reason": "r"})).await;
+    assert!(memory.is_err());
+
+    // Asked for, and granted as asked once approved.
+    let payload = ask(json!({"capability": "packages", "reason": "npm ci", "expires_in": 2}))
+        .await
+        .unwrap();
+    assert_eq!(payload["capability"], "packages");
+    assert_eq!(kind.target(&payload).as_deref(), Some("packages"));
+    assert!(
+        kind.summary(&payload)
+            .starts_with("the grant of packages until ")
+    );
+    // The owner can clear the expiry, but nothing else.
+    let forever = kind.edit(&payload, &json!({"expires_at": null})).unwrap();
+    assert!(forever["expires_at"].is_null());
+    assert!(kind.edit(&payload, &json!({"capability": "docs"})).is_err());
+    assert!(
+        kind.edit(&payload, &json!({"expires_at": "2000-01-01T00:00:00Z"}))
+            .is_err()
+    );
+    let request = Uuid::now_v7();
+    let done = kind
+        .execute(&context().await, request, &payload)
+        .await
+        .unwrap();
+    assert_eq!(done["grants_changed"], true);
+    assert!(
+        done["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("This session now has packages: "),
+        "{done}"
+    );
+    let granted = db::get_session(&db, id).await.unwrap().unwrap().to_api();
+    let packages = granted
+        .grants
+        .iter()
+        .find(|g| g.capability == "packages")
+        .expect("granted");
+    assert!(packages.expires_at.is_some());
+    // Carried out again after a restart before its outcome was recorded, it finds the grant it made, and makes no
+    // other.
+    let again = kind
+        .execute(&context().await, request, &payload)
+        .await
+        .unwrap();
+    assert_eq!(again, done);
+    let held: Vec<_> = context()
+        .await
+        .grants
+        .into_iter()
+        .filter(|g| g.capability == "packages")
+        .collect();
+    assert_eq!(held.len(), 1);
+
+    // Held already, it's refused when asked for, and when a second request is approved.
+    let held = refused(
+        ask(json!({"capability": "packages", "reason": "r"}))
+            .await
+            .unwrap_err(),
+    );
+    assert!(held.contains("already has packages"), "{held}");
+    assert!(
+        kind.execute(&context().await, Uuid::now_v7(), &payload)
+            .await
+            .is_err()
+    );
+
+    // A work graph at a level: held at that level or higher is refused, a lower one is raised in place.
+    let graph = crate::work::create_graph(&db, "dev", "plans")
+        .await
+        .unwrap();
+    let theirs = crate::work::create_graph(&db, "other", "theirs")
+        .await
+        .unwrap();
+    let not_theirs = refused(
+        ask(json!({"capability": "work", "params": {"graph": theirs.id, "level": "read"}, "reason": "r"}))
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        not_theirs.contains("isn't one of your work graphs"),
+        "{not_theirs}"
+    );
+    let read = ask(json!({"capability": "work", "params": {"graph": graph.id, "level": "read"}, "reason": "r"}))
+        .await
+        .unwrap();
+    assert_eq!(kind.summary(&read), "the grant of work on plans at read");
+    kind.execute(&context().await, Uuid::now_v7(), &read)
+        .await
+        .unwrap();
+    assert!(
+        ask(json!({"capability": "work", "params": {"graph": graph.id, "level": "read"}, "reason": "r"}))
+            .await
+            .is_err()
+    );
+    let plan = ask(json!({"capability": "work", "params": {"graph": graph.id, "level": "plan"}, "reason": "r"}))
+        .await
+        .unwrap();
+    kind.execute(&context().await, Uuid::now_v7(), &plan)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::work::agent::granted(&context().await),
+        vec![(graph.id, crate::work::agent::Level::Plan)]
+    );
+
+    // A standing approval names the capability it approves, and matches requests for that one only.
+    assert!(kind.standing_target(None).is_err());
+    assert!(kind.standing_target(Some("packages")).is_ok());
+    let standing = approval(
+        &db,
+        "dev",
+        "sloppod.grant.request",
+        Some("packages"),
+        Some(id),
+    )
+    .await;
+    let matches = |target: &'static str| {
+        let db = db.clone();
+        async move {
+            db::matching_standing_approval(&db, "dev", "sloppod.grant.request", Some(target), id)
+                .await
+                .unwrap()
+                .map(|a| a.id)
+        }
+    };
+    assert_eq!(matches("packages").await, Some(standing));
+    assert_eq!(matches("docs").await, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn list_grants_says_what_a_session_could_ask_for(db: PgPool) {
+    use base64::Engine;
+
+    let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let credentials = crate::credentials::Credentials::new(
+        db.clone(),
+        crate::vault::Vault::from_base64(&key).unwrap(),
+    )
+    .await
+    .unwrap();
+    let id = session(&db, "dev").await;
+    db::add_grant(&db, id, &sloppod_contracts::Grant::new("docs", json!({})))
+        .await
+        .unwrap();
+    let graph = crate::work::create_graph(&db, "dev", "plans")
+        .await
+        .unwrap();
+    let context = db::get_session(&db, id).await.unwrap().unwrap().context();
+    let lines = crate::grants::requestable_lines(
+        &db,
+        &credentials,
+        &["crates.io".into(), "registry.npmjs.org".into()],
+        &context,
+    )
+    .await
+    .unwrap();
+    let text = lines.join("\n");
+    assert!(
+        text.contains("- packages: These hosts, reached directly: crates.io, registry.npmjs.org."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\"graph\": \"{}\"", graph.id)),
+        "{text}"
+    );
+    // Not what it holds, what follows its model, or what needs a credential the owner lacks.
+    for absent in [
+        "- docs:",
+        "- model:",
+        "- endpoint:",
+        "- codex:",
+        "- repo:",
+        "- memory:",
+    ] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+}

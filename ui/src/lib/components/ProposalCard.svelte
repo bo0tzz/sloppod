@@ -16,10 +16,21 @@
   const pending = $derived(proposal.status === 'pending');
   // Everything there is to review fits on the card; only pull requests need the full review.
   const actAsOwner = $derived(proposal.kind === 'sloppod.repo.act_as_owner');
-  const inline = $derived(pending && (proposal.kind === 'sloppod.repo.grant' || actAsOwner));
+  const grantRequest = $derived(proposal.kind === 'sloppod.grant.request');
+  const inline = $derived(pending && (proposal.kind === 'sloppod.repo.grant' || actAsOwner || grantRequest));
   const payload = $derived(
-    proposal.payload as { repo?: string; branch?: string; reason?: string; credential?: string; login?: string },
+    proposal.payload as {
+      repo?: string;
+      branch?: string;
+      reason?: string;
+      credential?: string;
+      login?: string;
+      description?: string;
+      expires_at?: string | null;
+    },
   );
+  /** For a grant request: whether it's granted for good, rather than until the expiry the session asked for. */
+  let forGood = $state(false);
   /** For acting as the user: the GitHub tokens to pick from, and the one picked (the agent's suggestion at first). */
   let tokens = $state<{ id: string; name: string; login: string }[]>([]);
   // svelte-ignore state_referenced_locally
@@ -44,7 +55,12 @@
     busy = verdict;
     error = null;
     try {
-      const edits = actAsOwner && credential !== payload.credential ? { credential } : {};
+      const edits =
+        actAsOwner && credential !== payload.credential
+          ? { credential }
+          : grantRequest && forGood && payload.expires_at
+            ? { expires_at: null }
+            : {};
       onChange(verdict === 'approve' ? await api.approveProposal(proposal.id, edits) : await api.rejectProposal(proposal.id));
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
@@ -113,6 +129,19 @@
         Approving lets the session act on {payload.repo} as {picked?.login ?? payload.login ?? 'you'}, with your own GitHub
         token: git, GitHub's API and its proposals there go out in your name. It also gets write access to its branch
         <span class="font-mono">{payload.branch}</span> there.
+      </p>
+    {:else if grantRequest}
+      {#if payload.description}
+        <p class="text-muted text-xs" data-testid="proposal-grant-description">{payload.description}</p>
+      {/if}
+      {#if payload.expires_at}
+        <label class="text-muted flex items-center gap-2 text-xs" data-testid="proposal-grant-expiry">
+          <input type="checkbox" bind:checked={forGood} />
+          Without the expiry it asked for ({new Date(payload.expires_at).toLocaleString()})
+        </label>
+      {/if}
+      <p class="text-muted text-xs">
+        Approving grants it to the session at once; you can revoke it from its grants list.
       </p>
     {:else}
       <p class="text-muted text-xs">

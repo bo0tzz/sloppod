@@ -128,6 +128,155 @@ pub fn describe(grant: &Grant) -> String {
     }
 }
 
+/// A grant a session can be given, checked by [`to_give`].
+pub struct Giving {
+    pub grant: Grant,
+    /// The session holds a `work` grant of the same graph at a lower level, which this one would raise.
+    pub raises: bool,
+}
+
+/// Why a grant can't be given.
+pub enum Refusal {
+    /// It isn't a built-in the owner can grant here, or one of their definitions.
+    NotGrantable(String),
+    /// Its params don't name one, e.g. a graph that isn't the owner's.
+    Invalid(String),
+    /// The session holds it already.
+    Held(String),
+}
+
+/// What granting `capability` with `params` would give a session of `owner`'s, checked the same way whoever asks: the
+/// owner from its grants list, or the session itself with `request_grant`. It's a built-in the owner can grant, a
+/// `work` grant of one of their graphs at a level, or one of their own definitions (`defined`, when it's been found
+/// already). Held already is refused: for `work`, at that level or higher.
+pub async fn to_give(
+    db: &sqlx::PgPool,
+    owner: &str,
+    session: &sloppod_contracts::SessionContext,
+    capability: &str,
+    params: &Value,
+    defined: Option<crate::definitions::Definition>,
+) -> anyhow::Result<Result<Giving, Refusal>> {
+    let defined = match defined {
+        Some(definition) => Some(definition),
+        None => crate::definitions::named(db, owner, capability).await?,
+    };
+    let capability = defined.as_ref().map_or(capability, |d| d.name.as_str());
+    if !grantable(capability) && defined.is_none() {
+        return Ok(Err(Refusal::NotGrantable(format!(
+            "{capability} can't be granted here; repositories are added with POST /sessions/{{id}}/repos"
+        ))));
+    }
+    let grant = match (&defined, capability) {
+        (Some(definition), _) => crate::definitions::grant(definition),
+        (None, capability::WORK) => match crate::work::agent::grant(db, owner, params).await {
+            Ok(grant) => grant,
+            Err(why) => return Ok(Err(Refusal::Invalid(why))),
+        },
+        (None, _) => Grant::new(capability, json!({})),
+    };
+    let mut raises = false;
+    if capability == capability::WORK {
+        let level = |g: &Grant| g.param("level").and_then(crate::work::agent::Level::parse);
+        // A session holds a work grant per graph.
+        if let Some(held) = session
+            .grants
+            .iter()
+            .find(|g| g.capability == capability && g.param("graph") == grant.param("graph"))
+        {
+            if level(held) >= level(&grant) {
+                return Ok(Err(Refusal::Held(format!(
+                    "the session already has {capability} on {} at {}",
+                    grant.param("name").unwrap_or("that graph"),
+                    held.param("level").unwrap_or("some level")
+                ))));
+            }
+            raises = true;
+        }
+    } else if session.has(capability) {
+        return Ok(Err(Refusal::Held(format!(
+            "the session already has {capability}"
+        ))));
+    }
+    Ok(Ok(Giving { grant, raises }))
+}
+
+/// A grant just given, for its agent: what it is, and when it can use it.
+pub fn granted(grant: &Grant) -> String {
+    // An agent gets its MCP servers when its session starts, so it's restarted for a server granted now.
+    let later = if crate::definitions::serves(grant) {
+        " Its MCP server reaches you once your turn ends, if one is running: your agent is restarted in place then, and carries on with this conversation."
+    } else {
+        ""
+    };
+    format!("{}: {}{later}", grant.capability, describe(grant))
+}
+
+/// Whether a session may ask for a capability with `request_grant`: what the owner can grant it, but not `model`,
+/// which follows the session's model like `endpoint` does. Repositories have `request_repository`.
+pub fn requestable(capability: &str) -> bool {
+    grantable(capability) && capability != capability::MODEL
+}
+
+/// What a session lacks and could ask for with `request_grant`, a line each with what it reaches, for `list_grants`:
+/// the built-ins it can ask for (those needing a credential only when the owner has one), the owner's work graphs it
+/// doesn't hold at the highest level, and the owner's own capabilities.
+pub async fn requestable_lines(
+    db: &sqlx::PgPool,
+    credentials: &crate::credentials::Credentials,
+    direct_hosts: &[String],
+    session: &sloppod_contracts::SessionContext,
+) -> anyhow::Result<Vec<String>> {
+    use crate::work::agent::Level;
+    let kinds: Vec<String> = credentials
+        .list(&session.owner)
+        .await?
+        .into_iter()
+        .map(|c| c.kind)
+        .collect();
+    let mut lines = Vec::new();
+    for builtin in crate::capabilities::BUILTINS {
+        let name = builtin.name;
+        if !requestable(name)
+            || name == capability::WORK
+            || session.has(name)
+            || builtin
+                .needs
+                .is_some_and(|kind| !kinds.iter().any(|k| k == kind))
+        {
+            continue;
+        }
+        let reaches = match name {
+            capability::PACKAGES => format!(
+                "These hosts, reached directly: {}.",
+                direct_hosts.join(", ")
+            ),
+            _ => describe(&Grant::new(name, json!({}))),
+        };
+        lines.push(format!("- {name}: {reaches}"));
+    }
+    let held = crate::work::agent::granted(session);
+    for graph in crate::work::list_graphs(db, &session.owner).await? {
+        let level = held.iter().find(|(id, _)| *id == graph.id).map(|(_, l)| *l);
+        if level == Some(Level::Plan) {
+            continue;
+        }
+        let now = level.map_or(String::new(), |l| format!("; held at {}", l.as_str()));
+        lines.push(format!(
+            "- {}: the work graph {}, with params {{\"graph\": \"{}\", \"level\": \"read\" | \"track\" | \"plan\"}}{now}.",
+            capability::WORK,
+            graph.name,
+            graph.id
+        ));
+    }
+    for definition in crate::definitions::list(db, &session.owner).await? {
+        if !session.has(&definition.name) {
+            lines.push(format!("- {}: {}", definition.name, definition.description));
+        }
+    }
+    Ok(lines)
+}
+
 /// Why a repository grant's identity can't reach its repository, if it can't (ADR 29): the GitHub App isn't installed
 /// there, or the user's token it acts with doesn't list it. Said when the grant is made, rather than left to the first
 /// push or proposal to find out. A lookup that fails says nothing.

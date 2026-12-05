@@ -1982,6 +1982,28 @@ pub async fn sweep_expired_grants(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Grant)
         .collect())
 }
 
+/// Replaces a session's `work` grant of the graph `grant` names with `grant`, e.g. at a higher level, expiry and all.
+/// Says whether the session had one.
+pub async fn replace_work_grant(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update session_grants set params = $3, expires_at = $4 \
+         where session_id = $1 and capability = 'work' and params->>'graph' = $2",
+    )
+    .bind(session)
+    .bind(grant.param("graph"))
+    .bind(&grant.params)
+    .bind(expires_at)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 pub async fn add_grant(db: &PgPool, session: Uuid, grant: &Grant) -> sqlx::Result<()> {
     insert_grant(db, session, grant, None).await.map(|_| ())
 }

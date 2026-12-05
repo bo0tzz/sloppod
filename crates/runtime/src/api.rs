@@ -546,62 +546,41 @@ async fn add_grant(
         ),
         None => None,
     };
-    let defined = match &adoption {
-        Some(adoption) => Some(adoption.definition.clone()),
-        None => crate::definitions::named(&state.db, &user, capability).await?,
+    let defined = adoption.as_ref().map(|a| a.definition.clone());
+    let grant = match crate::grants::to_give(
+        &state.db,
+        &user,
+        &session.context(),
+        capability,
+        &body.params,
+        defined,
+    )
+    .await?
+    {
+        Ok(giving) if !giving.raises => giving.grant,
+        Ok(giving) => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                format!("the session already has {}", giving.grant.capability),
+            ));
+        }
+        Err(crate::grants::Refusal::NotGrantable(why) | crate::grants::Refusal::Invalid(why)) => {
+            return Err(bad_request(why));
+        }
+        Err(crate::grants::Refusal::Held(why)) => return Err(ApiError(StatusCode::CONFLICT, why)),
     };
-    let capability = defined.as_ref().map_or(capability, |d| d.name.as_str());
-    if !crate::grants::grantable(capability) && defined.is_none() {
-        return Err(bad_request(format!(
-            "{capability} can't be granted here; repositories are added with POST /sessions/{{id}}/repos"
-        )));
-    }
-    let work = match capability {
-        sloppod_contracts::capability::WORK => Some(
-            crate::work::agent::grant(&state.db, &user, &body.params)
-                .await
-                .map_err(bad_request)?,
-        ),
-        _ => None,
-    };
-    // A session can hold a work grant per graph.
-    let held = match &work {
-        Some(grant) => session
-            .context()
-            .grants
-            .iter()
-            .any(|g| g.capability == capability && g.param("graph") == grant.param("graph")),
-        None => session.context().has(capability),
-    };
-    if held {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            format!("the session already has {capability}"),
-        ));
-    }
     if body.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
         return Err(bad_request("expires_at is in the past"));
     }
-    let grant = match (&defined, work) {
-        (Some(definition), _) => crate::definitions::grant(definition),
-        (None, Some(work)) => work,
-        (None, None) => Grant::new(capability, json!({})),
-    };
     if let Some(adoption) = &adoption {
         crate::definitions::add_adopted(&state.db, &user, std::slice::from_ref(adoption))
             .await?
             .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
     }
     db::grant(&state.db, id, &grant, body.expires_at).await?;
-    // An agent gets its MCP servers when its session starts, so it's restarted for a server granted now.
-    let later = if crate::definitions::serves(&grant) {
-        " Its MCP server reaches you once your turn ends, if one is running: your agent is restarted in place then, and carries on with this conversation."
-    } else {
-        ""
-    };
     let what = format!(
-        "the user granted this session {capability}: {}{later}",
-        crate::grants::describe(&grant)
+        "the user granted this session {}",
+        crate::grants::granted(&grant)
     );
     lifecycle::grants_changed(&state, id, &what).await;
     let session = db::get_session(&state.db, id)
@@ -1570,9 +1549,7 @@ async fn create_standing_approval(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    if target.is_some_and(|t| t.split('/').count() != 2) {
-        return Err(bad_request("give the target repository as owner/name"));
-    }
+    kind.standing_target(target).map_err(|e| bad_request(e.0))?;
     // Each session's autonomy is its own call, so a standing approval covers one session.
     let Some(session) = new.session_id else {
         return Err(bad_request(

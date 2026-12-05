@@ -2535,6 +2535,22 @@ test('approves a repository access request', async ({ page }) => {
   await expect(agentMessages(page).filter({ hasText: 'I can push to immich-app/static-pages now' })).toBeVisible();
 });
 
+test('approves a grant request on its card, without the expiry it asked for', async ({ page }) => {
+  await createSession(page, 'Please ask for packages');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.grant.request');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Grant packages');
+  await expect(card.getByRole('button', { name: 'Review' })).toHaveCount(0);
+  await expect(card.getByTestId('proposal-reason')).toContainText("registry.npmjs.org doesn't resolve");
+  await expect(card.getByTestId('proposal-grant-description')).toHaveText('Package registries and tool downloads.');
+  await card.getByTestId('proposal-grant-expiry').getByRole('checkbox').check();
+  const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
+  await card.getByRole('button', { name: 'Approve' }).click();
+  expect((await approving).postDataJSON()).toMatchObject({ expires_at: null });
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('This session now has packages');
+});
+
 test('approves a request to act as the user, with the token they pick', async ({ page }) => {
   const add = async (name: string) =>
     (await (

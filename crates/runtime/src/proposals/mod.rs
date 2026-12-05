@@ -2,6 +2,7 @@
 
 mod act_as;
 mod code_review;
+mod grant_request;
 mod issue_updates;
 mod issues;
 mod pull_request;
@@ -26,6 +27,7 @@ use crate::{AppState, db, events, lifecycle, reviews};
 
 pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
+pub use grant_request::GrantRequest;
 pub use issue_updates::IssueUpdates;
 pub use issues::Issues;
 use pull_request::{Landing, stack_layers};
@@ -958,6 +960,20 @@ where
     until_recorded(id, || record(executed.clone())).await
 }
 
+/// Whether carrying out a proposal changed its session's grants, like a granted request.
+fn changed_grants(proposal: &Proposal) -> bool {
+    proposal
+        .result
+        .as_ref()
+        .is_some_and(|result| result["grants_changed"] == true)
+}
+
+/// Whether a proposal's outcome wakes its session, if it's parked. Carried out, there's mostly nothing for it to do;
+/// failing, there may be (#539). A grant it asked for is what it was waiting on, so it's woken for that too.
+fn outcome_wakes(proposal: &Proposal) -> bool {
+    proposal.error.is_some() || changed_grants(proposal)
+}
+
 async fn carry_out(
     state: &AppState,
     id: Uuid,
@@ -1067,6 +1083,11 @@ async fn carry_out(
             }
         }
     }
+    // A proposal that changed the session's grants, like a granted request: its egress, tools and agent follow them
+    // before it hears the outcome.
+    if changed_grants(&proposal) {
+        lifecycle::follow_grants(state, session_id).await;
+    }
     state.hub.broadcast_session(session_id).await;
     // The session heard how its review ended already, and there was nothing else to do.
     if kind.is_review() && proposal.error.is_none() {
@@ -1082,8 +1103,7 @@ async fn carry_out(
         (None, None) => "approved.".to_owned(),
     };
     let text = format!("sloppod: your proposal ({summary}) was {outcome}");
-    // Carried out, there's nothing for it to do; failing, there may be (#539).
-    if proposal.error.is_some() {
+    if outcome_wakes(&proposal) {
         state.hub.notify(session_id, text).await;
     } else {
         state.hub.notify_info(session_id, text).await;
@@ -1572,6 +1592,32 @@ mod tests {
         );
         // A kind no longer registered has none, and the UI falls back to the kind's name.
         assert_eq!(kinds.summarized(proposal("test.gone")).summary, None);
+    }
+
+    /// A parked session that asked for a grant is woken once it has it; a plain success leaves it parked.
+    #[test]
+    fn a_granted_request_or_a_failure_wakes_the_session() {
+        let outcome = |result: Option<Value>, error: Option<&str>| Proposal {
+            id: Uuid::nil(),
+            session_id: Uuid::nil(),
+            kind: "k".into(),
+            status: ProposalStatus::Executed,
+            payload: json!({}),
+            result,
+            error: error.map(str::to_owned),
+            reason: None,
+            created_at: String::new(),
+            decided_at: None,
+            decided_by: None,
+            review_session_id: None,
+            summary: None,
+        };
+        assert!(outcome_wakes(&outcome(
+            Some(json!({"message": "m", "grants_changed": true})),
+            None
+        )));
+        assert!(outcome_wakes(&outcome(None, Some("it failed"))));
+        assert!(!outcome_wakes(&outcome(Some(json!({"url": "u"})), None)));
     }
 
     #[test]
