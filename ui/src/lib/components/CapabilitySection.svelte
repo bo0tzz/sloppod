@@ -3,6 +3,7 @@
   import { mdiPencilOutline, mdiPlus, mdiTrashCanOutline } from '@mdi/js';
   import { api, type Credential, type Definition, type OfferedServer } from '#lib/api.ts';
   import { opensForAdding } from '#lib/forms.ts';
+  import { suggestedName } from '#lib/offered.ts';
 
   /** The user's `token` credentials, which a definition can attach to its requests; `version` changes when they do, which
    * can detach one from a definition (deleting a token does). */
@@ -38,14 +39,6 @@
   /** The definitions that follow an offered server, so its entry can say it's added already. */
   const addedAs = (server: OfferedServer) =>
     (definitions ?? []).filter((definition) => definition.source?.reference === server.reference).map((d) => d.name);
-  /** An object's name as a definition's: lowercase letters, digits and dashes, starting with a letter, up to 32. */
-  const suggestedName = (server: OfferedServer) =>
-    server.name
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^[^a-z]+/, '')
-      .slice(0, 32)
-      .replace(/-+$/, '');
 
   async function refresh() {
     try {
@@ -291,8 +284,9 @@
       <div class="flex flex-col gap-1">
         <Heading tag="h3" size="tiny">Offered servers</Heading>
         <Text color="muted" size="small">
-          MCP servers run in the cluster, offered to everyone. Add one to make it a capability of your own; it follows the
-          server wherever it moves.
+          MCP servers run in the cluster, offered to everyone. One that needs no credential can be granted to a session
+          as it is, and is added as yours then. Add one here to name or describe it yourself, or to give it a credential;
+          it follows the server wherever it moves.
         </Text>
       </div>
       <ul class="border-light-200 divide-light-200 divide-y rounded-2xl border">

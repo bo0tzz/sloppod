@@ -371,7 +371,8 @@ struct AddRepo {
 #[derive(Deserialize)]
 struct NewGrant {
     capability: String,
-    /// For `work`: `{graph, level?}`.
+    /// For `work`: `{graph, level?}`. For a server a source offers: `{offered}`, its reference, granted as the
+    /// owner's definition following it, added as `capability` if they have none yet.
     #[serde(default)]
     params: serde_json::Value,
     /// RFC 3339; none: it doesn't run out.
@@ -535,8 +536,17 @@ async fn add_grant(
         .await?
         .ok_or_else(not_found)?;
     let capability = body.capability.trim();
-    // A built-in, or one of the capabilities the owner defined.
-    let defined = crate::definitions::named(&state.db, &user, capability).await?;
+    // A built-in, one of the capabilities the owner defined, or a server a source offers, which becomes one.
+    let defined = match body.params.get("offered").and_then(|r| r.as_str()) {
+        Some(reference) => Some(added(
+            crate::definitions::adopt(&state.db, &state.sources, &user, capability, reference)
+                .await?,
+            capability,
+            reference,
+        )?),
+        None => crate::definitions::named(&state.db, &user, capability).await?,
+    };
+    let capability = defined.as_ref().map_or(capability, |d| d.name.as_str());
     if !crate::grants::grantable(capability) && defined.is_none() {
         return Err(bad_request(format!(
             "{capability} can't be granted here; repositories are added with POST /sessions/{{id}}/repos"
@@ -1388,24 +1398,34 @@ async fn add_offered(
             Some(row.config("header").map(str::to_owned))
         }
     };
-    use crate::definitions::Added;
-    match crate::definitions::add_offered(
+    let result = crate::definitions::add_offered(
         &state.db,
         &state.sources,
         &user,
         &add,
         credential.as_ref().map(Option::as_deref),
     )
-    .await?
-    {
-        Added::Done(definition) => Ok((StatusCode::CREATED, Json(definition))),
+    .await?;
+    let definition = added(result, &add.name, &add.reference)?;
+    Ok((StatusCode::CREATED, Json(definition)))
+}
+
+/// The definition an offered server was added as, or why it wasn't.
+pub(crate) fn added(
+    result: crate::definitions::Added,
+    name: &str,
+    reference: &str,
+) -> ApiResult<crate::definitions::Definition> {
+    use crate::definitions::Added;
+    match result {
+        Added::Done(definition) => Ok(definition),
         Added::NotOffered => Err(ApiError(
             StatusCode::NOT_FOUND,
-            format!("no source offers {}", add.reference),
+            format!("no source offers {reference}"),
         )),
         Added::Taken => Err(ApiError(
             StatusCode::CONFLICT,
-            format!("you have a capability called {} already", add.name),
+            format!("you have a capability called {name} already"),
         )),
         Added::Invalid(why) => Err(bad_request(why)),
     }

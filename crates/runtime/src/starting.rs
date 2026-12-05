@@ -275,10 +275,32 @@ pub async fn from_grants(
     let offered = offered(state, owner).await?;
     let app_repos = api::accessible_repos(state, owner).await;
     let tokens = state.credentials.github_users(owner).await?;
+    // A server a source offers (`{offered}`) is granted as the owner's definition following it, added if need be.
+    let mut wanted = wanted.to_vec();
+    for want in &mut wanted {
+        let Some(reference) = want.params.get("offered").and_then(|r| r.as_str()) else {
+            continue;
+        };
+        let result = crate::definitions::adopt(
+            &state.db,
+            &state.sources,
+            owner,
+            &want.capability,
+            reference,
+        )
+        .await?;
+        match api::added(result, &want.capability, reference) {
+            Ok(definition) => {
+                want.capability = definition.name;
+                want.params = Value::Null;
+            }
+            Err(api::ApiError(_, why)) => return Ok(Err(why)),
+        }
+    }
     let definitions = crate::definitions::list(&state.db, owner).await?;
     let graphs = crate::work::list_graphs(&state.db, owner).await?;
     Ok(build(
-        wanted,
+        &wanted,
         &offered,
         &app_repos,
         &tokens,

@@ -3978,3 +3978,61 @@ async fn a_first_message_with_images_is_its_text_then_its_images(db: PgPool) {
     db::clear_pending_prompt(&db, id).await.unwrap();
     assert_eq!(db::pending_prompt(&db, id).await.unwrap(), None);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_offered_server_granted_from_the_offer_becomes_the_owner_s(db: PgPool) {
+    use crate::definitions::{self, Added};
+    use crate::sources::{Fake, Sources};
+
+    let fake = Arc::new(Fake::default());
+    fake.set("fetch", Some("http://fetch.tools.svc:8080/mcp"), true, &[]);
+    fake.set(
+        "search",
+        Some("https://search.example/mcp"),
+        true,
+        &["X-API-Key"],
+    );
+    let mut sources = Sources::default();
+    sources.register(fake.clone());
+    let adopt = |name: &'static str, reference: &'static str| {
+        let (db, sources) = (db.clone(), &sources);
+        async move {
+            definitions::adopt(&db, sources, "dev", name, reference)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The first grant adds it, following its object and described by it.
+    let Added::Done(fetch) = adopt("fetch", "fake/fetch").await else {
+        panic!("not added");
+    };
+    assert_eq!(
+        fetch.description,
+        "The fetch MCP server (MCPServer tools/fetch)"
+    );
+    assert_eq!(fetch.source.as_ref().unwrap().reference, "fake/fetch");
+    // Later ones find the definition already there, whatever name they ask for.
+    let Added::Done(again) = adopt("other", "fake/fetch").await else {
+        panic!("not found");
+    };
+    assert_eq!(again.id, fetch.id);
+    assert_eq!(definitions::list(&db, "dev").await.unwrap().len(), 1);
+
+    // One that takes a credential is added in Settings first; one nobody offers can't be; a name is the owner's once.
+    assert!(matches!(
+        adopt("search", "fake/search").await,
+        Added::Invalid(_)
+    ));
+    assert!(matches!(
+        adopt("gone", "fake/gone").await,
+        Added::NotOffered
+    ));
+    fake.set(
+        "fetch2",
+        Some("http://fetch2.tools.svc:8080/mcp"),
+        true,
+        &[],
+    );
+    assert!(matches!(adopt("fetch", "fake/fetch2").await, Added::Taken));
+}

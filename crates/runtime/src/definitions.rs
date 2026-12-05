@@ -205,6 +205,45 @@ pub async fn add_offered(
     })
 }
 
+/// The owner's definition following an offered server, for granting it straight from the offer (ADR 2, 2026-12-05):
+/// the one they have, or else one added under `name`, described by its object, for a server that needs no
+/// credential. The owner can change its description in Settings.
+pub async fn adopt(
+    db: &PgPool,
+    sources: &Sources,
+    owner: &str,
+    name: &str,
+    reference: &str,
+) -> sqlx::Result<Added> {
+    if let Some(definition) = list(db, owner)
+        .await?
+        .into_iter()
+        .find(|d| d.source.as_ref().is_some_and(|s| s.reference == reference))
+    {
+        return Ok(Added::Done(definition));
+    }
+    let Some(offered) = sources.find(reference).await else {
+        return Ok(Added::NotOffered);
+    };
+    if !offered.headers.is_empty() {
+        return Ok(Added::Invalid(format!(
+            "{} takes {}: add it in Settings with a token credential for it first",
+            offered.name,
+            offered.headers.join(", ")
+        )));
+    }
+    let add = AddOfferedServer {
+        description: format!(
+            "The {} MCP server ({} {})",
+            offered.name, offered.kind, offered.object
+        ),
+        reference: offered.reference,
+        name: name.to_owned(),
+        credential_id: None,
+    };
+    add_offered(db, sources, owner, &add, None).await
+}
+
 /// What became of a change to a definition.
 #[derive(Debug)]
 pub enum Updated {

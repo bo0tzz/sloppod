@@ -441,7 +441,12 @@ function buildStartingGrants(wanted, id) {
   const has = (name) => grants.some((g) => g.capability === name);
   let repo = null;
   for (const want of wanted) {
-    const name = String(want.capability ?? '').trim();
+    let name = String(want.capability ?? '').trim();
+    if (want.params?.offered) {
+      const adopted = adoptOffered(name, want.params.offered);
+      if (adopted.error) return { error: adopted.error };
+      name = adopted.definition.name;
+    }
     if (want.credential && name !== 'repo') return { error: `only a repository grant names a credential, not ${name}` };
     if (name === 'repo') {
       const asked = String(want.params?.repo ?? '').trim();
@@ -2420,7 +2425,12 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 3 && parts[2] === 'grants' && method === 'POST') {
       const body = await readBody(req);
-      // A built-in, or one of the user's own by its name.
+      // A built-in, one of the user's own by its name, or a server a source offers, which becomes one.
+      if (body.params?.offered) {
+        const adopted = adoptOffered(body.capability, body.params.offered);
+        if (adopted.error) return json(res, adopted.status, { error: adopted.error });
+        body.capability = adopted.definition.name;
+      }
       const own = definitions.find((d) => d.name === body.capability);
       if (body.capability === 'work') {
         const graph = workGraphs.find((g) => g.id === body.params?.graph);
@@ -2781,6 +2791,32 @@ function shownDefinition(definition) {
   if (!definition.source) return definition;
   const server = offered.find((o) => o.reference === definition.source.reference);
   return { ...definition, mcp_url: server?.url || definition.mcp_url, available: server?.available ?? false };
+}
+
+/** The user's definition following an offered server, added under `name` when they have none: granting a server that
+ * needs no credential straight from the offer, as the runtime's `definitions::adopt`. */
+function adoptOffered(name, reference) {
+  const had = definitions.find((d) => d.source?.reference === reference);
+  if (had) return { definition: had };
+  const server = offered.find((o) => o.reference === reference);
+  if (!server) return { status: 404, error: `no source offers ${reference}` };
+  if (server.headers.length > 0) {
+    return { status: 400, error: `${server.name} takes ${server.headers.join(', ')}: add it in Settings with a token credential for it first` };
+  }
+  const description = `The ${server.name} MCP server (${server.kind} ${server.object})`;
+  const problem = definitionProblem({ name, description, mcp_url: 'https://offered.invalid/' });
+  if (problem) return { status: 400, error: problem };
+  if (definitions.some((d) => d.name === name)) return { status: 409, error: `you have a capability called ${name} already` };
+  const definition = {
+    id: randomUUID(),
+    name,
+    description,
+    mcp_url: server.url,
+    created_at: now(),
+    source: { reference: server.reference, kind: server.kind, object: server.object },
+  };
+  definitions.push(definition);
+  return { definition };
 }
 
 function handleCapabilities(req, res, parts) {
