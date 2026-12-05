@@ -24,7 +24,7 @@
       <div class="flex flex-col gap-1" data-testid="work-frontier-graph" data-graph={graph.name}>
         <a class="text-sm font-semibold hover:underline" href="/work/{graph.id}">{graph.name}</a>
         {#each ready.slice(0, SHOWN) as item (item.id)}
-          <a class="truncate text-sm hover:underline" href="/work/{graph.id}">{item.title}</a>
+          <a class="truncate text-sm hover:underline" href="/work/{graph.id}?item={encodeURIComponent(item.id)}">{item.title}</a>
         {:else}
           <Text size="small" color="muted">Nothing is ready.</Text>
         {/each}

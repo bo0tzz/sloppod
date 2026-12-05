@@ -1,13 +1,25 @@
 <script lang="ts">
   import { Alert, Button, Checkbox, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
 
-  /** A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to aim a run at. */
-  let { graphId, items = [] }: { graphId: string; items?: WorkItem[] } = $props();
+  /**
+   * A graph's autopilot (ADR 32): its settings, a run to start or stop, and the runs before. `items` are the graph's, to
+   * aim a run at. `onRun` hears the run going (or none) whenever it's looked at, for the page to show elsewhere.
+   */
+  let {
+    graphId,
+    items = [],
+    onRun,
+  }: { graphId: string; items?: WorkItem[]; onRun?: (run: AutopilotRun | null) => void } = $props();
+
+  $effect(() => {
+    const run = autopilot?.run ?? null;
+    untrack(() => onRun?.(run));
+  });
 
   let autopilot = $state<Autopilot | null>(null);
   let accounts = $state<Credential[]>([]);
@@ -267,60 +279,66 @@
         </div>
       </div>
     {:else}
-      <form class="flex flex-wrap items-end gap-2" onsubmit={start} data-testid="autopilot-start">
-        <div class="min-w-56">
-          <Field label="Aim at" description="An item to work towards: the run starts only what it needs, until it's done.">
-            <Select
-              options={[{ value: '', label: 'Nothing: every ready item' }, ...aimable.map((i) => ({ value: i.id, label: i.title }))]}
-              value={aim}
-              onChange={(value) => (aim = String(value))}
-            />
-          </Field>
-        </div>
-        {#if aim}
-          <!-- An aimed run has no time of its own. -->
-        {:else if windows}
-          <div class="min-w-72">
-            <Field label="Until" description="The end of a five-hour window: a run fills the account's windows until then.">
+      <form class="flex flex-col gap-3 rounded-lg border border-light-200 p-3" onsubmit={start} data-testid="autopilot-start">
+        <Heading tag="h3" size="tiny">Start a run</Heading>
+        <div class="grid items-start gap-3 sm:grid-cols-2">
+          <div>
+            <Field label="Aim at" description="An item to work towards: the run starts only what it needs, until it's done.">
               <Select
-                options={windows.boundaries.map((at, index) => ({
-                  value: String(index + 1),
-                  label: boundaryLabel(at, index, windows.weekly_reset),
-                }))}
-                value={String(windowsPicked ?? 1)}
-                onChange={(value) => (windowsPicked = Number(value))}              />
+                options={[{ value: '', label: 'Nothing: every ready item' }, ...aimable.map((i) => ({ value: i.id, label: i.title }))]}
+                value={aim}
+                onChange={(value) => (aim = String(value))}
+              />
             </Field>
           </div>
-        {:else}
-          <div class="w-56">
-            <Field label="Until">
-              <Input type="datetime-local" bind:value={endsAt} data-testid="autopilot-ends-at" />
-            </Field>
-          </div>
-        {/if}
-        <Button
-          type="submit"
-          shape="round"
-          disabled={busy ||
-            !autopilot.settings.account ||
-            (aim
-              ? needs === null || (!!windows && !windows.metrics_query)
-              : windows
-                ? !windows.metrics_query || windows.boundaries.length === 0
-                : !endsAt)}
-        >
-          Start a run
-        </Button>
-        {#if !autopilot.settings.account}
-          <Text size="small" color="muted">Choose the account it runs on first.</Text>
-        {:else if windows && !windows.metrics_query}
-          <Text size="small" color="muted" data-testid="autopilot-no-metrics">
-            A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
-            (telemetry.metricsQuery).
-          </Text>
-        {/if}
+          {#if aim}
+            <!-- An aimed run has no time of its own. -->
+          {:else if windows}
+            <div>
+              <Field label="Until" description="The end of a five-hour window: a run fills the account's windows until then.">
+                <Select
+                  options={windows.boundaries.map((at, index) => ({
+                    value: String(index + 1),
+                    label: boundaryLabel(at, index, windows.weekly_reset),
+                  }))}
+                  value={String(windowsPicked ?? 1)}
+                  onChange={(value) => (windowsPicked = Number(value))}
+                  />
+              </Field>
+            </div>
+          {:else}
+            <div>
+              <Field label="Until">
+                <Input type="datetime-local" bind:value={endsAt} data-testid="autopilot-ends-at" />
+              </Field>
+            </div>
+          {/if}
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <Button
+            type="submit"
+            shape="round"
+            disabled={busy ||
+              !autopilot.settings.account ||
+              (aim
+                ? needs === null || (!!windows && !windows.metrics_query)
+                : windows
+                  ? !windows.metrics_query || windows.boundaries.length === 0
+                  : !endsAt)}
+          >
+            Start a run
+          </Button>
+          {#if !autopilot.settings.account}
+            <Text size="small" color="muted">Choose the account it runs on first.</Text>
+          {:else if windows && !windows.metrics_query}
+            <Text size="small" color="muted" data-testid="autopilot-no-metrics">
+              A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
+              (telemetry.metricsQuery).
+            </Text>
+          {/if}
+        </div>
         {#if aim && needs}
-          <div class="basis-full" data-testid="autopilot-needs">
+          <div data-testid="autopilot-needs">
             <Text size="small" color="muted">
               It works through {needs.length === 1 ? 'this item' : `these ${needs.length} items`}, as each is ready, until
               {itemTitle(aim)} is done.
@@ -341,38 +359,41 @@
       </form>
     {/if}
 
-    <form class="flex flex-wrap items-end gap-3" onsubmit={save} data-testid="autopilot-settings">
-      <div class="min-w-48 grow">
-        <Field label="Account">
-          <Select
-            options={[{ value: '', label: 'None chosen' }, ...accounts.map((a) => ({ value: a.id, label: a.name }))]}
-            value={account}
-            onChange={(value) => (account = String(value))}
-          />
-        </Field>
+    <form class="flex flex-col gap-3 rounded-lg border border-light-200 p-3" onsubmit={save} data-testid="autopilot-settings">
+      <Heading tag="h3" size="tiny">Settings</Heading>
+      <div class="grid items-start gap-3 sm:grid-cols-2">
+        <div>
+          <Field label="Account">
+            <Select
+              options={[{ value: '', label: 'None chosen' }, ...accounts.map((a) => ({ value: a.id, label: a.name }))]}
+              value={account}
+              onChange={(value) => (account = String(value))}
+            />
+          </Field>
+        </div>
+        <div>
+          <Field label="Sessions at once"><Input bind:value={slots} inputmode="numeric" data-testid="autopilot-slots" /></Field>
+        </div>
+        <div>
+          <ModelField label="Model" bind:value={model} {models} unset="Agent default" />
+        </div>
+        <div>
+          <Field label="Also grant" description="Capabilities each session starts with beyond its item's, by name.">
+            <Input bind:value={extra} placeholder="packages" />
+            {#if structured.length > 0}
+              <Text size="small" color="muted" data-testid="autopilot-structured-grants">
+                And, as set through the API: {structured.map((g) => [g.capability, g.params?.repo ?? g.params?.graph].filter(Boolean).join(' ')).join(', ')}
+              </Text>
+            {/if}
+          </Field>
+        </div>
+        <div>
+          <Field label="Leave out" description="Paths a pull request may touch only with your approval.">
+            <Input bind:value={excluded} placeholder="docs/adr/" data-testid="autopilot-excluded" />
+          </Field>
+        </div>
       </div>
-      <div class="w-24">
-        <Field label="Sessions at once"><Input bind:value={slots} inputmode="numeric" data-testid="autopilot-slots" /></Field>
-      </div>
-      <div class="min-w-48 grow">
-        <ModelField label="Model" bind:value={model} {models} unset="Agent default" />
-      </div>
-      <div class="min-w-48 grow">
-        <Field label="Also grant" description="Capabilities each session starts with beyond its item's, by name.">
-          <Input bind:value={extra} placeholder="packages" />
-          {#if structured.length > 0}
-            <Text size="small" color="muted" data-testid="autopilot-structured-grants">
-              And, as set through the API: {structured.map((g) => [g.capability, g.params?.repo ?? g.params?.graph].filter(Boolean).join(' ')).join(', ')}
-            </Text>
-          {/if}
-        </Field>
-      </div>
-      <div class="min-w-48 grow">
-        <Field label="Leave out" description="Paths a pull request may touch only with your approval.">
-          <Input bind:value={excluded} placeholder="docs/adr/" data-testid="autopilot-excluded" />
-        </Field>
-      </div>
-      <Button type="submit" shape="round" disabled={busy}>Save</Button>
+      <div><Button type="submit" shape="round" size="small" disabled={busy}>Save settings</Button></div>
     </form>
 
     {#if autopilot.runs.length > 0}
