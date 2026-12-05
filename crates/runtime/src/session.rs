@@ -3666,13 +3666,24 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
+        self.wake_if(id, |_| true, place).await
+    }
+
+    /// Wakes a parked session like [`Hub::wake`], if `may` says so of it as it is under its transition lock; one it
+    /// doesn't is left parked, as it was.
+    pub async fn wake_if<P, F, Fut>(&self, id: Uuid, may: P, place: F) -> anyhow::Result<()>
+    where
+        P: FnOnce(&crate::db::SessionRow) -> bool,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
         let parked = self
             .store
             .get_session(id)
             .await?
-            .is_some_and(|row| row.phase() == Phase::Parked);
+            .is_some_and(|row| row.phase() == Phase::Parked && may(&row));
         if !parked {
             return Ok(());
         }

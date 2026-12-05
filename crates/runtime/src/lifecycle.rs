@@ -902,14 +902,18 @@ async fn wake_as(
         tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
         return Ok(());
     }
-    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then.
-    if news && (session.archived_at.is_some() || session.archive_started_at.is_some()) {
-        tracing::info!(session = %session.id, why, "not waking an archived session for news");
-        return Ok(());
-    }
+    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. Decided on
+    // the row under the transition lock, so an archive that begins after `session` was read holds it back too.
+    let may = |current: &db::SessionRow| {
+        let archived = current.archived_at.is_some() || current.archive_started_at.is_some();
+        if news && archived {
+            tracing::info!(session = %current.id, why, "not waking an archived session for news");
+        }
+        !(news && archived)
+    };
     state
         .hub
-        .wake(session.id, || async {
+        .wake_if(session.id, may, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
             // Under the session's transition lock, which deleting parks it under too.
             let current = db::get_session(&state.db, session.id)
@@ -2035,7 +2039,7 @@ mod tests {
     async fn a_session_pinned_after_it_was_listed_is_not_archived(db: sqlx::PgPool) {
         let placement = Archiving::default();
         let id = parked_session(&db).await;
-        crate::db::set_checkouts(&db, id, &[], true, chrono::Utc::now())
+        crate::db::set_checkouts(&db, id, &[], true, true, chrono::Utc::now())
             .await
             .unwrap();
         let quiet_since = Some(chrono::Utc::now() + chrono::Duration::minutes(1));

@@ -871,6 +871,8 @@ pub async fn unfinal_checkouts(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
         .execute(db)
         .await
         .map(|_| ())
+}
+
 /// Whether a checkout report, a jsonb list of [`Checkout`]s, has work not pushed in it.
 const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(checkouts) c \
      where (c->>'uncommitted')::boolean or (c->>'unpushed')::int > 0)";
@@ -884,7 +886,7 @@ fn archive_due() -> String {
     format!(
         "phase = 'parked' and archived_at is null and deleted_at is null and purged_at is null \
          and (archive_started_at is not null or archive_requested_at is not null \
-           or (not pinned and active_at <= $1 and checkouts is not null and checkouts_complete \
+           or (not pinned and active_at <= $1 and checkouts is not null and checkouts_complete and checkouts_final \
                and not {HAS_UNPUSHED_WORK}))"
     )
 }
@@ -940,7 +942,7 @@ pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "update sessions set archived_at = now(), archive_requested_at = null, archive_started_at = null, \
          released_at = coalesce(released_at, now()), disk_used = null, disk_size = null, disk_seen_at = null, \
-         checkouts = null, checkouts_complete = false, checkouts_seen_at = null, updated_at = now() where id = $1",
+         checkouts = null, checkouts_complete = false, checkouts_final = false, checkouts_seen_at = null, updated_at = now() where id = $1",
     )
     .bind(id)
     .execute(db)

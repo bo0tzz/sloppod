@@ -4210,28 +4210,42 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
     let s = session(&db, "dev").await;
     db::set_phase(&db, s, Phase::Parked).await.unwrap();
     assert!(due(db.clone(), later).await.is_empty(), "never reported");
-    db::set_checkouts(&db, s, &[checkout(true, 0)], true, Utc::now())
+    db::set_checkouts(&db, s, &[checkout(true, 0)], true, true, Utc::now())
         .await
         .unwrap();
     assert!(
         due(db.clone(), later).await.is_empty(),
         "changes not committed"
     );
-    db::set_checkouts(&db, s, &[checkout(false, 1)], true, Utc::now())
+    db::set_checkouts(&db, s, &[checkout(false, 1)], true, true, Utc::now())
         .await
         .unwrap();
     assert!(
         due(db.clone(), later).await.is_empty(),
         "a commit on no remote"
     );
-    db::set_checkouts(&db, s, &[checkout(false, 0)], false, Utc::now())
+    db::set_checkouts(&db, s, &[checkout(false, 0)], false, true, Utc::now())
         .await
         .unwrap();
     assert!(
         due(db.clone(), later).await.is_empty(),
         "a checkout that could not be read"
     );
-    db::set_checkouts(&db, s, &[checkout(false, 0)], true, Utc::now())
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(due(db.clone(), later).await, [s]);
+    // Placed again, it may have changed its workspace after its last report: one that stopped without a final report
+    // (its pod killed, say) isn't archived on the strength of a clean one from before.
+    db::unfinal_checkouts(&db, s).await.unwrap();
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "no report from as its pod stopped"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, true, Utc::now())
         .await
         .unwrap();
     assert_eq!(due(db.clone(), later).await, [s]);
@@ -4246,7 +4260,7 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
     db::set_pinned(&db, s, true).await.unwrap();
     assert!(due(db.clone(), later).await.is_empty(), "pinned");
     // The owner's asking archives it all the same, even with archiving turned off.
-    db::set_checkouts(&db, s, &[checkout(true, 3)], true, Utc::now())
+    db::set_checkouts(&db, s, &[checkout(true, 3)], true, true, Utc::now())
         .await
         .unwrap();
     db::request_archive(&db, s).await.unwrap();
@@ -4271,7 +4285,7 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
     // Only parked ones.
     let idle = session(&db, "dev").await;
     db::set_phase(&db, idle, Phase::Idle).await.unwrap();
-    db::set_checkouts(&db, idle, &[], true, Utc::now())
+    db::set_checkouts(&db, idle, &[], true, true, Utc::now())
         .await
         .unwrap();
     db::request_archive(&db, idle).await.unwrap();
