@@ -44,20 +44,21 @@ pub struct Image {
 pub struct Guarded {
     http: reqwest::Client,
     allowed: fn(IpAddr) -> bool,
+    /// For the whole fetch: every redirect and the body.
+    deadline: Duration,
 }
 
 impl Default for Guarded {
     /// Public addresses only.
     fn default() -> Self {
-        Self::new(is_public)
+        Self::new(is_public, TIMEOUT)
     }
 }
 
 impl Guarded {
-    fn new(allowed: fn(IpAddr) -> bool) -> Self {
+    fn new(allowed: fn(IpAddr) -> bool, deadline: Duration) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(TIMEOUT)
             // Each redirect is followed by hand, so its target is checked first.
             .redirect(reqwest::redirect::Policy::none())
             // Through a proxy, the address checked wouldn't be the one the request goes to.
@@ -68,7 +69,11 @@ impl Guarded {
             })
             .build()
             .expect("building the guarded client");
-        Self { http, allowed }
+        Self {
+            http,
+            allowed,
+            deadline,
+        }
     }
 
     /// Why `url` can't be fetched, if it can't, before any request: its scheme, credentials in it, or the address it
@@ -95,6 +100,12 @@ impl Guarded {
     /// The image at `url`, following a few redirects; anything but an `image/*` answer within the size limit is
     /// an error.
     pub async fn image(&self, url: &str) -> Result<Image, FetchError> {
+        tokio::time::timeout(self.deadline, self.follow(url))
+            .await
+            .map_err(|_| FetchError::Failed("the server took too long".into()))?
+    }
+
+    async fn follow(&self, url: &str) -> Result<Image, FetchError> {
         let mut url = reqwest::Url::parse(url)
             .map_err(|_| FetchError::Refused("that isn't a link".into()))?;
         for _ in 0..=REDIRECTS {
@@ -187,7 +198,8 @@ mod tests {
     use axum::routing::get;
 
     /// A server on loopback: `/image` is a PNG, `/page` HTML, `/big` an image over the limit, `/to?url=` redirects
-    /// there, and `/loop` redirects to itself. It counts what reaches it.
+    /// there, `/loop` redirects to itself, and `/slow` and `/slower` take 300 ms to redirect to `/image` and to `/slow`.
+    /// It counts what reaches it.
     async fn server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = hits.clone();
@@ -218,6 +230,20 @@ mod tests {
                 ),
             )
             .route("/loop", get(|| async { Redirect::to("/loop") }))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Redirect::to("/image")
+                }),
+            )
+            .route(
+                "/slower",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Redirect::to("/slow")
+                }),
+            )
             .layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -232,7 +258,10 @@ mod tests {
 
     /// Public addresses and the test server's.
     fn with_test_server() -> Guarded {
-        Guarded::new(|ip| ip == IpAddr::from([127, 0, 0, 1]) || is_public(ip))
+        Guarded::new(
+            |ip| ip == IpAddr::from([127, 0, 0, 1]) || is_public(ip),
+            TIMEOUT,
+        )
     }
 
     fn refused(result: Result<Image, FetchError>) -> bool {
@@ -263,6 +292,21 @@ mod tests {
             Err(FetchError::Failed(_))
         ));
         assert!(refused(guarded.image(&format!("{base}/loop")).await));
+    }
+
+    #[tokio::test]
+    async fn the_deadline_is_for_the_whole_fetch() {
+        let (base, _) = server().await;
+        let guarded = Guarded::new(
+            |ip| ip == IpAddr::from([127, 0, 0, 1]),
+            Duration::from_millis(500),
+        );
+        assert!(guarded.image(&format!("{base}/slow")).await.is_ok());
+        // Each redirect within it, but not both.
+        assert_eq!(
+            guarded.image(&format!("{base}/slower")).await.err(),
+            Some(FetchError::Failed("the server took too long".into()))
+        );
     }
 
     #[tokio::test]
