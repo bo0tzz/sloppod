@@ -1107,7 +1107,17 @@
 {/if}
 
 {#if showGrants && session}
-  <GrantsModal {session} onChange={(updated) => view.setSession(updated)} onClose={() => (showGrants = false)} />
+  <GrantsModal
+    {session}
+    onChange={(updated) => view.setSession(updated)}
+    onAddRepo={session.phase !== 'stopped'
+      ? () => {
+          showGrants = false;
+          showAddRepo = true;
+        }
+      : undefined}
+    onClose={() => (showGrants = false)}
+  />
 {/if}
 
 {#if showAddRepo && session}

@@ -76,39 +76,41 @@
   {:else if !settings}
     <div class="flex py-4"><LoadingSpinner /></div>
   {:else}
-    <form class="flex flex-wrap items-end gap-3" onsubmit={save}>
-      <div class="min-w-48 grow">
-        <ModelField label="Model" bind:value={model} models={settings.models} unset="Agent default" />
+    <form class="flex flex-col gap-3" onsubmit={save}>
+      <div class="grid items-start gap-3 sm:grid-cols-2">
+        <div>
+          <ModelField label="Model" bind:value={model} models={settings.models} unset="Agent default" />
+        </div>
+        <div>
+          <ModelField
+            label="Sub-sessions"
+            description="What sessions an agent starts run on, unless it names a model."
+            bind:value={subSessionModel}
+            models={settings.models}
+            unset="A cheaper model (Sonnet)"
+            choices={[{ value: 'parent', label: 'The same as their parent' }]}
+            testid="sub-session-model"
+          />
+        </div>
+        <div>
+          <Field
+            label="Budget per session"
+            description="The most a session on a LiteLLM operator model may spend, in dollars; LiteLLM refuses it after that. Empty for no limit."
+            invalid={budgetInvalid}
+          >
+            <Input bind:value={budget} inputmode="decimal" placeholder="No limit" autocomplete="off" data-testid="session-budget" />
+            {#if budgetInvalid}
+              <Text color="danger" size="small" data-testid="session-budget-error">A number of dollars, like 5 or 2.50, or empty for no limit.</Text>
+            {/if}
+          </Field>
+        </div>
+        <div>
+          <Field label="Review by Codex" description="Another model reviews proposals before you see them; needs a ChatGPT login.">
+            <Select options={reviewOptions} value={review} onChange={(value) => (review = value as ReviewPolicy)} />
+          </Field>
+        </div>
       </div>
-      <div class="min-w-48 grow">
-        <ModelField
-          label="Sub-sessions"
-          description="What sessions an agent starts run on, unless it names a model."
-          bind:value={subSessionModel}
-          models={settings.models}
-          unset="A cheaper model (Sonnet)"
-          choices={[{ value: 'parent', label: 'The same as their parent' }]}
-          testid="sub-session-model"
-        />
-      </div>
-      <div class="min-w-48 grow">
-        <Field
-          label="Budget per session"
-          description="The most a session on a LiteLLM operator model may spend, in dollars; LiteLLM refuses it after that. Empty for no limit."
-          invalid={budgetInvalid}
-        >
-          <Input bind:value={budget} inputmode="decimal" placeholder="No limit" autocomplete="off" data-testid="session-budget" />
-          {#if budgetInvalid}
-            <Text color="danger" size="small" data-testid="session-budget-error">A number of dollars, like 5 or 2.50, or empty for no limit.</Text>
-          {/if}
-        </Field>
-      </div>
-      <div class="min-w-48 grow">
-        <Field label="Review by Codex" description="Another model reviews proposals before you see them; needs a ChatGPT login.">
-          <Select options={reviewOptions} value={review} onChange={(value) => (review = value as ReviewPolicy)} />
-        </Field>
-      </div>
-      <Button type="submit" shape="round" loading={saving} disabled={!changed || budgetInvalid}>Save</Button>
+      <div><Button type="submit" shape="round" loading={saving} disabled={!changed || budgetInvalid}>Save</Button></div>
     </form>
   {/if}
 </section>
