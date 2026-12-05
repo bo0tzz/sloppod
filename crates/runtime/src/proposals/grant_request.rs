@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    Error, Manifest, ProposalKind, Result, SessionContext, ToolSpec, capability,
+    Error, Grant, Manifest, ProposalKind, Result, SessionContext, ToolSpec, capability,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -215,16 +215,26 @@ impl ProposalKind for GrantRequest {
     async fn execute(
         &self,
         session: &SessionContext,
-        _proposal: Uuid,
+        proposal: Uuid,
         payload: &Value,
     ) -> Result<Value> {
+        // Carried out again after a restart before its outcome was recorded: the grant it made says so.
+        let marker = proposal.to_string();
+        if let Some(made) = session
+            .grants
+            .iter()
+            .find(|g| g.param(PROPOSAL) == Some(marker.as_str()))
+        {
+            return Ok(granted(made, expires_at(payload)));
+        }
         let capability = payload["capability"].as_str().unwrap_or_default();
         let expires_at = expires_at(payload);
         if expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(Error::new("it was to run out before it was approved"));
         }
         // Checked again: the session may have been granted it meanwhile, or the definition removed.
-        let giving = self.giving(session, capability, &payload["params"]).await?;
+        let mut giving = self.giving(session, capability, &payload["params"]).await?;
+        giving.grant.params[PROPOSAL] = json!(marker);
         let id: Uuid = session.session_id.parse().map_err(err)?;
         if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
@@ -235,13 +245,21 @@ impl ProposalKind for GrantRequest {
                 .await
                 .map_err(err)?;
         }
-        let until = match expires_at {
-            Some(at) => format!(" It runs out at {}.", at.to_rfc3339()),
-            None => String::new(),
-        };
-        Ok(json!({
-            "message": format!("This session now has {}{until}", grants::granted(&giving.grant)),
-            "grants_changed": true,
-        }))
+        Ok(granted(&giving.grant, expires_at))
     }
+}
+
+/// The param a grant made by a request names it by, so carrying the request out again finds it made.
+const PROPOSAL: &str = "proposal";
+
+/// A carried-out request's result: what the session now has, for its agent, and that its grants changed.
+fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
+    let until = match expires_at {
+        Some(at) => format!(" It runs out at {}.", at.to_rfc3339()),
+        None => String::new(),
+    };
+    json!({
+        "message": format!("This session now has {}{until}", grants::granted(grant)),
+        "grants_changed": true,
+    })
 }

@@ -4199,8 +4199,9 @@ async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: 
         kind.edit(&payload, &json!({"expires_at": "2000-01-01T00:00:00Z"}))
             .is_err()
     );
+    let request = Uuid::now_v7();
     let done = kind
-        .execute(&context().await, Uuid::now_v7(), &payload)
+        .execute(&context().await, request, &payload)
         .await
         .unwrap();
     assert_eq!(done["grants_changed"], true);
@@ -4218,6 +4219,20 @@ async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: 
         .find(|g| g.capability == "packages")
         .expect("granted");
     assert!(packages.expires_at.is_some());
+    // Carried out again after a restart before its outcome was recorded, it finds the grant it made, and makes no
+    // other.
+    let again = kind
+        .execute(&context().await, request, &payload)
+        .await
+        .unwrap();
+    assert_eq!(again, done);
+    let held: Vec<_> = context()
+        .await
+        .grants
+        .into_iter()
+        .filter(|g| g.capability == "packages")
+        .collect();
+    assert_eq!(held.len(), 1);
 
     // Held already, it's refused when asked for, and when a second request is approved.
     let held = refused(
