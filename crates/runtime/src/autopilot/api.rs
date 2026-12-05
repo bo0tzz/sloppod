@@ -32,6 +32,9 @@ async fn with_sessions(state: &AppState, run: &Run) -> ApiResult<serde_json::Val
     let sessions = super::run_sessions(&state.db, run.id).await?;
     let mut value = json!(run);
     value["sessions"] = json!(sessions);
+    if run.stopped_at.is_none() {
+        value["pace"] = json!(super::pace::last(run.id));
+    }
     Ok(value)
 }
 
@@ -54,8 +57,13 @@ async fn get_autopilot(
             past.push(value);
         }
     }
+    let windows = match settings.account {
+        Some(account) => super::pace::windows(&state, &user, account).await?,
+        None => None,
+    };
     Ok(Json(json!({
         "settings": settings,
+        "windows": windows,
         "run": current,
         "runs": past,
     })))

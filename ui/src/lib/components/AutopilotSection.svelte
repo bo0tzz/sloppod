@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
   import { onMount } from 'svelte';
-  import { api, type Autopilot, type AutopilotRun, type Credential, type Settings, type StartingGrant } from '#lib/api.ts';
+  import { api, type Autopilot, type AutopilotPace, type AutopilotRun, type Credential, type Settings, type StartingGrant } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
@@ -69,7 +69,7 @@
     if (!autopilot || busy) return;
     try {
       const now = await api.getAutopilot(graphId);
-      if (autopilot) autopilot = { ...autopilot, run: now.run, runs: now.runs };
+      if (autopilot) autopilot = { ...autopilot, windows: now.windows, run: now.run, runs: now.runs };
     } catch {
       // The next refresh tries again.
     }
@@ -91,6 +91,32 @@
   $effect(() => {
     if (!endsAt) endsAt = morning();
   });
+
+  /** On an account with windows, the end is one of their boundaries: by default the last before tomorrow morning. */
+  // Kept by how many windows, since the boundaries move on with the clock while no window is running.
+  let windowsPicked = $state<number | null>(null);
+  $effect(() => {
+    const bounds = autopilot?.windows?.boundaries ?? [];
+    if (bounds.length === 0 || (windowsPicked !== null && windowsPicked <= bounds.length)) return;
+    const by = new Date(morning()).getTime();
+    windowsPicked = Math.max(1, bounds.findLastIndex((b) => Date.parse(b) <= by) + 1);
+  });
+
+  /** A boundary as offered: when, how many windows, and whether it spends the next week's. */
+  function boundaryLabel(at: string, index: number, weeklyReset: string | null): string {
+    const windows = index + 1 === 1 ? '1 window' : `${index + 1} windows`;
+    const after = weeklyReset && Date.parse(at) > Date.parse(weeklyReset) ? `, past the weekly reset at ${clockTime(weeklyReset)}` : '';
+    return `${clockTime(at)} (${windows}${after})`;
+  }
+
+  /** How a run going paces itself, in a line. */
+  function paceLine(pace: AutopilotPace): string {
+    const rate = pace.rate === null ? 'no rate measured yet' : `${(pace.rate * 100).toFixed(1)}% of the window an hour per session`;
+    const room = pace.target === null ? '' : `, room for ${pace.target}`;
+    const last = pace.last_window ? ', in its last window' : '';
+    const waiting = pace.waiting ? `. Starting nothing now: ${pace.waiting}.` : '.';
+    return `Pacing: ${rate}${room}${last}${waiting}`;
+  }
 
   async function act(what: string, change: () => Promise<unknown>) {
     busy = true;
@@ -119,7 +145,7 @@
 
   function start(event: SubmitEvent) {
     event.preventDefault();
-    void act("Couldn't start the run", () => api.startAutopilotRun(graphId, new Date(endsAt).toISOString()));
+    void act("Couldn't start the run", () => api.startAutopilotRun(graphId, autopilot?.windows ? autopilot.windows.boundaries[(windowsPicked ?? 1) - 1] : new Date(endsAt).toISOString()));
   }
 
   const stop = (run: AutopilotRun, sessions: 'finish' | 'park') =>
@@ -166,11 +192,15 @@
     <Alert color="danger" size="small">{error}</Alert>
   {:else if autopilot}
     {@const run = autopilot.run}
+    {@const windows = autopilot.windows}
     {#if run}
       <div class="flex flex-col gap-2 rounded-lg border p-3" data-testid="autopilot-run">
         <Text size="small">
           Running on {accountName(run.account)} since {clockTime(run.started_at)}, until {clockTime(run.ends_at)}.
         </Text>
+        {#if run.pace}
+          <Text size="small" color="muted" data-testid="autopilot-pace">{paceLine(run.pace)}</Text>
+        {/if}
         {@render sessions(run)}
         <div class="flex flex-wrap gap-2">
           <Button size="small" shape="round" color="secondary" disabled={busy} onclick={() => stop(run, 'finish')}>
@@ -181,14 +211,39 @@
       </div>
     {:else}
       <form class="flex flex-wrap items-end gap-2" onsubmit={start} data-testid="autopilot-start">
-        <div class="w-56">
-          <Field label="Until">
-            <Input type="datetime-local" bind:value={endsAt} data-testid="autopilot-ends-at" />
-          </Field>
-        </div>
-        <Button type="submit" shape="round" disabled={busy || !autopilot.settings.account || !endsAt}>Start a run</Button>
+        {#if windows}
+          <div class="min-w-72">
+            <Field label="Until" description="The end of a five-hour window: a run fills the account's windows until then.">
+              <Select
+                options={windows.boundaries.map((at, index) => ({
+                  value: String(index + 1),
+                  label: boundaryLabel(at, index, windows.weekly_reset),
+                }))}
+                value={String(windowsPicked ?? 1)}
+                onChange={(value) => (windowsPicked = Number(value))}              />
+            </Field>
+          </div>
+        {:else}
+          <div class="w-56">
+            <Field label="Until">
+              <Input type="datetime-local" bind:value={endsAt} data-testid="autopilot-ends-at" />
+            </Field>
+          </div>
+        {/if}
+        <Button
+          type="submit"
+          shape="round"
+          disabled={busy || !autopilot.settings.account || (windows ? !windows.metrics_query || windows.boundaries.length === 0 : !endsAt)}
+        >
+          Start a run
+        </Button>
         {#if !autopilot.settings.account}
           <Text size="small" color="muted">Choose the account it runs on first.</Text>
+        {:else if windows && !windows.metrics_query}
+          <Text size="small" color="muted" data-testid="autopilot-no-metrics">
+            A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
+            (telemetry.metricsQuery).
+          </Text>
         {/if}
       </form>
     {/if}

@@ -4,9 +4,11 @@
 //! a standing approval of its pull requests and stacks with auto-merge. An idle session is parked, giving up its slot
 //! but keeping its item; at the run's end its sessions are parked and held, woken only by the owner or the next run.
 //!
-//! This is step 1: a fixed number of slots and a hard end, without pacing by the account's windows or wrapping up.
+//! On an account with usage limits, a run starts sessions only as fast as its five-hour windows have room for, measured
+//! from the quota gauges ([`pace`]); on an endpoint it fills its slots.
 
 pub mod api;
+pub mod pace;
 #[cfg(test)]
 mod tests;
 
@@ -309,10 +311,23 @@ pub async fn start(
             "choose the account autopilot runs on first".into(),
         ));
     };
-    checked_account(state, owner, account, settings.model.as_deref())
+    let (row, _) = checked_account(state, owner, account, settings.model.as_deref())
         .await?
         .map_err(StartError::Invalid)?;
+    let metered = pace::metered(&row.kind);
+    if metered && pace::query_url(state).is_none() {
+        return Err(StartError::Invalid(format!(
+            "{} has usage windows, and autopilot paces a run by them through a metrics query API: the deployment has \
+             none (telemetry.metricsQuery)",
+            row.name
+        )));
+    }
     let now = Utc::now();
+    let ends_at = if metered {
+        pace::snapped_end(&state.db, account, ends_at).await?
+    } else {
+        ends_at
+    };
     if ends_at <= now + chrono::Duration::minutes(1) {
         return Err(StartError::Invalid(
             "the end has to be in the future".into(),
@@ -381,6 +396,7 @@ async fn stop_locked(
         return Ok(false);
     }
     tracing::info!(run = %run.id, graph = %run.graph_id, reason, release, "an autopilot run stopped");
+    pace::forget(run.id);
     if release {
         sqlx::query("update sessions set autopilot_run = null where autopilot_run = $1")
             .bind(run.id)
@@ -796,14 +812,50 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
     let Some(settings) = settings(&state.db, &run.owner, run.graph_id).await? else {
         return Ok(());
     };
+    let measure = match pace::measure(state, run).await? {
+        Ok(measure) => measure,
+        Err(why) => {
+            tracing::warn!(run = %run.id, why, "not starting sessions for an autopilot run");
+            pace::record(
+                run.id,
+                pace::Pace {
+                    at: Utc::now(),
+                    rate: None,
+                    target: None,
+                    last_window: false,
+                    waiting: Some(why),
+                },
+            );
+            return Ok(());
+        }
+    };
     loop {
         // Starting and waking take a while: the run may have reached its end meanwhile. Stopping it waits for the
         // pass, so it can't stop in between this and what follows.
         if !still_going(&state.db, run.id).await? {
             return Ok(());
         }
-        if slots_taken(&state.db, run.id).await? >= i64::from(settings.slots) {
+        let taken = slots_taken(&state.db, run.id).await?;
+        if taken >= i64::from(settings.slots) {
             return Ok(());
+        }
+        if let Some(measure) = &measure {
+            let last_added = pace::last_added(&state.db, run.id).await?;
+            let decided = pace::decide(
+                &pace::Measure {
+                    now: Utc::now(),
+                    ..measure.clone()
+                },
+                i64::from(settings.slots),
+                taken,
+                last_added,
+                run.ends_at,
+            );
+            let waiting = decided.waiting.is_some();
+            pace::record(run.id, decided);
+            if waiting {
+                return Ok(());
+            }
         }
         match pick(&state.db, run).await? {
             Pick::Wake {
@@ -966,6 +1018,9 @@ pub async fn run_controller(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     loop {
         every.tick().await;
+        if let Err(e) = pace::count_turns(&state.db, EVERY).await {
+            tracing::warn!(error = %e, "counting autopilot sessions' turn time");
+        }
         pass(&state).await;
     }
 }
