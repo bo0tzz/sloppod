@@ -1,0 +1,1028 @@
+{
+  "uid": "sloppod-work",
+  "title": "sloppod: Work",
+  "description": "What each work item and pull request cost, how its reviews and checks went, models compared on real work, and turns' traces.",
+  "tags": [
+    "sloppod"
+  ],
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "timezone": "",
+  "templating": {
+    "list": [
+      {
+        "type": "datasource",
+        "name": "metrics",
+        "label": "Metrics",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": "",
+        "options": []
+      },
+      {
+        "type": "datasource",
+        "name": "logs",
+        "label": "Logs",
+        "query": "victoriametrics-logs-datasource",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": "",
+        "options": []
+      },
+      {
+        "type": "datasource",
+        "name": "traces",
+        "label": "Traces",
+        "query": "jaeger",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": "",
+        "options": []
+      },
+      {
+        "type": "query",
+        "name": "owner",
+        "label": "Owner",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "definition": "query_result(count by (sloppod.session.owner) (last_over_time(claude_code.cost.usage[$__range])))",
+        "query": {
+          "query": "query_result(count by (sloppod.session.owner) (last_over_time(claude_code.cost.usage[$__range])))",
+          "refId": "owner"
+        },
+        "regex": "/sloppod\\.session\\.owner\"?=\"([^\"]+)\"/",
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "hide": 0,
+        "options": []
+      },
+      {
+        "type": "textbox",
+        "name": "item",
+        "label": "Work item",
+        "description": "A work item's id, to follow one item",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "options": []
+      },
+      {
+        "type": "textbox",
+        "name": "session",
+        "label": "Session",
+        "description": "A session's id, for its turns' traces",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "options": []
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "sloppod",
+      "type": "dashboards",
+      "tags": [
+        "sloppod"
+      ],
+      "asDropdown": false,
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "panels": [
+    {
+      "type": "row",
+      "title": "Work items",
+      "id": 1,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "table",
+      "title": "Spend by work item",
+      "description": "Every session and sub-session's spend, by the work items it was linked to when its agent started (separated by |). An item linked later in a session misses that session's spend before then.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.work_items) (increase(claude_code.cost.usage{sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.work_items) (increase(claude_code.token.usage{sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "B",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "count by (sloppod.work_items) (sum by (sloppod.work_items, sloppod.session.id) (increase(claude_code.token.usage{sloppod.work_items!=\"\", sloppod.session.owner=~\"$owner\"}[$__range])) > 0)",
+          "refId": "C",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value #A": "Cost",
+              "Value #B": "Tokens",
+              "Value #C": "Sessions",
+              "sloppod.work_items": "Work items"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Cost",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Tokens"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 2,
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      }
+    },
+    {
+      "type": "table",
+      "title": "Outcomes by work item",
+      "datasource": {
+        "type": "victoriametrics-logs-datasource",
+        "uid": "${logs}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "victoriametrics-logs-datasource",
+            "uid": "${logs}"
+          },
+          "expr": "_msg:in(\"sloppod.proposal.reviewed\", \"sloppod.pull_request.checks\", \"sloppod.pull_request.merged\") \"sloppod.session.owner\":~\"${owner:regex}\" \"sloppod.work_items\":!\"\" | stats by (sloppod.work_items) count() if (_msg:=\"sloppod.proposal.reviewed\") as review_rounds, count() if (_msg:=\"sloppod.proposal.reviewed\" \"sloppod.review.verdict\":=\"changes\") as changes_asked, count() if (_msg:=\"sloppod.pull_request.checks\" \"sloppod.checks.result\":=\"failed\") as checks_failed, count() if (_msg:=\"sloppod.pull_request.checks\" \"sloppod.checks.result\":=\"flaky\") as checks_flaky, count() if (_msg:=\"sloppod.pull_request.merged\") as merged",
+          "refId": "A",
+          "queryType": "stats"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns",
+            "valueLabel": "__name__"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "sloppod.work_items": "Work items",
+              "review_rounds": "Review rounds",
+              "changes_asked": "Changes asked",
+              "checks_failed": "Checks failed",
+              "checks_flaky": "Checks flaky",
+              "merged": "Merged"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "review_rounds",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 10,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Cost of $item",
+      "description": "Every session and sub-session that was linked to the item when its agent started. Set the item above.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum(increase(claude_code.cost.usage{sloppod.work_items=~\".*$item.*\"}[$__range]))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 2,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 11
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Tokens on $item",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum(increase(claude_code.token.usage{sloppod.work_items=~\".*$item.*\"}[$__range]))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 5,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 4,
+        "y": 11
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Sessions on $item",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "count(sum by (sloppod.session.id) (increase(claude_code.token.usage{sloppod.work_items=~\".*$item.*\"}[$__range])) > 0)",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "id": 6,
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 8,
+        "y": 11
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "$item by session",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.session.id, sloppod.session.kind) (increase(claude_code.cost.usage{sloppod.work_items=~\".*$item.*\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.session.kind}} {{sloppod.session.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 11
+      }
+    },
+    {
+      "type": "row",
+      "title": "Pull requests",
+      "id": 8,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 19
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "table",
+      "title": "Merged pull requests",
+      "description": "Each pull request merged, the session that proposed it, and how long it took from the proposal. Its cost is its work items' above.",
+      "datasource": {
+        "type": "victoriametrics-logs-datasource",
+        "uid": "${logs}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "victoriametrics-logs-datasource",
+            "uid": "${logs}"
+          },
+          "expr": "_msg:=\"sloppod.pull_request.merged\" \"sloppod.session.owner\":~\"${owner:regex}\" | stats by (sloppod.repo, sloppod.pull_request.number, sloppod.work_items, sloppod.session.id, sloppod.model) max(sloppod.event.seconds) as seconds",
+          "refId": "A",
+          "queryType": "stats"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns",
+            "valueLabel": "__name__"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "sloppod.repo": "Repository",
+              "sloppod.pull_request.number": "Number",
+              "sloppod.work_items": "Work items",
+              "sloppod.session.id": "Proposed by",
+              "sloppod.model": "Model",
+              "seconds": "From proposal"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "sloppod.pull_request.number",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 9,
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 20
+      }
+    },
+    {
+      "type": "row",
+      "title": "Models compared",
+      "id": 10,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "table",
+      "title": "By model and session kind",
+      "description": "Each session's spend and outcomes by the model it was started on: a merge counts for the session that proposed the pull request, a sub-session's report for the sub-session.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(claude_code.cost.usage{}[$__range]))",
+          "refId": "A",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "B",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(claude_code.cost.usage{}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "C",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.proposal.made\", sloppod.session.owner=~\"$owner\", sloppod.proposal.kind=\"github.pr.create\"}[$__range]))",
+          "refId": "D",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.proposal.made\", sloppod.session.owner=~\"$owner\", sloppod.proposal.reviewed=\"true\"}[$__range]))",
+          "refId": "E",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\", sloppod.review.round=\"1\", sloppod.review.verdict=\"pass\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.proposal.reviewed\", sloppod.session.owner=~\"$owner\", sloppod.review.round=\"1\"}[$__range]))",
+          "refId": "F",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.sub_session.reported\", sloppod.session.owner=~\"$owner\", sloppod.review.verdict=\"pass\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.sub_session.reported\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "G",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.turn_end.judged\", sloppod.session.owner=~\"$owner\", sloppod.judgement.nudged=\"true\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.turn_end.judged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "refId": "H",
+          "legendFormat": "__auto",
+          "range": false,
+          "instant": true,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value #A": "Cost",
+              "Value #B": "Merged",
+              "Value #C": "Cost per merge",
+              "Value #D": "Proposals merged",
+              "Value #E": "Review rounds per proposal",
+              "Value #F": "First round passed",
+              "Value #G": "Sub-session reviews passed",
+              "Value #H": "Nudges per judged turn",
+              "sloppod.model": "Model",
+              "sloppod.session.kind": "Kind"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Cost",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          },
+          "decimals": 2
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cost"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Cost per merge"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "currencyUSD"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Proposals merged"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "First round passed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Sub-session reviews passed"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Nudges per judged turn"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 11,
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 31
+      }
+    },
+    {
+      "type": "table",
+      "title": "Review findings by model",
+      "datasource": {
+        "type": "victoriametrics-logs-datasource",
+        "uid": "${logs}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "victoriametrics-logs-datasource",
+            "uid": "${logs}"
+          },
+          "expr": "_msg:=\"sloppod.proposal.reviewed\" \"sloppod.session.owner\":~\"${owner:regex}\" | stats by (sloppod.model, sloppod.session.kind) count() as rounds, sum(sloppod.review.findings.p0) as p0, sum(sloppod.review.findings.p1) as p1, sum(sloppod.review.findings.p2) as p2",
+          "refId": "A",
+          "queryType": "stats"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns",
+            "valueLabel": "__name__"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "sloppod.model": "Model",
+              "sloppod.session.kind": "Kind",
+              "rounds": "Rounds"
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "rounds",
+                "desc": true
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "id": 12,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 41
+      }
+    },
+    {
+      "type": "row",
+      "title": "Traces",
+      "id": 13,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 49
+      },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "table",
+      "title": "Turns of $session",
+      "datasource": {
+        "type": "jaeger",
+        "uid": "${traces}"
+      },
+      "description": "Each turn of the session is a trace: open one to follow the prompt, its proposals and their reviews, sub-sessions started, and the agent's and model's own spans. Set the session above.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "jaeger",
+            "uid": "${traces}"
+          },
+          "refId": "A",
+          "queryType": "search",
+          "service": "sloppod-runtime",
+          "operation": "sloppod.turn",
+          "tags": "sloppod.session.id=$session",
+          "limit": 50
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "id": 14,
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 50
+      }
+    }
+  ]
+}

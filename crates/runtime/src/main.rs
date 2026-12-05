@@ -30,6 +30,8 @@ mod mcp;
 mod memini;
 mod memory;
 mod metrics;
+#[cfg(test)]
+mod monitoring_tests;
 mod origin;
 mod paging;
 mod placement;

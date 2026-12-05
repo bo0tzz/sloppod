@@ -209,6 +209,39 @@ With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`
 
 An agent's own traces join through its requests. The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start. Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked. A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its [`otel` callback](https://docs.litellm.ai/docs/observability/opentelemetry_integration) land in the turn's trace. LiteLLM records prompts and responses on its spans by default; set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=NO_CONTENT` to keep them out.
 
+### Dashboards and alerts
+
+The chart ships Grafana dashboards and alert rules for all of this ([#563](https://github.com/bo0tzz/sloppod/issues/563)), both off by default:
+
+```yaml
+telemetry:
+  dashboards:
+    enabled: true
+    # The labels Grafana's dashboard sidecar looks for, and e.g. its folder annotation.
+    labels: {grafana_dashboard: "1"}
+    annotations: {grafana_folder: sloppod}
+  alerts:
+    enabled: true
+    kind: VMRule
+```
+
+- **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, and each account's quota windows, sessions in a turn and refusals.
+- **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; and a session's turns as traces.
+- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes.
+
+Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces. Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then. Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
+
+The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off. For `increase` over Claude Code's counters to add up, sessions export them cumulative (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative`) rather than Claude Code's default, delta.
+
+The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: PrometheusRule` one for the Prometheus operator's CRD, which the VictoriaMetrics operator converts; either way vmalert evaluates them, the expressions being MetricsQL. `alerts.labels` adds labels a vmalert's rule selector might want. Their labels have plain names (`owner`, `session`, `window`), not the series' dotted ones:
+
+| Alert | Fires when | Set by |
+| --- | --- | --- |
+| `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
+| `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
+| `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
+| `SloppodChecksFlaky` | this share of pull requests' checks passed only on retry over the window, once at least `min` settled | `alerts.flaky.share` (0.2), `.window` (1d), `.min` (5) |
+
 ## Exposing the UI
 
 The runtime has **no authentication of its own**. Every request acts as the user named in the `X-Forwarded-User` header (`auth.userHeader`), so put sloppod behind an authenticating proxy that sets it and strips it from client requests; with Envoy Gateway, an OIDC `SecurityPolicy` whose `jwt.claimToHeaders` maps `preferred_username` to that header. Users only see their own sessions and credentials ([ADR 23](adr/0023-users-and-ownership.md)). The UI needs WebSockets (`/acp`). From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.

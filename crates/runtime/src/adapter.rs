@@ -610,6 +610,13 @@ fn claude_code_telemetry(telemetry: &TelemetryContext) -> Vec<(String, String)> 
             None => env.push((exporter, "none".to_owned())),
         }
     }
+    if telemetry.metrics.is_some() {
+        // Its default is delta, which VictoriaMetrics stores as is, so `increase` over its counters would be wrong.
+        env.push((
+            "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE".to_owned(),
+            "cumulative".to_owned(),
+        ));
+    }
     if telemetry.traces.is_some() {
         env.push((
             "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA".to_owned(),
@@ -1213,6 +1220,10 @@ mod tests {
         let env: HashMap<_, _> = launch.env.into_iter().collect();
         assert_eq!(env["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
         assert_eq!(env["OTEL_METRICS_EXPORTER"], "otlp");
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"],
+            "cumulative"
+        );
         assert_eq!(
             env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
             "http://127.0.0.1:7071/otlp/v1/metrics"

@@ -1,0 +1,94 @@
+{{- /* Grafana dashboards and alert rules for sessions' telemetry (#563). */ -}}
+{{- with .Values.telemetry.dashboards }}
+{{- if .enabled }}
+{{- range $path, $_ := $.Files.Glob "dashboards/*.json" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sloppod.fullname" $ }}-dashboard-{{ base $path | trimSuffix ".json" }}
+  labels:
+    {{- include "sloppod.labels" $ | nindent 4 }}
+    {{- with $.Values.telemetry.dashboards.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $.Values.telemetry.dashboards.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  sloppod-{{ base $path }}: |-
+    {{- $.Files.Get $path | nindent 4 }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with .Values.telemetry.alerts }}
+{{- if .enabled }}
+{{- if not (has .kind (list "VMRule" "PrometheusRule")) }}
+{{- fail "telemetry.alerts.kind must be VMRule or PrometheusRule" }}
+{{- end }}
+---
+{{- if eq .kind "VMRule" }}
+apiVersion: operator.victoriametrics.com/v1beta1
+{{- else }}
+apiVersion: monitoring.coreos.com/v1
+{{- end }}
+kind: {{ .kind }}
+metadata:
+  name: {{ include "sloppod.fullname" $ }}
+  labels:
+    {{- include "sloppod.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: sloppod
+      rules:
+        # label_move gives the alerts plain label names: the series' own have dots, which not every Alertmanager takes.
+        - alert: SloppodQuotaNearlyUsed
+          expr: |-
+            label_move(
+              max by (sloppod.credential.id, sloppod.credential.kind, sloppod.credential.owner, sloppod.quota.window) (sloppod.quota.utilization),
+              "sloppod.credential.id", "credential", "sloppod.credential.kind", "kind",
+              "sloppod.credential.owner", "owner", "sloppod.quota.window", "window"
+            ) >= {{ .quotaUsed }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              {{`{{ $labels.owner }}`}}'s {{`{{ $labels.kind }}`}} account has used {{`{{ $value | humanizePercentage }}`}} of its {{`{{ $labels.window }}`}} window
+        - alert: SloppodSpendingWithoutCommits
+          expr: |-
+            label_move(
+              sum by (sloppod.session.id, sloppod.session.owner) (increase(claude_code.cost.usage{sloppod.session.kind=~"work|sub-session"}[{{ .idleSpend.window }}])) >= {{ .idleSpend.dollars }}
+                unless on (sloppod.session.id) sum by (sloppod.session.id) (increase(claude_code.commit.count[{{ .idleSpend.window }}])) > 0,
+              "sloppod.session.id", "session", "sloppod.session.owner", "owner"
+            )
+          labels:
+            severity: info
+          annotations:
+            summary: >-
+              Session {{`{{ $labels.session }}`}} ({{`{{ $labels.owner }}`}}) spent ${{`{{ $value | printf "%.2f" }}`}} in {{ .idleSpend.window }} without a commit
+        - alert: SloppodPodUnschedulable
+          expr: |-
+            max by (namespace, pod) (kube_pod_status_unschedulable{namespace="{{ $.Release.Namespace }}", pod=~"sloppod-[0-9a-f]{8}-[0-9a-f-]{27}"}) == 1
+          for: {{ .unschedulableFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              Session pod {{`{{ $labels.pod }}`}} has been unschedulable for more than {{ .unschedulableFor }}
+        - alert: SloppodChecksFlaky
+          expr: |-
+            sum(increase(sloppod.events{event.name="sloppod.pull_request.checks", sloppod.checks.result="flaky"}[{{ .flaky.window }}]))
+              / (sum(increase(sloppod.events{event.name="sloppod.pull_request.checks"}[{{ .flaky.window }}])) >= {{ .flaky.min }})
+              >= {{ .flaky.share }}
+          labels:
+            severity: info
+          annotations:
+            summary: >-
+              {{`{{ $value | humanizePercentage }}`}} of pull requests' checks passed only on retry over {{ .flaky.window }}
+{{- end }}
+{{- end }}
