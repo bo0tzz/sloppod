@@ -58,8 +58,38 @@ const highlights = new Map();
 const reviews = new Map();
 const connections = new Set();
 const credentials = [];
-/** The user's own capabilities, `{id, name, description, mcp_url, credential_id?, created_at}`. */
+/** The user's own capabilities, `{id, name, description, mcp_url, credential_id?, created_at, source?}`. */
 const definitions = [];
+/** What the definition sources offer (#405), as the ToolHive source would; `/_mock/offered` sets one's availability. */
+const offered = [
+  {
+    reference: 'toolhive/MCPServer/observability/victoriatraces',
+    name: 'victoriatraces',
+    kind: 'MCPServer',
+    object: 'observability/victoriatraces',
+    url: 'http://mcp-victoriatraces-proxy.observability.svc.cluster.local:8080/mcp',
+    available: true,
+    headers: [],
+  },
+  {
+    reference: 'toolhive/MCPServerEntry/toolhive/kubesearch',
+    name: 'kubesearch',
+    kind: 'MCPServerEntry',
+    object: 'toolhive/kubesearch',
+    url: 'https://kubesearch.example.com/mcp',
+    available: true,
+    headers: ['x-api-key'],
+  },
+  {
+    reference: 'toolhive/MCPRemoteProxy/toolhive/notion',
+    name: 'notion',
+    kind: 'MCPRemoteProxy',
+    object: 'toolhive/notion',
+    url: '',
+    available: false,
+    headers: [],
+  },
+];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
 /** Set by `/_mock/suggestions`: what `GET /api/v1/autopilot/suggestions` answers, less the runs suggested on an account a run is going on. */
@@ -2717,9 +2747,66 @@ function definitionProblem(body) {
   return null;
 }
 
+/** A definition as the runtime lists it: a sourced one at its object's URL, and whether that's available. */
+function shownDefinition(definition) {
+  if (!definition.source) return definition;
+  const server = offered.find((o) => o.reference === definition.source.reference);
+  return { ...definition, mcp_url: server?.url || definition.mcp_url, available: server?.available ?? false };
+}
+
 function handleCapabilities(req, res, parts) {
   const method = req.method;
-  if (parts.length === 1 && method === 'GET') return json(res, 200, definitions);
+  if (parts.length === 1 && method === 'GET') return json(res, 200, definitions.map(shownDefinition));
+  if (parts.length === 2 && parts[1] === 'offered' && method === 'GET') return json(res, 200, offered);
+  if (parts.length === 2 && parts[1] === 'offered' && method === 'POST') {
+    return readBody(req).then((body) => {
+      const server = offered.find((o) => o.reference === body.reference);
+      const problem = definitionProblem({ ...body, mcp_url: 'https://offered.invalid/' });
+      if (problem) return json(res, 400, { error: problem });
+      if (!server) return json(res, 404, { error: `no source offers ${body.reference}` });
+      if (server.headers.length > 0) {
+        const header = credentials.find((c) => c.id === body.credential_id)?.config.header;
+        if (!server.headers.some((h) => h.toLowerCase() === String(header ?? '').toLowerCase())) {
+          return json(res, 400, {
+            error: `${server.name} takes ${server.headers.join(', ')}: give it a token credential whose header is one of them`,
+          });
+        }
+      }
+      if (definitions.some((d) => d.name === body.name)) return json(res, 409, { error: `you have a capability called ${body.name} already` });
+      const definition = {
+        id: randomUUID(),
+        name: body.name,
+        description: body.description.trim(),
+        mcp_url: server.url,
+        ...(body.credential_id ? { credential_id: body.credential_id } : {}),
+        created_at: now(),
+        source: { reference: server.reference, kind: server.kind, object: server.object },
+      };
+      definitions.push(definition);
+      return json(res, 201, shownDefinition(definition));
+    });
+  }
+  if (parts.length === 2 && method === 'PATCH') {
+    return readBody(req).then((body) => {
+      const definition = definitions.find((d) => d.id === parts[1]);
+      if (!definition) return json(res, 404, { error: 'not found' });
+      if (body.mcp_url !== undefined && definition.source) {
+        return json(res, 409, { error: "its URL is its source's: it's served wherever that says" });
+      }
+      const problem = definitionProblem({
+        name: definition.name,
+        description: body.description ?? definition.description,
+        mcp_url: body.mcp_url ?? (definition.source ? 'https://offered.invalid/' : definition.mcp_url),
+        credential_id: body.credential_id,
+      });
+      if (problem) return json(res, 400, { error: problem });
+      if (body.description !== undefined) definition.description = body.description.trim();
+      if (body.mcp_url !== undefined) definition.mcp_url = body.mcp_url;
+      if (body.credential_id === null) delete definition.credential_id;
+      else if (body.credential_id !== undefined) definition.credential_id = body.credential_id;
+      return json(res, 200, shownDefinition(definition));
+    });
+  }
   if (parts.length === 1 && method === 'POST') {
     return readBody(req).then((body) => {
       const problem = definitionProblem(body);
@@ -3020,6 +3107,12 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/fail-next-prompt' && req.method === 'POST') {
       failNextPrompt = true;
       return json(res, 200, { failNextPrompt });
+    }
+    if (url.pathname === '/_mock/offered' && req.method === 'POST') {
+      const server = offered.find((o) => o.reference === url.searchParams.get('reference'));
+      if (!server) return json(res, 404, { error: 'no such offered server' });
+      server.available = url.searchParams.get('available') === 'true';
+      return json(res, 200, server);
     }
     if (url.pathname === '/_mock/drop-next-remove' && req.method === 'POST') {
       dropNextRemove = true;

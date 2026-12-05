@@ -4620,6 +4620,86 @@ test('a token for a capability is added in settings and chosen for the capabilit
   await expect(tokens.getByText('a header name is letters, digits and dashes')).toBeVisible();
 });
 
+test('adds a server the cluster offers as a capability, which follows it and shows when it is unavailable', async ({ page }) => {
+  await page.goto('/settings');
+  const section = page.getByTestId('capabilities');
+  const offered = section.getByTestId('offered-servers');
+  const traces = offered.getByTestId('offered-server').filter({ hasText: 'victoriatraces' });
+  await expect(traces).toContainText('MCPServer observability/victoriatraces');
+  // One with no address yet shows as unavailable.
+  await expect(offered.getByTestId('offered-server').filter({ hasText: 'notion' })).toContainText('Unavailable');
+
+  // Adding it takes a name, suggested from the object's, and a description; there's no URL to give.
+  await traces.getByRole('button', { name: 'Add victoriatraces' }).click();
+  await expect(traces.getByLabel('Name', { exact: true })).toHaveValue('victoriatraces');
+  await expect(traces.getByLabel('MCP server URL')).toHaveCount(0);
+  await traces.getByLabel('Name', { exact: true }).fill('traces');
+  await traces.getByLabel('Description', { exact: true }).fill("Query sessions' traces");
+  await traces.getByRole('button', { name: 'Save' }).click();
+  const listed = section.getByTestId('capability');
+  await expect(listed).toHaveCount(1);
+  await expect(listed).toContainText('traces');
+  await expect(listed.getByTestId('capability-source')).toContainText('Follows MCPServer observability/victoriatraces');
+  await expect(listed).toContainText('mcp-victoriatraces-proxy.observability');
+  await expect(listed.getByTestId('capability-unavailable')).toHaveCount(0);
+  await expect(traces).toContainText('Added as traces');
+
+  // Its description can be edited, its URL can't.
+  await listed.getByRole('button', { name: 'Edit traces' }).click();
+  await expect(listed.getByLabel('MCP server URL')).toHaveCount(0);
+  await listed.getByLabel('Description', { exact: true }).fill('Read the traces of sessions');
+  await listed.getByRole('button', { name: 'Save' }).click();
+  await expect(listed).toContainText('Read the traces of sessions');
+
+  // While its object isn't ready, it says so.
+  const reference = 'toolhive/MCPServer/observability/victoriatraces';
+  await page.request.post(`/_mock/offered?reference=${encodeURIComponent(reference)}&available=false`);
+  try {
+    await page.reload();
+    await expect(listed.getByTestId('capability-unavailable')).toBeVisible();
+    await expect(listed.getByTestId('capability-source')).toContainText("sessions can't reach it");
+  } finally {
+    await page.request.post(`/_mock/offered?reference=${encodeURIComponent(reference)}&available=true`);
+  }
+
+  await section.getByRole('button', { name: 'Delete traces' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(section.getByTestId('capability')).toHaveCount(0);
+});
+
+test('an offered server that takes a header from a Secret is added with a token for it', async ({ page }) => {
+  await page.goto('/settings');
+  const tokens = page.getByTestId('credentials-token');
+  await tokens.getByRole('button', { name: 'Add token' }).click();
+  await tokens.getByLabel('Name', { exact: true }).fill('kubesearch key');
+  await tokens.getByLabel('Header').fill('X-API-Key');
+  await tokens.getByLabel('Token', { exact: true }).fill('secret');
+  await tokens.getByRole('button', { name: 'Save' }).click();
+  await expect(tokens.getByTestId('credential')).toContainText('kubesearch key');
+
+  const section = page.getByTestId('capabilities');
+  const kubesearch = section.getByTestId('offered-server').filter({ hasText: 'kubesearch' });
+  await expect(kubesearch).toContainText('Takes x-api-key');
+  await kubesearch.getByRole('button', { name: 'Add kubesearch' }).click();
+  await kubesearch.getByLabel('Description', { exact: true }).fill('Search Kubernetes manifests');
+  // Without the token, the runtime says what it takes.
+  await kubesearch.getByRole('button', { name: 'Save' }).click();
+  await expect(kubesearch.getByText('kubesearch takes x-api-key')).toBeVisible();
+  await kubesearch.getByRole('combobox', { name: 'Token' }).click();
+  await page.getByRole('option', { name: 'kubesearch key' }).click();
+  await kubesearch.getByRole('button', { name: 'Save' }).click();
+  const listed = section.getByTestId('capability');
+  await expect(listed).toContainText('Token: kubesearch key');
+  await expect(listed.getByTestId('capability-source')).toContainText('Follows MCPServerEntry toolhive/kubesearch');
+
+  await section.getByRole('button', { name: 'Delete kubesearch' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(section.getByTestId('capability')).toHaveCount(0);
+  await tokens.getByRole('button', { name: 'Delete kubesearch key' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(tokens.getByTestId('credential')).toHaveCount(0);
+});
+
 test('reviews and approves updates to existing issues', async ({ page }) => {
   await createSession(page, 'Tidy the issues in sloppod');
   const card = page.getByTestId('proposal-card');

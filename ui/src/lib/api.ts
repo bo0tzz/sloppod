@@ -495,9 +495,34 @@ export type Definition = {
   /** A `token` credential, attached to every request. */
   credential_id?: string;
   created_at: string;
+  /** Added from a definition source (#405): the object it follows. Its URL is the source's, not the owner's to edit. */
+  source?: { reference: string; kind: string; object: string };
+  /** A sourced one's: whether its object is available now. */
+  available?: boolean;
 };
 
 export type NewDefinition = { name: string; description: string; mcp_url: string; credential_id?: string };
+
+/** Changes to a definition; what's absent stays, a `null` credential takes it off. Not `mcp_url` for a sourced one. */
+export type DefinitionUpdate = { description?: string; mcp_url?: string; credential_id?: string | null };
+
+/** An MCP server a definition source offers every user (#405), e.g. one the ToolHive operator runs. */
+export type OfferedServer = {
+  /** How its source names it, e.g. `toolhive/MCPServer/tools/fetch`: what adding it takes. */
+  reference: string;
+  /** The object's name, a suggestion for the definition's. */
+  name: string;
+  /** The source's kind of object (`MCPServer`, `MCPServerEntry`, …), and which (`namespace/name`). */
+  kind: string;
+  object: string;
+  /** Where it's reached now; empty while it has no address. */
+  url: string;
+  available: boolean;
+  /** Headers it takes from Secrets the runtime doesn't read: adding it takes a token credential naming one. */
+  headers: string[];
+};
+
+export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
 
 export type NewCredential = {
   kind: CredentialKind;
@@ -633,7 +658,11 @@ export const api = {
     call<StartingSet>('POST', '/sessions/suggest', { prompt, quick, ...(workItem ? { work_item: workItem } : {}) }),
   listCapabilities: () => call<Definition[]>('GET', '/capabilities'),
   createCapability: (body: NewDefinition) => call<Definition>('POST', '/capabilities', body),
+  updateCapability: (id: string, body: DefinitionUpdate) =>
+    call<Definition>('PATCH', `/capabilities/${encodeURIComponent(id)}`, body),
   deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),
+  listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
+  addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
   deleteSession: (id: string) => call<void>('DELETE', `/sessions/${encodeURIComponent(id)}`),
   listDeletedSessions: () => call<Session[]>('GET', '/sessions/deleted'),
   restoreSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restore`, {}),

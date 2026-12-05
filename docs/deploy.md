@@ -155,6 +155,92 @@ toolhive:
 
 The first three run a proxy and give its in-cluster URL in `status.url`; each is available while its `status.phase` is `Ready`. An `MCPServerEntry` is a remote server nobody here runs (`spec.remoteUrl`) and is available while its phase is `Valid`. Entry headers that come from Secrets (`headerForward.addHeadersFromSecret`) are reported by name, since the runtime doesn't read the Secrets. Every user is offered every server; offering grants nothing.
 
+Settings lists what's offered under Capabilities → Offered servers. Adding one takes a name (the object's, suggested), a description the agent sees with the grant, and, for an entry whose headers come from Secrets, a `token` credential naming one of those headers with the same value. The definition then follows its object: sessions granted it are sent to wherever the object's URL is at that moment, its URL can't be edited, and while the object isn't `Ready` (an entry `Valid`) or is gone, it shows as unavailable and sessions' requests to it get `503` (see `docs/api.md`).
+
+Sessions reach these servers through the runtime, so only the runtime pod has to reach them: the proxies' Services for the first three kinds, and an entry's `remoteUrl` itself. The runtime sends no identity of its own, only the owner's token credential when the definition has one, so a ToolHive proxy without an `oidcConfigRef` answers anyone who reaches it; a NetworkPolicy letting only the runtime (and ToolHive's own vMCP, if you run it) reach the proxy pods keeps it that way. An entry's `externalAuthConfigRef` and plaintext headers are applied by ToolHive's vMCP when it calls the entry, not by sloppod, which calls `remoteUrl` directly.
+
+### Traces of sessions: mcp-victoriatraces as an `MCPServer`
+
+[mcp-victoriatraces](https://github.com/VictoriaMetrics-Community/mcp-victoriatraces) lets an agent query VictoriaTraces, e.g. the traces of sessions' turns when the chart sends them there (Telemetry, below). ToolHive runs it from its image, over stdio behind its proxy:
+
+```yaml
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPServer
+metadata:
+  name: victoriatraces
+  namespace: toolhive
+spec:
+  image: ghcr.io/victoriametrics/mcp-victoriatraces:v1.6.0
+  transport: stdio
+  proxyPort: 8080
+  env:
+    - name: VT_INSTANCE_ENTRYPOINT
+      value: http://victoria-traces.monitoring.svc:10428
+```
+
+Once it's `Ready`, Settings offers `victoriatraces` (`MCPServer toolhive/victoriatraces`); add it, then grant it to a session from its Grants.
+
+### A remote server: kubesearch as an `MCPServerEntry`
+
+A server someone else hosts needs nothing running here. An entry belongs to an `MCPGroup`, which has to exist first:
+
+```yaml
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPGroup
+metadata:
+  name: remote
+  namespace: toolhive
+spec:
+  description: Hosted MCP servers
+---
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPServerEntry
+metadata:
+  name: kubesearch
+  namespace: toolhive
+spec:
+  groupRef:
+    name: remote
+  remoteUrl: https://beta.kubesearch.dev/mcp
+  transport: streamable-http
+```
+
+The entry above sends no headers. For a server that takes an API key in a header, give the entry `headerForward.addHeadersFromSecret` (`headerName: X-API-Key`, with its `valueSecretRef`); Settings then shows that it takes that header, and adding it asks for a token credential with it (Settings → Credentials → Capability tokens) holding the same key.
+
+### A remote server through an `MCPRemoteProxy`
+
+An `MCPRemoteProxy` runs a ToolHive proxy in front of a remote server, which is how to keep the remote server's credential in the cluster rather than with each owner: the proxy attaches it from a Secret, and the owner adds the server without a token credential.
+
+```yaml
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPExternalAuthConfig
+metadata:
+  name: analytics-token
+  namespace: toolhive
+spec:
+  type: bearerToken
+  bearerToken:
+    tokenSecretRef:
+      name: analytics-token
+      key: token
+---
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: MCPRemoteProxy
+metadata:
+  name: analytics
+  namespace: toolhive
+spec:
+  remoteUrl: https://mcp.analytics.example.com/mcp
+  transport: streamable-http
+  proxyPort: 8080
+  externalAuthConfigRef:
+    name: analytics-token
+```
+
+Everyone offered it shares that credential, and anyone who can reach the proxy can use it, so this is where the NetworkPolicy above matters.
+
+**A server that takes only OAuth** (GitHub's, Linear's, Notion's) can't be reached this way yet. ToolHive's answer is an `MCPRemoteProxy` with its embedded authorization server (`authServerRef` to an `MCPExternalAuthConfig` of type `embeddedAuthServer`, and an `oidcConfigRef`): the proxy signs each user in to the remote server and keeps their tokens, but only for clients that sign in to the proxy first, in a browser, and present the token it issues. sloppod's runtime is the client here and attaches only static tokens, so its requests are refused. [ADR 2](adr/0002-capabilities.md) (2026-12-05) has sloppod itself become the OAuth client for such servers, with the owner signing in from Settings ([#579](https://github.com/bo0tzz/sloppod/issues/579)); until then, a server that also takes a static token (a personal access token or API key) can be added with that, directly or through a proxy as above.
+
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):
