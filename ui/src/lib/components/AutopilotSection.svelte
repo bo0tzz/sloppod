@@ -130,6 +130,20 @@
     }
   }
 
+  /** Whether the settings form differs from what's saved, which is what a run starts with. */
+  const unsaved = $derived.by(() => {
+    if (!autopilot) return false;
+    const s = autopilot.settings;
+    const plain = s.grants.filter((g) => !g.params && !g.credential).map((g) => g.capability);
+    return (
+      account !== (s.account ?? '') ||
+      Number(slots) !== s.slots ||
+      model.trim() !== (s.model ?? '') ||
+      list(extra).join(',') !== plain.join(',') ||
+      list(excluded).join(',') !== s.excluded_paths.join(',')
+    );
+  });
+
   function save(event: SubmitEvent) {
     event.preventDefault();
     void act("Couldn't save the settings", () =>
@@ -302,6 +316,7 @@
           type="submit"
           shape="round"
           disabled={busy ||
+            unsaved ||
             !autopilot.settings.account ||
             (aim
               ? needs === null || (!!windows && !windows.metrics_query)
@@ -311,8 +326,10 @@
         >
           Start a run
         </Button>
-        {#if !autopilot.settings.account}
-          <Text size="small" color="muted">Choose the account it runs on first.</Text>
+        {#if unsaved}
+          <Text size="small" color="muted" data-testid="autopilot-unsaved">Save the settings below first: a run starts with them as saved.</Text>
+        {:else if !autopilot.settings.account}
+          <Text size="small" color="muted">Choose the account it runs on below, and save it, first.</Text>
         {:else if windows && !windows.metrics_query}
           <Text size="small" color="muted" data-testid="autopilot-no-metrics">
             A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none

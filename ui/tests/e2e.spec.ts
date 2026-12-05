@@ -6373,8 +6373,12 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   await page.getByRole('option', { name: 'Personal' }).click();
   await settings.getByTestId('autopilot-slots').fill('3');
   await expect(settings.getByTestId('autopilot-excluded')).toHaveValue('docs/adr/');
+  // A run starts with the settings as saved, so it waits on them being saved.
+  await expect(start.getByTestId('autopilot-unsaved')).toBeVisible();
+  await expect(start.getByRole('button', { name: 'Start a run' })).toBeDisabled();
   await settings.getByRole('button', { name: 'Save' }).click();
 
+  await expect(start.getByTestId('autopilot-unsaved')).toHaveCount(0);
   await expect(start.getByRole('button', { name: 'Start a run' })).toBeEnabled();
   // A Claude account has windows: the run ends at the end of one of them, picked by how many.
   await start.getByRole('combobox', { name: 'Until' }).click();
