@@ -105,6 +105,10 @@ pub struct AgentConn {
     closed: std::sync::atomic::AtomicBool,
     /// The supervisor restarts the agent when asked; older ones don't.
     restarts: std::sync::atomic::AtomicBool,
+    /// The supervisor writes uploaded files; older ones don't.
+    uploads: std::sync::atomic::AtomicBool,
+    /// Uploaded files sent to the supervisor (`ToSupervisor::Upload`), waiting to hear where they were written.
+    writes: Mutex<HashMap<Uuid, oneshot::Sender<Result<String, String>>>>,
     /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
     servers: Mutex<Option<Vec<String>>>,
     /// Endpoints the agent was started without, as they didn't answer, answer now.
@@ -121,6 +125,8 @@ impl AgentConn {
             next_run: std::sync::atomic::AtomicU64::new(1),
             closed: std::sync::atomic::AtomicBool::new(false),
             restarts: std::sync::atomic::AtomicBool::new(false),
+            uploads: std::sync::atomic::AtomicBool::new(false),
+            writes: Mutex::default(),
             servers: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
         }
@@ -274,18 +280,94 @@ impl AgentConn {
         }
     }
 
+    pub(crate) fn allow_uploads(&self) {
+        self.uploads.store(true, Ordering::Relaxed);
+    }
+
+    /// Has the supervisor write an uploaded file to the uploads directory as `name`; where it was written, which is
+    /// another name when that one is taken there.
+    pub async fn write_upload(
+        &self,
+        id: Uuid,
+        name: &str,
+        data: &[u8],
+    ) -> Result<String, UploadFailed> {
+        use base64::Engine;
+        if !self.uploads.load(Ordering::Relaxed) {
+            return Err(UploadFailed::Refused(
+                "the session's pod runs an older sloppod that can't take files; it takes them once it's updated"
+                    .into(),
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            // Under the lock `close` clears writes with, so a write is either refused here or failed there.
+            let mut writes = self.writes.lock().expect("writes lock");
+            if self.is_closed() {
+                return Err(UploadFailed::Gone);
+            }
+            writes.insert(id, tx);
+        }
+        let pieces = data.chunks(sloppod_protocol::link::UPLOAD_PIECE);
+        let count = pieces.len().max(1);
+        let pieces = pieces.chain((data.is_empty()).then_some(&[][..]));
+        for (i, piece) in pieces.enumerate() {
+            let sent = self.tx.send(ToSupervisor::Upload {
+                id,
+                name: name.to_owned(),
+                offset: (i * sloppod_protocol::link::UPLOAD_PIECE) as u64,
+                content_b64: base64::engine::general_purpose::STANDARD.encode(piece),
+                last: i + 1 == count,
+            });
+            if sent.is_err() {
+                self.writes.lock().expect("writes lock").remove(&id);
+                return Err(UploadFailed::Gone);
+            }
+        }
+        match tokio::time::timeout(UPLOAD_TIMEOUT, rx).await {
+            Ok(Ok(Ok(path))) => Ok(path),
+            Ok(Ok(Err(error))) => Err(UploadFailed::Refused(error)),
+            Ok(Err(_)) => Err(UploadFailed::Gone),
+            Err(_) => {
+                self.writes.lock().expect("writes lock").remove(&id);
+                Err(UploadFailed::Refused(
+                    "the session's pod didn't say it wrote the file".into(),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn upload_written(&self, id: Uuid, path: Option<String>, error: Option<String>) {
+        if let Some(tx) = self.writes.lock().expect("writes lock").remove(&id) {
+            let _ = tx.send(path.ok_or_else(|| error.unwrap_or_default()));
+        }
+    }
+
     /// Whether the link this connection was on has gone.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Fails every outstanding request and run; the link is gone.
+    /// Fails every outstanding request, run and write; the link is gone.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.pending.lock().expect("pending lock").clear();
+        self.writes.lock().expect("writes lock").clear();
         let mut runs = self.runs.lock().expect("runs lock");
         runs.clear();
     }
+}
+
+/// How long the supervisor may take to say it wrote an uploaded file, once all of it is sent.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Why an uploaded file isn't in the pod.
+#[derive(Debug)]
+pub enum UploadFailed {
+    /// The link went: the file goes with the prompt on the next one.
+    Gone,
+    /// The supervisor can't or didn't write it, and why.
+    Refused(String),
 }
 
 /// The session of the pod whose token a request carries, or the response refusing it.
@@ -665,7 +747,14 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((version, running, local_proxy, fetch_transcript, restart)) = hello(&mut stream).await
+    let Some(FromSupervisor::Hello {
+        version,
+        agent: running,
+        local_proxy,
+        fetch_transcript,
+        restart,
+        uploads,
+    }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
         writer.abort();
@@ -680,6 +769,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     let agent = Arc::new(AgentConn::new(tx.clone()));
     if restart {
         agent.allow_restart();
+    }
+    if uploads {
+        agent.allow_uploads();
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
@@ -933,6 +1025,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
+            }
+            FromSupervisor::UploadWritten { id, path, error } => {
+                agent.upload_written(id, path, error);
             }
             FromSupervisor::EndpointsUp => {
                 tracing::info!(session = %session_id, "endpoints the agent started without answer now");
@@ -1253,9 +1348,7 @@ pub(crate) async fn from_agent(
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
-async fn hello(
-    stream: &mut futures::stream::SplitStream<WebSocket>,
-) -> Option<(String, Option<RunningAgent>, bool, bool, bool)> {
+async fn hello(stream: &mut futures::stream::SplitStream<WebSocket>) -> Option<FromSupervisor> {
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -1263,16 +1356,8 @@ async fn hello(
             .ok()?;
         match message {
             Message::Text(text) => {
-                return match serde_json::from_str(&text).ok()? {
-                    FromSupervisor::Hello {
-                        version,
-                        agent,
-                        local_proxy,
-                        fetch_transcript,
-                        restart,
-                    } => Some((version, agent, local_proxy, fetch_transcript, restart)),
-                    _ => None,
-                };
+                let message: FromSupervisor = serde_json::from_str(&text).ok()?;
+                return matches!(message, FromSupervisor::Hello { .. }).then_some(message);
             }
             Message::Close(_) => return None,
             _ => {}

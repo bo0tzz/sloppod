@@ -6,6 +6,7 @@ mod endpoints;
 mod guard;
 mod proxy;
 mod shutdown;
+mod uploads;
 
 /// Whether the runtime's endpoints are served locally to the agent.
 static LOCAL_PROXY_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -283,6 +284,7 @@ async fn run(
             local_proxy: LOCAL_PROXY_UP.load(std::sync::atomic::Ordering::SeqCst),
             fetch_transcript: true,
             restart: true,
+            uploads: true,
         },
     )
     .await?;
@@ -365,6 +367,7 @@ async fn run(
             let _ = tx.send(checkouts::message(&env, &workdir, requested, false).await);
         });
     };
+    let mut uploads = uploads::Uploads::new(&home(args));
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(deadline);
     let event = loop {
@@ -426,6 +429,13 @@ async fn run(
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
+                        Ok(ToSupervisor::Upload { id, name, offset, content_b64, last }) => {
+                            if let Some(answer) = uploads.piece(id, &name, offset, &content_b64, last)
+                                && send(&mut sink, &answer).await.is_err()
+                            {
+                                break Event::LinkEnded;
+                            }
+                        }
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
@@ -882,13 +892,19 @@ fn link_gh_extensions(home: &Path, extensions: &[&str]) -> anyhow::Result<()> {
 }
 
 /// Prepares the pod for the agent and returns its environment.
+/// The agent's home, on the workspace volume.
+fn home(args: &Args) -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| args.workdir.join("home"))
+}
+
 async fn prepare(
     args: &Args,
     launch: &Launch,
     sink: &mut Sink,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let home =
-        std::env::var("HOME").unwrap_or_else(|_| args.workdir.join("home").display().to_string());
+    let home = home(args).display().to_string();
     std::fs::create_dir_all(&home)?;
     if let Ok(tmp) = std::env::var("TMPDIR") {
         std::fs::create_dir_all(tmp)?;

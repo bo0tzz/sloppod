@@ -44,6 +44,9 @@ enum Cmd {
         /// Answer permission requests with the first "allow" option, and questions with each one's first option.
         #[arg(long)]
         allow: bool,
+        /// A file to upload to the session and link in the prompt; can be given more than once.
+        #[arg(long)]
+        file: Vec<std::path::PathBuf>,
     },
     /// Steer a running turn.
     Steer { session: Uuid, text: String },
@@ -147,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
                 grants: None,
                 work_item: None,
                 images: Vec::new(),
+                uploads: Vec::new(),
             };
             let session: Session = serde_json::from_value(
                 check(
@@ -164,11 +168,32 @@ async fn main() -> anyhow::Result<()> {
             session,
             text,
             allow,
+            file,
         } => {
+            let mut prompt = vec![json!({"type": "text", "text": text})];
+            for path in file {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let upload = check(
+                    http()
+                        .post(reqwest::Url::parse_with_params(
+                            &format!("{api}/sessions/{session}/uploads"),
+                            [("name", name)],
+                        )?)
+                        .header("content-type", "application/octet-stream")
+                        .body(std::fs::read(&path)?)
+                        .send()
+                        .await?,
+                )
+                .await?;
+                prompt.push(json!({"type": "resource_link", "_meta": {"sloppod": {"upload": upload["id"]}}}));
+            }
             acp(
                 &args.url,
                 session,
-                Some(("session/prompt", text)),
+                Some(("session/prompt", prompt)),
                 allow,
                 false,
             )
@@ -178,7 +203,10 @@ async fn main() -> anyhow::Result<()> {
             acp(
                 &args.url,
                 session,
-                Some(("_session/steering", text)),
+                Some((
+                    "_session/steering",
+                    vec![json!({"type": "text", "text": text})],
+                )),
                 false,
                 false,
             )
@@ -347,7 +375,7 @@ fn print_update(update: &Value) {
 async fn acp(
     base: &str,
     session: Uuid,
-    send: Option<(&str, String)>,
+    send: Option<(&str, Vec<Value>)>,
     allow: bool,
     replay: bool,
 ) -> anyhow::Result<()> {
@@ -440,10 +468,10 @@ async fn acp(
                     bail!("session/load: {error}");
                 }
                 loaded = true;
-                let Some((method, text)) = &send else {
+                let Some((method, prompt)) = &send else {
                     return Ok(());
                 };
-                send_message(json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}})).await?;
+                send_message(json!({"jsonrpc": "2.0", "id": 3, "method": method, "params": {"sessionId": session, "prompt": prompt}})).await?;
             }
             (None, Some(3)) => {
                 println!();

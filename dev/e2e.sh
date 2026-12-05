@@ -2,9 +2,9 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a proposal
-# decided, a sub-session's report, parking and waking, and a runtime restart in the middle of a turn. CI runs it on
-# pull requests. It adds an endpoint credential `e2e-mock` for the user if they have none, and deletes the session
-# and work graph it made.
+# decided, a sub-session's report, an uploaded file, parking and waking, and a runtime restart in the middle of a
+# turn. CI runs it on pull requests. It adds an endpoint credential `e2e-mock` for the user if they have none, and
+# deletes the session and work graph it made.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -121,6 +121,16 @@ child=$(get sessions | jq -r --arg id "$id" '[.[] | select(.parent_id == $id)][0
 echo "$child"
 report="get 'proposals?session=$child&status=executed' | jq -e '.[] | select(.kind == \"sloppod.session.report\" and .payload.summary == \"e2e child report\")'"
 until_ok "$report" 600 || fail "the sub-session's report didn't reach its parent"
+
+step "an uploaded file is in the workspace when the agent reads its link"
+ctl wait "$id" --timeout 120
+files=$(mktemp -d)
+note="e2e upload $RANDOM$RANDOM"
+echo "$note" >"$files/e2e note.txt"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'file: {result}' "$(bash_tool 'cat ~/uploads/e2e_note.txt')")" \
+  --allow --file "$files/e2e note.txt")
+echo "$out" | tail -3
+grep -q "file: $note" <<<"$out" || fail "the agent didn't find the uploaded file at its link"
 
 step "the session parks and wakes"
 ctl wait "$id" --timeout 120

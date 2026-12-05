@@ -180,7 +180,7 @@ impl Conn {
         Ok(json!({"updates": updates, "at": times, "seqs": seqs, "before": before}))
     }
 
-    async fn handle_request(self: Arc<Self>, id: Value, method: String, params: Value) {
+    async fn handle_request(self: Arc<Self>, id: Value, method: String, mut params: Value) {
         let session = params["sessionId"]
             .as_str()
             .and_then(|s| s.parse::<Uuid>().ok());
@@ -222,6 +222,19 @@ impl Conn {
         {
             self.reply(id, Err(RpcError::new(-32602, "load the session first")))
                 .await;
+            return;
+        }
+        // Links to files uploaded to the session become the blocks the agent is sent, before anything keeps them.
+        if let ("session/prompt" | "_session/steering", Some(session)) = (method.as_str(), session)
+            && let Some(blocks) = params["prompt"].as_array_mut()
+            && let Err(e) =
+                crate::uploads::resolve(&self.state.db, &self.user, session, blocks).await
+        {
+            let error = match e {
+                crate::uploads::UploadError::Failed(e) => internal(e),
+                e => RpcError::new(-32602, e.to_string()),
+            };
+            self.reply(id, Err(error)).await;
             return;
         }
         let result = match (method.as_str(), session) {

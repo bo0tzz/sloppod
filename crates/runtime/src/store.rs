@@ -90,6 +90,10 @@ pub trait SessionStore: Send + Sync {
     async fn limited_sessions(&self) -> sqlx::Result<Vec<(Uuid, DateTime<Utc>)>>;
     /// The timezone of a session's owner, for the times its agent is told.
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz>;
+    /// A file uploaded to the session that a prompt links to.
+    async fn upload(&self, id: Uuid, upload: Uuid) -> sqlx::Result<Option<crate::uploads::Stored>>;
+    /// The session's supervisor wrote the uploaded file to `path`: its content isn't kept any longer.
+    async fn upload_written(&self, upload: Uuid, path: &str) -> sqlx::Result<()>;
 }
 
 pub struct PgStore(pub PgPool);
@@ -118,6 +122,14 @@ impl SessionStore for PgStore {
 
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz> {
         db::user_zone(&self.0, owner).await
+    }
+
+    async fn upload(&self, id: Uuid, upload: Uuid) -> sqlx::Result<Option<crate::uploads::Stored>> {
+        crate::uploads::stored(&self.0, id, upload).await
+    }
+
+    async fn upload_written(&self, upload: Uuid, path: &str) -> sqlx::Result<()> {
+        crate::uploads::written(&self.0, upload, path).await
     }
 
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {
@@ -250,6 +262,8 @@ pub mod memory {
         pub cleared_prompts: Mutex<Vec<Uuid>>,
         /// Makes clearing a first message fail, as a lost database would.
         pub fail_clearing: std::sync::atomic::AtomicBool,
+        /// Files uploaded to sessions: the session, and the file.
+        pub uploads: Mutex<HashMap<Uuid, (Uuid, crate::uploads::Stored)>>,
         /// Owners' timezones; UTC for the rest.
         pub zones: Mutex<HashMap<String, chrono_tz::Tz>>,
         /// Makes reading unanswered questions fail, as a lost database would.
@@ -317,6 +331,26 @@ pub mod memory {
                 .get(owner)
                 .copied()
                 .unwrap_or(chrono_tz::UTC))
+        }
+
+        async fn upload(
+            &self,
+            id: Uuid,
+            upload: Uuid,
+        ) -> sqlx::Result<Option<crate::uploads::Stored>> {
+            let uploads = self.uploads.lock().unwrap();
+            Ok(uploads
+                .get(&upload)
+                .filter(|(session, _)| *session == id)
+                .map(|(_, stored)| stored.clone()))
+        }
+
+        async fn upload_written(&self, upload: Uuid, path: &str) -> sqlx::Result<()> {
+            if let Some((_, stored)) = self.uploads.lock().unwrap().get_mut(&upload) {
+                stored.data = None;
+                stored.path = path.to_owned();
+            }
+            Ok(())
         }
 
         async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>> {

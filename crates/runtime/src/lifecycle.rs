@@ -106,8 +106,10 @@ pub struct NewSession<'a> {
     pub work_item: Option<Uuid>,
     /// The autopilot run that starts it (ADR 32): it's held to the run, and gets the run's standing approval.
     pub run: Option<crate::autopilot::RunStart>,
-    /// Images sent with the first message, as ACP image blocks.
+    /// The first message's blocks after its text, as ACP blocks: its images, and links to files uploaded for it.
     pub images: &'a [Value],
+    /// The files uploaded for the first message (`uploads::for_new_session`), which become the session's.
+    pub uploads: &'a [Uuid],
 }
 
 /// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
@@ -159,6 +161,9 @@ pub async fn start_session(
     .await?;
     if !new.images.is_empty() {
         db::set_pending_images(&state.db, id, new.images).await?;
+    }
+    if !new.uploads.is_empty() {
+        crate::uploads::attach(&state.db, new.owner, id, new.uploads).await?;
     }
     match new.parent {
         Some(parent) => db::set_parent(&state.db, id, parent).await?,

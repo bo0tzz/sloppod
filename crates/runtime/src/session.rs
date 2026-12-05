@@ -2269,7 +2269,13 @@ impl Hub {
         let mut trace = self.traces().turn(id);
         let riding = self.take_riding_notes(id).await;
         self.unfinish(id).await;
-        let prompt = self.with_time(id, blocks, notice, riding.clone()).await;
+        let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
+        // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
+        if self.deliver_uploads(id, agent, &mut prompt).await.is_err() {
+            trace.end("unsent", None);
+            self.return_riding_notes(id, riding).await;
+            return Err(self.unsent(id, held).await);
+        }
         #[cfg(test)]
         self.send_gate.pass().await;
         // Sent and noted under the lock a link's going takes, so that either finds the other done: a turn sent on a
@@ -2659,6 +2665,61 @@ impl Hub {
         kept
     }
 
+    /// Has the session's supervisor write the files a prompt links to into the pod, before the agent reads it: one
+    /// written already isn't sent again, and its link names where it went. A file the pod can't take is named in the
+    /// prompt as one that didn't arrive, and the log shows why. `Err` when the link goes meanwhile, for the prompt to
+    /// wait for the next one.
+    async fn deliver_uploads(
+        &self,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        prompt: &mut [Value],
+    ) -> Result<(), RpcError> {
+        for block in prompt.iter_mut() {
+            let Some(upload) = crate::uploads::linked(block) else {
+                continue;
+            };
+            let name = block["name"].as_str().unwrap_or("a file").to_owned();
+            let written = match self.store.upload(id, upload).await {
+                Ok(Some(stored)) => match stored.data {
+                    None => Ok(stored.path),
+                    Some(data) => {
+                        match agent.write_upload(upload, &stored.file_name, &data).await {
+                            Ok(path) => {
+                                if let Err(e) = self.store.upload_written(upload, &path).await {
+                                    tracing::warn!(session = %id, %upload, error = %e, "noting an upload written");
+                                }
+                                Ok(path)
+                            }
+                            Err(crate::link::UploadFailed::Gone) => {
+                                return Err(RpcError::disconnected());
+                            }
+                            Err(crate::link::UploadFailed::Refused(why)) => Err(why),
+                        }
+                    }
+                },
+                Ok(None) => Err("it isn't kept any more".to_owned()),
+                Err(e) => {
+                    tracing::error!(session = %id, %upload, error = %e, "reading an upload");
+                    Err("the runtime couldn't read it".to_owned())
+                }
+            };
+            match written {
+                Ok(path) => block["uri"] = json!(format!("file://{path}")),
+                Err(why) => {
+                    tracing::warn!(session = %id, %upload, %why, "an upload didn't reach the pod");
+                    let text = format!(
+                        "sloppod: the user attached {name}, but it couldn't be put in your workspace: {why}."
+                    );
+                    *block = json!({"type": "text", "text": text});
+                    let summary = format!("{name} didn't reach the session's workspace");
+                    self.record_notice(id, block, Some(&summary)).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Shows a notice in the session's log as a message to the agent.
     async fn record_notice(&self, id: Uuid, block: &Value, summary: Option<&str>) {
         let mut sloppod = json!({"notice": true});
@@ -2738,9 +2799,13 @@ impl Hub {
                 }
             };
             self.unfinish(id).await;
-            let prompt = self
+            let mut prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;
+            if self.deliver_uploads(id, &agent, &mut prompt).await.is_err() {
+                self.return_riding_notes(id, riding).await;
+                return Err(RpcError::disconnected());
+            }
             let (request, answer) = agent.send_request(
                 "_session/steering",
                 json!({

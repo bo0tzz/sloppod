@@ -65,6 +65,7 @@ mod texts;
 mod tls;
 mod toolhive;
 mod traces;
+mod uploads;
 mod users;
 mod vault;
 mod watches;
@@ -423,6 +424,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::purge_stopped(&state).await;
                 storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
+                uploads::sweep(&state.db).await;
             }
         });
     }

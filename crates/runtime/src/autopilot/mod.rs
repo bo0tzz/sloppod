@@ -997,6 +997,7 @@ async fn launch(
             work_item: new.work_item,
             run: new.run,
             images: &[],
+            uploads: &[],
         },
     )
     .await?;
