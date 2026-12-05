@@ -28,7 +28,7 @@ How do sessions on one repository find out that their work overlaps, and tell ea
 
 - **sloppod writes posts from what it knows**, so they're never stale:
   - **Session started,** with the work item it's linked to, if any.
-  - **Branch changes files:** the files the session's branch changes, from GitHub's compare against its base (its pull request's base, or the default branch), updated on each push through the runtime's git proxy ([ADR 11](0011-enforcement-at-the-pod-boundary.md)). A session with several branches (`<session branch>-<name>`) has a post for each that changes something.
+  - **Branch changes files:** the files the session's branch changes, from GitHub's compare against its base (its pull request's base, or the default branch), updated on each push through the runtime's git proxy ([ADR 11](0011-enforcement-at-the-pod-boundary.md)) and whenever the base changes without one: the pull request watcher sees its base retargeted, or the runtime follows a merged base for it ([ADR 3](0003-proposals-and-trusted-executor.md)'s notes). A session with several branches (`<session branch>-<name>`) has a post for each that changes something.
   - **Pull request opened, merged or closed,** for the pull requests the runtime watches (ADR 4).
 - **Posts go away with the work.** A session's post when the session ends (settled, stopped, deleted or archived, [ADR 25](0025-session-lifecycle.md)); a branch's when the session ends or its pull request merges or closes; a pull request's once it merges or closes. A parked session's posts stay, since its work is still open. A post that has gone isn't shown, delivered or found by search: the board is what's in flight, not a history.
 - **Overlap** means one of:
