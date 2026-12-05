@@ -370,7 +370,12 @@ pub async fn start(
         return Err(StartError::Invalid("a run goes for at most a week".into()));
     }
     let ends_at = if metered {
-        pace::snapped_end(&state.db, account, ends_at).await?
+        let resets_at = pace::five_hour_reset(&state.db, account, now).await?;
+        if target.is_some() {
+            pace::latest_end(now, resets_at, ends_at)
+        } else {
+            pace::snap(now, resets_at, ends_at)
+        }
     } else {
         ends_at
     };

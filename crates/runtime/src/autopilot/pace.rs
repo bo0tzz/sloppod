@@ -148,16 +148,24 @@ pub async fn windows(
     }))
 }
 
-/// Where a run on an account with windows ends, picked to end at `ends_at`: [`snap`]ped to its windows' boundaries.
-pub async fn snapped_end(
+/// When an account's running five-hour window resets, which its windows' boundaries go by.
+pub async fn five_hour_reset(
     db: &PgPool,
     account: Uuid,
-    ends_at: DateTime<Utc>,
-) -> sqlx::Result<DateTime<Utc>> {
-    let now = Utc::now();
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<DateTime<Utc>>> {
     let quota = crate::quota::for_credential(db, account, now).await?;
-    let (_, resets_at) = window(quota.as_ref(), "five_hour");
-    Ok(snap(now, resets_at, ends_at))
+    Ok(window(quota.as_ref(), "five_hour").1)
+}
+
+/// The last of the [`boundaries`] at or before `cap`, with none of [`snap`]'s slack past it: where a run aimed at an
+/// item ends, a cap rather than a time the owner picked.
+pub fn latest_end(
+    now: DateTime<Utc>,
+    resets_at: Option<DateTime<Utc>>,
+    cap: DateTime<Utc>,
+) -> DateTime<Utc> {
+    snap(now, resets_at, cap - SNAP_SLACK)
 }
 
 /// One reading of a gauge: seconds since the epoch, and its value.
@@ -515,6 +523,20 @@ mod tests {
         // None running, or one that has reset: the next starts now.
         assert_eq!(boundaries(now, None, at(600)), [at(300), at(600)]);
         assert_eq!(boundaries(now, Some(at(-5)), at(599)), [at(300)]);
+    }
+
+    #[test]
+    fn an_aimed_run_ends_at_the_last_boundary_within_its_cap() {
+        // A week from now, with the running window resetting 3h02m from now: the boundary 2 minutes past the week, which
+        // an end the owner picked would snap to, is past the cap.
+        let cap = at(7 * 24 * 60);
+        assert_eq!(snap(at(0), Some(at(182)), cap), cap + Duration::minutes(2));
+        assert_eq!(
+            latest_end(at(0), Some(at(182)), cap),
+            cap - Duration::minutes(298)
+        );
+        // One on the cap is kept.
+        assert_eq!(latest_end(at(0), Some(at(180)), cap), cap);
     }
 
     #[test]

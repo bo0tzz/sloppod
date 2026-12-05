@@ -145,17 +145,19 @@
 
   /** The item a new run is aimed at, which it goes until is done; none for a run until a time. */
   let aim = $state('');
-  /** What a run aimed at `aim` would work through, once loaded. */
-  let needs = $state<WorkItem[] | null>(null);
+  /** What a run aimed at `aim` would work through, once loaded: again whenever the graph's items are, as marks, blocks and
+   * states change what it needs. */
+  let loadedNeeds = $state<{ target: string; items: WorkItem[] } | null>(null);
+  const needs = $derived(loadedNeeds && loadedNeeds.target === aim ? loadedNeeds.items : null);
   const aimable = $derived(items.filter((i) => i.state !== 'done' && i.state !== 'dropped'));
   $effect(() => {
     const target = aim;
-    needs = null;
+    void items;
     if (!target) return;
     api
       .autopilotNeeds(graphId, target)
       .then((loaded) => {
-        if (aim === target) needs = loaded.items;
+        if (aim === target) loadedNeeds = { target, items: loaded.items };
       })
       .catch(() => {});
   });
