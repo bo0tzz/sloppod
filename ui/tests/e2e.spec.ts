@@ -235,6 +235,24 @@ test('a highlight and a failed call among tool calls stay outside the folds', as
   await expect(page.getByTestId('tool-fold-count')).toHaveText(['3 tool calls', '2 tool calls']);
 });
 
+test('an image in a tool call shows in the chat, outside the folds', async ({ page }) => {
+  await createSession(page, 'Use several tools in a row, and an image');
+  await expect(agentMessages(page).filter({ hasText: 'That is all of it.' })).toBeVisible();
+  const order = await page
+    .getByTestId('transcript')
+    .locator('[data-testid="message-agent"], [data-testid="tool-fold"], [data-testid="tool-call"]')
+    .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-testid')));
+  expect(order).toEqual(['message-agent', 'tool-fold', 'tool-call', 'tool-fold', 'message-agent']);
+  const read = page.getByTestId('tool-call').filter({ hasText: 'Read screenshot.png' });
+  // Shown without opening the call; the image by URL isn't loaded.
+  await expect(read.getByTestId('tool-images').locator('img')).toHaveCount(1);
+  await expect(read.getByTestId('tool-images').locator('img')).toHaveAttribute('src', `data:image/png;base64,${PIXEL}`);
+  // Opened, the call shows the image once, below what it holds, and the one by URL as a link.
+  await read.locator('summary').click();
+  await expect(read.locator('img')).toHaveCount(1);
+  await expect(read.getByRole('link', { name: 'https://evil.example/shot.png' })).toBeVisible();
+});
+
 test('a fold shows the call that is running', async ({ page }) => {
   await createSession(page, 'Use several tools in a row, slowly');
   const fold = page.getByTestId('tool-fold');

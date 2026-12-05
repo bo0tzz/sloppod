@@ -863,7 +863,8 @@ async function agentScript(session, turn, prompt) {
     return;
   }
   // A turn with several tool calls in a row between two messages (#446): `Use several tools`. With `and a highlight` a
-  // highlight and a failed call come among them; with `slowly` the last call runs a while before it completes.
+  // highlight and a failed call come among them; with `and an image` a screenshot the agent read; with `slowly` the last
+  // call runs a while before it completes.
   if (/^use several tools/i.test(prompt)) {
     await say('Looking at a few files.');
     const read = async (name, fields = {}) => {
@@ -889,6 +890,16 @@ async function agentScript(session, turn, prompt) {
       tool({ toolCallId: failedId, title: 'Read src/missing.ts', kind: 'read', status: 'pending', rawInput: { file_path: 'src/missing.ts' } });
       await step(1);
       update(failedId, { status: 'failed' });
+    }
+    if (/and an image/i.test(prompt)) {
+      // A one-pixel PNG, and an image by URL, which isn't loaded.
+      const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+      await read('screenshot.png', {
+        content: [
+          { type: 'content', content: { type: 'image', data, mimeType: 'image/png' } },
+          { type: 'content', content: { type: 'image', data: '', mimeType: '', uri: 'https://evil.example/shot.png' } },
+        ],
+      });
     }
     await read('src/four.ts');
     if (/slowly/i.test(prompt)) {
