@@ -6429,9 +6429,12 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   const name = await workGraph(page, ['Overnight']);
   const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
   const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude').id;
-  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  // A saved path may hold a space: the form shows it as saved, not as an edit to save first.
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2, excluded_paths: ['private docs/'] } });
   await page.reload();
   const autopilot = page.getByTestId('autopilot');
+  await expect(autopilot.getByTestId('autopilot-excluded')).toHaveValue('private docs/');
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toHaveCount(0);
   await autopilot.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
   await expect(run).toContainText('Running on');

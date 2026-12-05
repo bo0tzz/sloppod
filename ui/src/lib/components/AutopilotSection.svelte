@@ -43,7 +43,12 @@
       .join(', ');
     structured = s.grants.filter((g) => !plain(g));
     excluded = s.excluded_paths.join(', ');
+    savedForm = formState();
   }
+
+  /** The form as fill() left it, compared as typed rather than parsed, since a saved path may hold a space. */
+  let savedForm = $state<string | null>(null);
+  const formState = () => JSON.stringify([account, slots, model, extra, excluded]);
 
   async function load() {
     try {
@@ -131,18 +136,7 @@
   }
 
   /** Whether the settings form differs from what's saved, which is what a run starts with. */
-  const unsaved = $derived.by(() => {
-    if (!autopilot) return false;
-    const s = autopilot.settings;
-    const plain = s.grants.filter((g) => !g.params && !g.credential).map((g) => g.capability);
-    return (
-      account !== (s.account ?? '') ||
-      Number(slots) !== s.slots ||
-      model.trim() !== (s.model ?? '') ||
-      list(extra).join(',') !== plain.join(',') ||
-      list(excluded).join(',') !== s.excluded_paths.join(',')
-    );
-  });
+  const unsaved = $derived(savedForm !== null && formState() !== savedForm);
 
   function save(event: SubmitEvent) {
     event.preventDefault();
