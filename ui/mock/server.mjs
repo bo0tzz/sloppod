@@ -2084,6 +2084,14 @@ async function handleApi(req, res, url) {
     return json(res, 200, { user: req.headers['x-forwarded-user'] ?? 'bo0tzz', ...runtimeBuild });
   }
 
+  // A link to a .png is a 1×1 image; one with "missing" in it fails; anything else isn't an image (#282).
+  if (parts[0] === 'image-link' && parts.length === 1 && method === 'POST') {
+    const { url: link } = await readBody(req);
+    if (link.includes('missing')) return json(res, 422, { error: 'the server answered 404 Not Found' });
+    if (!link.endsWith('.png')) return json(res, 415, { error: "it's text/html, not an image" });
+    res.writeHead(200, { 'content-type': 'image/png' });
+    return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64'));
+  }
   if (parts[0] === 'credentials') return handleCredentials(req, res, parts);
   if (parts[0] === 'capabilities') return handleCapabilities(req, res, parts);
   if (parts[0] === 'work') return handleWork(req, res, parts, { json, readBody, user: req.headers['x-forwarded-user'] ?? 'bo0tzz', accounts: () => ({ credentials, quotas }) });

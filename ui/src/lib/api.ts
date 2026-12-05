@@ -582,24 +582,40 @@ export class ApiError extends Error {
   }
 }
 
+/** A failed answer as an error, with the runtime's message where it gave one. */
+async function failure(response: Response): Promise<ApiError> {
+  let message = `${response.status} ${response.statusText}`;
+  try {
+    const error = await response.json();
+    if (typeof error?.error === 'string') {
+      message = error.error;
+    }
+  } catch {
+    // not JSON; keep the status line
+  }
+  return new ApiError(response.status, message);
+}
+
+/** The image at a link, fetched by the runtime since the browser can't read it across origins (#282); null for a link
+ * to something that isn't an image. */
+async function imageLink(url: string): Promise<Blob | null> {
+  const response = await fetch('/api/v1/image-link', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  if (response.status === 415) return null;
+  if (!response.ok) throw await failure(response);
+  return response.blob();
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api/v1${path}`, {
     method,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try {
-      const error = await response.json();
-      if (typeof error?.error === 'string') {
-        message = error.error;
-      }
-    } catch {
-      // not JSON; keep the status line
-    }
-    throw new ApiError(response.status, message);
-  }
+  if (!response.ok) throw await failure(response);
   if (response.status === 204) {
     return undefined as T;
   }
@@ -607,6 +623,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 }
 
 export const api = {
+  imageLink,
   listSessions: () => call<Session[]>('GET', '/sessions'),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),

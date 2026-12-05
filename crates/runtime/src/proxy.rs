@@ -40,23 +40,29 @@ fn reachable(own: &[IpAddr], ip: IpAddr) -> bool {
     !local && !own.iter().any(|o| o.to_canonical() == ip)
 }
 
-/// Resolves names as the system does, keeping only the addresses [`reachable`] allows, so a name can't be moved onto
-/// the runtime after it was checked: this runs for every connection.
-struct Resolver(Arc<[IpAddr]>);
+/// Resolves names as the system does, keeping only the addresses `allowed` lets through, so a name can't be moved
+/// onto an address that's out of bounds after it was checked: this runs for every connection. A URL that names an
+/// address is connected to without a resolver, so its host needs checking too ([`host_ip`]).
+pub struct Resolver<F> {
+    pub allowed: F,
+    /// Why a name is refused, following the name: e.g. "is the runtime itself or a local address".
+    pub refusal: &'static str,
+}
 
-impl reqwest::dns::Resolve for Resolver {
+impl<F: Fn(IpAddr) -> bool + Clone + Send + Sync + 'static> reqwest::dns::Resolve for Resolver<F> {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let own = self.0.clone();
+        let allowed = self.allowed.clone();
+        let refusal = self.refusal;
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let allowed: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await?
-                .filter(|addr| reachable(&own, addr.ip()))
+                .filter(|addr| allowed(addr.ip()))
                 .collect();
-            if allowed.is_empty() {
-                return Err(format!("{host} is the runtime itself or a local address").into());
+            if addrs.is_empty() {
+                return Err(format!("{host} {refusal}").into());
             }
-            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
@@ -80,7 +86,13 @@ impl Reach {
             .redirect(reqwest::redirect::Policy::none())
             // Through a proxy, the address checked wouldn't be the one the request goes to.
             .no_proxy()
-            .dns_resolver(Arc::new(Resolver(own.clone())));
+            .dns_resolver(Resolver {
+                allowed: {
+                    let own = own.clone();
+                    move |ip| reachable(&own, ip)
+                },
+                refusal: "is the runtime itself or a local address",
+            });
         if let Some(idle) = idle {
             http = http.read_timeout(idle);
         }
@@ -176,7 +188,7 @@ fn hop_by_hop(name: &HeaderName) -> bool {
 }
 
 /// A URL's host: the address it names, or the name to resolve. `None` for one that doesn't parse.
-fn host_ip(url: &str) -> Option<Result<IpAddr, String>> {
+pub fn host_ip(url: &str) -> Option<Result<IpAddr, String>> {
     let url = reqwest::Url::parse(url).ok()?;
     let host = url.host_str()?;
     let bare = host.trim_start_matches('[').trim_end_matches(']');

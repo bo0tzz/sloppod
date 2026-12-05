@@ -23,6 +23,7 @@ use crate::{AppState, db, debug_bundle, lifecycle, quota, reviews, subsessions};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/me", get(me))
+        .route("/image-link", post(image_link))
         .route("/settings", get(get_settings).put(put_settings))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/suggest", post(suggest_session))
@@ -126,6 +127,33 @@ pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
 async fn me(State(state): State<AppState>, User(user): User) -> impl IntoResponse {
     Json(json!({"user": user, "version": state.config.version, "build": state.config.build}))
+}
+
+#[derive(Deserialize)]
+struct ImageLinkBody {
+    url: String,
+}
+
+/// The image at a link the user put in a prompt (#282), fetched by the runtime since the browser can't read it across
+/// origins; the UI scales it as it does a pasted image. Not an image is 415, a link that's refused or fails 422.
+async fn image_link(User(_): User, Json(body): Json<ImageLinkBody>) -> ApiResult<Response> {
+    use axum::http::header;
+    match crate::fetch::PUBLIC.image(&body.url).await {
+        Ok(image) => Ok((
+            [
+                (header::CONTENT_TYPE, image.mime_type),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+                (header::CONTENT_DISPOSITION, "attachment".into()),
+                (header::CONTENT_SECURITY_POLICY, "sandbox".into()),
+            ],
+            image.bytes,
+        )
+            .into_response()),
+        Err(e @ crate::fetch::FetchError::NotImage(_)) => {
+            Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string()))
+        }
+        Err(e) => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+    }
 }
 
 /// The models the agent offered, from a `configOptions` list; options may be grouped.
