@@ -603,3 +603,6 @@ export function wrapUp(id, { session, note, repo = 'bo0tzz/sloppod', branch = nu
   settleFrom(item.graph_id, 'dev', [id]);
   return view(item);
 }
+
+/** Whether a run is going on an account (ADR 32). */
+export const autopilotGoing = (account) => autopilotRuns.some((r) => r.account === account && !r.stopped_at && Date.parse(r.ends_at) > Date.now());

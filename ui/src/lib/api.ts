@@ -296,6 +296,20 @@ export type Autopilot = {
   run: AutopilotRun | null;
   runs: AutopilotRun[];
 };
+/** A run the runtime suggests before an account's weekly reset, so quota that would lapse is spent (ADR 32). */
+export type AutopilotSuggestion = {
+  account: string;
+  graph_id: string;
+  graph_name: string;
+  weekly_reset: string;
+  /** How much of the week is left, 0 to 1. */
+  left: number;
+  /** The last five-hour boundary before the reset. */
+  ends_at: string;
+  windows: number;
+  /** How much of the week those windows could use, from the account's past week; null when that doesn't say. */
+  estimate: number | null;
+};
 
 export type ProposalStatus =
   | 'in_review'
@@ -548,6 +562,10 @@ export type Settings = {
   /** The most a session on an endpoint's model may spend, in dollars, where the endpoint keeps a budget per key (a
    * LiteLLM operator proxy); `null` for no limit. */
   session_budget: number | null;
+  /** A run is suggested when an account's weekly reset is within this many hours (0 for never)... */
+  autopilot_suggest_hours: number;
+  /** ...and at least this much of the week is left, 0 to 1. */
+  autopilot_suggest_left: number;
 };
 
 /** Whether proposals are reviewed by another model before a human sees them. */
@@ -649,7 +667,12 @@ export const api = {
   /** What a run aimed at the item would work through, not done or dropped; only those marked unattended are started. */
   autopilotNeeds: (graph: string, item: string) =>
     call<{ items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(graph)}/autopilot/needs/${encodeURIComponent(item)}`),
-  /** `finish` lets its sessions carry on as ordinary ones; `park` parks them now, held as at the run's end. */
+  listAutopilotSuggestions: () =>
+    call<{ suggestions: AutopilotSuggestion[]; recheck_at: string | null }>('GET', '/autopilot/suggestions'),
+  /**
+   * `finish` lets its sessions carry on as ordinary ones; `wrap_up` tells them to wrap up and parks them 20 minutes on;
+   * `park` parks them now, held as at the run's end.
+   */
   stopAutopilotRun: (run: string, sessions: 'finish' | 'wrap_up' | 'park') =>
     call<AutopilotRun>('POST', `/work/autopilot/runs/${encodeURIComponent(run)}/stop`, { sessions }),
   changeGrant: (id: string, grant: string, change: GrantChange) =>
@@ -676,6 +699,8 @@ export const api = {
     sub_session_model?: string | null;
     session_budget?: number | null;
     review?: ReviewPolicy;
+    autopilot_suggest_hours?: number;
+    autopilot_suggest_left?: number;
     timezone?: string;
     instructions?: string | null;
   }) =>

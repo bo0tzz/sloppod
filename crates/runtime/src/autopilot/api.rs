@@ -26,6 +26,7 @@ pub fn routes() -> Router<AppState> {
         .route("/work/graphs/{id}/autopilot/runs", post(start_run))
         .route("/work/graphs/{id}/autopilot/needs/{item}", get(get_needs))
         .route("/work/autopilot/runs/{id}/stop", post(stop_run))
+        .route("/autopilot/suggestions", get(get_suggestions))
 }
 
 /// A run with what it started or woke.
@@ -194,4 +195,12 @@ async fn stop_run(
         .await?
         .ok_or_else(not_found)?;
     Ok(Json(with_sessions(&state, &run).await?))
+}
+
+/// The runs suggested now, before an account's weekly reset.
+async fn get_suggestions(
+    State(state): State<AppState>,
+    User(user): User,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(super::suggest::suggestions(&state, &user).await?))
 }

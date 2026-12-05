@@ -12,6 +12,7 @@
 
 pub mod api;
 pub mod pace;
+pub mod suggest;
 #[cfg(test)]
 mod tests;
 
