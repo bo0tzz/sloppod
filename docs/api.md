@@ -160,7 +160,7 @@ type Session = {
   context?: { used: number; size: number }; // how many tokens of its context are used, of how many, from the `used` and `size` of the latest `usage_update` its agent sent (not one replayed; one kept late, after a newer one, changes nothing); kept while it's parked, and pushed as `_sloppod/session` when it changes (#508). The web UI shows it in the session header, and from 200k on in the session list and as a hint in the composer to start a fresh session for the next task (docs/practice.md, "Short sessions")
   volume_kept: boolean; // whether the user keeps the volume of a stopped session, otherwise removed a week after it stopped
   history_unverified: boolean; // a session from before migration 0048 whose history is closed to other sessions until the owner verifies it with `POST /sessions/{id}/history/verify` (#506); the web UI offers it in the session menu
-  settled_at?: string;    // when it settled, while it's parked for that: every pull request it opened merged or closed and it went quiet (#509, see "News wakes a parked session" below). Any change of phase, waking included, clears it; the web UI lists such sessions under Done
+  settled_at?: string;    // when it settled, while it's parked for that: every pull request it opened merged or closed and it went quiet (#509, see "News wakes a parked session" below). Any change of phase, waking included, clears it; the web UI lists such sessions under Done, unless something in one waits on the user
   tags: { id: string; name: string }[]; // its tags (ADR 31), in the order they were added (see "Tags" below)
 };
 
