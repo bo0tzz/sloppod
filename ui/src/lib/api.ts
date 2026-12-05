@@ -515,8 +515,11 @@ export type DefinitionUpdate = { description?: string; mcp_url?: string; credent
 export type OfferedServer = {
   /** How its source names it, e.g. `toolhive/MCPServer/tools/fetch`: what adding it takes. */
   reference: string;
-  /** The object's name, a suggestion for the definition's. */
+  /** The object's name. */
   name: string;
+  /** Its name as a definition's: what it's added under when granted straight away, and suggested when added. None when
+   * sloppod keeps that name. */
+  grant_as?: string;
   /** The source's kind of object (`MCPServer`, `MCPServerEntry`, …), and which (`namespace/name`). */
   kind: string;
   object: string;

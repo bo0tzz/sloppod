@@ -66,6 +66,7 @@ pub fn shown(server: OfferedServer) -> api::OfferedServer {
     } = server;
     api::OfferedServer {
         reference,
+        grant_as: crate::definitions::suggested_name(&name),
         name,
         kind,
         object,

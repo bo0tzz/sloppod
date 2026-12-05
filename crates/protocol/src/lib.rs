@@ -436,6 +436,10 @@ pub mod api {
         /// How its source names it: what adding it takes, and what a definition made from it follows.
         pub reference: String,
         pub name: String,
+        /// The name it's added under when granted straight from the offer, and suggested when added: its name as a
+        /// definition's. None when that's a name sloppod keeps for itself, or leaves nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub grant_as: Option<String>,
         /// The kind of object it comes from in its source's terms (e.g. `MCPServer`), and which (`namespace/name`).
         pub kind: String,
         pub object: String,

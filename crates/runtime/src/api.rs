@@ -537,13 +537,17 @@ async fn add_grant(
         .ok_or_else(not_found)?;
     let capability = body.capability.trim();
     // A built-in, one of the capabilities the owner defined, or a server a source offers, which becomes one.
-    let defined = match body.params.get("offered").and_then(|r| r.as_str()) {
-        Some(reference) => Some(added(
+    // Nothing is added until the request is found good.
+    let adoption = match body.params.get("offered").and_then(|r| r.as_str()) {
+        Some(reference) => Some(
             crate::definitions::adopt(&state.db, &state.sources, &user, capability, reference)
-                .await?,
-            capability,
-            reference,
-        )?),
+                .await?
+                .map_err(|refused| refusal(refused, capability, reference))?,
+        ),
+        None => None,
+    };
+    let defined = match &adoption {
+        Some(adoption) => Some(adoption.definition.clone()),
         None => crate::definitions::named(&state.db, &user, capability).await?,
     };
     let capability = defined.as_ref().map_or(capability, |d| d.name.as_str());
@@ -583,6 +587,11 @@ async fn add_grant(
         (None, Some(work)) => work,
         (None, None) => Grant::new(capability, json!({})),
     };
+    if let Some(adoption) = &adoption {
+        crate::definitions::add_adopted(&state.db, &user, std::slice::from_ref(adoption))
+            .await?
+            .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+    }
     db::grant(&state.db, id, &grant, body.expires_at).await?;
     // An agent gets its MCP servers when its session starts, so it's restarted for a server granted now.
     let later = if crate::definitions::serves(&grant) {
@@ -886,7 +895,7 @@ async fn create_session(
         Some(item) => Some(free_item(&state, &user, item, new.grants.is_some()).await?),
         None => None,
     };
-    let (grants, repo) = match &new.grants {
+    let (grants, repo, adoptions) = match &new.grants {
         // The starting set as grants: what the user chose, checked.
         Some(wanted) => {
             if new.repo.is_some() || new.capabilities.is_some() {
@@ -908,9 +917,10 @@ async fn create_session(
                     });
                 }
             }
-            crate::starting::from_grants(&state, &user, &wanted, id)
+            let starting = crate::starting::from_grants(&state, &user, &wanted, id)
                 .await?
-                .map_err(bad_request)?
+                .map_err(bad_request)?;
+            (starting.grants, starting.repo, starting.adoptions)
         }
         None => {
             let repos = accessible_repos(&state, &user).await;
@@ -927,7 +937,7 @@ async fn create_session(
             let grants =
                 crate::starting::grants(&offered, new.capabilities.as_deref(), repo.as_deref(), id)
                     .map_err(bad_request)?;
-            (grants, repo)
+            (grants, repo, Vec::new())
         }
     };
     // Its agent's own model access, which isn't on by default for every agent (codex's).
@@ -951,7 +961,10 @@ async fn create_session(
             }
             _ => default_title(prompt),
         });
-    let row = lifecycle::start_session(
+    crate::definitions::add_adopted(&state.db, &user, &adoptions)
+        .await?
+        .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+    let started = lifecycle::start_session(
         &state,
         id,
         lifecycle::NewSession {
@@ -972,8 +985,14 @@ async fn create_session(
             images: &images,
         },
     )
-    .await
-    .map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
+    .await;
+    // A session that didn't start leaves no definitions added for it.
+    if started.is_err()
+        && let Err(e) = crate::definitions::remove_adopted(&state.db, &user, &adoptions).await
+    {
+        tracing::warn!(error = %e, "taking back the definitions added for a session that didn't start");
+    }
+    let row = started.map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
         Ok(failed) => crate::work::api::work_error(failed.0),
         Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     })?;
@@ -1411,23 +1430,30 @@ async fn add_offered(
 }
 
 /// The definition an offered server was added as, or why it wasn't.
-pub(crate) fn added(
+fn added(
     result: crate::definitions::Added,
     name: &str,
     reference: &str,
 ) -> ApiResult<crate::definitions::Definition> {
-    use crate::definitions::Added;
     match result {
-        Added::Done(definition) => Ok(definition),
-        Added::NotOffered => Err(ApiError(
+        crate::definitions::Added::Done(definition) => Ok(definition),
+        refused => Err(refusal(refused, name, reference)),
+    }
+}
+
+/// Why an offered server wasn't added, or can't be granted as `name`.
+pub(crate) fn refusal(refused: crate::definitions::Added, name: &str, reference: &str) -> ApiError {
+    use crate::definitions::Added;
+    match refused {
+        Added::NotOffered => ApiError(
             StatusCode::NOT_FOUND,
             format!("no source offers {reference}"),
-        )),
-        Added::Taken => Err(ApiError(
+        ),
+        Added::Taken | Added::Done(_) => ApiError(
             StatusCode::CONFLICT,
             format!("you have a capability called {name} already"),
-        )),
-        Added::Invalid(why) => Err(bad_request(why)),
+        ),
+        Added::Invalid(why) => bad_request(why),
     }
 }
 

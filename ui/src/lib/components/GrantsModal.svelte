@@ -58,7 +58,7 @@
   ];
   let graph = $state<string>();
   let level = $state<WorkLevel>('track');
-  const grantable = $derived([...builtIn, ...own, ...offers.map((offer) => offer.name)]);
+  const grantable = $derived([...builtIn, ...own]);
   const durations: Record<string, number> = { hour: 3600_000, day: 24 * 3600_000, week: 7 * 24 * 3600_000 };
   const runsOut = [
     { value: 'never', label: 'Never' },
@@ -74,6 +74,11 @@
       capability === 'work' ? ungranted.length > 0 : !session.grants.some((grant) => grant.capability === capability),
     ),
   );
+  /** What the picker offers: the capabilities by name, then the offered servers, by a value no capability's name has. */
+  const options = $derived([
+    ...missing.map((name) => ({ value: name, label: name })),
+    ...offers.map((offer) => ({ value: `offered:${offer.reference}`, label: `${offer.name} (offered)` })),
+  ]);
   let capability = $state<string>();
   let lasts = $state('never');
   let busy = $state(false);
@@ -135,12 +140,13 @@
   async function add() {
     const chosen = capability;
     if (!chosen || (chosen === 'work' && !graph)) return;
-    const offer = offers.find((o) => o.name === chosen);
+    const offer = offers.find((o) => `offered:${o.reference}` === chosen);
+    const name = offer?.name ?? chosen;
     const params = chosen === 'work' && graph ? { graph, level } : offer ? { offered: offer.reference } : undefined;
-    if (await act(() => api.grantSession(session.id, chosen, expiry(lasts) ?? undefined, params))) {
+    if (await act(() => api.grantSession(session.id, name, expiry(lasts) ?? undefined, params))) {
       if (offer) {
         offers = offers.filter((o) => o !== offer);
-        own = [...own, chosen];
+        own = [...own, name];
       }
       capability = undefined;
       graph = undefined;
@@ -239,7 +245,7 @@
           </li>
         {/each}
       </ul>
-      {#if changeable && (missing.length > 0 || onAddRepo)}
+      {#if changeable && (options.length > 0 || onAddRepo)}
         <div class="flex flex-col gap-2 rounded-lg bg-light-50 p-3" data-testid="add-grant">
           <div class="flex items-center gap-2">
             <Text size="small" class="grow font-semibold">Add a grant</Text>
@@ -247,11 +253,11 @@
               <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiSourceRepository} onclick={onAddRepo}>Add a repository…</Button>
             {/if}
           </div>
-          {#if missing.length > 0}
+          {#if options.length > 0}
             <div class="flex flex-wrap items-end gap-2">
               <div class="min-w-40 grow">
                 <Field label="Grant">
-                  <Select size="small" options={missing.map((name) => ({ value: name, label: offers.some((o) => o.name === name) ? `${name} (offered)` : name }))} bind:value={capability} placeholder="Capability" />
+                  <Select size="small" {options} bind:value={capability} placeholder="Capability" />
                 </Field>
               </div>
               {#if capability === 'work'}

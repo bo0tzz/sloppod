@@ -3,7 +3,6 @@
   import { mdiPencilOutline, mdiPlus, mdiTrashCanOutline } from '@mdi/js';
   import { api, type Credential, type Definition, type OfferedServer } from '#lib/api.ts';
   import { opensForAdding } from '#lib/forms.ts';
-  import { suggestedName } from '#lib/offered.ts';
 
   /** The user's `token` credentials, which a definition can attach to its requests; `version` changes when they do, which
    * can detach one from a definition (deleting a token does). */
@@ -84,7 +83,7 @@
       url = next.definition.mcp_url;
       credential = next.definition.credential_id ?? NONE;
     } else if (next.kind === 'offered') {
-      name = suggestedName(next.server);
+      name = next.server.grant_as ?? '';
     }
   }
 

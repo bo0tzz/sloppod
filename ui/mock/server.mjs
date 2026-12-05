@@ -89,6 +89,16 @@ const offered = [
     available: false,
     headers: [],
   },
+  {
+    // Named like a built-in: it's added under a name of the user's choosing, never granted straight away.
+    reference: 'toolhive/MCPServer/tools/github',
+    name: 'github',
+    kind: 'MCPServer',
+    object: 'tools/github',
+    url: 'http://mcp-github-proxy.tools.svc.cluster.local:8080/mcp',
+    available: true,
+    headers: [],
+  },
 ];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
@@ -2819,10 +2829,21 @@ function adoptOffered(name, reference) {
   return { definition };
 }
 
+/** An offered server as the runtime lists it, with the name it's added under (`definitions::suggested_name`). */
+function shownOffered(server) {
+  const name = server.name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^[^a-z]+/, '')
+    .slice(0, 32)
+    .replace(/-+$/, '');
+  return { ...server, ...(name && !RESERVED_NAMES.includes(name) ? { grant_as: name } : {}) };
+}
+
 function handleCapabilities(req, res, parts) {
   const method = req.method;
   if (parts.length === 1 && method === 'GET') return json(res, 200, definitions.map(shownDefinition));
-  if (parts.length === 2 && parts[1] === 'offered' && method === 'GET') return json(res, 200, offered);
+  if (parts.length === 2 && parts[1] === 'offered' && method === 'GET') return json(res, 200, offered.map(shownOffered));
   if (parts.length === 2 && parts[1] === 'offered' && method === 'POST') {
     return readBody(req).then((body) => {
       const server = offered.find((o) => o.reference === body.reference);

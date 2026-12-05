@@ -4800,6 +4800,8 @@ test("an offered server that needs no credential is granted straight away, and a
     // One that takes a header from a Secret, or isn't available, has to be added in Settings first.
     await expect(page.getByRole('option', { name: /kubesearch/ })).toHaveCount(0);
     await expect(page.getByRole('option', { name: /notion/ })).toHaveCount(0);
+    // One named like a built-in is added under another name in Settings first.
+    await expect(page.getByRole('option', { name: 'github (offered)' })).toHaveCount(0);
     await page.getByRole('option', { name: 'victoriatraces (offered)' }).click();
     await grants.getByTestId('add-grant').getByRole('button', { name: 'Grant' }).click();
     await expect(grants.getByTestId('grant-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
@@ -4821,6 +4823,7 @@ test("the card starts a session with an offered server, added as the user's", as
     const card = page.getByTestId('starting-card');
     await expect(card.getByTestId('capability-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
     await expect(card.getByTestId('capability-kubesearch')).toHaveCount(0);
+    await expect(card.getByTestId('capability-github')).toHaveCount(1);
     await card.getByTestId('capability-victoriatraces').getByRole('checkbox').click();
     await page.getByRole('textbox', { name: 'Prompt' }).fill('Look at the traces');
     await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');

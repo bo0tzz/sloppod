@@ -11,7 +11,7 @@ use uuid::Uuid;
 use sloppod_protocol::api::StartingGrant;
 
 use crate::credentials::{CHATGPT, CredentialRow, token_reaches};
-use crate::definitions::Definition;
+use crate::definitions::{Adoption, Definition};
 use crate::work::WorkGraph;
 use crate::work::agent::{grant_of, graph_param};
 use crate::{AppState, api, proposals};
@@ -265,39 +265,63 @@ fn linked_repos(items: &[crate::work::Item]) -> Vec<&str> {
 }
 
 /// A starting set given as grants, checked and made into a new session's grants, with the repository it's about (the
-/// first one): every session's own (`capabilities::always`), then those asked for, in order.
+/// first one): every session's own (`capabilities::always`), then those asked for, in order. Offered servers granted
+/// straight from the offer come as the owner's definitions, those to add among them added only by the caller, once
+/// the session is being made ([`crate::definitions::add_adopted`]).
 pub async fn from_grants(
     state: &AppState,
     owner: &str,
     wanted: &[StartingGrant],
     session: Uuid,
-) -> anyhow::Result<Result<(Vec<Grant>, Option<String>), String>> {
+) -> anyhow::Result<Result<Starting, String>> {
     let offered = offered(state, owner).await?;
     let app_repos = api::accessible_repos(state, owner).await;
     let tokens = state.credentials.github_users(owner).await?;
     // A server a source offers (`{offered}`) is granted as the owner's definition following it, added if need be.
     let mut wanted = wanted.to_vec();
+    let mut adoptions: Vec<Adoption> = Vec::new();
     for want in &mut wanted {
         let Some(reference) = want.params.get("offered").and_then(|r| r.as_str()) else {
             continue;
         };
-        let result = crate::definitions::adopt(
-            &state.db,
-            &state.sources,
-            owner,
-            &want.capability,
-            reference,
-        )
-        .await?;
-        match api::added(result, &want.capability, reference) {
-            Ok(definition) => {
-                want.capability = definition.name;
-                want.params = Value::Null;
+        let same = |a: &&Adoption| {
+            a.definition
+                .source
+                .as_ref()
+                .is_some_and(|s| s.reference == reference)
+        };
+        let definition = match adoptions.iter().find(same) {
+            Some(adoption) => adoption.definition.clone(),
+            None => {
+                let adopted = crate::definitions::adopt(
+                    &state.db,
+                    &state.sources,
+                    owner,
+                    &want.capability,
+                    reference,
+                )
+                .await?;
+                match adopted {
+                    Ok(adoption) => {
+                        adoptions.push(adoption.clone());
+                        adoption.definition
+                    }
+                    Err(refused) => {
+                        return Ok(Err(api::refusal(refused, &want.capability, reference).1));
+                    }
+                }
             }
-            Err(api::ApiError(_, why)) => return Ok(Err(why)),
-        }
+        };
+        want.capability = definition.name;
+        want.params = Value::Null;
     }
-    let definitions = crate::definitions::list(&state.db, owner).await?;
+    let mut definitions = crate::definitions::list(&state.db, owner).await?;
+    definitions.extend(
+        adoptions
+            .iter()
+            .filter(|a| a.new)
+            .map(|a| a.definition.clone()),
+    );
     let graphs = crate::work::list_graphs(&state.db, owner).await?;
     Ok(build(
         &wanted,
@@ -307,7 +331,20 @@ pub async fn from_grants(
         &definitions,
         &graphs,
         session,
-    ))
+    )
+    .map(|(grants, repo)| Starting {
+        grants,
+        repo,
+        adoptions,
+    }))
+}
+
+/// A new session's grants from its starting set, the repository it's about, and the offered servers it's granted
+/// straight from the offer, to add as the owner's definitions when it's made.
+pub struct Starting {
+    pub grants: Vec<Grant>,
+    pub repo: Option<String>,
+    pub adoptions: Vec<Adoption>,
 }
 
 /// [`from_grants`], given what the owner has: the built-ins offered them, the repositories their GitHub App reaches,
