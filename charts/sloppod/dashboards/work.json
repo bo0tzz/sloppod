@@ -675,7 +675,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(claude_code.cost.usage{}[$__range]))",
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(claude_code.cost.usage{sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -699,7 +699,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(claude_code.cost.usage{}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
+          "expr": "sum by (sloppod.model, sloppod.session.kind) (increase(claude_code.cost.usage{sloppod.session.owner=~\"$owner\"}[$__range])) / sum by (sloppod.model, sloppod.session.kind) (increase(sloppod.events{event.name=\"sloppod.pull_request.merged\", sloppod.session.owner=~\"$owner\"}[$__range]))",
           "refId": "C",
           "legendFormat": "__auto",
           "range": false,

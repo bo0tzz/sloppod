@@ -661,9 +661,9 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.quota.window) (sloppod.quota.utilization{sloppod.credential.owner=~\"$owner\"})",
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id, sloppod.quota.window) (sloppod.quota.utilization{sloppod.credential.owner=~\"$owner\"})",
           "refId": "A",
-          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}} {{sloppod.quota.window}}",
+          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}} {{sloppod.credential.id}} {{sloppod.quota.window}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -728,9 +728,9 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.credential.owner, sloppod.credential.kind) (sloppod.quota.sessions_in_turn{sloppod.credential.owner=~\"$owner\"})",
+          "expr": "sum by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.sessions_in_turn{sloppod.credential.owner=~\"$owner\"})",
           "refId": "A",
-          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}}",
+          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}} {{sloppod.credential.id}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -790,9 +790,9 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind) (sloppod.quota.limited{sloppod.credential.owner=~\"$owner\"})",
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id) (sloppod.quota.limited{sloppod.credential.owner=~\"$owner\"})",
           "refId": "A",
-          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}}",
+          "legendFormat": "{{sloppod.credential.owner}} {{sloppod.credential.kind}} {{sloppod.credential.id}}",
           "range": true,
           "instant": false,
           "format": "time_series"
@@ -853,7 +853,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.quota.window) (sloppod.quota.utilization{sloppod.credential.owner=~\"$owner\"})",
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id, sloppod.quota.window) (sloppod.quota.utilization{sloppod.credential.owner=~\"$owner\"})",
           "refId": "A",
           "legendFormat": "__auto",
           "range": false,
@@ -865,7 +865,7 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.quota.window) (sloppod.quota.resets_at{sloppod.credential.owner=~\"$owner\"}) * 1000",
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.id, sloppod.quota.window) (sloppod.quota.resets_at{sloppod.credential.owner=~\"$owner\"}) * 1000",
           "refId": "B",
           "legendFormat": "__auto",
           "range": false,
@@ -888,7 +888,8 @@
               "Value #A": "Used",
               "Value #B": "Starts over",
               "sloppod.credential.owner": "Owner",
-              "sloppod.credential.kind": "Account",
+              "sloppod.credential.kind": "Kind",
+              "sloppod.credential.id": "Account",
               "sloppod.quota.window": "Window"
             }
           }
