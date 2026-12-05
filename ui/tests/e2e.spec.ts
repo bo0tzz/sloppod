@@ -39,10 +39,13 @@ async function finishTurn(page: Page) {
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
 }
 
-/** Rejects the proposal a finished turn leaves, so nothing in the session waits on the user. */
+/** Rejects the proposal a finished turn leaves, so nothing in the session waits on the user, and waits out the turn
+ * the agent takes on hearing of it, which would otherwise end after whatever the test does next. */
 async function rejectProposal(page: Page, session: string) {
   const proposals: { id: string; status: string }[] = await (await page.request.get(`/api/v1/proposals?session=${session}`)).json();
   await page.request.post(`/api/v1/proposals/${proposals.find((p) => p.status === 'pending')!.id}/reject`, { data: {} });
+  await expect(agentMessages(page).filter({ hasText: "Understood, I'll leave that be." })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
 }
 
 test('creates a session and streams the agent output', async ({ page }) => {
@@ -4057,13 +4060,14 @@ test('a settled session whose snoozed highlight comes back is listed as waiting 
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Highlight: Check the CI run in sloppod');
   await expect(page.getByTestId('side-panel').getByTestId('highlight-item')).toHaveCount(1);
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
   const [highlight] = await (await page.request.get(`/api/v1/sessions/${id}/highlights`)).json();
   await page.request.post(`/api/v1/sessions/${id}/highlights/${highlight.id}/snooze`, {
-    data: { until: new Date(Date.now() + 3000).toISOString() },
+    data: { until: new Date(Date.now() + 8000).toISOString() },
   });
   await page.request.post(`/_mock/settle?session=${id}`);
-  const done = page.getByTestId('done-sessions').getByTestId('session-row').filter({ hasText: 'Check the CI run' });
-  const listed = page.getByTestId('session-list').getByTestId('session-row').filter({ hasText: 'Check the CI run' });
+  const done = page.getByTestId('done-sessions').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  const listed = page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
   // Put aside while it's snoozed.
   await expect(done).toBeVisible();
   await expect(listed).toHaveCount(0);
