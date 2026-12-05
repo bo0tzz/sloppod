@@ -120,7 +120,7 @@
         {/if}
         {#if session.context && session.context.used >= CONTEXT_FULL}
           <span aria-hidden="true">·</span>
-          <span class="shrink-0" title="{tokens(session.context.used)} of {tokens(session.context.size)} tokens of context used" data-testid="session-context">{tokens(session.context.used)} context</span>
+          <span class="text-warning shrink-0" title="{tokens(session.context.used)} of {tokens(session.context.size)} tokens of context used" data-testid="session-context">{tokens(session.context.used)}{compact ? '' : ' context'}</span>
         {/if}
         {#if session.parent_id && session.model}
           <span aria-hidden="true">·</span>
