@@ -2874,7 +2874,10 @@ test('choosing no repository sends none, though the message names one', async ({
   const card = page.getByTestId('starting-card');
   await page.getByRole('textbox', { name: 'Prompt' }).fill('Fix the build in bo0tzz/sloppod');
   await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/sloppod');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
   await card.getByRole('button', { name: 'Remove repository' }).click();
+  // It's no longer there, so the card no longer says it added it.
+  await expect(card.getByTestId('starting-source')).toHaveText('');
   await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
   await expect(page.getByTestId('session-subtitle')).toHaveText('No repository');
@@ -6633,6 +6636,20 @@ test('a session can be started for any open item from its graph', async ({ page 
   // Claimed, it can't be started again from the graph.
   await page.goto(`/work/${graph}`);
   await expect(page.getByRole('link', { name: `Start a session for ${title}` })).toHaveCount(0);
+});
+
+test('a repository only the work item names is added as the work item\'s', async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Prune the cache ${Math.random().toString(36).slice(2, 8)}`;
+  // It links no issue: the repository is only in its description.
+  const item = await (
+    await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title, description: 'In bo0tzz/memini.' } })
+  ).json();
+  await page.goto(`/new?item=${item.id}`);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(`Work on "${title}".`);
+  const card = page.getByTestId('starting-card');
+  await expect(card.getByTestId('starting-repo').getByRole('combobox', { name: 'Repository' })).toHaveValue('bo0tzz/memini');
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/memini, from the work item');
 });
 
 test('a draft typed while the item it was opened for loads is kept', async ({ page }) => {

@@ -144,6 +144,8 @@ export type StartingGrant = {
  * the defaults plus a repository the message names, never less. */
 export type StartingSet = {
   repo: string | null;
+  /** Where `repo` was found: the message, or the work item the session is for. */
+  repo_from: 'message' | 'work_item' | null;
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];

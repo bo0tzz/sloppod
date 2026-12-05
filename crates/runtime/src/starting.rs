@@ -73,28 +73,41 @@ pub fn grants(
     Ok(grants)
 }
 
-/// The starting set suggested for a first message (#232): `{repo, capabilities, offered}`. It starts from what's on
-/// by default and only ever adds to it: a repository the message (or the work item it's for) names, which the user's
-/// GitHub App reaches. No model judges it, so it never leaves out what the user wants on almost every session: a
+/// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered}`. It starts from
+/// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
+/// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches; `repo_from` says which. No model judges it, so it never leaves out what the user wants on almost every session: a
 /// missing grant stalls a session partway, while an extra one costs little in a pod whose outward actions are
 /// proposals. `offered` is everything the user can choose from.
-pub async fn suggest(state: &AppState, owner: &str, prompt: &str) -> anyhow::Result<Value> {
+pub async fn suggest(
+    state: &AppState,
+    owner: &str,
+    prompt: &str,
+    item: Option<&str>,
+) -> anyhow::Result<Value> {
     let repos = api::accessible_repos(state, owner).await;
-    Ok(matched(prompt, &repos, &offered(state, owner).await?))
+    Ok(matched(prompt, item, &repos, &offered(state, owner).await?))
 }
 
-fn matched(prompt: &str, repos: &[String], offered: &[&'static str]) -> Value {
+fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'static str]) -> Value {
+    let (repo, from) = match api::derive_repo(prompt, repos) {
+        Some(repo) => (Some(repo), Some("message")),
+        None => match item.and_then(|item| api::derive_repo(item, repos)) {
+            Some(repo) => (Some(repo), Some("work_item")),
+            None => (None, None),
+        },
+    };
     json!({
-        "repo": api::derive_repo(prompt, repos),
+        "repo": repo,
+        "repo_from": from,
         "capabilities": on_by_default(offered),
         "offered": offered,
     })
 }
 
-/// What a starting set is suggested from for a session started for a work item (ADR 30): the draft, then the item's
-/// title, description and the repositories it's about ([`item_repos`]), which the draft only names.
-pub fn with_item(draft: &str, item: &crate::work::Item, graph: &[crate::work::Item]) -> String {
-    let mut text = format!("{draft}\n\nThe work item: {}\n", item.title);
+/// What a starting set's repository is matched from for a session started for a work item (ADR 30), when the draft
+/// names none: the item's title, description and the repositories it's about ([`item_repos`]).
+pub fn with_item(item: &crate::work::Item, graph: &[crate::work::Item]) -> String {
+    let mut text = format!("The work item: {}\n", item.title);
     if !item.description.trim().is_empty() {
         text.push_str(&format!("{}\n", item.description.trim()));
     }
@@ -308,34 +321,47 @@ mod tests {
                 link("pull_request", "bo0tzz/sloppod#13"),
             ],
         );
-        let text = with_item("Work on \"Tidy the parser\".", &linked, &[]);
+        let text = with_item(&linked, &[]);
         assert_eq!(
             text,
-            "Work on \"Tidy the parser\".\n\nThe work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
+            "The work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
         );
-        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/sloppod");
+        let draft = "Work on \"Tidy the parser\".";
+        let suggested = matched(draft, Some(&text), &repos(), OFFERED);
+        assert_eq!(suggested["repo"], "bo0tzz/sloppod");
+        assert_eq!(suggested["repo_from"], "work_item");
+        // One the draft names comes first, and says so.
+        let named = matched("Do it in dotfiles", Some(&text), &repos(), OFFERED);
+        assert_eq!(named["repo"], "bo0tzz/dotfiles");
+        assert_eq!(named["repo_from"], "message");
 
         // An item that links nothing is about its nearest ancestor's repository that links one, past one that doesn't.
         let parent = item(2, Some(3), vec![]);
         let grandparent = item(3, None, vec![link("issue", "bo0tzz/dotfiles#4")]);
         let bare = item(4, Some(2), vec![]);
         let graph = [linked.clone(), parent.clone(), grandparent, bare.clone()];
-        let text = with_item("Go.", &bare, &graph);
-        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/dotfiles");
+        let text = with_item(&bare, &graph);
+        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        assert_eq!(suggested["repo"], "bo0tzz/dotfiles");
+        assert_eq!(suggested["repo_from"], "work_item");
 
         // With none up the tree, the graph's, if all its items link the one repository.
         let unparented = item(5, None, vec![]);
         let one = [linked.clone(), parent.clone(), unparented.clone()];
-        let text = with_item("Go.", &unparented, &one);
-        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], "bo0tzz/sloppod");
-        let text = with_item("Go.", &unparented, &graph);
-        assert_eq!(matched(&text, &repos(), OFFERED)["repo"], Value::Null);
+        let text = with_item(&unparented, &one);
+        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        assert_eq!(suggested["repo"], "bo0tzz/sloppod");
+        assert_eq!(suggested["repo_from"], "work_item");
+        let text = with_item(&unparented, &graph);
+        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        assert_eq!(suggested["repo"], Value::Null);
+        assert_eq!(suggested["repo_from"], Value::Null);
     }
 
     #[test]
     fn a_suggestion_starts_from_the_defaults_and_only_adds() {
         // Nothing named: everything on by default, never fewer (codex is chosen, never suggested).
-        let plain = matched("What's a monad?", &repos(), OFFERED);
+        let plain = matched("What's a monad?", None, &repos(), OFFERED);
         assert_eq!(plain["repo"], Value::Null);
         assert_eq!(plain["capabilities"], json!(["github", "packages"]));
         assert_eq!(plain["offered"], json!(OFFERED));
@@ -343,15 +369,17 @@ mod tests {
         // A repository the message names is added, as GitHub spells it; the defaults stay.
         let named = matched(
             "the CI cache in BO0TZZ/sloppod is broken",
+            None,
             &repos(),
             OFFERED,
         );
         assert_eq!(named["repo"], "bo0tzz/sloppod");
+        assert_eq!(named["repo_from"], "message");
         assert_eq!(named["capabilities"], json!(["github", "packages"]));
 
         // One the GitHub App doesn't reach isn't.
         assert_eq!(
-            matched("tidy up evil/repo", &repos(), OFFERED)["repo"],
+            matched("tidy up evil/repo", None, &repos(), OFFERED)["repo"],
             Value::Null
         );
     }

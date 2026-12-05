@@ -68,11 +68,20 @@
   const touched = { repos: false, capabilities: false };
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
   /** Fills the card's repository in from the item or the suggestion, unless the user changed it. */
-  function suggestRepo(repo: string | null) {
+  function suggestRepo(set: StartingSet | null) {
     if (touched.repos) return;
-    const chosen = itemRepo ?? repo;
+    const chosen = itemRepo ?? set?.repo ?? null;
     rows = suggestedRows(chosen);
-    added = !chosen ? null : itemRepo ? `Added ${chosen}, linked from the work item` : `Added ${chosen}, named in your message`;
+    added = !chosen
+      ? null
+      : itemRepo || set?.repo_from === 'work_item'
+        ? `Added ${chosen}, from the work item`
+        : `Added ${chosen}, named in your message`;
+  }
+  /** The user changed the repositories: they're theirs from now on, and no longer the suggestion's. */
+  function touchRepos() {
+    touched.repos = true;
+    added = null;
   }
   /** Advances with every change to the draft, so an answer to an earlier one is dropped, debounce or not. */
   let generation = 0;
@@ -101,7 +110,7 @@
           fresh = true;
           suggested = true;
           shown = set;
-          suggestRepo(set.repo);
+          suggestRepo(set);
           if (!touched.capabilities) capabilities = set.capabilities;
         }
         return set;
@@ -220,7 +229,7 @@
   }
 
   function changeRow(id: number, change: Partial<RepoRow>) {
-    touched.repos = true;
+    touchRepos();
     rows = rows.map((row) => (row.id === id ? { ...row, ...change } : row));
   }
 
@@ -355,11 +364,11 @@
             {added}
             onTitle={(value) => (title = value)}
             onAddRepo={() => {
-              touched.repos = true;
+              touchRepos();
               rows = [...rows, { id: nextRow++, repo: '', credential: null }];
             }}
             onRemoveRepo={(id) => {
-              touched.repos = true;
+              touchRepos();
               rows = rows.filter((row) => row.id !== id);
             }}
             onRepo={(id, repo) => changeRow(id, { repo })}

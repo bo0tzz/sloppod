@@ -127,7 +127,8 @@ type StartingGrant = {
 // A suggested starting set (ADR 2, #232). Advisory: the UI shows it as a card the user edits, and sends what the
 // card says with POST /api/v1/sessions, which checks it again. It only ever adds to the defaults: no model judges it.
 type StartingSet = {
-  repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or none
+  repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
+  repo_from: "message" | "work_item" | null; // which of them named it
   capabilities: string[]; // all those on by default (not "codex")
   offered: string[];     // the built-ins the user can choose from
 };
