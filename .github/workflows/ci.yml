@@ -185,6 +185,16 @@ jobs:
         run: |
           ! helm template charts/sloppod --set image.tag=v0.0.0 --set session.image.tag=v0.0.0 \
             --set database.existingSecret=db --set masterKey.existingSecret=key | grep -q 'name: SLOPPOD_BUILD'
+      # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
+      - name: The chart renders its dashboards and alert rules
+        run: |
+          for kind in VMRule PrometheusRule; do
+            out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key \
+              --set telemetry.dashboards.enabled=true --set telemetry.alerts.enabled=true \
+              --set telemetry.alerts.kind=$kind)
+            [ "$(grep -c 'grafana_dashboard: "1"' <<< "$out")" = 3 ]
+            grep -q "^kind: $kind$" <<< "$out"
+          done
       - name: Build the session image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
