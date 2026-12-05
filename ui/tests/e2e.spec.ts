@@ -4189,7 +4189,7 @@ test('the list page folds sub-sessions under their parent into a line saying how
   const child = await (await page.request.post(`/_mock/spawn?parent=${parent}&task=Fix%20the%20card%20docs`)).json();
 
   await page.goto('/');
-  const toggle = page.getByTestId('session-list').locator('li').filter({ has: sessionCard(page, parent) }).getByTestId('sub-sessions-toggle');
+  const toggle = page.getByTestId('session-list').locator('li').filter({ has: page.locator(`[data-testid="session-row"][href="/sessions/${parent}"]`) }).getByTestId('sub-sessions-toggle');
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await expect(sessionCard(page, child.id)).toHaveCount(0);
   await expect(toggle).toContainText(/^\s*1 sub-session\b/);
