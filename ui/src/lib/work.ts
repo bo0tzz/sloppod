@@ -1,12 +1,7 @@
 import type { WorkEvent, WorkItem, WorkLink, WorkState } from '#lib/api.ts';
 
-/** The states in the order a graph's page groups them, after its ready list. */
-export const states: { state: WorkState; label: string }[] = [
-  { state: 'active', label: 'Active' },
-  { state: 'open', label: 'Open, not ready' },
-  { state: 'done', label: 'Done' },
-  { state: 'dropped', label: 'Dropped' },
-];
+/** Done or dropped: nothing more happens to it. */
+export const settled = (item: Pick<WorkItem, 'state'>) => item.state === 'done' || item.state === 'dropped';
 
 export const stateColor: Record<WorkState, 'primary' | 'secondary' | 'success' | 'info'> = {
   open: 'info',
@@ -31,6 +26,13 @@ export function linkHref(link: Pick<WorkLink, 'kind' | 'target'>): string | null
   return null;
 }
 
+/** A link in a row's few characters: `#12` for an issue or pull request, as `linkLabel` for the rest. */
+export function linkShort(link: Pick<WorkLink, 'kind' | 'target'>): string {
+  const github = /#(\d+)$/.exec(link.target);
+  if (github && (link.kind === 'issue' || link.kind === 'pull_request')) return `#${github[1]}`;
+  return linkLabel(link);
+}
+
 export function linkLabel(link: Pick<WorkLink, 'kind' | 'target'>): string {
   const kind = linkKinds.find((k) => k.value === link.kind)?.label ?? link.kind;
   const short = link.kind === 'session' || link.kind === 'proposal' ? link.target.slice(0, 8) : link.target;
@@ -53,6 +55,60 @@ export function tree(items: WorkItem[]): { item: WorkItem; depth: number }[] {
   };
   walk(null, 0);
   return out;
+}
+
+/** What it's part of, outermost first. */
+export function ancestors(item: WorkItem, items: WorkItem[]): WorkItem[] {
+  const byId = new Map(items.map((i) => [i.id, i]));
+  const chain: WorkItem[] = [];
+  for (let at = item.parent_id ? byId.get(item.parent_id) : undefined; at && !chain.includes(at); at = at.parent_id ? byId.get(at.parent_id) : undefined) {
+    chain.unshift(at);
+  }
+  return chain;
+}
+
+/** How many of an item's parts, at any depth, are done or dropped, of how many. */
+export function progress(item: WorkItem, items: WorkItem[]): { settled: number; total: number } {
+  const count = { settled: 0, total: 0 };
+  for (const part of items.filter((i) => i.parent_id === item.id)) {
+    const below = progress(part, items);
+    count.total += 1 + below.total;
+    count.settled += (settled(part) ? 1 : 0) + below.settled;
+  }
+  return count;
+}
+
+/**
+ * The rows of a graph's tree as shown: done and dropped items only with `finished`, nothing under a collapsed item,
+ * and with a `filter`, only the items whose title has it and what they're part of, whatever is collapsed.
+ */
+export function visibleTree(
+  items: WorkItem[],
+  { finished, collapsed, filter }: { finished: boolean; collapsed: Set<string>; filter: string },
+): { item: WorkItem; depth: number; parts: number }[] {
+  const needle = filter.trim().toLowerCase();
+  const matched = new Set<string>();
+  if (needle) {
+    for (const item of items) {
+      if (!item.title.toLowerCase().includes(needle) || (!finished && settled(item))) continue;
+      matched.add(item.id);
+      for (const above of ancestors(item, items)) matched.add(above.id);
+    }
+  }
+  const rows: { item: WorkItem; depth: number; parts: number }[] = [];
+  /** The depth of the item whose parts are left out, while walking them. */
+  let skipBelow: number | null = null;
+  for (const { item, depth } of tree(items)) {
+    if (skipBelow !== null && depth > skipBelow) continue;
+    skipBelow = null;
+    if (needle ? !matched.has(item.id) : !finished && settled(item)) {
+      skipBelow = depth;
+      continue;
+    }
+    rows.push({ item, depth, parts: items.filter((i) => i.parent_id === item.id).length });
+    if (!needle && collapsed.has(item.id)) skipBelow = depth;
+  }
+  return rows;
 }
 
 /** The siblings of an item, by rank: the items with the same parent. */

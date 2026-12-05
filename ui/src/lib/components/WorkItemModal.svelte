@@ -1,24 +1,31 @@
 <script lang="ts">
   import { Alert, Badge, Button, Checkbox, Field, IconButton, Input, ModalBody, Select, Text, Textarea } from '@immich/ui';
-  import { mdiArrowDown, mdiArrowUp, mdiClose, mdiFileTreeOutline, mdiPlayCircleOutline } from '@mdi/js';
-  import { onMount } from 'svelte';
+  import { mdiArrowDown, mdiArrowUp, mdiClose, mdiFileTreeOutline, mdiPencilOutline, mdiPlayCircleOutline, mdiPlus } from '@mdi/js';
+  import { untrack } from 'svelte';
   import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
-  import { describeEvent, linkHref, linkKinds, linkLabel, siblings, stateColor } from '#lib/work.ts';
+  import { ancestors, describeEvent, linkHref, linkKinds, linkLabel, siblings, stateColor } from '#lib/work.ts';
   import Dialog from './Dialog.svelte';
+  import Markdown from './Markdown.svelte';
 
-  /** An item of a work graph (ADR 30): what it is, what it links to and waits on, and its history, all changeable. */
+  /**
+   * An item of a work graph (ADR 30): what it is, what it links to and waits on, and its history, all changeable. The
+   * items it names (what it's part of, its parts, blockers and what it blocks) open in its place (`onOpen`).
+   */
   let {
     itemId,
     items,
     onChanged,
+    onOpen,
     onClose,
-  }: { itemId: string; items: WorkItem[]; onChanged: () => Promise<void>; onClose: () => void } = $props();
+  }: { itemId: string; items: WorkItem[]; onChanged: () => Promise<void>; onOpen: (id: string) => void; onClose: () => void } = $props();
 
   const item = $derived(items.find((i) => i.id === itemId));
-  const titleOf = (id: unknown) => items.find((i) => i.id === id)?.title ?? String(id).slice(0, 8);
+  const byId = $derived(new Map(items.map((i) => [i.id, i])));
+  const titleOf = (id: unknown) => byId.get(id as string)?.title ?? String(id).slice(0, 8);
   const others = $derived(items.filter((i) => i.id !== itemId));
   const parts = $derived(items.filter((i) => i.parent_id === itemId).sort((a, b) => a.rank - b.rank));
+  const path = $derived(item ? ancestors(item, items) : []);
 
   let history = $state<WorkEvent[]>([]);
   let busy = $state(false);
@@ -27,19 +34,34 @@
   let title = $state('');
   let description = $state('');
   let unattended = $state(false);
+  let addingLink = $state(false);
+  let addingBlocker = $state(false);
   let blocker = $state<string>();
   let linkKind = $state<WorkLinkKind>('issue');
   let linkTarget = $state('');
   let linkRole = $state<'completes' | 'related'>('completes');
 
+  /** Loads the history of the item shown; an answer for an item no longer shown is dropped. */
   async function loadHistory() {
+    const asked = itemId;
+    let loaded: WorkEvent[] = [];
     try {
-      history = await api.workItemHistory(itemId);
+      loaded = await api.workItemHistory(asked);
     } catch {
-      history = [];
+      // Shown as empty.
     }
+    if (asked === itemId) history = loaded;
   }
-  onMount(loadHistory);
+  // Again for another item opened in this one's place, which starts afresh.
+  $effect(() => {
+    void itemId;
+    untrack(() => {
+      editing = addingLink = addingBlocker = false;
+      error = null;
+      history = [];
+      void loadHistory();
+    });
+  });
 
   /** Runs a change, then reloads the graph and the history; a refusal is shown, not thrown. */
   async function act(change: () => Promise<unknown>): Promise<boolean> {
@@ -91,20 +113,91 @@
   }
 
   async function addLink() {
-    if (await act(() => api.addWorkLink(itemId, { kind: linkKind, target: linkTarget.trim(), role: linkRole }))) linkTarget = '';
+    if (await act(() => api.addWorkLink(itemId, { kind: linkKind, target: linkTarget.trim(), role: linkRole }))) {
+      linkTarget = '';
+      addingLink = false;
+    }
+  }
+
+  async function addBlocker() {
+    const chosen = blocker;
+    if (chosen && (await act(() => api.addWorkBlock(chosen, itemId)))) {
+      blocker = undefined;
+      addingBlocker = false;
+    }
   }
 
   const undone = $derived(new Set(history.map((e) => e.undoes).filter(Boolean)));
 </script>
 
+{#snippet itemButton(id: string)}
+  {@const other = byId.get(id)}
+  <button type="button" class="hover:underline text-start" onclick={() => onOpen(id)}>{other?.title ?? id.slice(0, 8)}</button>
+  {#if other}<Badge size="tiny" shape="round" color={stateColor[other.state]}>{other.state}</Badge>{/if}
+{/snippet}
+
+{#snippet heading(text: string, action?: { label: string; icon: string; onclick: () => void })}
+  <div class="flex items-center gap-2">
+    <Text size="small" class="font-semibold">{text}</Text>
+    {#if action}
+      <Button size="tiny" shape="round" variant="ghost" leadingIcon={action.icon} disabled={busy} onclick={action.onclick}>{action.label}</Button>
+    {/if}
+  </div>
+{/snippet}
+
 <Dialog title={item?.title ?? 'Item'} icon={mdiFileTreeOutline} size="medium" {onClose}>
   <ModalBody>
     {#if item}
       <div class="flex flex-col gap-5 pb-4" data-testid="work-item-detail">
+        {#if path.length > 0}
+          <nav class="text-muted -mt-2 flex flex-wrap items-center gap-1 text-xs" aria-label="Part of" data-testid="work-item-path">
+            {#each path as above, index (above.id)}
+              {#if index > 0}<span>›</span>{/if}
+              <button type="button" class="hover:underline" onclick={() => onOpen(above.id)}>{above.title}</button>
+            {/each}
+          </nav>
+        {/if}
+
+        <section class="flex flex-wrap items-end gap-2">
+          <div class="w-32">
+            <Field label="State">
+              <Select
+                size="small"
+                options={stateOptions}
+                value={item.state}
+                onChange={(value) => void act(() => api.setWorkState(itemId, value as WorkState))}
+              />
+            </Field>
+          </div>
+          <div class="min-w-48 grow">
+            <Field label="Part of">
+              <Select
+                size="small"
+                options={parentOptions}
+                value={item.parent_id ?? ''}
+                onChange={(value) => void act(() => api.moveWorkItem(itemId, { parent_id: (value as string) || null }))}
+              />
+            </Field>
+          </div>
+          <div class="flex items-center">
+            <IconButton icon={mdiArrowUp} aria-label="Move up" title="Move up among its siblings" size="small" variant="ghost" shape="round" disabled={busy} onclick={() => shift(-1)} />
+            <IconButton icon={mdiArrowDown} aria-label="Move down" title="Move down among its siblings" size="small" variant="ghost" shape="round" disabled={busy} onclick={() => shift(1)} />
+          </div>
+          {#if item.state === 'open'}
+            <Button href="/new?item={encodeURIComponent(itemId)}" leadingIcon={mdiPlayCircleOutline} size="small" shape="round">
+              Start a session
+            </Button>
+          {/if}
+        </section>
+
+        {#if error}
+          <Alert color="danger" size="small">{error}</Alert>
+        {/if}
+
         <section class="flex flex-col gap-2">
           {#if editing}
             <Field label="Title"><Input bind:value={title} /></Field>
-            <Field label="Description"><Textarea bind:value={description} /></Field>
+            <Field label="Description"><Textarea bind:value={description} class="min-h-40" /></Field>
             <label class="flex items-center gap-2 text-sm">
               <Checkbox bind:checked={unattended} aria-label="Ready to run unattended" size="tiny" />
               Ready to run unattended: the description says what done looks like, and nothing in it waits on you
@@ -114,7 +207,12 @@
               <Button size="small" shape="round" variant="ghost" onclick={() => (editing = false)}>Cancel</Button>
             </div>
           {:else}
-            <Text size="small" class="whitespace-pre-wrap">{item.description || 'No description.'}</Text>
+            {@render heading('Description', { label: 'Edit', icon: mdiPencilOutline, onclick: startEditing })}
+            {#if item.description}
+              <Markdown text={item.description} class="text-sm" />
+            {:else}
+              <Text size="small" color="muted">No description.</Text>
+            {/if}
             <label class="flex items-center gap-2 text-sm">
               <Checkbox
                 checked={item.unattended}
@@ -125,15 +223,12 @@
               />
               Ready to run unattended
             </label>
-            <div>
-              <Button size="tiny" shape="round" variant="ghost" onclick={startEditing}>Edit</Button>
-            </div>
           {/if}
         </section>
 
         {#if item.wrapped_up}
           {@const wrap = item.wrapped_up}
-          <section class="flex flex-col gap-1" data-testid="work-wrapped-up">
+          <section class="flex flex-col gap-1 rounded-lg border border-light-200 p-3" data-testid="work-wrapped-up">
             <Text size="small" class="font-semibold">Wrapped up</Text>
             <Text size="small" color="muted">
               {clockTime(wrap.at)} by <a class="underline" href="/sessions/{wrap.session_id}">a session</a>{#if wrap.branch}, its work on
@@ -143,38 +238,17 @@
           </section>
         {/if}
 
-        <section class="flex flex-wrap items-end gap-3">
-          <div class="w-36">
-            <Field label="State">
-              <Select
-                options={stateOptions}
-                value={item.state}
-                onChange={(value) => void act(() => api.setWorkState(itemId, value as WorkState))}
-              />
-            </Field>
-          </div>
-          <div class="w-52">
-            <Field label="Part of">
-              <Select
-                options={parentOptions}
-                value={item.parent_id ?? ''}
-                onChange={(value) => void act(() => api.moveWorkItem(itemId, { parent_id: (value as string) || null }))}
-              />
-            </Field>
-          </div>
-          <div class="flex items-center gap-1">
-            <IconButton icon={mdiArrowUp} aria-label="Move up" size="small" variant="ghost" shape="round" disabled={busy} onclick={() => shift(-1)} />
-            <IconButton icon={mdiArrowDown} aria-label="Move down" size="small" variant="ghost" shape="round" disabled={busy} onclick={() => shift(1)} />
-          </div>
-          {#if item.state === 'open'}
-            <Button href="/new?item={encodeURIComponent(itemId)}" leadingIcon={mdiPlayCircleOutline} size="small" shape="round">
-              Start a session
-            </Button>
-          {/if}
-        </section>
+        {#if parts.length > 0}
+          <section class="flex flex-col gap-1" data-testid="work-parts">
+            {@render heading('Parts')}
+            {#each parts as part (part.id)}
+              <div class="flex items-center gap-2 text-sm">{@render itemButton(part.id)}</div>
+            {/each}
+          </section>
+        {/if}
 
         <section class="flex flex-col gap-2" data-testid="work-links">
-          <Text size="small" class="font-semibold">Links</Text>
+          {@render heading('Links', addingLink ? undefined : { label: 'Add a link', icon: mdiPlus, onclick: () => (addingLink = true) })}
           {#each item.links as link (link.id)}
             {@const href = linkHref(link)}
             <div class="flex flex-wrap items-center gap-2 text-sm">
@@ -205,25 +279,34 @@
               />
             </div>
           {:else}
-            <Text size="small" color="muted">None yet.</Text>
+            {#if !addingLink}<Text size="small" color="muted">None yet.</Text>{/if}
           {/each}
-          <div class="flex flex-wrap items-end gap-2">
-            <div class="w-36"><Field label="Link"><Select options={[...linkKinds]} bind:value={linkKind} /></Field></div>
-            <div class="w-48"><Field label="Target"><Input bind:value={linkTarget} placeholder="owner/repo#12 or an id" /></Field></div>
-            <div class="w-32">
-              <Field label="Role">
-                <Select options={[{ value: 'completes', label: 'completes' }, { value: 'related', label: 'related' }]} bind:value={linkRole} />
-              </Field>
-            </div>
-            <Button size="small" shape="round" disabled={busy || !linkTarget.trim()} onclick={addLink}>Add link</Button>
-          </div>
+          {#if addingLink}
+            <form
+              class="flex flex-wrap items-end gap-2 rounded-lg bg-light-50 p-2"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void addLink();
+              }}
+            >
+              <div class="w-36"><Field label="Link"><Select size="small" options={[...linkKinds]} bind:value={linkKind} /></Field></div>
+              <div class="min-w-40 grow"><Field label="Target"><Input size="small" bind:value={linkTarget} placeholder="owner/repo#12 or an id" /></Field></div>
+              <div class="w-32">
+                <Field label="Role">
+                  <Select size="small" options={[{ value: 'completes', label: 'completes' }, { value: 'related', label: 'related' }]} bind:value={linkRole} />
+                </Field>
+              </div>
+              <Button type="submit" size="small" shape="round" disabled={busy || !linkTarget.trim()}>Add link</Button>
+              <Button size="small" shape="round" variant="ghost" onclick={() => (addingLink = false)}>Cancel</Button>
+            </form>
+          {/if}
         </section>
 
         <section class="flex flex-col gap-2" data-testid="work-blockers">
-          <Text size="small" class="font-semibold">Blocked by</Text>
+          {@render heading('Blocked by', addingBlocker ? undefined : { label: 'Add a blocker', icon: mdiPlus, onclick: () => (addingBlocker = true) })}
           {#each item.blocked_by as id (id)}
             <div class="flex items-center gap-2 text-sm">
-              <span>{titleOf(id)}</span>
+              {@render itemButton(id)}
               <IconButton
                 icon={mdiClose}
                 aria-label="Unblock from {titleOf(id)}"
@@ -236,56 +319,49 @@
               />
             </div>
           {:else}
-            <Text size="small" color="muted">Nothing.</Text>
+            {#if !addingBlocker}<Text size="small" color="muted">Nothing.</Text>{/if}
           {/each}
-          <div class="flex flex-wrap items-end gap-2">
-            <div class="w-56">
-              <Field label="Add a blocker">
-                <Select options={others.filter((i) => !item.blocked_by.includes(i.id)).map((i) => ({ value: i.id, label: i.title }))} bind:value={blocker} />
-              </Field>
+          {#if addingBlocker}
+            <div class="flex flex-wrap items-end gap-2 rounded-lg bg-light-50 p-2">
+              <div class="min-w-56 grow">
+                <Field label="Blocker">
+                  <Select
+                    size="small"
+                    options={others.filter((i) => !item.blocked_by.includes(i.id)).map((i) => ({ value: i.id, label: i.title }))}
+                    bind:value={blocker}
+                  />
+                </Field>
+              </div>
+              <Button size="small" shape="round" disabled={busy || !blocker} onclick={addBlocker}>Block</Button>
+              <Button size="small" shape="round" variant="ghost" onclick={() => (addingBlocker = false)}>Cancel</Button>
             </div>
-            <Button
-              size="small"
-              shape="round"
-              disabled={busy || !blocker}
-              onclick={() => blocker && void act(() => api.addWorkBlock(blocker!, itemId))}>Block</Button
-            >
-          </div>
+          {/if}
           {#if item.blocks.length > 0}
-            <Text size="small" color="muted">Blocks {item.blocks.map(titleOf).join(', ')}.</Text>
+            <Text size="small" class="font-semibold">Blocks</Text>
+            {#each item.blocks as id (id)}
+              <div class="flex items-center gap-2 text-sm">{@render itemButton(id)}</div>
+            {/each}
           {/if}
         </section>
 
-        {#if parts.length > 0}
-          <section class="flex flex-col gap-1">
-            <Text size="small" class="font-semibold">Parts</Text>
-            {#each parts as part (part.id)}
-              <div class="flex items-center gap-2 text-sm">
-                <span>{part.title}</span>
-                <Badge size="tiny" shape="round" color={stateColor[part.state]}>{part.state}</Badge>
-              </div>
-            {/each}
-          </section>
-        {/if}
-
-        {#if error}
-          <Alert color="danger" size="small">{error}</Alert>
-        {/if}
-
-        <section class="flex flex-col gap-1" data-testid="work-history">
-          <Text size="small" class="font-semibold">History</Text>
-          {#each [...history].reverse() as event (event.id)}
-            <div class="flex flex-wrap items-center gap-x-2 text-sm" data-testid="work-event">
-              <span class="text-muted text-xs">{clockTime(event.at)}</span>
-              <span>{event.actor}{event.automatic ? ' (by the rules)' : ''}: {describeEvent(event, titleOf)}</span>
-              {#if !event.automatic && !undone.has(event.id)}
-                <Button size="tiny" shape="round" variant="ghost" disabled={busy} onclick={() => void act(() => api.undoWorkEvent(event.id))}>
-                  Undo
-                </Button>
-              {/if}
+        {#key itemId}
+          <details class="group" data-testid="work-history">
+            <summary class="cursor-pointer text-sm font-semibold">History ({history.length})</summary>
+            <div class="mt-2 flex flex-col gap-1">
+              {#each [...history].reverse() as event (event.id)}
+                <div class="flex flex-wrap items-center gap-x-2 text-sm" data-testid="work-event">
+                  <span class="text-muted text-xs">{clockTime(event.at)}</span>
+                  <span>{event.actor}{event.automatic ? ' (by the rules)' : ''}: {describeEvent(event, titleOf)}</span>
+                  {#if !event.automatic && !undone.has(event.id)}
+                    <Button size="tiny" shape="round" variant="ghost" disabled={busy} onclick={() => void act(() => api.undoWorkEvent(event.id))}>
+                      Undo
+                    </Button>
+                  {/if}
+                </div>
+              {/each}
             </div>
-          {/each}
-        </section>
+          </details>
+        {/key}
       </div>
     {:else}
       <Text color="muted">This item is gone.</Text>

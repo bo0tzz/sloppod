@@ -4656,6 +4656,22 @@ test('a draft survives a page reload', async ({ page }) => {
   await expect(box).toHaveValue('');
 });
 
+test("a new session's draft is kept while the user looks elsewhere, until it's sent", async ({ page }) => {
+  await page.goto('/new');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Half a new thought');
+  await page.goto('/settings');
+  await page.getByRole('link', { name: 'New session' }).click();
+  await expect(page).toHaveURL(/\/new$/);
+  await expect(box).toHaveValue('Half a new thought');
+
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  await page.getByRole('link', { name: 'New session' }).click();
+  await expect(page).toHaveURL(/\/new$/);
+  await expect(box).toHaveValue('');
+});
+
 test('a message a reload cut off is sent once the session loads', async ({ page }) => {
   const id = await createSession(page, 'Send what I left unconfirmed in sloppod');
   await finishTurn(page);
@@ -5526,24 +5542,26 @@ async function openWorkItem(page: Page, title: string) {
   return detail;
 }
 
-test('a work graph shows what is ready first, then the rest by state, and its structure', async ({ page }) => {
+test('a work graph shows what is up next first, then all items as a tree, without the finished ones until asked', async ({ page }) => {
   await workGraph(page, ['Design', 'Build', 'Ship']);
   const ready = page.getByTestId('work-ready');
   await expect(ready.getByTestId('work-item')).toHaveText([/Design/, /Build/, /Ship/]);
 
   // Build waits on Design: it leaves the ready list and says why.
   const build = await openWorkItem(page, 'Build');
-  await build.getByRole('combobox', { name: 'Add a blocker' }).click();
+  await build.getByRole('button', { name: 'Add a blocker' }).click();
+  await build.getByRole('combobox', { name: 'Blocker' }).click();
   await page.getByRole('option', { name: 'Design' }).click();
   await build.getByRole('button', { name: 'Block' }).click();
   await expect(build.getByTestId('work-blockers')).toContainText('Design');
   await page.keyboard.press('Escape');
   await expect(ready.getByTestId('work-item')).toHaveText([/Design/, /Ship/]);
-  await expect(workItemIn(page, 'work-open', 'Build').getByTestId('blocked-by')).toHaveText('Blocked by Design');
+  await expect(workItemIn(page, 'work-tree', 'Build').getByTestId('blocked-by')).toHaveText('Blocked by Design');
 
   // A cycle is refused, with the reason.
   const design = await openWorkItem(page, 'Design');
-  await design.getByRole('combobox', { name: 'Add a blocker' }).click();
+  await design.getByRole('button', { name: 'Add a blocker' }).click();
+  await design.getByRole('combobox', { name: 'Blocker' }).click();
   await page.getByRole('option', { name: 'Build' }).click();
   await design.getByRole('button', { name: 'Block' }).click();
   await expect(design).toContainText('would close a cycle');
@@ -5553,7 +5571,10 @@ test('a work graph shows what is ready first, then the rest by state, and its st
   await page.getByRole('option', { name: 'done' }).click();
   await page.keyboard.press('Escape');
   await expect(ready.getByTestId('work-item')).toHaveText([/Build/, /Ship/]);
-  await expect(workItemIn(page, 'work-done', 'Design')).toBeVisible();
+  // Done, it leaves the tree until done and dropped items are asked for.
+  await expect(workItemIn(page, 'work-tree', 'Design')).toHaveCount(0);
+  await page.getByRole('checkbox', { name: 'Show done and dropped items' }).click();
+  await expect(workItemIn(page, 'work-tree', 'Design').getByTestId('work-state')).toHaveAttribute('data-state', 'done');
 
   // A finished blocker blocks nothing: Build's row no longer names Design.
   await expect(workItemIn(page, 'work-tree', 'Build').getByTestId('blocked-by')).toHaveCount(0);
@@ -5564,12 +5585,13 @@ test('a work graph shows what is ready first, then the rest by state, and its st
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(workItemIn(page, 'work-ready', 'Docs')).toBeVisible();
   const ship = await openWorkItem(page, 'Ship');
-  await ship.getByRole('combobox', { name: 'Add a blocker' }).click();
+  await ship.getByRole('button', { name: 'Add a blocker' }).click();
+  await ship.getByRole('combobox', { name: 'Blocker' }).click();
   await page.getByRole('option', { name: 'Build' }).click();
   await ship.getByRole('button', { name: 'Block' }).click();
   await page.keyboard.press('Escape');
   await expect(workItemIn(page, 'work-ready', 'Docs')).toHaveCount(0);
-  await expect(workItemIn(page, 'work-open', 'Docs').getByTestId('blocked-by')).toHaveText('Blocked by Build (through Ship)');
+  await expect(workItemIn(page, 'work-tree', 'Docs').getByTestId('blocked-by')).toHaveText('Blocked by Build (through Ship)');
 
   // Parts sit under what they're part of.
   await page.getByRole('textbox', { name: 'New item' }).fill('Tests');
@@ -5578,6 +5600,16 @@ test('a work graph shows what is ready first, then the rest by state, and its st
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   const tests = page.getByTestId('work-tree').locator('[data-testid="work-item"][data-title="Tests"]');
   await expect(tests).toHaveAttribute('style', /padding-inline-start: 1\.25rem/);
+  // The tree folds parts away, and remembers it.
+  await expect(workItemIn(page, 'work-tree', 'Ship').getByTestId('work-progress')).toHaveText('0/2');
+  await page.getByRole('button', { name: 'Hide the parts of Ship' }).click();
+  await expect(tests).toHaveCount(0);
+  await page.reload();
+  await expect(workItemIn(page, 'work-tree', 'Ship')).toBeVisible();
+  await expect(tests).toHaveCount(0);
+  // A filter finds it anyway, with what it's part of.
+  await page.getByRole('textbox', { name: 'Filter items' }).fill('tes');
+  await expect(page.getByTestId('work-tree').getByTestId('work-item')).toHaveText([/Ship/, /Tests/]);
 });
 
 test('an item marked to run unattended says so in the ready list, and editing can clear it', async ({ page }) => {
@@ -5605,11 +5637,43 @@ test('an item marked to run unattended says so in the ready list, and editing ca
   await expect(row('Bump deps').getByTestId('work-to-look-at')).toBeVisible();
 });
 
+test("an item opened from another's detail shows its own history, whichever answers last", async ({ page }) => {
+  const name = await workGraph(page, ['Parent', 'Child']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  await page.request.post(`/api/v1/work/items/${ids.Child}/move`, { data: { parent_id: ids.Parent } });
+  await page.request.patch(`/api/v1/work/items/${ids.Parent}`, { data: { unattended: true } });
+  await page.reload();
+
+  // Parent's history answers only after Child's.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(`**/api/v1/work/items/${ids.Parent}/history`, async (route) => {
+    await held;
+    await route.continue();
+  });
+  const parent = await openWorkItem(page, 'Parent');
+  await parent.getByTestId('work-history').getByText('History').click();
+  await parent.getByTestId('work-parts').getByRole('button', { name: 'Child' }).click();
+  const child = page.getByTestId('work-item-detail');
+  await expect(child.getByTestId('work-item-path')).toContainText('Parent');
+  await child.getByTestId('work-history').getByText('History').click();
+  await expect(child.getByTestId('work-event')).toHaveCount(2);
+  const late = page.waitForResponse(`**/api/v1/work/items/${ids.Parent}/history`);
+  release();
+  await late;
+  await expect(child.getByTestId('work-history')).not.toContainText('marked it ready to run unattended');
+  await expect(child.getByTestId('work-event')).toHaveCount(2);
+});
+
 test("an item's detail links, changes and undoes from its history", async ({ page }) => {
   await workGraph(page, ['Fix the build']);
   const detail = await openWorkItem(page, 'Fix the build');
 
   // A completing pull request: it opens on GitHub, and makes the item active.
+  await detail.getByRole('button', { name: 'Add a link' }).click();
   await detail.getByRole('textbox', { name: 'Target' }).fill('bo0tzz/sloppod#12');
   await detail.getByRole('combobox', { name: 'Link' }).click();
   await page.getByRole('option', { name: 'Pull request' }).click();
@@ -5623,6 +5687,7 @@ test("an item's detail links, changes and undoes from its history", async ({ pag
   await detail.getByRole('textbox', { name: 'Title' }).fill('Fix the flaky build');
   await detail.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByRole('dialog').getByRole('paragraph').first()).toHaveText('Fix the flaky build');
+  await detail.getByTestId('work-history').getByText('History').click();
   const renamed = detail.getByTestId('work-event').filter({ hasText: 'renamed it' });
   await renamed.getByRole('button', { name: 'Undo' }).click();
   await expect(page.getByRole('dialog').getByRole('paragraph').first()).toHaveText('Fix the build');
@@ -5645,7 +5710,9 @@ test("an item's detail links, changes and undoes from its history", async ({ pag
   await detail.getByRole('combobox', { name: 'State' }).click();
   await page.getByRole('option', { name: 'dropped' }).click();
   await page.keyboard.press('Escape');
-  await expect(workItemIn(page, 'work-dropped', 'Fix the build')).toBeVisible();
+  await expect(workItemIn(page, 'work-tree', 'Fix the build')).toHaveCount(0);
+  await page.getByRole('checkbox', { name: 'Show done and dropped items' }).click();
+  await expect(workItemIn(page, 'work-tree', 'Fix the build').getByTestId('work-state')).toHaveAttribute('data-state', 'dropped');
 });
 
 test('items rerank by dragging, and the home page shows what is ready', async ({ page }) => {
@@ -5664,6 +5731,11 @@ test('items rerank by dragging, and the home page shows what is ready', async ({
   await expect(frontier.getByRole('link')).toHaveText([name, 'Third', 'Second', 'First']);
   await frontier.getByRole('link', { name }).click();
   await expect(page.getByTestId('session-title')).toHaveText(name);
+  // An item opens where it is in its graph.
+  await page.goto('/');
+  await frontier.getByRole('link', { name: 'Second' }).click();
+  await expect(page.getByRole('dialog')).toContainText('Second');
+  await expect(page.getByTestId('work-item-detail')).toBeVisible();
 });
 
 test('work graphs are a click away in the sidebar', async ({ page }) => {
@@ -6362,6 +6434,7 @@ test("an item's repository goes with it when another item is picked instead", as
 
 test('a work graph hands an account to autopilot until a time, and stops it', async ({ page }) => {
   await workGraph(page, ['Overnight']);
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
   const start = autopilot.getByTestId('autopilot-start');
   // Nothing runs before an account is chosen.
@@ -6432,6 +6505,7 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   // A saved path may hold a space: the form shows it as saved, not as an edit to save first.
   await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2, excluded_paths: ['private docs/'] } });
   await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
   await expect(autopilot.getByTestId('autopilot-excluded')).toHaveValue('private docs/');
   await expect(autopilot.getByTestId('autopilot-unsaved')).toHaveCount(0);
@@ -6460,6 +6534,7 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
     data: { account, slots: 2, grants: [repo, { capability: 'packages' }], excluded_paths: ['docs/adr/'] },
   });
   await page.reload();
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
   await expect(autopilot.getByTestId('autopilot-structured-grants')).toContainText('repo bo0tzz/dotfiles');
   await autopilot.getByTestId('autopilot-slots').fill('4');
@@ -6470,10 +6545,15 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
 
   await autopilot.getByRole('button', { name: 'Start a run' }).click();
   await expect(autopilot.getByTestId('autopilot-run')).toBeVisible();
-  // Stopped elsewhere, it's shown as past once the page looks again, without a reload.
+  // The items view says it's running.
+  await page.getByRole('tab', { name: 'Items' }).click();
+  await expect(page.getByTestId('work-autopilot-running')).toContainText('Autopilot is running');
+  // Stopped elsewhere, it's shown as past once the page looks again, without a reload, and the items view stops saying so.
   const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
   await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
   await page.clock.fastForward(16_000);
+  await expect(page.getByTestId('work-autopilot-running')).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   await expect(autopilot.getByTestId('autopilot-run')).toHaveCount(0);
   await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions let go');
 });
@@ -6492,6 +6572,7 @@ test('a run aimed at an item says what it works through, and goes until that is 
   await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
   await page.reload();
 
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
   const start = autopilot.getByTestId('autopilot-start');
   await start.getByRole('combobox', { name: 'Aim at' }).click();
@@ -6503,10 +6584,12 @@ test('a run aimed at an item says what it works through, and goes until that is 
   await expect(needs).toContainText('until you mark or finish them: Design.');
   await expect(needs).not.toContainText('Elsewhere');
   // Marking Design changes what it says.
+  await page.getByRole('tab', { name: 'Items' }).click();
   const design = await openWorkItem(page, 'Design');
   await design.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
   await expect(design.getByTestId('work-history')).toContainText('marked it ready to run unattended');
   await page.keyboard.press('Escape');
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   await expect(needs).toContainText('these 3 items');
   await expect(needs).not.toContainText('until you mark or finish them');
   await start.getByRole('button', { name: 'Start a run' }).click();
@@ -6629,6 +6712,7 @@ test('an aimed run can start with a session that grooms what it needs that is no
   await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
   await page.reload();
 
+  await page.getByRole('tab', { name: 'Autopilot' }).click();
   const autopilot = page.getByTestId('autopilot');
   const start = autopilot.getByTestId('autopilot-start');
   await start.getByRole('combobox', { name: 'Aim at' }).click();
