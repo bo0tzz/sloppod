@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -89,6 +89,16 @@ const offered = [
     available: false,
     headers: [],
   },
+  {
+    // Named like a built-in: it's added under a name of the user's choosing, never granted straight away.
+    reference: 'toolhive/MCPServer/tools/github',
+    name: 'github',
+    kind: 'MCPServer',
+    object: 'tools/github',
+    url: 'http://mcp-github-proxy.tools.svc.cluster.local:8080/mcp',
+    available: true,
+    headers: [],
+  },
 ];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
@@ -98,6 +108,30 @@ let suggested = { suggestions: [], recheck_at: null };
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sha = () => randomBytes(20).toString('hex');
+
+/**
+ * What the agent did last after `update`, as the runtime keeps it on the session (`doing`): its latest tool call's
+ * title, or the first 200 characters of its latest message; undefined when the update changes nothing.
+ */
+function nextDoing(was, update, at) {
+  const title = (update.title ?? '').trim();
+  if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
+    if (was) was.ended = true;
+    return undefined;
+  }
+  if (update.sessionUpdate === 'tool_call' && title) return { kind: 'tool', text: title, at, tool: update.toolCallId };
+  if (update.sessionUpdate === 'tool_call_update' && title && was?.tool && was.tool === update.toolCallId && was.text !== title) {
+    return { ...was, text: title, at };
+  }
+  if (update.sessionUpdate !== 'agent_message_chunk') return undefined;
+  const chunk = update.content?.text ?? '';
+  if (was?.kind === 'message' && !was.ended && was.message === update.messageId) {
+    if (was.text.length >= 200 || !chunk) return undefined;
+    return { ...was, text: (was.text + chunk).slice(0, 200), at };
+  }
+  if (!chunk.trim()) return undefined;
+  return { kind: 'message', text: chunk.trimStart().slice(0, 200), at, message: update.messageId };
+}
 
 class MockSession {
   constructor(data) {
@@ -116,6 +150,9 @@ class MockSession {
         };
       },
     });
+    // Like `waiting`, kept live by the runtime and read when the session is sent.
+    Object.defineProperty(data, 'queued', { enumerable: true, get: () => (this.waiting ?? []).length });
+    Object.defineProperty(data, 'work_item', { enumerable: true, get: () => sessionWorkItem(data.id) });
     /** Every `session/update` params object, replayed by `session/load`. */
     this.log = [];
     /** @type {Set<Connection>} */
@@ -138,6 +175,11 @@ class MockSession {
     this.log.push(params);
     this.data.active_at = now();
     for (const conn of this.subscribers) conn.notify('session/update', params);
+    const doing = nextDoing(this.data.doing, update, at);
+    if (doing) {
+      this.data.doing = doing;
+      this.push();
+    }
     // Like the runtime, it keeps how full the context is with the session (#508).
     if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && typeof update.size === 'number') {
       this.data.context = { used: update.used, size: update.size };
@@ -444,7 +486,12 @@ function buildStartingGrants(wanted, id) {
   const has = (name) => grants.some((g) => g.capability === name);
   let repo = null;
   for (const want of wanted) {
-    const name = String(want.capability ?? '').trim();
+    let name = String(want.capability ?? '').trim();
+    if (want.params?.offered) {
+      const adopted = adoptOffered(name, want.params.offered);
+      if (adopted.error) return { error: adopted.error };
+      name = adopted.definition.name;
+    }
     if (want.credential && name !== 'repo') return { error: `only a repository grant names a credential, not ${name}` };
     if (name === 'repo') {
       const asked = String(want.params?.repo ?? '').trim();
@@ -1739,6 +1786,7 @@ const waitingPrompt = ({ text, prompt }) => prompt ?? [{ type: 'text', text }];
 function broadcastQueue(session, conns = session.subscribers) {
   const messages = waitingList(session).map((message) => ({ id: message.id, prompt: waitingPrompt(message) }));
   for (const conn of conns ?? []) conn.notify('_sloppod/queue', { sessionId: session.data.id, messages });
+  session.push();
 }
 
 /** Like the runtime, runs the next queued message once a turn ends. */
@@ -2434,7 +2482,12 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 3 && parts[2] === 'grants' && method === 'POST') {
       const body = await readBody(req);
-      // A built-in, or one of the user's own by its name.
+      // A built-in, one of the user's own by its name, or a server a source offers, which becomes one.
+      if (body.params?.offered) {
+        const adopted = adoptOffered(body.capability, body.params.offered);
+        if (adopted.error) return json(res, adopted.status, { error: adopted.error });
+        body.capability = adopted.definition.name;
+      }
       const own = definitions.find((d) => d.name === body.capability);
       if (body.capability === 'work') {
         const graph = workGraphs.find((g) => g.id === body.params?.graph);
@@ -2797,10 +2850,47 @@ function shownDefinition(definition) {
   return { ...definition, mcp_url: server?.url || definition.mcp_url, available: server?.available ?? false };
 }
 
+/** The user's definition following an offered server, added under `name` when they have none: granting a server that
+ * needs no credential straight from the offer, as the runtime's `definitions::adopt`. */
+function adoptOffered(name, reference) {
+  const had = definitions.find((d) => d.source?.reference === reference);
+  if (had) return { definition: had };
+  const server = offered.find((o) => o.reference === reference);
+  if (!server) return { status: 404, error: `no source offers ${reference}` };
+  if (server.headers.length > 0) {
+    return { status: 400, error: `${server.name} takes ${server.headers.join(', ')}: add it in Settings with a token credential for it first` };
+  }
+  const description = `The ${server.name} MCP server (${server.kind} ${server.object})`;
+  const problem = definitionProblem({ name, description, mcp_url: 'https://offered.invalid/' });
+  if (problem) return { status: 400, error: problem };
+  if (definitions.some((d) => d.name === name)) return { status: 409, error: `you have a capability called ${name} already` };
+  const definition = {
+    id: randomUUID(),
+    name,
+    description,
+    mcp_url: server.url,
+    created_at: now(),
+    source: { reference: server.reference, kind: server.kind, object: server.object },
+  };
+  definitions.push(definition);
+  return { definition };
+}
+
+/** An offered server as the runtime lists it, with the name it's added under (`definitions::suggested_name`). */
+function shownOffered(server) {
+  const name = server.name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^[^a-z]+/, '')
+    .slice(0, 32)
+    .replace(/-+$/, '');
+  return { ...server, ...(name && !RESERVED_NAMES.includes(name) ? { grant_as: name } : {}) };
+}
+
 function handleCapabilities(req, res, parts) {
   const method = req.method;
   if (parts.length === 1 && method === 'GET') return json(res, 200, definitions.map(shownDefinition));
-  if (parts.length === 2 && parts[1] === 'offered' && method === 'GET') return json(res, 200, offered);
+  if (parts.length === 2 && parts[1] === 'offered' && method === 'GET') return json(res, 200, offered.map(shownOffered));
   if (parts.length === 2 && parts[1] === 'offered' && method === 'POST') {
     return readBody(req).then((body) => {
       const server = offered.find((o) => o.reference === body.reference);
@@ -3315,10 +3405,11 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/update' && req.method === 'POST') {
-      // Any session update, as the agent might send it, in every session: the body is the update.
+      // Any session update, as the agent might send it, in every session (or in `?session=`): the body is the update.
       const update = await readBody(req);
+      const only = sessions.get(url.searchParams.get('session') ?? '');
       // `?at=` says when it was recorded.
-      for (const session of sessions.values()) session.emit(update, url.searchParams.get('at') ?? undefined);
+      for (const session of only ? [only] : sessions.values()) session.emit(update, url.searchParams.get('at') ?? undefined);
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/spawn' && req.method === 'POST') {

@@ -601,5 +601,10 @@ mod tests {
         assert!(!host_matches("*.example.com", "a.b.example.com"));
         assert!(host_matches("**.example.com", "a.b.example.com"));
         assert!(!host_matches("**.example.com", "example.com"));
+        assert!(host_matches("*-docker.pkg.dev", "us-west2-docker.pkg.dev"));
+        assert!(!host_matches("*-docker.pkg.dev", "docker.pkg.dev"));
+        assert!(!host_matches("*-docker.pkg.dev", "evil.us-docker.pkg.dev"));
+        assert!(host_matches("cdn*.quay.io", "cdn02.quay.io"));
+        assert!(!host_matches("cdn*.quay.io", "a.cdn01.quay.io"));
     }
 }

@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sloppod_protocol::api::Phase;
+use sloppod_protocol::api::{Phase, WorkItemRef};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -22,6 +22,10 @@ pub trait SessionStore: Send + Sync {
     }
     /// How far the owner has read the session (#48).
     async fn read_seq(&self, _id: Uuid, _owner: &str) -> sqlx::Result<Option<i64>> {
+        Ok(None)
+    }
+    /// The work item the session is for (ADR 30).
+    async fn work_item(&self, _id: Uuid, _owner: &str) -> sqlx::Result<Option<WorkItemRef>> {
         Ok(None)
     }
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>>;
@@ -106,6 +110,10 @@ impl SessionStore for PgStore {
 
     async fn read_seq(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<i64>> {
         db::read_seq(&self.0, id, owner).await
+    }
+
+    async fn work_item(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<WorkItemRef>> {
+        db::session_work_item(&self.0, id, owner).await
     }
 
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz> {
