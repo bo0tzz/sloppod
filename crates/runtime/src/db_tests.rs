@@ -3939,3 +3939,31 @@ async fn a_work_session_settles_once_its_pull_requests_have_landed_and_it_is_qui
         "the park didn't happen"
     );
 }
+
+#[sqlx::test]
+async fn a_first_message_with_images_is_its_text_then_its_images(db: PgPool) {
+    let id = session(&db, "alice").await;
+    // An image alone: the empty text isn't a block.
+    let image = json!({"type": "image", "mimeType": "image/png", "data": "iVBORw0K", "uri": "https://example.com/a.png"});
+    db::set_pending_images(&db, id, std::slice::from_ref(&image))
+        .await
+        .unwrap();
+    assert_eq!(
+        db::pending_prompt(&db, id).await.unwrap(),
+        Some(vec![image.clone()])
+    );
+    sqlx::query("update sessions set pending_prompt = 'What is this?' where id = $1")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::pending_prompt(&db, id).await.unwrap(),
+        Some(vec![
+            json!({"type": "text", "text": "What is this?"}),
+            image
+        ])
+    );
+    db::clear_pending_prompt(&db, id).await.unwrap();
+    assert_eq!(db::pending_prompt(&db, id).await.unwrap(), None);
+}

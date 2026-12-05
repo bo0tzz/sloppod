@@ -1108,7 +1108,7 @@ impl Hub {
         agent: &Arc<AgentConn>,
         agent_session_id: String,
         agent_state: Value,
-        pending: Option<String>,
+        pending: Option<Vec<Value>>,
     ) {
         let queued = {
             let live = self.live(id);
@@ -1151,7 +1151,7 @@ impl Hub {
         self: Arc<Self>,
         id: Uuid,
         taken_for: Arc<AgentConn>,
-        pending: Option<String>,
+        pending: Option<Vec<Value>>,
         queued: Vec<Queued>,
         held: Option<Uuid>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -1171,11 +1171,7 @@ impl Hub {
                 .filter(|q| q.ride_along)
                 .flat_map(|q| q.blocks.iter().cloned())
                 .collect();
-            blocks.extend(
-                pending
-                    .iter()
-                    .map(|text| json!({"type": "text", "text": text})),
-            );
+            blocks.extend(pending.iter().flatten().cloned());
             blocks.extend(
                 queued
                     .iter()

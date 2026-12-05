@@ -1144,18 +1144,38 @@ pub async fn questions(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>> {
     .await
 }
 
-/// The session's first message, until a turn has started with it.
-pub async fn pending_prompt(db: &PgPool, id: Uuid) -> sqlx::Result<Option<String>> {
-    let row: Option<(Option<String>,)> =
-        sqlx::query_as("select pending_prompt from sessions where id = $1")
+/// The images sent with the session's first message, as ACP image blocks.
+pub async fn set_pending_images(db: &PgPool, id: Uuid, images: &[Value]) -> sqlx::Result<()> {
+    sqlx::query("update sessions set pending_images = $2 where id = $1")
+        .bind(id)
+        .bind(Value::from(images))
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The session's first message as prompt blocks (its text, then its images), until a turn has started with it.
+pub async fn pending_prompt(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Vec<Value>>> {
+    let row: Option<(Option<String>, Option<Value>)> =
+        sqlx::query_as("select pending_prompt, pending_images from sessions where id = $1")
             .bind(id)
             .fetch_optional(db)
             .await?;
-    Ok(row.and_then(|(prompt,)| prompt))
+    Ok(row.and_then(|(text, images)| Some(prompt_blocks(&text?, images))))
+}
+
+/// A first message's blocks: its text, unless there's none, then its images.
+pub fn prompt_blocks(text: &str, images: Option<Value>) -> Vec<Value> {
+    let text = (!text.is_empty()).then(|| serde_json::json!({"type": "text", "text": text}));
+    let images = match images {
+        Some(Value::Array(images)) => images,
+        _ => Vec::new(),
+    };
+    text.into_iter().chain(images).collect()
 }
 
 pub async fn clear_pending_prompt(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("update sessions set pending_prompt = null where id = $1")
+    sqlx::query("update sessions set pending_prompt = null, pending_images = null where id = $1")
         .bind(id)
         .execute(db)
         .await

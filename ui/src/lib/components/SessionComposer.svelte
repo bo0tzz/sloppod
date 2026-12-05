@@ -1,13 +1,15 @@
 <script lang="ts">
   import { Button, IconButton, Select, toastManager } from '@immich/ui';
-  import { mdiClose, mdiImagePlus, mdiPencilOutline, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
+  import { mdiClose, mdiPencilOutline, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
   import { configSelectOptions } from '#lib/presentation.ts';
   import { CONTEXT_FULL, tokens } from '#lib/format.ts';
   import { api } from '#lib/api.ts';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
   import { queuedText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
-  import { attach, attachmentSrc, imageLink, linkedImage, MAX_IMAGES, type Attachment } from '#lib/images.ts';
+  import { Attachments } from '#lib/attachments.svelte.ts';
+  import AttachmentList from './AttachmentList.svelte';
+  import ImagePicker from './ImagePicker.svelte';
   import Composer from './Composer.svelte';
 
   let { view, onSend }: { view: SessionView; /** Called when a message is sent, so the chat can scroll to it (#48). */ onSend?: () => void } = $props();
@@ -18,9 +20,7 @@
   $effect(() => saveDraft(view.id, text));
   let textarea = $state<HTMLTextAreaElement | null>(null);
   // Not kept across a reload: they're only in the box until sent.
-  let images = $state<Attachment[]>([]);
-  let attaching = $state(0);
-  let picker = $state<HTMLInputElement | null>(null);
+  const attachments = new Attachments();
 
   const phase = $derived(view.session?.phase);
   // While the agent is starting or coming back, the runtime queues prompts and runs them as one turn.
@@ -52,7 +52,9 @@
       ? `This session's context is at ${tokens(view.session?.context?.used ?? 0)} tokens, and every message re-reads all of it. Start a fresh session for the next task.`
       : null,
   );
-  const canSend = $derived(!blockedReason && attaching === 0 && (text.trim().length > 0 || images.length > 0));
+  const canSend = $derived(
+    !blockedReason && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
+  );
 
   const model = $derived(phase === 'stopped' ? undefined : view.model);
   // The user's endpoints' models (#461), offered next to the agent's own; Claude Code runs on them. The agent's own, as a
@@ -97,7 +99,7 @@
   /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
   function putBack(message: Outgoing) {
     if (message.text) text = text.trim() ? `${text.trimEnd()}\n\n${message.text}` : message.text;
-    images = [...images, ...(message.images ?? [])];
+    attachments.images = [...attachments.images, ...(message.images ?? [])];
     dismiss(message.id);
     textarea?.focus();
   }
@@ -114,53 +116,9 @@
     return message.text ? `${message.text} (with ${pictures})` : `(${pictures})`;
   }
 
-  /** Additions run one after another, so each appends to the list as it is when its image is ready. */
-  let adding: Promise<void> = Promise.resolve();
-
   function addImages(files: File[]) {
-    // Images still being prepared count against the limit too.
-    const room = MAX_IMAGES - images.length - attaching;
-    if (files.length > room) {
-      toastManager.warning({ title: `A message can carry up to ${MAX_IMAGES} images` });
-    }
-    const taken = files.slice(0, Math.max(0, room));
-    attaching += taken.length;
-    adding = adding.then(async () => {
-      for (const file of taken) {
-        try {
-          const image = await attach(file);
-          images = [...images, image];
-        } catch (error) {
-          toastManager.danger({ title: "Couldn't add the image", description: errorMessage(error) });
-        } finally {
-          attaching--;
-        }
-      }
-    });
+    attachments.add(files);
     textarea?.focus();
-  }
-
-  function picked(event: Event) {
-    const input = event.currentTarget as HTMLInputElement;
-    void addImages([...(input.files ?? [])]);
-    input.value = '';
-  }
-
-  /** A message that's only a link to an image goes as that image (#282); anything else, or a link that can't be
-   * fetched, as it was written. */
-  async function embedLink(content: string): Promise<Attachment[]> {
-    const link = view.imagesSupported ? imageLink(content) : null;
-    if (!link) return [];
-    attaching++;
-    try {
-      const image = await linkedImage(link);
-      return image ? [image] : [];
-    } catch (error) {
-      toastManager.warning({ title: "Sent the link, not the image: it couldn't be fetched", description: errorMessage(error) });
-      return [];
-    } finally {
-      attaching--;
-    }
   }
 
   /** Sends the message and returns once it's on its way: its turn's outcome arrives later, as a toast if it went
@@ -168,13 +126,13 @@
   async function send() {
     if (!canSend) return;
     const written = text.trim();
-    const attached = images;
-    const embedded = attached.length ? [] : await embedLink(written);
+    const attached = attachments.images;
+    const embedded = attached.length || !view.imagesSupported ? [] : await attachments.embedLink(written);
     const content = embedded.length ? '' : written;
     const sent = embedded.length ? embedded : attached;
     // What was written or added while a link was fetched stays in the box.
     if (text.trim() === written) text = '';
-    images = images.filter((image) => !attached.includes(image));
+    attachments.images = attachments.images.filter((image) => !attached.includes(image));
     const id = crypto.randomUUID();
     const message: Outgoing = { id, text: content, ...(sent.length ? { images: sent } : {}) };
     onSend?.();
@@ -192,9 +150,9 @@
       (error) => {
         // A dropped connection is the session view's to settle once it has reloaded.
         if (error instanceof ConnectionClosedError) return;
-        if (!view.received(id) && !text && images.length === 0) {
+        if (!view.received(id) && !text && attachments.images.length === 0) {
           text = content;
-          images = sent;
+          attachments.images = sent;
         }
         toastManager.danger({ title: "Couldn't send the prompt", description: errorMessage(error) });
       },
@@ -350,23 +308,12 @@
   onSend={send}
   onRecall={editLastQueued}
   onFiles={view.imagesSupported ? addImages : undefined}
-  attachments={images.length > 0 || attaching > 0 ? attachments : undefined}
+  attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
   notice={blockedReason || queuedHint || contextHint ? notice : undefined}
 >
   {#snippet leading()}
     {#if view.imagesSupported}
-      <input bind:this={picker} type="file" accept="image/*" multiple hidden onchange={picked} data-testid="image-picker" />
-      <IconButton
-        size="small"
-        shape="round"
-        variant="ghost"
-        color="secondary"
-        icon={mdiImagePlus}
-        aria-label="Add images"
-        title="Add images (or paste or drop them)"
-        disabled={images.length >= MAX_IMAGES}
-        onclick={() => picker?.click()}
-      />
+      <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
     {/if}
     {#if model?.type === 'select' && modelOptions.length > 0}
       <div class="w-40 shrink-0 sm:w-48" data-testid="model-select">
@@ -398,24 +345,6 @@
   <span class="text-muted" data-testid="composer-hint">{blockedReason ?? queuedHint ?? contextHint}</span>
 {/snippet}
 
-{#snippet attachments()}
-  <ul class="flex flex-wrap gap-2" data-testid="attachments">
-    {#each images as image, index (index)}
-      <li class="border-light-200 relative size-16 overflow-hidden rounded-lg border" data-testid="attachment">
-        <img src={attachmentSrc(image)} alt="Attached image {index + 1}" class="size-full object-cover" />
-        <IconButton
-          size="tiny"
-          shape="round"
-          color="secondary"
-          icon={mdiClose}
-          aria-label="Remove image {index + 1}"
-          class="absolute top-0.5 right-0.5"
-          onclick={() => (images = images.filter((_, i) => i !== index))}
-        />
-      </li>
-    {/each}
-    {#if attaching > 0}
-      <li class="border-light-200 text-muted flex size-16 items-center justify-center rounded-lg border text-xs">Adding…</li>
-    {/if}
-  </ul>
+{#snippet attachmentList()}
+  <AttachmentList {attachments} />
 {/snippet}

@@ -475,6 +475,44 @@ test('a message that is only a link to an image is sent as the image', async ({ 
   await expect(page.getByText('the server answered 404 Not Found')).toBeVisible();
 });
 
+test("a new session's first message can be images, or a link to one", async ({ page }) => {
+  const image = `img[src="data:image/png;base64,${PIXEL}"]`;
+  await page.goto('/new');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('https://images.example/cat.png');
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const first = userMessages(page).filter({ has: page.locator(image) });
+  await expect(first).toHaveCount(1);
+  await expect(first).not.toContainText('images.example');
+  // Named for the link until the agent names it.
+  await expect(page.getByTestId('session-title')).toHaveText('https://images.example/cat.png');
+
+  // Picked, pasted or dropped, with text or alone.
+  await page.goto('/new');
+  const attachments = page.getByTestId('attachment');
+  await page.getByTestId('image-picker').setInputFiles({ name: 'a.png', mimeType: 'image/png', buffer: Buffer.from(PIXEL, 'base64') });
+  await handImage(page, 'paste', 'b.png');
+  await expect(attachments).toHaveCount(2);
+
+  // While the session is being created, what's sent can't change: no image is added or removed.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/v1/sessions', async (route) => {
+    if (route.request().method() === 'POST') await held;
+    await route.fallback();
+  });
+  await box.fill('What do these show?');
+  await box.press('Enter');
+  await expect(page.getByRole('button', { name: 'Add images' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Remove image 1' })).toBeDisabled();
+  await handImage(page, 'paste', 'c.png');
+  await expect(attachments).toHaveCount(2);
+  release();
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  await expect(userMessages(page).filter({ hasText: 'What do these show?' }).locator('img')).toHaveCount(2);
+});
+
 test('a file that is not an image is not attached', async ({ page }) => {
   await createSession(page, 'Look at my files in sloppod');
   await finishTurn(page);

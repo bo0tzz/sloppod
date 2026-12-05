@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{EgressSpec, Grant, PlacementSpec};
 
@@ -106,6 +106,8 @@ pub struct NewSession<'a> {
     pub work_item: Option<Uuid>,
     /// The autopilot run that starts it (ADR 32): it's held to the run, and gets the run's standing approval.
     pub run: Option<crate::autopilot::RunStart>,
+    /// Images sent with the first message, as ACP image blocks.
+    pub images: &'a [Value],
 }
 
 /// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
@@ -155,6 +157,9 @@ pub async fn start_session(
         },
     )
     .await?;
+    if !new.images.is_empty() {
+        db::set_pending_images(&state.db, id, new.images).await?;
+    }
     match new.parent {
         Some(parent) => db::set_parent(&state.db, id, parent).await?,
         // The first message is the user's own, not a parent's brief; placing the pod opens its links (#507).
@@ -187,7 +192,7 @@ pub async fn start_session(
         .hub
         .record_user_message(
             id,
-            &json!([{"type": "text", "text": new.prompt}]),
+            &Value::from(db::prompt_blocks(new.prompt, Some(Value::from(new.images)))),
             false,
             None,
         )

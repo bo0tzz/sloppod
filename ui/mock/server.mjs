@@ -1647,7 +1647,7 @@ function modelOf(parent) {
   return model ? { model } : {};
 }
 
-function createSession({ prompt, repo, title, capabilities, parent, starting }) {
+function createSession({ prompt, repo, title, capabilities, parent, starting, images = [] }) {
   const id = starting?.id ?? randomUUID();
   const created = now();
   // Absent, the repository is derived from the prompt; null means none. A starting set given as grants has its own.
@@ -1657,7 +1657,7 @@ function createSession({ prompt, repo, title, capabilities, parent, starting }) 
   const chosen = (capability) => (capabilities ?? ['github', 'packages', 'history']).includes(capability) || (capability === 'github' && sessionRepo);
   const session = new MockSession({
     id,
-    title: title ?? defaultTitle(prompt),
+    title: title ?? (defaultTitle(prompt) || images[0]?.uri || 'Image'),
     repo: sessionRepo,
     branch,
     grants: [
@@ -1696,7 +1696,8 @@ function createSession({ prompt, repo, title, capabilities, parent, starting }) 
   });
   sessions.set(id, session);
   for (const grant of session.data.grants) if (grant.capability === 'repo') tagSessionRepo(session, grant.params.repo);
-  queuePrompt(session, prompt);
+  const blocks = images.map((image) => ({ type: 'image', ...image }));
+  queuePrompt(session, prompt, undefined, undefined, undefined, blocks);
   return session;
 }
 
@@ -1719,8 +1720,8 @@ function startWaiting(session) {
   runTurn(session, next.text, { messageId: next.id }).then(next.resolve, next.reject);
 }
 
-function queuePrompt(session, text, done = () => {}, fail = () => {}, messageId = undefined) {
-  echoUser(session, text, { messageId });
+function queuePrompt(session, text, done = () => {}, fail = () => {}, messageId = undefined, images = []) {
+  echoUser(session, text, { messageId, images });
   session.queue.push({ text, done, fail });
 }
 
@@ -2221,7 +2222,9 @@ async function handleApi(req, res, url) {
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
-      if (typeof body.prompt !== 'string' || !body.prompt.trim()) return json(res, 400, { error: 'prompt is required' });
+      if (typeof body.prompt !== 'string' || (!body.prompt.trim() && !body.images?.length)) {
+        return json(res, 400, { error: 'prompt is required' });
+      }
       if (body.repo !== undefined && body.repo !== null && !availableRepos().includes(body.repo)) {
         return json(res, 400, { error: `unknown repository ${body.repo}` });
       }
