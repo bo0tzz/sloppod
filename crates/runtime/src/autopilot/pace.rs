@@ -139,13 +139,20 @@ pub async fn windows(
     let quota = crate::quota::for_credential(&state.db, account, now).await?;
     let (_, resets_at) = window(quota.as_ref(), "five_hour");
     let (_, weekly_reset) = window(quota.as_ref(), "seven_day");
-    let mut boundaries = boundaries(now, resets_at, now + super::LONGEST);
-    boundaries.truncate(BOUNDARIES_OFFERED);
     Ok(Some(Windows {
-        boundaries,
+        boundaries: offered(now, resets_at),
         weekly_reset,
         metrics_query: query_url(state).is_some(),
     }))
+}
+
+/// The [`boundaries`] offered as ends: those more than [`super::SOONEST`] away, which a run can still end at.
+fn offered(now: DateTime<Utc>, resets_at: Option<DateTime<Utc>>) -> Vec<DateTime<Utc>> {
+    boundaries(now, resets_at, now + super::LONGEST)
+        .into_iter()
+        .filter(|at| *at > now + super::SOONEST)
+        .take(BOUNDARIES_OFFERED)
+        .collect()
 }
 
 /// When an account's running five-hour window resets, which its windows' boundaries go by.
@@ -543,6 +550,15 @@ pub(crate) mod tests {
         // None running, or one that has reset: the next starts now.
         assert_eq!(boundaries(now, None, at(600)), [at(300), at(600)]);
         assert_eq!(boundaries(now, Some(at(-5)), at(599)), [at(300)]);
+    }
+
+    #[test]
+    fn a_reset_too_soon_to_wrap_up_by_is_not_offered() {
+        // The running window resets in 21 minutes: a run ending then would drain from a minute in.
+        let offered = |resets_at| offered(at(0), Some(resets_at));
+        assert_eq!(offered(at(21))[0], at(321));
+        assert_eq!(offered(at(21)).len(), BOUNDARIES_OFFERED);
+        assert_eq!(offered(at(22))[0], at(22));
     }
 
     #[test]

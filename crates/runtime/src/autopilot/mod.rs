@@ -39,6 +39,9 @@ const IDLE_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 /// How long before its end a run starts nothing more and tells its sessions to wrap up.
 pub const DRAIN: chrono::Duration = chrono::Duration::minutes(20);
 
+/// How soon a run's end can be at the earliest: past [`DRAIN`], with a minute to spare.
+pub const SOONEST: chrono::Duration = DRAIN.checked_add(&chrono::Duration::minutes(1)).unwrap();
+
 /// The longest a run can be set to go for.
 const LONGEST: chrono::Duration = chrono::Duration::days(7);
 
@@ -382,7 +385,7 @@ pub async fn start(
     } else {
         ends_at
     };
-    if ends_at <= now + DRAIN + chrono::Duration::minutes(1) {
+    if ends_at <= now + SOONEST {
         return Err(StartError::Invalid(format!(
             "the end has to be more than {} minutes away: that's when the run starts nothing more and its sessions \
              wrap up",

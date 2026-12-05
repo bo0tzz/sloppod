@@ -16,6 +16,7 @@ const RATES_OVER: Duration = Duration::days(7);
 
 /// The least a suggested run goes for: a run drains 20 minutes before its end, so a shorter one would do nothing.
 const SHORTEST: Duration = Duration::minutes(30);
+const _: () = assert!(SHORTEST.num_seconds() > super::SOONEST.num_seconds());
 
 /// When the owner wants a run suggested.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
