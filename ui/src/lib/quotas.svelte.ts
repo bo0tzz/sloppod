@@ -14,6 +14,8 @@ class QuotaStore {
   /** Runs suggested before an account's weekly reset (ADR 32): read with the quotas, and again a while after they change. */
   suggestions = $state<AutopilotSuggestion[]>([]);
   #suggestionsTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Reads them again when the runtime says the clock alone changes them, e.g. a weekly reset coming near. */
+  #recheckTimer: ReturnType<typeof setTimeout> | undefined;
 
   #subscribers = 0;
   #unregister: (() => void) | undefined;
@@ -38,7 +40,14 @@ class QuotaStore {
   /** Reads the suggested runs again; one that can't be read leaves them as they were. */
   async readSuggestions() {
     try {
-      this.suggestions = await api.listAutopilotSuggestions();
+      const { suggestions, recheck_at } = await api.listAutopilotSuggestions();
+      this.suggestions = suggestions;
+      clearTimeout(this.#recheckTimer);
+      this.#recheckTimer = undefined;
+      if (recheck_at && this.#subscribers > 0) {
+        // A second after, so the runtime's clock is past it too.
+        this.#recheckTimer = setTimeout(() => void this.readSuggestions(), Math.max(0, Date.parse(recheck_at) - Date.now()) + 1000);
+      }
     } catch {
       // Kept as they were: they're read again with the next change.
     }
@@ -84,6 +93,8 @@ class QuotaStore {
         this.#unregister = undefined;
         clearTimeout(this.#suggestionsTimer);
         this.#suggestionsTimer = undefined;
+        clearTimeout(this.#recheckTimer);
+        this.#recheckTimer = undefined;
       }
     };
   }

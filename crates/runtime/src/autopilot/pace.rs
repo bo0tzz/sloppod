@@ -316,6 +316,9 @@ pub fn forget(run: Uuid) {
 /// The utilization gauge's name under either spelling.
 const UTILIZATION: &str = "sloppod[._]quota[._]utilization(_ratio)?";
 
+/// The gauge of sessions in a turn on an account, under either spelling.
+const IN_TURN: &str = "sloppod[._]quota[._]sessions[._]in[._]turn";
+
 /// The most readings of a series a range query asks for.
 const MOST_READINGS: i64 = 1000;
 
@@ -401,20 +404,21 @@ impl Query<'_> {
             .collect())
     }
 
-    /// How much an account's five-hour and weekly utilization rose from `start` to `end`.
-    pub async fn rises(
+    /// An account's five-hour and weekly utilization, and its sessions in a turn, from `start` to `end`.
+    pub async fn usage(
         &self,
         account: Uuid,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> anyhow::Result<(f64, f64)> {
+    ) -> anyhow::Result<(Vec<Reading>, Vec<Reading>, Vec<Reading>)> {
         let five_hour = self
             .readings(UTILIZATION, account, Some("five_hour"), start, end)
             .await?;
         let seven_day = self
             .readings(UTILIZATION, account, Some("seven_day"), start, end)
             .await?;
-        Ok((rise(&five_hour), rise(&seven_day)))
+        let in_turn = self.readings(IN_TURN, account, None, start, end).await?;
+        Ok((five_hour, seven_day, in_turn))
     }
 
     /// An account's rate per session in a turn over the last [`MEASURED_OVER`] before `now`.
@@ -423,15 +427,7 @@ impl Query<'_> {
         let utilization = self
             .readings(UTILIZATION, account, Some("five_hour"), start, now)
             .await?;
-        let in_turn = self
-            .readings(
-                "sloppod[._]quota[._]sessions[._]in[._]turn",
-                account,
-                None,
-                start,
-                now,
-            )
-            .await?;
+        let in_turn = self.readings(IN_TURN, account, None, start, now).await?;
         Ok(rate(&utilization, &in_turn))
     }
 }
@@ -518,14 +514,14 @@ pub async fn count_turns(db: &PgPool, every: std::time::Duration) -> sqlx::Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::extract::Query as Params;
     use axum::routing::get;
     use serde_json::json;
 
     use super::*;
 
-    fn at(minutes: i64) -> DateTime<Utc> {
+    pub(crate) fn at(minutes: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minutes)
     }
 
@@ -732,7 +728,7 @@ mod tests {
     }
 
     /// A query API answering a range query for the utilization or the sessions in a turn with those of `series`.
-    async fn query_api(series: Vec<Value>) -> String {
+    pub(crate) async fn query_api(series: Vec<Value>) -> String {
         let app = axum::Router::new().route(
             "/api/v1/query_range",
             get(move |Params(params): Params<HashMap<String, String>>| {
@@ -762,7 +758,7 @@ mod tests {
         base
     }
 
-    fn series(metric: Value, values: &[(i64, f64)]) -> Value {
+    pub(crate) fn series(metric: Value, values: &[(i64, f64)]) -> Value {
         json!({
             "metric": metric,
             "values": values
@@ -835,17 +831,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_a_run_spent_is_the_rise_of_each_window_over_it() {
+    async fn an_accounts_usage_is_each_window_and_its_sessions_in_a_turn() {
         let account = Uuid::now_v7();
         let id = account.to_string();
         let base = query_api(vec![
             series(
                 json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": "five_hour"}),
-                &[(0, 0.5), (100, 0.9), (300, 0.1), (400, 0.6)],
+                &[(0, 0.5), (100, 0.9)],
             ),
             series(
                 json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": "seven_day"}),
-                &[(0, 0.30), (400, 0.42)],
+                &[(0, 0.30), (100, 0.42)],
+            ),
+            series(
+                json!({"__name__": "sloppod.quota.sessions_in_turn", "sloppod.credential.id": id}),
+                &[(0, 2.0), (100, 1.0)],
             ),
         ])
         .await;
@@ -854,10 +854,10 @@ mod tests {
             http: &http,
             base: &base,
         };
-        let (five_hour, seven_day) = query.rises(account, at(0), at(400)).await.unwrap();
-        // 0.4 up to the reset, and 0.5 after it.
-        assert!((five_hour - 0.9).abs() < 1e-9, "{five_hour}");
-        assert!((seven_day - 0.12).abs() < 1e-9, "{seven_day}");
+        let (five_hour, seven_day, in_turn) = query.usage(account, at(0), at(100)).await.unwrap();
+        assert_eq!(five_hour, minutes(&[(0, 0.5), (100, 0.9)]));
+        assert_eq!(seven_day, minutes(&[(0, 0.30), (100, 0.42)]));
+        assert_eq!(in_turn, minutes(&[(0, 2.0), (100, 1.0)]));
     }
 
     #[tokio::test]

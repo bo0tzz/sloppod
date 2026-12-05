@@ -1,24 +1,18 @@
 //! Suggesting a run before an account's weekly reset (ADR 32, step 4). Quota left in the weekly window when it resets
 //! is lost, so when the reset is near and enough is left, the owner is offered a run on a graph whose autopilot hands
 //! that account over, ending at the last window boundary before the reset. How much of the week its windows could use
-//! is estimated from what the account's earlier runs spent, measured once each stopped.
+//! is estimated from the account's quota gauges over the past week, read back through the metrics query API.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::pace::{self, Query};
+use super::pace::{self, Query, Reading};
 use crate::AppState;
 
-/// How long after a run stopped the controller still tries to measure what it spent, should the query API fail.
-const MEASURE_WITHIN: Duration = Duration::days(2);
-
-/// How long after a run stopped it's measured: what it spent last has to have reached the metrics store.
-const MEASURE_AFTER: Duration = Duration::minutes(3);
-
-/// How many of the latest measured runs an estimate goes by.
-const RUNS_ESTIMATED_FROM: i64 = 5;
+/// How far back the rates are read: a week holds every kind of use of the account, earlier runs among them.
+const RATES_OVER: Duration = Duration::days(7);
 
 /// The least a suggested run goes for: a run drains 20 minutes before its end, so a shorter one would do nothing.
 const SHORTEST: Duration = Duration::minutes(30);
@@ -82,41 +76,40 @@ pub async fn save_prefs(db: &PgPool, owner: &str, prefs: Prefs) -> sqlx::Result<
     Ok(())
 }
 
-/// How fast sessions in a turn spend an account's windows, per hour each, from earlier runs.
+/// How fast sessions in a turn spend an account's windows, per hour each.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rates {
     pub five_hour: f64,
     pub seven_day: f64,
 }
 
-/// The rates of the owner's latest measured runs on `account`, or on any of their accounts when it has none.
-pub async fn rates(db: &PgPool, owner: &str, account: Uuid) -> sqlx::Result<Option<Rates>> {
-    let summed = async |only_this_account: bool| -> sqlx::Result<Option<Rates>> {
-        let row: (Option<f64>, Option<f64>, Option<f64>) = sqlx::query_as(
-            "select sum(five_hour_rise), sum(seven_day_rise), sum(turn_hours) from ( \
-               select five_hour_rise, seven_day_rise, turn_hours from autopilot_runs \
-               where owner = $1 and (not $3 or account = $2) and measured_at is not null \
-                 and turn_hours > 0 and five_hour_rise > 0 \
-               order by stopped_at desc limit $4) latest",
-        )
-        .bind(owner)
-        .bind(account)
-        .bind(only_this_account)
-        .bind(RUNS_ESTIMATED_FROM)
-        .fetch_one(db)
-        .await?;
-        Ok(match row {
-            (Some(five_hour), Some(seven_day), Some(hours)) if hours > 0.0 => Some(Rates {
-                five_hour: five_hour / hours,
-                seven_day: seven_day / hours,
-            }),
-            _ => None,
-        })
-    };
-    match summed(true).await? {
-        Some(rates) => Ok(Some(rates)),
-        None => summed(false).await,
+/// The rates from an account's five-hour and weekly utilization and its sessions in a turn over the same time: each
+/// window's rise over the hours its sessions were in a turn. `None` without enough to go by: fewer than two readings
+/// of either window, no time in a turn, or no rise of the five-hour window.
+pub fn rates(five_hour: &[Reading], seven_day: &[Reading], in_turn: &[Reading]) -> Option<Rates> {
+    if five_hour.len() < 2 || seven_day.len() < 2 {
+        return None;
     }
+    // Each reading of the sessions in a turn holds until the next.
+    let hours: f64 = in_turn
+        .windows(2)
+        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0) / 3600.0)
+        .sum();
+    let rise = pace::rise(five_hour);
+    (hours > 0.0 && rise > 0.0).then(|| Rates {
+        five_hour: rise / hours,
+        seven_day: pace::rise(seven_day) / hours,
+    })
+}
+
+/// An account's [`rates`] over the [`RATES_OVER`] before `now`.
+pub async fn read_rates(
+    query: &Query<'_>,
+    account: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Rates>> {
+    let (five_hour, seven_day, in_turn) = query.usage(account, now - RATES_OVER, now).await?;
+    Ok(rates(&five_hour, &seven_day, &in_turn))
 }
 
 /// How much of the week a run from `now` to `ends_at` could use, with `slots` sessions at `rates`: each five-hour
@@ -165,32 +158,51 @@ pub struct Suggestion {
     pub ends_at: DateTime<Utc>,
     /// How many five-hour windows it runs into.
     pub windows: usize,
-    /// How much of the week those windows could use, from earlier runs; `None` with none measured.
+    /// How much of the week those windows could use, from the account's past week; `None` when that can't be read
+    /// or doesn't say.
     pub estimate: Option<f64>,
+}
+
+/// The runs suggested to the owner now, and when to look again.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub struct Suggested {
+    pub suggestions: Vec<Suggestion>,
+    /// The next time the suggestions change by the clock alone, with no quota changing: an account's weekly reset
+    /// comes within the prefs' hours, or a suggestion's run would be too short. A quota changing, such as a window
+    /// resetting, changes them too.
+    pub recheck_at: Option<DateTime<Utc>>,
 }
 
 /// The runs suggested to the owner now, one an account at most: on each Claude account whose weekly reset is within
 /// their prefs' hours with at least their least left, and with no run going, on the first graph by name whose
 /// settings hand it over, that has no run going and has a ready item marked unattended. None without a query API,
 /// which a run on such an account needs.
-pub async fn suggestions(state: &AppState, owner: &str) -> sqlx::Result<Vec<Suggestion>> {
-    if pace::query_url(state).is_none() {
-        return Ok(Vec::new());
-    }
-    suggested(&state.db, owner, Utc::now()).await
+pub async fn suggestions(state: &AppState, owner: &str) -> sqlx::Result<Suggested> {
+    let Some(base) = pace::query_url(state) else {
+        return Ok(Suggested::default());
+    };
+    let query = Query {
+        http: &pace::HTTP,
+        base,
+    };
+    suggested(&state.db, owner, Utc::now(), Some(&query)).await
 }
 
-/// [`suggestions`] at `now`, on a deployment with a query API.
+/// [`suggestions`] at `now`, estimating through `query` when there is one.
 pub async fn suggested(
     db: &PgPool,
     owner: &str,
     now: DateTime<Utc>,
-) -> sqlx::Result<Vec<Suggestion>> {
+    query: Option<&Query<'_>>,
+) -> sqlx::Result<Suggested> {
     let prefs = prefs(db, owner).await?;
     if prefs.within_hours == 0 {
-        return Ok(Vec::new());
+        return Ok(Suggested::default());
     }
-    let mut suggested = Vec::new();
+    let within = Duration::hours(i64::from(prefs.within_hours));
+    let mut suggestions = Vec::new();
+    let mut recheck_at: Option<DateTime<Utc>> = None;
+    let mut recheck = |at: DateTime<Utc>| recheck_at = Some(recheck_at.map_or(at, |r| r.min(at)));
     for quota in crate::quota::list(db, owner, now).await? {
         if quota.kind != crate::credentials::CLAUDE {
             continue;
@@ -201,13 +213,18 @@ pub async fn suggested(
             continue;
         };
         let left = (1.0 - week_used).clamp(0.0, 1.0);
-        if weekly_reset <= now
-            || weekly_reset > now + Duration::hours(i64::from(prefs.within_hours))
-            || left < prefs.least_left
-        {
+        if weekly_reset <= now || left < prefs.least_left {
             continue;
         }
-        let ends_at = pace::snap(now, five_hour_resets_at, weekly_reset);
+        if weekly_reset > now + within {
+            recheck(weekly_reset - within);
+            continue;
+        }
+        // The last boundary at or before the reset, so nothing of the next week is spent; none, and there's no
+        // window to fill before it.
+        let Some(ends_at) = pace::boundaries(now, five_hour_resets_at, weekly_reset).pop() else {
+            continue;
+        };
         if ends_at < now + SHORTEST {
             continue;
         }
@@ -215,7 +232,16 @@ pub async fn suggested(
         else {
             continue;
         };
-        let estimate = rates(db, owner, quota.credential_id).await?.map(|rates| {
+        let rates = match query {
+            Some(query) => read_rates(query, quota.credential_id, now)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::info!(account = %quota.credential_id, error = %format!("{e:#}"), "reading an account's rates for a suggestion");
+                    None
+                }),
+            None => None,
+        };
+        let estimate = rates.map(|rates| {
             estimate(
                 now,
                 five_hour_used,
@@ -226,20 +252,22 @@ pub async fn suggested(
             )
             .min(left)
         });
-        suggested.push(Suggestion {
+        recheck(ends_at - SHORTEST);
+        suggestions.push(Suggestion {
             account: quota.credential_id,
             graph_id,
             graph_name,
             weekly_reset,
             left,
             ends_at,
-            windows: pace::boundaries(now, five_hour_resets_at, ends_at)
-                .len()
-                .max(1),
+            windows: pace::boundaries(now, five_hour_resets_at, ends_at).len(),
             estimate,
         });
     }
-    Ok(suggested)
+    Ok(Suggested {
+        suggestions,
+        recheck_at,
+    })
 }
 
 /// The graph a run on `account` would go on: the first of the owner's by name whose settings hand it over, with no
@@ -269,57 +297,6 @@ async fn graph_for(
         }
     }
     Ok(None)
-}
-
-/// Measures what the runs on accounts with windows that stopped lately spent: the rise of the five-hour and weekly
-/// utilization over each, read back from the quota gauges, and its sessions' time in a turn. One the query API can't
-/// answer for is tried again at the next pass, for [`MEASURE_WITHIN`].
-pub async fn measure_stopped(state: &AppState) -> anyhow::Result<()> {
-    let Some(base) = pace::query_url(state) else {
-        return Ok(());
-    };
-    let now = Utc::now();
-    let stopped: Vec<(Uuid, Uuid, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-        "select r.id, r.account, r.started_at, r.stopped_at from autopilot_runs r \
-         join credentials c on c.id = r.account \
-         where r.measured_at is null and r.stopped_at between $1 and $2 and c.kind <> $3",
-    )
-    .bind(now - MEASURE_WITHIN)
-    .bind(now - MEASURE_AFTER)
-    .bind(crate::credentials::ENDPOINT)
-    .fetch_all(&state.db)
-    .await?;
-    let query = Query {
-        http: &pace::HTTP,
-        base,
-    };
-    for (run, account, started_at, stopped_at) in stopped {
-        let (five_hour, seven_day) = match query.rises(account, started_at, stopped_at).await {
-            Ok(rises) => rises,
-            Err(e) => {
-                tracing::warn!(run = %run, error = %format!("{e:#}"), "measuring what an autopilot run spent");
-                continue;
-            }
-        };
-        record(&state.db, run, five_hour, seven_day).await?;
-    }
-    Ok(())
-}
-
-/// Records what a run spent, with its sessions' time in a turn.
-pub async fn record(db: &PgPool, run: Uuid, five_hour: f64, seven_day: f64) -> sqlx::Result<()> {
-    sqlx::query(
-        "update autopilot_runs set five_hour_rise = $2, seven_day_rise = $3, measured_at = now(), \
-           turn_hours = (select coalesce(sum(turn_seconds), 0)::float8 / 3600 from autopilot_run_sessions \
-                         where run_id = $1) \
-         where id = $1",
-    )
-    .bind(run)
-    .bind(five_hour)
-    .bind(seven_day)
-    .execute(db)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -358,5 +335,40 @@ mod tests {
         // An hour of the running window, 20% left, two sessions: 20% of the window, a fiftieth of the week.
         let weekly = estimate(at(0), 0.8, Some(at(120)), at(60), 2, RATES);
         assert!((weekly - 0.02).abs() < 1e-9, "{weekly}");
+    }
+
+    fn readings(values: &[(i64, f64)]) -> Vec<Reading> {
+        values
+            .iter()
+            .map(|(m, v)| (at(*m).timestamp() as f64, *v))
+            .collect()
+    }
+
+    #[test]
+    fn the_rates_are_each_windows_rise_over_the_hours_in_a_turn() {
+        // Two sessions for two hours, then one for four: 8 hours. The five-hour window rose 0.6 and 0.4 across a
+        // reset, the week 0.1.
+        let five_hour = readings(&[(0, 0.2), (120, 0.8), (130, 0.0), (360, 0.4)]);
+        let seven_day = readings(&[(0, 0.5), (360, 0.6)]);
+        let in_turn = readings(&[(0, 2.0), (120, 1.0), (360, 1.0)]);
+        let rates = rates(&five_hour, &seven_day, &in_turn).unwrap();
+        assert!((rates.five_hour - 0.125).abs() < 1e-9, "{rates:?}");
+        assert!((rates.seven_day - 0.0125).abs() < 1e-9, "{rates:?}");
+    }
+
+    #[test]
+    fn there_are_no_rates_without_enough_to_go_by() {
+        let window = readings(&[(0, 0.2), (60, 0.4)]);
+        let one = readings(&[(0, 1.0), (60, 1.0)]);
+        // A window with no readings, or one: not taken for spending nothing.
+        assert_eq!(rates(&window, &[], &one), None);
+        assert_eq!(rates(&window, &readings(&[(0, 0.3)]), &one), None);
+        // No time in a turn, or no rise.
+        assert_eq!(
+            rates(&window, &window, &readings(&[(0, 0.0), (60, 0.0)])),
+            None
+        );
+        let flat = readings(&[(0, 0.2), (60, 0.2)]);
+        assert_eq!(rates(&flat, &window, &one), None);
     }
 }

@@ -530,7 +530,8 @@ POST /api/v1/work/graphs/{id}/autopilot/runs       -> AutopilotRun (201)  body: 
                                                       without the metrics query API, or with an end that isn't between a minute and a week away;
                                                       409 while a run goes on the graph or the account
 POST /api/v1/work/autopilot/runs/{id}/stop         -> AutopilotRun        body: {sessions: "finish" | "park"}; 409 if it has stopped already
-GET  /api/v1/autopilot/suggestions                 -> AutopilotSuggestion[]   the runs suggested now, before an account's weekly reset (below)
+GET  /api/v1/autopilot/suggestions                 -> {suggestions: AutopilotSuggestion[], recheck_at: string | null}   the runs suggested now, before an
+                                                      account's weekly reset, and the next time the clock alone changes them (below)
 ```
 
 ```ts
@@ -588,7 +589,7 @@ type AutopilotSuggestion = {
   left: number;               // how much of the week is left, 0 to 1
   ends_at: string;            // where the run would end: the last window boundary before the reset
   windows: number;            // how many five-hour windows it runs into
-  estimate: number | null;    // how much of the week they could use, from earlier runs; null with none measured
+  estimate: number | null;    // how much of the week they could use, from the account's past week; null when that doesn't say
 };
 ```
 
@@ -600,7 +601,7 @@ type AutopilotSuggestion = {
 
 **The end.** At `ends_at`, or when you stop the run with `park`, it starts nothing more, once a start or wake under way has finished, so that session is stopped with the rest; a running turn is stopped, its sessions are parked, and any wait for a usage limit's reset is dropped. From then on they're held: news doesn't wake them (it's kept for when they wake), only you do, from the session or by writing to it, which lets one go from the run, or the next run on the graph. Stopped with `finish`, its sessions carry on as ordinary sessions, no longer held to it.
 
-**Suggesting a run.** Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up and a minute after a quota changes. A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with at least `autopilot_suggest_left` of it left (0.3 until set), no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary before the reset (or at the reset, when the running window outlasts it), at least 30 minutes away. Its `estimate` comes from earlier runs: once a run on a Claude account has stopped (and for two days after, while the query API fails), the controller measures the rise of its account's `five_hour` and `seven_day` utilization over the run (every step up) and its sessions' time in a turn. The rates are those summed over the account's 5 latest measured runs (your others' when it has none), per hour in a turn; each window before the end is given what's left of it (the running one) or all of it, or what the graph's `slots` spend in it at the five-hour rate if that's less, and the week's share of that in proportion to the two rates, capped by what's left.
+**Suggesting a run.** Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes. A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with at least `autopilot_suggest_left` of it left (0.3 until set), no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary at or before the reset, at least 30 minutes away (none when there's no such boundary). Its `estimate` is read from the account's quota gauges over the past week each time, earlier runs and all other use of it alike: the rise of its `five_hour` and `seven_day` utilization (every step up) over the hours its sessions were in a turn, a rate per session-hour for each. It's `null` when the query API fails, or the week has fewer than two readings of either window, no time in a turn or no rise of the five-hour window. Then each window before the end is given what's left of it (the running one) or all of it, or what the graph's `slots` spend in it at the five-hour rate if that's less, and the week's share of that in proportion to the two rates, capped by what's left.
 
 ### Tags
 

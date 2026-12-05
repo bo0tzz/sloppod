@@ -288,7 +288,7 @@ export type AutopilotSuggestion = {
   /** The last five-hour boundary before the reset. */
   ends_at: string;
   windows: number;
-  /** How much of the week those windows could use, from earlier runs; null with none measured. */
+  /** How much of the week those windows could use, from the account's past week; null when that doesn't say. */
   estimate: number | null;
 };
 
@@ -646,7 +646,8 @@ export const api = {
   startAutopilotRun: (graph: string, ends_at: string) =>
     call<AutopilotRun>('POST', `/work/graphs/${encodeURIComponent(graph)}/autopilot/runs`, { ends_at }),
   /** `finish` lets its sessions carry on as ordinary ones; `park` parks them now, held as at the run's end. */
-  listAutopilotSuggestions: () => call<AutopilotSuggestion[]>('GET', '/autopilot/suggestions'),
+  listAutopilotSuggestions: () =>
+    call<{ suggestions: AutopilotSuggestion[]; recheck_at: string | null }>('GET', '/autopilot/suggestions'),
   stopAutopilotRun: (run: string, sessions: 'finish' | 'park') =>
     call<AutopilotRun>('POST', `/work/autopilot/runs/${encodeURIComponent(run)}/stop`, { sessions }),
   changeGrant: (id: string, grant: string, change: GrantChange) =>

@@ -1026,8 +1026,5 @@ pub async fn run_controller(state: AppState) {
             tracing::warn!(error = %e, "counting autopilot sessions' turn time");
         }
         pass(&state).await;
-        if let Err(e) = suggest::measure_stopped(&state).await {
-            tracing::warn!(error = %format!("{e:#}"), "measuring what autopilot runs spent");
-        }
     }
 }

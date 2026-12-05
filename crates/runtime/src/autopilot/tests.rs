@@ -583,11 +583,12 @@ async fn a_runs_pace_counts_its_sessions_turns_and_goes_by_the_finished_ones(db:
     );
 }
 
-/// A Claude account of dev's with a quota: the five-hour window `five_hour` used, resetting in two hours, and the week
+/// A Claude account of dev's with a quota: the five-hour window `five_hour` used, resetting at `five_hour_reset`, and the week
 /// `week` used, resetting at `weekly_reset`.
 async fn account_with_quota(
     db: &PgPool,
     five_hour: f64,
+    five_hour_reset: chrono::DateTime<Utc>,
     week: f64,
     weekly_reset: chrono::DateTime<Utc>,
 ) -> Uuid {
@@ -596,7 +597,7 @@ async fn account_with_quota(
     let account = Uuid::now_v7();
     sqlx::query(
         "insert into credentials (id, owner, kind, name, secret, is_default) \
-         values ($1, 'dev', 'claude', 'mine', '\\x00', true)",
+         values ($1, 'dev', 'claude', $1::text, '\\x00', false)",
     )
     .bind(account)
     .execute(db)
@@ -612,10 +613,7 @@ async fn account_with_quota(
         limited: false,
         resets_at: None,
         windows: [
-            (
-                "five_hour".to_owned(),
-                window(five_hour, Utc::now() + Duration::hours(2)),
-            ),
+            ("five_hour".to_owned(), window(five_hour, five_hour_reset)),
             ("seven_day".to_owned(), window(week, weekly_reset)),
         ]
         .into(),
@@ -638,26 +636,31 @@ async fn hand_over_to(db: &PgPool, graph: Uuid, account: Uuid, slots: i32) {
 async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db: PgPool) {
     let now = Utc::now();
     let reset = now + Duration::hours(14);
-    let account = account_with_quota(&db, 0.2, 0.55, reset).await;
+    let account = account_with_quota(&db, 0.2, Utc::now() + Duration::hours(2), 0.55, reset).await;
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     // No graph hands the account over yet, and then one does with nothing ready to run unattended.
     assert!(
-        suggest::suggested(&db, "dev", now)
+        suggest::suggested(&db, "dev", now, None)
             .await
             .unwrap()
+            .suggestions
             .is_empty()
     );
     hand_over_to(&db, graph, account, 3).await;
     item(&db, graph, "to look at", false).await;
     assert!(
-        suggest::suggested(&db, "dev", now)
+        suggest::suggested(&db, "dev", now, None)
             .await
             .unwrap()
+            .suggestions
             .is_empty()
     );
 
     item(&db, graph, "to run", true).await;
-    let suggested = suggest::suggested(&db, "dev", now).await.unwrap();
+    let suggested = suggest::suggested(&db, "dev", now, None)
+        .await
+        .unwrap()
+        .suggestions;
     assert_eq!(suggested.len(), 1, "{suggested:?}");
     let s = &suggested[0];
     assert_eq!((s.account, s.graph_id), (account, graph));
@@ -678,22 +681,35 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         .to_utc();
     assert_eq!(s.ends_at, resets_at + Duration::hours(10));
     assert_eq!(s.windows, 3);
-    // Nothing measured to estimate from.
+    // Nothing to estimate by without a query API.
     assert_eq!(s.estimate, None);
 
-    // A measured run gives an estimate: a five-hour window is a tenth of the week, three sessions fill one.
-    let earlier = new_run_on(&db, graph, true, account).await;
-    let started = session(&db, "parked").await;
-    sqlx::query(
-        "insert into autopilot_run_sessions (run_id, session_id, turn_seconds) values ($1, $2, 36000)",
-    )
-    .bind(earlier.id)
-    .bind(started)
-    .execute(&db)
-    .await
-    .unwrap();
-    suggest::record(&db, earlier.id, 1.0, 0.1).await.unwrap();
-    let s = &suggest::suggested(&db, "dev", now).await.unwrap()[0];
+    // With one: over the week, the five-hour window rose 100% and the week 10% in 10 hours of a session in a turn,
+    // so a five-hour window is a tenth of the week, and three sessions fill one.
+    use pace::tests::{query_api, series};
+    let id = account.to_string();
+    let window = |name: &str| json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": name});
+    let base = query_api(vec![
+        series(
+            window("five_hour"),
+            &[(0, 0.0), (300, 0.9), (301, 0.0), (600, 0.1)],
+        ),
+        series(window("seven_day"), &[(0, 0.3), (600, 0.4)]),
+        series(
+            json!({"__name__": "sloppod_quota_sessions_in_turn", "sloppod_credential_id": id}),
+            &[(0, 1.0), (600, 1.0)],
+        ),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = pace::Query {
+        http: &http,
+        base: &base,
+    };
+    let s = &suggest::suggested(&db, "dev", now, Some(&query))
+        .await
+        .unwrap()
+        .suggestions[0];
     // Of the running window, what three sessions spend in its two hours (60%, short of the 80% left), and two whole
     // ones: 2.6 windows, 0.26 of the week.
     let estimate = s.estimate.unwrap();
@@ -702,9 +718,10 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
     // A run going on the account: nothing to suggest.
     let going = new_run_on(&db, graph, false, account).await;
     assert!(
-        suggest::suggested(&db, "dev", now)
+        suggest::suggested(&db, "dev", now, None)
             .await
             .unwrap()
+            .suggestions
             .is_empty()
     );
     sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
@@ -712,7 +729,14 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(suggest::suggested(&db, "dev", now).await.unwrap().len(), 1);
+    assert_eq!(
+        suggest::suggested(&db, "dev", now, None)
+            .await
+            .unwrap()
+            .suggestions
+            .len(),
+        1
+    );
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -721,12 +745,20 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     item(&db, graph, "to run", true).await;
     // Too far off by the defaults, a day.
-    let far = account_with_quota(&db, 0.0, 0.2, now + Duration::hours(30)).await;
+    let far = account_with_quota(
+        &db,
+        0.0,
+        Utc::now() + Duration::hours(2),
+        0.2,
+        now + Duration::hours(30),
+    )
+    .await;
     hand_over_to(&db, graph, far, 2).await;
     assert!(
-        suggest::suggested(&db, "dev", now)
+        suggest::suggested(&db, "dev", now, None)
             .await
             .unwrap()
+            .suggestions
             .is_empty()
     );
     let prefs = suggest::Prefs {
@@ -735,7 +767,14 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
     };
     suggest::save_prefs(&db, "dev", prefs).await.unwrap();
     assert_eq!(suggest::prefs(&db, "dev").await.unwrap(), prefs);
-    assert_eq!(suggest::suggested(&db, "dev", now).await.unwrap().len(), 1);
+    assert_eq!(
+        suggest::suggested(&db, "dev", now, None)
+            .await
+            .unwrap()
+            .suggestions
+            .len(),
+        1
+    );
     // Too little left.
     suggest::save_prefs(
         &db,
@@ -748,9 +787,10 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
     .await
     .unwrap();
     assert!(
-        suggest::suggested(&db, "dev", now)
+        suggest::suggested(&db, "dev", now, None)
             .await
             .unwrap()
+            .suggestions
             .is_empty()
     );
     // Never.
@@ -765,9 +805,10 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
     .await
     .unwrap();
     assert!(
-        suggest::suggested(&db, "dev", now)
+        suggest::suggested(&db, "dev", now, None)
             .await
             .unwrap()
+            .suggestions
             .is_empty()
     );
     assert!(
@@ -787,34 +828,56 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-async fn the_rates_come_from_the_accounts_own_runs_first(db: PgPool) {
-    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
-    let (mine, other) = (Uuid::now_v7(), Uuid::now_v7());
-    assert_eq!(suggest::rates(&db, "dev", mine).await.unwrap(), None);
-    let measured = async |account: Uuid, hours: i32, five_hour: f64, seven_day: f64| {
-        let run = new_run_on(&db, graph, true, account).await;
-        let started = session(&db, "parked").await;
-        sqlx::query(
-            "insert into autopilot_run_sessions (run_id, session_id, turn_seconds) values ($1, $2, $3)",
-        )
-        .bind(run.id)
-        .bind(started)
-        .bind(hours * 3600)
-        .execute(&db)
+async fn a_suggested_run_ends_at_a_boundary_before_the_weekly_reset(db: PgPool) {
+    let now = Utc::now();
+    let first = now + Duration::hours(2);
+    let suggested_for = async |weekly_reset| {
+        let account = account_with_quota(&db, 0.2, first, 0.5, weekly_reset).await;
+        let graph = work::create_graph(&db, "dev", &Uuid::now_v7().to_string())
+            .await
+            .unwrap()
+            .id;
+        hand_over_to(&db, graph, account, 2).await;
+        item(&db, graph, "to run", true).await;
+        suggest::suggested(&db, "dev", now, None)
+            .await
+            .unwrap()
+            .suggestions
+            .into_iter()
+            .find(|s| s.account == account)
+    };
+    // Just before the second boundary: the first, not the one a picker's slack would take.
+    let s = suggested_for(first + Duration::hours(5) - Duration::minutes(2))
         .await
         .unwrap();
-        suggest::record(&db, run.id, five_hour, seven_day)
-            .await
-            .unwrap();
-    };
-    measured(other, 2, 0.4, 0.04).await;
-    // Another account's, with none of its own.
-    let rates = suggest::rates(&db, "dev", mine).await.unwrap().unwrap();
-    assert!((rates.five_hour - 0.2).abs() < 1e-9 && (rates.seven_day - 0.02).abs() < 1e-9);
-    measured(mine, 4, 0.4, 0.08).await;
-    measured(mine, 1, 0.2, 0.02).await;
-    // Its own, summed: 0.6 and 0.1 over 5 hours.
-    let rates = suggest::rates(&db, "dev", mine).await.unwrap().unwrap();
-    assert!((rates.five_hour - 0.12).abs() < 1e-9, "{rates:?}");
-    assert!((rates.seven_day - 0.02).abs() < 1e-9, "{rates:?}");
+    assert_eq!(s.ends_at.timestamp(), first.timestamp());
+    assert_eq!(s.windows, 1);
+    // Before the first boundary: no window to fill before it.
+    assert!(suggested_for(first - Duration::minutes(30)).await.is_none());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_suggestions_say_when_the_clock_alone_changes_them(db: PgPool) {
+    let now = Utc::now();
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    item(&db, graph, "to run", true).await;
+    let first = now + Duration::hours(2);
+    // A day and six hours off: suggested once it's within the day.
+    let far = account_with_quota(&db, 0.0, first, 0.2, now + Duration::hours(30)).await;
+    hand_over_to(&db, graph, far, 2).await;
+    let suggested = suggest::suggested(&db, "dev", now, None).await.unwrap();
+    assert!(suggested.suggestions.is_empty());
+    assert_eq!(
+        suggested.recheck_at.map(|at| at.timestamp()),
+        Some((now + Duration::hours(6)).timestamp())
+    );
+    // Suggested: until its run would be too short.
+    let suggested = suggest::suggested(&db, "dev", now + Duration::hours(7), None)
+        .await
+        .unwrap();
+    let s = &suggested.suggestions[0];
+    assert_eq!(
+        suggested.recheck_at,
+        Some(s.ends_at - Duration::minutes(30))
+    );
 }

@@ -62,8 +62,8 @@ const credentials = [];
 const definitions = [];
 /** Set by `/_mock/quotas`: what `GET /api/v1/quotas` answers. */
 let quotas = [];
-/** Set by `/_mock/suggestions`: the runs `GET /api/v1/autopilot/suggestions` suggests, less those on an account a run is going on. */
-let suggestions = [];
+/** Set by `/_mock/suggestions`: what `GET /api/v1/autopilot/suggestions` answers, less the runs suggested on an account a run is going on. */
+let suggested = { suggestions: [], recheck_at: null };
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -2078,7 +2078,7 @@ async function handleApi(req, res, url) {
   if (parts[0] === 'work') return handleWork(req, res, parts, { json, readBody, user: req.headers['x-forwarded-user'] ?? 'bo0tzz', accounts: () => ({ credentials, quotas }) });
   if (parts[0] === 'quotas' && parts.length === 1 && method === 'GET') return json(res, 200, quotas);
   if (parts[0] === 'autopilot' && parts[1] === 'suggestions' && method === 'GET') {
-    return json(res, 200, suggestions.filter((s) => !autopilotGoing(s.account)));
+    return json(res, 200, { ...suggested, suggestions: suggested.suggestions.filter((s) => !autopilotGoing(s.account)) });
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
@@ -2954,7 +2954,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/suggestions' && req.method === 'POST') {
-      suggestions = await readBody(req);
+      suggested = { recheck_at: null, ...(await readBody(req)) };
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/quotas' && req.method === 'POST') {
