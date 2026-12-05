@@ -48,12 +48,12 @@ pub enum UploadError {
     Failed(#[from] sqlx::Error),
 }
 
-impl From<UploadError> for ApiError {
-    fn from(e: UploadError) -> Self {
-        match e {
+impl UploadError {
+    pub fn into_api(self) -> ApiError {
+        match self {
             UploadError::NotFound => not_found(),
-            UploadError::TooBig => ApiError(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
-            UploadError::TooMany | UploadError::Unknown(_) => bad_request(e.to_string()),
+            UploadError::TooBig => ApiError(StatusCode::PAYLOAD_TOO_LARGE, self.to_string()),
+            UploadError::TooMany | UploadError::Unknown(_) => bad_request(self.to_string()),
             UploadError::Failed(e) => e.into(),
         }
     }
@@ -86,7 +86,8 @@ async fn upload_to_session(
         mime_type(&headers),
         &data,
     )
-    .await?;
+    .await
+    .map_err(UploadError::into_api)?;
     Ok((StatusCode::CREATED, Json(upload)))
 }
 
@@ -107,7 +108,8 @@ async fn upload_for_new_session(
         mime_type(&headers),
         &data,
     )
-    .await?;
+    .await
+    .map_err(UploadError::into_api)?;
     Ok((StatusCode::CREATED, Json(upload)))
 }
 
@@ -119,7 +121,7 @@ async fn read_body(body: Body) -> Result<Vec<u8>, ApiError> {
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| bad_request(format!("reading the file: {e}")))?;
         if data.len() + chunk.len() > MAX_BYTES {
-            return Err(UploadError::TooBig.into());
+            return Err(UploadError::TooBig.into_api());
         }
         data.extend_from_slice(&chunk);
     }

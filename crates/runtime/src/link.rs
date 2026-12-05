@@ -22,8 +22,7 @@ use sloppod_contracts::capability;
 use sloppod_contracts::{AgentContext, InferenceContext, MemoryContext};
 use sloppod_protocol::api::SessionKind;
 use sloppod_protocol::link::{
-    AgentReady, Endpoint, FromSupervisor, Launch, Repo, RunningAgent, ToSupervisor, TranscriptFile,
-    TranscriptRef,
+    AgentReady, Endpoint, FromSupervisor, Launch, Repo, ToSupervisor, TranscriptFile, TranscriptRef,
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;

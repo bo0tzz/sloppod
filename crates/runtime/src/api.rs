@@ -879,7 +879,9 @@ async fn create_session(
         return Err(bad_request("a session starts from a message"));
     }
     let mut images = image_blocks(&new.images).map_err(bad_request)?;
-    let files = crate::uploads::for_new_session(&state.db, &user, &new.uploads).await?;
+    let files = crate::uploads::for_new_session(&state.db, &user, &new.uploads)
+        .await
+        .map_err(crate::uploads::UploadError::into_api)?;
     let agent = new.agent.as_deref().unwrap_or("claude-code");
     let Some(adapter) = state.agents.get(agent) else {
         return Err(bad_request(format!("there's no agent called {agent}")));

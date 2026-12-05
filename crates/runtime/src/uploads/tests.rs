@@ -36,7 +36,7 @@ fn link(id: Uuid) -> Value {
 }
 
 fn status(e: UploadError) -> StatusCode {
-    ApiError::from(e).0
+    e.into_api().0
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -95,7 +95,7 @@ async fn a_file_over_the_cap_is_refused_with_413(db: PgPool) {
     assert_eq!(message, "a file can be at most 25 MB");
     let at_cap = vec![0u8; MAX_BYTES];
     assert_eq!(
-        read_body(Body::from(at_cap)).await.unwrap().len(),
+        read_body(Body::from(at_cap)).await.ok().unwrap().len(),
         MAX_BYTES
     );
     assert!(
@@ -206,14 +206,14 @@ async fn a_prompt_links_a_file_by_its_id(db: PgPool) {
         })
     );
     // What delivery reads: its content, until it's written.
-    let stored = stored(&db, id, upload.id).await.unwrap().unwrap();
-    assert_eq!(stored.data.as_deref(), Some(&b"hello"[..]));
+    let kept = stored(&db, id, upload.id).await.unwrap().unwrap();
+    assert_eq!(kept.data.as_deref(), Some(&b"hello"[..]));
     written(&db, upload.id, "/workspace/home/uploads/notes-2.txt")
         .await
         .unwrap();
-    let stored = stored(&db, id, upload.id).await.unwrap().unwrap();
-    assert_eq!(stored.data, None);
-    assert_eq!(stored.path, "/workspace/home/uploads/notes-2.txt");
+    let kept = stored(&db, id, upload.id).await.unwrap().unwrap();
+    assert_eq!(kept.data, None);
+    assert_eq!(kept.path, "/workspace/home/uploads/notes-2.txt");
 
     // Unknown ids, and too many files for one message, are refused.
     let mut unknown = vec![link(Uuid::new_v4())];
