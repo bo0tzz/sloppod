@@ -13,7 +13,7 @@ All bodies are JSON. Errors are `{"error": "<message>"}` with a 4xx/5xx status.
 ```
 GET    /api/v1/sessions             -> Session[]   (most recently active first)
 POST   /api/v1/sessions             -> Session     body: NewSession
-POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, quick?, work_item?}; the starting set suggested for a first message as it's written (#232); with `quick`, what matching gives, at once and without a judgement, as is the answer for a draft too short to judge; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the graph's, if all its items link the one repository)
+POST   /api/v1/sessions/suggest     -> StartingSet body: {prompt, work_item?}; the starting set suggested for a first message as it's written (#232): what's on by default, plus a repository the message names; with `work_item`, one of the user's items (ADR 30), it follows that item's title, description and the repositories of the issues and pull requests it links too (for an item that links none, its nearest ancestor's that does, or else the graph's, if all its items link the one repository)
 GET    /api/v1/sessions/{id}        -> Session
 DELETE /api/v1/sessions/{id}        -> 204         parks the session (cancelling its turn) and marks it deleted, and its sub-sessions at any depth with it, including any restored below one already deleted; restorable for 7 days, then purged with its pod, volume and keys
 GET    /api/v1/sessions/deleted     -> Session[]   deleted sessions not purged yet, most recently deleted first
@@ -125,12 +125,12 @@ type StartingGrant = {
 };
 
 // A suggested starting set (ADR 2, #232). Advisory: the UI shows it as a card the user edits, and sends what the
-// card says with POST /api/v1/sessions, which checks it again.
+// card says with POST /api/v1/sessions, which checks it again. It only ever adds to the defaults: no model judges it.
 type StartingSet = {
-  repo: string | null;   // one the user's GitHub App reaches, as GitHub spells it, or none
-  capabilities: string[]; // those suggested, from those on by default (not "codex")
+  repo: string | null;   // one the message names that the user's GitHub App reaches, as GitHub spells it, or failing that the work item's (below), or none
+  repo_from: "message" | "work_item" | null; // which of them named it
+  capabilities: string[]; // all those on by default (not "codex")
   offered: string[];     // the built-ins the user can choose from
-  source: "judgement" | "match"; // a judgement (ADR 26) made it, or matching the message's words did (the fallback)
 };
 
 type Session = {

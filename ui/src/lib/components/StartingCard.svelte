@@ -28,7 +28,7 @@
     tokens,
     repos,
     pending,
-    source,
+    added,
     onTitle,
     onAddRepo,
     onRemoveRepo,
@@ -53,7 +53,8 @@
     /** What the GitHub App reaches. */
     repos: string[];
     pending: boolean;
-    source: 'judgement' | 'match' | null;
+    /** Why the suggestion added the repository shown, e.g. the message names it. */
+    added: string | null;
     onTitle: (title: string) => void;
     onAddRepo: () => void;
     onRemoveRepo: (id: number) => void;
@@ -89,10 +90,8 @@
     <Text color="muted" size="tiny" data-testid="starting-source">
       {#if pending}
         <span class="inline-flex items-center gap-1"><LoadingSpinner size="tiny" /> Suggesting…</span>
-      {:else if source === 'judgement'}
-        Suggested by the model
-      {:else if source === 'match'}
-        Matched from your message
+      {:else if added}
+        {added}
       {/if}
     </Text>
   </div>

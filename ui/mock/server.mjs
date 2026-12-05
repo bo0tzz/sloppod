@@ -1663,7 +1663,7 @@ const startingCapabilities = () => ['github', 'packages', 'history', ...(credent
 /** Those a session has unless the user leaves them out: codex only when chosen. */
 const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
 /** A suggestion, as `starting::suggestion` makes it. */
-const suggestion = (repo, capabilities, source) => ({ repo, capabilities, offered: startingCapabilities(), source });
+const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
 
 /** How long a suggestion takes, so a test can see the pending hint and a later suggestion overtaking an edit. */
 const suggestDelay = 60;
@@ -2245,21 +2245,19 @@ async function handleApi(req, res, url) {
     if (parts.length === 1 && method === 'GET') return json(res, 200, sortedSessions());
     if (parts.length === 2 && parts[1] === 'suggest' && method === 'POST') {
       const body = await readBody(req);
-      let prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+      let fromItem = null;
       if (body.work_item) {
         const item = workItem(body.work_item);
         if (!item) return json(res, 400, { error: "that isn't one of your work items" });
         // As `starting::with_item`: the item's title, description and the repositories it links.
         const linked = item.links.filter((l) => l.kind === 'issue' || l.kind === 'pull_request').map((l) => l.target.split('#')[0]);
-        prompt = [prompt, '', `The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n');
+        fromItem = deriveRepo([`The work item: ${item.title}`, item.description, ...linked.map((repo) => `Repository: ${repo}`)].join('\n'));
       }
-      if (body.quick) return json(res, 200, suggestion(deriveRepo(prompt), onByDefault(), 'match'));
       await sleep(suggestDelay);
-      // A prompt with "question:" gets what a judgement would give for one: no repository, and packages alone.
-      if (/question:/i.test(prompt)) {
-        return json(res, 200, suggestion(null, ['packages'], 'judgement'));
-      }
-      return json(res, 200, suggestion(deriveRepo(prompt), onByDefault(), 'match'));
+      const named = deriveRepo(prompt);
+      if (named) return json(res, 200, suggestion(named, 'message'));
+      return json(res, 200, suggestion(fromItem, fromItem ? 'work_item' : null));
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
