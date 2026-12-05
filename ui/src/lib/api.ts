@@ -35,7 +35,7 @@ export type Session = {
   volume_kept?: boolean;
   /** From before repositories were tracked, so other sessions can't read its history until the user verifies it (#506). */
   history_unverified?: boolean;
-  /** When it settled, while it's parked for that: its pull requests had all merged or closed and it went quiet (#509). */
+  /** When it settled, while it's parked for that: its pull requests had all merged or closed, or it declared itself done, and it went quiet (#509). */
   settled_at?: string;
   /** Whether the user pinned it (ADR 25): it's never archived by itself, and it's listed first. */
   pinned?: boolean;
@@ -45,6 +45,8 @@ export type Session = {
   archived_at?: string;
   /** The owner asked for it to be archived, which happens once its pod is gone. */
   archiving?: boolean;
+  /** While its agent's declaration that it's done stands (`finish_session`): when, and what it said it did. */
+  finished?: { at: string; summary: string };
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
   /** The session that spawned it, for a sub-session. */
@@ -148,14 +150,15 @@ export type StartingGrant = {
   credential?: string;
 };
 
-/** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. */
+/** What the runtime suggests a new session starts with for a first message as it's written (#232); advisory. It's
+ * the defaults plus a repository the message names, never less. */
 export type StartingSet = {
   repo: string | null;
+  /** Where `repo` was found: the message, or the work item the session is for. */
+  repo_from: 'message' | 'work_item' | null;
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
-  /** A judgement made it, or matching the message's words did (the fallback). */
-  source: 'judgement' | 'match';
 };
 
 export type Grant = {
@@ -664,10 +667,9 @@ export const api = {
   listSessions: () => call<Session[]>('GET', '/sessions'),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
-  /** With `quick`, what matching gives, at once and without a judgement. */
   /** With `workItem`, what's suggested follows that item too. */
-  suggestSession: (prompt: string, quick = false, workItem?: string) =>
-    call<StartingSet>('POST', '/sessions/suggest', { prompt, quick, ...(workItem ? { work_item: workItem } : {}) }),
+  suggestSession: (prompt: string, workItem?: string) =>
+    call<StartingSet>('POST', '/sessions/suggest', { prompt, ...(workItem ? { work_item: workItem } : {}) }),
   listCapabilities: () => call<Definition[]>('GET', '/capabilities'),
   createCapability: (body: NewDefinition) => call<Definition>('POST', '/capabilities', body),
   updateCapability: (id: string, body: DefinitionUpdate) =>

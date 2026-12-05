@@ -925,6 +925,8 @@ async fn wake_as(
             if current.archived_at.is_some() {
                 await_removed(state, session.id).await;
             }
+            // Woken, it has more to do, and declares itself done again once it has.
+            db::set_finished(&state.db, session.id, None).await?;
             place(state, &current).await?;
             db::set_unarchived(&state.db, session.id).await?;
             state
@@ -987,8 +989,9 @@ pub async fn user_spoke(state: &AppState, id: Uuid) {
 const SETTLED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 
 /// Parks the work sessions that are done for now, quiet for [`SETTLED_AFTER`] with nothing waiting on the user: those
-/// whose pull requests have all merged or closed, which settle (#509), and those woken for news (#539) that have dealt
-/// with it. One that raised something for the user stays up until that's dealt with too.
+/// whose pull requests have all merged or closed, or that declared themselves done, which settle (#509), and those
+/// woken for news (#539) that have dealt with it. One that raised something for the user stays up until that's dealt
+/// with too.
 pub async fn park_settled(state: &AppState) {
     let quiet_since = chrono::Utc::now() - SETTLED_AFTER;
     let landed = db::settled_after_pulls(&state.db, quiet_since)
@@ -1003,7 +1006,13 @@ pub async fn park_settled(state: &AppState) {
             tracing::warn!(session = %session.id, error = %e, "noting a session settled");
             continue;
         }
-        let parked = match park_quiet(state, session, "pull_requests_landed").await {
+        // One that declared itself done parks as `finished`; its pull requests, if any, have landed either way.
+        let why = if session.finished_at.is_some() {
+            "finished"
+        } else {
+            "pull_requests_landed"
+        };
+        let parked = match park_quiet(state, session, why).await {
             Ok(parked) => parked,
             Err(e) => {
                 tracing::info!(session = %session.id, error = %e, "not settling a session now");
@@ -1011,7 +1020,7 @@ pub async fn park_settled(state: &AppState) {
             }
         };
         if parked {
-            tracing::info!(session = %session.id, "settled a session whose pull requests have landed");
+            tracing::info!(session = %session.id, why, "settled a session");
         } else if let Err(e) = db::set_settled(&state.db, session.id, false).await {
             tracing::warn!(session = %session.id, error = %e, "taking back a session's settling");
         }

@@ -295,7 +295,7 @@ The runtime also records what only it knows, as it happens: an OTel log event to
 | `sloppod.pull_request.checks`: a pull request's checks settled | `sloppod.checks.result` (`passed`, `failed`, or `flaky` for passing on the commit they failed on), `sloppod.repo` |
 | `sloppod.pull_request.merged`, `.closed` (took: from the proposal that opened it) | `sloppod.repo`, `sloppod.pull_request.number` |
 | `sloppod.sub_session.reported`: a sub-session's report carried out (took: from its start) | `sloppod.review.verdict` (`none` if unreviewed), `.rounds`, `sloppod.report.has_commits` |
-| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `news_dealt_with`, `sub_session_finished`, …) |
+| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `sub_session_finished`, …) |
 | `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
 | `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |

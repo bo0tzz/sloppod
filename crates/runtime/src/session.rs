@@ -555,6 +555,14 @@ impl Hub {
         *self.live(id).heard_at.lock().expect("hub lock") = Some(self.now());
     }
 
+    /// Takes back the session's declaration that it's done (`finish_session`): whatever reaches the agent after it may
+    /// be more work, so it settles only once the agent declares it done again.
+    async fn unfinish(&self, id: Uuid) {
+        if let Err(e) = self.store.unfinish(id).await {
+            tracing::warn!(session = %id, error = %e, "taking back a session's finish");
+        }
+    }
+
     /// `blocks` as the agent gets them: after a gap, and always for a notice, led by a line with the time; then the
     /// `riding` notes given, which lead this prompt and are told with it (#462).
     async fn with_time(
@@ -2084,6 +2092,7 @@ impl Hub {
         // after it instead (#462).
         let mut trace = self.traces().turn(id);
         let riding = self.take_riding_notes(id).await;
+        self.unfinish(id).await;
         let prompt = self.with_time(id, blocks, notice, riding.clone()).await;
         #[cfg(test)]
         self.send_gate.pass().await;
@@ -2552,6 +2561,7 @@ impl Hub {
                     return Err(e);
                 }
             };
+            self.unfinish(id).await;
             let prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;

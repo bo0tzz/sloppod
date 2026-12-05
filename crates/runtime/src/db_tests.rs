@@ -4009,6 +4009,76 @@ async fn a_work_session_settles_once_its_pull_requests_have_landed_and_it_is_qui
     );
 }
 
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_work_session_that_declared_itself_done_settles_under_the_same_guards(db: PgPool) {
+    let settled = |db: PgPool| async move {
+        db::settled_after_pulls(&db, Utc::now() + Duration::minutes(1))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "not declared done");
+
+    db::set_finished(&db, s, Some("Answered the question"))
+        .await
+        .unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    let finished = row.to_api().finished.unwrap();
+    assert_eq!(finished.summary, "Answered the question");
+
+    // Its pull requests still have to land, and nothing may wait on the user.
+    let proposal = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({"repo": "O/R"}),
+    )
+    .await
+    .unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "a proposal pending");
+    sqlx::query(
+        "update proposals set status = 'executed', result = '{\"number\": 1}' where id = $1",
+    )
+    .bind(proposal.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    db::save_pull_watch(&db, "o/r", 1, s, &json!({"state": "OPEN"}))
+        .await
+        .unwrap();
+    assert!(
+        settled(db.clone()).await.is_empty(),
+        "its pull request open"
+    );
+    db::save_pull_watch(&db, "o/r", 1, s, &json!({"state": "MERGED"}))
+        .await
+        .unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+    let highlight = db::insert_highlight(&db, s, "Look").await.unwrap();
+    assert!(settled(db.clone()).await.is_empty(), "an open highlight");
+    db::mark_highlight_seen(&db, s, highlight.id).await.unwrap();
+
+    // A sub-session reports instead.
+    let child = session(&db, "dev").await;
+    db::set_parent(&db, child, s).await.unwrap();
+    db::set_phase(&db, child, Phase::Idle).await.unwrap();
+    db::set_finished(&db, child, Some("Done")).await.unwrap();
+    assert_eq!(settled(db.clone()).await, [s]);
+
+    // Taken back, it waits to be declared again.
+    db::set_finished(&db, s, None).await.unwrap();
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    assert!(row.finished_at.is_none() && row.finish_summary.is_none());
+    // The pull request it opened has landed, so it settles for that still.
+    assert_eq!(settled(db.clone()).await, [s]);
+}
+
 #[sqlx::test]
 async fn a_first_message_with_images_is_its_text_then_its_images(db: PgPool) {
     let id = session(&db, "alice").await;
