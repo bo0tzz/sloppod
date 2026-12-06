@@ -1439,7 +1439,7 @@ async function agentScript(session, turn, prompt) {
   const proposeId = randomUUID();
   tool({ toolCallId: proposeId, title: 'Propose pull request', kind: 'other', status: 'in_progress' });
   await step(2);
-  const proposal = createProposal(session);
+  const proposal = createProposal(session, { draft: /propose a draft/i.test(prompt) });
   update(proposeId, {
     status: 'completed',
     content: [{ type: 'content', content: { type: 'text', text: `Proposal ${proposal.id} is pending review.` } }],
@@ -1513,7 +1513,7 @@ function actingAs(session, repo) {
   return grant ? { as: grant.params.as } : {};
 }
 
-function createProposal(session) {
+function createProposal(session, { draft = false } = {}) {
   const oldFile = `export class AcpConnection {\n  #timer: ReturnType<typeof setTimeout> | undefined;\n\n  connect() {\n    // …\n  }\n\n${OLD_SNIPPET}\n}\n`;
   const newFile = `const MAX_BACKOFF_MS = 10_000;\n\nexport class AcpConnection {\n  #timer: ReturnType<typeof setTimeout> | undefined;\n  #attempt = 0;\n\n  connect() {\n    // …\n  }\n\n${NEW_SNIPPET}\n}\n`;
   const testFile = `import { expect, test } from '@playwright/test';\n\ntest('reconnects after the socket drops', async ({ page }) => {\n  await page.goto('/');\n  await expect(page.getByTestId('reconnecting')).toBeHidden();\n});\n`;
@@ -1538,7 +1538,7 @@ function createProposal(session) {
       head: session.data.branch,
       title: 'Reconnect the ACP socket with exponential backoff',
       body: 'Reconnects used a fixed one-second delay, which hammers a restarting runtime.\n\n## Changes\n\n- Back off exponentially from 500 ms, capped at 10 s\n- Reset the backoff after a successful `session/load`\n- Add an end-to-end test for reconnecting',
-      draft: false,
+      draft,
       auto_merge: true,
       ...actingAs(session, session.data.repo),
     },

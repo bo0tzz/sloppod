@@ -60,7 +60,7 @@ impl ProposalKind for PullRequest {
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
                     "head": {"type": "string", "description": "Branch to open it from: the session branch (the default) or `<session branch>-<name>`"},
                     "draft": {"type": "boolean", "description": "Open as a draft", "default": false},
-                    "auto_merge": {"type": "boolean", "description": "Ask for the PR to merge by itself once its required checks pass; the reviewer decides", "default": false},
+                    "auto_merge": {"type": "boolean", "description": "Ask for the PR to merge by itself once its required checks pass; the reviewer decides. Not for a draft", "default": false},
                     "from_sub_session": {"type": "string", "description": "The id of the sub-session whose passed report this work comes from: its reviewer, who knows the work, reviews what changed since it passed instead of the whole change. Needs review"},
                     "review": {"type": "boolean", "description": "Have another model review it before a human sees it; its findings come back to you", "default": false},
                 },
@@ -112,7 +112,7 @@ impl ProposalKind for PullRequest {
                 "`{head}` has no commits that aren't on `{base}`; commit and `git push origin HEAD:{head}` first"
             )));
         }
-        Ok(json!({
+        let payload = json!({
             "repo": repo,
             "base": base,
             "default_branch": default,
@@ -121,8 +121,11 @@ impl ProposalKind for PullRequest {
             "title": title,
             "body": arguments["body"].as_str().unwrap_or_default(),
             "draft": arguments["draft"].as_bool().unwrap_or(false),
-            "auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false),
-        }))
+        });
+        edit_pull_request(
+            &payload,
+            &json!({"auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false)}),
+        )
     }
 
     fn proposed_note(&self, payload: &Value) -> Option<String> {
@@ -366,7 +369,11 @@ fn edit_stack(payload: &Value, edits: &Value) -> Result<Value> {
         let auto_merge = value
             .as_bool()
             .ok_or_else(|| Error::new("`auto_merge` must be true or false"))?;
-        payload["auto_merge"] = json!(auto_merge);
+        // A draft in the stack holds up the layers above it, so the stack isn't set to merge.
+        let draft = payload["pull_requests"]
+            .as_array()
+            .is_some_and(|layers| layers.iter().any(|l| l["draft"] == true));
+        payload["auto_merge"] = json!(auto_merge && !draft);
     }
     let Some(edits) = edits.get("pull_requests") else {
         return Ok(payload);
@@ -429,7 +436,7 @@ impl ProposalKind for Stack {
                             "required": ["head", "title", "body"],
                         },
                     },
-                    "auto_merge": {"type": "boolean", "description": "Ask for the whole stack to merge by itself once its required checks pass; the reviewer decides", "default": false},
+                    "auto_merge": {"type": "boolean", "description": "Ask for the whole stack to merge by itself once its required checks pass; the reviewer decides. Not for a stack with a draft in it", "default": false},
                     "from_sub_session": {"type": "string", "description": "The id of the sub-session whose passed report this work comes from: its reviewer, who knows the work, reviews what changed since it passed instead of the whole change. Needs review"},
                     "review": {"type": "boolean", "description": "Have another model review the stack before a human sees it; its findings come back to you", "default": false},
                 },
@@ -498,12 +505,15 @@ impl ProposalKind for Stack {
             base = head;
             layers.push(layer);
         }
-        Ok(json!({
+        let payload = json!({
             "repo": repo,
             "base": bottom,
             "pull_requests": layers,
-            "auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false),
-        }))
+        });
+        edit_stack(
+            &payload,
+            &json!({"auto_merge": arguments["auto_merge"].as_bool().unwrap_or(false)}),
+        )
     }
 
     async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
@@ -965,7 +975,8 @@ fn edit_pull_request(payload: &Value, edits: &Value) -> Result<Value> {
         let auto_merge = value
             .as_bool()
             .ok_or_else(|| Error::new("`auto_merge` must be true or false"))?;
-        payload["auto_merge"] = json!(auto_merge);
+        // GitHub doesn't merge a draft, so it isn't set to merge.
+        payload["auto_merge"] = json!(auto_merge && payload["draft"] != true);
     }
     if payload["title"]
         .as_str()
@@ -993,6 +1004,11 @@ mod tests {
             true
         );
         assert!(edit_pull_request(&payload, &json!({"auto_merge": "yes"})).is_err());
+        let draft = json!({"repo": "a/one", "title": "Old", "draft": true});
+        assert_eq!(
+            edit_pull_request(&draft, &json!({"auto_merge": true})).unwrap()["auto_merge"],
+            false
+        );
     }
 
     #[test]
@@ -1052,6 +1068,12 @@ mod tests {
             true
         );
         assert!(edit_stack(&payload, &json!({"auto_merge": "yes"})).is_err());
+        let mut drafted = payload.clone();
+        drafted["pull_requests"][1]["draft"] = json!(true);
+        assert_eq!(
+            edit_stack(&drafted, &json!({"auto_merge": true})).unwrap()["auto_merge"],
+            false
+        );
     }
 
     /// A fake GitHub where `sloppod/a-one` merged into `main` as #7, at `a1`, and is gone, and `sloppod/a-two`, at

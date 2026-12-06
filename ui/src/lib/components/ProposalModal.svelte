@@ -132,6 +132,8 @@
   const currentIssue = (number: number) => detail?.current?.find((issue) => issue.number === number);
   const summary = $derived(proposalSummary(shown));
   const stack = $derived(shown.kind === 'github.stack.create' ? (shown.payload as StackPayload) : null);
+  // GitHub doesn't merge a draft, and one in a stack holds up the layers above it, so neither is offered auto-merge.
+  const canAutoMerge = $derived((pr !== null && !pr.draft) || (stack !== null && !stack.pull_requests.some((layer) => layer.draft)));
   const plan = $derived(shown.kind === 'sloppod.work.plan' ? planChanges(shown) : null);
   const skill = $derived(shown.kind === 'sloppod.skill.save' ? (shown.payload as SkillProposalPayload) : null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
@@ -182,9 +184,7 @@
   /** Puts the form back to the proposal's payload. */
   function resetForm() {
     editing = false;
-    autoMerge =
-      (shown.kind === 'github.pr.create' || shown.kind === 'github.stack.create') &&
-      (shown.payload as { auto_merge?: boolean }).auto_merge === true;
+    autoMerge = canAutoMerge && (shown.payload as { auto_merge?: boolean }).auto_merge === true;
     resetDrafts();
   }
 
@@ -578,7 +578,7 @@
         </div>
       {:else}
         <div class="flex flex-wrap items-center justify-end gap-2">
-          {#if pr || stack}
+          {#if canAutoMerge}
             <label class="text-muted mr-auto flex items-center gap-2 text-sm">
               <Checkbox bind:checked={autoMerge} aria-label="Merge when checks pass" />
               {stack ? 'Merge the stack when checks pass' : 'Merge when checks pass'}
