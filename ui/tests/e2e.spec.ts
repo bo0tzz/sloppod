@@ -7081,7 +7081,8 @@ test('a session can be started for any open item from its graph', async ({ page 
   await expect(page.getByRole('link', { name: `Start a session for ${title}` })).toHaveCount(0);
 });
 
-test('work items named in messages show as links to them, by title', async ({ page }) => {
+test('work items named in messages show as links to them, by title', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Tidy the flags ${Math.random().toString(36).slice(2, 8)}`;
   const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
@@ -7101,13 +7102,16 @@ test('work items named in messages show as links to them, by title', async ({ pa
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
   const box = page.getByRole('textbox', { name: 'Prompt' });
   const url = new URL(`/work/${item.id}`, page.url()).href;
-  await box.fill(`About ${url}`);
-  await box.evaluate((el, text) => {
-    const data = new DataTransfer();
-    data.setData('text/plain', text);
-    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
-  }, url);
-  await expect(box).toHaveValue(`About [${title}](/work/${item.id})`);
+  await page.evaluate((text) => navigator.clipboard.writeText(text), url);
+  await box.fill('About ');
+  await box.press('ControlOrMeta+v');
+  const link = `[${title}](/work/${item.id})`;
+  await expect(box).toHaveValue(`About ${link}`);
+  // Pasted again, it's the new paste that's replaced, not the link already there, which holds the id too.
+  await box.pressSequentially(' and ');
+  await page.evaluate((text) => navigator.clipboard.writeText(text), item.id);
+  await box.press('ControlOrMeta+v');
+  await expect(box).toHaveValue(`About ${link} and ${link}`);
   await box.press('Enter');
   await expect(userMessages(page).last().getByRole('link', { name: title })).toBeVisible();
 
