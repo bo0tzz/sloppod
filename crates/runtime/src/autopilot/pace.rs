@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::Run;
 use crate::AppState;
 use crate::credentials::ENDPOINT;
+use crate::telemetry::TEMPORALITY;
 
 /// How long a five-hour window lasts.
 pub const WINDOW: Duration = Duration::hours(5);
@@ -750,19 +751,27 @@ type Series = (serde_json::Map<String, Value>, Vec<Reading>);
 
 impl Query<'_> {
     /// Every series of a metric from `start` to `end`, a minute apart or more. `name` is a regex of its name under
-    /// either spelling.
+    /// either spelling. With `summed`, each reading is the sum of the points since the one before (`sum_over_time`),
+    /// which is how a delta counter's are read.
     async fn series(
         &self,
         name: &str,
+        summed: bool,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Series>> {
         // Further apart over a long span, so it stays within what a store answers for one series.
         let step = ((end - start).num_seconds() / MOST_READINGS).max(60);
+        let selector = format!("{{__name__=~\"{name}\"}}");
+        let query = if summed {
+            format!("sum_over_time({selector}[{step}s])")
+        } else {
+            selector
+        };
         let url = reqwest::Url::parse_with_params(
             &format!("{}/api/v1/query_range", self.base.trim_end_matches('/')),
             &[
-                ("query", format!("{{__name__=~\"{name}\"}}")),
+                ("query", query),
                 ("start", start.timestamp().to_string()),
                 ("end", end.timestamp().to_string()),
                 ("step", step.to_string()),
@@ -812,7 +821,7 @@ impl Query<'_> {
     ) -> anyhow::Result<Vec<Reading>> {
         let account = account.to_string();
         let mut merged: BTreeMap<i64, f64> = BTreeMap::new();
-        for (metric, readings) in self.series(name, start, end).await? {
+        for (metric, readings) in self.series(name, false, start, end).await? {
             if label(&metric, "sloppod.credential.id") != Some(account.as_str())
                 || window.is_some_and(|w| label(&metric, "sloppod.quota.window") != Some(w))
             {
@@ -829,7 +838,9 @@ impl Query<'_> {
             .collect())
     }
 
-    /// What every session spent from `start` to `end`, by Claude Code's cost counter, a series at a time.
+    /// What every session spent from `start` to `end`, by Claude Code's cost counter, a series at a time. Sessions
+    /// export it as deltas, stamped so ([`TEMPORALITY`]); what's left of it from before was cumulative, and is read
+    /// as such.
     pub async fn spent(
         &self,
         start: DateTime<Utc>,
@@ -838,10 +849,27 @@ impl Query<'_> {
         let uuid = |metric: &serde_json::Map<String, Value>, name| {
             label(metric, name).and_then(|id| Uuid::parse_str(id).ok())
         };
-        Ok(self
-            .series(COST, start, end)
+        let delta =
+            |metric: &serde_json::Map<String, Value>| label(metric, TEMPORALITY) == Some("delta");
+        let deltas = self
+            .series(COST, true, start, end)
             .await?
             .into_iter()
+            .filter(|(metric, _)| delta(metric))
+            .map(|(metric, readings)| Spent {
+                session: uuid(&metric, "sloppod.session.id"),
+                account: uuid(&metric, "sloppod.credential.id"),
+                // The first reading sums what came before `start`.
+                steps: readings
+                    .into_iter()
+                    .filter(|(at, _)| *at > start.timestamp() as f64)
+                    .collect(),
+            });
+        let cumulative = self
+            .series(COST, false, start, end)
+            .await?
+            .into_iter()
+            .filter(|(metric, _)| !delta(metric))
             .map(|(metric, readings)| Spent {
                 session: uuid(&metric, "sloppod.session.id"),
                 account: uuid(&metric, "sloppod.credential.id"),
@@ -852,8 +880,8 @@ impl Query<'_> {
                         (pair[1].0, if now < before { now } else { now - before })
                     })
                     .collect(),
-            })
-            .collect())
+            });
+        Ok(deltas.chain(cumulative).collect())
     }
 
     /// An account's five-hour and weekly utilization, and its sessions in a turn, from `start` to `end`.
@@ -1728,6 +1756,7 @@ pub(crate) mod tests {
     async fn what_sessions_spent_is_each_series_steps_up() {
         let account = Uuid::now_v7();
         let session = Uuid::now_v7();
+        let since = Uuid::now_v7();
         let base = query_api(vec![
             series(
                 json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": session.to_string(), "sloppod.credential.id": account.to_string(), "model": "opus"}),
@@ -1736,6 +1765,11 @@ pub(crate) mod tests {
             series(
                 json!({"__name__": "claude_code_cost_usage_USD_total", "sloppod_session_id": session.to_string(), "model": "haiku"}),
                 &[(0, 0.0), (30, 0.5)],
+            ),
+            // Spent since the reading before, each; the first, before the start, isn't counted.
+            series(
+                json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": since.to_string(), "sloppod.credential.id": account.to_string(), "sloppod.temporality": "delta"}),
+                &[(0, 9.0), (10, 0.5), (30, 0.25)],
             ),
             series(
                 json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": account.to_string(), "sloppod_quota_window": "five_hour"}),
@@ -1749,6 +1783,10 @@ pub(crate) mod tests {
             base: &base,
         };
         let mut spent = query.spent(at(0), at(30)).await.unwrap();
+        let deltas = spent.iter().position(|s| s.session == Some(since)).unwrap();
+        let deltas = spent.remove(deltas);
+        assert_eq!(deltas.account, Some(account));
+        assert_eq!(deltas.steps, minutes(&[(10, 0.5), (30, 0.25)]));
         spent.sort_by_key(|s| s.account.is_none());
         assert_eq!(spent.len(), 2);
         assert_eq!(spent[0].session, Some(session));
@@ -1777,9 +1815,13 @@ pub(crate) mod tests {
                             .find(|kind| name.contains(kind))
                     };
                     let asked = kind(&params["query"]);
+                    // A delta series' readings are sums over each step; read as it is, it says nothing useful.
+                    let summed = params["query"].starts_with("sum_over_time(")
+                        && params["query"].ends_with(&format!("[{}s])", params["step"]));
                     let result: Vec<Value> = series
                         .into_iter()
                         .filter(|s| kind(s["metric"]["__name__"].as_str().unwrap()) == asked)
+                        .filter(|s| summed || s["metric"]["sloppod.temporality"] != "delta")
                         .collect();
                     axum::Json(json!({
                         "status": "success",

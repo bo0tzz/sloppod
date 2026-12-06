@@ -658,10 +658,12 @@ fn claude_code_telemetry(telemetry: &TelemetryContext) -> Vec<(String, String)> 
         }
     }
     if telemetry.metrics.is_some() {
-        // Its default is delta, which VictoriaMetrics stores as is, so `increase` over its counters would be wrong.
+        // Delta, its default, so each export is what was spent since the one before, under the labels it's stamped
+        // with then. A cumulative counter whose labels change (a deploy, a linked work item, another account) turns
+        // up as a new series carrying its whole total, which `increase` counts again.
         env.push((
             "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE".to_owned(),
-            "cumulative".to_owned(),
+            "delta".to_owned(),
         ));
     }
     if telemetry.traces.is_some() {
@@ -1289,7 +1291,7 @@ mod tests {
         assert_eq!(env["OTEL_METRICS_EXPORTER"], "otlp");
         assert_eq!(
             env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"],
-            "cumulative"
+            "delta"
         );
         assert_eq!(
             env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
