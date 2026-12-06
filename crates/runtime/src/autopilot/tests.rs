@@ -1029,10 +1029,7 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
             .suggestions
             .is_empty()
     );
-    let prefs = suggest::Prefs {
-        within_hours: 48,
-        least_left: 0.3,
-    };
+    let prefs = suggest::Prefs { within_hours: 48 };
     suggest::save_prefs(&db, "dev", prefs).await.unwrap();
     assert_eq!(suggest::prefs(&db, "dev").await.unwrap(), prefs);
     assert_eq!(
@@ -1043,35 +1040,10 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
             .len(),
         1
     );
-    // Too little left.
-    suggest::save_prefs(
-        &db,
-        "dev",
-        suggest::Prefs {
-            within_hours: 48,
-            least_left: 0.9,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        suggest::suggested(&db, "dev", now, None)
-            .await
-            .unwrap()
-            .suggestions
-            .is_empty()
-    );
     // Never.
-    suggest::save_prefs(
-        &db,
-        "dev",
-        suggest::Prefs {
-            within_hours: 0,
-            least_left: 0.0,
-        },
-    )
-    .await
-    .unwrap();
+    suggest::save_prefs(&db, "dev", suggest::Prefs { within_hours: 0 })
+        .await
+        .unwrap();
     assert!(
         suggest::suggested(&db, "dev", now, None)
             .await
@@ -1079,20 +1051,38 @@ async fn a_run_is_suggested_only_within_the_owners_prefs(db: PgPool) {
             .suggestions
             .is_empty()
     );
-    assert!(
-        suggest::check_prefs(suggest::Prefs {
-            within_hours: 200,
-            least_left: 0.3
-        })
-        .is_err()
-    );
-    assert!(
-        suggest::check_prefs(suggest::Prefs {
-            within_hours: 24,
-            least_left: 1.5
-        })
-        .is_err()
-    );
+    assert!(suggest::check_prefs(suggest::Prefs { within_hours: 200 }).is_err());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_is_suggested_with_any_of_the_week_left(db: PgPool) {
+    let now = Utc::now();
+    let suggested_with = async |week_used| {
+        let account = account_with_quota(
+            &db,
+            0.0,
+            now + Duration::hours(2),
+            week_used,
+            now + Duration::hours(12),
+        )
+        .await;
+        let graph = work::create_graph(&db, "dev", &Uuid::now_v7().to_string())
+            .await
+            .unwrap()
+            .id;
+        hand_over_to(&db, graph, account, 2).await;
+        item(&db, graph, "to run", true).await;
+        suggest::suggested(&db, "dev", now, None)
+            .await
+            .unwrap()
+            .suggestions
+            .into_iter()
+            .any(|s| s.account == account)
+    };
+    // About one and a half five-hour windows' worth, what burn mode is for.
+    assert!(suggested_with(0.85).await);
+    // Nothing left to spend.
+    assert!(!suggested_with(1.0).await);
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
