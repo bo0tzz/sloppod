@@ -5326,6 +5326,37 @@ test('the sidebar shows every usage window of each account, by its name', async 
   }
 });
 
+test.describe('on a Sunday evening in UTC', () => {
+  test.use({ timezoneId: 'UTC' });
+
+  test('a window resetting on Tuesday morning resets in 2 days, not tomorrow', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-12-06T20:00:00Z'));
+    const window = (window: string, resets_at: string) => ({ window, utilization: 0.5, resets_at, status: 'allowed' });
+    await page.request.post('/_mock/quotas', {
+      data: [
+        {
+          credential_id: 'claude-work',
+          kind: 'claude',
+          name: 'work',
+          limited: false,
+          resets_at: null,
+          // 34 hours on, and 27: which round to a day, but one is the day after tomorrow.
+          windows: [window('seven_day', '2026-12-08T06:00:00Z'), window('1_day', '2026-12-07T23:00:00Z')],
+          observed_at: '2026-12-06T19:59:00Z',
+        },
+      ],
+    });
+    try {
+      await page.goto('/settings');
+      const windows = page.getByTestId('sidebar').getByTestId('quota-window');
+      await expect(windows.and(page.locator('[data-window="seven_day"]'))).toContainText('resets in 2 days');
+      await expect(windows.and(page.locator('[data-window="1_day"]'))).toContainText('resets tomorrow');
+    } finally {
+      await page.request.post('/_mock/quotas', { data: [] });
+    }
+  });
+});
+
 /** Has the mock report one Claude account's 5-hour window at `percent`, or no quotas at all. */
 const setWorkQuota = (page: Page, percent: number | null) =>
   page.request.post('/_mock/quotas', {
