@@ -3392,6 +3392,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "sloppod-accounts"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sloppod-base",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-protocol",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-base"
 version = "0.1.1"
 dependencies = [
@@ -3564,6 +3586,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2 0.11.1",
+ "sloppod-accounts",
  "sloppod-base",
  "sloppod-contracts",
  "sloppod-db",

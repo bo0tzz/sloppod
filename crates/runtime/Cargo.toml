@@ -12,6 +12,7 @@ name = "sloppod"
 path = "src/main.rs"
 
 [dependencies]
+sloppod-accounts.workspace = true
 sloppod-base.workspace = true
 sloppod-contracts.workspace = true
 sloppod-db.workspace = true
@@ -65,6 +66,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+sloppod-accounts = { workspace = true, features = ["test-util"] }
 sloppod-base = { workspace = true, features = ["test-util"] }
 sloppod-db = { workspace = true, features = ["test-util"] }
 sloppod-github = { workspace = true, features = ["test-util"] }

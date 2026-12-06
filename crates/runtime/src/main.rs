@@ -5,7 +5,8 @@ mod authz;
 mod autopilot;
 mod board;
 mod checkouts;
-mod credentials;
+#[cfg(test)]
+mod credentials_tests;
 mod csp;
 #[cfg(test)]
 mod db_tests;
@@ -63,6 +64,7 @@ use axum::routing::{any, get, post};
 use clap::Parser;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
+use sloppod_accounts::credentials;
 use sloppod_base::{
     capabilities, memini, paging, placement, pods, proxy, questions, toolhive, vault, watches,
 };

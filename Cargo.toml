@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/bo0tzz/sloppod"
 
 [workspace.dependencies]
+sloppod-accounts = { path = "crates/accounts" }
 sloppod-base = { path = "crates/base" }
 sloppod-contracts = { path = "crates/contracts" }
 sloppod-db = { path = "crates/db" }
