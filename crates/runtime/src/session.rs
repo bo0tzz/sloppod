@@ -2554,7 +2554,9 @@ impl Hub {
         text: impl FnOnce(&[String]) -> String,
     ) -> bool {
         let live = self.live(id);
-        let (turns_ended, lines) = {
+        // Marked asked before the notice goes, under the lock `set_commands` takes: a report of none running while
+        // it's on its way clears the mark, rather than being overwritten by it afterwards.
+        let (turns_ended, lines, before) = {
             let state = live.state.lock().await;
             if state.turn_running || asks_for_agent(&state.queue) || !state.permissions.is_empty() {
                 return false;
@@ -2562,21 +2564,28 @@ impl Hub {
             let Some(commands) = live.commands.lock().expect("hub lock").clone() else {
                 return false;
             };
-            let asked = live.commands_asked.lock().expect("hub lock").clone();
-            let new = asked.is_none_or(|asked| commands.lines.iter().any(|l| !asked.contains(l)));
+            let mut asked = live.commands_asked.lock().expect("hub lock");
+            let new = asked
+                .as_ref()
+                .is_none_or(|asked| commands.lines.iter().any(|l| !asked.contains(l)));
             if commands.running == 0 || !new {
                 return false;
             }
-            (state.turns_ended, commands.lines)
+            let before = asked.replace(commands.lines.clone());
+            (state.turns_ended, commands.lines, before)
         };
-        if !self
+        if self
             .notify_when_idle(id, Some(turns_ended), text(&lines))
             .await
         {
-            return false;
+            return true;
         }
-        *live.commands_asked.lock().expect("hub lock") = Some(lines);
-        true
+        let _state = live.state.lock().await;
+        let mut asked = live.commands_asked.lock().expect("hub lock");
+        if asked.as_ref() == Some(&lines) {
+            *asked = before;
+        }
+        false
     }
 
     /// Says something the session's agent should know, or, when the session isn't acting (parked, stopped or deleted,

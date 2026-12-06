@@ -273,6 +273,10 @@ pub mod memory {
         pub gate_reads: std::sync::atomic::AtomicBool,
         pub read_started: tokio::sync::Notify,
         pub reads_released: tokio::sync::Notify,
+        /// Holds recording an event until `appends_released`; says when one reaches it with `append_started`.
+        pub gate_appends: std::sync::atomic::AtomicBool,
+        pub append_started: tokio::sync::Notify,
+        pub appends_released: tokio::sync::Notify,
     }
 
     /// When the memory store says an event was recorded: a second after the one before.
@@ -351,6 +355,10 @@ pub mod memory {
             id: Uuid,
             payload: &Value,
         ) -> sqlx::Result<(i64, DateTime<Utc>)> {
+            if self.gate_appends.load(std::sync::atomic::Ordering::SeqCst) {
+                self.append_started.notify_one();
+                self.appends_released.notified().await;
+            }
             let mut events = self.events.lock().unwrap();
             let seq = events.len() as i64 + 1;
             events.push((id, seq, payload.clone()));
