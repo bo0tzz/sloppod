@@ -2186,7 +2186,10 @@ mod skills_tests {
             skill("escape", vec![file("../outside", "x", false)]),
             skill(
                 "clash",
-                vec![file("scripts", "a file", false), file("scripts/x", "", false)],
+                vec![
+                    file("scripts", "a file", false),
+                    file("scripts/x", "", false),
+                ],
             ),
         ]))
         .unwrap();
