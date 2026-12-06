@@ -205,7 +205,7 @@ pub async fn to_give(
 pub fn granted(grant: &Grant) -> String {
     // An agent gets its MCP servers when its session starts, so it's restarted for a server granted now.
     let later = if crate::definitions::serves(grant) {
-        " Its MCP server reaches you once your turn ends, if one is running: your agent is restarted in place then, and carries on with this conversation."
+        " Its MCP server reaches you once your turn ends, if one is running: your agent is restarted in place then, carrying on with this conversation, and you get a turn once it's there."
     } else {
         ""
     };

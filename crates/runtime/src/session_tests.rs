@@ -1375,6 +1375,57 @@ async fn a_quiet_agent_is_restarted_and_a_prompt_meanwhile_waits_for_it() {
     prompt.await.unwrap().unwrap();
 }
 
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn an_agent_restarted_for_a_server_granted_while_it_was_idle_gets_a_turn_to_use_it() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    h.agent.started_with(Some(names(&["docs"])));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    // Not due for the servers it has.
+    assert!(
+        !h.hub
+            .restart_agent_for(h.id, &names(&["docs"]))
+            .await
+            .unwrap()
+    );
+
+    let servers = names(&["docs", "victorialogs"]);
+    assert!(h.hub.restart_agent_for(h.id, &servers).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+
+    h.replace_agent().await;
+    let request = h.next().await;
+    let text = prompt_text(&request).join("\n");
+    assert!(
+        text.contains("the victorialogs MCP server is now available") && !text.contains("docs"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_restarted_only_for_a_revoked_server_gets_no_turn() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    h.agent.started_with(Some(names(&["docs", "victorialogs"])));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert!(
+        h.hub
+            .restart_agent_for(h.id, &names(&["docs"]))
+            .await
+            .unwrap()
+    );
+
+    h.replace_agent().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+    assert!(h.store.queues().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn an_agent_is_restarted_only_once_a_report_on_its_commands_covers_its_last_turn() {
     let mut h = Harness::ready().await;

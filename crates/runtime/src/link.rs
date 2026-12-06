@@ -216,6 +216,20 @@ impl AgentConn {
         let _ = self.tx.send(ToSupervisor::ReportCheckouts);
     }
 
+    /// Which of `servers` the agent's session wasn't started with, so a restart brings them; none while its servers
+    /// aren't known (an older supervisor's agent).
+    pub fn new_servers(&self, servers: &[String]) -> Vec<String> {
+        let started = self.servers.lock().expect("servers lock");
+        let Some(started) = started.as_deref() else {
+            return Vec::new();
+        };
+        servers
+            .iter()
+            .filter(|name| !started.contains(name))
+            .cloned()
+            .collect()
+    }
+
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
     pub(crate) fn restart(&self) {
         let _ = self.tx.send(ToSupervisor::Restart);
@@ -1317,6 +1331,18 @@ mod restart_tests {
 
         agent.endpoints_up();
         assert!(agent.restart_due(&[]));
+    }
+
+    #[test]
+    fn a_restart_brings_the_servers_the_agent_started_without() {
+        let agent = AgentConn::new(mpsc::unbounded_channel().0);
+        assert!(agent.new_servers(&servers(&["docs"])).is_empty());
+        agent.started_with(Some(servers(&["docs", "victorialogs"])));
+        assert_eq!(
+            agent.new_servers(&servers(&["docs", "grafana"])),
+            servers(&["grafana"])
+        );
+        assert!(agent.new_servers(&servers(&["docs"])).is_empty());
     }
 
     #[test]

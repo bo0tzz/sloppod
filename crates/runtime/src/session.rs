@@ -3538,6 +3538,30 @@ impl Hub {
         .await
     }
 
+    /// Restarts a quiet session's agent like [`Hub::restart_agent`] if it's out of date for `servers`, the MCP servers
+    /// its grants serve it now (`AgentConn::restart_due`), and says whether it did. When that brings it servers it
+    /// didn't have, it gets a turn once it's back, to use them: a session asks for a server to use it now.
+    pub async fn restart_agent_for(
+        self: &Arc<Self>,
+        id: Uuid,
+        servers: &[String],
+    ) -> anyhow::Result<bool> {
+        let Some(agent) = self.agent(id).await else {
+            return Ok(false);
+        };
+        if !agent.restart_due(servers) {
+            return Ok(false);
+        }
+        let new = agent.new_servers(servers);
+        if !self.restart_agent(id).await? {
+            return Ok(false);
+        }
+        if let Some(notice) = tools_arrived(&new) {
+            self.notify(id, notice).await;
+        }
+        Ok(true)
+    }
+
     /// Runs `f` with the session's agent once it has stopped getting work, if the session is quiet; see
     /// [`Hub::replace_pod`]. `settled`: only once the agent's commands are known, none are running, and the last turn
     /// ended long enough ago for that to count ([`Hub::restart_agent`]).
@@ -3887,6 +3911,20 @@ fn eliciting_server(tools: &HashMap<String, Option<String>>, params: &Value) -> 
     servers.next().is_none().then(|| only.clone())
 }
 
+/// What an agent restarted for its MCP servers is told when that brought it `new` ones; nothing for a restart that only
+/// took some away.
+fn tools_arrived(new: &[String]) -> Option<String> {
+    let names = match new {
+        [] => return None,
+        [one] => format!("the {one} MCP server is"),
+        [rest @ .., last] => format!("the {} and {last} MCP servers are", rest.join(", ")),
+    };
+    Some(format!(
+        "sloppod: your new tools are here: {names} now available to you, from the grants you were given. Carry on \
+         with what you needed them for."
+    ))
+}
+
 /// How long after a turn ends a report on the agent's commands is sure to cover it.
 fn settle_after() -> chrono::TimeDelta {
     chrono::TimeDelta::from_std(COMMANDS_EVERY).unwrap_or_default() + chrono::TimeDelta::seconds(2)
@@ -3895,6 +3933,22 @@ fn settle_after() -> chrono::TimeDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_new_tools_notice_names_the_servers_that_arrived() {
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+        assert_eq!(tools_arrived(&[]), None);
+        assert!(
+            tools_arrived(&names(&["victorialogs"]))
+                .unwrap()
+                .contains("the victorialogs MCP server is now")
+        );
+        assert!(
+            tools_arrived(&names(&["a", "b", "c"]))
+                .unwrap()
+                .contains("the a, b and c MCP servers are now")
+        );
+    }
 
     #[test]
     fn a_tool_call_names_its_mcp_server_where_it_can() {
