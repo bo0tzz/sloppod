@@ -4491,6 +4491,47 @@ async fn news_to_act_on_wakes_a_parked_session_and_news_for_information_does_not
 }
 
 #[tokio::test]
+async fn news_for_information_waits_rather_than_taking_back_an_idle_sessions_finish() {
+    let mut h = Harness::ready().await;
+    let mut row = h.store.get_session(h.id).await.unwrap().unwrap();
+    row.finished_at = Some(START.parse().unwrap());
+    row.finish_summary = Some("Answered the question".into());
+    h.store.add_session(row);
+
+    // A turn for it would take the finish back, and the session wouldn't settle.
+    h.hub
+        .notify_info(
+            h.id,
+            "sloppod: your proposal (skill slop) was approved and done.".into(),
+        )
+        .await;
+    tokio::task::yield_now().await;
+    assert!(h.to_agent.try_recv().is_err());
+    assert_eq!(
+        kept_texts(&h).await,
+        ["sloppod: your proposal (skill slop) was approved and done."]
+    );
+    let row = h.store.get_session(h.id).await.unwrap().unwrap();
+    assert!(row.finished_at.is_some());
+
+    // News to act on still gets a turn, which the note leads, and takes the finish back.
+    h.hub
+        .notify(h.id, "sloppod: o/r#8's checks failed.".into())
+        .await;
+    let request = h.next().await;
+    let text = prompt_text(&request);
+    assert_eq!(
+        text[text.len() - 2..],
+        [
+            "sloppod: your proposal (skill slop) was approved and done.",
+            "sloppod: o/r#8's checks failed."
+        ]
+    );
+    let row = h.store.get_session(h.id).await.unwrap().unwrap();
+    assert!(row.finished_at.is_none());
+}
+
+#[tokio::test]
 async fn a_restart_wakes_a_parked_session_for_news_to_act_on_as_news() {
     let h = Harness::starting().await;
     h.store.set_phase(h.id, Phase::Parked).await.unwrap();

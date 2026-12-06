@@ -29,9 +29,10 @@ pub trait SessionStore: Send + Sync {
         Ok(None)
     }
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>>;
-    /// Clears the session's declaration that it's done (`finish_session`), as something reaches its agent.
-    async fn unfinish(&self, _id: Uuid) -> sqlx::Result<()> {
-        Ok(())
+    /// Clears the session's declaration that it's done (`finish_session`), as something reaches its agent; says whether
+    /// it had one.
+    async fn unfinish(&self, _id: Uuid) -> sqlx::Result<bool> {
+        Ok(false)
     }
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
@@ -128,7 +129,7 @@ impl SessionStore for PgStore {
         db::set_phase(&self.0, id, phase).await
     }
 
-    async fn unfinish(&self, id: Uuid) -> sqlx::Result<()> {
+    async fn unfinish(&self, id: Uuid) -> sqlx::Result<bool> {
         db::set_finished(&self.0, id, None).await
     }
 
@@ -345,6 +346,14 @@ pub mod memory {
             Ok(sessions.get_mut(&id).map(|row| {
                 row.phase = phase.as_str().to_owned();
                 row.clone()
+            }))
+        }
+
+        async fn unfinish(&self, id: Uuid) -> sqlx::Result<bool> {
+            let mut sessions = self.sessions.lock().unwrap();
+            Ok(sessions.get_mut(&id).is_some_and(|row| {
+                row.finish_summary = None;
+                row.finished_at.take().is_some()
             }))
         }
 

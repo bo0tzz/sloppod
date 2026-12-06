@@ -689,8 +689,10 @@ impl Hub {
     /// Takes back the session's declaration that it's done (`finish_session`): whatever reaches the agent after it may
     /// be more work, so it settles only once the agent declares it done again.
     async fn unfinish(&self, id: Uuid) {
-        if let Err(e) = self.store.unfinish(id).await {
-            tracing::warn!(session = %id, error = %e, "taking back a session's finish");
+        match self.store.unfinish(id).await {
+            Ok(true) => self.broadcast_session(id).await,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(session = %id, error = %e, "taking back a session's finish"),
         }
     }
 
@@ -2659,8 +2661,9 @@ impl Hub {
     }
 
     /// Tells the agent news that's information only, which nothing has to be done about: like [`Hub::notify`] while
-    /// the agent is up, but a session that isn't, e.g. a parked one, isn't woken for it (#539). It waits for whatever
-    /// next reaches the agent, and rides along with that (#462).
+    /// the agent is up, but a session that isn't, e.g. a parked one, isn't woken for it (#539), nor is an idle one that
+    /// declared itself done (`finish_session`) given a turn for it. It waits for whatever next reaches the agent, and
+    /// rides along with that (#462).
     pub async fn notify_info(self: &Arc<Self>, id: Uuid, text: String) -> bool {
         self.tell(id, text, None, false).await
     }
@@ -2685,11 +2688,18 @@ impl Hub {
     ) -> bool {
         let mut notice = notice_queued(&text);
         let blocks = notice.blocks.clone();
+        // A turn of its own would take back a session's finish for news it has nothing to do about, so the session
+        // wouldn't settle.
+        let finished = !act
+            && matches!(self.store.get_session(id).await, Ok(Some(row)) if row.finished_at.is_some());
         let (delivery, kept) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             let up = state.agent.is_some() && state.agent_session_id.is_some();
-            if !up || (state.limited_until.is_some() && !state.turn_running) {
+            if !up
+                || (state.limited_until.is_some() && !state.turn_running)
+                || (finished && !state.turn_running)
+            {
                 // One waiting for its usage limit is woken when that ends.
                 let wake = act && !up && state.limited_until.is_none();
                 if !act {
