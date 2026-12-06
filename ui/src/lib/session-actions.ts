@@ -64,11 +64,15 @@ export function sessionActions(session: Session, on: SessionActionHandlers = {})
       title: 'Mark as read',
       icon: mdiCheckAll,
       $if: () => unread(session),
-      onAction: () =>
-        run("Couldn't mark the session read", async () => ({
-          ...session,
-          read_seq: (await api.setRead(session.id, session.reply_seq ?? 0)).seq,
-        })),
+      // Only the read position: the rest of this snapshot, taken when the menu opened, may be out of date by now. The
+      // runtime pushes the whole session as well, to the session's own view too.
+      onAction: async () => {
+        try {
+          sessions.read(session.id, (await api.setRead(session.id, session.reply_seq ?? 0)).seq);
+        } catch (error) {
+          failed("Couldn't mark the session read", error);
+        }
+      },
     },
     {
       title: 'Park',
