@@ -46,3 +46,5 @@ On Talos v1.14 a `hostUsers: false` pod failed with "no space left on device" fr
 Research: Kubernetes user namespaces are GA since 1.36. Talos ships kernel 6.18, containerd 2.3 and runc 1.5. vCluster OSS v0.37 is Apache-2.0. gVisor and Kata are official Talos extensions.
 
 2026-12-04: none of this is built yet ([#74](https://github.com/bo0tzz/sloppod/issues/74)). The session image has no podman or buildah, and there's no `namespace` capability; image builds are [#37](https://github.com/bo0tzz/sloppod/issues/37). Sessions run tests against services they start themselves as processes, e.g. sloppod's throwaway Postgres.
+
+2026-12-06: reaching what a session serves (a dev server on a port, a built site, a file it made) is [ADR 34](0034-reaching-what-a-session-serves.md): one origin per port under a preview domain, reached through connections the supervisor dials back to the runtime. A workload in the pod, or published to its `localhost` from a podman stack, is reachable that way. A direct route to the per-session namespace's Services waits until that namespace exists.
