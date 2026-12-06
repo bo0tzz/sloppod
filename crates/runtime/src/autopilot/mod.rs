@@ -1082,30 +1082,39 @@ async fn park_idle(state: &AppState, run: &Run) {
     }
 }
 
-/// Fills a run's free slots: wakes what earlier runs left held, then starts sessions for ready unattended items.
+/// Fills a run's free slots: wakes what earlier runs left held, then starts sessions for ready unattended items. What
+/// it measured, decided and did is recorded however it ends.
 async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
     let Some(settings) = settings(&state.db, &run.owner, run.graph_id).await? else {
         return Ok(());
     };
+    let mut pass = pace::Pass {
+        slots: i64::from(settings.slots),
+        ..Default::default()
+    };
+    let filled = fill_slots(state, run, &settings, &mut pass).await;
+    if let Err(e) = &filled {
+        pass.error = Some(format!("{e:#}"));
+    }
+    pace::record(state, run, pass);
+    filled
+}
+
+async fn fill_slots(
+    state: &AppState,
+    run: &Run,
+    settings: &Settings,
+    pass: &mut pace::Pass,
+) -> anyhow::Result<()> {
     let measure = match pace::measure(state, run).await? {
         Ok(measure) => measure,
         Err(why) => {
             tracing::warn!(run = %run.id, why, "not starting sessions for an autopilot run");
-            pace::record(
-                run.id,
-                pace::Pace {
-                    at: Utc::now(),
-                    rate: None,
-                    others: None,
-                    target: None,
-                    last_window: false,
-                    waiting: Some(why),
-                    spent: false,
-                },
-            );
+            pass.unmeasurable(slots_taken(&state.db, run.id).await?, why);
             return Ok(());
         }
     };
+    pass.measure = measure.clone();
     loop {
         // Starting and waking take a while: the run may have started draining meanwhile. Stopping it waits for the
         // pass, so it can't stop in between this and what follows.
@@ -1128,9 +1137,14 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
             );
             let waiting = decided.waiting.is_some();
             let spent = decided.spent;
-            pace::record(run.id, decided);
+            pass.decisions.push(pace::Decision {
+                taken,
+                last_added,
+                pace: decided,
+            });
             if spent {
                 stop_locked(state, run, "spent", false).await?;
+                pass.ended = true;
                 tracing::info!(run = %run.id, "an autopilot run ended early: its last window has nothing to start");
                 return Ok(());
             }
@@ -1159,14 +1173,17 @@ async fn fill(state: &AppState, run: &Run) -> anyhow::Result<()> {
                     lifecycle::wake(state, &session, "an autopilot run took it over").await
                 {
                     tracing::warn!(session = %id, run = %run.id, error = %e, "waking a held session");
+                    pass.error = Some(format!("waking session {id}: {e:#}"));
                     unhold(&state.db, run.id, id, before, &models).await?;
                     return Ok(());
                 }
+                pass.woken.push(id);
             }
             Pick::Start(item) => {
                 // A failure is tried again at the next pass, unless the session was started, which the run records.
-                let id = start_for(state, run, &settings, &item).await?;
+                let id = start_for(state, run, settings, &item).await?;
                 tracing::info!(session = %id, item = %item.id, run = %run.id, "autopilot started a session");
+                pass.started.push((id, item.id));
             }
             Pick::Nothing => return Ok(()),
         }

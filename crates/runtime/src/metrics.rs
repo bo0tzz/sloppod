@@ -145,6 +145,60 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
         "{session}",
         |r| &r.slots_taken,
     );
+    register_paces(meter);
+}
+
+/// The gauges of each autopilot run's pace as its last pass decided, read from the controller's own.
+fn register_paces(meter: &Meter) {
+    let gauge = |name: &'static str,
+                 description: &'static str,
+                 unit: &'static str,
+                 pick: fn(&crate::autopilot::pace::Pace) -> Option<f64>| {
+        meter
+            .f64_observable_gauge(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                for (run, paced) in crate::autopilot::pace::paces() {
+                    if let Some(value) = pick(&paced.pace) {
+                        observer.observe(value, &pace_attributes(run, &paced));
+                    }
+                }
+            })
+            .build()
+    };
+    gauge(
+        "sloppod.autopilot.rate",
+        "How much of the five-hour window a session of an autopilot run takes an hour, as its last pass measured",
+        "1/h",
+        |p| p.rate,
+    );
+    gauge(
+        "sloppod.autopilot.others",
+        "How much of the five-hour window an hour an account's use other than its autopilot run's sessions takes",
+        "1/h",
+        |p| p.others,
+    );
+    gauge(
+        "sloppod.autopilot.target",
+        "How many sessions the five-hour window has room for, by an autopilot run's last pass",
+        "{session}",
+        |p| p.target.map(|t| t as f64),
+    );
+    gauge(
+        "sloppod.autopilot.need",
+        "How much of the five-hour window a session of an autopilot run takes to see it through",
+        "1",
+        |p| p.need,
+    );
+}
+
+fn pace_attributes(run: Uuid, paced: &crate::autopilot::pace::Paced) -> Vec<KeyValue> {
+    vec![
+        KeyValue::new("sloppod.credential.id", paced.account.to_string()),
+        KeyValue::new("sloppod.credential.owner", paced.owner.clone()),
+        KeyValue::new("sloppod.autopilot.run.id", run.to_string()),
+    ]
 }
 
 /// What the gauges say now: every reported quota, as it stands, and the sessions in a turn on each account.
@@ -328,9 +382,13 @@ pub(crate) mod tests {
     }
 
     /// The gauges' values for what's stored, with `in_turn` sessions in a turn on each account, as exported.
-    async fn gauges(db: &PgPool, in_turn: &HashMap<Uuid, u64>) -> HashMap<String, Points> {
+    async fn gauges(
+        db: &PgPool,
+        in_turn: &HashMap<Uuid, u64>,
+        slots_taken: &HashMap<Uuid, u64>,
+    ) -> HashMap<String, Points> {
         let quotas = quota::all(db, Utc::now()).await.unwrap();
-        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, &HashMap::new())));
+        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, slots_taken)));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -342,8 +400,9 @@ pub(crate) mod tests {
 
     /// Each gauge's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
-        reported(db).await;
-        gauges(db, &HashMap::new())
+        let (credential, _) = reported(db).await;
+        crate::autopilot::pace::tests::a_pace_going();
+        gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
             .await
             .into_iter()
             .map(|(name, points)| {
@@ -357,9 +416,26 @@ pub(crate) mod tests {
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_runs_pace_has_gauges_by_run(db: PgPool) {
+        let run = crate::autopilot::pace::tests::a_pace_going().to_string();
+        let gauges = gauges(&db, &HashMap::new(), &HashMap::new()).await;
+        let of_run = |name: &str| -> Vec<f64> {
+            gauges[name]
+                .iter()
+                .filter(|(a, _)| a.get("sloppod.autopilot.run.id") == Some(&run))
+                .map(|(_, v)| *v)
+                .collect()
+        };
+        assert_eq!(of_run("sloppod.autopilot.rate"), [0.1]);
+        assert_eq!(of_run("sloppod.autopilot.others"), [0.03]);
+        assert_eq!(of_run("sloppod.autopilot.target"), [3.0]);
+        assert_eq!(of_run("sloppod.autopilot.need"), [0.05]);
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_usage_report_sets_the_quota_gauges(db: PgPool) {
         let (credential, resets_at) = reported(&db).await;
-        let gauges = gauges(&db, &HashMap::from([(credential, 2)])).await;
+        let gauges = gauges(&db, &HashMap::from([(credential, 2)]), &HashMap::new()).await;
 
         let account = |window: Option<&str>| {
             let mut attributes = HashMap::from([

@@ -325,6 +325,8 @@ export type AutopilotPace = {
   /** Utilization per hour the account's other use takes, when the rate is by what the run's sessions spend. */
   others?: number | null;
   target: number | null;
+  /** Utilization of the five-hour window a session takes to see it through, once known. */
+  need?: number | null;
   last_window: boolean;
   waiting: string | null;
 };

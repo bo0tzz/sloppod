@@ -1,7 +1,7 @@
 {
   "uid": "sloppod-spend",
   "title": "sloppod: Spend",
-  "description": "Sessions' tokens and Claude Code's estimated cost, by owner, model and session kind, and each account's quota.",
+  "description": "Sessions' tokens and Claude Code's estimated cost, by owner, model and session kind, each account's quota, and autopilot runs' pace.",
   "tags": [
     "sloppod"
   ],
@@ -938,6 +938,168 @@
         "w": 12,
         "x": 12,
         "y": 39
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Autopilot: sessions and target",
+      "description": "Each autopilot run's target, the sessions its five-hour window has room for, by its last pass, next to the sessions holding its account's slots.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.id, sloppod.autopilot.run.id) (sloppod.autopilot.target{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "A",
+          "legendFormat": "target {{sloppod.autopilot.run.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.id) (sloppod.autopilot.slots_taken{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "B",
+          "legendFormat": "slots taken {{sloppod.credential.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 15,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 47
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Autopilot: pace",
+      "description": "By each autopilot run's last pass: how much of the five-hour window a session takes an hour (rate), the account's other use an hour (others), and what a session takes to see it through (need).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.id, sloppod.autopilot.run.id) (sloppod.autopilot.rate{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "A",
+          "legendFormat": "rate {{sloppod.autopilot.run.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.id, sloppod.autopilot.run.id) (sloppod.autopilot.others{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "B",
+          "legendFormat": "others {{sloppod.autopilot.run.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "max by (sloppod.credential.owner, sloppod.credential.id, sloppod.autopilot.run.id) (sloppod.autopilot.need{sloppod.credential.owner=~\"$owner\"})",
+          "refId": "C",
+          "legendFormat": "need {{sloppod.autopilot.run.id}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 47
       }
     }
   ]
