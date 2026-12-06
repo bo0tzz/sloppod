@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -3293,6 +3293,16 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       try {
         return json(res, 200, wrapUp(body.item, body));
+      } catch (e) {
+        if (Array.isArray(e)) return json(res, e[0], { error: e[1] });
+        throw e;
+      }
+    }
+    if (url.pathname === '/_mock/nothing-ready' && req.method === 'POST') {
+      // A pass of the run going on a graph finds nothing it may start: { graph, end? }, `end` once it's stuck too long.
+      const body = await readBody(req);
+      try {
+        return json(res, 200, autopilotNothingReady(body.graph, body));
       } catch (e) {
         if (Array.isArray(e)) return json(res, e[0], { error: e[1] });
         throw e;

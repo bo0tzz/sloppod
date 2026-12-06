@@ -735,6 +735,26 @@ pub async fn landed_in_runs(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     .await
 }
 
+/// Whether a session of an autopilot run's can still move it (ADR 32): one held to it that holds a slot, or is parked
+/// with an item it's on, or any it started or woke with an open pull request or a pending proposal.
+pub async fn run_moving(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "with opened as ({OPENED_PULLS}) \
+         select exists (select 1 from sessions s where s.autopilot_run = $1 and s.deleted_at is null \
+             and (s.phase not in ('parked', 'stopped') \
+               or (s.phase = 'parked' and exists (select 1 from work_links l where l.kind = 'session' \
+                 and l.target = s.id::text and l.status = 'open')))) \
+           or exists (select 1 from autopilot_run_sessions r join proposals p on p.session_id = r.session_id \
+             where r.run_id = $1 and p.status in ('pending', 'in_review', 'changes_requested', 'approved')) \
+           or exists (select 1 from autopilot_run_sessions r join opened o on o.session_id = r.session_id \
+             left join pull_watches w on w.repo = o.repo and w.number = o.number \
+             where r.run_id = $1 and coalesce(w.observed->>'state', 'OPEN') = 'OPEN')"
+    )))
+    .bind(run)
+    .fetch_one(db)
+    .await
+}
+
 /// A work session, not a sub-session, whose work has landed (#509): it opened at least one pull request (`opened`, as
 /// [`OPENED_PULLS`] lists them) or declared itself done (`finished_at`), every one it opened was last seen merged or
 /// closed, nothing of its is on its way to becoming another, and nothing waits on the user.
