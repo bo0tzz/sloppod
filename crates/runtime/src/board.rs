@@ -2,7 +2,8 @@
 //! repository, which sloppod writes from what it already knows: which sessions work there and on which item, the files
 //! each session branch changes, and the pull requests the runtime opened. A session that pushes, proposes a pull
 //! request or starts on an item is told when its work overlaps another session's, once per overlap. The other session
-//! isn't told: it hears of the overlap only if the newcomer posts a plan (step 2, [`plans`]).
+//! isn't told: it hears of the overlap only if the newcomer posts a plan (step 2, [`plans`]). Once either session's pull
+//! request merges into the default branch, the other is told ([`merged`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -283,14 +284,32 @@ fn granted_graphs(session: &db::SessionRow) -> BTreeSet<Uuid> {
 }
 
 /// A pull request the watcher saw: its post, and, while its branch wasn't read against its base (it's new, its base
-/// moved, or reading it failed), the files its branch changes against that base.
+/// moved, or reading it failed), the files its branch changes against that base. Once it has merged into the default
+/// branch, the other sessions whose branches share its files are told ([`merged`]).
 pub async fn pull_seen(
     db: &PgPool,
     hub: &Arc<Hub>,
     source: &dyn Source,
     pull: &db::PullSeen<'_>,
 ) -> anyhow::Result<()> {
-    db::post_pull(db, pull).await?;
+    // Read before the merge ends the branch's post, and before it's recorded, so a failure is tried again.
+    let files = if pull.state == "MERGED" && source.default_branch(pull.repo).await? == pull.base {
+        db::board_posts(db, pull.owner, pull.repo)
+            .await?
+            .into_iter()
+            .find(|p| p.kind == "branch" && p.branch.as_deref() == Some(pull.branch))
+            .map(|p| p.files)
+    } else {
+        None
+    };
+    let before = db::post_pull(db, pull).await?;
+    if let Some(files) = files.filter(|files| !files.is_empty())
+        && before
+            .as_ref()
+            .is_none_or(|b| b.pull_state.as_deref() != Some("MERGED"))
+    {
+        merged(db, hub, pull, &files).await?;
+    }
     if pull.state != "OPEN"
         || db::branch_post_base(db, pull.repo, pull.branch)
             .await?
@@ -312,6 +331,56 @@ pub async fn pull_seen(
         Some(pull.base),
     )
     .await
+}
+
+/// A session's pull request merged into the default branch: the other sessions whose branches change any of its files
+/// are told, as information that doesn't wake a parked one (ADR 33). Their branches may no longer hold against the new
+/// default branch even where git merges them cleanly, and an open pull request's checks never saw the change.
+async fn merged(
+    db: &PgPool,
+    hub: &Arc<Hub>,
+    pull: &db::PullSeen<'_>,
+    files: &[String],
+) -> anyhow::Result<()> {
+    let mut theirs: BTreeMap<Uuid, Vec<db::BoardOverlap>> = BTreeMap::new();
+    for overlap in db::board_overlaps(db, pull.owner, pull.repo, pull.session, files).await? {
+        theirs.entry(overlap.session_id).or_default().push(overlap);
+    }
+    if theirs.is_empty() {
+        return Ok(());
+    }
+    let title = db::get_session(db, pull.session)
+        .await?
+        .map(|s| s.title)
+        .unwrap_or_default();
+    for (other, overlaps) in theirs {
+        hub.notify_info(other, merge_notice(pull, &title, &overlaps))
+            .await;
+    }
+    Ok(())
+}
+
+/// The merge notice: which pull request merged, from which session, and the files it shares with the branches of the
+/// session told.
+fn merge_notice(pull: &db::PullSeen<'_>, title: &str, overlaps: &[db::BoardOverlap]) -> String {
+    let (repo, number, base) = (pull.repo, pull.number as u64, pull.base);
+    let shared: BTreeSet<&String> = overlaps.iter().flat_map(|o| &o.files).collect();
+    let shared: Vec<String> = shared.into_iter().cloned().collect();
+    let branches: Vec<String> = overlaps.iter().map(|o| format!("`{}`", o.branch)).collect();
+    format!(
+        "sloppod: pull request {} ({}) from session \"{title}\" ({}) merged into `{base}` on {repo}. It changes files \
+         {} too: {}.\nGit may merge the two cleanly and the result still not hold. Merge `{base}` into your work (or \
+         rebase onto it), see that it still builds and its tests pass, and push, so its checks run against the new \
+         `{base}`; an open pull request of yours could otherwise merge with checks that never saw this change.",
+        crate::pulls::pull_ref(repo, number),
+        crate::pulls::pull_url(repo, number),
+        pull.session,
+        match branches.as_slice() {
+            [one] => format!("your branch {one} changes"),
+            more => format!("your branches {} change", more.join(" and ")),
+        },
+        code_list(&shared),
+    )
 }
 
 /// The branches a pull request or stack proposal would open pull requests from, each with its base.
