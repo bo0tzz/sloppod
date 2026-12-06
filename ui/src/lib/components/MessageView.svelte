@@ -7,8 +7,10 @@
   import { userTimezone } from '#lib/user-timezone.svelte.ts';
   import Markdown from './Markdown.svelte';
 
-  /** `bundleUrl`: where the debug bundle of the message's turn downloads from (#378). */
-  let { message, bundleUrl }: { message: MessageItem; bundleUrl?: string } = $props();
+  /** `bundleUrl`: where the debug bundle of the message's turn downloads from (#378). `streaming`: the message is still
+   * coming in. */
+  let { message, bundleUrl, streaming = false }: { message: MessageItem; bundleUrl?: string; streaming?: boolean } =
+    $props();
 
   const user = $derived(message.type === 'user');
   /** When it was made, as the user's setting has it; their messages have no toolbar to put it in. */
@@ -55,7 +57,7 @@
     {/if}
     {#each message.parts as part, index (index)}
       {#if part.type === 'text'}
-        <Markdown text={part.text} breaks={user} />
+        <Markdown text={part.text} breaks={user} diagrams={!streaming} />
       {:else if part.type === 'image'}
         <img src={part.src} alt="" class="my-2 max-h-80 rounded-lg" />
       {:else}

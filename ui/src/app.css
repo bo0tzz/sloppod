@@ -85,6 +85,110 @@
   & img {
     max-width: 100%;
   }
+  & img.mermaid-diagram {
+    height: auto;
+  }
+  & .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+}
+
+/* Highlighted code (highlight.js scopes), in GitHub's colours for the light and the dark theme. */
+.markdown .hljs {
+  --hl-keyword: #d73a49;
+  --hl-title: #6f42c1;
+  --hl-constant: #005cc5;
+  --hl-string: #032f62;
+  --hl-variable: #e36209;
+  --hl-comment: #6a737d;
+  --hl-tag: #22863a;
+  --hl-bullet: #735c0f;
+  --hl-added: #22863a;
+  --hl-added-bg: #f0fff4;
+  --hl-deleted: #b31d28;
+  --hl-deleted-bg: #ffeef0;
+}
+.dark .markdown .hljs {
+  --hl-keyword: #ff7b72;
+  --hl-title: #d2a8ff;
+  --hl-constant: #79c0ff;
+  --hl-string: #a5d6ff;
+  --hl-variable: #ffa657;
+  --hl-comment: #8b949e;
+  --hl-tag: #7ee787;
+  --hl-bullet: #f2cc60;
+  --hl-added: #aff5b4;
+  --hl-added-bg: #033a16;
+  --hl-deleted: #ffdcd7;
+  --hl-deleted-bg: #67060c;
+}
+.markdown .hljs {
+  & .hljs-doctag,
+  & .hljs-keyword,
+  & .hljs-template-tag,
+  & .hljs-template-variable,
+  & .hljs-type,
+  & .hljs-variable.language_ {
+    color: var(--hl-keyword);
+  }
+  & .hljs-title {
+    color: var(--hl-title);
+  }
+  & .hljs-attr,
+  & .hljs-attribute,
+  & .hljs-literal,
+  & .hljs-meta,
+  & .hljs-number,
+  & .hljs-operator,
+  & .hljs-variable,
+  & .hljs-selector-attr,
+  & .hljs-selector-class,
+  & .hljs-selector-id,
+  & .hljs-section {
+    color: var(--hl-constant);
+  }
+  & .hljs-regexp,
+  & .hljs-string,
+  & .hljs-meta .hljs-string {
+    color: var(--hl-string);
+  }
+  & .hljs-built_in,
+  & .hljs-symbol {
+    color: var(--hl-variable);
+  }
+  & .hljs-comment,
+  & .hljs-code,
+  & .hljs-formula {
+    color: var(--hl-comment);
+  }
+  & .hljs-name,
+  & .hljs-quote,
+  & .hljs-selector-tag,
+  & .hljs-selector-pseudo {
+    color: var(--hl-tag);
+  }
+  & .hljs-meta .hljs-keyword {
+    color: var(--hl-keyword);
+  }
+  & .hljs-section,
+  & .hljs-strong {
+    font-weight: bold;
+  }
+  & .hljs-emphasis {
+    font-style: italic;
+  }
+  & .hljs-bullet {
+    color: var(--hl-bullet);
+  }
+  & .hljs-addition {
+    color: var(--hl-added);
+    background-color: var(--hl-added-bg);
+  }
+  & .hljs-deletion {
+    color: var(--hl-deleted);
+    background-color: var(--hl-deleted-bg);
+  }
 }
 
 .safe-bottom {

@@ -1,9 +1,15 @@
 <script lang="ts">
-  import { renderMarkdown } from '#lib/markdown.ts';
+  import { renderMarkdown } from '#lib/markdown.svelte.ts';
 
-  let { text, breaks = false, class: className = '' }: { text: string; breaks?: boolean; class?: string } = $props();
+  /** `diagrams`: off while the text is still streaming in, so a half-written diagram shows as its source. */
+  let {
+    text,
+    breaks = false,
+    diagrams = true,
+    class: className = '',
+  }: { text: string; breaks?: boolean; diagrams?: boolean; class?: string } = $props();
 
-  const html = $derived(renderMarkdown(text, { breaks }));
+  const html = $derived(renderMarkdown(text, { breaks, diagrams }));
 </script>
 
 <div class="markdown {className}">
