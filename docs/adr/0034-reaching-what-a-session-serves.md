@@ -64,6 +64,8 @@ How bytes reach the pod:
 
 Paths under `/_sloppod/` on preview hosts are the runtime's, and a served app doesn't get them.
 
+**No service workers on preview hosts.** An app's service worker would outlive the app on its origin and see every later navigation there before the runtime does. That includes the next `/_sloppod/auth?token=…` (the token in its URL) and the runtime's own pages (the parked page, which it could fake). Browsers send `Service-Worker: script` when fetching a script to register as one, and the runtime answers any such request on a preview host with `403`, so registration fails and no worker is ever installed. Dedicated and shared workers, which dev tooling and editors use, don't send that header and keep working, which `worker-src 'none'` wouldn't allow. Part 3's browser test checks that an app's `navigator.serviceWorker.register` fails, and that a later login on that host still lands.
+
 ### Shown files and ports
 
 - **`show_user {path}` or `show_user {port}`, with an optional `title`,** is a tool on sloppod's MCP server, for work sessions and sub-sessions. It's how an agent puts something in front of the user, so the prompt line from #597 now points at it: "To show the user a file (a screenshot, a chart, a page you built) or a port you serve, call `show_user`".
