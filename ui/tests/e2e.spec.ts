@@ -7083,6 +7083,28 @@ test('a draft typed while the item it was opened for loads is kept', async ({ pa
   await expect(prompt).toHaveValue('Only the noisy ones');
 });
 
+test("the line an item fills in isn't kept as a draft for the next item opened", async ({ page }) => {
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const add = async (title: string) => (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  const first = await add(`Sweep the board ${suffix}`);
+  const second = await add(`Fix the pace ${suffix}`);
+  const prompt = page.getByRole('textbox', { name: 'Prompt' });
+
+  await page.goto(`/new?item=${first.id}`);
+  await expect(prompt).toHaveValue(`Work on "${first.title}".`);
+  await page.goto('/settings');
+  await page.goto(`/new?item=${second.id}`);
+  await expect(page.getByTestId('new-work-item')).toContainText(second.title);
+  await expect(prompt).toHaveValue(`Work on "${second.title}".`);
+
+  // Edited, it's the user's.
+  await prompt.fill(`Work on "${second.title}", gently.`);
+  await page.goto('/settings');
+  await page.goto('/new');
+  await expect(prompt).toHaveValue(`Work on "${second.title}", gently.`);
+});
+
 test("an item's repository goes with it when another item is picked instead", async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const add = async (title: string) =>

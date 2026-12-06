@@ -22,7 +22,10 @@
   /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
   const DRAFT = 'new';
   let text = $state(loadDraft(DRAFT));
-  $effect(() => saveDraft(DRAFT, text));
+  /** The line picking an item wrote: it isn't the user's draft, so it isn't kept, or it would stay behind for the next
+   * item opened here. Once they edit it, it is theirs. */
+  let filled = '';
+  $effect(() => saveDraft(DRAFT, text === filled ? '' : text));
   let sending = $state(false);
   // Not kept as part of the draft: they're only in the box until sent.
   const attachments = new Attachments();
@@ -212,7 +215,7 @@
    * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
   function pick(picked: WorkItem, draft = true) {
     item = picked;
-    if (draft) text = `Work on "${picked.title}".`;
+    if (draft) text = filled = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
     itemRepo = linkedRepositories(picked).map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
     suggestRepo(null);
