@@ -49,6 +49,9 @@ const MAX_OWNER_BYTES: usize = 8 << 20;
 const MAX_SKILLS: usize = 50;
 /// The largest repository archive fetched for a skill in it.
 const MAX_ARCHIVE_BYTES: usize = 32 << 20;
+/// The largest request that stores a skill: its files at the most, as JSON escapes text (control characters take six
+/// bytes each) or base64 (four for three), with room for the rest.
+const MAX_BODY_BYTES: usize = 6 * MAX_SKILL_BYTES + (1 << 20);
 
 #[derive(Debug)]
 pub enum SkillError {
@@ -111,6 +114,19 @@ pub fn validate(files: Vec<SkillFile>, dir: Option<&str>) -> SkillResult<Skill> 
         }
         if !seen.insert(file.path.as_str()) {
             return invalid(format!("`{}` is there twice.", file.path));
+        }
+    }
+    // A file where another needs a directory couldn't be written into the pod.
+    for file in &files {
+        let mut parent = file.path.as_str();
+        while let Some((dir, _)) = parent.rsplit_once('/') {
+            if seen.contains(dir) {
+                return invalid(format!(
+                    "`{dir}` is a file, so `{}` can't be in it.",
+                    file.path
+                ));
+            }
+            parent = dir;
         }
     }
     let Some(skill_md) = files.iter().find(|f| f.path == SKILL_MD) else {
@@ -750,6 +766,12 @@ pub fn routes() -> Router<AppState> {
             "/skills/{id}",
             get(get_skill).put(replace_skill).delete(delete_skill),
         )
+        .layer(body_limit())
+}
+
+/// Room for a skill at its largest in a request that stores it, over axum's default of 2 MiB.
+fn body_limit() -> axum::extract::DefaultBodyLimit {
+    axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES)
 }
 
 /// A file as the API takes and gives it: its content as text, or base64 for one that isn't UTF-8.

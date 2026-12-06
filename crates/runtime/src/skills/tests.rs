@@ -512,3 +512,57 @@ async fn a_skill_an_agent_can_t_take_is_said_so_and_left_out(db: PgPool) {
         "picky doesn't load skills."
     );
 }
+
+#[test]
+fn a_file_where_another_needs_a_directory_is_refused() {
+    let message = refused(
+        vec![
+            skill_md("name: x\ndescription: d\n"),
+            file("scripts", "a file"),
+            file("scripts/check.py", "print()"),
+        ],
+        None,
+    );
+    assert!(message.contains("`scripts` is a file"), "{message}");
+    assert!(
+        refused(
+            vec![
+                file("SKILL.md/inside", ""),
+                skill_md("name: x\ndescription: d\n")
+            ],
+            None
+        )
+        .contains("`SKILL.md` is a file")
+    );
+}
+
+#[tokio::test]
+async fn a_skill_at_its_largest_fits_in_a_request_that_stores_it() {
+    async fn took(Json(body): Json<SkillBody>) -> String {
+        body.files.unwrap_or_default().len().to_string()
+    }
+    let router = Router::new()
+        .route("/", axum::routing::post(took))
+        .layer(body_limit());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let post = |content: String| {
+        let url = url.clone();
+        async move {
+            reqwest::Client::new()
+                .post(url)
+                .json(&serde_json::json!({"files": [{"path": "big.md", "content": content}]}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    // Text of control characters is six times its size as JSON: far over axum's default of 2 MiB.
+    assert_eq!(post("\u{1}".repeat(MAX_SKILL_BYTES)).await, StatusCode::OK);
+    assert_eq!(
+        post("x".repeat(MAX_BODY_BYTES)).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}

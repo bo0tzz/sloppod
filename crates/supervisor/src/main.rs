@@ -1391,16 +1391,22 @@ fn write_skills(skills: &sloppod_protocol::link::Skills) -> anyhow::Result<()> {
         }
         let skill_dir = dir.join(&skill.name);
         remove_dir_if_there(&skill_dir)?;
-        for file in &skill.files {
+        let written = skill.files.iter().try_for_each(|file| {
             if !is_skill_file_path(&file.path) {
                 tracing::warn!(skill = %skill.name, file = %file.path, "not writing a skill file with that path");
-                continue;
+                return Ok(());
             }
             let path = skill_dir.join(&file.path);
             let content = base64::engine::general_purpose::STANDARD.decode(&file.content_b64)?;
             write_file(&path, &content)?;
             let mode = if file.executable { 0o755 } else { 0o644 };
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            anyhow::Ok(())
+        });
+        // One skill that can't be written leaves the agent without it, not without a start.
+        if let Err(e) = written {
+            tracing::warn!(skill = %skill.name, error = %e, "leaving out a skill that couldn't be written");
+            remove_dir_if_there(&skill_dir)?;
         }
     }
     let mut written = now.join("\n");
@@ -2178,6 +2184,10 @@ mod skills_tests {
             skill("writing", vec![file("SKILL.md", "v2", false)]),
             skill("bad--name", vec![file("SKILL.md", "x", false)]),
             skill("escape", vec![file("../outside", "x", false)]),
+            skill(
+                "clash",
+                vec![file("scripts", "a file", false), file("scripts/x", "", false)],
+            ),
         ]))
         .unwrap();
         assert_eq!(
@@ -2188,6 +2198,10 @@ mod skills_tests {
         assert!(!dir.join("gone-next").exists(), "no longer the owner's");
         assert!(!dir.join("bad--name").exists());
         assert!(!dir.join("outside").exists());
+        assert!(
+            !dir.join("clash").exists(),
+            "left out, without failing the rest"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("own/SKILL.md")).unwrap(),
             "the agent's own"
