@@ -201,7 +201,7 @@ async fn settings(state: &AppState, user: &str) -> ApiResult<serde_json::Value> 
         }
     }
     Ok(
-        json!({"model": model, "sub_session_model": sub_session_model, "models": models, "agent_models": agent_models, "review": review, "timezone": timezone, "instructions": instructions, "session_budget": session_budget, "autopilot_suggest_hours": suggest.within_hours, "autopilot_suggest_left": suggest.least_left}),
+        json!({"model": model, "sub_session_model": sub_session_model, "models": models, "agent_models": agent_models, "review": review, "timezone": timezone, "instructions": instructions, "session_budget": session_budget, "autopilot_suggest_hours": suggest.within_hours}),
     )
 }
 
@@ -245,8 +245,6 @@ struct SettingsUpdate {
     session_budget: Option<Option<f64>>,
     /// When a run is suggested before an account's weekly reset (ADR 32): the reset within this many hours, 0 for never.
     autopilot_suggest_hours: Option<i32>,
-    /// And at least this much of the week left, 0 to 1.
-    autopilot_suggest_left: Option<f64>,
 }
 
 async fn put_settings(
@@ -272,20 +270,14 @@ async fn put_settings(
                 .map_err(|_| bad_request(format!("{name} isn't a timezone, e.g. Europe/Amsterdam")))
         })
         .transpose()?;
-    let suggest =
-        if update.autopilot_suggest_hours.is_some() || update.autopilot_suggest_left.is_some() {
-            let current = crate::autopilot::suggest::prefs(&state.db, &user).await?;
-            let prefs = crate::autopilot::suggest::Prefs {
-                within_hours: update
-                    .autopilot_suggest_hours
-                    .unwrap_or(current.within_hours),
-                least_left: update.autopilot_suggest_left.unwrap_or(current.least_left),
-            };
+    let suggest = match update.autopilot_suggest_hours {
+        Some(within_hours) => {
+            let prefs = crate::autopilot::suggest::Prefs { within_hours };
             crate::autopilot::suggest::check_prefs(prefs).map_err(bad_request)?;
             Some(prefs)
-        } else {
-            None
-        };
+        }
+        None => None,
+    };
     let instructions = match &update.instructions {
         Some(Some(text)) if text.len() > MAX_INSTRUCTIONS => {
             return Err(bad_request(format!(

@@ -1,5 +1,5 @@
 //! Suggesting a run before an account's weekly reset (ADR 32, step 4). Quota left in the weekly window when it resets
-//! is lost, so when the reset is near and enough is left, the owner is offered a run on a graph whose autopilot hands
+//! is lost, so when the reset is near and any of it is left, the owner is offered a run on a graph whose autopilot hands
 //! that account over, ending at the last window boundary before the reset. How much of the week its windows could use
 //! is estimated from the account's quota gauges over the past week, read back through the metrics query API.
 
@@ -23,32 +23,21 @@ const _: () = assert!(SHORTEST.num_seconds() > super::SOONEST.num_seconds());
 pub struct Prefs {
     /// The weekly reset within this many hours; 0 for never.
     pub within_hours: i32,
-    /// At least this much of the week left, 0 to 1.
-    pub least_left: f64,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self {
-            within_hours: 24,
-            least_left: 0.3,
-        }
+        Self { within_hours: 24 }
     }
 }
 
 pub async fn prefs(db: &PgPool, owner: &str) -> sqlx::Result<Prefs> {
-    let row: Option<(i32, f64)> = sqlx::query_as(
-        "select autopilot_suggest_hours, autopilot_suggest_left from user_settings where owner = $1",
-    )
-    .bind(owner)
-    .fetch_optional(db)
-    .await?;
-    Ok(
-        row.map_or_else(Prefs::default, |(within_hours, least_left)| Prefs {
-            within_hours,
-            least_left,
-        }),
-    )
+    let row: Option<(i32,)> =
+        sqlx::query_as("select autopilot_suggest_hours from user_settings where owner = $1")
+            .bind(owner)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map_or_else(Prefs::default, |(within_hours,)| Prefs { within_hours }))
 }
 
 /// `Err` says what's wrong with the prefs.
@@ -56,22 +45,17 @@ pub fn check_prefs(prefs: Prefs) -> Result<(), String> {
     if !(0..=7 * 24).contains(&prefs.within_hours) {
         return Err("autopilot_suggest_hours is 0 (never) to 168 hours".into());
     }
-    if !(0.0..=1.0).contains(&prefs.least_left) {
-        return Err("autopilot_suggest_left is 0 to 1".into());
-    }
     Ok(())
 }
 
 /// Saves the owner's prefs, [`check_prefs`]ed.
 pub async fn save_prefs(db: &PgPool, owner: &str, prefs: Prefs) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into user_settings (owner, autopilot_suggest_hours, autopilot_suggest_left) values ($1, $2, $3) \
-         on conflict (owner) do update set autopilot_suggest_hours = $2, autopilot_suggest_left = $3, \
-           updated_at = now()",
+        "insert into user_settings (owner, autopilot_suggest_hours) values ($1, $2) \
+         on conflict (owner) do update set autopilot_suggest_hours = $2, updated_at = now()",
     )
     .bind(owner)
     .bind(prefs.within_hours)
-    .bind(prefs.least_left)
     .execute(db)
     .await?;
     Ok(())
@@ -175,7 +159,7 @@ pub struct Suggested {
 }
 
 /// The runs suggested to the owner now, one an account at most: on each Claude account whose weekly reset is within
-/// their prefs' hours with at least their least left, and with no run going, on the first graph by name whose
+/// their prefs' hours with any of the week left, and with no run going, on the first graph by name whose
 /// settings hand it over, that has no run going and has a ready item marked unattended. None without a query API,
 /// which a run on such an account needs.
 pub async fn suggestions(state: &AppState, owner: &str) -> sqlx::Result<Suggested> {
@@ -214,7 +198,7 @@ pub async fn suggested(
             continue;
         };
         let left = (1.0 - week_used).clamp(0.0, 1.0);
-        if weekly_reset <= now || left < prefs.least_left {
+        if weekly_reset <= now || left <= 0.0 {
             continue;
         }
         if weekly_reset > now + within {

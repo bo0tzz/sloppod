@@ -727,7 +727,6 @@ export type Settings = {
   /** A run is suggested when an account's weekly reset is within this many hours (0 for never)... */
   autopilot_suggest_hours: number;
   /** ...and at least this much of the week is left, 0 to 1. */
-  autopilot_suggest_left: number;
 };
 
 /** Whether proposals are reviewed by another model before a human sees them. */
@@ -900,7 +899,6 @@ export const api = {
     session_budget?: number | null;
     review?: ReviewPolicy;
     autopilot_suggest_hours?: number;
-    autopilot_suggest_left?: number;
     timezone?: string;
     instructions?: string | null;
   }) =>
