@@ -2,7 +2,7 @@
 //! next account on the session's grant (#252), and when a session whose accounts are all limited tries again (#251).
 //! What the agents report about the limits themselves is kept by `quota` (#140).
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use sloppod_contracts::SessionContext;
@@ -10,54 +10,9 @@ use sqlx::PgPool;
 
 use crate::credentials::{Account, CHATGPT, CredentialRow, Credentials};
 use crate::events::Events;
-use crate::link::RpcError;
 use crate::quota::{self, PROBE_AFTER};
 use crate::{AppState, db};
-
-/// After the reported reset, so the first request after it isn't refused by a clock a little behind.
-const MARGIN: Duration = Duration::minutes(1);
-
-/// How claude-agent-acp's synthetic usage-limit messages start (the Claude Agent SDK's
-/// `USAGE_LIMIT_ERROR_PREFIXES`) that reset in time, for when the failed prompt's error carries no kind.
-const CLAUDE_LIMIT_PREFIXES: [&str; 2] = ["You've hit your", "You've reached your"];
-
-/// Whether a turn failed because the account is at its usage limit, which resets by itself in time: claude-agent-acp
-/// fails the prompt with `data.errorKind` `rate_limit` (its text, e.g. "You've hit your limit · resets 3pm", in the
-/// message), codex-acp with `data.codexErrorInfo` `usageLimitExceeded`.
-pub fn is_usage_limit(error: &RpcError) -> bool {
-    let data = error.data.as_ref();
-    let kind = |key: &str| data.and_then(|d| d[key].as_str());
-    if kind("errorKind") == Some("rate_limit")
-        || kind("codexErrorInfo") == Some("usageLimitExceeded")
-    {
-        return true;
-    }
-    let text = error
-        .message
-        .strip_prefix("Internal error: ")
-        .unwrap_or(&error.message);
-    CLAUDE_LIMIT_PREFIXES.iter().any(|p| text.starts_with(p))
-}
-
-/// When a session that just hit its limit tries again: just after `reset`, when the account's limit is known to
-/// reset then, otherwise after a while.
-pub fn wait_until(reset: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
-    reset
-        .filter(|reset| *reset > now)
-        .map_or(now + PROBE_AFTER, |reset| reset + MARGIN)
-}
-
-/// What a session whose turn hit its usage limit does next.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Next {
-    /// Another account on its grant isn't at its limit: the session carries on at once with it, told this (#252).
-    Fallback(String),
-    /// Every account on its grant is: it waits for the earliest reset, if one is known (#251).
-    Wait(Option<DateTime<Utc>>),
-    /// It isn't a limit the runtime knows the accounts of: an endpoint's model (#461), whose errors (a budget spent, a
-    /// rate limit) are the endpoint's to explain. The turn counts as failed, with this error.
-    Failed(String),
-}
+pub use sloppod_session::limits::{Next, wait_until};
 
 /// The session's agent's kind of account, and the session, for looking up its accounts.
 async fn of_session(state: &AppState, session: Uuid) -> Option<(String, SessionContext)> {
@@ -271,53 +226,4 @@ pub fn follow_quotas(state: &AppState) {
             }
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use super::*;
-
-    fn error(message: &str, data: Option<Value>) -> RpcError {
-        RpcError {
-            code: -32603,
-            message: message.into(),
-            data,
-        }
-    }
-
-    #[test]
-    fn tells_usage_limits_from_other_failures() {
-        assert!(is_usage_limit(&error(
-            "Internal error: You've hit your limit · resets 3pm (UTC)",
-            Some(json!({"errorKind": "rate_limit"}))
-        )));
-        assert!(is_usage_limit(&error(
-            "Internal error: You've hit your session limit · resets 3pm (UTC)",
-            None
-        )));
-        assert!(is_usage_limit(&error(
-            "Internal error",
-            Some(
-                json!({"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"})
-            )
-        )));
-        assert!(!is_usage_limit(&error(
-            "Internal error: API Error: 529 Overloaded",
-            Some(json!({"errorKind": "overloaded"}))
-        )));
-        assert!(!is_usage_limit(&error("upstream 503", None)));
-    }
-
-    #[test]
-    fn waits_for_a_known_reset_or_tries_again_later() {
-        let now = Utc::now();
-        assert_eq!(wait_until(None, now), now + PROBE_AFTER);
-        let reset = now + Duration::hours(2);
-        assert_eq!(wait_until(Some(reset), now), reset + MARGIN);
-        // A reset that's passed doesn't hold the session up.
-        let later = now + Duration::hours(3);
-        assert_eq!(wait_until(Some(reset), later), later + PROBE_AFTER);
-    }
 }

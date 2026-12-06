@@ -1,0 +1,36 @@
+[package]
+name = "sloppod-session"
+description = "The sloppod runtime's session hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sloppod-accounts.workspace = true
+sloppod-base.workspace = true
+sloppod-contracts.workspace = true
+sloppod-db.workspace = true
+sloppod-observe.workspace = true
+sloppod-protocol.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sloppod-db = { workspace = true, features = ["test-util"] }
+sloppod-observe = { workspace = true, features = ["test-util"] }
+async-trait.workspace = true
+opentelemetry.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

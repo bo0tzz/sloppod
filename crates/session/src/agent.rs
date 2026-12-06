@@ -1,0 +1,332 @@
+//! JSON-RPC to the agent over the supervisor link (ADR 17), and routing what the agent sends to the hub.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sloppod_protocol::link::{AgentReady, GitIdentities, ToSupervisor};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::session::Hub;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+const DISCONNECTED: &str = "the session's agent disconnected";
+
+impl RpcError {
+    /// The answer to a request whose link closed before the agent answered.
+    pub fn disconnected() -> Self {
+        Self::new(-32002, DISCONNECTED)
+    }
+
+    /// Whether this is the answer to a request whose link closed before the agent answered.
+    pub fn is_disconnected(&self) -> bool {
+        self.code == -32002 && self.message == DISCONNECTED
+    }
+
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    fn from_value(value: &Value) -> Self {
+        Self {
+            code: value["code"].as_i64().unwrap_or(-32603),
+            message: value["message"].as_str().unwrap_or("error").to_owned(),
+            data: value.get("data").cloned(),
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.code)
+    }
+}
+
+/// JSON-RPC to the agent, carried over the supervisor link.
+pub struct AgentConn {
+    tx: mpsc::UnboundedSender<ToSupervisor>,
+    pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>,
+    next_id: AtomicI64,
+    /// Commands run in the pod (`ToSupervisor::Run`) waiting for their result.
+    runs: Mutex<HashMap<u64, oneshot::Sender<Result<String, String>>>>,
+    next_run: std::sync::atomic::AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+    /// The supervisor restarts the agent when asked; older ones don't.
+    restarts: std::sync::atomic::AtomicBool,
+    /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
+    servers: Mutex<Option<Vec<String>>>,
+    /// Those of them that didn't answer when it started, so it runs without them.
+    missing: Mutex<Vec<String>>,
+    /// Endpoints the agent was started without, as they didn't answer, answer now.
+    late: std::sync::atomic::AtomicBool,
+    /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
+    git_identities: std::sync::atomic::AtomicBool,
+}
+
+impl AgentConn {
+    pub fn new(tx: mpsc::UnboundedSender<ToSupervisor>) -> Self {
+        Self {
+            tx,
+            pending: Mutex::default(),
+            next_id: AtomicI64::new(1),
+            runs: Mutex::default(),
+            next_run: std::sync::atomic::AtomicU64::new(1),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            restarts: std::sync::atomic::AtomicBool::new(false),
+            servers: Mutex::default(),
+            missing: Mutex::default(),
+            late: std::sync::atomic::AtomicBool::new(false),
+            git_identities: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn send_acp(&self, message: Value) {
+        let _ = self.tx.send(ToSupervisor::Acp { message });
+    }
+
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.send_request(method, params).1.await
+    }
+
+    /// Sends a request and returns its id, which a supervisor reports while it's open, with its answer to come.
+    pub fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> (i64, impl Future<Output = Result<Value, RpcError>> + use<>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending lock").insert(id, tx);
+        self.send_acp(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let answer = async move { rx.await.unwrap_or_else(|_| Err(RpcError::disconnected())) };
+        (id, answer)
+    }
+
+    pub fn notify(&self, method: &str, params: Value) {
+        self.send_acp(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    pub fn respond(&self, id: Value, result: Result<Value, RpcError>) {
+        let message = match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+        };
+        self.send_acp(message);
+    }
+
+    pub fn sync_transcript(&self) {
+        let _ = self.tx.send(ToSupervisor::SyncTranscript);
+    }
+
+    pub fn resync_transcript(&self, name: String) {
+        let _ = self.tx.send(ToSupervisor::ResyncTranscript { name });
+    }
+
+    /// Takes over a request an earlier link sent the agent, so its answer still reaches someone.
+    pub fn adopt(&self, id: i64) -> oneshot::Receiver<Result<Value, RpcError>> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending lock").insert(id, tx);
+        self.next_id.fetch_max(id + 1, Ordering::Relaxed);
+        rx
+    }
+
+    /// Tells the supervisor the agent's session is up, so it can report the agent if the link drops.
+    pub fn ready(&self, ready: AgentReady) {
+        self.started_as(&ready);
+        let _ = self.tx.send(ToSupervisor::AgentReady(ready));
+    }
+
+    pub fn allow_restart(&self) {
+        self.restarts.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
+    pub fn started_with(&self, servers: Option<Vec<String>>) {
+        *self.servers.lock().expect("servers lock") = servers;
+    }
+
+    /// Notes what the agent's session was started with, as its supervisor keeps it.
+    pub fn started_as(&self, ready: &AgentReady) {
+        self.started_with(ready.mcp_servers.clone());
+        self.started_without(ready.missing.clone());
+    }
+
+    /// The endpoints the agent was started without.
+    pub fn missing(&self) -> Vec<String> {
+        self.missing.lock().expect("missing lock").clone()
+    }
+
+    /// Notes the endpoints the agent was started without, as they didn't answer in time.
+    pub fn started_without(&self, missing: Vec<String>) {
+        *self.missing.lock().expect("missing lock") = missing;
+    }
+
+    /// Of `servers`, those the agent has (its session was started with them, and they answered then) and those it was
+    /// started with that didn't answer. The rest it wasn't started with at all.
+    pub fn reaches(&self, servers: &[String]) -> (Vec<String>, Vec<String>) {
+        let started = self.servers.lock().expect("servers lock");
+        let missing = self.missing.lock().expect("missing lock");
+        servers
+            .iter()
+            .filter(|name| {
+                started
+                    .as_deref()
+                    .is_some_and(|started| started.contains(name))
+            })
+            .cloned()
+            .partition(|name| !missing.contains(name))
+    }
+
+    pub fn endpoints_up(&self) {
+        self.late.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the agent ought to start again to have what it would be given now (#323): the session's grants serve
+    /// it other MCP servers than `servers`, or endpoints it started without answer now. Never for a supervisor that
+    /// can't restart it, nor for servers not known (an older supervisor's agent).
+    pub fn restart_due(&self, servers: &[String]) -> bool {
+        if !self.restarts.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.late.load(Ordering::Relaxed)
+            || self
+                .servers
+                .lock()
+                .expect("servers lock")
+                .as_deref()
+                .is_some_and(|started| started != servers)
+    }
+
+    /// Asks the supervisor for the state of the session's checkouts now (ADR 25).
+    pub fn report_checkouts(&self) {
+        let _ = self.tx.send(ToSupervisor::ReportCheckouts);
+    }
+
+    /// Which of `servers` the agent's session wasn't started with, so a restart brings them; none while its servers
+    /// aren't known (an older supervisor's agent).
+    pub fn new_servers(&self, servers: &[String]) -> Vec<String> {
+        let started = self.servers.lock().expect("servers lock");
+        let Some(started) = started.as_deref() else {
+            return Vec::new();
+        };
+        servers
+            .iter()
+            .filter(|name| !started.contains(name))
+            .cloned()
+            .collect()
+    }
+
+    pub fn allow_git_identities(&self) {
+        self.git_identities.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the supervisor takes who commits are by as git config (`Launch::git_identities`).
+    pub fn takes_git_identities(&self) -> bool {
+        self.git_identities.load(Ordering::Relaxed)
+    }
+
+    /// Tells the supervisor who commits are by now, if it takes that.
+    pub fn set_git_identities(&self, identities: GitIdentities) {
+        if self.takes_git_identities() {
+            let _ = self.tx.send(ToSupervisor::GitIdentities(identities));
+        }
+    }
+
+    /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
+    pub fn restart(&self) {
+        let _ = self.tx.send(ToSupervisor::Restart);
+    }
+
+    pub fn handle_response(&self, message: &Value) {
+        let Some(id) = message["id"].as_i64() else {
+            return;
+        };
+        let Some(tx) = self.pending.lock().expect("pending lock").remove(&id) else {
+            return;
+        };
+        let result = match message.get("error") {
+            Some(error) => Err(RpcError::from_value(error)),
+            None => Ok(message["result"].clone()),
+        };
+        let _ = tx.send(result);
+    }
+
+    /// Runs a command in the pod, apart from the agent; its output, or why it failed.
+    pub async fn run(
+        &self,
+        command: Vec<String>,
+        env: Vec<(String, String)>,
+        input: String,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        const GONE: &str = "the session's pod disconnected";
+        let id = self.next_run.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            // Under the lock `close` clears runs with, so a run is either refused here or failed there.
+            let mut runs = self.runs.lock().expect("runs lock");
+            if self.is_closed() {
+                return Err(GONE.to_owned());
+            }
+            runs.insert(id, tx);
+        }
+        let sent = self.tx.send(ToSupervisor::Run {
+            id,
+            command,
+            env,
+            input,
+            timeout_secs: timeout.as_secs(),
+        });
+        if sent.is_err() {
+            self.runs.lock().expect("runs lock").remove(&id);
+            return Err(GONE.to_owned());
+        }
+        rx.await.unwrap_or_else(|_| Err(GONE.to_owned()))
+    }
+
+    pub fn run_result(&self, id: u64, output: Option<String>, error: Option<String>) {
+        if let Some(tx) = self.runs.lock().expect("runs lock").remove(&id) {
+            let _ = tx.send(output.ok_or_else(|| error.unwrap_or_default()));
+        }
+    }
+
+    /// Whether the link this connection was on has gone.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Fails every outstanding request and run; the link is gone.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.pending.lock().expect("pending lock").clear();
+        let mut runs = self.runs.lock().expect("runs lock");
+        runs.clear();
+    }
+}
+
+/// Routes an ACP message from the agent: requests and notifications to the hub, responses to their caller.
+pub async fn from_agent(hub: &Arc<Hub>, session_id: Uuid, agent: &Arc<AgentConn>, message: Value) {
+    if message.get("method").is_some() {
+        if message.get("id").is_some() {
+            hub.on_agent_request(session_id, agent, message).await;
+        } else {
+            hub.on_agent_notification(session_id, agent, message).await;
+        }
+    } else {
+        agent.handle_response(&message);
+    }
+}

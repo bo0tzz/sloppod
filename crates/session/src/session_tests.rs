@@ -12,9 +12,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::link::{AgentConn, RpcError, from_agent};
 use crate::session::{Hub, TurnEnd, UiEvent, WakeFor};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
@@ -3967,17 +3967,29 @@ impl Harness {
     fn apply_egress(&self, enforcer: &Arc<GatedEnforcer>) -> JoinHandle<bool> {
         let (hub, enforcer, id) = (self.hub.clone(), enforcer.clone(), self.id);
         tokio::spawn(async move {
-            hub.apply_egress(id, &*enforcer, |row| async move {
-                Ok(crate::lifecycle::egress_spec(
-                    &row,
-                    Vec::new(),
-                    &["crates.io".to_owned()],
-                    Vec::new(),
-                ))
-            })
-            .await
-            .unwrap()
+            hub.apply_egress(id, &*enforcer, |row| async move { Ok(egress_spec(&row)) })
+                .await
+                .unwrap()
         })
+    }
+}
+
+/// What the runtime's `lifecycle::egress_spec` gives a session with no intercepted or linked hosts: the package host
+/// only with a grant that has an egress part.
+fn egress_spec(row: &SessionRow) -> sloppod_contracts::EgressSpec {
+    use sloppod_base::capabilities::{Part, holds};
+    let id = row.id.to_string();
+    let direct_hosts = if holds(&row.context(), &Part::Egress) {
+        vec!["crates.io".to_owned()]
+    } else {
+        Vec::new()
+    };
+    sloppod_contracts::EgressSpec {
+        session_id: id.clone(),
+        pod_labels: crate::pods::pod_labels(&id),
+        intercepted_hosts: Vec::new(),
+        direct_hosts,
+        linked_hosts: Vec::new(),
     }
 }
 
@@ -4255,14 +4267,6 @@ async fn a_session_whose_pod_cant_be_placed_says_why() {
     assert_eq!(
         h.hub.session_api(&row).await.unschedulable.as_deref(),
         Some("waiting for room (insufficient memory)")
-    );
-    assert_eq!(
-        crate::subsessions::doing(
-            Phase::Starting,
-            None,
-            Some("waiting for room (insufficient memory)")
-        ),
-        "waiting for room (insufficient memory)"
     );
     h.hub.set_unschedulable(Default::default()).await;
     assert_eq!(h.hub.session_api(&row).await.unschedulable, None);

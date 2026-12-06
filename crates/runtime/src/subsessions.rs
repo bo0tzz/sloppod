@@ -620,6 +620,19 @@ mod tests {
         Grant::new(capability, params)
     }
 
+    /// One whose pod the cluster can't place says why (#454).
+    #[test]
+    fn a_child_whose_pod_cant_be_placed_says_why() {
+        assert_eq!(
+            doing(
+                Phase::Starting,
+                None,
+                Some("waiting for room (insufficient memory)")
+            ),
+            "waiting for room (insufficient memory)"
+        );
+    }
+
     /// Where a child's workspace starts (#478): by default from the parent's volume when it works on the parent's
     /// repository, and fresh otherwise, with the parent able to ask for either.
     #[test]
