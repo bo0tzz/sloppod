@@ -494,7 +494,7 @@ async fn trace_run(state: &AppState, run: &Run) {
 }
 
 /// [`trace_run`]'s span, for `run` that stopped and the sessions it started or woke.
-fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
+pub(crate) fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
     let mut span = crate::traces::Written::new(
         "sloppod.autopilot.run",
         run.started_at,

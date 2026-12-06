@@ -610,6 +610,22 @@ fn notification(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
+/// [`Hub::trace_question`]'s span, from `asked` to `closed`.
+pub(crate) fn question_span(
+    asked: DateTime<Utc>,
+    closed: DateTime<Utc>,
+    how: &str,
+) -> crate::traces::Written {
+    let end = match how {
+        "accept" => "answered",
+        "decline" => "declined",
+        "cancel" => "cancelled",
+        other => other,
+    };
+    crate::traces::Written::new("sloppod.question", asked, closed)
+        .attribute("sloppod.question.end", end.to_owned())
+}
+
 /// When an event was recorded, as a UI is told (`_meta.sloppod.at`).
 pub fn event_time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -3004,15 +3020,8 @@ impl Hub {
     /// Writes a question that closed as a span from when it was asked (#487): how long the session waited on the user.
     /// `how` is the answer's action (`accept`, `decline`, `cancel`) or `withdrawn`.
     fn trace_question(&self, id: Uuid, asked: DateTime<Utc>, how: &str) {
-        let end = match how {
-            "accept" => "answered",
-            "decline" => "declined",
-            "cancel" => "cancelled",
-            other => other,
-        };
-        let span = crate::traces::Written::new("sloppod.question", asked, self.now())
-            .attribute("sloppod.question.end", end.to_owned());
-        self.traces().finished_about(id, span);
+        self.traces()
+            .finished_about(id, question_span(asked, self.now(), how));
     }
 
     /// The agent takes back a question it asked with `ask_user` that no longer applies, saying why: it closes for the

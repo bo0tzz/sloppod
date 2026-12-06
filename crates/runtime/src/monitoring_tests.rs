@@ -77,6 +77,24 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
     turn.send();
     turn.end("ended", None);
     drop(turn);
+    // An autopilot run's span and a question's, which the work dashboard searches for.
+    let now = chrono::Utc::now();
+    let run = crate::autopilot::Run {
+        id: uuid::Uuid::now_v7(),
+        graph_id: uuid::Uuid::now_v7(),
+        owner: "dev".into(),
+        account: uuid::Uuid::now_v7(),
+        started_at: now,
+        ends_at: now,
+        stopped_at: Some(now),
+        stop_reason: Some("ended".into()),
+        released: false,
+        stop_requested_at: None,
+        target: None,
+        groomer: None,
+    };
+    traces.write(crate::autopilot::run_span(&run, &[]));
+    traces.write(crate::session::question_span(now, now, "accept"));
     for span in exporter.get_finished_spans().unwrap() {
         known.insert(span.name.to_string());
         known.extend(span.attributes.iter().map(|kv| kv.key.to_string()));
