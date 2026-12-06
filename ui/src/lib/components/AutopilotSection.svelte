@@ -43,9 +43,10 @@
   let excluded = $state('');
   let endsAt = $state('');
 
-  const list = (text: string) =>
+  /** Paths may hold a space, so they split only at commas; capabilities split at spaces too. */
+  const list = (text: string, separator = /[\s,]+/) =>
     text
-      .split(/[\s,]+/)
+      .split(separator)
       .map((part) => part.trim())
       .filter(Boolean);
 
@@ -156,7 +157,7 @@
         slots: Number(slots),
         model: model.trim() || null,
         grants: [...structured, ...list(extra).map((capability) => ({ capability }))],
-        excluded_paths: list(excluded),
+        excluded_paths: list(excluded, /,/),
       }),
     );
   }
@@ -336,7 +337,7 @@
           </Field>
         </div>
         <div>
-          <Field label="Leave out" description="Paths a pull request may touch only with your approval.">
+          <Field label="Leave out" description="Paths a pull request may touch only with your approval, separated by commas.">
             <Input bind:value={excluded} placeholder="docs/adr/" data-testid="autopilot-excluded" />
           </Field>
         </div>

@@ -7331,6 +7331,13 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   const autopilot = page.getByTestId('autopilot');
   await expect(autopilot.getByTestId('autopilot-excluded')).toHaveValue('private docs/');
   await expect(autopilot.getByTestId('autopilot-unsaved')).toHaveCount(0);
+  // Saved from the form, it stays one path rather than splitting at the space.
+  await autopilot.getByTestId('autopilot-excluded').fill('private docs/, docs/adr/');
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toBeVisible();
+  await autopilot.getByRole('button', { name: 'Save settings' }).click();
+  await expect(autopilot.getByTestId('autopilot-unsaved')).toHaveCount(0);
+  const saved = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings.excluded_paths;
+  expect(saved).toEqual(['private docs/', 'docs/adr/']);
   await autopilot.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
   await expect(run).toContainText('Running on');
