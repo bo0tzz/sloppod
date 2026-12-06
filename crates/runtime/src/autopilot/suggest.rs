@@ -203,8 +203,8 @@ fn by_slots(usage: &Usage, finished: &[Finished]) -> Option<Rates> {
 /// An account's [`Usage`] over the [`RATES_OVER`] before `now`, read again every [`pace::FIT_KEPT`]: it holds a week
 /// of every session's spend.
 async fn usage(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Usage> {
-    static READ: LazyLock<Mutex<HashMap<Uuid, (DateTime<Utc>, Usage)>>> =
-        LazyLock::new(Default::default);
+    type ReadAt = (DateTime<Utc>, Usage);
+    static READ: LazyLock<Mutex<HashMap<Uuid, ReadAt>>> = LazyLock::new(Default::default);
     if let Some((at, usage)) = READ.lock().unwrap().get(&account)
         && now >= *at
         && now < *at + pace::FIT_KEPT
