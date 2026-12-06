@@ -3996,3 +3996,22 @@ pub async fn end_stretch(db: &PgPool, id: Uuid) -> sqlx::Result<Option<(DateTime
     .fetch_optional(db)
     .await
 }
+
+/// The MCP servers a session's agent was restarted for and hasn't had yet (`Hub::restart_agent_for`).
+pub async fn tools_due(db: &PgPool, id: Uuid) -> sqlx::Result<Vec<String>> {
+    let due: Option<Vec<String>> =
+        sqlx::query_scalar("select tools_due from sessions where id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(due.unwrap_or_default())
+}
+
+pub async fn set_tools_due(db: &PgPool, id: Uuid, due: &[String]) -> sqlx::Result<()> {
+    sqlx::query("update sessions set tools_due = $2 where id = $1")
+        .bind(id)
+        .bind(due)
+        .execute(db)
+        .await?;
+    Ok(())
+}

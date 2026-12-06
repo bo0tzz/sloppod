@@ -4789,3 +4789,14 @@ async fn list_grants_says_what_a_session_could_ask_for(db: PgPool) {
         assert!(!text.contains(absent), "{absent}: {text}");
     }
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_servers_due_to_an_agent_are_kept_with_its_session(db: PgPool) {
+    let s = session(&db, "dev").await;
+    assert!(db::tools_due(&db, s).await.unwrap().is_empty());
+    let due = vec!["victorialogs".to_owned(), "docs".to_owned()];
+    db::set_tools_due(&db, s, &due).await.unwrap();
+    assert_eq!(db::tools_due(&db, s).await.unwrap(), due);
+    db::set_tools_due(&db, s, &[]).await.unwrap();
+    assert!(db::tools_due(&db, s).await.unwrap().is_empty());
+}

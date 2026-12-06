@@ -309,13 +309,8 @@ pub async fn restart_if_due(state: &AppState, id: Uuid) {
 
 async fn restart_if_out_of_date(state: &AppState, session: &db::SessionRow) {
     let id = session.id;
-    let Some(agent) = state.hub.agent(id).await else {
-        return;
-    };
-    if !agent.restart_due(&crate::definitions::server_names(&session.context().grants)) {
-        return;
-    }
-    match state.hub.restart_agent(id).await {
+    let servers = crate::definitions::server_names(&session.context().grants);
+    match state.hub.restart_agent_for(id, &servers).await {
         Ok(true) => {
             tracing::info!(session = %id, "restarting the agent for its MCP servers");
             state
