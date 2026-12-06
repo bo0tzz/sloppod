@@ -733,6 +733,17 @@ async function agentScript(session, turn, prompt) {
       ],
     });
 
+  // `mention work item <id>`: an `update_work` call on the item, then a reply naming it as a link, a bare id and in a
+  // code span, beside an id that isn't an item.
+  if (/^mention work item \S+/i.test(prompt)) {
+    const item = prompt.match(/^mention work item (\S+)/i)[1];
+    const id = randomUUID();
+    tool({ toolCallId: id, title: 'mcp__sloppod__update_work', kind: 'other', status: 'pending', rawInput: { action: 'set_state', item, state: 'active' } });
+    await step(1);
+    update(id, { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: `Done: ${item} [active] the item` } }] });
+    await say(`Took [it](/work/${item}), that is ${item}, or \`${item}\`; 00000000-0000-4000-8000-000000000000 isn't one.`);
+    return;
+  }
   // A question, then a long reply: an answer given meanwhile waits for the reply to end (#420).
   if (/ask me, then keep talking/i.test(prompt)) {
     await step(1);

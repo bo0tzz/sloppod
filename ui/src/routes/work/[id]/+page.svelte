@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Alert, Button, Checkbox, Field, Heading, Input, LoadingSpinner, Select, Text } from '@immich/ui';
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { api, type AutopilotRun, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
@@ -31,6 +32,12 @@
       [graph, ready] = await Promise.all([api.getWorkGraph(graphId), api.workFrontier(graphId)]);
       error = null;
     } catch (e) {
+      // `/work/<item id>`, as messages link an item, opens the item in its graph.
+      const item = await api.getWorkItem(graphId).catch(() => null);
+      if (item) {
+        await goto(`/work/${encodeURIComponent(item.graph_id)}?item=${encodeURIComponent(item.id)}`, { replaceState: true });
+        return;
+      }
       error = e instanceof Error ? e.message : String(e);
     }
   }

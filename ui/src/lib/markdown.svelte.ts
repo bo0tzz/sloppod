@@ -1,10 +1,11 @@
 import DOMPurify from "dompurify";
-import { Marked, type TokenizerAndRendererExtension, type Tokens } from "marked";
+import { Marked, type Renderer, type TokenizerAndRendererExtension, type Tokens } from "marked";
 import { Theme, themeManager } from "@immich/ui";
 import type { HLJSApi } from "highlight.js";
 import type katexModule from "katex";
 import { inlineImage } from "./images.ts";
 import mermaidFrameUrl from "./mermaid-frame.ts?worker&url";
+import { bareId, leadingId, workHref, workRefId, workTitle } from "./work-refs.svelte.ts";
 
 // Everything rendered here is hostile: an agent's words follow what it read, and a user pastes pages. Markdown is all
 // that's meant to render, so raw HTML shows as the text it was written as, and what the sanitizer lets through is only
@@ -190,7 +191,46 @@ const math: TokenizerAndRendererExtension[] = [
   },
 ];
 
+// A work item's id becomes a link to it showing its title, once it's found to be one of the user's items; a link to
+// `/work/<id>` (or this site's URL of one) whose text is only the id shows the title too.
+const workLink = (id: string, html: string) => `<a href="${escape(workHref(id))}">${html}</a>`;
+
+const workRef: TokenizerAndRendererExtension = {
+  name: "workRef",
+  level: "inline",
+  start(src) {
+    const index = src.search(bareId);
+    return index < 0 ? undefined : index;
+  },
+  tokenizer(src) {
+    if (this.lexer.state.inLink) return;
+    const match = leadingId.exec(src);
+    if (match) return { type: "workRef", raw: match[0], id: match[0] };
+  },
+  renderer(token) {
+    const title = workTitle(token.id);
+    return title ? workLink(token.id, escape(title)) : escape(token.raw);
+  },
+};
+
+function workItemLink(this: Renderer, token: Tokens.Link): string | false {
+  const id = workRefId(token.href);
+  if (!id) return false;
+  const title = workTitle(id);
+  if (title === null) return false;
+  const onlyId = token.autolink || workRefId(token.text) === id;
+  return workLink(id, onlyId ? escape(title ?? token.text) : this.parser.parseInline(token.tokens));
+}
+
+function workItemCode({ text }: Tokens.Codespan): string | false {
+  const id = workRefId(text);
+  const title = id && workTitle(id);
+  return id && title ? workLink(id, escape(title)) : false;
+}
+
 const renderer = {
+  link: workItemLink,
+  codespan: workItemCode,
   html: ({ text }: Tokens.HTML | Tokens.Tag) => escape(text),
   // An image that isn't inline would be fetched by the browser from a URL the author chose; it's a link instead.
   image: ({ href, title, text }: Tokens.Image) =>
@@ -202,9 +242,10 @@ const renderer = {
   code,
 };
 
-const prose = new Marked({ gfm: true, breaks: false, renderer, extensions: math });
+const extensions = [...math, workRef];
+const prose = new Marked({ gfm: true, breaks: false, renderer, extensions });
 // People type single newlines and expect them kept.
-const typed = new Marked({ gfm: true, breaks: true, renderer, extensions: math });
+const typed = new Marked({ gfm: true, breaks: true, renderer, extensions });
 
 const ALLOWED_TAGS = [
   "a",
@@ -279,7 +320,8 @@ purify.addHook("uponSanitizeAttribute", (node, data) => {
   }
 });
 purify.addHook("afterSanitizeAttributes", (node) => {
-  if (node.tagName === "A") {
+  // A link to a work item opens it here; any other leaves the app.
+  if (node.tagName === "A" && !/^\/work\/[0-9a-f-]{36}$/i.test(node.getAttribute("href") ?? "")) {
     node.setAttribute("target", "_blank");
     node.setAttribute("rel", "noopener noreferrer");
   }

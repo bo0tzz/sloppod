@@ -2,6 +2,7 @@
   import { Button, Textarea, type Color } from '@immich/ui';
   import type { Snippet } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
+  import { findWorkTitle, workMarkdown, workRefId } from '#lib/work-refs.svelte.ts';
 
   let {
     text = $bindable(''),
@@ -63,8 +64,16 @@
 
   const images = (data: DataTransfer | null) => [...(data?.files ?? [])].filter((file) => file.type.startsWith('image/'));
 
-  // Pasted text still goes in the box; only image files are taken from the clipboard.
+  // Pasted text still goes in the box; only image files are taken from the clipboard. A pasted link to a work item (or
+  // its id) becomes a link with its title once that's found, so the agent is told both.
   function onPaste(event: ClipboardEvent) {
+    const pasted = event.clipboardData?.getData('text/plain').trim() ?? '';
+    const id = workRefId(pasted);
+    if (id) {
+      void findWorkTitle(id).then((title) => {
+        if (title && text.includes(pasted)) text = text.replace(pasted, () => workMarkdown(id, title));
+      });
+    }
     const files = images(event.clipboardData);
     if (!onFiles || files.length === 0) return;
     if (!event.clipboardData?.getData('text/plain')) event.preventDefault();
