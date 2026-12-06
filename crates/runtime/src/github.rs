@@ -1028,7 +1028,9 @@ impl GitHubApp {
     pub async fn tarball(&self, repo: &str, sha: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
         use futures::StreamExt;
 
-        let mut request = self.http.get(self.url(&format!("/repos/{repo}/tarball/{sha}")));
+        let mut request = self
+            .http
+            .get(self.url(&format!("/repos/{repo}/tarball/{sha}")));
         if let Some(token) = self.reading_token(repo).await? {
             request = request.bearer_auth(token);
         }

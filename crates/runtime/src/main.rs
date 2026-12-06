@@ -52,9 +52,9 @@ mod room;
 mod semantic;
 mod sent_links;
 mod session;
-mod skills;
 #[cfg(test)]
 mod session_tests;
+mod skills;
 mod sources;
 mod spend;
 mod starting;

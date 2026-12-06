@@ -1084,7 +1084,17 @@ mod skill_name_tests {
         for path in ["SKILL.md", "scripts/check.py", ".hidden", "a/.b/c"] {
             assert!(is_skill_file_path(path), "{path}");
         }
-        for path in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "a/./b", "a\\b", "a/", "a\0b"] {
+        for path in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "a/./b",
+            "a\\b",
+            "a/",
+            "a\0b",
+        ] {
             assert!(!is_skill_file_path(path), "{path:?}");
         }
     }

@@ -579,6 +579,17 @@ pub async fn save(
         .bind(owner)
         .execute(&mut *tx)
         .await?;
+    if let Some(id) = id {
+        let theirs: Option<(Uuid,)> =
+            sqlx::query_as("select id from skills where id = $1 and owner = $2")
+                .bind(id)
+                .bind(owner)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if theirs.is_none() {
+            return Err(SkillError::NotFound);
+        }
+    }
     let (others, other_bytes): (i64, Option<i64>) = sqlx::query_as(
         "select count(distinct s.id), sum(length(f.content))::bigint from skills s \
          left join skill_files f on f.skill_id = s.id where s.owner = $1 and ($2::uuid is null or s.id <> $2)",
@@ -673,13 +684,15 @@ pub async fn save(
 }
 
 pub async fn delete(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<bool> {
-    Ok(sqlx::query("delete from skills where id = $1 and owner = $2")
-        .bind(id)
-        .bind(owner)
-        .execute(db)
-        .await?
-        .rows_affected()
-        > 0)
+    Ok(
+        sqlx::query("delete from skills where id = $1 and owner = $2")
+            .bind(id)
+            .bind(owner)
+            .execute(db)
+            .await?
+            .rows_affected()
+            > 0,
+    )
 }
 
 /// What the supervisor writes for a session's agent: its owner's skills for a work session (sub-sessions included),

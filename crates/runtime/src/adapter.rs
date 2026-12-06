@@ -745,7 +745,10 @@ impl AgentAdapter for Codex {
 
     /// Codex reads the user's skills from `~/.agents/skills` (`$CODEX_HOME/skills` is its deprecated place).
     fn skills_dir(&self, workdir: &str) -> Option<String> {
-        Some(format!("{}/.agents/skills", crate::placement::home_dir(workdir)))
+        Some(format!(
+            "{}/.agents/skills",
+            crate::placement::home_dir(workdir)
+        ))
     }
 
     fn launch(&self, context: &AgentContext) -> AgentLaunch {

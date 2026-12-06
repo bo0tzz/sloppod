@@ -57,23 +57,42 @@ fn skills_are_validated_by_the_spec_s_rules() {
     assert!(refused(vec![file("README.md", "x")], None).contains("SKILL.md"));
     assert!(refused(vec![file("SKILL.md", "# No frontmatter\n")], None).contains("frontmatter"));
     assert!(refused(vec![file("SKILL.md", "---\nname: x\n")], None).contains("closing"));
-    assert!(refused(vec![skill_md("name: x\ndescription: d\nversion: 1\n")], None)
-        .contains("version"));
+    assert!(
+        refused(
+            vec![skill_md("name: x\ndescription: d\nversion: 1\n")],
+            None
+        )
+        .contains("version")
+    );
     assert!(refused(vec![skill_md("name: PDF\ndescription: d\n")], None).contains("`PDF`"));
     assert!(refused(vec![skill_md("name: a--b\ndescription: d\n")], None).contains("`a--b`"));
     assert!(refused(vec![skill_md("description: d\n")], None).contains("no `name`"));
     assert!(refused(vec![skill_md("name: x\n")], None).contains("description"));
     let long = "d".repeat(1025);
-    assert!(refused(vec![skill_md(&format!("name: x\ndescription: {long}\n"))], None)
-        .contains("description"));
-    assert!(refused(vec![skill_md("name: x\ndescription: d\nmetadata: flat\n")], None)
-        .contains("metadata"));
     assert!(
-        refused(vec![skill_md("name: x\ndescription: d\ncompatibility: \"\"\n")], None)
-            .contains("compatibility")
+        refused(
+            vec![skill_md(&format!("name: x\ndescription: {long}\n"))],
+            None
+        )
+        .contains("description")
     );
     assert!(
-        refused(vec![skill_md("name: x\ndescription: d\n")], Some("y")).contains("directory is `y`")
+        refused(
+            vec![skill_md("name: x\ndescription: d\nmetadata: flat\n")],
+            None
+        )
+        .contains("metadata")
+    );
+    assert!(
+        refused(
+            vec![skill_md("name: x\ndescription: d\ncompatibility: \"\"\n")],
+            None
+        )
+        .contains("compatibility")
+    );
+    assert!(
+        refused(vec![skill_md("name: x\ndescription: d\n")], Some("y"))
+            .contains("directory is `y`")
     );
     assert!(
         refused(
@@ -138,7 +157,10 @@ async fn github(archive: Vec<u8>) -> GitHubApp {
         State(fake): State<Arc<Fake>>,
         Path((_, _, sha)): Path<(String, String, String)>,
     ) -> Response {
-        assert_eq!(sha, COMMIT, "the archive is fetched at the commit, not the branch");
+        assert_eq!(
+            sha, COMMIT,
+            "the archive is fetched at the commit, not the branch"
+        );
         fake.archive.clone().into_response()
     }
     let router = Router::new()
@@ -167,7 +189,9 @@ fn writing_archive() -> Vec<u8> {
 #[tokio::test]
 async fn a_skill_is_fetched_from_its_directory_at_the_commit_its_reference_names() {
     let github = github(writing_archive()).await;
-    let (source, skill) = fetch(&github, "o/skills", "/writing/", "main").await.unwrap();
+    let (source, skill) = fetch(&github, "o/skills", "/writing/", "main")
+        .await
+        .unwrap();
     assert_eq!(
         source,
         GitSource {
@@ -234,7 +258,9 @@ fn a_diff_shows_what_an_update_changes() {
         },
     ];
     let changes = diff(&old, &new);
-    let summary: Vec<(&str, ChangeStatus, Option<(Option<usize>, Option<usize>)>, Option<bool>)> = changes
+    type Summary<'a> = (&'a str, ChangeStatus, Option<Sizes>, Option<bool>);
+    type Sizes = (Option<usize>, Option<usize>);
+    let summary: Vec<Summary> = changes
         .iter()
         .map(|c| (c.path.as_str(), c.status, c.sizes, c.executable))
         .collect();
@@ -243,7 +269,12 @@ fn a_diff_shows_what_an_update_changes() {
         [
             ("SKILL.md", ChangeStatus::Changed, None, None),
             ("gone.md", ChangeStatus::Removed, None, None),
-            ("logo.png", ChangeStatus::Changed, Some((Some(3), Some(4))), None),
+            (
+                "logo.png",
+                ChangeStatus::Changed,
+                Some((Some(3), Some(4))),
+                None
+            ),
             ("new.md", ChangeStatus::Added, None, None),
             ("scripts/check.py", ChangeStatus::Changed, None, Some(true)),
         ]
@@ -280,7 +311,9 @@ fn named(name: &str) -> Skill {
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn skills_are_their_owner_s_and_named_once(db: PgPool) {
-    let id = save(&db, "ada", None, &named("writing"), None).await.unwrap();
+    let id = save(&db, "ada", None, &named("writing"), None)
+        .await
+        .unwrap();
     assert!(matches!(
         save(&db, "ada", None, &named("writing"), None).await,
         Err(SkillError::Conflict(_))
@@ -288,7 +321,9 @@ async fn skills_are_their_owner_s_and_named_once(db: PgPool) {
     save(&db, "bob", None, &named("writing"), None)
         .await
         .expect("another owner's names are their own");
-    let other = save(&db, "ada", None, &named("review"), None).await.unwrap();
+    let other = save(&db, "ada", None, &named("review"), None)
+        .await
+        .unwrap();
     assert!(matches!(
         save(&db, "ada", Some(other), &named("writing"), None).await,
         Err(SkillError::Conflict(_))
@@ -340,7 +375,10 @@ async fn an_owner_s_skills_are_kept_small_together(db: PgPool) {
         .expect("replacing one counts it once");
 }
 
-fn decoded(skills: &sloppod_protocol::link::Skills) -> Vec<(String, Vec<(String, String, bool)>)> {
+/// Each skill's name, and its files as (path, text, executable).
+type Decoded = Vec<(String, Vec<(String, String, bool)>)>;
+
+fn decoded(skills: &sloppod_protocol::link::Skills) -> Decoded {
     skills
         .skills
         .iter()
@@ -366,11 +404,16 @@ fn decoded(skills: &sloppod_protocol::link::Skills) -> Vec<(String, Vec<(String,
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn each_agent_gets_its_owner_s_skills_where_it_loads_them(db: PgPool) {
-    save(&db, "ada", None, &named("writing"), None).await.unwrap();
+    save(&db, "ada", None, &named("writing"), None)
+        .await
+        .unwrap();
     save(&db, "bob", None, &named("other"), None).await.unwrap();
     let session = Uuid::now_v7();
     for (agent, dir) in [
-        (&ClaudeCode as &dyn AgentAdapter, "/workspace/.claude/skills"),
+        (
+            &ClaudeCode as &dyn AgentAdapter,
+            "/workspace/.claude/skills",
+        ),
         (&Codex, "/workspace/home/.agents/skills"),
     ] {
         let skills = for_launch(&db, agent, "ada", SessionKind::Work, session)
@@ -383,7 +426,11 @@ async fn each_agent_gets_its_owner_s_skills_where_it_loads_them(db: PgPool) {
             [(
                 "writing".to_owned(),
                 vec![
-                    ("SKILL.md".to_owned(), String::from_utf8(content).unwrap(), false),
+                    (
+                        "SKILL.md".to_owned(),
+                        String::from_utf8(content).unwrap(),
+                        false
+                    ),
                     ("run.sh".to_owned(), "#!/bin/sh\n".to_owned(), true),
                 ]
             )]
@@ -428,8 +475,12 @@ impl AgentAdapter for Picky {
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_skill_an_agent_can_t_take_is_said_so_and_left_out(db: PgPool) {
-    save(&db, "ada", None, &named("writing"), None).await.unwrap();
-    save(&db, "ada", None, &named("review"), None).await.unwrap();
+    save(&db, "ada", None, &named("writing"), None)
+        .await
+        .unwrap();
+    save(&db, "ada", None, &named("review"), None)
+        .await
+        .unwrap();
     let session = Uuid::now_v7();
     assert!(
         for_launch(&db, &Picky(false), "ada", SessionKind::Work, session)
