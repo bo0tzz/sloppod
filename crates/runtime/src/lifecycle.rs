@@ -10,6 +10,7 @@ use crate::capabilities::Part;
 use crate::memini::MeminiAdmin;
 use crate::placement::{TOKEN_DIR, WORKDIR};
 use crate::pods::SESSION_LABEL;
+pub use crate::pods::pod_labels;
 use crate::policies::SESSION_KEY;
 use crate::session::{ParkError, WakeFor};
 use uuid::Uuid;
@@ -79,11 +80,6 @@ async fn ensure_memini_key(state: &AppState, session: &db::SessionRow) -> anyhow
         db::add_grant(&state.db, session.id, &grant).await?;
     }
     Ok(())
-}
-
-/// The labels a session's egress policy selects its pod by.
-pub fn pod_labels(session_id: &str) -> BTreeMap<String, String> {
-    BTreeMap::from([(SESSION_LABEL.to_owned(), session_id.to_owned())])
 }
 
 /// A session to start: what `start_session` needs besides its id.

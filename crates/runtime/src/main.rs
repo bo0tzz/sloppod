@@ -4,7 +4,6 @@ mod api;
 mod authz;
 mod autopilot;
 mod board;
-mod capabilities;
 mod checkouts;
 mod config;
 mod credentials;
@@ -17,7 +16,6 @@ mod definitions;
 #[cfg(test)]
 mod elicitation_tests;
 mod endpoint;
-mod enforcer;
 mod events;
 mod fetch;
 mod github;
@@ -31,20 +29,14 @@ mod limits;
 mod link;
 mod litellm;
 mod mcp;
-mod memini;
 mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
 mod origin;
-mod paging;
-mod placement;
-mod pods;
 mod policies;
 mod proposals;
-mod proxy;
 mod pulls;
-mod questions;
 mod quota;
 mod rebases;
 mod reviews;
@@ -64,12 +56,8 @@ mod subsessions;
 mod tags;
 mod telemetry;
 mod texts;
-mod tls;
-mod toolhive;
 mod traces;
 mod users;
-mod vault;
-mod watches;
 mod work;
 mod work_done;
 
@@ -83,7 +71,11 @@ use axum::routing::{any, get, post};
 use clap::Parser;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
+use sloppod_base::{
+    capabilities, memini, paging, placement, pods, proxy, questions, toolhive, vault, watches,
+};
 use sloppod_contracts::{Enforcer, PlacementBackend};
+use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_protocol::api::Phase;
 use sqlx::PgPool;
 

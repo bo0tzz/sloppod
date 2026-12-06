@@ -2,6 +2,8 @@
 //! session, and a default-deny CiliumNetworkPolicy that redirects the session's intercepted hosts to it. The clusters
 //! and the listeners' certificate are shared, in one CiliumEnvoyConfig the session ones refer to (#196).
 
+pub mod tls;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 

@@ -6,6 +6,8 @@ A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs 
 
 - `crates/contracts`: extension-point traits ([ADR 7](docs/adr/0007-extension-points.md)). Built-in implementations register through these like a plugin would; the core never branches on which implementation it has.
 - `crates/protocol`: wire types for the runtime API and the supervisor link.
+- `crates/base`: the runtime's modules that need nothing of it, for the crates above it: the session proxy, paging, the vault, memini administration, questions, session pods and their placement, operator watches, ToolHive, the built-in capabilities, the credential kinds and the API's error type. `Reach::local` (for tests' servers on loopback) is behind the `test-util` feature, which the runtime's dev-dependency turns on.
+- `crates/enforcer`: Cilium as the enforcer ([ADR 11](docs/adr/0011-enforcement-at-the-pod-boundary.md)) and the runtime's certificate authority (`tls`).
 - `crates/runtime`: the `sloppod` binary. API, ACP proxy, authorizer, placement and enforcement.
 - `crates/supervisor`: `sloppod-supervisor`, the session pod's entrypoint ([ADR 17](docs/adr/0017-in-pod-supervisor.md)).
 - `crates/cli`: `sloppodctl`, a test client.

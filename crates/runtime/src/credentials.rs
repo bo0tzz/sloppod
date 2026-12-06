@@ -16,19 +16,10 @@ use crate::github::GitHubApp;
 use crate::memini::MeminiAdmin;
 use crate::vault::Vault;
 
-pub const CLAUDE: &str = "claude";
-pub const GITHUB_APP: &str = "github-app";
-pub const MEMINI: &str = "memini";
-/// A ChatGPT subscription's Codex login, for review sessions (ADR 24).
-pub const CHATGPT: &str = "chatgpt";
-/// A user's fine-grained GitHub token, for acting as them where they grant it (ADR 28). Nothing uses it yet.
-pub const GITHUB_USER: &str = "github-user";
-/// A token an owner-defined capability's server takes (ADR 2, 2026-10-29): sent as `Authorization: Bearer <token>`,
-/// or as the value of the header its config names.
-pub const TOKEN: &str = "token";
-/// An Anthropic-compatible endpoint the owner runs or uses, e.g. a LiteLLM proxy (#461): its base URL and the models
-/// it serves in the config, its key as the secret. Sessions on one of its models reach it through the runtime.
-pub const ENDPOINT: &str = "endpoint";
+pub use sloppod_base::credential_kinds::{
+    CHATGPT, CLAUDE, ENDPOINT, GITHUB_APP, GITHUB_USER, MEMINI, TOKEN,
+};
+
 const KINDS: &[&str] = &[
     CLAUDE,
     GITHUB_APP,
