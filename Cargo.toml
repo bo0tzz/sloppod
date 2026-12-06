@@ -13,6 +13,7 @@ repository = "https://github.com/bo0tzz/sloppod"
 sloppod-base = { path = "crates/base" }
 sloppod-contracts = { path = "crates/contracts" }
 sloppod-enforcer = { path = "crates/enforcer" }
+sloppod-github = { path = "crates/github" }
 sloppod-protocol = { path = "crates/protocol" }
 
 agent-client-protocol-schema = "1.12.0"

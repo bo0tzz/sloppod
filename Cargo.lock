@@ -3455,6 +3455,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-github"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "diffy",
+ "futures",
+ "jsonwebtoken",
+ "percent-encoding",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sloppod-contracts",
+ "sloppod-protocol",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-protocol"
 version = "0.1.1"
 dependencies = [
@@ -3501,6 +3523,7 @@ dependencies = [
  "sloppod-base",
  "sloppod-contracts",
  "sloppod-enforcer",
+ "sloppod-github",
  "sloppod-protocol",
  "sqlx",
  "tar",

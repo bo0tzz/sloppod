@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
+pub mod names;
+
 pub const API: &str = "https://api.github.com";
 
 /// Lookups the authorizer makes while deciding a request, which Envoy gives 10 s in all.
@@ -342,11 +344,7 @@ impl GitHubApp {
         Self::for_user_with_api(API, token, login)
     }
 
-    pub(crate) fn for_user_with_api(
-        api: &str,
-        token: String,
-        login: String,
-    ) -> anyhow::Result<Self> {
+    pub fn for_user_with_api(api: &str, token: String, login: String) -> anyhow::Result<Self> {
         Ok(Self {
             api: api.to_owned(),
             app_id: String::new(),
@@ -440,8 +438,8 @@ impl GitHubApp {
             .cloned()
     }
 
-    #[cfg(test)]
-    pub(crate) fn api(&self) -> &str {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn api(&self) -> &str {
         &self.api
     }
 
@@ -1337,7 +1335,7 @@ impl GitHubApp {
     }
 
     /// Runs a GraphQL query or mutation with the repository's token; GraphQL errors come back as errors.
-    pub(crate) async fn graphql(
+    pub async fn graphql(
         &self,
         repo: &str,
         query: &str,
@@ -1972,8 +1970,9 @@ pub fn without_agent_credits(text: &str) -> String {
     kept.join("\n").trim_end().to_owned()
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use axum::extract::{Path, State};
@@ -2078,12 +2077,12 @@ pub(crate) mod tests {
     /// A fake GitHub: `o/r` and `o/r2` are on the current installation, `o/other` on [`OTHER`], other
     /// repositories have none.
     #[derive(Default)]
-    pub(crate) struct Fake {
+    pub struct Fake {
         installation: AtomicU64,
         lookups: AtomicUsize,
         mints: AtomicUsize,
         /// Each mint's installation and request body.
-        pub(crate) minted: Mutex<Vec<(u64, Value)>>,
+        pub minted: Mutex<Vec<(u64, Value)>>,
         /// Holds each mint until this many are in flight at once.
         rendezvous: Option<tokio::sync::Barrier>,
         /// Open pull requests of `o/r`: number, head branch, and whether auto-merge is on.
@@ -2103,9 +2102,9 @@ pub(crate) mod tests {
         /// The variables of each mutation turning auto-merge on.
         auto_merges: Mutex<Vec<Value>>,
         /// The current installation has no public repository; otherwise `o/site` is one.
-        pub(crate) all_private: bool,
+        pub all_private: bool,
         /// How many more private repositories, `p<n>`, come between `o/r2` and `o/site`.
-        pub(crate) more_private: usize,
+        pub more_private: usize,
     }
 
     async fn installations(
@@ -2372,11 +2371,11 @@ pub(crate) mod tests {
         ))
     }
 
-    pub(crate) async fn fake_github() -> (Arc<Fake>, GitHubApp) {
+    pub async fn fake_github() -> (Arc<Fake>, GitHubApp) {
         serve(Fake::default()).await
     }
 
-    pub(crate) async fn serve(fake: Fake) -> (Arc<Fake>, GitHubApp) {
+    pub async fn serve(fake: Fake) -> (Arc<Fake>, GitHubApp) {
         let fake = Arc::new(fake);
         fake.installation.store(1, Ordering::SeqCst);
         let router = Router::new()

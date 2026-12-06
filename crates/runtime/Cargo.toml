@@ -15,6 +15,7 @@ path = "src/main.rs"
 sloppod-base.workspace = true
 sloppod-contracts.workspace = true
 sloppod-enforcer.workspace = true
+sloppod-github.workspace = true
 sloppod-protocol.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -63,5 +64,6 @@ workspace = true
 
 [dev-dependencies]
 sloppod-base = { workspace = true, features = ["test-util"] }
+sloppod-github = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

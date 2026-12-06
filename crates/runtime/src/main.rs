@@ -18,7 +18,6 @@ mod elicitation_tests;
 mod endpoint;
 mod events;
 mod fetch;
-mod github;
 mod grants;
 mod highlights;
 mod history;
@@ -76,6 +75,7 @@ use sloppod_base::{
 };
 use sloppod_contracts::{Enforcer, PlacementBackend};
 use sloppod_enforcer::{self as enforcer, tls};
+use sloppod_github as github;
 use sloppod_protocol::api::Phase;
 use sqlx::PgPool;
 
