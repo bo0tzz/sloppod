@@ -1,7 +1,7 @@
 //! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
 //! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
-//! their volumes. Each is an OTel log event to where the deployment collects logs, carrying the attributes of the
-//! session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
+//! their volumes, and autopilot's pacing at each pass. Each is an OTel log event to where the deployment collects
+//! logs, carrying the attributes of the session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
 //! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
 //! already, so nothing here is stored twice.
 
@@ -46,7 +46,7 @@ pub struct Event {
 }
 
 impl Event {
-    fn new(name: &'static str) -> Self {
+    pub(crate) fn new(name: &'static str) -> Self {
         Self {
             name,
             labels: Vec::new(),
@@ -56,14 +56,32 @@ impl Event {
         }
     }
 
-    fn label(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+    pub(crate) fn label(mut self, key: &'static str, value: impl Into<Value>) -> Self {
         self.labels.push(KeyValue::new(key, value));
         self
     }
 
-    fn detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+    pub(crate) fn detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
         self.details.push(KeyValue::new(key, value));
         self
+    }
+
+    /// Its labels and details, by key.
+    #[cfg(test)]
+    pub(crate) fn attributes(&self) -> std::collections::HashMap<String, Value> {
+        self.labels
+            .iter()
+            .chain(&self.details)
+            .map(|kv| (kv.key.to_string(), kv.value.clone()))
+            .collect()
+    }
+
+    /// A detail that's left out when there's none.
+    pub(crate) fn maybe(self, key: &'static str, value: Option<impl Into<Value>>) -> Self {
+        match value {
+            Some(value) => self.detail(key, value),
+            None => self,
+        }
     }
 
     fn about(mut self, text: Text) -> Self {
@@ -317,6 +335,13 @@ impl Events {
             return;
         };
         tokio::spawn(async move { sink.record(session, event).await });
+    }
+
+    /// Records `event`, which isn't about a session: autopilot's pacing.
+    pub fn emit_unattached(&self, event: Event) {
+        if let Some(sink) = &self.0 {
+            sink.write(&[], event);
+        }
     }
 
     #[cfg(test)]
@@ -666,6 +691,7 @@ pub(crate) mod tests {
         ] {
             events.record(session, event).await;
         }
+        events.emit_unattached(crate::autopilot::pace::tests::a_pass_event());
         meter_provider.force_flush().unwrap();
 
         let events = exported(&logs)

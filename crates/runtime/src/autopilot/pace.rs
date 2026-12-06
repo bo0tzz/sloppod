@@ -247,6 +247,10 @@ pub struct Fit {
     pub per_dollar: f64,
     /// Utilization per hour the account's use outside sloppod takes.
     pub baseline: f64,
+    /// What it was fitted over: how many intervals, the hours they cover and the dollars spent in them.
+    pub intervals: u32,
+    pub hours: f64,
+    pub dollars: f64,
 }
 
 /// How the five-hour window's rise follows the dollars the account's sloppod sessions spent (`spent`: when, and how
@@ -269,7 +273,7 @@ pub fn fit(utilization: &[Reading], spent: &[Reading]) -> Option<Fit> {
         n => sums[n - 1],
     };
     let (mut xx, mut tt, mut xt, mut xy, mut ty) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    let (mut hours, mut dollars) = (0.0, 0.0);
+    let (mut hours, mut dollars, mut intervals) = (0.0, 0.0, 0);
     let mut from = 0;
     for to in 1..utilization.len() {
         let (start, end) = (utilization[from], utilization[to]);
@@ -285,7 +289,7 @@ pub fn fit(utilization: &[Reading], spent: &[Reading]) -> Option<Fit> {
         let t = (end.0 - start.0) / 3600.0;
         let y = end.1 - start.1;
         (xx, tt, xt, xy, ty) = (xx + x * x, tt + t * t, xt + x * t, xy + x * y, ty + t * y);
-        (hours, dollars) = (hours + t, dollars + x);
+        (hours, dollars, intervals) = (hours + t, dollars + x, intervals + 1);
     }
     if hours * 3600.0 < LEAST_FITTED.num_seconds() as f64 || dollars < LEAST_FITTED_SPEND {
         return None;
@@ -295,16 +299,17 @@ pub fn fit(utilization: &[Reading], spent: &[Reading]) -> Option<Fit> {
         return None;
     }
     let baseline = (xx * ty - xt * xy) / det;
-    let fit = if baseline >= 0.0 {
-        Fit {
-            per_dollar: (xy * tt - ty * xt) / det,
-            baseline,
-        }
+    let (per_dollar, baseline) = if baseline >= 0.0 {
+        ((xy * tt - ty * xt) / det, baseline)
     } else {
-        Fit {
-            per_dollar: xy / xx,
-            baseline: 0.0,
-        }
+        (xy / xx, 0.0)
+    };
+    let fit = Fit {
+        per_dollar,
+        baseline,
+        intervals,
+        hours,
+        dollars,
     };
     (fit.per_dollar > LEAST_PER_DOLLAR).then_some(fit)
 }
@@ -313,11 +318,39 @@ pub fn fit(utilization: &[Reading], spent: &[Reading]) -> Option<Fit> {
 /// were taken, from the gauge of them. Each reading holds until the next. `None` under [`LEAST_MEASURED`] of
 /// session time, or with nothing spent.
 pub fn per_slot(spent: f64, slots_taken: &[Reading]) -> Option<f64> {
-    let hours: f64 = slots_taken
+    let hours = slot_hours(slots_taken);
+    (hours * 3600.0 >= LEAST_MEASURED.num_seconds() as f64 && spent > 0.0).then(|| spent / hours)
+}
+
+/// The hours sessions held a run's slots over `slots_taken`, the gauge of them: each reading holds until the next.
+fn slot_hours(slots_taken: &[Reading]) -> f64 {
+    slots_taken
         .windows(2)
         .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0) / 3600.0)
-        .sum();
-    (hours * 3600.0 >= LEAST_MEASURED.num_seconds() as f64 && spent > 0.0).then(|| spent / hours)
+        .sum()
+}
+
+/// What a [`Measure`]'s rate, others and need were worked out from, for the record of the pass ([`record`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Basis {
+    /// The account's fit, and when it was fitted.
+    pub fit: Option<(DateTime<Utc>, Fit)>,
+    /// What the run's own sessions, and the account's other sessions, spent over the last [`SPENT_OVER`], in dollars.
+    pub spent: Option<f64>,
+    pub others_spent: Option<f64>,
+    /// The hours sessions held the run's slots over the same time.
+    pub slot_hours: Option<f64>,
+    /// Dollars an hour a session holding a slot spent then ([`per_slot`]).
+    pub per_slot: Option<f64>,
+    /// How long the sessions it goes by were in a turn on average, in hours ([`turn_time`]).
+    pub turn_hours: Option<f64>,
+    /// What the rate is by: `spend`, or `in_turn`, the account's whole rise over its sessions in a turn.
+    pub rate_by: Option<&'static str>,
+    /// Where the need came from: what the run's finished sessions spent (`run_spend`), or the owner's earlier runs'
+    /// (`earlier_spend`), or the rate times the turn time (`turn_time`).
+    pub need_from: Option<&'static str>,
+    /// Why the rate isn't by spend, when reading the spend failed.
+    pub spend_error: Option<String>,
 }
 
 /// What the controller knows of a run's account at a pass, to pace it by.
@@ -339,6 +372,7 @@ pub struct Measure {
     /// How much of the window a session takes to see it through, from the run's finished sessions (earlier runs' when
     /// it has none yet).
     pub need: Option<f64>,
+    pub basis: Basis,
 }
 
 impl Measure {
@@ -370,10 +404,16 @@ pub struct Pace {
     pub others: Option<f64>,
     /// How many sessions the window has room for, capped by the slots, once there's a rate.
     pub target: Option<i64>,
+    /// How much of the window a session takes to see it through ([`Measure::need`]).
+    pub need: Option<f64>,
     /// Whether the window running now is the run's last.
     pub last_window: bool,
     /// Why it starts nothing now, when it doesn't.
     pub waiting: Option<String>,
+    /// The same as a short code, for the record: `slots_full`, `limited`, `add_every`, `unmeasured_most`, `room`,
+    /// `last_window` or `unmeasurable`.
+    #[serde(skip)]
+    pub waiting_for: Option<&'static str>,
     /// Whether the run is done: in its last window, with no session holding a slot and too little left of the window
     /// to see one through. Left going, it would start one anyway once its rate, with nothing in a turn, goes unmeasured.
     #[serde(skip)]
@@ -403,58 +443,249 @@ pub fn decide(
             .need
             .is_some_and(|need| left < (taken + 1) as f64 * need);
     let waiting = if taken >= slots {
-        Some("every slot is taken".to_owned())
+        Some(("slots_full", "every slot is taken".to_owned()))
     } else if measure.limited {
-        Some("the account is at its usage limit".to_owned())
+        Some(("limited", "the account is at its usage limit".to_owned()))
     } else if taken > 0
         && let Some(at) = last_added
         && now < at + ADD_EVERY
     {
-        Some(format!(
-            "it adds a session at most every {} minutes",
-            ADD_EVERY.num_minutes()
+        Some((
+            "add_every",
+            format!(
+                "it adds a session at most every {} minutes",
+                ADD_EVERY.num_minutes()
+            ),
         ))
     } else if measure.rate.is_none() && taken >= UNMEASURED_MOST {
-        Some(format!(
-            "without a measured rate it runs at most {UNMEASURED_MOST} sessions"
+        Some((
+            "unmeasured_most",
+            format!("without a measured rate it runs at most {UNMEASURED_MOST} sessions"),
         ))
     } else if let Some(target) = target
         && taken >= target
     {
-        Some(format!(
-            "the window has room for {target} session{}",
-            if target == 1 { "" } else { "s" }
+        Some((
+            "room",
+            format!(
+                "the window has room for {target} session{}",
+                if target == 1 { "" } else { "s" }
+            ),
         ))
     } else if short {
-        Some("what's left of its last window wouldn't see another session through".to_owned())
+        Some((
+            "last_window",
+            "what's left of its last window wouldn't see another session through".to_owned(),
+        ))
     } else {
         None
     };
+    let (waiting_for, waiting) = waiting.unzip();
     Pace {
         at: now,
         rate: measure.rate,
         others: measure.others,
         target,
+        need: measure.need,
         last_window,
         waiting,
+        waiting_for,
         spent: short && taken == 0,
     }
 }
 
+/// A run's last pace, with the account it's on and its owner, for its gauges.
+#[derive(Debug, Clone)]
+pub struct Paced {
+    pub account: Uuid,
+    pub owner: String,
+    pub pace: Pace,
+}
+
 /// The last pace of each run going, by run.
-static PACES: LazyLock<Mutex<HashMap<Uuid, Pace>>> = LazyLock::new(Default::default);
+static PACES: LazyLock<Mutex<HashMap<Uuid, Paced>>> = LazyLock::new(Default::default);
 
 /// A run's last pace, if it's paced.
 pub fn last(run: Uuid) -> Option<Pace> {
-    PACES.lock().unwrap().get(&run).cloned()
+    PACES.lock().unwrap().get(&run).map(|p| p.pace.clone())
 }
 
-pub fn record(run: Uuid, pace: Pace) {
-    PACES.lock().unwrap().insert(run, pace);
+/// Every run's last pace, by run.
+pub fn paces() -> Vec<(Uuid, Paced)> {
+    PACES
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(run, paced)| (*run, paced.clone()))
+        .collect()
 }
 
 pub fn forget(run: Uuid) {
     PACES.lock().unwrap().remove(&run);
+}
+
+/// One [`decide`] in a pass, with what it was given.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub taken: i64,
+    pub last_added: Option<DateTime<Utc>>,
+    pub pace: Pace,
+}
+
+/// What one pass of the controller measured, decided and did for a run, which [`record`] keeps.
+#[derive(Debug, Default)]
+pub struct Pass {
+    pub slots: i64,
+    /// What it measured; `None` for a run on an endpoint, which isn't paced, or a pass that failed before.
+    pub measure: Option<Measure>,
+    /// Each decision, the first being what it acted on and the last how it stands now. It decides again after each
+    /// session it starts or wakes.
+    pub decisions: Vec<Decision>,
+    /// The sessions it started, with their items, and those it woke.
+    pub started: Vec<(Uuid, Uuid)>,
+    pub woken: Vec<Uuid>,
+    /// Whether it ended the run early, as its last window had nothing to start.
+    pub ended: bool,
+    pub error: Option<String>,
+}
+
+impl Pass {
+    /// A pass that couldn't measure the run's account, and starts nothing.
+    pub fn unmeasurable(&mut self, taken: i64, why: String) {
+        self.decisions.push(Decision {
+            taken,
+            last_added: None,
+            pace: Pace {
+                at: Utc::now(),
+                rate: None,
+                others: None,
+                target: None,
+                need: None,
+                last_window: false,
+                waiting: Some(why),
+                waiting_for: Some("unmeasurable"),
+                spent: false,
+            },
+        });
+    }
+
+    /// Why it started nothing more: the code of the last decision's reason, or `unpaced` for a run on an endpoint,
+    /// `draining` for one that has stopped starting sessions, and `failed` for a pass that failed first.
+    fn waiting_for(&self) -> &'static str {
+        match self.decisions.last() {
+            Some(decision) => decision.pace.waiting_for.unwrap_or("none"),
+            None if self.error.is_some() => "failed",
+            None if self.measure.is_some() => "draining",
+            None => "unpaced",
+        }
+    }
+}
+
+/// Keeps what a pass did for `run`: its last decision as the run's pace, which the run shows and the gauges export,
+/// and the whole pass as an event, `sloppod.autopilot.paced`, to where the deployment collects logs.
+pub fn record(state: &AppState, run: &Run, pass: Pass) {
+    // A run the pass ended was forgotten as it stopped.
+    if !pass.ended
+        && let Some(last) = pass.decisions.last()
+    {
+        PACES.lock().unwrap().insert(
+            run.id,
+            Paced {
+                account: run.account,
+                owner: run.owner.clone(),
+                pace: last.pace.clone(),
+            },
+        );
+    }
+    tracing::debug!(
+        run = %run.id,
+        waiting_for = pass.waiting_for(),
+        started = pass.started.len(),
+        woken = pass.woken.len(),
+        "an autopilot pass"
+    );
+    state.events.emit_unattached(event(run, &pass));
+}
+
+/// The event recording a pass: what the run's account measured and what that was worked out from, the decision it
+/// acted on, and what it did.
+fn event(run: &Run, pass: &Pass) -> crate::events::Event {
+    let rfc3339 = |at: DateTime<Utc>| at.to_rfc3339();
+    let list = |ids: Vec<String>| ids.join("|");
+    let basis = pass.measure.as_ref().map(|m| &m.basis);
+    let fit = basis.and_then(|b| b.fit);
+    let mut event = crate::events::Event::new("sloppod.autopilot.paced")
+        .label("sloppod.credential.id", run.account.to_string())
+        .label("sloppod.credential.owner", run.owner.clone())
+        .label("sloppod.pace.waiting_for", pass.waiting_for())
+        .label(
+            "sloppod.pace.rate_by",
+            basis.and_then(|b| b.rate_by).unwrap_or("none"),
+        )
+        .detail("sloppod.autopilot.run.id", run.id.to_string())
+        .detail("sloppod.autopilot.graph.id", run.graph_id.to_string())
+        .detail("sloppod.autopilot.ends_at", rfc3339(run.ends_at))
+        .detail("sloppod.pace.slots", pass.slots)
+        .detail("sloppod.pace.decisions", pass.decisions.len() as i64)
+        .detail(
+            "sloppod.pace.started",
+            list(
+                pass.started
+                    .iter()
+                    .map(|(session, item)| format!("{session}:{item}"))
+                    .collect(),
+            ),
+        )
+        .detail(
+            "sloppod.pace.woken",
+            list(pass.woken.iter().map(Uuid::to_string).collect()),
+        )
+        .detail("sloppod.pace.ended", pass.ended)
+        .maybe("sloppod.pace.error", pass.error.clone());
+    if let Some(m) = &pass.measure {
+        event = event
+            .detail("sloppod.pace.measured_at", rfc3339(m.now))
+            .detail("sloppod.pace.used", m.used)
+            .maybe("sloppod.pace.resets_at", m.resets_at.map(rfc3339))
+            .detail("sloppod.pace.limited", m.limited)
+            .maybe("sloppod.pace.need_from", m.basis.need_from)
+            .maybe("sloppod.pace.turn_hours", m.basis.turn_hours)
+            .maybe("sloppod.pace.spent", m.basis.spent)
+            .maybe("sloppod.pace.others_spent", m.basis.others_spent)
+            .maybe("sloppod.pace.slot_hours", m.basis.slot_hours)
+            .maybe("sloppod.pace.per_slot", m.basis.per_slot)
+            .maybe("sloppod.pace.spend_error", m.basis.spend_error.clone());
+    }
+    if let Some((at, fit)) = fit {
+        event = event
+            .detail("sloppod.pace.fit.at", rfc3339(at))
+            .detail("sloppod.pace.fit.per_dollar", fit.per_dollar)
+            .detail("sloppod.pace.fit.baseline", fit.baseline)
+            .detail("sloppod.pace.fit.intervals", i64::from(fit.intervals))
+            .detail("sloppod.pace.fit.hours", fit.hours)
+            .detail("sloppod.pace.fit.dollars", fit.dollars);
+    }
+    if let Some(first) = pass.decisions.first() {
+        let pace = &first.pace;
+        event = event
+            .detail("sloppod.pace.at", rfc3339(pace.at))
+            .detail("sloppod.pace.taken", first.taken)
+            .maybe("sloppod.pace.last_added", first.last_added.map(rfc3339))
+            .maybe("sloppod.pace.rate", pace.rate)
+            .maybe("sloppod.pace.others", pace.others)
+            .maybe("sloppod.pace.need", pace.need)
+            .maybe("sloppod.pace.target", pace.target)
+            .detail("sloppod.pace.last_window", pace.last_window)
+            .maybe("sloppod.pace.waiting", pace.waiting.clone());
+    }
+    if pass.decisions.len() > 1
+        && let Some(last) = pass.decisions.last()
+    {
+        event = event
+            .detail("sloppod.pace.then_taken", last.taken)
+            .maybe("sloppod.pace.then_waiting", last.pace.waiting.clone());
+    }
+    event
 }
 
 /// The utilization gauge's name under either spelling.
@@ -696,16 +927,20 @@ pub async fn measure(
     let quota = crate::quota::for_credential(&state.db, run.account, now).await?;
     let (used, resets_at) = window(quota.as_ref(), "five_hour");
     let query = Query { http: &HTTP, base };
-    let by_spend = match by_spend(&state.db, &query, run, now).await {
+    let mut basis = Basis::default();
+    let by_spend = match by_spend(&state.db, &query, run, now, &mut basis).await {
         Ok(by_spend) => by_spend,
         Err(e) => {
-            tracing::warn!(run = %run.id, error = format!("{e:#}"), "reading what an autopilot run's sessions spend");
+            let error = format!("{e:#}");
+            tracing::warn!(run = %run.id, error, "reading what an autopilot run's sessions spend");
+            basis.spend_error = Some(error);
             None
         }
     };
     let turn_hours = turn_time(&state.db, run)
         .await?
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
+    basis.turn_hours = turn_hours;
     let (rate, others, need) = match by_spend {
         Some(by_spend) => (
             Some(by_spend.rate),
@@ -726,6 +961,14 @@ pub async fn measure(
             )
         }
     };
+    basis.rate_by = match (rate, others) {
+        (None, _) => None,
+        (Some(_), Some(_)) => Some("spend"),
+        (Some(_), None) => Some("in_turn"),
+    };
+    if need.is_some() && basis.need_from.is_none() {
+        basis.need_from = Some("turn_time");
+    }
     Ok(Ok(Some(Measure {
         now,
         used,
@@ -734,6 +977,7 @@ pub async fn measure(
         rate,
         others,
         need,
+        basis,
     })))
 }
 
@@ -776,18 +1020,18 @@ type FittedAt = (DateTime<Utc>, Fitted);
 /// every [`FIT_KEPT`] rather than every pass.
 static FITTED: LazyLock<Mutex<HashMap<Uuid, FittedAt>>> = LazyLock::new(Default::default);
 
-async fn fitted(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Fitted> {
+async fn fitted(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<FittedAt> {
     if let Some((at, fitted)) = FITTED.lock().unwrap().get(&account)
         && now < *at + FIT_KEPT
     {
-        return Ok(fitted.clone());
+        return Ok((*at, fitted.clone()));
     }
     let fitted = query.fitted(account, now).await?;
     FITTED
         .lock()
         .unwrap()
         .insert(account, (now, fitted.clone()));
-    Ok(fitted)
+    Ok((now, fitted))
 }
 
 /// A run's pace by what its sessions spend.
@@ -801,17 +1045,20 @@ struct BySpend {
 /// A run's [`BySpend`] at `now`: its sessions' spend over the last [`SPENT_OVER`] per hour a session held a slot, and
 /// the account's other sessions' over the same time, in utilization by the account's [`fit`], with its baseline
 /// added to the others; and what its finished sessions (the owner's earlier runs' when it has none yet) spent each on
-/// average, in all. `None` until the account's spend is fitted and the run's sessions have spent.
+/// average, in all. `None` until the account's spend is fitted and the run's sessions have spent. What it goes by goes
+/// in `basis` as it's read, so the record has it even when it comes to `None`.
 async fn by_spend(
     db: &PgPool,
     query: &Query<'_>,
     run: &Run,
     now: DateTime<Utc>,
+    basis: &mut Basis,
 ) -> anyhow::Result<Option<BySpend>> {
-    let fitted = fitted(query, run.account, now).await?;
+    let (fitted_at, fitted) = fitted(query, run.account, now).await?;
     let Some(fit) = fitted.fit else {
         return Ok(None);
     };
+    basis.fit = Some((fitted_at, fit));
     let start = now - SPENT_OVER;
     let own: HashSet<Uuid> =
         sqlx::query_scalar("select session_id from autopilot_run_sessions where run_id = $1")
@@ -831,9 +1078,13 @@ async fn by_spend(
     let slots_taken = query
         .readings(SLOTS_TAKEN, run.account, None, start, now)
         .await?;
+    basis.spent = Some(spent);
+    basis.others_spent = Some(others);
+    basis.slot_hours = Some(slot_hours(&slots_taken));
     let Some(per_slot) = per_slot(spent, &slots_taken) else {
         return Ok(None);
     };
+    basis.per_slot = Some(per_slot);
     let hours = SPENT_OVER.num_seconds() as f64 / 3600.0;
     let mut need = None;
     for only_this_run in [true, false] {
@@ -845,6 +1096,11 @@ async fn by_spend(
             .collect();
         if !totals.is_empty() {
             need = Some(fit.per_dollar * totals.iter().sum::<f64>() / totals.len() as f64);
+            basis.need_from = Some(if only_this_run {
+                "run_spend"
+            } else {
+                "earlier_spend"
+            });
             break;
         }
     }
@@ -1022,6 +1278,7 @@ pub(crate) mod tests {
             others: None,
             // Half an hour at the rate.
             need: rate.map(|rate| rate / 2.0),
+            basis: Basis::default(),
         }
     }
 
@@ -1168,6 +1425,10 @@ pub(crate) mod tests {
         let fit = fit(&utilization, &spent).unwrap();
         assert!((fit.per_dollar - 0.01).abs() < 1e-9, "{fit:?}");
         assert!((fit.baseline - 0.02).abs() < 1e-9, "{fit:?}");
+        // What it was fitted over: ten half hours, and the $23 spent in them.
+        assert_eq!(fit.intervals, 10);
+        assert!((fit.hours - 5.0).abs() < 1e-9, "{fit:?}");
+        assert!((fit.dollars - 23.0).abs() < 1e-9, "{fit:?}");
 
         // Readings closer together are taken half an hour at a time, and spend between them counts where it falls.
         let mut close = vec![];
@@ -1263,6 +1524,150 @@ pub(crate) mod tests {
         assert_eq!(
             decide(&measure(Some(0.1)), 8, 0, None, at(LATER)).others,
             None
+        );
+    }
+
+    fn a_run() -> Run {
+        Run {
+            id: Uuid::now_v7(),
+            graph_id: Uuid::now_v7(),
+            owner: "dev".into(),
+            account: Uuid::now_v7(),
+            started_at: at(-60),
+            ends_at: at(LATER),
+            stopped_at: None,
+            stop_reason: None,
+            released: false,
+            stop_requested_at: None,
+            target: None,
+            groomer: None,
+        }
+    }
+
+    /// A pass that measured by spend, started a session, and then waited.
+    fn a_full_pass() -> (Pass, Uuid, Uuid) {
+        let fit = Fit {
+            per_dollar: 0.01,
+            baseline: 0.02,
+            intervals: 10,
+            hours: 5.0,
+            dollars: 23.0,
+        };
+        let measure = Measure {
+            others: Some(0.03),
+            basis: Basis {
+                fit: Some((at(-5), fit)),
+                spent: Some(2.0),
+                others_spent: Some(0.5),
+                slot_hours: Some(1.0),
+                per_slot: Some(2.0),
+                turn_hours: Some(0.5),
+                rate_by: Some("spend"),
+                need_from: Some("run_spend"),
+                spend_error: None,
+            },
+            ..measure(Some(0.1))
+        };
+        let first = decide(&measure, 8, 1, Some(at(-30)), at(LATER));
+        let then = decide(&measure, 8, 2, Some(at(0)), at(LATER));
+        let (session, item) = (Uuid::now_v7(), Uuid::now_v7());
+        let pass = Pass {
+            slots: 8,
+            measure: Some(measure),
+            decisions: vec![
+                Decision {
+                    taken: 1,
+                    last_added: Some(at(-30)),
+                    pace: first,
+                },
+                Decision {
+                    taken: 2,
+                    last_added: Some(at(0)),
+                    pace: then,
+                },
+            ],
+            started: vec![(session, item)],
+            ..Default::default()
+        };
+        (pass, session, item)
+    }
+
+    pub(crate) fn a_pass_event() -> crate::events::Event {
+        event(&a_run(), &a_full_pass().0)
+    }
+
+    /// A run going with a pace, for the gauges: its id.
+    pub(crate) fn a_pace_going() -> Uuid {
+        let run = a_run();
+        let (pass, _, _) = a_full_pass();
+        PACES.lock().unwrap().insert(
+            run.id,
+            Paced {
+                account: run.account,
+                owner: run.owner,
+                pace: pass.decisions.last().unwrap().pace.clone(),
+            },
+        );
+        run.id
+    }
+
+    #[test]
+    fn a_pass_is_recorded_whole() {
+        use opentelemetry::Value;
+        let run = a_run();
+        let (pass, session, item) = a_full_pass();
+        let recorded = event(&run, &pass).attributes();
+        let at_ = |key: &str| {
+            recorded
+                .get(key)
+                .unwrap_or_else(|| panic!("no {key}"))
+                .clone()
+        };
+        // What it measured and what from.
+        assert_eq!(at_("sloppod.pace.used"), Value::F64(0.4));
+        assert_eq!(at_("sloppod.pace.rate_by"), Value::from("spend"));
+        assert_eq!(at_("sloppod.pace.need_from"), Value::from("run_spend"));
+        assert_eq!(at_("sloppod.pace.fit.intervals"), Value::I64(10));
+        assert_eq!(at_("sloppod.pace.fit.dollars"), Value::F64(23.0));
+        assert_eq!(at_("sloppod.pace.fit.at"), Value::from(at(-5).to_rfc3339()));
+        assert_eq!(at_("sloppod.pace.per_slot"), Value::F64(2.0));
+        assert_eq!(at_("sloppod.pace.others_spent"), Value::F64(0.5));
+        // The decision it acted on: 60% left over 2 hours less 3% an hour for the others is 27% an hour, 3 sessions.
+        assert_eq!(at_("sloppod.pace.taken"), Value::I64(1));
+        assert_eq!(at_("sloppod.pace.target"), Value::I64(3));
+        assert_eq!(at_("sloppod.pace.others"), Value::F64(0.03));
+        assert_eq!(at_("sloppod.pace.need"), Value::F64(0.05));
+        assert!(!recorded.contains_key("sloppod.pace.waiting"));
+        // What it did, and how it stands after.
+        assert_eq!(
+            at_("sloppod.pace.started"),
+            Value::from(format!("{session}:{item}"))
+        );
+        assert_eq!(at_("sloppod.pace.then_taken"), Value::I64(2));
+        assert_eq!(at_("sloppod.pace.waiting_for"), Value::from("add_every"));
+        assert_eq!(at_("sloppod.pace.ended"), Value::Bool(false));
+        assert_eq!(
+            at_("sloppod.autopilot.run.id"),
+            Value::from(run.id.to_string())
+        );
+    }
+
+    #[test]
+    fn a_pass_says_why_it_started_nothing_more() {
+        let mut pass = Pass::default();
+        assert_eq!(pass.waiting_for(), "unpaced");
+        pass.error = Some("the database is gone".into());
+        assert_eq!(pass.waiting_for(), "failed");
+        let mut pass = Pass {
+            measure: Some(measure(None)),
+            ..Default::default()
+        };
+        assert_eq!(pass.waiting_for(), "draining");
+        pass.unmeasurable(1, "the deployment has no metrics query API".into());
+        assert_eq!(pass.waiting_for(), "unmeasurable");
+        assert_eq!(
+            pass.decisions[0].pace.waiting.as_deref(),
+            Some("the deployment has no metrics query API")
         );
     }
 
