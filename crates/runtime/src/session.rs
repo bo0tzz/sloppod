@@ -379,6 +379,9 @@ pub struct Live {
     /// The agent's running commands, as its supervisor last said; `None` until it says, and from supervisors that
     /// don't. Apart from `state`, so the session can be read while that's held (#413).
     commands: StdMutex<Option<RunningCommands>>,
+    /// The command lines the agent was last asked about, idle with them running ([`Hub::ask_about_commands`]); `None`
+    /// once none of its commands run.
+    commands_asked: StdMutex<Option<Vec<String>>>,
     /// How many questions and permission requests are open, as `state.permissions` last said; kept apart for the
     /// same reason as `commands` (#368).
     asks: StdMutex<(usize, usize)>,
@@ -832,6 +835,7 @@ impl Hub {
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     commands: StdMutex::default(),
+                    commands_asked: StdMutex::default(),
                     asks: StdMutex::default(),
                     doing: StdMutex::default(),
                     queued: StdMutex::default(),
@@ -1080,6 +1084,9 @@ impl Hub {
             let state = live.state.lock().await;
             if !state.runs_on(agent) {
                 return;
+            }
+            if running == 0 {
+                *live.commands_asked.lock().expect("hub lock") = None;
             }
             let now = Some(RunningCommands { running, lines });
             let mut commands = live.commands.lock().expect("hub lock");
@@ -2535,6 +2542,40 @@ impl Hub {
         if let Some(agent) = agent {
             tokio::spawn(self.clone().run_queued(id, agent, None, vec![notice], held));
         }
+        true
+    }
+
+    /// Asks the agent about the commands it left running, when the session is idle with nothing else going on: no
+    /// turn, nothing queued and no open request. Once per stretch of them running: not again until one runs that it
+    /// wasn't asked about, or none run. `text` makes the notice from the command lines. Says whether it was asked.
+    pub async fn ask_about_commands(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: impl FnOnce(&[String]) -> String,
+    ) -> bool {
+        let live = self.live(id);
+        let (turns_ended, lines) = {
+            let state = live.state.lock().await;
+            if state.turn_running || asks_for_agent(&state.queue) || !state.permissions.is_empty() {
+                return false;
+            }
+            let Some(commands) = live.commands.lock().expect("hub lock").clone() else {
+                return false;
+            };
+            let asked = live.commands_asked.lock().expect("hub lock").clone();
+            let new = asked.is_none_or(|asked| commands.lines.iter().any(|l| !asked.contains(l)));
+            if commands.running == 0 || !new {
+                return false;
+            }
+            (state.turns_ended, commands.lines)
+        };
+        if !self
+            .notify_when_idle(id, Some(turns_ended), text(&lines))
+            .await
+        {
+            return false;
+        }
+        *live.commands_asked.lock().expect("hub lock") = Some(lines);
         true
     }
 

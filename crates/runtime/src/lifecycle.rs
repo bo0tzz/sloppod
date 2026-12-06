@@ -925,6 +925,65 @@ pub async fn roll_images(state: &AppState) {
     }
 }
 
+/// How long a work session has to have been quiet, with commands of its agent running, before the agent is asked about
+/// them.
+const COMMANDS_ASK_AFTER: chrono::Duration = chrono::Duration::minutes(45);
+
+/// Whether a work session has been idle long enough that commands its agent left running may be stuck: a hung test, a
+/// server or watcher that never exits. Running commands hold off every automatic park, so the session would keep its
+/// pod and its work item's claim until a person noticed.
+fn due_to_ask_about_commands(session: &db::SessionRow, now: chrono::DateTime<chrono::Utc>) -> bool {
+    session.kind == sloppod_protocol::api::SessionKind::Work
+        && session.deleted_at.is_none()
+        && session.phase() == sloppod_protocol::api::Phase::Idle
+        && now - session.active_at >= COMMANDS_ASK_AFTER
+}
+
+fn commands_notice(lines: &[String]) -> String {
+    let mut text = format!(
+        "sloppod: this session has been idle for over {} minutes with commands of yours still running in the \
+         background",
+        COMMANDS_ASK_AFTER.num_minutes()
+    );
+    if lines.is_empty() {
+        text.push('.');
+    } else {
+        text.push(':');
+        for line in lines {
+            text.push_str(&format!("\n- `{line}`"));
+        }
+    }
+    text.push_str(
+        "\n\nWhile they run, the session isn't parked, so it keeps its pod and any work item it's linked to. Check on \
+         them: if they're meant to run this long, leave them and end your turn; if they've hung or aren't needed any \
+         more, stop them, then carry on with your work or say you're stopping. You're asked once about these.",
+    );
+    text
+}
+
+/// Asks the agents of work sessions long idle with commands running about them, once per stretch of them running
+/// ([`Hub::ask_about_commands`](crate::session::Hub::ask_about_commands)).
+pub async fn ask_about_commands(state: &AppState) {
+    let sessions = match db::active_sessions(&state.db).await {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::error!(error = %e, "listing sessions to ask about their commands");
+            return;
+        }
+    };
+    let now = chrono::Utc::now();
+    for session in sessions {
+        if due_to_ask_about_commands(&session, now)
+            && state
+                .hub
+                .ask_about_commands(session.id, commands_notice)
+                .await
+        {
+            tracing::info!(session = %session.id, "asked an idle session about the commands it left running");
+        }
+    }
+}
+
 /// Brings a parked session back: its pod starts again and the agent resumes its conversation. Other sessions are
 /// left as they are, and a deleted one stays parked until it's restored. `why` is logged, so a wake can be traced to
 /// what asked for it.
@@ -1760,6 +1819,32 @@ mod tests {
             now
         ));
         assert!(!due_for_nudge(day_ago, None, "session:new", now));
+    }
+
+    #[test]
+    fn only_a_work_session_long_idle_is_asked_about_its_commands() {
+        let now = chrono::Utc::now();
+        let mut session = db::SessionRow::for_test(Uuid::new_v4(), "dev");
+        session.phase = "idle".to_owned();
+        session.active_at = now - chrono::Duration::hours(1);
+        assert!(due_to_ask_about_commands(&session, now));
+        // Not while recently active, nor in a turn, nor a reviewer, which is parked when stuck instead.
+        let recent = db::SessionRow {
+            active_at: now - chrono::Duration::minutes(10),
+            ..session.clone()
+        };
+        assert!(!due_to_ask_about_commands(&recent, now));
+        let working = db::SessionRow {
+            phase: "working".to_owned(),
+            ..session.clone()
+        };
+        assert!(!due_to_ask_about_commands(&working, now));
+        let reviewer = db::SessionRow {
+            kind: SessionKind::Review,
+            ..session
+        };
+        assert!(!due_to_ask_about_commands(&reviewer, now));
+        assert!(commands_notice(&["npm run dev".to_owned()]).contains("\n- `npm run dev`"));
     }
 
     use chrono::{Duration, Utc};

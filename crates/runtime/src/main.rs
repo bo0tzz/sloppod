@@ -443,6 +443,7 @@ async fn main() -> anyhow::Result<()> {
                 // First, so a review session that ought to be parked isn't given a new pod instead.
                 reviews::settle_reviewers(&state).await;
                 lifecycle::roll_images(&state).await;
+                lifecycle::ask_about_commands(&state).await;
             }
         });
     }
