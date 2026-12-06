@@ -183,6 +183,9 @@ pub struct Config {
     #[command(flatten)]
     pub otlp: Otlp,
 
+    #[command(flatten)]
+    pub embeddings: Embeddings,
+
     /// A Prometheus-compatible query API the runtime reads its own metrics back from, e.g. VictoriaMetrics'
     /// `http://vm:8428` (#487). Graph autopilot (#543) reads its per-session rate there to pace a run on
     /// an account with usage windows, and can't start one without it.
@@ -212,6 +215,41 @@ pub struct Otlp {
 
     #[arg(long = "otlp-traces", env = "SLOPPOD_OTLP_TRACES")]
     pub traces: Option<String>,
+}
+
+/// An OpenAI-compatible embeddings endpoint, with which `sessions_search` also matches related wording: one for the
+/// install, since vectors from different models can't be compared. Unset, search matches text alone. It needs pgvector
+/// (or VectorChord) in the database too.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct Embeddings {
+    /// The API's base, e.g. `http://litellm:4000/v1`: requests go to `{url}/embeddings`.
+    #[arg(long = "embeddings-url", env = "SLOPPOD_EMBEDDINGS_URL")]
+    pub url: Option<String>,
+
+    #[arg(long = "embeddings-model", env = "SLOPPOD_EMBEDDINGS_MODEL")]
+    pub model: Option<String>,
+
+    /// How many dimensions the model's vectors have.
+    #[arg(long = "embeddings-dimensions", env = "SLOPPOD_EMBEDDINGS_DIMENSIONS")]
+    pub dimensions: Option<usize>,
+
+    #[arg(
+        long = "embeddings-key",
+        env = "SLOPPOD_EMBEDDINGS_KEY",
+        hide_env_values = true
+    )]
+    pub key: Option<String>,
+}
+
+impl Embeddings {
+    pub fn settings(&self) -> Option<crate::semantic::Settings> {
+        crate::semantic::Settings::from_parts(
+            self.url.as_deref(),
+            self.model.as_deref(),
+            self.dimensions,
+            self.key.as_deref(),
+        )
+    }
 }
 
 impl Config {

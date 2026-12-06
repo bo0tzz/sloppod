@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::capabilities::{self, Part};
 use crate::db::{self, SessionRow};
+use crate::semantic::Semantic;
 
 pub const LIST: &str = "sessions_list";
 pub const SEARCH: &str = "sessions_search";
@@ -944,11 +945,16 @@ async fn read_events(
 
 /// The tools, for a session that `others` (holds the `history` grant): its own history is always there to search and
 /// read.
-pub fn tools(others: bool) -> Vec<Value> {
+pub fn tools(others: bool, related: bool) -> Vec<Value> {
     let scope = if others {
         "this session's history and the user's other sessions' on the repositories you hold"
     } else {
         "this session's history only (you don't hold the `history` grant for the user's other sessions)"
+    };
+    let related = if related {
+        "Matching also finds related wording, so a search for authentication finds a message about logging in. "
+    } else {
+        ""
     };
     vec![
         json!({
@@ -963,7 +969,7 @@ pub fn tools(others: bool) -> Vec<Value> {
         }),
         json!({
             "name": SEARCH,
-            "description": format!("Search what was said and done in {scope}: messages, notices and tool call titles, best matches first, each with its session id and seq. Use it to find what an earlier session said or decided and why, or what was said in this one before compaction dropped it. Words match by stem; quote a phrase to match it exactly, put - before a word to leave it out. Matching is also fuzzy, so identifiers (`session_text`, `ToSupervisor`, paths), typos and words in other languages are found too. The user's own words and recent matches rank a little higher. Narrow it with any of the filters. Then `sessions_read` around a hit's seq."),
+            "description": format!("Search what was said and done in {scope}: messages, notices and tool call titles, best matches first, each with its session id and seq. Use it to find what an earlier session said or decided and why, or what was said in this one before compaction dropped it. Words match by stem; quote a phrase to match it exactly, put - before a word to leave it out. Matching is also fuzzy, so identifiers (`session_text`, `ToSupervisor`, paths), typos and words in other languages are found too. The user's own words and recent matches rank a little higher. {related}Narrow it with any of the filters. Then `sessions_read` around a hit's seq."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -997,6 +1003,7 @@ pub fn tools(others: bool) -> Vec<Value> {
 
 pub async fn call(
     db: &PgPool,
+    semantic: Option<&Semantic>,
     reader: &SessionRow,
     name: &str,
     arguments: &Value,
@@ -1004,7 +1011,9 @@ pub async fn call(
     let failed = |e: sqlx::Error| format!("couldn't read the histories: {e}");
     match name {
         LIST => list(db, reader, arguments).await.map_err(failed)?,
-        SEARCH => search(db, reader, arguments).await.map_err(failed)?,
+        SEARCH => search(db, semantic, reader, arguments)
+            .await
+            .map_err(failed)?,
         READ => read(db, reader, arguments).await.map_err(failed)?,
         _ => Err(format!("{name} isn't a history tool")),
     }
@@ -1220,6 +1229,11 @@ struct Loose<'a> {
 }
 
 fn loosen(query: &str) -> Loose<'_> {
+    loosen_up_to(query, LOOSE_MAX)
+}
+
+/// A query split for matching it loosely, with up to `max` words that may.
+fn loosen_up_to(query: &str, max: usize) -> Loose<'_> {
     let segments: Vec<&str> = query.split('"').collect();
     let mut words = Vec::new();
     let mut strict: Vec<String> = Vec::new();
@@ -1235,7 +1249,7 @@ fn loosen(query: &str) -> Loose<'_> {
             if !word.chars().any(char::is_alphanumeric) || word.eq_ignore_ascii_case("or") {
                 continue;
             }
-            if word.starts_with('-') || words.len() == LOOSE_MAX {
+            if word.starts_with('-') || words.len() == max {
                 strict.push(word.to_owned());
             } else {
                 words.push(word);
@@ -1331,6 +1345,7 @@ fn centred(body: &str, needle: &str) -> String {
 
 async fn search(
     db: &PgPool,
+    semantic: Option<&Semantic>,
     reader: &SessionRow,
     arguments: &Value,
 ) -> sqlx::Result<Result<String, String>> {
@@ -1454,15 +1469,32 @@ async fn search(
         .await?;
         hits.extend(similar);
     }
+    let mut incomplete = String::new();
+    if let Some(semantic) = semantic {
+        match related(db, semantic, query, &ids, &narrowing, limit).await {
+            Ok(near) => hits = fuse(hits, near, limit),
+            Err(e) => {
+                tracing::warn!(error = %e, "matching related wording");
+                incomplete.push_str(&format!(
+                    "\nRelated wording couldn't be matched this time ({e}), so these are text matches only.\n"
+                ));
+            }
+        }
+        let behind = semantic.behind(db, &ids).await?;
+        if behind > 0 {
+            incomplete.push_str(&format!(
+                "\n{behind} of the {} sessions searched aren't embedded yet, so related wording may miss some of their messages.\n",
+                ids.len()
+            ));
+        }
+    }
     let pending = unindexed(db, &ids).await?;
-    let incomplete = if pending > 0 {
-        format!(
+    if pending > 0 {
+        incomplete.push_str(&format!(
             "\n{pending} of the {} sessions searched aren't indexed yet, so this may be missing some; `sessions_read` reads them regardless.\n",
             ids.len()
-        )
-    } else {
-        String::new()
-    };
+        ));
+    }
     if hits.is_empty() {
         return Ok(Ok(format!("No matches for \"{query}\".{incomplete}")));
     }
@@ -1627,6 +1659,118 @@ async fn similar(
     Ok(rows.iter().map(|row| Hit::of(row, row.get(4))).collect())
 }
 
+/// A query as related matching takes it: what it's about, to embed, which is its words and the phrases it doesn't
+/// leave out, without the operators; and what has to hold as it is, as a `websearch` query: its phrases and the words
+/// and phrases it leaves out, which a match in meaning keeps to like any other.
+fn related_terms(query: &str) -> (String, String) {
+    let segments: Vec<&str> = query.split('"').collect();
+    let mut about: Vec<&str> = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if i % 2 == 1 {
+            if !segments[i - 1].ends_with('-') {
+                about.push(segment.trim());
+            }
+            continue;
+        }
+        about.extend(
+            segment
+                .split_whitespace()
+                .filter(|w| !w.starts_with('-') && !w.eq_ignore_ascii_case("or")),
+        );
+    }
+    let about: Vec<&str> = about.into_iter().filter(|a| !a.is_empty()).collect();
+    (about.join(" "), loosen_up_to(query, usize::MAX).strict)
+}
+
+/// The messages nearest the query in meaning, from their embeddings, nearest first, among those that keep to its
+/// phrases and what it leaves out. Each one's snippet is its opening words, which is what was embedded.
+async fn related(
+    db: &PgPool,
+    semantic: &Semantic,
+    query: &str,
+    ids: &[Uuid],
+    narrowing: &Narrowing,
+    limit: usize,
+) -> Result<Vec<Hit>, String> {
+    let (about, strict) = related_terms(query);
+    if about.is_empty() {
+        return Ok(Vec::new());
+    }
+    let vector = semantic
+        .embed_query(&about)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let failed = |e: sqlx::Error| e.to_string();
+    let mut tx = db.begin().await.map_err(failed)?;
+    semantic.tune(&mut tx).await.map_err(failed)?;
+    // The query's own terms are checked as the index is scanned, before the limit, so they can't leave it short.
+    let rows = sqlx::query(
+        "select x.session_id, x.seq, x.role, x.at, x.body \
+         from (select v.session_id, v.seq, v.role, v.at, t.body, v.embedding <=> $1::vector as distance \
+               from session_text_vectors v \
+               join session_text t on t.session_id = v.session_id and t.seq = v.seq \
+               where v.session_id = any($2) and ($4::text is null or v.role = $4) \
+                 and ($5::timestamptz is null or v.at >= $5) and ($6::timestamptz is null or v.at < $6) \
+                 and ($7 = '' or t.tsv @@ websearch_to_tsquery('english', $7)) \
+               order by v.embedding <=> $1::vector limit $3) x \
+         order by x.distance, x.seq desc",
+    )
+    .bind(vector)
+    .bind(ids)
+    .bind(limit as i64)
+    .bind(narrowing.role)
+    .bind(narrowing.since)
+    .bind(narrowing.until)
+    .bind(&strict)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(rows
+        .iter()
+        .map(|row| Hit::of(row, opening_words(row.get(4))))
+        .collect())
+}
+
+/// The first words of a message, as many as a text match's snippet has.
+fn opening_words(body: &str) -> String {
+    let mut words = body.split_whitespace();
+    let mut out: Vec<&str> = words.by_ref().take(40).collect();
+    if words.next().is_some() {
+        out.push("…");
+    }
+    out.join(" ")
+}
+
+/// Reciprocal rank fusion's constant: how little the first few places count for more than the next.
+const FUSION_K: f64 = 60.0;
+/// What a place among the related matches counts for against the same place among the text matches. Below 1, so exact
+/// matches lead: the nearest message in meaning comes after the seventh text match, unless it matched the text too.
+/// Nearest neighbours are always found, however distant, so they mustn't crowd the text matches out.
+const RELATED_WEIGHT: f64 = 0.9;
+
+/// The text matches and the related ones as one list, by reciprocal rank fusion: each counts `1 / (FUSION_K + place)`
+/// in each list it's in, related ones `RELATED_WEIGHT` times that, best first, a text match first of equals. A match in
+/// both keeps its text snippet, which marks what matched.
+fn fuse(text: Vec<Hit>, related: Vec<Hit>, limit: usize) -> Vec<Hit> {
+    let place = |i: usize| 1.0 / (FUSION_K + (i + 1) as f64);
+    let mut scored: Vec<(f64, Hit)> = text
+        .into_iter()
+        .enumerate()
+        .map(|(i, hit)| (place(i), hit))
+        .collect();
+    for (i, hit) in related.into_iter().enumerate() {
+        let score = RELATED_WEIGHT * place(i);
+        match scored.iter_mut().find(|(_, h)| h.seq == hit.seq) {
+            Some((both, _)) => *both += score,
+            None => scored.push((score, hit)),
+        }
+    }
+    // Stable, so of equal scores the text match, which came first, stays first.
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(limit).map(|(_, hit)| hit).collect()
+}
+
 async fn read(
     db: &PgPool,
     reader: &SessionRow,
@@ -1682,6 +1826,59 @@ async fn read(
 mod tests {
     use super::*;
     use sloppod_contracts::Grant;
+
+    fn hits(seqs: &[i64], snippet: &str) -> Vec<Hit> {
+        seqs.iter()
+            .map(|&seq| Hit {
+                session: Uuid::nil(),
+                seq,
+                role: "agent".into(),
+                at: Utc::now(),
+                snippet: snippet.into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fusion_keeps_exact_matches_ahead_and_lifts_what_both_found() {
+        let order = |fused: &[Hit]| fused.iter().map(|h| h.seq).collect::<Vec<_>>();
+        let text: Vec<i64> = (1..=10).collect();
+        let related: Vec<i64> = (101..=110).collect();
+        // The nearest in meaning comes after the seventh text match, then they alternate.
+        let fused = fuse(hits(&text, "text"), hits(&related, "near"), 10);
+        assert_eq!(order(&fused), [1, 2, 3, 4, 5, 6, 7, 101, 8, 102]);
+        // Found by both: first, with the text snippet that marks what matched.
+        let fused = fuse(hits(&[1, 2, 3], "text"), hits(&[3, 101], "near"), 10);
+        assert_eq!(order(&fused), [3, 1, 2, 101]);
+        assert_eq!(fused[0].snippet, "text");
+        // Without text matches, the related ones in their order; without related ones, the text matches as they were.
+        assert_eq!(order(&fuse(Vec::new(), hits(&[5, 4], "near"), 10)), [5, 4]);
+        assert_eq!(order(&fuse(hits(&[2, 1], "text"), Vec::new(), 1)), [2]);
+    }
+
+    #[test]
+    fn related_matching_embeds_what_a_query_is_about_and_keeps_its_operators() {
+        assert_eq!(
+            related_terms("login -password \"sign in\" -\"left out\" or a b c d e f g h i"),
+            (
+                "login sign in a b c d e f g h i".to_owned(),
+                "-password \"sign in\" -\"left out\"".to_owned()
+            )
+        );
+        assert_eq!(
+            related_terms("-password"),
+            (String::new(), "-password".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_related_match_shows_its_opening_words() {
+        assert_eq!(opening_words("  logging\n in  again "), "logging in again");
+        let long = vec!["word"; 50].join(" ");
+        let shown = opening_words(&long);
+        assert_eq!(shown.split(' ').count(), 41);
+        assert!(shown.ends_with('…'));
+    }
 
     fn row(owner: &str) -> SessionRow {
         SessionRow::for_test(Uuid::new_v4(), owner)
@@ -2037,7 +2234,102 @@ mod db_tests {
     ) -> Result<String, String> {
         // As the tool call does: the reader as its row is then.
         let fresh = db::get_session(db, reader.id).await.unwrap().unwrap();
-        call(db, &fresh, tool, &arguments).await
+        call(db, None, &fresh, tool, &arguments).await
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn search_finds_related_wording_once_messages_are_embedded(db: PgPool) {
+        let Some(semantic) = crate::semantic::tests::on_topics(&db).await else {
+            return;
+        };
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let login = say(&db, &me, "user", "the login page rejects my password again").await;
+        let helm = say(
+            &db,
+            &me,
+            "agent",
+            "The helm chart deploys the runtime with its values",
+        )
+        .await;
+        let settled = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        date(&db, login, &settled).await;
+        date(&db, helm, &settled).await;
+        let search = |query: &'static str| {
+            let (db, semantic, me) = (db.clone(), semantic.clone(), me.clone());
+            async move {
+                let fresh = db::get_session(&db, me.id).await.unwrap().unwrap();
+                call(
+                    &db,
+                    Some(&semantic),
+                    &fresh,
+                    SEARCH,
+                    &json!({"query": query}),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let before = search("authentication").await;
+        assert!(
+            before.contains("1 of the 1 sessions searched aren't embedded yet"),
+            "{before}"
+        );
+        assert!(!before.contains(&format!("#{login} ")), "{before}");
+
+        let mut backoff = crate::semantic::Backoff::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+        );
+        assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 2);
+        // A message that's still coming in waits, and isn't counted as behind.
+        let tool = db::append_event(
+            &db,
+            me.id,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(tool > helm);
+        say(
+            &db,
+            &me,
+            "agent",
+            "and the postgres table for the sign in credentials",
+        )
+        .await;
+        assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 0);
+
+        let found = search("authentication").await;
+        let [Some(near), far] = places(&found, &[login, helm])[..] else {
+            panic!("{found}");
+        };
+        assert!(far.is_none_or(|far| near < far), "{found}");
+        assert!(
+            found.contains("the login page rejects my password again"),
+            "{found}"
+        );
+        assert!(!found.contains("aren't embedded yet"), "{found}");
+        // What the query leaves out, and its phrases, hold for matches in meaning too.
+        let left_out = search("authentication -password").await;
+        assert!(!left_out.contains(&format!(", #{login} ")), "{left_out}");
+        let phrase = search("authentication \"login page\"").await;
+        assert!(phrase.contains(&format!(", #{login} ")), "{phrase}");
+        assert!(!phrase.contains(&format!(", #{helm} ")), "{phrase}");
+        // A text match still comes first.
+        let found = search("chart").await;
+        let [Some(exact), related] = places(&found, &[helm, login])[..] else {
+            panic!("{found}");
+        };
+        assert!(related.is_none_or(|related| exact < related), "{found}");
+    }
+
+    #[test]
+    fn the_search_tool_says_it_finds_related_wording_only_when_it_does() {
+        let text = |related| tools(true, related)[1]["description"].to_string();
+        assert!(text(true).contains("related wording"));
+        assert!(!text(false).contains("related wording"));
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]

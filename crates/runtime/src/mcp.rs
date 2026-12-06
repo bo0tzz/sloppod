@@ -624,16 +624,19 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
         &row.context(),
         row.custom_title,
         &models,
+        state.semantic.is_some(),
     )
 }
 
-/// The tools a session of `kind` gets, given the endpoint models `spawn_session` names.
+/// The tools a session of `kind` gets, given the endpoint models `spawn_session` names, and whether
+/// search matches related wording.
 fn listed(
     proposals: &ProposalKinds,
     kind: SessionKind,
     context: &SessionContext,
     custom_title: bool,
     models: &[String],
+    related: bool,
 ) -> Vec<Value> {
     match kind {
         SessionKind::Review => return review_tools(),
@@ -738,10 +741,10 @@ fn listed(
         crate::capabilities::holds(context, &crate::capabilities::Part::Spawn),
     ));
     // A session always has its own history to read; the others' need the grant (#506).
-    tools.extend(history::tools(crate::capabilities::holds(
-        context,
-        &crate::capabilities::Part::History,
-    )));
+    tools.extend(history::tools(
+        crate::capabilities::holds(context, &crate::capabilities::Part::History),
+        related,
+    ));
     tools.extend(crate::board::tools(context));
     tools.extend(work::agent::tools(context));
     tools
@@ -755,10 +758,14 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
     let mut tools: Vec<String> = sessions
         .iter()
         .flat_map(|(kind, context)| {
-            // Without endpoint models and with one, which `spawn_session` words differently.
+            // Without endpoint models and with one, which `spawn_session` words differently, and with search matching
+            // related wording and without, which `sessions_search` does.
             [Vec::new(), vec!["model (endpoint)".to_owned()]]
                 .into_iter()
-                .flat_map(|models| listed(proposals, *kind, context, false, &models))
+                .flat_map(|models| [false, true].map(|related| (models.clone(), related)))
+                .flat_map(|(models, related)| {
+                    listed(proposals, *kind, context, false, &models, related)
+                })
         })
         .map(|tool| tool.to_string())
         .collect();
@@ -960,7 +967,7 @@ async fn call(
         "message_session" => subsessions::message(state, session, &arguments).await,
         "park_session" => subsessions::park(state, session, &arguments).await,
         history::LIST | history::SEARCH | history::READ => {
-            history::call(&state.db, &row, name, &arguments).await
+            history::call(&state.db, state.semantic.as_deref(), &row, name, &arguments).await
         }
         work::agent::LIST | work::agent::UPDATE => {
             let result = work::agent::call(&state.db, &row.context(), name, &arguments).await;
@@ -1351,7 +1358,7 @@ mod tests {
         for tool in [history::LIST, history::SEARCH, history::READ] {
             assert!(!names(review_tools()).contains(&tool.to_owned()), "{tool}");
             assert!(
-                names(history::tools(false)).contains(&tool.to_owned()),
+                names(history::tools(false, false)).contains(&tool.to_owned()),
                 "{tool}"
             );
         }

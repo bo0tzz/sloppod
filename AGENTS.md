@@ -16,7 +16,7 @@ A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs 
 
 ## Working here
 
-- Tools come from `mise.toml`. `mise run check` runs the format check, clippy and tests, the same as CI. Tests run against a throwaway Postgres (`dev/with-db.sh`); database tests use `#[sqlx::test]`, which gives each test a fresh migrated database.
+- Tools come from `mise.toml`. `mise run check` runs the format check, clippy and tests, the same as CI. Tests run against a throwaway Postgres (`dev/with-db.sh`); database tests use `#[sqlx::test]`, which gives each test a fresh migrated database. The tests of semantic search need pgvector in that Postgres and skip without it: `mise exec -- dev/pgvector.sh` builds it into mise's Postgres, and CI does that and sets `SLOPPOD_TEST_PGVECTOR=1`, which makes them fail instead of skip.
 - UI: `cd ui && npm ci`, then `npm run check` and `npm run test:e2e` (Playwright against the mock runtime); `mise run ui:check` runs all three. The tests tagged `@scroll` (scrolling and the unread bar) also run in Firefox in CI (`npm run test:e2e:firefox`; it needs the browser's system libraries, so a session pod can't run it).
 - End-to-end on a local cluster, where docker and kind are available:
   1. `dev/up.sh` creates a kind cluster with Cilium, agent-sandbox and Postgres, plus the `sloppod-db` and `sloppod-master-key` Secrets.
