@@ -14,9 +14,9 @@ use sloppod_protocol::link::{COMMANDS_EVERY, RunningAgent};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use uuid::Uuid;
 
+use crate::agent::{AgentConn, RpcError};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::link::{AgentConn, RpcError};
 use crate::store::SessionStore;
 
 #[derive(Clone, Debug)]
@@ -37,27 +37,27 @@ pub enum UiEvent {
 
 /// A prompt waiting for the agent to be up or for the running turn to end; it runs with the rest of the queue
 /// as the next turn.
-pub(crate) struct Queued {
+pub struct Queued {
     /// Messages queued behind a running turn have an id, so UIs can show them and steer them in; they're
     /// recorded when they run.
-    pub(crate) id: Option<Uuid>,
-    pub(crate) blocks: Vec<Value>,
-    pub(crate) notice: bool,
+    pub id: Option<Uuid>,
+    pub blocks: Vec<Value>,
+    pub notice: bool,
     /// A note that rides along with the next turn instead of asking for one: the agent hearing which of its
     /// highlights the user has seen (#462), or news that's information only while its agent isn't up (#539). It
     /// waits with the rest of the queue and survives a restart with it, but it starts no turn and wakes no session by
     /// itself.
-    pub(crate) ride_along: bool,
-    pub(crate) reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
+    pub ride_along: bool,
+    pub reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
     /// Where it joined the queue, counted per session; kept while it's held, so one that goes back after a failed
     /// steer takes its old place. Kept with the queue, and numbered afresh when a restart restores it; 0 for what's
     /// put at the front.
-    pub(crate) seq: u64,
+    pub seq: u64,
 }
 
 /// Whether the queue holds anything that asks for the agent: a note riding along with the next turn doesn't (#462),
 /// so a queue of nothing but those is not a reason to start a turn or to wake a session.
-pub(crate) fn asks_for_agent(queue: &[Queued]) -> bool {
+pub fn asks_for_agent(queue: &[Queued]) -> bool {
     queue.iter().any(|q| !q.ride_along)
 }
 
@@ -185,7 +185,7 @@ impl TurnEnd {
 }
 
 /// What a session that waited for its usage limit is told when it carries on.
-pub(crate) const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which should have \
+pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which should have \
      reset by now. Carry on where you left off.";
 
 /// A batch of prompts on its way to the agent.
@@ -569,7 +569,7 @@ pub struct Hub {
     unschedulable: StdMutex<HashMap<Uuid, String>>,
     waker: StdMutex<Option<Waker>>,
     /// The proposal kinds, for the summary each proposal goes out with.
-    proposal_kinds: StdMutex<Option<crate::proposals::ProposalKinds>>,
+    proposal_kinds: StdMutex<Option<crate::proposal_kinds::ProposalKinds>>,
     turn_ended: StdMutex<Option<TurnEnded>>,
     usage_seen: StdMutex<Option<UsageSeen>>,
     sessions: StdMutex<HashMap<Uuid, Arc<Live>>>,
@@ -585,18 +585,18 @@ pub struct Hub {
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
     /// meanwhile.
     #[cfg(test)]
-    pub(crate) start_gate: Gate,
+    pub start_gate: Gate,
     #[cfg(test)]
-    pub(crate) send_gate: Gate,
+    pub send_gate: Gate,
 }
 
 /// See `Hub::start_gate` and `Hub::send_gate`.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct Gate {
-    pub(crate) on: std::sync::atomic::AtomicBool,
-    pub(crate) reached: Notify,
-    pub(crate) released: Notify,
+pub struct Gate {
+    pub on: std::sync::atomic::AtomicBool,
+    pub reached: Notify,
+    pub released: Notify,
 }
 
 #[cfg(test)]
@@ -614,7 +614,7 @@ fn notification(method: &str, params: Value) -> Value {
 }
 
 /// [`Hub::trace_question`]'s span, from `asked` to `closed`.
-pub(crate) fn question_span(
+pub fn question_span(
     asked: DateTime<Utc>,
     closed: DateTime<Utc>,
     how: &str,
@@ -678,7 +678,7 @@ impl Hub {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_now(&self, now: DateTime<Utc>) {
+    pub fn set_now(&self, now: DateTime<Utc>) {
         *self.now.lock().expect("hub lock") = Some(now);
     }
 
@@ -761,7 +761,7 @@ impl Hub {
         self.save_queue(id, &state).await;
     }
 
-    pub fn set_proposal_kinds(&self, kinds: crate::proposals::ProposalKinds) {
+    pub fn set_proposal_kinds(&self, kinds: crate::proposal_kinds::ProposalKinds) {
         *self.proposal_kinds.lock().expect("hub lock") = Some(kinds);
     }
 
@@ -1353,7 +1353,7 @@ impl Hub {
 
     /// Runs queued prompts (and a prompt the agent was holding, if any) as one turn, and answers each prompt
     /// with its outcome. Boxed because a turn ending starts the next queued one.
-    pub(crate) fn run_queued(
+    pub fn run_queued(
         self: Arc<Self>,
         id: Uuid,
         taken_for: Arc<AgentConn>,
@@ -2363,7 +2363,7 @@ impl Hub {
 
     /// Syncs the transcript after a turn and runs the messages queued behind it as the next one. A turn that ran
     /// on an agent since replaced leaves the session to the new one.
-    pub(crate) async fn end_turn(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>) {
+    pub async fn end_turn(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>) {
         let next = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -3359,7 +3359,7 @@ impl Hub {
 
     /// Ends a session's wait for its usage limit, if it's still the one that was to end at `until`: the session is
     /// told to carry on, in one turn with whatever queued meanwhile. If that turn hits the limit again, it waits again.
-    pub(crate) async fn resume_after_limit(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
+    pub async fn resume_after_limit(self: &Arc<Self>, id: Uuid, until: DateTime<Utc>) {
         let (start, wake, block) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -3791,7 +3791,7 @@ impl Hub {
         let _egress = live.egress.lock().await;
         let session = id.to_string();
         enforcer
-            .release(&session, &crate::lifecycle::pod_labels(&session))
+            .release(&session, &crate::pods::pod_labels(&session))
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))
     }

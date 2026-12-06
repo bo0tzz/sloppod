@@ -3594,6 +3594,7 @@ dependencies = [
  "sloppod-github",
  "sloppod-observe",
  "sloppod-protocol",
+ "sloppod-session",
  "sloppod-work",
  "sqlx",
  "tar",
@@ -3604,6 +3605,30 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "sloppod-session"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "opentelemetry",
+ "serde",
+ "serde_json",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
