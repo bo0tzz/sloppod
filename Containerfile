@@ -24,7 +24,7 @@ RUN cargo build --release --locked -p sloppod-runtime -p sloppod-supervisor -p s
 FROM scratch AS cli
 COPY --from=build /out/sloppodctl /sloppodctl
 
-FROM node:24.22.1-trixie-slim AS ui
+FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS ui
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci
@@ -54,7 +54,7 @@ ARG MEMINI_VERSION=v0.7.37
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
-FROM node:24.22.1-trixie-slim AS session
+FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS session
 ARG MISE_VERSION=2026.10.18
 ARG MISE_SHA256=e97c38973336aa2ff350fea50f47b412b266fe263b102b7200ff1e9b118c6942
 ARG ADAPTER_VERSION=0.97.0
