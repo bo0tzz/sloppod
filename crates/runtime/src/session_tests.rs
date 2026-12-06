@@ -4520,3 +4520,85 @@ async fn a_new_message_after_a_thought_or_with_another_id_replaces_the_preview()
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn an_agent_idle_with_commands_running_is_asked_about_them_once() {
+    let mut h = Harness::ready().await;
+    let notice = |lines: &[String]| format!("sloppod: still running: {}", lines.join(", "));
+    // Nothing to ask about until its supervisor says something runs.
+    assert!(!h.hub.ask_about_commands(h.id, notice).await);
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["npm run dev".into()])
+        .await;
+
+    // Not while a turn runs.
+    let turn = h.prompt("Busy");
+    let request = h.next().await;
+    assert!(!h.hub.ask_about_commands(h.id, notice).await);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    // Idle, it's asked, as a turn of its own.
+    assert!(h.hub.ask_about_commands(h.id, notice).await);
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        ["sloppod: still running: npm run dev"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The same command still running after that turn: not asked again.
+    assert!(!h.hub.ask_about_commands(h.id, notice).await);
+    // One it wasn't asked about is.
+    h.hub
+        .set_commands(
+            h.id,
+            &h.agent,
+            2,
+            vec!["npm run dev".into(), "cargo test".into()],
+        )
+        .await;
+    assert!(h.hub.ask_about_commands(h.id, notice).await);
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Once none run, the next stretch is asked about, even for the same command.
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert!(!h.hub.ask_about_commands(h.id, notice).await);
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["npm run dev".into()])
+        .await;
+    assert!(h.hub.ask_about_commands(h.id, notice).await);
+}
+
+#[tokio::test]
+async fn commands_ending_while_the_agent_is_asked_about_them_start_a_new_stretch() {
+    let mut h = Harness::ready().await;
+    let notice = |_: &[String]| "sloppod: still running".to_owned();
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["npm run dev".into()])
+        .await;
+    // None run while the notice is being recorded.
+    h.store.gate_appends.store(true, Ordering::SeqCst);
+    let asking = {
+        let hub = h.hub.clone();
+        let id = h.id;
+        tokio::spawn(async move { hub.ask_about_commands(id, notice).await })
+    };
+    h.store.append_started.notified().await;
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    h.store.gate_appends.store(false, Ordering::SeqCst);
+    h.store.appends_released.notify_one();
+    assert!(asking.await.unwrap());
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // The same command again is another stretch, and asked about.
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["npm run dev".into()])
+        .await;
+    assert!(h.hub.ask_about_commands(h.id, notice).await);
+}
