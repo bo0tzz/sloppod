@@ -8,10 +8,22 @@ set -euo pipefail
 samples=$(mktemp)
 trap 'rm -f "$samples"' EXIT
 
+# Whether $1 descends from $2, so other builds' compilers in the same pod don't count.
+descends() {
+  local pid=$1
+  while [ "$pid" -gt 1 ]; do
+    pid=$(awk '/^PPid/ {print $2}' "/proc/$pid/status" 2>/dev/null) || return 1
+    [ -n "$pid" ] || return 1
+    [ "$pid" = "$2" ] && return 0
+  done
+  return 1
+}
+
 sample() {
   while true; do
     total=0
     for pid in $(pgrep -x rustc || true); do
+      descends "$pid" "$1" || continue
       rss=$(awk '/^VmRSS/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)
       args=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
       [ -n "$rss" ] && [ -n "$args" ] || continue
@@ -25,10 +37,12 @@ sample() {
   done
 }
 
-sample &
+cargo "$@" &
+build=$!
+sample "$build" &
 sampler=$!
 status=0
-cargo "$@" || status=$?
+wait "$build" || status=$?
 kill "$sampler"
 wait "$sampler" 2>/dev/null || true
 
