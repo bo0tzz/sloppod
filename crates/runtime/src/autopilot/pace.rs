@@ -324,6 +324,19 @@ pub fn per_slot(spent: f64, slots_taken: &[Reading]) -> Option<f64> {
     (hours * 3600.0 >= LEAST_MEASURED.num_seconds() as f64 && spent > 0.0).then(|| spent / hours)
 }
 
+/// A run's rate by spend, from `live`, what its sessions spent over the `slot_hours` they held its slots in the last
+/// [`SPENT_OVER`], and `finished`, what its finished sessions took per hour of slot time on average, when that's known.
+/// A session spends fastest while it reads itself in, so until the slot time covers the whole of [`SPENT_OVER`] the
+/// live rate counts by the share of it measured and the finished sessions' for the rest: `blend`, or `spend` once
+/// it's all live or there's nothing finished to lean on.
+fn leaned(live: f64, slot_hours: f64, finished: Option<f64>) -> (f64, &'static str) {
+    let share = slot_hours / (SPENT_OVER.num_seconds() as f64 / 3600.0);
+    match finished {
+        Some(finished) if share < 1.0 => (share * live + (1.0 - share) * finished, "blend"),
+        _ => (live, "spend"),
+    }
+}
+
 /// The hours sessions held a run's slots over `slots_taken`, the gauge of them: each reading holds until the next.
 fn slot_hours(slots_taken: &[Reading]) -> f64 {
     slots_taken
@@ -345,9 +358,13 @@ pub struct Basis {
     pub slot_hours: Option<f64>,
     /// Dollars an hour a session holding a slot spent then ([`per_slot`]).
     pub per_slot: Option<f64>,
+    /// Dollars an hour of slot time the finished sessions spent, of those with both counted ([`paired_per_slot`]).
+    pub finished_per_slot: Option<f64>,
     /// How long the sessions it goes by held a slot on average, in hours ([`slot_time`]).
     pub held_hours: Option<f64>,
-    /// What the rate is by: `spend`, or `slots`, the account's whole rise over the time the run's slots were held.
+    /// What the rate is by: `spend`; `blend`, the run's spend leaning on its finished sessions' while it has measured
+    /// less than [`SPENT_OVER`] of slot time ([`leaned`]); or `slots`, the account's whole rise over the time the run's
+    /// slots were held.
     pub rate_by: Option<&'static str>,
     /// Where the need came from: what the run's finished sessions spent (`run_spend`), or the owner's earlier runs'
     /// (`earlier_spend`), or the rate times the slot time (`slot_time`).
@@ -676,6 +693,7 @@ fn event(run: &Run, pass: &Pass) -> crate::events::Event {
             .maybe("sloppod.pace.others_spent", m.basis.others_spent)
             .maybe("sloppod.pace.slot_hours", m.basis.slot_hours)
             .maybe("sloppod.pace.per_slot", m.basis.per_slot)
+            .maybe("sloppod.pace.finished_per_slot", m.basis.finished_per_slot)
             .maybe("sloppod.pace.spend_error", m.basis.spend_error.clone());
     }
     if let Some((at, fit)) = fit {
@@ -997,13 +1015,21 @@ pub async fn measure(
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
     basis.held_hours = held_hours;
     let (rate, others, need) = match by_spend {
-        Some(by_spend) => (
-            Some(by_spend.rate),
-            Some(by_spend.others),
-            by_spend
-                .need
-                .or_else(|| held_hours.map(|hours| by_spend.rate * hours)),
-        ),
+        Some(by_spend) => {
+            let (rate, by) = leaned(
+                by_spend.rate,
+                basis.slot_hours.unwrap_or(0.0),
+                by_spend.finished,
+            );
+            basis.rate_by = Some(by);
+            (
+                Some(rate),
+                Some(by_spend.others),
+                by_spend
+                    .need
+                    .or_else(|| held_hours.map(|hours| rate * hours)),
+            )
+        }
         None => {
             let rate = match query.rate(run.account, now).await {
                 Ok(rate) => rate,
@@ -1016,11 +1042,9 @@ pub async fn measure(
             )
         }
     };
-    basis.rate_by = match (rate, others) {
-        (None, _) => None,
-        (Some(_), Some(_)) => Some("spend"),
-        (Some(_), None) => Some("slots"),
-    };
+    if basis.rate_by.is_none() && rate.is_some() {
+        basis.rate_by = Some("slots");
+    }
     if need.is_some() && basis.need_from.is_none() {
         basis.need_from = Some("slot_time");
     }
@@ -1113,6 +1137,8 @@ struct BySpend {
     rate: f64,
     others: f64,
     need: Option<f64>,
+    /// Utilization per hour of slot time its finished sessions took ([`paired_per_slot`]).
+    finished: Option<f64>,
 }
 
 /// A run's [`BySpend`] at `now`: its sessions' spend over the last [`SPENT_OVER`] per hour a session held a slot, and
@@ -1155,29 +1181,49 @@ async fn by_spend(
         return Ok(None);
     };
     basis.per_slot = Some(per_slot);
-    let mut need = None;
+    let (mut need, mut finished_per_slot) = (None, None);
     for only_this_run in [true, false] {
         let finished = finished(db, run, only_this_run, now - FITTED_OVER).await?;
         let totals: Vec<f64> = finished
             .iter()
-            .filter_map(|id| fitted.totals.get(id).copied())
+            .filter_map(|(id, _)| fitted.totals.get(id).copied())
             .filter(|total| *total > 0.0)
             .collect();
-        if !totals.is_empty() {
+        if need.is_none() && !totals.is_empty() {
             need = Some(fit.per_dollar * totals.iter().sum::<f64>() / totals.len() as f64);
             basis.need_from = Some(if only_this_run {
                 "run_spend"
             } else {
                 "earlier_spend"
             });
+        }
+        if finished_per_slot.is_none() {
+            finished_per_slot = paired_per_slot(&finished, &fitted.totals);
+        }
+        if need.is_some() && finished_per_slot.is_some() {
             break;
         }
     }
+    basis.finished_per_slot = finished_per_slot;
     Ok(Some(BySpend {
         rate: fit.per_dollar * per_slot,
         others: others(&fit, others_spent),
         need,
+        finished: finished_per_slot.map(|dollars| fit.per_dollar * dollars),
     }))
+}
+
+/// Dollars an hour of slot time the `finished` sessions spent in all, of those with both their spend in `totals` and
+/// slot time counted, so both come from the same sessions. `None` without any such session.
+fn paired_per_slot(finished: &[(Uuid, f64)], totals: &HashMap<Uuid, f64>) -> Option<f64> {
+    let (dollars, seconds) = finished
+        .iter()
+        .filter_map(|(id, seconds)| Some((*totals.get(id)?, *seconds)))
+        .filter(|(dollars, seconds)| *dollars > 0.0 && *seconds > 0.0)
+        .fold((0.0, 0.0), |(d, s), (dollars, seconds)| {
+            (d + dollars, s + seconds)
+        });
+    (seconds > 0.0).then(|| dollars / (seconds / 3600.0))
 }
 
 /// What the run's own sessions (`own`) spent over the last [`SPENT_OVER`] before `now`, and the account's other
@@ -1212,15 +1258,17 @@ fn others(fit: &Fit, dollars: f64) -> f64 {
 }
 
 /// The sessions autopilot started or woke since `since` that have finished, their work landed: the run's own, or the
-/// owner's runs' with `only_this_run` false.
+/// owner's runs' with `only_this_run` false, each with the seconds it held a slot in all, over every run it was in.
 async fn finished(
     db: &PgPool,
     run: &Run,
     only_this_run: bool,
     since: DateTime<Utc>,
-) -> sqlx::Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "select distinct r.session_id from autopilot_run_sessions r \
+) -> sqlx::Result<Vec<(Uuid, f64)>> {
+    sqlx::query_as(
+        "select distinct r.session_id, \
+           (select sum(t.slot_seconds) from autopilot_run_sessions t where t.session_id = r.session_id)::float8 \
+         from autopilot_run_sessions r \
          join sessions s on s.id = r.session_id join autopilot_runs a on a.id = r.run_id \
          where s.settled_at is not null and a.owner = $1 and r.added_at > $4 \
            and (not $3 or r.run_id = $2)",
@@ -1705,6 +1753,59 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_rate_over_a_sessions_first_minutes_leans_on_the_finished_sessions() {
+        // A pass of 2026-12-06: the run's session had spent $2.39 over 0.17 slot-hours, reading itself in, which by
+        // the fit is 0.155 an hour; its finished sessions took 0.016 each over 0.31 hours, 0.052 an hour. By the live
+        // rate alone the window had room for none.
+        let now: DateTime<Utc> = "2026-12-06T14:29:28Z".parse().unwrap();
+        let live = 0.0108 * 2.39 / 0.17;
+        let (rate, by) = leaned(live, 0.17, Some(0.016 / 0.31));
+        assert_eq!(by, "blend");
+        assert!((0.05..0.10).contains(&rate), "{rate}");
+        let measure = |rate| Measure {
+            now,
+            used: 0.20,
+            resets_at: Some("2026-12-06T18:10:00Z".parse().unwrap()),
+            limited: false,
+            rate: Some(rate),
+            others: Some(0.144),
+            need: Some(0.016),
+            basis: Basis::default(),
+        };
+        let at = now - Duration::minutes(15);
+        assert!(decide(&measure(rate), 2, 1, Some(at), now + WINDOW).target >= Some(1));
+        assert_eq!(
+            decide(&measure(live), 2, 1, Some(at), now + WINDOW).target,
+            Some(0)
+        );
+        // With the whole of the last 30 minutes measured, or nothing finished to lean on, the live rate is the rate.
+        assert_eq!(leaned(live, 0.5, Some(0.05)), (live, "spend"));
+        assert_eq!(leaned(live, 0.17, None), (live, "spend"));
+    }
+
+    #[test]
+    fn the_finished_sessions_rate_is_over_those_with_both_spend_and_slot_time() {
+        let (both, no_slot_time, no_spend, other) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        let finished = [
+            (both, 1800.0),
+            (no_slot_time, 0.0),
+            (no_spend, 36000.0),
+            (other, 3600.0),
+        ];
+        let totals = HashMap::from([(both, 1.5), (no_slot_time, 4.0), (other, 1.5)]);
+        // $3 over an hour and a half: neither the $4 with no slot time nor the 10 hours with no spend counts.
+        let per_slot = paired_per_slot(&finished, &totals).unwrap();
+        assert!((per_slot - 2.0).abs() < 1e-9, "{per_slot}");
+        assert_eq!(paired_per_slot(&finished[1..3], &totals), None);
+        assert_eq!(paired_per_slot(&[], &totals), None);
+    }
+
     fn a_run() -> Run {
         Run {
             id: Uuid::now_v7(),
@@ -1741,6 +1842,7 @@ pub(crate) mod tests {
                 others_spent: Some(0.5),
                 slot_hours: Some(1.0),
                 per_slot: Some(2.0),
+                finished_per_slot: Some(1.5),
                 held_hours: Some(0.5),
                 rate_by: Some("spend"),
                 need_from: Some("run_spend"),
@@ -1811,6 +1913,7 @@ pub(crate) mod tests {
         assert_eq!(at_("sloppod.pace.fit.dollars"), Value::F64(23.0));
         assert_eq!(at_("sloppod.pace.fit.at"), Value::from(at(-5).to_rfc3339()));
         assert_eq!(at_("sloppod.pace.per_slot"), Value::F64(2.0));
+        assert_eq!(at_("sloppod.pace.finished_per_slot"), Value::F64(1.5));
         assert_eq!(at_("sloppod.pace.others_spent"), Value::F64(0.5));
         // The decision it acted on: 60% left over 2 hours less 3% an hour for the others is 27% an hour, 3 sessions.
         assert_eq!(at_("sloppod.pace.taken"), Value::I64(1));
