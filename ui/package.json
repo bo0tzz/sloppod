@@ -20,7 +20,7 @@
     "test:real": "vite build && playwright test -c playwright.real.config.ts"
   },
   "dependencies": {
-    "@immich/ui": "^0.91.0",
+    "@immich/ui": "^0.95.1",
     "@mdi/js": "^7.4.47",
     "bits-ui": "^2.20.2",
     "diff": "^9.0.0",
