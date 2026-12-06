@@ -1,5 +1,5 @@
 // The runtime's work graphs (ADR 30, `docs/api.md` "Work"), in memory: graphs, items, edges, links and their history,
-// with the rules of `work/rules.rs` (what settles an item, which moves by hand are refused, what's ready) and undo.
+// with the rules of `crates/work/src/rules.rs` (what settles an item, which moves by hand are refused, what's ready) and undo.
 import { randomUUID } from 'node:crypto';
 
 const now = () => new Date().toISOString();
