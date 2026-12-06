@@ -178,10 +178,41 @@
     if (run.stop_reason === 'dropped') return `stopped as ${itemTitle(run.target)} was dropped, its sessions wrapped up and parked`;
     if (run.stop_reason === 'ended') return 'ended at its time';
     if (run.stop_reason === 'spent') return 'ended early, its last window too short for another session';
+    if (run.stop_reason === 'stuck') return 'ended after 12 hours with nothing it could start and nothing of its own to move it';
     if (run.released) return 'stopped, its sessions let go';
     return run.stop_requested_at ? 'stopped, its sessions wrapped up and parked' : 'stopped, its sessions parked';
   }
 </script>
+
+{#snippet waiting(run: AutopilotRun)}
+  {@const onYou = (run.waiting_on ?? []).filter((w) => w.on === 'owner')}
+  {@const onSessions = (run.waiting_on ?? []).filter((w) => w.on === 'session')}
+  <div class="flex flex-col gap-1" data-testid="autopilot-waiting">
+    {#if !run.stopped_at && !run.pace}
+      <Text size="small" color="muted">Starting nothing now: nothing it may start is ready.</Text>
+    {/if}
+    {#if onYou.length > 0}
+      <Text size="small" data-testid="autopilot-waiting-on-you">
+        {run.stopped_at ? 'It was waiting' : 'Waiting'} on you to mark unattended or finish:
+        {#each onYou as w, i (w.item_id)}{i > 0 ? ', ' : ''}<a class="underline" href="/work/{graphId}?item={encodeURIComponent(w.item_id)}">{w.title}</a>{/each}.
+      </Text>
+    {/if}
+    {#if onSessions.length > 0}
+      <Text size="small" color="muted" data-testid="autopilot-waiting-on-sessions">
+        Waiting on the sessions on:
+        {#each onSessions as w, i (w.item_id)}{i > 0 ? ', ' : ''}<a
+            class="underline"
+            href={w.session_id ? `/sessions/${w.session_id}` : `/work/${graphId}?item=${encodeURIComponent(w.item_id)}`}>{w.title}</a
+          >{/each}.
+      </Text>
+    {/if}
+    {#if run.ends_stuck_at && !run.stopped_at}
+      <Text size="small" color="muted" data-testid="autopilot-stuck">
+        Nothing of its own can move it: it ends at {clockTime(run.ends_stuck_at)} unless that changes, freeing the account and the graph.
+      </Text>
+    {/if}
+  </div>
+{/snippet}
 
 {#snippet sessions(run: AutopilotRun)}
   {#if run.sessions.length === 0}
@@ -241,6 +272,9 @@
         {/if}
         {#if run.pace}
           <Text size="small" color="muted" data-testid="autopilot-pace">{paceLine(run.pace)}</Text>
+        {/if}
+        {#if run.waiting_on}
+          {@render waiting(run)}
         {/if}
         {@render sessions(run)}
         <div class="flex flex-wrap gap-2">
@@ -353,6 +387,9 @@
             <Text size="small">
               {clockTime(past.started_at)} to {clockTime(past.stopped_at ?? past.ends_at)} on {accountName(past.account)}: {ended(past)}.
             </Text>
+            {#if past.stop_reason === 'stuck' && past.waiting_on}
+              {@render waiting(past)}
+            {/if}
             {@render sessions(past)}
           </div>
         {/each}

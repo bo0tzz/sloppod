@@ -409,7 +409,7 @@ pub struct Pace {
     /// Why it starts nothing now, when it doesn't.
     pub waiting: Option<String>,
     /// The same as a short code, for the record: `slots_full`, `limited`, `add_every`, `unmeasured_most`, `room`,
-    /// `last_window` or `unmeasurable`.
+    /// `last_window`, `unmeasurable` or, with room to start one, `nothing_ready`.
     #[serde(skip)]
     pub waiting_for: Option<&'static str>,
     /// Whether the run is done: in its last window, with no session holding a slot and too little left of the window
@@ -542,8 +542,10 @@ pub struct Pass {
     /// The sessions it started, with their items, and those it woke.
     pub started: Vec<(Uuid, Uuid)>,
     pub woken: Vec<Uuid>,
-    /// Whether it ended the run early, as its last window had nothing to start.
+    /// Whether it ended the run early: its last window had nothing to start, or an aimed run was stuck too long.
     pub ended: bool,
+    /// With a slot free and room to start, nothing it may start was ready: what it waits on ([`super::waiting_on`]).
+    pub nothing_ready: Option<Vec<super::Waiting>>,
     pub error: Option<String>,
 }
 
@@ -567,11 +569,15 @@ impl Pass {
         });
     }
 
-    /// Why it started nothing more: `failed` for a pass that failed, else the code of the last decision's reason, or
-    /// `unpaced` for a run on an endpoint and `draining` for one that has stopped starting sessions.
+    /// Why it started nothing more: `failed` for a pass that failed, `nothing_ready` for one that found nothing it may
+    /// start, else the code of the last decision's reason, or `unpaced` for a run on an endpoint and `draining` for one
+    /// that has stopped starting sessions.
     fn waiting_for(&self) -> &'static str {
         if self.error.is_some() {
             return "failed";
+        }
+        if self.nothing_ready.is_some() {
+            return "nothing_ready";
         }
         match self.decisions.last() {
             Some(decision) => decision.pace.waiting_for.unwrap_or("none"),
@@ -641,7 +647,18 @@ fn event(run: &Run, pass: &Pass) -> crate::events::Event {
             list(pass.woken.iter().map(Uuid::to_string).collect()),
         )
         .detail("sloppod.pace.ended", pass.ended)
-        .maybe("sloppod.pace.error", pass.error.clone());
+        .maybe("sloppod.pace.error", pass.error.clone())
+        .maybe(
+            "sloppod.pace.waiting_on",
+            pass.nothing_ready.as_ref().map(|waiting| {
+                list(
+                    waiting
+                        .iter()
+                        .map(|w| format!("{}:{}", w.item_id, w.on))
+                        .collect(),
+                )
+            }),
+        );
     if let Some(m) = &pass.measure {
         event = event
             .detail("sloppod.pace.measured_at", rfc3339(m.now))
@@ -1611,6 +1628,8 @@ pub(crate) mod tests {
             stop_requested_at: None,
             target: None,
             groomer: None,
+            waiting_on: None,
+            stuck_since: None,
         }
     }
 
@@ -1744,6 +1763,33 @@ pub(crate) mod tests {
         pass.decisions.truncate(1);
         pass.started.clear();
         assert_eq!(pass.waiting_for(), "none");
+        // One with room that found nothing it may start says so, with what it waits on.
+        let item = Uuid::now_v7();
+        pass.nothing_ready = Some(vec![super::super::Waiting {
+            item_id: item,
+            title: "unmarked".into(),
+            on: "owner".into(),
+            session_id: None,
+        }]);
+        assert_eq!(pass.waiting_for(), "nothing_ready");
+        let recorded = event(&a_run(), &pass).attributes();
+        assert_eq!(
+            recorded["sloppod.pace.waiting_for"],
+            opentelemetry::Value::from("nothing_ready")
+        );
+        assert_eq!(
+            recorded["sloppod.pace.waiting_on"],
+            opentelemetry::Value::from(format!("{item}:owner"))
+        );
+        assert_eq!(
+            Pass {
+                nothing_ready: Some(Vec::new()),
+                ..Default::default()
+            }
+            .waiting_for(),
+            "nothing_ready",
+            "unpaced too"
+        );
         pass.error = Some("waking session: the pod is gone".into());
         assert_eq!(pass.waiting_for(), "failed");
         assert_eq!(

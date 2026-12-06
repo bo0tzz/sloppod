@@ -7471,6 +7471,49 @@ test('starting a session for an item that waits on others offers a run aimed at 
   await expect(run).toHaveCount(0);
 });
 
+test('an autopilot run with nothing it may start says what it waits on, and one stuck on you ends', async ({ page }) => {
+  const name = await workGraph(page, ['Design', 'Review', 'Ship']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  // Ship waits on Design, which isn't marked, and on Review, which a session is on.
+  await page.request.post(`/api/v1/work/items/${ids.Design}/blocks`, { data: { item: ids.Ship } });
+  await page.request.post(`/api/v1/work/items/${ids.Review}/blocks`, { data: { item: ids.Ship } });
+  await page.request.patch(`/api/v1/work/items/${ids.Ship}`, { data: { unattended: true } });
+  const session = await createSession(page, 'Review the design');
+  await page.request.post(`/api/v1/work/items/${ids.Review}/links`, { data: { kind: 'session', target: session, role: 'completes' } });
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { name: string }) => c.name === 'Personal').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  await page.request.post(`/api/v1/work/graphs/${graph}/autopilot/runs`, { data: { target: ids.Ship } });
+  await page.request.post('/_mock/nothing-ready', { data: { graph } });
+
+  await page.goto(`/work/${graph}?view=autopilot`);
+  const run = page.getByTestId('autopilot').getByTestId('autopilot-run');
+  await expect(run.getByTestId('autopilot-pace')).toContainText('Starting nothing now: nothing it may start is ready.');
+  const onYou = run.getByTestId('autopilot-waiting-on-you');
+  await expect(onYou).toHaveText('Waiting on you to mark unattended or finish: Design.');
+  await expect(onYou.getByRole('link', { name: 'Design' })).toHaveAttribute('href', `/work/${graph}?item=${ids.Design}`);
+  const onSessions = run.getByTestId('autopilot-waiting-on-sessions');
+  await expect(onSessions).toHaveText('Waiting on the sessions on: Review.');
+  await expect(onSessions.getByRole('link', { name: 'Review' })).toHaveAttribute('href', `/sessions/${session}`);
+  await expect(run.getByTestId('autopilot-stuck')).toContainText('Nothing of its own can move it: it ends at');
+
+  // The home page says so in brief.
+  await page.goto('/');
+  const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
+  await expect(overview.getByTestId('autopilot-overview-waiting')).toHaveText('Nothing it may start is ready: 1 item waits on you to mark or finish it.');
+
+  // Stuck long enough, it ends, and says what it was waiting on.
+  await page.request.post('/_mock/nothing-ready', { data: { graph, end: true } });
+  await page.goto(`/work/${graph}?view=autopilot`);
+  await expect(run).toHaveCount(0);
+  const past = page.getByTestId('autopilot').getByTestId('autopilot-past-runs');
+  await expect(past).toContainText('ended after 12 hours with nothing it could start and nothing of its own to move it');
+  await expect(past.getByTestId('autopilot-waiting-on-you')).toHaveText('It was waiting on you to mark unattended or finish: Design.');
+  await expect(past.getByTestId('autopilot-stuck')).toHaveCount(0);
+});
+
 test('the usage meter suggests an autopilot run before the weekly reset, started in one click', async ({ page }) => {
   const name = await workGraph(page, []);
   const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
