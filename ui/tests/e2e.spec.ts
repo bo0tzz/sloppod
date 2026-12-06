@@ -4319,6 +4319,8 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   const first = await createSession(page, 'Pin me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, first);
+  // Read, or it would stay listed with the running ones once parked.
+  await readPosition(page, first);
   const second = await createSession(page, 'Leave me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, second);
