@@ -1320,6 +1320,10 @@ impl Hub {
             state.agent_state = agent_state;
             state.loading = false;
             self.settle_restored(id, &mut state, &[]).await;
+            if let Some(notice) = self.tools_arrived_with(id, agent).await {
+                state.enqueue(notice_queued(&notice));
+                self.save_queue(id, &state).await;
+            }
             // A session waiting for its usage limit keeps its queue until then, and a queue of notes riding along
             // with the next turn waits for one rather than being it (#462).
             let queued = if asks_for_agent(&state.queue) && state.limited_until.is_none() {
@@ -3538,6 +3542,74 @@ impl Hub {
         .await
     }
 
+    /// Restarts a quiet session's agent like [`Hub::restart_agent`] if it's out of date for `servers`, the MCP servers
+    /// its grants serve it now (`AgentConn::restart_due`), and says whether it did. When that brings it servers it
+    /// didn't have, it gets a turn once it's back, to use them: a session asks for a server to use it now.
+    pub async fn restart_agent_for(
+        self: &Arc<Self>,
+        id: Uuid,
+        servers: &[String],
+    ) -> anyhow::Result<bool> {
+        let Some(agent) = self.agent(id).await else {
+            return Ok(false);
+        };
+        if !agent.restart_due(servers) {
+            return Ok(false);
+        }
+        // Kept before the restart, which the new agent's start can follow at once, and stored, so a runtime restart
+        // before that start doesn't lose them.
+        let live = self.live(id);
+        let added: Vec<String> = {
+            let _state = live.state.lock().await;
+            let mut due = self.store.tools_due(id).await?;
+            let added: Vec<String> = agent
+                .new_servers(servers)
+                .into_iter()
+                .filter(|name| !due.contains(name))
+                .collect();
+            if !added.is_empty() {
+                due.extend(added.iter().cloned());
+                self.store.set_tools_due(id, &due).await?;
+            }
+            added
+        };
+        let restarted = self.restart_agent(id).await;
+        if !added.is_empty() && !matches!(restarted, Ok(true)) {
+            let _state = live.state.lock().await;
+            let kept = match self.store.tools_due(id).await {
+                Ok(mut due) => {
+                    due.retain(|name| !added.contains(name));
+                    self.store.set_tools_due(id, &due).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = kept {
+                tracing::warn!(session = %id, error = %e, "taking back the servers due to an agent that wasn't restarted");
+            }
+        }
+        restarted
+    }
+
+    /// The notice for the servers due to the session's agent that it has now, if any; those that didn't answer as it
+    /// started stay due, and those it wasn't started with at all, no longer granted, aren't any more. Under the
+    /// session's state lock.
+    async fn tools_arrived_with(&self, id: Uuid, agent: &AgentConn) -> Option<String> {
+        let due = match self.store.tools_due(id).await {
+            Ok(due) if due.is_empty() => return None,
+            Ok(due) => due,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "reading the servers due to the agent");
+                return None;
+            }
+        };
+        let (arrived, missing) = agent.reaches(&due);
+        if let Err(e) = self.store.set_tools_due(id, &missing).await {
+            // Told now, it would be told again at its next start; not told, it would sit idle.
+            tracing::warn!(session = %id, error = %e, "storing the servers still due to the agent");
+        }
+        tools_arrived(&arrived)
+    }
+
     /// Runs `f` with the session's agent once it has stopped getting work, if the session is quiet; see
     /// [`Hub::replace_pod`]. `settled`: only once the agent's commands are known, none are running, and the last turn
     /// ended long enough ago for that to count ([`Hub::restart_agent`]).
@@ -3887,6 +3959,20 @@ fn eliciting_server(tools: &HashMap<String, Option<String>>, params: &Value) -> 
     servers.next().is_none().then(|| only.clone())
 }
 
+/// What an agent restarted for its MCP servers is told when that brought it `new` ones; nothing for a restart that only
+/// took some away.
+fn tools_arrived(new: &[String]) -> Option<String> {
+    let names = match new {
+        [] => return None,
+        [one] => format!("the {one} MCP server is"),
+        [rest @ .., last] => format!("the {} and {last} MCP servers are", rest.join(", ")),
+    };
+    Some(format!(
+        "sloppod: your new tools are here: {names} now available to you, from the grants you were given. Carry on \
+         with what you needed them for."
+    ))
+}
+
 /// How long after a turn ends a report on the agent's commands is sure to cover it.
 fn settle_after() -> chrono::TimeDelta {
     chrono::TimeDelta::from_std(COMMANDS_EVERY).unwrap_or_default() + chrono::TimeDelta::seconds(2)
@@ -3895,6 +3981,22 @@ fn settle_after() -> chrono::TimeDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_new_tools_notice_names_the_servers_that_arrived() {
+        let names = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
+        assert_eq!(tools_arrived(&[]), None);
+        assert!(
+            tools_arrived(&names(&["victorialogs"]))
+                .unwrap()
+                .contains("the victorialogs MCP server is now")
+        );
+        assert!(
+            tools_arrived(&names(&["a", "b", "c"]))
+                .unwrap()
+                .contains("the a, b and c MCP servers are now")
+        );
+    }
 
     #[test]
     fn a_tool_call_names_its_mcp_server_where_it_can() {

@@ -107,6 +107,8 @@ pub struct AgentConn {
     restarts: std::sync::atomic::AtomicBool,
     /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
     servers: Mutex<Option<Vec<String>>>,
+    /// Those of them that didn't answer when it started, so it runs without them.
+    missing: Mutex<Vec<String>>,
     /// Endpoints the agent was started without, as they didn't answer, answer now.
     late: std::sync::atomic::AtomicBool,
     /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
@@ -124,6 +126,7 @@ impl AgentConn {
             closed: std::sync::atomic::AtomicBool::new(false),
             restarts: std::sync::atomic::AtomicBool::new(false),
             servers: Mutex::default(),
+            missing: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
         }
@@ -181,7 +184,7 @@ impl AgentConn {
 
     /// Tells the supervisor the agent's session is up, so it can report the agent if the link drops.
     pub fn ready(&self, ready: AgentReady) {
-        self.started_with(ready.mcp_servers.clone());
+        self.started_as(&ready);
         let _ = self.tx.send(ToSupervisor::AgentReady(ready));
     }
 
@@ -192,6 +195,38 @@ impl AgentConn {
     /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
     pub(crate) fn started_with(&self, servers: Option<Vec<String>>) {
         *self.servers.lock().expect("servers lock") = servers;
+    }
+
+    /// Notes what the agent's session was started with, as its supervisor keeps it.
+    pub(crate) fn started_as(&self, ready: &AgentReady) {
+        self.started_with(ready.mcp_servers.clone());
+        self.started_without(ready.missing.clone());
+    }
+
+    /// The endpoints the agent was started without.
+    pub(crate) fn missing(&self) -> Vec<String> {
+        self.missing.lock().expect("missing lock").clone()
+    }
+
+    /// Notes the endpoints the agent was started without, as they didn't answer in time.
+    pub(crate) fn started_without(&self, missing: Vec<String>) {
+        *self.missing.lock().expect("missing lock") = missing;
+    }
+
+    /// Of `servers`, those the agent has (its session was started with them, and they answered then) and those it was
+    /// started with that didn't answer. The rest it wasn't started with at all.
+    pub fn reaches(&self, servers: &[String]) -> (Vec<String>, Vec<String>) {
+        let started = self.servers.lock().expect("servers lock");
+        let missing = self.missing.lock().expect("missing lock");
+        servers
+            .iter()
+            .filter(|name| {
+                started
+                    .as_deref()
+                    .is_some_and(|started| started.contains(name))
+            })
+            .cloned()
+            .partition(|name| !missing.contains(name))
     }
 
     pub(crate) fn endpoints_up(&self) {
@@ -217,6 +252,20 @@ impl AgentConn {
     /// Asks the supervisor for the state of the session's checkouts now (ADR 25).
     pub(crate) fn report_checkouts(&self) {
         let _ = self.tx.send(ToSupervisor::ReportCheckouts);
+    }
+
+    /// Which of `servers` the agent's session wasn't started with, so a restart brings them; none while its servers
+    /// aren't known (an older supervisor's agent).
+    pub fn new_servers(&self, servers: &[String]) -> Vec<String> {
+        let started = self.servers.lock().expect("servers lock");
+        let Some(started) = started.as_deref() else {
+            return Vec::new();
+        };
+        servers
+            .iter()
+            .filter(|name| !started.contains(name))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn allow_git_identities(&self) {
@@ -802,7 +851,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
             });
-            agent.started_with(running.ready.mcp_servers.clone());
+            agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             // The grants may have changed while the link was down.
             if agent.takes_git_identities() {
@@ -898,7 +947,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     }
                 }
             }
-            FromSupervisor::AgentStarted => {
+            FromSupervisor::AgentStarted { missing } => {
+                agent.started_without(missing);
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
@@ -1308,6 +1358,7 @@ async fn start_agent_session(
         agent_session_id: agent_session_id.clone(),
         capabilities: init,
         mcp_servers: Some(servers),
+        missing: agent.missing(),
     });
     state
         .hub
@@ -1444,6 +1495,29 @@ mod restart_tests {
 
         agent.endpoints_up();
         assert!(agent.restart_due(&[]));
+    }
+
+    #[test]
+    fn a_restart_brings_the_servers_the_agent_started_without() {
+        let agent = AgentConn::new(mpsc::unbounded_channel().0);
+        assert!(agent.new_servers(&servers(&["docs"])).is_empty());
+        agent.started_with(Some(servers(&["docs", "victorialogs"])));
+        assert_eq!(
+            agent.new_servers(&servers(&["docs", "grafana"])),
+            servers(&["grafana"])
+        );
+        assert!(agent.new_servers(&servers(&["docs"])).is_empty());
+    }
+
+    #[test]
+    fn an_agent_reaches_the_servers_it_started_with_that_answered() {
+        let agent = AgentConn::new(mpsc::unbounded_channel().0);
+        agent.started_with(Some(servers(&["docs", "victorialogs"])));
+        agent.started_without(servers(&["victorialogs", "memory"]));
+        assert_eq!(
+            agent.reaches(&servers(&["docs", "victorialogs", "grafana"])),
+            (servers(&["docs"]), servers(&["victorialogs"]))
+        );
     }
 
     #[test]
