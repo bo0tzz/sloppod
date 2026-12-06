@@ -3,7 +3,9 @@ name: Publish
 # A `v<version>` tag publishes the release. main publishes `<last release, next patch>-main.<run>` charts on `:<sha>`
 # images, which sort after the last release and before the next one, whatever its number. main publishes only once CI
 # has passed on that commit: two pull requests that each pass alone can still break main together. Every CI run that
-# completes starts this (from main's copy of the file); the jobs go ahead only for a push to main that passed. Tags
+# completes starts this (from main's copy of the file); the jobs go ahead only for a push to main that passed and is
+# still main's tip. A run that finishes after a newer commit landed (out of order, or re-run) publishes nothing, so an
+# older commit never gets a newer chart version or `:main`; the newer commit publishes once its own CI passes. Tags
 # publish on push: release commits are already on main, and CI doesn't run on tags.
 on:
   push:
@@ -22,12 +24,14 @@ env:
   SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 # Per ref, so a build of main never replaces a pending release. On main a newer build cancels the one in progress,
-# so builds don't queue up behind each other; releases always finish. Runs that won't publish (CI on a pull request,
-# or CI that didn't pass) get a group of their own, so they never cancel a build.
+# so builds don't queue up behind each other; releases always finish. A newer build always starts later, so it also
+# gets the higher run number. Runs that won't publish (CI on a pull request, CI that didn't pass, or a commit that's
+# no longer main's tip) get a group of their own, so they never cancel a build.
 concurrency:
   group: >-
     publish-${{ github.event_name == 'workflow_run'
-    && (github.event.workflow_run.event != 'push' || github.event.workflow_run.conclusion != 'success')
+    && (github.event.workflow_run.event != 'push' || github.event.workflow_run.conclusion != 'success'
+    || github.event.workflow_run.head_sha != github.sha)
     && format('skip-{0}', github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
@@ -36,7 +40,8 @@ jobs:
   images:
     if: >-
       github.event_name == 'push'
-      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_sha == github.sha)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
