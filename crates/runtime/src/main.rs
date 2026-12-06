@@ -494,8 +494,18 @@ async fn main() -> anyhow::Result<()> {
                 every.tick().await;
                 inference::park_idle(&state).await;
                 subsessions::park_finished(&state).await;
-                lifecycle::park_settled(&state).await;
                 lifecycle::park_idle(&state).await;
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            // Often enough that a session that declared itself done parks soon after its minute of grace.
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                every.tick().await;
+                lifecycle::park_settled(&state).await;
             }
         });
     }
