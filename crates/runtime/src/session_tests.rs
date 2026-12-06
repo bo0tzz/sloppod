@@ -72,6 +72,7 @@ impl Harness {
                         agent_session_id: "agent-session".into(),
                         capabilities: json!({}),
                         mcp_servers: None,
+                        missing: Vec::new(),
                     },
                     open,
                     waiting,
@@ -1451,6 +1452,66 @@ async fn a_granted_server_that_was_down_as_the_agent_started_gets_its_turn_once_
     names_the_new_server(&h.next().await);
 }
 
+impl Harness {
+    /// The supervisor linked again, to `hub`, with its agent still running: started with `servers`, of which
+    /// `missing` didn't answer.
+    async fn reattach(&mut self, hub: Arc<Hub>, servers: &[&str], missing: &[&str]) {
+        let (tx, to_agent) = mpsc::unbounded_channel();
+        let agent = AgentConn::new(tx);
+        agent.allow_restart();
+        let ready = AgentReady {
+            agent_session_id: "agent-session".into(),
+            capabilities: json!({}),
+            mcp_servers: Some(names(servers)),
+            missing: names(missing),
+        };
+        agent.started_as(&ready);
+        self.hub = hub;
+        self.agent = Arc::new(agent);
+        self.to_agent = to_agent;
+        self.hub.attach_agent(self.id, self.agent.clone()).await;
+        let running = RunningAgent {
+            ready,
+            open: Vec::new(),
+            waiting: Vec::new(),
+        };
+        self.hub.adopt_agent(self.id, &self.agent, running).await;
+        self.hub.set_commands(self.id, &self.agent, 0, Vec::new()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_granted_server_still_down_stays_due_across_a_new_link_and_a_runtime_restart() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    h.agent.started_with(Some(names(&["docs"])));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let servers = names(&["docs", "victorialogs"]);
+    assert!(h.hub.restart_agent_for(h.id, &servers).await.unwrap());
+    h.start_again(&["docs", "victorialogs"], &["victorialogs"])
+        .await;
+
+    // The supervisor links again, still without it.
+    let hub = h.hub.clone();
+    h.reattach(hub, &["docs", "victorialogs"], &["victorialogs"])
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+
+    // So does a restarted runtime's.
+    let hub = Arc::new(Hub::new(h.store.clone()));
+    hub.set_now(START.parse().unwrap());
+    h.reattach(hub, &["docs", "victorialogs"], &["victorialogs"])
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+
+    h.agent.endpoints_up();
+    assert!(h.hub.restart_agent_for(h.id, &servers).await.unwrap());
+    h.start_again(&["docs", "victorialogs"], &[]).await;
+    names_the_new_server(&h.next().await);
+}
+
 #[tokio::test]
 async fn an_agent_restarted_only_for_a_revoked_server_gets_no_turn() {
     let mut h = Harness::ready().await;
@@ -2251,6 +2312,7 @@ async fn an_adopted_idle_agent_runs_the_first_message_it_never_got() {
                     agent_session_id: "agent-session".into(),
                     capabilities: json!({}),
                     mcp_servers: None,
+                    missing: Vec::new(),
                 },
                 open: Vec::new(),
                 waiting: Vec::new(),
@@ -2840,6 +2902,7 @@ fn running(open: Vec<Value>) -> RunningAgent {
             agent_session_id: "agent-session".into(),
             capabilities: json!({}),
             mcp_servers: None,
+            missing: Vec::new(),
         },
         open,
         waiting: Vec::new(),

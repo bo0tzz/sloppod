@@ -88,6 +88,10 @@ pub trait SessionStore: Send + Sync {
     async fn end_limit(&self, id: Uuid, at: DateTime<Utc>) -> sqlx::Result<Option<SessionRow>>;
     /// The sessions waiting for their usage limit, for after a restart.
     async fn limited_sessions(&self) -> sqlx::Result<Vec<(Uuid, DateTime<Utc>)>>;
+    /// The MCP servers the session's agent was restarted for and hasn't had yet.
+    async fn tools_due(&self, id: Uuid) -> sqlx::Result<Vec<String>>;
+
+    async fn set_tools_due(&self, id: Uuid, due: &[String]) -> sqlx::Result<()>;
     /// The timezone of a session's owner, for the times its agent is told.
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz>;
 }
@@ -222,6 +226,14 @@ impl SessionStore for PgStore {
     async fn limited_sessions(&self) -> sqlx::Result<Vec<(Uuid, DateTime<Utc>)>> {
         db::limited_sessions(&self.0).await
     }
+
+    async fn tools_due(&self, id: Uuid) -> sqlx::Result<Vec<String>> {
+        db::tools_due(&self.0, id).await
+    }
+
+    async fn set_tools_due(&self, id: Uuid, due: &[String]) -> sqlx::Result<()> {
+        db::set_tools_due(&self.0, id, due).await
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +252,8 @@ pub mod memory {
         events: Mutex<Vec<(Uuid, i64, Value)>>,
         /// Sessions' kept queues.
         pub queues: Mutex<HashMap<Uuid, Vec<Value>>>,
+        /// The MCP servers sessions' agents were restarted for and haven't had yet.
+        pub tools_due: Mutex<HashMap<Uuid, Vec<String>>>,
         /// Messages taken back out of sessions' queues.
         removed: Mutex<HashSet<(Uuid, Uuid)>>,
         /// Questions from `ask_user`, until they're answered.
@@ -538,6 +552,21 @@ pub mod memory {
                 .values()
                 .filter_map(|row| row.limited_until.map(|until| (row.id, until)))
                 .collect())
+        }
+
+        async fn tools_due(&self, id: Uuid) -> sqlx::Result<Vec<String>> {
+            Ok(self
+                .tools_due
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn set_tools_due(&self, id: Uuid, due: &[String]) -> sqlx::Result<()> {
+            self.tools_due.lock().unwrap().insert(id, due.to_vec());
+            Ok(())
         }
     }
 }

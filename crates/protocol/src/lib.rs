@@ -899,6 +899,9 @@ pub mod link {
         /// The MCP servers of the session's grants that the agent's session was started with, by name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mcp_servers: Option<Vec<String>>,
+        /// Those of them that didn't answer as it started (`AgentStarted::missing`), so it runs without them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub missing: Vec<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]

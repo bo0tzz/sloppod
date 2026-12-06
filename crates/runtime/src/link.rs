@@ -184,7 +184,7 @@ impl AgentConn {
 
     /// Tells the supervisor the agent's session is up, so it can report the agent if the link drops.
     pub fn ready(&self, ready: AgentReady) {
-        self.started_with(ready.mcp_servers.clone());
+        self.started_as(&ready);
         let _ = self.tx.send(ToSupervisor::AgentReady(ready));
     }
 
@@ -195,6 +195,17 @@ impl AgentConn {
     /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
     pub(crate) fn started_with(&self, servers: Option<Vec<String>>) {
         *self.servers.lock().expect("servers lock") = servers;
+    }
+
+    /// Notes what the agent's session was started with, as its supervisor keeps it.
+    pub(crate) fn started_as(&self, ready: &AgentReady) {
+        self.started_with(ready.mcp_servers.clone());
+        self.started_without(ready.missing.clone());
+    }
+
+    /// The endpoints the agent was started without.
+    pub(crate) fn missing(&self) -> Vec<String> {
+        self.missing.lock().expect("missing lock").clone()
     }
 
     /// Notes the endpoints the agent was started without, as they didn't answer in time.
@@ -840,7 +851,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
             });
-            agent.started_with(running.ready.mcp_servers.clone());
+            agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             // The grants may have changed while the link was down.
             if agent.takes_git_identities() {
@@ -1347,6 +1358,7 @@ async fn start_agent_session(
         agent_session_id: agent_session_id.clone(),
         capabilities: init,
         mcp_servers: Some(servers),
+        missing: agent.missing(),
     });
     state
         .hub

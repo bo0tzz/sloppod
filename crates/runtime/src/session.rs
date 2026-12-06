@@ -275,9 +275,6 @@ struct LiveState {
     in_flight: Vec<Held>,
     /// For an agent a runtime restart cut off, if it has to be launched again rather than attached to.
     restart_notice: Option<String>,
-    /// MCP servers the agent was restarted for and hasn't had yet: once a start brings them, it's told, and given a
-    /// turn to use them. One that didn't answer when the agent started stays due until a start that has it.
-    tools_due: Vec<String>,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -1323,10 +1320,7 @@ impl Hub {
             state.agent_state = agent_state;
             state.loading = false;
             self.settle_restored(id, &mut state, &[]).await;
-            // Those it wasn't started with at all are no longer granted.
-            let (arrived, missing) = agent.reaches(&std::mem::take(&mut state.tools_due));
-            state.tools_due = missing;
-            if let Some(notice) = tools_arrived(&arrived) {
+            if let Some(notice) = self.tools_arrived_with(id, agent).await {
                 state.enqueue(notice_queued(&notice));
                 self.save_queue(id, &state).await;
             }
@@ -3562,24 +3556,58 @@ impl Hub {
         if !agent.restart_due(servers) {
             return Ok(false);
         }
-        // Due before the restart, which the new agent's start can follow at once.
+        // Kept before the restart, which the new agent's start can follow at once, and stored, so a runtime restart
+        // before that start doesn't lose them.
         let live = self.live(id);
         let added: Vec<String> = {
-            let mut state = live.state.lock().await;
+            let _state = live.state.lock().await;
+            let mut due = self.store.tools_due(id).await?;
             let added: Vec<String> = agent
                 .new_servers(servers)
                 .into_iter()
-                .filter(|name| !state.tools_due.contains(name))
+                .filter(|name| !due.contains(name))
                 .collect();
-            state.tools_due.extend(added.iter().cloned());
+            if !added.is_empty() {
+                due.extend(added.iter().cloned());
+                self.store.set_tools_due(id, &due).await?;
+            }
             added
         };
         let restarted = self.restart_agent(id).await;
-        if !matches!(restarted, Ok(true)) {
-            let mut state = live.state.lock().await;
-            state.tools_due.retain(|name| !added.contains(name));
+        if !added.is_empty() && !matches!(restarted, Ok(true)) {
+            let _state = live.state.lock().await;
+            let kept = match self.store.tools_due(id).await {
+                Ok(mut due) => {
+                    due.retain(|name| !added.contains(name));
+                    self.store.set_tools_due(id, &due).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = kept {
+                tracing::warn!(session = %id, error = %e, "taking back the servers due to an agent that wasn't restarted");
+            }
         }
         restarted
+    }
+
+    /// The notice for the servers due to the session's agent that it has now, if any; those that didn't answer as it
+    /// started stay due, and those it wasn't started with at all, no longer granted, aren't any more. Under the
+    /// session's state lock.
+    async fn tools_arrived_with(&self, id: Uuid, agent: &AgentConn) -> Option<String> {
+        let due = match self.store.tools_due(id).await {
+            Ok(due) if due.is_empty() => return None,
+            Ok(due) => due,
+            Err(e) => {
+                tracing::warn!(session = %id, error = %e, "reading the servers due to the agent");
+                return None;
+            }
+        };
+        let (arrived, missing) = agent.reaches(&due);
+        if let Err(e) = self.store.set_tools_due(id, &missing).await {
+            // Told now, it would be told again at its next start; not told, it would sit idle.
+            tracing::warn!(session = %id, error = %e, "storing the servers still due to the agent");
+        }
+        tools_arrived(&arrived)
     }
 
     /// Runs `f` with the session's agent once it has stopped getting work, if the session is quiet; see
