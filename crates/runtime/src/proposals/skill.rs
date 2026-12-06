@@ -245,21 +245,26 @@ impl ProposalKind for ProposeSkill {
     async fn execute(
         &self,
         session: &SessionContext,
-        _proposal: Uuid,
+        proposal: Uuid,
         payload: &Value,
     ) -> Result<Value> {
         let owner = &session.owner;
+        let saved = |id: Uuid| {
+            json!({
+                "id": id,
+                "message": format!(
+                    "The user has the skill {} now; sessions get it at their agent's next start.",
+                    payload["name"].as_str().unwrap_or_default()
+                ),
+            })
+        };
+        // Carried out again after a restart, it finds its receipt and leaves the skill as the owner has it since.
+        if let Some(id) = skills::saved_by(&self.db, proposal).await.map_err(err)? {
+            return Ok(saved(id));
+        }
         let (skill, git) = self.skill(owner, payload).await?;
         let replaces: Option<Uuid> = payload["replaces"].as_str().and_then(|id| id.parse().ok());
         let current = self.named(owner, &skill.name).await?;
-        // Carried out again after a restart, it finds itself saved.
-        if let Some(current) = &current
-            && same(current, &skill, git.as_ref())
-        {
-            return Ok(
-                json!({"id": current.id, "message": format!("The user has the skill {} now.", skill.name)}),
-            );
-        }
         let id = match (replaces, &current) {
             (Some(id), Some(current)) if current.id == id => Some(id),
             (Some(_), _) => {
@@ -277,16 +282,10 @@ impl ProposalKind for ProposeSkill {
             }
             (None, None) => None,
         };
-        let id = skills::save(&self.db, owner, id, &skill, git.as_ref())
+        let (id, _) = skills::save_for(&self.db, owner, id, &skill, git.as_ref(), Some(proposal))
             .await
             .map_err(refused)?;
-        Ok(json!({
-            "id": id,
-            "message": format!(
-                "The user has the skill {} now; sessions get it at their agent's next start.",
-                skill.name
-            ),
-        }))
+        Ok(saved(id))
     }
 }
 
@@ -338,9 +337,10 @@ mod tests {
         assert_eq!(detail["changes"].as_array().unwrap().len(), 2);
         assert!(detail["existing"].is_null());
 
-        let done = kind.execute(&session, Uuid::nil(), &payload).await.unwrap();
+        let first = Uuid::now_v7();
+        let done = kind.execute(&session, first, &payload).await.unwrap();
         // Carried out again, as after a restart, it finds itself saved.
-        let again = kind.execute(&session, Uuid::nil(), &payload).await.unwrap();
+        let again = kind.execute(&session, first, &payload).await.unwrap();
         assert_eq!(done["id"], again["id"]);
         let stored = skills::stored(&db, "dev", None).await.unwrap();
         assert_eq!(stored.len(), 1);
@@ -363,9 +363,33 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0]["path"], "scripts/run.sh");
         assert_eq!(detail["existing"]["id"], done["id"]);
-        kind.execute(&session, Uuid::nil(), &update).await.unwrap();
+        kind.execute(&session, Uuid::now_v7(), &update)
+            .await
+            .unwrap();
         let stored = skills::stored(&db, "dev", None).await.unwrap();
         assert_eq!(stored[0].skill.files[1].content, b"echo 2\n");
+        // Carried out again later, as after a restart before its outcome was recorded, it leaves the skill as the
+        // owner has it since: a later version, or none.
+        let older = Uuid::now_v7();
+        let payload = kind
+            .prepare(&session, written("Cuts a release.", "echo 3\n"))
+            .await
+            .unwrap();
+        kind.execute(&session, older, &payload).await.unwrap();
+        let later = inline(
+            serde_json::from_value(written("Cuts a release.", "echo 4\n")["files"].clone())
+                .unwrap(),
+        )
+        .unwrap();
+        let id = skills::save(&db, "dev", Some(stored[0].id), &later, None)
+            .await
+            .unwrap();
+        kind.execute(&session, older, &payload).await.unwrap();
+        let stored = skills::stored(&db, "dev", None).await.unwrap();
+        assert_eq!(stored[0].skill.files[1].content, b"echo 4\n");
+        skills::delete(&db, "dev", id).await.unwrap();
+        kind.execute(&session, older, &payload).await.unwrap();
+        assert!(skills::stored(&db, "dev", None).await.unwrap().is_empty());
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -381,7 +405,10 @@ mod tests {
         )
         .unwrap();
         let id = skills::save(&db, "dev", None, &theirs, None).await.unwrap();
-        let failed = kind.execute(&session, Uuid::nil(), &new).await.unwrap_err();
+        let failed = kind
+            .execute(&session, Uuid::now_v7(), &new)
+            .await
+            .unwrap_err();
         assert!(
             failed.0.contains("has added a skill named release"),
             "{}",
@@ -394,7 +421,7 @@ mod tests {
             .unwrap();
         skills::delete(&db, "dev", id).await.unwrap();
         let failed = kind
-            .execute(&session, Uuid::nil(), &update)
+            .execute(&session, Uuid::now_v7(), &update)
             .await
             .unwrap_err();
         assert!(failed.0.contains("deleted or renamed"), "{}", failed.0);

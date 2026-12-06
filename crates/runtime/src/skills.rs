@@ -589,12 +589,47 @@ pub async fn save(
     skill: &Skill,
     git: Option<&GitSource>,
 ) -> SkillResult<Uuid> {
+    Ok(save_for(db, owner, id, skill, git, None).await?.0)
+}
+
+/// The skill `proposal` saved, if it was carried out.
+pub async fn saved_by(db: &PgPool, proposal: Uuid) -> sqlx::Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_as::<_, (Uuid,)>("select skill_id from skill_proposals where proposal = $1")
+            .bind(proposal)
+            .fetch_optional(db)
+            .await?
+            .map(|(id,)| id),
+    )
+}
+
+/// Saves a skill as `save` does, for `proposal` when one carries it out: its receipt is written with the skill, and
+/// one already there (it was carried out before a restart) is answered with, changing nothing, so what the owner did
+/// to the skill since stands. Says whether it saved.
+pub async fn save_for(
+    db: &PgPool,
+    owner: &str,
+    id: Option<Uuid>,
+    skill: &Skill,
+    git: Option<&GitSource>,
+    proposal: Option<Uuid>,
+) -> SkillResult<(Uuid, bool)> {
     let mut tx = db.begin().await?;
     // One owner's saves one at a time, so two can't each find room for themselves and together go over.
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('sloppod.skills:' || $1, 0))")
         .bind(owner)
         .execute(&mut *tx)
         .await?;
+    if let Some(proposal) = proposal {
+        let saved: Option<(Uuid,)> =
+            sqlx::query_as("select skill_id from skill_proposals where proposal = $1")
+                .bind(proposal)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((saved,)) = saved {
+            return Ok((saved, false));
+        }
+    }
     if let Some(id) = id {
         let theirs: Option<(Uuid,)> =
             sqlx::query_as("select id from skills where id = $1 and owner = $2")
@@ -695,8 +730,15 @@ pub async fn save(
         .execute(&mut *tx)
         .await?;
     }
+    if let Some(proposal) = proposal {
+        sqlx::query("insert into skill_proposals (proposal, skill_id) values ($1, $2)")
+            .bind(proposal)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
-    Ok(id)
+    Ok((id, true))
 }
 
 pub async fn delete(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<bool> {
