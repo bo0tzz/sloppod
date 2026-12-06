@@ -6,6 +6,7 @@ A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs 
 
 - `crates/contracts`: extension-point traits ([ADR 7](docs/adr/0007-extension-points.md)). Built-in implementations register through these like a plugin would; the core never branches on which implementation it has.
 - `crates/protocol`: wire types for the runtime API and the supervisor link.
+- `crates/github`: the GitHub App client (installation and user tokens, the API calls proposals and policies make) and how sloppod names things on GitHub (`names`: session branches, pull request links). Its fake GitHub for tests is behind the `test-util` feature, which the runtime's dev-dependency turns on.
 - `crates/runtime`: the `sloppod` binary. API, ACP proxy, authorizer, placement and enforcement.
 - `crates/supervisor`: `sloppod-supervisor`, the session pod's entrypoint ([ADR 17](docs/adr/0017-in-pod-supervisor.md)).
 - `crates/cli`: `sloppodctl`, a test client.
