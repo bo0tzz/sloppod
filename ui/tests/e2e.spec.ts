@@ -4427,6 +4427,43 @@ test('a session that declared itself done but has not settled is marked finished
   await expect(row.getByTestId('phase')).not.toHaveText('Finished');
 });
 
+test('a session with a reply the user has not read is marked, and stays listed once settled until it is read', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Land my pull request in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, id);
+  await readPosition(page, id);
+  const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(row.getByTestId('session-unread')).toHaveCount(0);
+
+  // Away from the session, its agent says one more thing and it settles: it stays in the list, marked, not under Done.
+  await page.goto('/');
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent('Merged, all done.')}`);
+  await page.request.post(`/_mock/settle?session=${id}`);
+  const listed = page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(listed.getByTestId('session-unread')).toBeVisible();
+  await expect(page.getByTestId('done-sessions')).toHaveCount(0);
+
+  // Marking it read puts it under Done.
+  await expect(async () => {
+    await listed.click({ button: 'right' });
+    await expect(page.getByRole('menu')).toBeVisible({ timeout: 2000 });
+  }).toPass();
+  await page.getByRole('menuitem', { name: 'Mark as read' }).click();
+  const done = page.getByTestId('done-sessions').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(done).toBeVisible();
+  await expect(done.getByTestId('session-unread')).toHaveCount(0);
+  await expect(listed).toHaveCount(0);
+
+  // So does reading it.
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent('One more note.')}`);
+  await expect(listed.getByTestId('session-unread')).toBeVisible();
+  await listed.click();
+  await expect(page.getByText('One more note.')).toBeInViewport();
+  await expect(done).toBeVisible();
+  await expect(done.getByTestId('session-unread')).toHaveCount(0);
+});
+
 test('a settled session whose snoozed highlight comes back is listed as waiting on the user, not under Done', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Highlight: Check the CI run in sloppod');

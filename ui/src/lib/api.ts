@@ -61,6 +61,8 @@ export type Session = {
   waiting?: Waiting;
   /** The seq of the last event the user has scrolled past in this session (#48); follows them between devices. */
   read_seq?: number;
+  /** The seq of its last agent message (tool calls and notices aside); past `read_seq`, its reply is unread. */
+  reply_seq?: number;
   /** Labels to find it by (ADR 31), in the order they were added. */
   tags: SessionTag[];
   /** What the agent did last: its latest tool call's title, or the start of its latest message; kept live, not stored. */

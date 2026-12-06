@@ -286,6 +286,10 @@ pub mod api {
         /// (`PUT /sessions/{id}/read`); absent until one has (#48).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub read_seq: Option<i64>,
+        /// The seq of the session's last agent message, tool calls and notices aside: while it's past `read_seq`, or
+        /// there's no `read_seq`, the user hasn't read its reply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reply_seq: Option<i64>,
         /// What the agent did last: its latest tool call's title, or the start of its latest message. Kept live, not
         /// stored, so a list of sessions can say what each is doing without loading it.
         #[serde(default, skip_serializing_if = "Option::is_none")]

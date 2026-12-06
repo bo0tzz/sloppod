@@ -136,6 +136,8 @@ pub struct SessionRow {
     /// pull requests have landed. Waking it, a new turn or the user writing to it clears both.
     pub finished_at: Option<DateTime<Utc>>,
     pub finish_summary: Option<String>,
+    /// The seq of its last agent message, so UIs can tell a reply the user hasn't read; null before it has one.
+    pub reply_seq: Option<i64>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
 }
@@ -187,6 +189,7 @@ impl SessionRow {
             archive_started_at: None,
             finished_at: None,
             finish_summary: None,
+            reply_seq: None,
             tags: Value::Array(Vec::new()),
         }
     }
@@ -296,6 +299,7 @@ impl SessionRow {
             }),
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
+            reply_seq: self.reply_seq,
             doing: None,
             queued: 0,
             work_item: None,
@@ -331,7 +335,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -1609,10 +1613,15 @@ pub async fn append_event(
     .bind(payload)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query("update sessions set updated_at = now(), active_at = now() where id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "update sessions set updated_at = now(), active_at = now(), \
+         reply_seq = case when $3 then $2 else reply_seq end where id = $1",
+    )
+    .bind(id)
+    .bind(seq)
+    .bind(payload["sessionUpdate"] == "agent_message_chunk")
+    .execute(&mut *tx)
+    .await?;
     crate::history::lock(&mut tx, id).await?;
     // What's searched is derived from the log: an index that fails costs the event a place in search, not the event
     // its place in the log. The failure is kept to be tried again (`history::reconcile`).
