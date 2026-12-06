@@ -8,7 +8,7 @@ export function paceLine(pace: AutopilotPace): string {
     pace.rate === null
       ? 'no rate measured yet'
       : others === null
-        ? `${percent(pace.rate)} of the window an hour per session in a turn`
+        ? `${percent(pace.rate)} of the window an hour per session, by the account's whole use`
         : `${percent(pace.rate)} of the window an hour per session by what they spend, ${percent(others)} an hour for the account's other use`;
   const room = pace.target === null ? '' : `, room for ${pace.target} session${pace.target === 1 ? '' : 's'}`;
   const last = pace.last_window ? ', in its last window' : '';

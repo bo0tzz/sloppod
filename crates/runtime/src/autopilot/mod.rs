@@ -1490,8 +1490,8 @@ pub async fn run_controller(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     loop {
         every.tick().await;
-        if let Err(e) = pace::count_turns(&state.db, EVERY).await {
-            tracing::warn!(error = %e, "counting autopilot sessions' turn time");
+        if let Err(e) = pace::count_slots(&state.db, EVERY).await {
+            tracing::warn!(error = %e, "counting autopilot sessions' slot time");
         }
         pass(&state).await;
     }

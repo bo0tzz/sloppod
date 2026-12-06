@@ -5,7 +5,7 @@
 //!
 //! How much of the window a dollar of spend takes, and how much the account's use outside sloppod takes, is fitted
 //! from the account's past days ([`fit`]); a session's rate is then what the run's own sessions spend. Until the fit
-//! has enough to go by, the rate is the account's whole rise over its sessions in a turn ([`rate`]).
+//! has enough to go by, the rate is the account's whole rise over the time its run's slots were held ([`rate`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -217,27 +217,24 @@ pub fn rise(readings: &[Reading]) -> f64 {
         .sum()
 }
 
-/// How fast one session in a turn spends the five-hour window, in utilization per hour, from the window's utilization
-/// and the number of sessions in a turn on the account over the same time. The rise is every step up, so a window
-/// that resets in between doesn't count against it. `None` without enough to measure it by: readings over less than
-/// [`LEAST_MEASURED`], no session in a turn, or no rise.
-pub fn rate(utilization: &[Reading], in_turn: &[Reading]) -> Option<f64> {
+/// How fast one session holding a slot of the run on the account spends the five-hour window, in utilization per
+/// hour: the window's rise over the hours sessions held slots then (`slots_taken`, the gauge of them). Slots rather
+/// than sessions in a turn, since most of a session's spend comes while it isn't in one (background commands that wake
+/// it, sub-agents). The rise is every step up, so a window that resets in between doesn't count against it. `None`
+/// without enough to measure it by: readings over less than [`LEAST_MEASURED`], slots held for less, or no rise.
+pub fn rate(utilization: &[Reading], slots_taken: &[Reading]) -> Option<f64> {
     let (first, last) = (utilization.first()?, utilization.last()?);
-    let hours = (last.0 - first.0) / 3600.0;
-    if hours * 3600.0 < LEAST_MEASURED.num_seconds() as f64 {
+    if last.0 - first.0 < LEAST_MEASURED.num_seconds() as f64 {
         return None;
     }
     let rise = rise(utilization);
-    let counted: Vec<f64> = in_turn
+    let held: Vec<Reading> = slots_taken
         .iter()
+        .copied()
         .filter(|(at, _)| *at >= first.0 && *at <= last.0)
-        .map(|(_, n)| *n)
         .collect();
-    if counted.is_empty() {
-        return None;
-    }
-    let in_turn = counted.iter().sum::<f64>() / counted.len() as f64;
-    (rise > 0.0 && in_turn > 0.0).then(|| rise / in_turn / hours)
+    let hours = slot_hours(&held);
+    (rise > 0.0 && hours * 3600.0 >= LEAST_MEASURED.num_seconds() as f64).then(|| rise / hours)
 }
 
 /// What an account's five-hour window takes for its sloppod sessions' spend and for everything else.
@@ -342,12 +339,12 @@ pub struct Basis {
     pub slot_hours: Option<f64>,
     /// Dollars an hour a session holding a slot spent then ([`per_slot`]).
     pub per_slot: Option<f64>,
-    /// How long the sessions it goes by were in a turn on average, in hours ([`turn_time`]).
-    pub turn_hours: Option<f64>,
-    /// What the rate is by: `spend`, or `in_turn`, the account's whole rise over its sessions in a turn.
+    /// How long the sessions it goes by held a slot on average, in hours ([`slot_time`]).
+    pub held_hours: Option<f64>,
+    /// What the rate is by: `spend`, or `slots`, the account's whole rise over the time the run's slots were held.
     pub rate_by: Option<&'static str>,
     /// Where the need came from: what the run's finished sessions spent (`run_spend`), or the owner's earlier runs'
-    /// (`earlier_spend`), or the rate times the turn time (`turn_time`).
+    /// (`earlier_spend`), or the rate times the slot time (`slot_time`).
     pub need_from: Option<&'static str>,
     /// Why the rate isn't by spend, when reading the spend failed.
     pub spend_error: Option<String>,
@@ -363,8 +360,8 @@ pub struct Measure {
     pub resets_at: Option<DateTime<Utc>>,
     /// Whether the account's provider refuses it now.
     pub limited: bool,
-    /// Utilization per hour per session, once measured: per session holding a slot by what the run's sessions spend,
-    /// or per session in a turn by the account's whole rise until the account's spend is fitted.
+    /// Utilization per hour per session holding a slot, once measured: by what the run's sessions spend,
+    /// or by the account's whole rise until the account's spend is fitted.
     pub rate: Option<f64>,
     /// Utilization per hour the account's use other than the run's sessions takes, when the rate is by spend; `None`
     /// otherwise, as the account's whole rise counts it already.
@@ -415,7 +412,7 @@ pub struct Pace {
     #[serde(skip)]
     pub waiting_for: Option<&'static str>,
     /// Whether the run is done: in its last window, with no session holding a slot and too little left of the window
-    /// to see one through. Left going, it would start one anyway once its rate, with nothing in a turn, goes unmeasured.
+    /// to see one through. Left going, it would start one anyway once its rate, with no slot held, goes unmeasured.
     #[serde(skip)]
     pub spent: bool,
 }
@@ -651,7 +648,7 @@ fn event(run: &Run, pass: &Pass) -> crate::events::Event {
             .maybe("sloppod.pace.resets_at", m.resets_at.map(rfc3339))
             .detail("sloppod.pace.limited", m.limited)
             .maybe("sloppod.pace.need_from", m.basis.need_from)
-            .maybe("sloppod.pace.turn_hours", m.basis.turn_hours)
+            .maybe("sloppod.pace.held_hours", m.basis.held_hours)
             .maybe("sloppod.pace.spent", m.basis.spent)
             .maybe("sloppod.pace.others_spent", m.basis.others_spent)
             .maybe("sloppod.pace.slot_hours", m.basis.slot_hours)
@@ -715,6 +712,9 @@ pub struct Query<'a> {
 pub(super) static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        // Under a store's own idle timeout (VictoriaMetrics' is a minute), so a pass doesn't reuse a connection the
+        // store has just closed and fail with it.
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
         .build()
         .expect("building the metrics query client")
 });
@@ -873,28 +873,31 @@ impl Query<'_> {
         Ok((five_hour, seven_day, in_turn))
     }
 
-    /// An account's rate per session in a turn over the last [`MEASURED_OVER`] before `now`.
+    /// An account's [`rate`] per session holding a slot over the last [`MEASURED_OVER`] before `now`.
     pub async fn rate(&self, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Option<f64>> {
         let start = now - MEASURED_OVER;
         let utilization = self
             .readings(UTILIZATION, account, Some("five_hour"), start, now)
             .await?;
-        let in_turn = self.readings(IN_TURN, account, None, start, now).await?;
-        Ok(rate(&utilization, &in_turn))
+        let slots_taken = self
+            .readings(SLOTS_TAKEN, account, None, start, now)
+            .await?;
+        Ok(rate(&utilization, &slots_taken))
     }
 }
 
-/// How long sessions autopilot started were in a turn on average, among those that finished, their work landed: the
-/// run's own, or the owner's earlier runs' when it has none yet.
-pub(super) async fn turn_time(db: &PgPool, run: &Run) -> sqlx::Result<Option<Duration>> {
+/// How long sessions autopilot started held one of a run's slots on average, among those that finished, their work
+/// landed: the run's own, or the owner's earlier runs' when it has none yet. One with none counted, from before
+/// slot time was, isn't averaged.
+pub(super) async fn slot_time(db: &PgPool, run: &Run) -> sqlx::Result<Option<Duration>> {
     let average = async |only_this_run: bool| -> sqlx::Result<Option<f64>> {
         sqlx::query_scalar(
             "select avg(t)::float8 from ( \
-               select sum(r.turn_seconds) as t from autopilot_run_sessions r \
+               select sum(r.slot_seconds) as t from autopilot_run_sessions r \
                join sessions s on s.id = r.session_id join autopilot_runs a on a.id = r.run_id \
                where s.settled_at is not null and a.owner = $1 \
                  and (not $3 or r.session_id in (select session_id from autopilot_run_sessions where run_id = $2)) \
-               group by r.session_id) finished",
+               group by r.session_id having sum(r.slot_seconds) > 0) finished",
         )
         .bind(&run.owner)
         .bind(run.id)
@@ -939,17 +942,17 @@ pub async fn measure(
             None
         }
     };
-    let turn_hours = turn_time(&state.db, run)
+    let held_hours = slot_time(&state.db, run)
         .await?
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
-    basis.turn_hours = turn_hours;
+    basis.held_hours = held_hours;
     let (rate, others, need) = match by_spend {
         Some(by_spend) => (
             Some(by_spend.rate),
             Some(by_spend.others),
             by_spend
                 .need
-                .or_else(|| turn_hours.map(|hours| by_spend.rate * hours)),
+                .or_else(|| held_hours.map(|hours| by_spend.rate * hours)),
         ),
         None => {
             let rate = match query.rate(run.account, now).await {
@@ -959,17 +962,17 @@ pub async fn measure(
             (
                 rate,
                 None,
-                rate.zip(turn_hours).map(|(rate, hours)| rate * hours),
+                rate.zip(held_hours).map(|(rate, hours)| rate * hours),
             )
         }
     };
     basis.rate_by = match (rate, others) {
         (None, _) => None,
         (Some(_), Some(_)) => Some("spend"),
-        (Some(_), None) => Some("in_turn"),
+        (Some(_), None) => Some("slots"),
     };
     if need.is_some() && basis.need_from.is_none() {
-        basis.need_from = Some("turn_time");
+        basis.need_from = Some("slot_time");
     }
     Ok(Ok(Some(Measure {
         now,
@@ -1009,11 +1012,29 @@ impl Query<'_> {
             .filter(|series| series.account == Some(account))
             .flat_map(|series| series.steps.iter().copied())
             .collect();
+        // Before the runtime stamped spend with its account, the window rose with none of it counted, which would
+        // read as use outside sloppod.
+        let utilization: Vec<Reading> = match labelled_since(&spent) {
+            Some(since) => utilization
+                .into_iter()
+                .filter(|(at, _)| *at >= since)
+                .collect(),
+            None => utilization,
+        };
         Ok(Fitted {
             fit: fit(&utilization, &steps),
             totals,
         })
     }
+}
+
+/// When the earliest spend stamped with an account was: whatever account, as the runtime stamps every session's.
+fn labelled_since(spent: &[Spent]) -> Option<f64> {
+    spent
+        .iter()
+        .filter(|series| series.account.is_some())
+        .filter_map(|series| series.steps.first().map(|(at, _)| *at))
+        .min_by(f64::total_cmp)
 }
 
 type FittedAt = (DateTime<Utc>, Fitted);
@@ -1143,14 +1164,14 @@ pub async fn last_added(db: &PgPool, run: Uuid) -> sqlx::Result<Option<DateTime<
         .await
 }
 
-/// Counts a controller's tick, `every`, towards the turn time of each run's sessions in a turn now: sampled as the
-/// rate's sessions in a turn are, a minute at a time.
-pub async fn count_turns(db: &PgPool, every: std::time::Duration) -> sqlx::Result<()> {
+/// Counts a controller's tick, `every`, towards the slot time of each session holding a slot of a run going now:
+/// sampled as the slots taken gauge is, a minute at a time.
+pub async fn count_slots(db: &PgPool, every: std::time::Duration) -> sqlx::Result<()> {
     sqlx::query(
-        "update autopilot_run_sessions r set turn_seconds = r.turn_seconds + $1 \
+        "update autopilot_run_sessions r set slot_seconds = r.slot_seconds + $1 \
          from sessions s join autopilot_runs a on a.id = s.autopilot_run \
          where s.id = r.session_id and r.run_id = s.autopilot_run and a.stopped_at is null \
-           and s.phase = 'working' and s.deleted_at is null",
+           and s.phase not in ('parked', 'stopped') and s.deleted_at is null",
     )
     .bind(every.as_secs() as i32)
     .execute(db)
@@ -1236,19 +1257,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_rate_is_the_rise_over_the_sessions_in_a_turn() {
-        // 6% over 20 minutes with two sessions in a turn: 9% an hour each.
+    fn the_rate_is_the_rise_over_the_slots_held() {
+        // 6% over 20 minutes with two slots held: 9% an hour each.
         let utilization = minutes(&[(0, 0.10), (10, 0.13), (20, 0.16)]);
-        let in_turn = minutes(&[(0, 2.0), (10, 2.0), (20, 2.0)]);
-        let rate = rate(&utilization, &in_turn).unwrap();
+        let slots = minutes(&[(0, 2.0), (10, 2.0), (20, 2.0)]);
+        let rate = rate(&utilization, &slots).unwrap();
         assert!((rate - 0.09).abs() < 1e-9, "{rate}");
+    }
+
+    #[test]
+    fn the_rate_counts_a_session_holding_a_slot_out_of_a_turn() {
+        // The 126% pace of 2026-12-05: one session held a slot from 22:38 to 22:58 and spent steadily, but was in a
+        // turn for only one of those minutes, as most of its work woke it from background commands. The window rose
+        // 2%: 6% an hour for the session, not the 125% the time in a turn made of it.
+        let utilization = minutes(&[(0, 0.31), (7, 0.32), (14, 0.32), (20, 0.33)]);
+        let slots: Vec<(i64, f64)> = (0..=20).map(|m| (m, 1.0)).collect();
+        let rate = rate(&utilization, &minutes(&slots)).unwrap();
+        assert!((rate - 0.06).abs() < 1e-9, "{rate}");
     }
 
     #[test]
     fn a_window_that_resets_while_measured_counts_only_its_rises() {
         let utilization = minutes(&[(0, 0.95), (10, 0.98), (11, 0.0), (20, 0.03)]);
-        let in_turn = minutes(&[(0, 1.0), (20, 1.0)]);
-        let rate = rate(&utilization, &in_turn).unwrap();
+        let slots = minutes(&[(0, 1.0), (20, 1.0)]);
+        let rate = rate(&utilization, &slots).unwrap();
         assert!((rate - 0.18).abs() < 1e-9, "{rate}");
     }
 
@@ -1257,11 +1289,19 @@ pub(crate) mod tests {
         let one = minutes(&[(0, 1.0), (20, 1.0)]);
         // Too short a span.
         assert_eq!(rate(&minutes(&[(0, 0.1), (5, 0.2)]), &one), None);
-        // Nothing in a turn.
+        // No slot held.
         assert_eq!(
             rate(
                 &minutes(&[(0, 0.1), (20, 0.2)]),
                 &minutes(&[(0, 0.0), (20, 0.0)])
+            ),
+            None
+        );
+        // A slot held for 5 minutes of the 20: too little to put the whole rise on.
+        assert_eq!(
+            rate(
+                &minutes(&[(0, 0.1), (20, 0.2)]),
+                &minutes(&[(0, 0.0), (15, 1.0), (20, 1.0)])
             ),
             None
         );
@@ -1563,7 +1603,7 @@ pub(crate) mod tests {
                 others_spent: Some(0.5),
                 slot_hours: Some(1.0),
                 per_slot: Some(2.0),
-                turn_hours: Some(0.5),
+                held_hours: Some(0.5),
                 rate_by: Some("spend"),
                 need_from: Some("run_spend"),
                 spend_error: None,
@@ -1785,7 +1825,7 @@ pub(crate) mod tests {
             ),
             // Converted to Prometheus' naming.
             series(
-                json!({"__name__": "sloppod_quota_sessions_in_turn", "sloppod_credential_id": id}),
+                json!({"__name__": "sloppod_autopilot_slots_taken", "sloppod_credential_id": id}),
                 &[(0, 2.0), (10, 2.0), (20, 2.0)],
             ),
         ])
@@ -1810,7 +1850,7 @@ pub(crate) mod tests {
                 &[(0, 0.10), (20, 0.16)],
             ),
             series(
-                json!({"__name__": "sloppod.quota.sessions_in_turn", "sloppod.credential.id": id}),
+                json!({"__name__": "sloppod.autopilot.slots_taken", "sloppod.credential.id": id}),
                 &[(0, 1.0), (20, 1.0)],
             ),
         ])
@@ -1824,6 +1864,52 @@ pub(crate) mod tests {
         .unwrap()
         .unwrap();
         assert!((rate - 0.18).abs() < 1e-9, "{rate}");
+    }
+
+    #[tokio::test]
+    async fn the_fit_leaves_out_the_time_before_spend_carried_its_account() {
+        let account = Uuid::now_v7();
+        let session = Uuid::now_v7().to_string();
+        // For ten hours the sessions' spend carried no account, $3 each half hour, as the window rose 3% with it.
+        // Then it did: 1% a dollar and 2% an hour from outside sloppod. Counting the hours before would read their rise
+        // as use outside sloppod.
+        let mut utilization: Vec<(i64, f64)> =
+            (0..=20).map(|i| (30 * i, 0.03 * i as f64)).collect();
+        let unlabelled: Vec<(i64, f64)> = (0..=20).map(|i| (30 * i, 3.0 * i as f64)).collect();
+        let (mut used, mut total, mut labelled) = (0.6, 0.0, vec![(600, 0.0)]);
+        for (i, dollars) in [0.0, 2.0, 5.0, 1.0, 0.0, 4.0, 3.0, 6.0, 2.0, 0.0, 3.0, 1.0]
+            .into_iter()
+            .enumerate()
+        {
+            let end = 600 + 30 * (i as i64 + 1);
+            used += 0.01 * dollars + 0.01;
+            total += dollars;
+            utilization.push((end, used));
+            labelled.push((end, total));
+        }
+        let base = query_api(vec![
+            series(
+                json!({"__name__": "sloppod.quota.utilization", "sloppod.credential.id": account.to_string(), "sloppod.quota.window": "five_hour"}),
+                &utilization,
+            ),
+            series(
+                json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": session}),
+                &unlabelled,
+            ),
+            series(
+                json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": session, "sloppod.credential.id": account.to_string()}),
+                &labelled,
+            ),
+        ])
+        .await;
+        let http = reqwest::Client::new();
+        let query = Query {
+            http: &http,
+            base: &base,
+        };
+        let fit = query.fitted(account, at(1000)).await.unwrap().fit.unwrap();
+        assert!((fit.per_dollar - 0.01).abs() < 1e-9, "{fit:?}");
+        assert!((fit.baseline - 0.02).abs() < 1e-9, "{fit:?}");
     }
 
     #[tokio::test]
