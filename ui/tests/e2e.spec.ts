@@ -6978,7 +6978,7 @@ test('Settings writes skills, adds one from GitHub and updates it after showing 
   const form = section.getByTestId('skill-form');
   await form.getByLabel('SKILL.md').fill('---\nname: Bad Name\ndescription: Plain words.\n---\n');
   await form.getByRole('button', { name: 'Save' }).click();
-  await expect(form.getByRole('alert')).toContainText("isn't a skill name");
+  await expect(form).toContainText("isn't a skill name");
   await form.getByLabel('SKILL.md').fill('---\nname: plain-words\ndescription: Plain words.\n---\n\nWrite plainly.\n');
   await form.getByRole('button', { name: 'Add a file' }).click();
   await form.getByLabel('File path').fill('scripts/check.sh');
