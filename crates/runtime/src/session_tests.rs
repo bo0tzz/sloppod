@@ -1476,7 +1476,9 @@ impl Harness {
             waiting: Vec::new(),
         };
         self.hub.adopt_agent(self.id, &self.agent, running).await;
-        self.hub.set_commands(self.id, &self.agent, 0, Vec::new()).await;
+        self.hub
+            .set_commands(self.id, &self.agent, 0, Vec::new())
+            .await;
     }
 }
 
