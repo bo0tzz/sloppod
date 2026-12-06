@@ -339,12 +339,12 @@ pub struct Basis {
     pub slot_hours: Option<f64>,
     /// Dollars an hour a session holding a slot spent then ([`per_slot`]).
     pub per_slot: Option<f64>,
-    /// How long the sessions it goes by were in a turn on average, in hours ([`turn_time`]).
-    pub turn_hours: Option<f64>,
+    /// How long the sessions it goes by held a slot on average, in hours ([`slot_time`]).
+    pub held_hours: Option<f64>,
     /// What the rate is by: `spend`, or `slots`, the account's whole rise over the time the run's slots were held.
     pub rate_by: Option<&'static str>,
     /// Where the need came from: what the run's finished sessions spent (`run_spend`), or the owner's earlier runs'
-    /// (`earlier_spend`), or the rate times the turn time (`turn_time`).
+    /// (`earlier_spend`), or the rate times the slot time (`slot_time`).
     pub need_from: Option<&'static str>,
     /// Why the rate isn't by spend, when reading the spend failed.
     pub spend_error: Option<String>,
@@ -648,7 +648,7 @@ fn event(run: &Run, pass: &Pass) -> crate::events::Event {
             .maybe("sloppod.pace.resets_at", m.resets_at.map(rfc3339))
             .detail("sloppod.pace.limited", m.limited)
             .maybe("sloppod.pace.need_from", m.basis.need_from)
-            .maybe("sloppod.pace.turn_hours", m.basis.turn_hours)
+            .maybe("sloppod.pace.held_hours", m.basis.held_hours)
             .maybe("sloppod.pace.spent", m.basis.spent)
             .maybe("sloppod.pace.others_spent", m.basis.others_spent)
             .maybe("sloppod.pace.slot_hours", m.basis.slot_hours)
@@ -886,17 +886,18 @@ impl Query<'_> {
     }
 }
 
-/// How long sessions autopilot started were in a turn on average, among those that finished, their work landed: the
-/// run's own, or the owner's earlier runs' when it has none yet.
-pub(super) async fn turn_time(db: &PgPool, run: &Run) -> sqlx::Result<Option<Duration>> {
+/// How long sessions autopilot started held one of a run's slots on average, among those that finished, their work
+/// landed: the run's own, or the owner's earlier runs' when it has none yet. One with none counted, from before
+/// slot time was, isn't averaged.
+pub(super) async fn slot_time(db: &PgPool, run: &Run) -> sqlx::Result<Option<Duration>> {
     let average = async |only_this_run: bool| -> sqlx::Result<Option<f64>> {
         sqlx::query_scalar(
             "select avg(t)::float8 from ( \
-               select sum(r.turn_seconds) as t from autopilot_run_sessions r \
+               select sum(r.slot_seconds) as t from autopilot_run_sessions r \
                join sessions s on s.id = r.session_id join autopilot_runs a on a.id = r.run_id \
                where s.settled_at is not null and a.owner = $1 \
                  and (not $3 or r.session_id in (select session_id from autopilot_run_sessions where run_id = $2)) \
-               group by r.session_id) finished",
+               group by r.session_id having sum(r.slot_seconds) > 0) finished",
         )
         .bind(&run.owner)
         .bind(run.id)
@@ -941,17 +942,17 @@ pub async fn measure(
             None
         }
     };
-    let turn_hours = turn_time(&state.db, run)
+    let held_hours = slot_time(&state.db, run)
         .await?
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
-    basis.turn_hours = turn_hours;
+    basis.held_hours = held_hours;
     let (rate, others, need) = match by_spend {
         Some(by_spend) => (
             Some(by_spend.rate),
             Some(by_spend.others),
             by_spend
                 .need
-                .or_else(|| turn_hours.map(|hours| by_spend.rate * hours)),
+                .or_else(|| held_hours.map(|hours| by_spend.rate * hours)),
         ),
         None => {
             let rate = match query.rate(run.account, now).await {
@@ -961,7 +962,7 @@ pub async fn measure(
             (
                 rate,
                 None,
-                rate.zip(turn_hours).map(|(rate, hours)| rate * hours),
+                rate.zip(held_hours).map(|(rate, hours)| rate * hours),
             )
         }
     };
@@ -971,7 +972,7 @@ pub async fn measure(
         (Some(_), None) => Some("slots"),
     };
     if need.is_some() && basis.need_from.is_none() {
-        basis.need_from = Some("turn_time");
+        basis.need_from = Some("slot_time");
     }
     Ok(Ok(Some(Measure {
         now,
@@ -1163,14 +1164,14 @@ pub async fn last_added(db: &PgPool, run: Uuid) -> sqlx::Result<Option<DateTime<
         .await
 }
 
-/// Counts a controller's tick, `every`, towards the turn time of each run's sessions in a turn now: sampled as the
-/// rate's sessions in a turn are, a minute at a time.
-pub async fn count_turns(db: &PgPool, every: std::time::Duration) -> sqlx::Result<()> {
+/// Counts a controller's tick, `every`, towards the slot time of each session holding a slot of a run going now:
+/// sampled as the slots taken gauge is, a minute at a time.
+pub async fn count_slots(db: &PgPool, every: std::time::Duration) -> sqlx::Result<()> {
     sqlx::query(
-        "update autopilot_run_sessions r set turn_seconds = r.turn_seconds + $1 \
+        "update autopilot_run_sessions r set slot_seconds = r.slot_seconds + $1 \
          from sessions s join autopilot_runs a on a.id = s.autopilot_run \
          where s.id = r.session_id and r.run_id = s.autopilot_run and a.stopped_at is null \
-           and s.phase = 'working' and s.deleted_at is null",
+           and s.phase not in ('parked', 'stopped') and s.deleted_at is null",
     )
     .bind(every.as_secs() as i32)
     .execute(db)
@@ -1602,7 +1603,7 @@ pub(crate) mod tests {
                 others_spent: Some(0.5),
                 slot_hours: Some(1.0),
                 per_slot: Some(2.0),
-                turn_hours: Some(0.5),
+                held_hours: Some(0.5),
                 rate_by: Some("spend"),
                 need_from: Some("run_spend"),
                 spend_error: None,

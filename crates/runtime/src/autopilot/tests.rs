@@ -651,19 +651,19 @@ fn a_wrapped_up_item_tells_the_next_session_where_to_carry_on() {
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-async fn a_runs_pace_counts_its_sessions_turns_and_goes_by_the_finished_ones(db: PgPool) {
+async fn a_runs_pace_counts_its_sessions_slot_time_and_goes_by_the_finished_ones(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     let earlier = new_run(&db, graph, true).await;
     let run = new_run(&db, graph, false).await;
     assert_eq!(pace::last_added(&db, run.id).await.unwrap(), None);
-    assert_eq!(pace::turn_time(&db, &run).await.unwrap(), None);
+    assert_eq!(pace::slot_time(&db, &run).await.unwrap(), None);
 
-    // A session the earlier run saw through, in a turn for 50 minutes.
+    // A session the earlier run saw through, holding a slot for 50 minutes.
     let done = session(&db, "parked").await;
     adopt(&db, "dev", done, &start(&earlier), None)
         .await
         .unwrap();
-    sqlx::query("update autopilot_run_sessions set turn_seconds = 3000 where session_id = $1")
+    sqlx::query("update autopilot_run_sessions set slot_seconds = 3000 where session_id = $1")
         .bind(done)
         .execute(&db)
         .await
@@ -675,42 +675,45 @@ async fn a_runs_pace_counts_its_sessions_turns_and_goes_by_the_finished_ones(db:
         .unwrap();
     // This run has none finished yet: it goes by the earlier run's.
     assert_eq!(
-        pace::turn_time(&db, &run).await.unwrap(),
+        pace::slot_time(&db, &run).await.unwrap(),
         Some(Duration::minutes(50))
     );
 
     let working = session(&db, "working").await;
     let idle = session(&db, "idle").await;
+    let parked = session(&db, "parked").await;
     adopt(&db, "dev", working, &start(&run), None)
         .await
         .unwrap();
     adopt(&db, "dev", idle, &start(&run), None).await.unwrap();
+    adopt(&db, "dev", parked, &start(&run), None).await.unwrap();
     assert!(pace::last_added(&db, run.id).await.unwrap().is_some());
-    // Only the session in a turn, on a run going, is counted.
+    // Every session holding a slot, in a turn or not, on a run going, is counted.
     for _ in 0..10 {
-        pace::count_turns(&db, std::time::Duration::from_secs(60))
+        pace::count_slots(&db, std::time::Duration::from_secs(60))
             .await
             .unwrap();
     }
     let seconds = async |id: Uuid| -> i32 {
-        sqlx::query_scalar("select turn_seconds from autopilot_run_sessions where session_id = $1")
+        sqlx::query_scalar("select slot_seconds from autopilot_run_sessions where session_id = $1")
             .bind(id)
             .fetch_one(&db)
             .await
             .unwrap()
     };
     assert_eq!(seconds(working).await, 600);
-    assert_eq!(seconds(idle).await, 0);
+    assert_eq!(seconds(idle).await, 600);
+    assert_eq!(seconds(parked).await, 0);
     assert_eq!(seconds(done).await, 3000);
 
-    // Once one of its own finishes, it goes by its own.
-    sqlx::query("update sessions set settled_at = now(), phase = 'parked' where id = $1")
-        .bind(working)
+    // Once one of its own finishes, it goes by its own; one with no slot time counted isn't averaged.
+    sqlx::query("update sessions set settled_at = now(), phase = 'parked' where id = any($1)")
+        .bind(vec![working, parked])
         .execute(&db)
         .await
         .unwrap();
     assert_eq!(
-        pace::turn_time(&db, &run).await.unwrap(),
+        pace::slot_time(&db, &run).await.unwrap(),
         Some(Duration::minutes(10))
     );
 }
