@@ -917,6 +917,16 @@ pub async fn nothing_ready(
     Ok((waiting, due))
 }
 
+/// How many of a run's `slots` are taken now; one taken moves the run ([`moved`]), and all of them taken leaves what
+/// it waited on for a free one out of date.
+pub async fn taken_now(db: &PgPool, run: Uuid, slots: i32) -> sqlx::Result<i64> {
+    let taken = slots_taken(db, run).await?;
+    if taken > 0 {
+        moved(db, run, taken >= i64::from(slots)).await?;
+    }
+    Ok(taken)
+}
+
 /// Records that something of `run`'s moved it: a session it started or woke, or one holding a slot. With `waiting_done`
 /// (it started or woke one, or its slots are full), what it waited on for a free slot is out of date too.
 pub async fn moved(db: &PgPool, run: Uuid, waiting_done: bool) -> sqlx::Result<()> {
@@ -1309,11 +1319,13 @@ async fn fill_slots(
     settings: &Settings,
     pass: &mut pace::Pass,
 ) -> anyhow::Result<()> {
+    // Before anything that can end the pass early, so a session holding a slot resets the stuck clock whatever else.
+    let taken = taken_now(&state.db, run.id, settings.slots).await?;
     let measure = match pace::measure(state, run).await? {
         Ok(measure) => measure,
         Err(why) => {
             tracing::warn!(run = %run.id, why, "not starting sessions for an autopilot run");
-            pass.unmeasurable(slots_taken(&state.db, run.id).await?, why);
+            pass.unmeasurable(taken, why);
             return Ok(());
         }
     };
@@ -1324,10 +1336,7 @@ async fn fill_slots(
         if !still_starting(&state.db, run.id).await? {
             return Ok(());
         }
-        let taken = slots_taken(&state.db, run.id).await?;
-        if taken > 0 {
-            moved(&state.db, run.id, taken >= i64::from(settings.slots)).await?;
-        }
+        let taken = taken_now(&state.db, run.id, settings.slots).await?;
         // A paced run decides with its slots full too, so what it shows is how it stands now.
         if let Some(measure) = &measure {
             let last_added = pace::last_added(&state.db, run.id).await?;

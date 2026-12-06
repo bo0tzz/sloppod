@@ -1373,3 +1373,45 @@ async fn an_aimed_run_stuck_on_the_owner_ends_after_a_while(db: PgPool) {
     assert!(!nothing_ready(&db, &run, at(31)).await.unwrap().1);
     assert!(nothing_ready(&db, &run, at(43)).await.unwrap().1);
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_holding_a_slot_restarts_the_stuck_clock_before_anything_else_in_a_pass(
+    db: PgPool,
+) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let unmarked = item(&db, graph, "unmarked", false).await;
+    let target = item(&db, graph, "target", true).await;
+    work::add_block(&db, DEV, unmarked, target).await.unwrap();
+    let run = aimed_run(&db, graph, target).await;
+    nothing_ready(&db, &run, Utc::now() - Duration::hours(11))
+        .await
+        .unwrap();
+    assert!(reread(&db, &run).await.stuck_since.is_some());
+
+    // No slot held: the clock and what it waits on stay.
+    assert_eq!(taken_now(&db, run.id, 2).await.unwrap(), 0);
+    assert!(reread(&db, &run).await.stuck_since.is_some());
+
+    // A session of its holding one of two slots, as a pass sees first thing, even one that then can't measure its
+    // account: the clock is reset, and what it waits on for the other slot stays.
+    let session = session(&db, "working").await;
+    adopt(&db, "dev", session, &start(&run), None)
+        .await
+        .unwrap();
+    assert_eq!(taken_now(&db, run.id, 2).await.unwrap(), 1);
+    let now = reread(&db, &run).await;
+    assert!(now.stuck_since.is_none());
+    assert!(now.waiting_on.is_some());
+
+    // With every slot taken, what it waited on for a free one is out of date too.
+    assert_eq!(taken_now(&db, run.id, 1).await.unwrap(), 1);
+    assert!(reread(&db, &run).await.waiting_on.is_none());
+
+    // Parked again without an item, a nothing-ready pass starts the clock over rather than ending the run.
+    sqlx::query("update sessions set phase = 'parked' where id = $1")
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!nothing_ready(&db, &run, Utc::now()).await.unwrap().1);
+}
