@@ -37,6 +37,7 @@ async fn with_sessions(state: &AppState, run: &Run) -> ApiResult<serde_json::Val
     value["grooming"] = json!(super::grooming(&state.db, run).await?);
     if run.stopped_at.is_none() {
         value["pace"] = json!(super::pace::last(run.id));
+        value["ends_stuck_at"] = json!(run.stuck_since.map(|since| since + super::STUCK_FOR));
     }
     Ok(value)
 }

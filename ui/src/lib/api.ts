@@ -369,15 +369,32 @@ export type AutopilotRun = {
   /** Whether that session is still at it: not finished, parked, stopped or deleted. */
   grooming: boolean;
   stopped_at: string | null;
-  /** `ended` at its time, `stopped` by the user, or its target `done` or `dropped`. */
-  stop_reason: 'ended' | 'spent' | 'stopped' | 'done' | 'dropped' | null;
+  /** `ended` at its time, `spent` once its last window had nothing to start, `stopped` by the user, its target `done` or
+   * `dropped`, or `stuck` once it had been stuck on what only the user moves for 12 hours. */
+  stop_reason: 'ended' | 'spent' | 'stopped' | 'done' | 'dropped' | 'stuck' | null;
   /** Its sessions were let go to finish when it was stopped, rather than parked and held. */
   released: boolean;
   /** When you stopped it to wrap its sessions up: it starts nothing more, and ends at `ends_at`, 20 minutes on. */
   stop_requested_at: string | null;
   sessions: AutopilotRunSession[];
+  /**
+   * What it waited on when its last pass with a free slot found nothing it may start (empty for a run until a time);
+   * null once it starts or wakes something, or its slots are full.
+   */
+  waiting_on: AutopilotWaiting[] | null;
+  /** Since when an aimed run has been stuck: nothing it may start, and nothing of its own to move it. */
+  stuck_since: string | null;
+  /** When a stuck run going ends, `stuck`, unless something changes before. */
+  ends_stuck_at?: string | null;
   /** How the run going paces itself by its account's windows, as last decided; absent on an endpoint and once stopped. */
   pace?: AutopilotPace | null;
+};
+/** An item a run aimed at it needs and can't start: the user has to mark or finish it, or a session is on it. */
+export type AutopilotWaiting = {
+  item_id: string;
+  title: string;
+  on: 'owner' | 'session';
+  session_id: string | null;
 };
 /** How a run paces itself (ADR 32): the rate measured, the sessions the window has room for, and why it waits. */
 export type AutopilotPace = {

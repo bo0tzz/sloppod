@@ -48,6 +48,7 @@
     <Heading tag="h2" size="tiny">Autopilot</Heading>
     {#each going as { graph, run, target } (run.id)}
       {@const sessions = current(run)}
+      {@const onYou = (run.waiting_on ?? []).filter((w) => w.on === 'owner').length}
       <a
         href="/work/{graph.id}?view=autopilot"
         class="flex flex-col gap-1 rounded-lg border border-primary/40 bg-primary/5 px-3 py-2 hover:bg-primary/10"
@@ -66,6 +67,11 @@
         </Text>
         {#if run.pace}
           <Text size="small" color="muted" data-testid="autopilot-overview-pace">{paceLine(run.pace)}</Text>
+        {/if}
+        {#if onYou > 0}
+          <Text size="small" data-testid="autopilot-overview-waiting">
+            Nothing it may start is ready: {onYou === 1 ? '1 item waits' : `${onYou} items wait`} on you to mark or finish {onYou === 1 ? 'it' : 'them'}.
+          </Text>
         {/if}
       </a>
     {/each}

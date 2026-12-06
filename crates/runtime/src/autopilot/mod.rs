@@ -46,6 +46,9 @@ pub const SOONEST: chrono::Duration = DRAIN.checked_add(&chrono::Duration::minut
 /// The longest a run can be set to go for.
 const LONGEST: chrono::Duration = chrono::Duration::days(7);
 
+/// How long an aimed run can be stuck, with nothing it may start and nothing of its own to move it, before it ends.
+pub const STUCK_FOR: chrono::Duration = chrono::Duration::hours(12);
+
 /// The proposal kinds a run's standing approval covers.
 const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
 
@@ -111,8 +114,9 @@ pub struct Run {
     /// The time picked; for a run aimed at an item, [`LONGEST`] from its start.
     pub ends_at: DateTime<Utc>,
     pub stopped_at: Option<DateTime<Utc>>,
-    /// `ended` at its time, `spent` once its last window has nothing to start, `stopped` by the owner, or for an aimed run, `done` once its target is done and `dropped`
-    /// once it's dropped or gone.
+    /// `ended` at its time, `spent` once its last window has nothing to start, `stopped` by the owner, or for an aimed
+    /// run, `done` once its target is done, `dropped` once it's dropped or gone, and `stuck` once it has been stuck for
+    /// [`STUCK_FOR`].
     pub stop_reason: Option<String>,
     /// Whether its sessions were let go to finish when it stopped, rather than held.
     pub released: bool,
@@ -122,6 +126,11 @@ pub struct Run {
     pub target: Option<Uuid>,
     /// The session started alongside an aimed run to groom what its target needs that isn't marked unattended.
     pub groomer: Option<Uuid>,
+    /// What it waited on when its last pass with a free slot found nothing it may start (empty for a run until a
+    /// time); `None` once it starts or wakes something, or its slots are full.
+    pub waiting_on: Option<sqlx::types::Json<Vec<Waiting>>>,
+    /// Since when an aimed run has been stuck: nothing it may start, and nothing of its own to move it ([`moving`]).
+    pub stuck_since: Option<DateTime<Utc>>,
 }
 
 impl Run {
@@ -131,7 +140,8 @@ impl Run {
     }
 }
 
-const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, stop_requested_at, target, groomer";
+const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, \
+                           stop_requested_at, target, groomer, waiting_on, stuck_since";
 
 /// A session a run started or woke.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -814,6 +824,124 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
     Ok(first.map_or(Pick::Nothing, |item| Pick::Start(Box::new(item))))
 }
 
+/// An item an aimed run needs and can't start, when it finds nothing it may start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub item_id: Uuid,
+    pub title: String,
+    /// `owner` for one they have to mark unattended or finish (or start again, once this run has started it), or
+    /// `session` for one active under a session, which moves it.
+    pub on: String,
+    pub session_id: Option<Uuid>,
+}
+
+/// What a run that finds nothing it may start waits on: for an aimed run, the open items its target needs that it
+/// won't start, and those active under a session. A parent with open parts waits on those instead. Nothing for a run
+/// until a time, which has no list of what it needs.
+pub async fn waiting_on(db: &PgPool, run: &Run) -> sqlx::Result<Vec<Waiting>> {
+    let Some(target) = run.target else {
+        return Ok(Vec::new());
+    };
+    let needs = crate::work::needs(db, &run.owner, run.graph_id, target)
+        .await?
+        .unwrap_or_default();
+    let started: Vec<Uuid> = sqlx::query_scalar(
+        "select item_id from autopilot_run_sessions where run_id = $1 and item_id is not null",
+    )
+    .bind(run.id)
+    .fetch_all(db)
+    .await?;
+    let mut waiting = Vec::new();
+    for item in &needs {
+        let has_parts = needs.iter().any(|part| part.parent_id == Some(item.id));
+        let wait = |on: &str, session_id| Waiting {
+            item_id: item.id,
+            title: item.title.clone(),
+            on: on.into(),
+            session_id,
+        };
+        match item.state.as_str() {
+            "active" => {
+                let session = item
+                    .links
+                    .iter()
+                    .find(|l| l.kind == "session" && l.status == "open")
+                    .and_then(|l| l.target.parse().ok());
+                waiting.push(wait("session", session));
+            }
+            "open" if has_parts => {}
+            "open"
+                if !item.unattended
+                    || started.contains(&item.id)
+                    || item.wrap_up().is_some_and(|w| w.run_id == Some(run.id)) =>
+            {
+                waiting.push(wait("owner", None));
+            }
+            _ => {}
+        }
+    }
+    Ok(waiting)
+}
+
+/// Whether anything of a run's own can still move it: a session of its holding a slot, or parked with an item it's on,
+/// an open pull request or a pending proposal of any session it started or woke, or its groomer still at it.
+pub async fn moving(db: &PgPool, run: &Run) -> sqlx::Result<bool> {
+    Ok(db::run_moving(db, run.id).await? || grooming(db, run).await?)
+}
+
+/// Records that a pass with a free slot found nothing for `run` to start, and what it waits on. An aimed run that
+/// nothing of its own can move is stuck: since now, unless it was already, waiting on the same. Says whether it has
+/// been stuck for [`STUCK_FOR`], and is to end.
+pub async fn nothing_ready(
+    db: &PgPool,
+    run: &Run,
+    now: DateTime<Utc>,
+) -> sqlx::Result<(Vec<Waiting>, bool)> {
+    let waiting = waiting_on(db, run).await?;
+    let stuck = run.target.is_some() && !moving(db, run).await?;
+    let since: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "update autopilot_runs set \
+           stuck_since = case when not $3 then null \
+             when stuck_since is not null and waiting_on = $2 then stuck_since else $4 end, \
+           waiting_on = $2 \
+         where id = $1 returning stuck_since",
+    )
+    .bind(run.id)
+    .bind(sqlx::types::Json(&waiting))
+    .bind(stuck)
+    .bind(now)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    let due = since.is_some_and(|since| now - since >= STUCK_FOR);
+    Ok((waiting, due))
+}
+
+/// How many of a run's `slots` are taken now; one taken moves the run ([`moved`]), and all of them taken leaves what
+/// it waited on for a free one out of date.
+pub async fn taken_now(db: &PgPool, run: Uuid, slots: i32) -> sqlx::Result<i64> {
+    let taken = slots_taken(db, run).await?;
+    if taken > 0 {
+        moved(db, run, taken >= i64::from(slots)).await?;
+    }
+    Ok(taken)
+}
+
+/// Records that something of `run`'s moved it: a session it started or woke, or one holding a slot. With `waiting_done`
+/// (it started or woke one, or its slots are full), what it waited on for a free slot is out of date too.
+pub async fn moved(db: &PgPool, run: Uuid, waiting_done: bool) -> sqlx::Result<()> {
+    sqlx::query(
+        "update autopilot_runs set stuck_since = null, \
+           waiting_on = case when $2 then null else waiting_on end \
+         where id = $1 and (stuck_since is not null or ($2 and waiting_on is not null))",
+    )
+    .bind(run)
+    .bind(waiting_done)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// The first message of a session a run starts for `item`: the item, and that nobody is there to answer.
 pub fn first_message(item: &crate::work::Item, graph: &str, excluded: &[String]) -> String {
     let mut text = format!("Work on \"{}\".\n\n", item.title);
@@ -1191,11 +1319,13 @@ async fn fill_slots(
     settings: &Settings,
     pass: &mut pace::Pass,
 ) -> anyhow::Result<()> {
+    // Before anything that can end the pass early, so a session holding a slot resets the stuck clock whatever else.
+    let taken = taken_now(&state.db, run.id, settings.slots).await?;
     let measure = match pace::measure(state, run).await? {
         Ok(measure) => measure,
         Err(why) => {
             tracing::warn!(run = %run.id, why, "not starting sessions for an autopilot run");
-            pass.unmeasurable(slots_taken(&state.db, run.id).await?, why);
+            pass.unmeasurable(taken, why);
             return Ok(());
         }
     };
@@ -1206,7 +1336,7 @@ async fn fill_slots(
         if !still_starting(&state.db, run.id).await? {
             return Ok(());
         }
-        let taken = slots_taken(&state.db, run.id).await?;
+        let taken = taken_now(&state.db, run.id, settings.slots).await?;
         // A paced run decides with its slots full too, so what it shows is how it stands now.
         if let Some(measure) = &measure {
             let last_added = pace::last_added(&state.db, run.id).await?;
@@ -1270,10 +1400,27 @@ async fn fill_slots(
                 tracing::info!(session = %id, item = %item.id, run = %run.id, "autopilot started a session");
                 pass.started.push((id, item.id));
             }
-            Pick::Nothing => return Ok(()),
+            Pick::Nothing => {
+                let (waiting, due) = nothing_ready(&state.db, run, Utc::now()).await?;
+                pass.nothing_ready = Some(waiting);
+                if let Some(last) = pass.decisions.last_mut() {
+                    last.pace.waiting = Some(NOTHING_READY.to_owned());
+                    last.pace.waiting_for = Some("nothing_ready");
+                }
+                if due {
+                    stop_locked(state, run, "stuck", false).await?;
+                    pass.ended = true;
+                    tracing::info!(run = %run.id, "an autopilot run ended: it was stuck on what only the owner moves");
+                }
+                return Ok(());
+            }
         }
+        moved(&state.db, run.id, true).await?;
     }
 }
+
+/// Why a run with a free slot starts nothing, when nothing it may start is ready.
+pub const NOTHING_READY: &str = "nothing it may start is ready";
 
 /// Whether a run still starts and wakes sessions: not stopped, and short of [`DRAIN`] before its end.
 pub async fn still_starting(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
