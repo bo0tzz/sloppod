@@ -105,7 +105,7 @@ impl Reach {
     }
 
     /// One that also reaches local addresses, for tests' servers on loopback.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn local(idle: Duration) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))

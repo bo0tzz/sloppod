@@ -1,0 +1,21 @@
+[package]
+name = "sloppod-enforcer"
+description = "Cilium as sloppod's enforcer, and the runtime's certificate authority"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sloppod-contracts.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+rcgen.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

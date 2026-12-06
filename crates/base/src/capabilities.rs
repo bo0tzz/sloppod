@@ -5,7 +5,7 @@
 
 use sloppod_contracts::{Grant, SessionContext, capability};
 
-use crate::credentials::{CHATGPT, CLAUDE, ENDPOINT};
+use crate::credential_kinds::{CHATGPT, CLAUDE, ENDPOINT};
 
 /// Where a capability stands in a new session's starting set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

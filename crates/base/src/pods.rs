@@ -1,5 +1,7 @@
 //! Which pod belongs to which session, from a watch on session pods.
 
+use std::collections::BTreeMap;
+
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::Api;
@@ -9,6 +11,11 @@ use sloppod_contracts::Unschedulable;
 use uuid::Uuid;
 
 pub const SESSION_LABEL: &str = "sloppod.dev/session";
+
+/// The labels a session's egress policy selects its pod by.
+pub fn pod_labels(session_id: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([(SESSION_LABEL.to_owned(), session_id.to_owned())])
+}
 
 #[derive(Clone)]
 pub struct PodIndex {
