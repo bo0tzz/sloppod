@@ -4344,6 +4344,113 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_long_parked_session_without_a_final_report_is_checked_once(db: PgPool) {
+    use sloppod_protocol::link::Checkout;
+    let ids = |rows: Vec<db::SessionRow>| rows.into_iter().map(|s| s.id).collect::<Vec<_>>();
+    let to_check = |db: PgPool, quiet_since: DateTime<Utc>| async move {
+        ids(db::due_for_archive_check(&db, quiet_since).await.unwrap())
+    };
+    let due = |db: PgPool, quiet_since: DateTime<Utc>| async move {
+        ids(db::due_for_archive(&db, Some(quiet_since)).await.unwrap())
+    };
+    let clean = || Checkout {
+        path: "repo".to_owned(),
+        head: Some("abc".to_owned()),
+        uncommitted: false,
+        unpushed: 0,
+    };
+    let quiet = |db: PgPool, id: Uuid, days: i64| async move {
+        sqlx::query(
+            "update sessions set active_at = now() - make_interval(days => $2::int) where id = $1",
+        )
+        .bind(id)
+        .bind(days as i32)
+        .execute(&db)
+        .await
+        .unwrap();
+    };
+    let since = || Utc::now() - Duration::days(14);
+
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    quiet(db.clone(), s, 20).await;
+    assert_eq!(to_check(db.clone(), since()).await, [s], "never reported");
+    // A clean report that wasn't taken as the pod stopped isn't enough either.
+    db::set_checkouts(&db, s, &[clean()], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(to_check(db.clone(), since()).await, [s]);
+    assert!(due(db.clone(), since()).await.is_empty());
+
+    // Woken for the check, its quiet counts from before the wake, and it isn't checked again.
+    db::begin_archive_check(&db, s).await.unwrap();
+    assert!(
+        to_check(db.clone(), since()).await.is_empty(),
+        "parked still"
+    );
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    quiet(db.clone(), s, 0).await;
+    assert!(
+        db::archive_check_running(&db, Utc::now() - Duration::minutes(10))
+            .await
+            .unwrap()
+    );
+    assert_eq!(ids(db::checked_for_archive(&db).await.unwrap()), [s]);
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    db::set_checkouts(&db, s, &[clean()], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        !db::archive_check_running(&db, Utc::now() - Duration::minutes(10))
+            .await
+            .unwrap()
+    );
+    assert!(
+        to_check(db.clone(), since()).await.is_empty(),
+        "checked once"
+    );
+    assert_eq!(due(db.clone(), since()).await, [s]);
+    // Any other wake makes it active again.
+    db::end_archive_quiet(&db, s).await.unwrap();
+    assert!(due(db.clone(), since()).await.is_empty());
+
+    // So does a turn during the check.
+    let t = session(&db, "dev").await;
+    db::set_phase(&db, t, Phase::Parked).await.unwrap();
+    quiet(db.clone(), t, 20).await;
+    db::begin_archive_check(&db, t).await.unwrap();
+    db::set_phase(&db, t, Phase::Working).await.unwrap();
+    quiet(db.clone(), t, 0).await;
+    db::set_phase(&db, t, Phase::Idle).await.unwrap();
+    assert!(db::checked_for_archive(&db).await.unwrap().is_empty());
+    db::set_phase(&db, t, Phase::Parked).await.unwrap();
+    db::set_checkouts(&db, t, &[clean()], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(due(db.clone(), since()).await.is_empty());
+
+    // Not one quiet for less, pinned, or with a final report already.
+    let u = session(&db, "dev").await;
+    db::set_phase(&db, u, Phase::Parked).await.unwrap();
+    quiet(db.clone(), u, 3).await;
+    assert!(
+        to_check(db.clone(), since()).await.is_empty(),
+        "not quiet long enough"
+    );
+    quiet(db.clone(), u, 20).await;
+    db::set_pinned(&db, u, true).await.unwrap();
+    assert!(to_check(db.clone(), since()).await.is_empty(), "pinned");
+    db::set_pinned(&db, u, false).await.unwrap();
+    db::set_checkouts(&db, u, &[clean()], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        to_check(db.clone(), since()).await.is_empty(),
+        "final report"
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(db: PgPool) {
     use crate::definitions::{self, Added};
     use crate::sources::{Fake, Sources};

@@ -1050,6 +1050,7 @@ async fn wake_as(
                 crate::autopilot::release_held(&state.db, session.id).await?;
             }
             db::set_woken_for_news(&state.db, session.id, news).await?;
+            db::end_archive_quiet(&state.db, session.id).await?;
             // Woken, it has more to do, and declares itself done again once it has.
             db::set_finished(&state.db, session.id, None).await?;
             place(state, &current, why).await?;
@@ -1200,7 +1201,8 @@ pub async fn park_idle(state: &AppState) {
 
 /// Archives the parked sessions due for it (ADR 25): those the owner asked to have archived, those whose archiving
 /// began and didn't finish, and those parked and quiet for the cluster's `session.archiveAfter` that aren't pinned
-/// and whose last checkout report read every checkout and shows no work unpushed.
+/// and whose last checkout report read every checkout and shows no work unpushed. Then checks one that has no such
+/// report ([`check_for_archive`]).
 pub async fn archive_parked(state: &AppState) {
     let quiet_since = archive_quiet_since(state);
     let sessions = match db::due_for_archive(&state.db, quiet_since).await {
@@ -1218,6 +1220,104 @@ pub async fn archive_parked(state: &AppState) {
             Err(e) => tracing::warn!(session = %session.id, error = %e, "archiving a session"),
         }
     }
+    if let Some(quiet_since) = quiet_since {
+        check_for_archive(state, quiet_since).await;
+    }
+}
+
+/// Why a session is woken, and parked again, to check it for archiving.
+const ARCHIVE_CHECK: &str = "archive_check";
+
+/// How long a check for archiving holds the next one back: one whose session never comes up holds none back for long.
+const ARCHIVE_CHECK_MAY_TAKE: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Takes the final checkout report of parked sessions that would be archived by time but have none (ADR 25), so
+/// that the next sweep archives one whose work it shows all pushed: those parked before the report was taken as the
+/// pod stops, which would otherwise be left for the owner to archive one by one. Each is woken once, without a turn,
+/// and parked again as soon as it's idle, which takes the report. One at a time, so they don't crowd the cluster; and
+/// its quiet still counts from before the wake unless a turn or another wake comes meanwhile.
+async fn check_for_archive(state: &AppState, quiet_since: chrono::DateTime<chrono::Utc>) {
+    match db::checked_for_archive(&state.db).await {
+        Ok(checked) => {
+            for session in checked {
+                match park_quiet(state, &session, ARCHIVE_CHECK).await {
+                    Ok(true) => {
+                        tracing::info!(session = %session.id, "parked a session checked for archiving")
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::info!(session = %session.id, error = %e, "not parking a session checked for archiving now")
+                    }
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "listing sessions checked for archiving"),
+    }
+    match db::archive_check_running(&state.db, chrono::Utc::now() - ARCHIVE_CHECK_MAY_TAKE).await {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "asking whether a session is being checked for archiving");
+            return;
+        }
+    }
+    let due = match db::due_for_archive_check(&state.db, quiet_since).await {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing parked sessions to check for archiving");
+            return;
+        }
+    };
+    for session in due {
+        // A session held after its autopilot run would take the news waiting for it in a turn (ADR 32).
+        match crate::autopilot::held(&state.db, session.id).await {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(e) => {
+                tracing::warn!(session = %session.id, error = %e, "asking whether a session is held");
+                continue;
+            }
+        }
+        let woke = if session.parent_id.is_none() {
+            wake_to_check(state, &session).await.map(|()| true)
+        } else {
+            within_tree_limit(&state.db, session.id, || wake_to_check(state, &session)).await
+        };
+        match woke {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(session = %session.id, error = %e, "waking a session to check it for archiving");
+                return;
+            }
+        }
+    }
+}
+
+/// Wakes a parked session to check it for archiving ([`check_for_archive`]), if it's still one to check.
+async fn wake_to_check(state: &AppState, session: &db::SessionRow) -> anyhow::Result<()> {
+    let may = |current: &db::SessionRow| {
+        !current.pinned
+            && current.deleted_at.is_none()
+            && current.archived_at.is_none()
+            && current.archive_started_at.is_none()
+            && current.archive_requested_at.is_none()
+    };
+    state
+        .hub
+        .wake_if(session.id, may, || async {
+            tracing::info!(session = %session.id, "waking a parked session to take its checkout report before archiving");
+            db::begin_archive_check(&state.db, session.id).await?;
+            let current = db::get_session(&state.db, session.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the session is gone"))?;
+            place(state, &current, ARCHIVE_CHECK).await?;
+            state
+                .events
+                .emit(session.id, crate::events::woken(ARCHIVE_CHECK, false));
+            Ok(())
+        })
+        .await
 }
 
 /// How long ago a parked session has to have gone quiet to be archived by time; `None` when that's off.
