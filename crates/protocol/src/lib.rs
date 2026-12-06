@@ -774,6 +774,22 @@ pub mod link {
         if name.is_empty() { "file".into() } else { name }
     }
 
+    /// The `n`th name for an upload called `name` (an [`upload_file_name`]), for when the ones before are taken:
+    /// `name` itself, then `-2`, `-3`... before its extension, its stem cut to stay within [`MAX_UPLOAD_NAME`].
+    pub fn numbered_upload_name(name: &str, n: u32) -> String {
+        if n <= 1 {
+            return name.to_owned();
+        }
+        let (stem, ext) = match name.rfind('.') {
+            Some(at) if at > 0 => name.split_at(at),
+            _ => (name, ""),
+        };
+        let suffix = format!("-{n}");
+        let room = MAX_UPLOAD_NAME.saturating_sub(suffix.len() + ext.len());
+        let stem = stem[..stem.len().min(room)].trim_end_matches(['.', '_']);
+        upload_file_name(&format!("{stem}{suffix}{ext}"))
+    }
+
     /// Whether `name` is one [`upload_file_name`] would give: safe to write in [`UPLOADS_DIR`].
     pub fn is_upload_file_name(name: &str) -> bool {
         upload_file_name(name) == name
@@ -1090,7 +1106,9 @@ mod transcript_name_tests {
 
 #[cfg(test)]
 mod upload_name_tests {
-    use super::link::{MAX_UPLOAD_NAME, is_upload_file_name, upload_file_name};
+    use super::link::{
+        MAX_UPLOAD_NAME, is_upload_file_name, numbered_upload_name, upload_file_name,
+    };
 
     #[test]
     fn an_uploaded_files_name_stays_in_its_directory() {
@@ -1125,6 +1143,16 @@ mod upload_name_tests {
         assert_eq!(safe.len(), MAX_UPLOAD_NAME);
         assert!(safe.ends_with("a.pdf"));
         assert!(is_upload_file_name(&safe));
+        // Numbered names stay within the cap, and stay names the supervisor writes.
+        for n in [2, 10, 999] {
+            let numbered = numbered_upload_name(&safe, n);
+            assert_eq!(numbered.len(), MAX_UPLOAD_NAME, "{numbered}");
+            assert!(numbered.ends_with(&format!("-{n}.pdf")), "{numbered}");
+            assert!(is_upload_file_name(&numbered), "{numbered}");
+        }
+        assert_eq!(numbered_upload_name("report.pdf", 1), "report.pdf");
+        assert_eq!(numbered_upload_name("report.pdf", 2), "report-2.pdf");
+        assert_eq!(numbered_upload_name("data", 3), "data-3");
         assert_eq!(upload_file_name(&"é".repeat(300)), "file");
         let mixed = upload_file_name(&"aé".repeat(300));
         assert!(mixed.len() <= MAX_UPLOAD_NAME && is_upload_file_name(&mixed));

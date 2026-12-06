@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use base64::Engine;
-use sloppod_protocol::link::{FromSupervisor, UPLOADS_DIR, is_upload_file_name};
+use sloppod_protocol::link::{
+    FromSupervisor, UPLOADS_DIR, is_upload_file_name, numbered_upload_name,
+};
 use uuid::Uuid;
 
 pub struct Uploads {
@@ -92,15 +94,11 @@ impl Uploads {
     /// Moves a written file to `name` in the directory, or to a name made unique from it when another file has that
     /// one. A file that's already there with the same content is the same upload sent again: it stays where it is.
     fn place(&self, part: &Path, name: &str) -> anyhow::Result<PathBuf> {
-        let (stem, ext) = match name.rfind('.') {
-            Some(at) if at > 0 => name.split_at(at),
-            _ => (name, ""),
-        };
         for n in 1..1000 {
-            let candidate = match n {
-                1 => name.to_owned(),
-                n => format!("{stem}-{n}{ext}"),
-            };
+            let candidate = numbered_upload_name(name, n);
+            if !is_upload_file_name(&candidate) {
+                bail!("{candidate:?} isn't a name an uploaded file can have");
+            }
             let target = self.dir.join(&candidate);
             if target.parent() != Some(self.dir.as_path()) {
                 bail!("{candidate:?} is outside the uploads directory");
@@ -204,6 +202,18 @@ mod tests {
         let again = upload(&mut uploads, id, "data", b"same").unwrap();
         assert_eq!(once, again);
         assert_eq!(once, home.join("uploads/data"));
+    }
+
+    #[test]
+    fn a_long_name_that_is_taken_is_made_unique_within_the_cap() {
+        let home = home("long");
+        let mut uploads = Uploads::new(&home);
+        let name = sloppod_protocol::link::upload_file_name(&format!("{}.pdf", "r".repeat(300)));
+        upload(&mut uploads, Uuid::new_v4(), &name, b"one").unwrap();
+        let second = upload(&mut uploads, Uuid::new_v4(), &name, b"two").unwrap();
+        let file_name = second.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.ends_with("-2.pdf"), "{file_name}");
+        assert!(is_upload_file_name(file_name), "{file_name}");
     }
 
     #[test]

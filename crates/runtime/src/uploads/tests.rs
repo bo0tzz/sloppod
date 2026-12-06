@@ -285,3 +285,25 @@ async fn a_file_no_prompt_links_within_a_day_is_swept(db: PgPool) {
     assert!(stored(&db, id, unlinked.id).await.unwrap().is_none());
     assert!(stored(&db, id, fresh.id).await.unwrap().is_some());
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_long_name_taken_already_is_numbered_within_the_cap(db: PgPool) {
+    let id = session(&db, "alice").await;
+    let long = format!("{}.pdf", "r".repeat(300));
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        let upload = create(&db, "alice", Some(id), &long, "application/pdf", b"x")
+            .await
+            .unwrap();
+        let name = upload.path.rsplit('/').next().unwrap().to_owned();
+        // What the supervisor checks before it writes.
+        assert!(is_upload_file_name(&name), "{name}");
+        assert!(name.len() <= MAX_UPLOAD_NAME, "{name}");
+        names.push(name);
+    }
+    assert!(
+        names[1].ends_with("-2.pdf") && names[2].ends_with("-3.pdf"),
+        "{names:?}"
+    );
+    assert_ne!(names[0], names[1]);
+}

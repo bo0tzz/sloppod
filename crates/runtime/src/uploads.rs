@@ -13,7 +13,7 @@ use axum::routing::post;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sloppod_protocol::api::Upload;
-use sloppod_protocol::link::{UPLOADS_DIR, upload_file_name};
+use sloppod_protocol::link::{UPLOADS_DIR, numbered_upload_name, upload_file_name};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -214,17 +214,10 @@ pub async fn create(
     Ok(upload)
 }
 
-/// `name`, or `name` with `-2`, `-3`... before its extension, whichever isn't `taken`.
+/// The first of `name`'s numbered names ([`numbered_upload_name`]) that isn't `taken`.
 fn unique(name: &str, taken: &[String]) -> String {
-    let (stem, ext) = match name.rfind('.') {
-        Some(at) if at > 0 => name.split_at(at),
-        _ => (name, ""),
-    };
     (1..)
-        .map(|n| match n {
-            1 => name.to_owned(),
-            n => format!("{stem}-{n}{ext}"),
-        })
+        .map(|n| numbered_upload_name(name, n))
         .find(|candidate| !taken.contains(candidate))
         .expect("a free name")
 }

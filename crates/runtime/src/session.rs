@@ -372,6 +372,8 @@ pub struct Live {
     switching: Mutex<()>,
     /// The session's workspace-volume reports, one at a time and in the order they came in (#479).
     reports: Mutex<Reports>,
+    /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
+    delivering: Mutex<()>,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
@@ -813,6 +815,7 @@ impl Hub {
                     egress: Mutex::default(),
                     switching: Mutex::default(),
                     reports: Mutex::default(),
+                    delivering: Mutex::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     commands: StdMutex::default(),
@@ -1341,6 +1344,13 @@ impl Hub {
                         .await;
                 }
             }
+            // The first message's files are written while it's still stored, so a link that goes meanwhile leaves it
+            // for the next agent rather than losing it.
+            let mut pending = pending;
+            let delivered = match pending.as_mut() {
+                Some(blocks) => self.deliver_uploads(id, &taken_for, blocks).await.is_ok(),
+                None => true,
+            };
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
             // the user's message, which is what the prompt's guidance about them tells the agent to expect.
             let mut blocks: Vec<Value> = queued
@@ -1364,6 +1374,7 @@ impl Hub {
                     .agent
                     .as_ref()
                     .is_some_and(|a| Arc::ptr_eq(a, &taken_for));
+                let current = current && delivered;
                 match (&state.agent_session_id, current) {
                     (Some(agent_session_id), true) => {
                         let agent_session_id = agent_session_id.clone();
@@ -2675,6 +2686,11 @@ impl Hub {
         agent: &Arc<AgentConn>,
         prompt: &mut [Value],
     ) -> Result<(), RpcError> {
+        if !prompt.iter().any(|b| crate::uploads::linked(b).is_some()) {
+            return Ok(());
+        }
+        let live = self.live(id);
+        let _delivering = live.delivering.lock().await;
         for block in prompt.iter_mut() {
             let Some(upload) = crate::uploads::linked(block) else {
                 continue;
