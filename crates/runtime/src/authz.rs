@@ -3,17 +3,18 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
-use envoy_types::ext_authz::v3::pb::{
-    Authorization, AuthorizationServer, CheckRequest, CheckResponse, HeaderAppendAction,
-    HttpStatusCode,
-};
-use envoy_types::ext_authz::v3::{
-    CheckResponseExt, DeniedHttpResponseBuilder, OkHttpResponseBuilder,
-};
 use sloppod_contracts::{Decision, HttpRequest, header_ops};
 use tonic::{Request, Response, Status};
 
 use crate::{AppState, db, sent_links};
+
+mod ext_authz;
+
+use ext_authz::{
+    APPEND_IF_EXISTS_OR_ADD, Authorization, AuthorizationServer, CheckRequest, CheckResponse,
+    DeniedHttpResponse, HeaderValueOption, HttpResponse, HttpStatus, OVERWRITE_IF_EXISTS_OR_ADD,
+    OkHttpResponse,
+};
 
 pub struct Authorizer {
     state: AppState,
@@ -27,32 +28,42 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn allow(set_headers: Vec<(String, String)>, remove_headers: Vec<String>) -> CheckResponse {
+    CheckResponse {
+        status: Some(Status::ok("allowed").into()),
+        http_response: Some(HttpResponse::Ok(OkHttpResponse {
+            headers: set_headers
+                .into_iter()
+                .map(|(name, value)| {
+                    HeaderValueOption::new(name, value, OVERWRITE_IF_EXISTS_OR_ADD)
+                })
+                .collect(),
+            headers_to_remove: remove_headers,
+        })),
+    }
+}
+
 fn deny(message: &str) -> CheckResponse {
     deny_with(403, message, None)
 }
 
 fn deny_with(status: u16, message: &str, content_type: Option<&str>) -> CheckResponse {
     let code = match status {
-        200 => HttpStatusCode::Ok,
-        401 => HttpStatusCode::Unauthorized,
-        404 => HttpStatusCode::NotFound,
-        429 => HttpStatusCode::TooManyRequests,
-        503 => HttpStatusCode::ServiceUnavailable,
-        _ => HttpStatusCode::Forbidden,
+        200 | 401 | 404 | 429 | 503 => status,
+        _ => 403,
     };
-    let mut denied = DeniedHttpResponseBuilder::new();
-    denied
-        .set_http_status(code)
-        .add_header(
-            "content-type",
-            content_type.unwrap_or("text/plain; charset=utf-8"),
-            None,
-            false,
-        )
-        .set_body(message);
-    let mut response = CheckResponse::with_status(Status::permission_denied(message.trim()));
-    response.set_http_response(denied);
-    response
+    CheckResponse {
+        status: Some(Status::permission_denied(message.trim()).into()),
+        http_response: Some(HttpResponse::Denied(DeniedHttpResponse {
+            status: Some(HttpStatus { code: code.into() }),
+            headers: vec![HeaderValueOption::new(
+                "content-type",
+                content_type.unwrap_or("text/plain; charset=utf-8"),
+                APPEND_IF_EXISTS_OR_ADD,
+            )],
+            body: message.into(),
+        })),
+    }
 }
 
 impl Authorizer {
@@ -177,21 +188,7 @@ impl Authorizer {
             } => {
                 tracing::info!(session = %session_id, method = %request.method, %host, path = %request.path_only(), "allow");
                 let (set_headers, remove_headers) = header_ops(set_headers, remove_headers);
-                let mut ok = OkHttpResponseBuilder::new();
-                for name in remove_headers {
-                    ok.remove_header(name);
-                }
-                for (name, value) in set_headers {
-                    ok.add_header(
-                        name,
-                        value,
-                        Some(HeaderAppendAction::OverwriteIfExistsOrAdd),
-                        false,
-                    );
-                }
-                let mut response = CheckResponse::with_status(Status::ok("allowed"));
-                response.set_http_response(ok);
-                response
+                allow(set_headers, remove_headers)
             }
             Decision::Deny {
                 status,
@@ -218,17 +215,88 @@ impl Authorization for Authorizer {
 /// The address the request was on its way to, as the listener saw the connection: the session's original
 /// destination, which Cilium redirected to the listener.
 fn destination(check: &CheckRequest) -> Option<IpAddr> {
-    let address = check
+    check
         .attributes
         .as_ref()?
         .destination
         .as_ref()?
         .address
-        .as_ref()?;
-    match address.address.as_ref()? {
-        envoy_types::pb::envoy::config::core::v3::address::Address::SocketAddress(socket) => {
-            socket.address.parse().ok()
-        }
-        _ => None,
+        .as_ref()?
+        .socket_address
+        .as_ref()?
+        .address
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    // The bytes below were encoded by envoy-types 0.7.7 (Envoy's own messages, every field set), so these tests hold
+    // the hand-declared subset to the wire format.
+
+    #[test]
+    fn reads_a_check_request() {
+        let check = CheckRequest::decode(&unhex(concat!(
+            "0ada010a1c0a140a12120831302e302e302e3518a01f2a01723001120173220170121a0a180a16120c3134302e38322e3131322e",
+            "3318bb032a01723001226d126b0a036964311204504f53541a200a0c436f6e74656e742d5479706512106170706c69636174696f",
+            "6e2f6a736f6e220c2f7265706f732f783f793d312a126170692e6769746875622e636f6d3a3434333205687474707348075208",
+            "485454502f312e3162077b2261223a317d522f0a0773657373696f6e122430313935643361302d303030302d373030302d38",
+            "3030302d303030303030303030303030",
+        ))[..])
+        .unwrap();
+        let attributes = check.attributes.as_ref().unwrap();
+        assert_eq!(
+            attributes.context_extensions["session"],
+            "0195d3a0-0000-7000-8000-000000000000"
+        );
+        let http = attributes.request.as_ref().unwrap().http.as_ref().unwrap();
+        assert_eq!(http.method, "POST");
+        assert_eq!(http.host, "api.github.com:443");
+        assert_eq!(http.path, "/repos/x?y=1");
+        assert_eq!(http.headers["Content-Type"], "application/json");
+        assert_eq!(http.body, "");
+        assert_eq!(http.raw_body, b"{\"a\":1}");
+        assert_eq!(destination(&check), Some("140.82.112.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn writes_a_denial() {
+        assert_eq!(
+            hex(&deny_with(429, "sloppod: no.\n", None).encode_to_vec()),
+            concat!(
+                "0a100807120c736c6f70706f643a206e6f2e12410a0308ad03122b0a290a0c636f6e74656e742d747970651219746578742f",
+                "706c61696e3b20636861727365743d7574662d381a0d736c6f70706f643a206e6f2e0a",
+            )
+        );
+    }
+
+    #[test]
+    fn writes_an_allowance() {
+        assert_eq!(
+            hex(&allow(
+                vec![("authorization".into(), "Bearer t".into())],
+                vec!["authorization".into()]
+            )
+            .encode_to_vec()),
+            concat!(
+                "0a091207616c6c6f7765641a2e121d0a190a0d617574686f72697a6174696f6e1208426561726572207418022a0d617574686f",
+                "72697a6174696f6e",
+            )
+        );
     }
 }
