@@ -2,6 +2,7 @@ import { modalManager, toastManager, type ActionItem } from '@immich/ui';
 import {
   mdiArchiveArrowDownOutline,
   mdiArchiveArrowUpOutline,
+  mdiCheckAll,
   mdiPauseCircleOutline,
   mdiPencilOutline,
   mdiPinOffOutline,
@@ -10,6 +11,7 @@ import {
   mdiTrashCanOutline,
 } from '@mdi/js';
 import { api, type Session } from './api.ts';
+import { unread } from './presentation.ts';
 import RenameModal from './components/RenameModal.svelte';
 import { sessions } from './sessions.svelte.ts';
 
@@ -26,8 +28,8 @@ function failed(title: string, error: unknown) {
 }
 
 /**
- * The lifecycle actions on a session, as they apply (ADR 25): Rename, Pin/Unpin, Park/Wake, Archive/Resume and Delete. The session's own
- * menu and the sidebar's context menu offer the same ones, so they're kept here.
+ * The lifecycle actions on a session, as they apply (ADR 25): Rename, Pin/Unpin, Mark as read, Park/Wake, Archive/Resume
+ * and Delete. The session's own menu and the sidebar's context menu offer the same ones, so they're kept here.
  */
 export function sessionActions(session: Session, on: SessionActionHandlers = {}): ActionItem[] {
   const changed = (updated: Session) => {
@@ -57,6 +59,20 @@ export function sessionActions(session: Session, on: SessionActionHandlers = {})
         run(session.pinned ? "Couldn't unpin the session" : "Couldn't pin the session", () =>
           api.updateSession(session.id, { pinned: !session.pinned }),
         ),
+    },
+    {
+      title: 'Mark as read',
+      icon: mdiCheckAll,
+      $if: () => unread(session),
+      // Only the read position: the rest of this snapshot, taken when the menu opened, may be out of date by now. The
+      // runtime pushes the whole session as well, to the session's own view too.
+      onAction: async () => {
+        try {
+          sessions.read(session.id, (await api.setRead(session.id, session.reply_seq ?? 0)).seq);
+        } catch (error) {
+          failed("Couldn't mark the session read", error);
+        }
+      },
     },
     {
       title: 'Park',

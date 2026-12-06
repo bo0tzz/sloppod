@@ -84,6 +84,12 @@ class SessionStore {
     }
   }
 
+  /** Moves the user's read position in a listed session forward, leaving the rest of it as the list has it. */
+  read(id: string, seq: number) {
+    const session = this.list.find((existing) => existing.id === id);
+    if (session && seq > (session.read_seq ?? 0)) session.read_seq = seq;
+  }
+
   remove(id: string) {
     this.#removed.set(id, ++this.#removals);
     this.list = this.list.filter((session) => session.id !== id);

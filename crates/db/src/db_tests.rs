@@ -1804,6 +1804,38 @@ async fn a_users_read_position_only_moves_forward(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sessions_reply_seq_follows_its_agent_messages_only(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let reply_seq = async || {
+        db::get_session(&db, s)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .reply_seq
+    };
+    assert_eq!(reply_seq().await, None);
+
+    let (said, _) = db::append_event(
+        &db,
+        s,
+        &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_seq().await, Some(said));
+    // A tool call, a notice or the user's own message isn't a reply to read.
+    for update in [
+        json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read"}),
+        json!({"sessionUpdate": "notice", "severity": "info", "title": "Parked"}),
+        json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Thanks"}}),
+    ] {
+        db::append_event(&db, s, &update).await.unwrap();
+    }
+    assert_eq!(reply_seq().await, Some(said));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_claimed_volume_removal_cant_be_kept_and_is_retried_at_once(db: PgPool) {
     let id = session(&db, "dev").await;
     db::set_phase(&db, id, Phase::Stopped).await.unwrap();

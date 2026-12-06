@@ -525,3 +525,7 @@ export function planChangeText(change: WorkPlanChange, titles: Map<string, strin
 /** What a session's agent said it did when it declared itself done (`finish_session`), while it hasn't settled yet. */
 export const finishing = (session: Pick<Session, 'finished' | 'settled_at'>): string | undefined =>
   session.settled_at ? undefined : session.finished?.summary;
+
+/** Whether the session has a reply from its agent the user hasn't scrolled past yet, in any of their UIs. */
+export const unread = (session: Pick<Session, 'reply_seq' | 'read_seq'>): boolean =>
+  session.reply_seq !== undefined && session.reply_seq > (session.read_seq ?? 0);

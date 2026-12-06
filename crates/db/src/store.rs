@@ -385,6 +385,11 @@ pub mod memory {
             let mut events = self.events.lock().unwrap();
             let seq = events.len() as i64 + 1;
             events.push((id, seq, payload.clone()));
+            if payload["sessionUpdate"] == "agent_message_chunk"
+                && let Some(row) = self.sessions.lock().unwrap().get_mut(&id)
+            {
+                row.reply_seq = Some(seq);
+            }
             Ok((seq, at(seq)))
         }
 
