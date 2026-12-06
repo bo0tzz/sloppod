@@ -767,9 +767,9 @@ pub async fn set_settled(db: &PgPool, session: Uuid, settled: bool) -> sqlx::Res
 }
 
 /// Notes that the session's agent declared it done (`finish_session`), with what it said it did, or with `None` takes
-/// that back.
-pub async fn set_finished(db: &PgPool, session: Uuid, summary: Option<&str>) -> sqlx::Result<()> {
-    sqlx::query(
+/// that back; says whether it changed anything.
+pub async fn set_finished(db: &PgPool, session: Uuid, summary: Option<&str>) -> sqlx::Result<bool> {
+    let done = sqlx::query(
         "update sessions set finished_at = case when $2::text is null then null else now() end, finish_summary = $2 \
          where id = $1 and (finished_at is not null or $2::text is not null)",
     )
@@ -777,7 +777,7 @@ pub async fn set_finished(db: &PgPool, session: Uuid, summary: Option<&str>) -> 
     .bind(summary)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }
 
 pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
