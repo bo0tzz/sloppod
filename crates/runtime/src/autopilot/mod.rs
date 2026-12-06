@@ -582,12 +582,15 @@ async fn wind_down_locked(db: &PgPool, run: Uuid, reason: &str) -> sqlx::Result<
         > 0)
 }
 
+/// Whether the row of `sessions` in a query is held after its run ended ([`held`]).
+pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
+                        and r.stopped_at is not null)";
+
 /// Whether a session is held after its run ended (ADR 32): only the owner or the next run on the graph wakes it.
 pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "select exists (select 1 from sessions s join autopilot_runs r on r.id = s.autopilot_run \
-         where s.id = $1 and r.stopped_at is not null)",
-    )
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "select exists (select 1 from sessions where id = $1 and {HELD})"
+    )))
     .bind(session)
     .fetch_one(db)
     .await

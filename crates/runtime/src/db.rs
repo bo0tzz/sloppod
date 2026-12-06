@@ -806,7 +806,8 @@ pub async fn set_phase(db: &PgPool, id: Uuid, phase: Phase) -> sqlx::Result<Opti
     let stopped = phase == Phase::Stopped;
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set phase = $2, updated_at = now(), stopped_at = case when $3 then coalesce(stopped_at, now()) else stopped_at end, \
-         settled_at = case when $2 = 'parked' then settled_at end \
+         settled_at = case when $2 = 'parked' then settled_at end, \
+         archive_quiet_at = case when $2 in ('working', 'waiting') then null else archive_quiet_at end \
          where id = $1 and (phase <> 'stopped' or $3) returning {SESSION_COLUMNS}"
     )))
     .bind(id)
@@ -919,15 +920,81 @@ const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(chec
 /// Which parked sessions are to be archived (ADR 25), with `$1` the time they have to have been quiet since (null
 /// when archiving by time is off): one whose archiving began and didn't finish, one the owner asked to have archived,
 /// and one quiet since then that isn't pinned and whose last checkout report read every checkout and shows no work
-/// unpushed. One whose supervisor never reported is left: it may have work no report has shown. Not deleted ones,
-/// nor archived already.
+/// unpushed. One whose supervisor never reported is left: it may have work no report has shown, until a check takes
+/// one ([`due_for_archive_check`]), whose wake doesn't count as it being active. Not deleted ones, nor archived already.
 fn archive_due() -> String {
     format!(
         "phase = 'parked' and archived_at is null and deleted_at is null and purged_at is null \
          and (archive_started_at is not null or archive_requested_at is not null \
-           or (not pinned and active_at <= $1 and checkouts is not null and checkouts_complete and checkouts_final \
+           or (not pinned and coalesce(archive_quiet_at, active_at) <= $1 and {FINAL_REPORT} \
                and not {HAS_UNPUSHED_WORK}))"
     )
+}
+
+/// Whether the session's last checkout report read every checkout and was taken as its pod stopped.
+const FINAL_REPORT: &str = "checkouts is not null and checkouts_complete and checkouts_final";
+
+/// The parked sessions that would be archived by time but for a final checkout report (ADR 25), quiet since `$1`, the
+/// longest quiet first: from before the report was taken as the pod stops, or whose last one couldn't read every
+/// checkout. Each is checked once: woken, without a turn, and parked again, which takes one. Not one held after its
+/// autopilot run (ADR 32), which would take the news waiting for it in a turn.
+pub async fn due_for_archive_check(
+    db: &PgPool,
+    quiet_since: DateTime<Utc>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
+           and archive_started_at is null and archive_requested_at is null and deleted_at is null \
+           and purged_at is null and not pinned and active_at <= $1 and archive_checked_at is null \
+           and not ({FINAL_REPORT}) and not {} order by active_at",
+        crate::autopilot::HELD
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}
+
+/// Notes that a parked session is woken to check it for archiving: once, and its quiet counts from before this.
+pub async fn begin_archive_check(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set archive_checked_at = now(), archive_quiet_at = active_at where id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Whether a session woken since `since` to check it for archiving is still up for it.
+pub async fn archive_check_running(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from sessions where archive_checked_at > $1 and archive_quiet_at is not null \
+         and phase <> 'parked')",
+    )
+    .bind(since)
+    .fetch_one(db)
+    .await
+}
+
+/// The sessions woken to check them for archiving that are idle, with nothing but the check having happened: to park
+/// again.
+pub async fn checked_for_archive(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {SESSION_COLUMNS} from sessions where archive_quiet_at is not null and phase = 'idle'"
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// Something other than a check for archiving woke the session: its quiet counts from its activity again.
+pub async fn end_archive_quiet(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set archive_quiet_at = null where id = $1 and archive_quiet_at is not null",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// The parked sessions to archive ([`archive_due`]).
