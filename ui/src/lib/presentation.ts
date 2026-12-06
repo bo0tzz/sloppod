@@ -63,10 +63,9 @@ export function phaseShown(
   finished?: string,
 ): { label: string; color: Color; description: string } {
   const info = phases[phase] ?? { label: phase, color: 'secondary' as Color, description: '' };
-  const done = (until: string) => ({ label: 'Finished', color: 'success' as Color, description: `Finished: ${finished}\nIt moves to Done once ${until}` });
-  if (phase === 'parked' && finished !== undefined) {
-    return done('every pull request it opened has merged or closed, with nothing waiting on you');
-  }
+  const done = (then: string) => ({ label: 'Finished', color: 'success' as Color, description: `Finished: ${finished}\n${then}` });
+  // Parked before it settled, it isn't always settled later (only under autopilot), so this promises nothing.
+  if (phase === 'parked' && finished !== undefined) return done('Parked before it settled into Done');
   if (phase !== 'idle') return info;
   const open = waitingParts(waiting);
   if (open.length > 0) {
@@ -74,7 +73,7 @@ export function phaseShown(
   }
   if (finished !== undefined) {
     const running = commands ? `, and its commands have ended (${plural(commands, 'is', 'are')} still running)` : '';
-    return done(`every pull request it opened has merged or closed and it has been quiet for 5 minutes${running}`);
+    return done(`It moves to Done once every pull request it opened has merged or closed and it has been quiet for 5 minutes${running}`);
   }
   if (!commands) return info;
   const lines = commandLines?.length ? `:\n${commandLines.join('\n')}` : '';
