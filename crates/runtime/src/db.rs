@@ -706,18 +706,21 @@ pub async fn idle_since(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result
 
 /// The work sessions, not sub-sessions, whose work has landed (#509): they opened at least one pull request or
 /// declared themselves done, every one they opened was last seen merged or closed, nothing of theirs is on its way to becoming another (in review,
-/// sent back, pending or approved), they're idle and have been quiet since `quiet_since`, and nothing waits on the
-/// user.
+/// sent back, pending or approved), they're idle and have been quiet since `quiet_since` (`finished_quiet_since` for
+/// those that declared themselves done), and nothing waits on the user.
 pub async fn settled_after_pulls(
     db: &PgPool,
     quiet_since: DateTime<Utc>,
+    finished_quiet_since: DateTime<Utc>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with opened as ({OPENED_PULLS}) \
-         select {SESSION_COLUMNS} from sessions where phase = 'idle' and active_at <= $1 and {}",
+         select {SESSION_COLUMNS} from sessions where phase = 'idle' \
+           and active_at <= case when finished_at is null then $1 else $2 end and {}",
         work_landed()
     )))
     .bind(quiet_since)
+    .bind(finished_quiet_since)
     .fetch_all(db)
     .await
 }
