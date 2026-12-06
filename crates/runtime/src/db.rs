@@ -3750,6 +3750,21 @@ pub async fn branch_post_base(
     .map(Option::flatten)
 }
 
+/// The files `branch`'s post last said it changes, also once the post has ended (e.g. its pull request merged).
+pub async fn branch_post_files(
+    db: &PgPool,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<Option<Vec<String>>> {
+    sqlx::query_scalar(
+        "select files from board_posts where kind = 'branch' and repo = lower($1) and branch = $2",
+    )
+    .bind(repo)
+    .bind(branch)
+    .fetch_optional(db)
+    .await
+}
+
 /// Posts a plan of `session`'s to the owner's board of `repo`: what it means to do and the files or directories it
 /// touches, tied to `branch`, whose pull request ends it.
 pub async fn post_plan(

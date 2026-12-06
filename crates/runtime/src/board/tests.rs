@@ -13,6 +13,8 @@ struct Fake {
     compared: Mutex<Vec<(String, String)>>,
     /// How many comparisons fail before they work.
     failing: Mutex<u32>,
+    /// How many reads of the default branch fail before they work.
+    default_failing: Mutex<u32>,
     /// Branches GitHub says are gone.
     gone: Mutex<BTreeSet<String>>,
 }
@@ -29,6 +31,11 @@ impl Fake {
 #[async_trait]
 impl Source for Fake {
     async fn default_branch(&self, _: &str) -> anyhow::Result<String> {
+        let mut failing = self.default_failing.lock().unwrap();
+        if *failing > 0 {
+            *failing -= 1;
+            anyhow::bail!("GitHub is down");
+        }
         Ok("main".into())
     }
 
@@ -1105,26 +1112,25 @@ async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
             .await
             .unwrap();
     }
-    let seen = db::PullSeen {
+    let merged_pull = db::PullSeen {
         owner: "dev",
         repo: "o/r",
         session: merging.id,
         number: 9,
         branch: "sloppod/merging",
         base: "main",
-        state: "OPEN",
-    };
-    pull_seen(&db, &hub, &fake, &seen).await.unwrap();
-    assert!(told_merged(&db, sharing.id).await.is_empty(), "still open");
-
-    let merged = db::PullSeen {
         state: "MERGED",
-        ..seen
     };
-    pull_seen(&db, &hub, &fake, &merged).await.unwrap();
-    pull_seen(&db, &hub, &fake, &merged).await.unwrap();
+    // GitHub can't say what the default branch is: nobody is told, and the watcher tries again.
+    *fake.default_failing.lock().unwrap() = 1;
+    pull_seen(&db, &hub, &fake, &merged_pull).await.unwrap();
+    assert!(merged(&db, &hub, &fake, &merged_pull).await.is_err());
+    assert!(told_merged(&db, sharing.id).await.is_empty());
+
+    // The merge ended the branch's post, but its files are still there to tell of.
+    merged(&db, &hub, &fake, &merged_pull).await.unwrap();
     let notices = told_merged(&db, sharing.id).await;
-    assert_eq!(notices.len(), 1, "once: {notices:?}");
+    assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("o/r#9"), "{}", notices[0]);
     assert!(notices[0].contains("`sloppod/sharing`"), "{}", notices[0]);
     assert!(notices[0].contains("`b`"), "{}", notices[0]);
@@ -1157,21 +1163,16 @@ async fn a_merge_into_another_branch_is_not_told(db: PgPool) {
     )
     .await
     .unwrap();
-    pull_seen(
-        &db,
-        &hub,
-        &fake,
-        &db::PullSeen {
-            owner: "dev",
-            repo: "o/r",
-            session: merging.id,
-            number: 4,
-            branch: "sloppod/merging",
-            base: "sloppod/base",
-            state: "MERGED",
-        },
-    )
-    .await
-    .unwrap();
+    let pull = db::PullSeen {
+        owner: "dev",
+        repo: "o/r",
+        session: merging.id,
+        number: 4,
+        branch: "sloppod/merging",
+        base: "sloppod/base",
+        state: "MERGED",
+    };
+    pull_seen(&db, &hub, &fake, &pull).await.unwrap();
+    merged(&db, &hub, &fake, &pull).await.unwrap();
     assert!(told_merged(&db, sharing.id).await.is_empty());
 }

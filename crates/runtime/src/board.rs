@@ -284,32 +284,14 @@ fn granted_graphs(session: &db::SessionRow) -> BTreeSet<Uuid> {
 }
 
 /// A pull request the watcher saw: its post, and, while its branch wasn't read against its base (it's new, its base
-/// moved, or reading it failed), the files its branch changes against that base. Once it has merged into the default
-/// branch, the other sessions whose branches share its files are told ([`merged`]).
+/// moved, or reading it failed), the files its branch changes against that base.
 pub async fn pull_seen(
     db: &PgPool,
     hub: &Arc<Hub>,
     source: &dyn Source,
     pull: &db::PullSeen<'_>,
 ) -> anyhow::Result<()> {
-    // Read before the merge ends the branch's post, and before it's recorded, so a failure is tried again.
-    let files = if pull.state == "MERGED" && source.default_branch(pull.repo).await? == pull.base {
-        db::board_posts(db, pull.owner, pull.repo)
-            .await?
-            .into_iter()
-            .find(|p| p.kind == "branch" && p.branch.as_deref() == Some(pull.branch))
-            .map(|p| p.files)
-    } else {
-        None
-    };
-    let before = db::post_pull(db, pull).await?;
-    if let Some(files) = files.filter(|files| !files.is_empty())
-        && before
-            .as_ref()
-            .is_none_or(|b| b.pull_state.as_deref() != Some("MERGED"))
-    {
-        merged(db, hub, pull, &files).await?;
-    }
+    db::post_pull(db, pull).await?;
     if pull.state != "OPEN"
         || db::branch_post_base(db, pull.repo, pull.branch)
             .await?
@@ -335,15 +317,26 @@ pub async fn pull_seen(
 
 /// A session's pull request merged into the default branch: the other sessions whose branches change any of its files
 /// are told, as information that doesn't wake a parked one (ADR 33). Their branches may no longer hold against the new
-/// default branch even where git merges them cleanly, and an open pull request's checks never saw the change.
-async fn merged(
+/// default branch even where git merges them cleanly, and an open pull request's checks never saw the change. The
+/// watcher calls it once, when it first sees the merge, and saves the merge only once this has succeeded; the files are
+/// those the branch's post last had, which it keeps after the merge ends it, so a retry finds them.
+pub async fn merged(
     db: &PgPool,
     hub: &Arc<Hub>,
+    source: &dyn Source,
     pull: &db::PullSeen<'_>,
-    files: &[String],
 ) -> anyhow::Result<()> {
+    if source.default_branch(pull.repo).await? != pull.base {
+        return Ok(());
+    }
+    let files = db::branch_post_files(db, pull.repo, pull.branch)
+        .await?
+        .unwrap_or_default();
+    if files.is_empty() {
+        return Ok(());
+    }
     let mut theirs: BTreeMap<Uuid, Vec<db::BoardOverlap>> = BTreeMap::new();
-    for overlap in db::board_overlaps(db, pull.owner, pull.repo, pull.session, files).await? {
+    for overlap in db::board_overlaps(db, pull.owner, pull.repo, pull.session, &files).await? {
         theirs.entry(overlap.session_id).or_default().push(overlap);
     }
     if theirs.is_empty() {
