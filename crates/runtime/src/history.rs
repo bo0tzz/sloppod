@@ -1206,14 +1206,46 @@ fn identifier(query: &str) -> bool {
             .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
 }
 
-/// The words of a `websearch` query, for matching them fuzzily: without quotes, `or` and the words it leaves out.
-fn plain_words(query: &str) -> Vec<&str> {
-    query
-        .split_whitespace()
-        .filter(|w| !w.starts_with('-') && !w.eq_ignore_ascii_case("or"))
-        .map(|w| w.trim_matches('"'))
-        .filter(|w| w.chars().any(char::is_alphanumeric))
-        .collect()
+/// How many of a query's words are matched loosely, each costing a lookup; the rest still have to match as they are.
+const LOOSE_MAX: usize = 8;
+
+/// A `websearch` query split for matching it loosely.
+#[derive(Debug, PartialEq)]
+struct Loose<'a> {
+    /// The words that may match loosely: not quoted, not left out, not `or`, and only the first [`LOOSE_MAX`].
+    words: Vec<&'a str>,
+    /// What has to hold as it is, as a `websearch` query of its own: the phrases, the words and phrases left out, and
+    /// the words past the first [`LOOSE_MAX`].
+    strict: String,
+}
+
+fn loosen(query: &str) -> Loose<'_> {
+    let segments: Vec<&str> = query.split('"').collect();
+    let mut words = Vec::new();
+    let mut strict: Vec<String> = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if i % 2 == 1 {
+            if segment.chars().any(char::is_alphanumeric) {
+                let left_out = segments[i - 1].ends_with('-');
+                strict.push(format!("{}\"{segment}\"", if left_out { "-" } else { "" }));
+            }
+            continue;
+        }
+        for word in segment.split_whitespace() {
+            if !word.chars().any(char::is_alphanumeric) || word.eq_ignore_ascii_case("or") {
+                continue;
+            }
+            if word.starts_with('-') || words.len() == LOOSE_MAX {
+                strict.push(word.to_owned());
+            } else {
+                words.push(word);
+            }
+        }
+    }
+    Loose {
+        words,
+        strict: strict.join(" "),
+    }
 }
 
 /// A word as typed and with two neighbouring letters swapped, the typo trigrams catch worst (`recieve` shares only
@@ -1540,8 +1572,9 @@ async fn similar(
     limit: usize,
     found: &[i64],
 ) -> sqlx::Result<Vec<Hit>> {
+    let loose = loosen(query);
     let mut groups = Vec::new();
-    for word in plain_words(query).into_iter().take(8) {
+    for word in &loose.words {
         let lexemes: Option<Vec<String>> = sqlx::query_scalar(
             "select case when ts_lexize('english_stem', $1) = '{}' then null else array( \
                  select l from (select (ts_lexize('english_stem', f))[1] as l from unnest($2::text[]) f) forms \
@@ -1571,11 +1604,13 @@ async fn similar(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "select x.session_id, x.seq, x.role, x.created_at, ts_headline('english', x.body, $1::tsquery, {HEADLINE}) \
-         from (select t.session_id, t.seq, t.role, t.body, e.created_at, \
-                      ts_rank_cd(t.tsv, $1::tsquery, 1) * {WEIGHT} as rank \
-               from session_text t join session_events e on e.seq = t.seq \
-               where t.tsv @@ $1::tsquery and not t.seq = any($7) and {NARROWED} \
+        "select x.session_id, x.seq, x.role, x.created_at, ts_headline('english', x.body, x.q, {HEADLINE}) \
+         from (select t.session_id, t.seq, t.role, t.body, e.created_at, q.q, \
+                      ts_rank_cd(t.tsv, q.q, 1) * {WEIGHT} as rank \
+               from session_text t join session_events e on e.seq = t.seq, \
+                    (select case when $8 = '' then $1::tsquery \
+                                 else $1::tsquery && websearch_to_tsquery('english', $8) end as q) q \
+               where t.tsv @@ q.q and not t.seq = any($7) and {NARROWED} \
                order by rank desc, t.seq desc limit $3) x \
          order by x.rank desc, x.seq desc"
     )))
@@ -1586,6 +1621,7 @@ async fn similar(
     .bind(narrowing.since)
     .bind(narrowing.until)
     .bind(found)
+    .bind(&loose.strict)
     .fetch_all(db)
     .await?;
     Ok(rows.iter().map(|row| Hit::of(row, row.get(4))).collect())
@@ -3043,8 +3079,68 @@ mod db_tests {
     }
 
     #[test]
+    fn what_of_a_query_matches_loosely() {
+        assert_eq!(
+            loosen("Recieve it -not or & -\"left out\" \"a phrase\" \"unclosed"),
+            Loose {
+                words: vec!["Recieve", "it"],
+                strict: "-not -\"left out\" \"a phrase\" \"unclosed\"".into(),
+            }
+        );
+        let nine = loosen("a b c d e f g h i j");
+        assert_eq!(nine.words.len(), LOOSE_MAX);
+        assert_eq!(nine.strict, "i j");
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn loose_matches_keep_what_the_query_leaves_out_and_its_phrases(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let mut seqs = Vec::new();
+        for text in [
+            "deploy postgres",
+            "deploy sqlite",
+            "full text search",
+            "search before full text",
+            "alpha bravo charlie delta echo foxtrot golf hotel india",
+            "alpha bravo charlie delta echo foxtrot golf hotel",
+        ] {
+            seqs.push(say(&db, &me, "user", text).await);
+            say(&db, &me, "agent", "ok").await;
+        }
+        let search = |query: &'static str| {
+            let (db, me) = (db.clone(), me.clone());
+            async move {
+                ask(&db, &me, SEARCH, json!({"query": query}))
+                    .await
+                    .unwrap()
+            }
+        };
+        let only = |found: String, wanted: &[usize]| {
+            for (i, place) in places(&found, &seqs).into_iter().enumerate() {
+                assert_eq!(place.is_some(), wanted.contains(&i), "{i}: {found}");
+            }
+        };
+        // There's room for loose matches in each answer, and none may break what the query says.
+        only(search("deploy -sqlite").await, &[0]);
+        only(search("\"full text search\"").await, &[2]);
+        only(search("serch \"full text\"").await, &[2, 3]);
+        only(
+            search("alpha bravo charlie delta echo foxtrot golf hotel india").await,
+            &[4],
+        );
+        // Past the first words, a word still has to match, as it is.
+        only(
+            search("alpah bravo charlie delta echo foxtrot golf hotel india").await,
+            &[4],
+        );
+        only(
+            search("alpha bravo charlie delta echo foxtrot golf hotel indai").await,
+            &[],
+        );
+    }
+
+    #[test]
     fn typos_with_swapped_letters() {
-        assert_eq!(plain_words("Recieve \"it\" -not or &"), ["Recieve", "it"]);
         assert_eq!(forms("teh"), ["teh"]);
         assert_eq!(forms("session_text"), ["session_text"]);
         let forms = forms("Recieve");
