@@ -4807,3 +4807,75 @@ async fn commands_ending_while_the_agent_is_asked_about_them_start_a_new_stretch
         .await;
     assert!(h.hub.ask_about_commands(h.id, notice).await);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_agents_plan_is_kept_with_the_session_and_told_to_the_owners_uis() {
+    use sloppod_protocol::api::PlanProgress;
+    let mut h = Harness::ready().await;
+    let mut changed = h.hub.changed_sessions();
+    let turn = h.prompt("Build it");
+    let request = h.next().await;
+    while changed.try_recv().is_ok() {}
+    let plan = |statuses: &[&str]| {
+        let entries: Vec<Value> = statuses
+            .iter()
+            .enumerate()
+            .map(|(i, status)| json!({"content": format!("Step {i}"), "priority": "medium", "status": status}))
+            .collect();
+        agent_update(json!({"sessionUpdate": "plan", "entries": entries}))
+    };
+    let kept = |h: &Harness| {
+        let (store, id) = (h.store.clone(), h.id);
+        async move { store.get_session(id).await.unwrap().unwrap().to_api().plan }
+    };
+
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        plan(&["completed", "in_progress", "pending"]),
+    )
+    .await;
+    assert_eq!(
+        kept(&h).await,
+        Some(PlanProgress {
+            done: 1,
+            total: 3,
+            current: Some("Step 1".into())
+        })
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(changed.try_recv().unwrap(), h.id);
+
+    // The same progress again tells no one.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        plan(&["completed", "in_progress", "pending"]),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(changed.try_recv().is_err());
+
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        plan(&["completed", "completed", "completed"]),
+    )
+    .await;
+    assert_eq!(
+        kept(&h).await,
+        Some(PlanProgress {
+            done: 3,
+            total: 3,
+            current: None
+        })
+    );
+    // A plan with no entries clears it.
+    from_agent(&h.hub, h.id, &h.agent, plan(&[])).await;
+    assert_eq!(kept(&h).await, None);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}

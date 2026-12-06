@@ -193,7 +193,33 @@
           <span class="truncate" title="Runs on {session.model}" data-testid="session-model">{session.model}</span>
         {/if}
       </div>
+      {#if session.status}
+        <!-- What the agent says it's working on (ADR 35), with its age: the runtime's own state around it wins where they disagree. -->
+        <p class="flex min-w-0 items-baseline gap-1.5 {compact ? 'text-xs' : 'text-sm'}" data-testid="session-status">
+          <span class="min-w-0 {compact ? 'text-muted truncate' : 'line-clamp-2'}" title={session.status.text} data-testid="session-status-text">{session.status.text}</span>
+          <time class="text-muted shrink-0 text-xs" datetime={session.status.at} title="Status set {absoluteTime(session.status.at)}">{timeAgo(session.status.at, now)}</time>
+        </p>
+      {/if}
       {#if !compact}
+        {#if session.plan && !session.settled_at}
+          {@const plan = session.plan}
+          <div class="flex min-w-0 items-center gap-2 text-xs" data-testid="session-plan">
+            <div
+              class="bg-light-200 h-1.5 w-20 shrink-0 overflow-hidden rounded-full"
+              role="progressbar"
+              aria-label="Plan"
+              aria-valuemin={0}
+              aria-valuemax={plan.total}
+              aria-valuenow={plan.done}
+            >
+              <div class="bg-primary h-full rounded-full" style:width="{(100 * plan.done) / plan.total}%"></div>
+            </div>
+            <span class="text-muted shrink-0" data-testid="session-plan-count">{plan.done}/{plan.total}</span>
+            {#if plan.current}
+              <span class="text-muted min-w-0 truncate" title={plan.current} data-testid="session-plan-current">{plan.current}</span>
+            {/if}
+          </div>
+        {/if}
         {@const open = waitingParts(session.waiting)}
         {#if open.length > 0}
           <p class="text-warning truncate text-sm" data-testid="session-waiting">Waiting on you: {open.join(', ')}</p>
@@ -220,6 +246,9 @@
           <div class="text-muted flex min-w-0 items-center gap-1.5 text-xs" data-testid="session-work-item">
             <Icon icon={mdiFileTreeOutline} size="1.1em" class="shrink-0" aria-label="Work item" />
             <span class="truncate">{session.work_item.title}</span>
+            {#if session.work_item.parts}
+              <span class="shrink-0" title="Parts of the item done" data-testid="session-work-parts">· {session.work_item.parts.done}/{session.work_item.parts.total} parts</span>
+            {/if}
           </div>
         {/if}
       {/if}

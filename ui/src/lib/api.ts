@@ -70,7 +70,11 @@ export type Session = {
   /** How many messages wait behind the running turn. */
   queued?: number;
   /** The work item the session is for (ADR 30), while it's open or active. */
-  work_item?: { id: string; title: string };
+  work_item?: { id: string; title: string; parts?: { done: number; total: number } };
+  /** What its agent says it's working on (`set_status`, ADR 35), and when it said so; gone once it settles or finishes. */
+  status?: { text: string; at: string };
+  /** How far along its agent's latest plan is (ADR 35): entries done, of how many, and the one in progress. */
+  plan?: { done: number; total: number; current?: string };
 };
 
 export type Doing = { kind: 'tool' | 'message'; text: string; at: string };

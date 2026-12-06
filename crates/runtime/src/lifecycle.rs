@@ -1154,6 +1154,14 @@ pub async fn park_settled(state: &AppState) {
         };
         if parked {
             tracing::info!(session = %session.id, why, "settled a session");
+            // Its status said what it was doing; a settled session is done (ADR 35).
+            match db::set_status(&state.db, session.id, None).await {
+                Ok(true) => state.hub.broadcast_session(session.id).await,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(session = %session.id, error = %e, "clearing a settled session's status")
+                }
+            }
         } else if let Err(e) = db::set_settled(&state.db, session.id, false).await {
             tracing::warn!(session = %session.id, error = %e, "taking back a session's settling");
         }

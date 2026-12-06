@@ -282,6 +282,11 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     an image in a tool's output shows in the chat.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
     it, so the user finds it in their list.\n\
+    - If you have `set_status`, it's the line the user reads on this session's card to know what it's working on \
+    and where that stands, without opening it. Set it once you know the task, when the work moves to another stage \
+    (building, waiting on CI or review, blocked on the user) and before you go quiet, saying what you wait for. Call \
+    it in the same message as another tool call, so it costs no round of its own. A plan of the work's steps (your \
+    todo list) shows as its progress.\n\
     - If you have `add_tag` and `remove_tag`, the user's tags are labels they find sessions by: once you know what \
     the session is about, add the user's existing tag that fits (you can't create tags; an unknown name is refused \
     with their list), and take one off if the work turned out not to be about it.\n";

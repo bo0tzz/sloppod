@@ -300,6 +300,30 @@ pub mod api {
         /// The work item the session is for (ADR 30): one its open session link completes, still open or active.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub work_item: Option<WorkItemRef>,
+        /// What its agent says it's working on (`set_status`, ADR 35), and when it said so. Cleared when it settles,
+        /// declares itself done or is archived.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status: Option<Status>,
+        /// How far along its agent's latest plan is (ADR 35); kept while it's parked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan: Option<PlanProgress>,
+    }
+
+    /// What a session's agent says it's working on (`set_status`, ADR 35).
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Status {
+        pub text: String,
+        /// When it was set.
+        pub at: String,
+    }
+
+    /// How far along an agent's plan is (ADR 35): its entries done, of how many, and the one in progress.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct PlanProgress {
+        pub done: usize,
+        pub total: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub current: Option<String>,
     }
 
     /// What a session's agent did last (`Session::doing`).
@@ -324,6 +348,16 @@ pub mod api {
     pub struct WorkItemRef {
         pub id: Uuid,
         pub title: String,
+        /// How many of its parts are done, of how many, dropped ones aside; absent when it has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parts: Option<Parts>,
+    }
+
+    /// How many of a work item's parts are done, of how many.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Parts {
+        pub done: usize,
+        pub total: usize,
     }
 
     /// What the cluster holds for sloppod's sessions, as Settings → Storage shows it (`GET /storage`).

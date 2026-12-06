@@ -191,6 +191,15 @@ class MockSession {
       this.data.doing = doing;
       this.push();
     }
+    // Like the runtime, it keeps how far along the agent's latest plan is with the session (ADR 35).
+    if (update.sessionUpdate === 'plan') {
+      const entries = update.entries ?? [];
+      const current = entries.find((entry) => entry.status === 'in_progress')?.content;
+      this.data.plan = entries.length
+        ? { done: entries.filter((entry) => entry.status === 'completed').length, total: entries.length, ...(current ? { current } : {}) }
+        : undefined;
+      this.push();
+    }
     // Like the runtime, it keeps how full the context is with the session (#508).
     if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && typeof update.size === 'number') {
       this.data.context = { used: update.used, size: update.size };
@@ -2535,6 +2544,7 @@ async function handleApi(req, res, url) {
       // The runtime archives it once its pod is gone; the mock has none to wait for.
       session.data.archived_at ??= now();
       delete session.data.unpushed_work;
+      delete session.data.status;
       session.setPhase('parked');
       return json(res, 200, session.data);
     }
@@ -3627,12 +3637,22 @@ const server = http.createServer(async (req, res) => {
       session.setPhase(url.searchParams.get('phase') ?? 'idle');
       return json(res, 200, session.data);
     }
+    // The agent sets the session's status (`set_status`, ADR 35): `text`, and `at` for when.
+    if (url.pathname === '/_mock/status' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      session.data.status = { text: url.searchParams.get('text') ?? '', at: url.searchParams.get('at') ?? now() };
+      session.broadcast();
+      return json(res, 200, session.data);
+    }
     // Settles a session (#509), as the runtime does once every pull request it opened has merged or closed, or, with
     // a `summary`, once it declared itself done.
     if (url.pathname === '/_mock/settle' && req.method === 'POST') {
       const session = sessions.get(url.searchParams.get('session') ?? '');
       if (!session) return json(res, 404, { error: 'session not found' });
       session.data.settled_at = now();
+      // Its status said what it was doing; a settled session is done (ADR 35).
+      delete session.data.status;
       const summary = url.searchParams.get('summary');
       if (summary) session.data.finished = { at: now(), summary };
       session.setPhase('parked');
@@ -3643,6 +3663,8 @@ const server = http.createServer(async (req, res) => {
       const session = sessions.get(url.searchParams.get('session') ?? '');
       if (!session) return json(res, 404, { error: 'session not found' });
       session.data.finished = { at: now(), summary: url.searchParams.get('summary') ?? 'Done' };
+      // Its summary takes its status's place.
+      delete session.data.status;
       session.broadcast();
       return json(res, 200, session.data);
     }

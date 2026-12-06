@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
-use sloppod_protocol::api::{Phase, ProposalStatus, ReviewPolicy, SessionKind};
+use sloppod_protocol::api::{self, Phase, ProposalStatus, ReviewPolicy, SessionKind};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2973,4 +2973,119 @@ async fn the_servers_due_to_an_agent_are_kept_with_its_session(db: PgPool) {
     assert_eq!(db::tools_due(&db, s).await.unwrap(), due);
     db::set_tools_due(&db, s, &[]).await.unwrap();
     assert!(db::tools_due(&db, s).await.unwrap().is_empty());
+}
+
+#[sqlx::test]
+async fn a_status_is_kept_until_the_session_declares_itself_done_or_is_archived(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let status = |db: PgPool| async move {
+        db::get_session(&db, s)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .status
+    };
+    assert!(status(db.clone()).await.is_none());
+    assert!(
+        !db::set_status(&db, s, None).await.unwrap(),
+        "nothing to clear"
+    );
+
+    assert!(
+        db::set_status(&db, s, Some("Wiring the API"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(status(db.clone()).await.unwrap().text, "Wiring the API");
+    // Taking back a declaration that it's done leaves it be.
+    db::set_finished(&db, s, None).await.unwrap();
+    assert!(status(db.clone()).await.is_some());
+    // The summary takes its place.
+    db::set_finished(&db, s, Some("Built it")).await.unwrap();
+    assert!(status(db.clone()).await.is_none());
+
+    db::set_status(&db, s, Some("Waiting on review"))
+        .await
+        .unwrap();
+    db::set_archived(&db, s).await.unwrap();
+    assert!(status(db.clone()).await.is_none());
+    db::set_status(&db, s, Some("Back at it")).await.unwrap();
+    assert!(db::set_status(&db, s, None).await.unwrap());
+    assert!(status(db.clone()).await.is_none());
+}
+
+#[sqlx::test]
+async fn a_plan_is_kept_and_says_when_it_changed(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let plan = api::PlanProgress {
+        done: 1,
+        total: 3,
+        current: Some("Write the tests".into()),
+    };
+    assert!(db::set_plan(&db, s, Some(&plan)).await.unwrap());
+    assert!(
+        !db::set_plan(&db, s, Some(&plan)).await.unwrap(),
+        "the same plan"
+    );
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    assert_eq!(row.to_api().plan, Some(plan));
+    assert!(db::set_plan(&db, s, None).await.unwrap());
+    assert!(
+        db::get_session(&db, s)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .plan
+            .is_none()
+    );
+}
+
+#[sqlx::test]
+async fn a_sessions_work_item_counts_its_parts(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let (graph, item) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
+        .bind(graph)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("insert into work_items (id, graph_id, title, rank, state) values ($1, $2, 'Item', 1, 'active')")
+        .bind(item)
+        .bind(graph)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'completes')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(item)
+    .bind(s.to_string())
+    .execute(&db)
+    .await
+    .unwrap();
+    let work_item =
+        |db: PgPool| async move { db::session_work_item(&db, s, "dev").await.unwrap().unwrap() };
+    assert_eq!(work_item(db.clone()).await.parts, None, "no parts");
+
+    for (rank, state) in ["done", "open", "dropped", "done"].into_iter().enumerate() {
+        sqlx::query(
+            "insert into work_items (id, graph_id, parent_id, title, rank, state) values ($1, $2, $3, 'Part', $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(graph)
+        .bind(item)
+        .bind(rank as f64)
+        .bind(state)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        work_item(db.clone()).await.parts,
+        Some(api::Parts { done: 2, total: 3 }),
+        "a dropped part doesn't count"
+    );
 }

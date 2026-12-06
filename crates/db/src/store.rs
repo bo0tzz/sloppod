@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sloppod_protocol::api::{Phase, WorkItemRef};
+use sloppod_protocol::api::{Phase, PlanProgress, WorkItemRef};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -35,6 +35,8 @@ pub trait SessionStore: Send + Sync {
         Ok(false)
     }
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool>;
+    /// Keeps how far along the session's agent's latest plan is (ADR 35); says whether that changed what was kept.
+    async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
     /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
     async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)>;
@@ -135,6 +137,10 @@ impl SessionStore for PgStore {
 
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool> {
         db::set_auto_title(&self.0, id, title).await
+    }
+
+    async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool> {
+        db::set_plan(&self.0, id, plan).await
     }
 
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()> {
@@ -362,6 +368,16 @@ pub mod memory {
             Ok(sessions.get_mut(&id).is_some_and(|row| {
                 let changed = row.title != title;
                 row.title = title.to_owned();
+                changed
+            }))
+        }
+
+        async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool> {
+            let plan = plan.map(|p| serde_json::to_value(p).expect("a plan serializes"));
+            let mut sessions = self.sessions.lock().unwrap();
+            Ok(sessions.get_mut(&id).is_some_and(|row| {
+                let changed = row.plan != plan;
+                row.plan = plan;
                 changed
             }))
         }

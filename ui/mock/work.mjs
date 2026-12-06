@@ -645,5 +645,12 @@ export function sessionWorkItem(session) {
   const link = [...links.values()].find(
     (l) => l.kind === 'session' && l.target === session && l.role === 'completes' && l.status === 'open' && ['open', 'active'].includes(items.get(l.item_id)?.state),
   );
-  return link ? { id: link.item_id, title: items.get(link.item_id).title } : undefined;
+  if (!link) return undefined;
+  // How many of its parts are done, dropped ones aside, as the runtime counts them (ADR 35).
+  const parts = children(link.item_id).filter((part) => part.state !== 'dropped');
+  return {
+    id: link.item_id,
+    title: items.get(link.item_id).title,
+    ...(parts.length ? { parts: { done: parts.filter((part) => part.state === 'done').length, total: parts.length } } : {}),
+  };
 }
