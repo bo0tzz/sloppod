@@ -25,6 +25,7 @@ session:
   # pushed, aren't archived by themselves. `off` never archives one for that.
   archiveAfter: 14d
   cpu: ""
+  # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi
   # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list
   # (`DEFAULT_DIRECT_HOSTS` in crates/runtime/src/config.rs): language package registries and toolchain downloads,

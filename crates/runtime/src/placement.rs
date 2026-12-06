@@ -17,6 +17,14 @@ pub fn home_dir(workdir: &str) -> String {
     format!("{workdir}/home")
 }
 
+/// How many jobs cargo runs at once in a session pod with `memory` (a Kubernetes quantity): about one per GiB, at
+/// least 2. Left to itself, cargo runs one per CPU the pod sees, which is all of the node's, and a fresh build of a
+/// large dependency tree outgrows the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, and 2 GB with 4.
+pub fn build_jobs(memory: &str) -> Option<u64> {
+    let bytes = sloppod_contracts::storage_bytes(memory)?;
+    Some((bytes >> 30).max(2))
+}
+
 pub fn sandbox_name(session_id: &str) -> String {
     format!("sloppod-{session_id}")
 }
@@ -441,6 +449,16 @@ mod tests {
         let other: k8s_openapi::api::core::v1::PersistentVolumeClaim =
             serde_json::from_value(json!({"metadata": {"name": "data-postgres-0"}})).unwrap();
         assert_eq!(volume_of(&other).unwrap().session_id, None);
+    }
+
+    #[test]
+    fn build_jobs_follow_the_pods_memory() {
+        assert_eq!(build_jobs("4Gi"), Some(4));
+        assert_eq!(build_jobs("8Gi"), Some(8));
+        assert_eq!(build_jobs("6G"), Some(5));
+        assert_eq!(build_jobs("1Gi"), Some(2));
+        assert_eq!(build_jobs("512Mi"), Some(2));
+        assert_eq!(build_jobs("lots"), None);
     }
 
     /// What a session is placed as: its claim asks for the clone when it starts as a copy of another session's
