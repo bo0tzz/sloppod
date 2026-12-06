@@ -28,8 +28,7 @@ const { values: args } = parseArgs({
   },
 });
 
-/** The pause between the events of a turn; `/_mock/delay?ms=` changes it. */
-let eventDelay = Number(args.delay);
+const DELAY = Number(args.delay);
 /** How many updates a UI gets at once, as the runtime sends them. */
 const HISTORY_PAGE = 2000;
 /** The page loads and history reads use: `/_mock/history-page?size=` makes it smaller, so a test can outgrow it with a
@@ -408,7 +407,7 @@ async function notifyAgent(session, text, ack, echo = true) {
   // Like the runtime, which queues a notice until the agent can take it rather than dropping it.
   if (session.data.phase !== 'idle') {
     if (sessions.has(session.data.id) && !['stopped', 'parked'].includes(session.data.phase)) {
-      setTimeout(() => void notifyAgent(session, text, ack, false), eventDelay * 4);
+      setTimeout(() => void notifyAgent(session, text, ack, false), DELAY * 4);
     }
     return;
   }
@@ -416,13 +415,13 @@ async function notifyAgent(session, text, ack, echo = true) {
   session.turn = turn;
   session.setPhase('working');
   try {
-    await sleep(eventDelay * 2);
+    await sleep(DELAY * 2);
     // This one, and any that arrive while it's answered.
     while (turn.steers.length > 0) {
       const messageId = randomUUID();
       for (const piece of chunks(takeSteer(session, turn))) {
         session.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: piece }, messageId });
-        await sleep(eventDelay);
+        await sleep(DELAY);
       }
     }
   } finally {
@@ -653,7 +652,7 @@ async function runTurn(session, text, { echo = true, messageId, images = [] } = 
       const messageId = randomUUID();
       for (const piece of chunks(takeSteer(session, turn))) {
         session.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: piece }, messageId });
-        await sleep(session.fast ? 0 : eventDelay);
+        await sleep(session.fast ? 0 : DELAY);
       }
     }
     return 'end_turn';
@@ -713,7 +712,7 @@ function isFinished(session, toolCallId) {
 }
 
 async function agentScript(session, turn, prompt) {
-  const delay = session.fast ? 0 : eventDelay;
+  const delay = session.fast ? 0 : DELAY;
   const checkCancel = () => {
     if (turn.cancelled) throw CANCELLED;
   };
@@ -1931,7 +1930,7 @@ function waitForRoom(session) {
 
 // A failing start shows its cloning for long enough to be seen on a slow runner, and its retry after that.
 const startupDelay = (prompt) =>
-  /failing start/i.test(prompt) ? 6000 : /slow start|no room/i.test(prompt) ? 3000 : eventDelay * 8;
+  /failing start/i.test(prompt) ? 6000 : /slow start|no room/i.test(prompt) ? 3000 : DELAY * 8;
 
 function cancelTurn(session) {
   if (session.turn) session.turn.cancelled = true;
@@ -2102,7 +2101,7 @@ function handleCall(conn, message) {
           (error) => conn.error(id, -32603, String(error)),
           messageId,
         );
-        startAgent(session, eventDelay * 8);
+        startAgent(session, DELAY * 8);
         return;
       }
       if (session.turn) {
@@ -2177,7 +2176,7 @@ function handleCall(conn, message) {
       const text = promptText(params.prompt);
       if (session.data.phase === 'starting' || session.data.phase === 'disconnected') {
         queuePrompt(session, text);
-        startAgent(session, eventDelay * 8);
+        startAgent(session, DELAY * 8);
         conn.respond(id, { outcome: 'queued' });
         return;
       }
@@ -2545,7 +2544,7 @@ async function handleApi(req, res, url) {
     if (parts.length === 3 && parts[2] === 'wake' && method === 'POST') {
       if (session.data.phase === 'parked') {
         session.setPhase('starting');
-        startAgent(session, eventDelay * 8);
+        startAgent(session, DELAY * 8);
       }
       return json(res, 200, session.data);
     }
@@ -2885,7 +2884,7 @@ function approve(proposal, body, decidedBy) {
   setTimeout(() => {
     broadcastProposal(proposal);
     if (session) void notifyAgent(session, notice, ack);
-  }, eventDelay * 4);
+  }, DELAY * 4);
   return approved;
 }
 
@@ -3341,10 +3340,6 @@ const server = http.createServer(async (req, res) => {
         for (const quota of changed) conn.notify('_sloppod/quota', { credentialId: quota.credential_id, quota });
         for (const quota of gone) conn.notify('_sloppod/quota', { credentialId: quota.credential_id, quota: null });
       }
-      return json(res, 200, {});
-    }
-    if (url.pathname === '/_mock/delay' && req.method === 'POST') {
-      eventDelay = Number(url.searchParams.get('ms') ?? args.delay);
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/slow-proposals' && req.method === 'POST') {

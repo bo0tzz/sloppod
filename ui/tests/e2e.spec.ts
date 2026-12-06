@@ -2435,28 +2435,23 @@ test('jumping to the latest in a session the UI has stops it holding the reader 
   await expect(page.getByText('The end.')).toBeInViewport();
 });
 
-test.describe('with a turn that streams', () => {
-  // The sent message has to be in view before the answer below it pushes it out.
-  test.use({ mockDelay: 25 });
+test('sending a message in a session the UI has stops it holding the reader up the history', { tag: '@scroll' }, async ({ page }) => {
+  const { long, backoff, open } = await twoSessionsOpen(page);
+  await open(long).click();
+  await expect(page.getByText('The end.')).toBeVisible();
+  await wheelBy(page, -600);
+  await open(backoff).click();
+  await expect(page.getByText(/Done\. The tests pass/)).toBeVisible();
+  await open(long).click();
+  await expect(page.getByText('The end.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Scroll to the latest message' })).toBeVisible();
 
-  test('sending a message in a session the UI has stops it holding the reader up the history', { tag: '@scroll' }, async ({ page }) => {
-    const { long, backoff, open } = await twoSessionsOpen(page);
-    await open(long).click();
-    await expect(page.getByText('The end.')).toBeVisible();
-    await wheelBy(page, -600);
-    await open(backoff).click();
-    await expect(page.getByText(/Done\. The tests pass/)).toBeVisible();
-    await open(long).click();
-    await expect(page.getByText('The end.')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Scroll to the latest message' })).toBeVisible();
-
-    // Sending takes the reader to the latest, and there they stay as the turn answers.
-    await page.getByRole('textbox', { name: 'Prompt' }).fill('What about the caching layer?');
-    await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
-    await expect(userMessages(page).filter({ hasText: 'What about the caching layer?' })).toBeInViewport();
-    await page.request.post('/_mock/say?text=Answered%20at%20the%20bottom.');
-    await expect(page.getByText('Answered at the bottom.')).toBeInViewport();
-  });
+  // Sending takes the reader to the latest, and there they stay as the turn answers.
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('What about the caching layer?');
+  await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
+  await expect(userMessages(page).filter({ hasText: 'What about the caching layer?' })).toBeInViewport();
+  await page.request.post('/_mock/say?text=Answered%20at%20the%20bottom.');
+  await expect(page.getByText('Answered at the bottom.')).toBeInViewport();
 });
 
 test('says what the pod is doing while the agent starts, and why a start failed', async ({ page }) => {
@@ -3723,25 +3718,20 @@ test('questions asked in separate requests show one after another', async ({ pag
   await expect(agentMessages(page).filter({ hasText: 'Thanks, going with that. Tests: Unit.' })).toBeVisible();
 });
 
-test.describe('with a turn that streams', () => {
-  // The stop has to come while the agent is still replying.
-  test.use({ mockDelay: 25 });
+test('an answer given while the agent is replying waits for the reply, and outlives a stop', async ({ page }) => {
+  await createSession(page, 'Ask me, then keep talking');
+  await expect(questionCard(page)).toBeVisible();
+  await questionField(page, 'question_0').getByRole('radio', { name: /Fixed/ }).check();
+  await questionCard(page).getByRole('button', { name: 'Answer' }).click();
+  await expect(questionCard(page)).toHaveCount(0);
+  // It isn't shown in the middle of the agent's reply, which would split it.
+  await expect(page.getByTestId('system-notice')).toHaveCount(0);
 
-  test('an answer given while the agent is replying waits for the reply, and outlives a stop', async ({ page }) => {
-    await createSession(page, 'Ask me, then keep talking');
-    await expect(questionCard(page)).toBeVisible();
-    await questionField(page, 'question_0').getByRole('radio', { name: /Fixed/ }).check();
-    await questionCard(page).getByRole('button', { name: 'Answer' }).click();
-    await expect(questionCard(page)).toHaveCount(0);
-    // It isn't shown in the middle of the agent's reply, which would split it.
-    await expect(page.getByTestId('system-notice')).toHaveCount(0);
-
-    // Stopped before the agent took it, the answer still reaches it.
-    await page.getByRole('textbox', { name: 'Prompt' }).focus();
-    await page.keyboard.press('Escape');
-    await expect(page.getByTestId('system-notice')).toContainText('the user answered your question');
-    await expect(agentMessages(page).filter({ hasText: 'Thanks, going with that. Backoff: Fixed.' })).toBeVisible();
-  });
+  // Stopped before the agent took it, the answer still reaches it.
+  await page.getByRole('textbox', { name: 'Prompt' }).focus();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('system-notice')).toContainText('the user answered your question');
+  await expect(agentMessages(page).filter({ hasText: 'Thanks, going with that. Backoff: Fixed.' })).toBeVisible();
 });
 
 test('shows an open question again after a reload', async ({ page }) => {
@@ -5305,30 +5295,25 @@ test("a new session's draft is kept while the user looks elsewhere, until it's s
   await expect(box).toHaveValue('');
 });
 
-test.describe('with a turn that streams', () => {
-  // Without the pause, finishTurn sometimes finds this turn's answer and the first's at once.
-  test.use({ mockDelay: 25 });
-
-  test('a message a reload cut off is sent once the session loads', async ({ page }) => {
-    const id = await createSession(page, 'Send what I left unconfirmed in sloppod');
-    await finishTurn(page);
-    // As if the page reloaded after sending, before the runtime answered.
-    await page.evaluate(
-      ([session, messageId]) =>
-        localStorage.setItem(
-          `sloppod.unconfirmed.${session}`,
-          JSON.stringify([{ id: messageId, text: 'Sent just before the reload' }]),
-        ),
-      [id, crypto.randomUUID()],
-    );
-    await page.reload();
-    await expect(userMessages(page).filter({ hasText: 'Sent just before the reload' })).toHaveCount(1);
-    await finishTurn(page);
-    // Settled: not sent again after the next reload.
-    await page.reload();
-    await expect(userMessages(page).filter({ hasText: 'Sent just before the reload' })).toHaveCount(1);
-    expect(await page.evaluate((session) => localStorage.getItem(`sloppod.unconfirmed.${session}`), id)).toBeNull();
-  });
+test('a message a reload cut off is sent once the session loads', async ({ page }) => {
+  const id = await createSession(page, 'Send what I left unconfirmed in sloppod');
+  await finishTurn(page);
+  // As if the page reloaded after sending, before the runtime answered.
+  await page.evaluate(
+    ([session, messageId]) =>
+      localStorage.setItem(
+        `sloppod.unconfirmed.${session}`,
+        JSON.stringify([{ id: messageId, text: 'Sent just before the reload' }]),
+      ),
+    [id, crypto.randomUUID()],
+  );
+  await page.reload();
+  await expect(userMessages(page).filter({ hasText: 'Sent just before the reload' })).toHaveCount(1);
+  await finishTurn(page);
+  // Settled: not sent again after the next reload.
+  await page.reload();
+  await expect(userMessages(page).filter({ hasText: 'Sent just before the reload' })).toHaveCount(1);
+  expect(await page.evaluate((session) => localStorage.getItem(`sloppod.unconfirmed.${session}`), id)).toBeNull();
 });
 
 test('a browser whose storage is full still sends', async ({ page }) => {
