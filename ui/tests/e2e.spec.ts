@@ -779,6 +779,21 @@ test('approves a proposal with an edited title', async ({ page }) => {
   expect(pr?.payload.auto_merge).toBe(false);
 });
 
+test('a draft pull request is not offered auto-merge, even when the agent asked for it', async ({ page }) => {
+  const id = await createSession(page, 'Propose a draft PR for sloppod');
+  await finishTurn(page);
+
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-title')).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Merge when checks pass' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+
+  await expect(detail).toBeHidden();
+  const proposals: Proposal[] = await (await page.request.get(`/api/v1/proposals?session=${id}`)).json();
+  expect(proposals.find((p) => p.kind === 'github.pr.create')?.payload.auto_merge).toBe(false);
+});
+
 test('Esc in the review modal undoes one step, and unsaved edits are asked about', async ({ page }) => {
   await createSession(page, 'Propose a PR for sloppod');
   await finishTurn(page);
