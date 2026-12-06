@@ -1,6 +1,7 @@
 //! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
 //! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
-//! their volumes, and autopilot's pacing at each pass. Each is an OTel log event to where the deployment collects
+//! their volumes, autopilot's pacing at each pass, and accounts' quota windows starting over and their limits starting
+//! and ending. Each is an OTel log event to where the deployment collects
 //! logs, carrying the attributes of the session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
 //! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
 //! already, so nothing here is stored twice.
@@ -270,6 +271,53 @@ pub fn volume_grown(from: u64, to: u64) -> Event {
         .detail("sloppod.volume.to", to as i64)
 }
 
+/// An event about an account's quota rather than a session, labelled by the account.
+fn about_account(name: &'static str, owner: &str, id: Uuid, kind: &str, account: &str) -> Event {
+    Event::new(name)
+        .label("sloppod.credential.id", id.to_string())
+        .label("sloppod.credential.kind", kind.to_owned())
+        .label("sloppod.credential.owner", owner.to_owned())
+        .label("sloppod.credential.name", account.to_owned())
+}
+
+/// One of an account's quota windows started over.
+pub fn quota_reset(owner: &str, id: Uuid, kind: &str, account: &str, window: &str) -> Event {
+    about_account("sloppod.quota.reset", owner, id, kind, account)
+        .label("sloppod.quota.window", window.to_owned())
+}
+
+/// The provider started (`limited`) or stopped refusing an account, as seen `why`: `reported` by a usage report,
+/// `failed_turn` for a turn that failed on it, or `reset` at the limit's end.
+pub fn quota_limited(
+    owner: &str,
+    id: Uuid,
+    kind: &str,
+    account: &str,
+    limited: bool,
+    why: &'static str,
+    resets_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Event {
+    let name = if limited {
+        "sloppod.quota.limited"
+    } else {
+        "sloppod.quota.unlimited"
+    };
+    about_account(name, owner, id, kind, account)
+        .label("sloppod.quota.why", why)
+        .maybe(
+            "sloppod.quota.resets_at",
+            resets_at.map(|at| at.to_rfc3339()),
+        )
+}
+
+/// A session moved to another of its accounts because its own hit the usage limit.
+pub fn fell_back(kind: &str, from: Uuid, to: Uuid) -> Event {
+    Event::new("sloppod.quota.fell_back")
+        .label("sloppod.credential.kind", kind.to_owned())
+        .label("sloppod.credential.from", from.to_string())
+        .label("sloppod.credential.to", to.to_string())
+}
+
 /// Where events go: nowhere when the deployment collects neither logs nor metrics. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Events(Option<Arc<Sink>>);
@@ -337,7 +385,7 @@ impl Events {
         tokio::spawn(async move { sink.record(session, event).await });
     }
 
-    /// Records `event`, which isn't about a session: autopilot's pacing.
+    /// Records `event`, which isn't about a session: autopilot's pacing, an account's quota.
     pub fn emit_unattached(&self, event: Event) {
         if let Some(sink) = &self.0 {
             sink.write(&[], event);
@@ -688,10 +736,24 @@ pub(crate) mod tests {
             restarted("agent", "agent_exited"),
             unschedulable(&["cpu".to_owned()], "short of cpu".to_owned()),
             volume_grown(1, 2),
+            fell_back("claude", id, id),
         ] {
             events.record(session, event).await;
         }
         events.emit_unattached(crate::autopilot::pace::tests::a_pass_event());
+        events.emit_unattached(quota_reset("dev", id, "claude", "Work", "five_hour"));
+        events.emit_unattached(quota_limited(
+            "dev",
+            id,
+            "claude",
+            "Work",
+            true,
+            "reported",
+            Some(chrono::Utc::now()),
+        ));
+        events.emit_unattached(quota_limited(
+            "dev", id, "claude", "Work", false, "reset", None,
+        ));
         meter_provider.force_flush().unwrap();
 
         let events = exported(&logs)

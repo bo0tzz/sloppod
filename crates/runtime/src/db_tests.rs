@@ -1245,7 +1245,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         ]
         .into(),
     };
-    quota::store(&db, claude, &both).await.unwrap();
+    assert_eq!(quota::store(&db, claude, &both).await.unwrap(), None);
     let reset_at = Utc::now() + Duration::hours(1);
     let refused = Observation {
         observed_at: first + Duration::minutes(5),
@@ -1253,7 +1253,11 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         resets_at: Some(reset_at),
         windows: [("five_hour".to_owned(), window(1.0, QuotaStatus::Rejected))].into(),
     };
-    quota::store(&db, claude, &refused).await.unwrap();
+    // It says when a report starts the limit, and when one ends it, not when one changes nothing.
+    assert_eq!(
+        quota::store(&db, claude, &refused).await.unwrap(),
+        Some(true)
+    );
     // A report from between the two that arrives late changes nothing they both had.
     let late = Observation {
         observed_at: first + Duration::minutes(1),
@@ -1261,7 +1265,7 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         resets_at: None,
         windows: [("five_hour".to_owned(), window(0.6, QuotaStatus::Allowed))].into(),
     };
-    quota::store(&db, claude, &late).await.unwrap();
+    assert_eq!(quota::store(&db, claude, &late).await.unwrap(), None);
 
     let quotas = quota::list(&db, "dev", Utc::now()).await.unwrap();
     assert_eq!(quotas.len(), 1);
@@ -1289,6 +1293,17 @@ async fn a_quota_keeps_the_windows_a_report_leaves_out(db: PgPool) {
         .unwrap()
         .unwrap();
     assert!(!later.limited);
+    // A newer report that says it isn't limited ends it.
+    let lifted = Observation {
+        observed_at: first + Duration::minutes(6),
+        limited: false,
+        resets_at: None,
+        windows: Default::default(),
+    };
+    assert_eq!(
+        quota::store(&db, claude, &lifted).await.unwrap(),
+        Some(false)
+    );
     // Only the owner's own credentials, and only those with a report.
     assert!(
         quota::list(&db, "someone", Utc::now())

@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::credentials::{CHATGPT, CLAUDE, CredentialRow};
+use crate::events::{self, Event};
 use crate::{AppState, db};
 
 /// How long a limit whose reset nobody reported lasts: after it, the credential is tried again (#251, #252).
@@ -146,6 +147,9 @@ pub fn announce_resets(state: &AppState) {
             // has passed, so a reset that passed meanwhile is announced now or never.
             let now = Utc::now();
             for (owner, quota) in due(&planned, now) {
+                for event in passed(owner, quota, now) {
+                    state.events.emit_unattached(event);
+                }
                 if let Ok(fresh) = for_credential(&state.db, quota.credential_id, now).await {
                     state.quotas.send(owner, quota.credential_id, fresh);
                 }
@@ -162,6 +166,28 @@ fn due(planned: &[(String, Quota)], now: DateTime<Utc>) -> impl Iterator<Item = 
     planned
         .iter()
         .filter(move |(_, quota)| next_reset(quota).is_some_and(|at| at <= now))
+}
+
+/// What a planned quota's resets that passed by `now` were: each window starting over, and its limit ending.
+fn passed(owner: &str, quota: &Quota, now: DateTime<Utc>) -> Vec<Event> {
+    let over = |at: &Option<String>| {
+        at.as_deref()
+            .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+            .is_some_and(|at| at <= now)
+    };
+    let (id, kind, name) = (quota.credential_id, &quota.kind, &quota.name);
+    let mut passed: Vec<Event> = quota
+        .windows
+        .iter()
+        .filter(|w| over(&w.resets_at))
+        .map(|w| events::quota_reset(owner, id, kind, name, &w.window))
+        .collect();
+    if quota.limited && over(&quota.resets_at) {
+        passed.push(events::quota_limited(
+            owner, id, kind, name, false, "reset", None,
+        ));
+    }
+    passed
 }
 
 /// The earliest reset a quota still has to come: its limit's end, or a window's.
@@ -365,8 +391,12 @@ fn merge(mut state: State, observation: &Observation) -> State {
 }
 
 /// Keeps what a report says of a credential's limits, merged with what's kept under the row's lock, so concurrent
-/// reports can't undo each other.
-pub async fn store(db: &PgPool, credential: Uuid, observation: &Observation) -> sqlx::Result<()> {
+/// reports can't undo each other. Says whether that started its limit (`Some(true)`) or ended it (`Some(false)`).
+pub async fn store(
+    db: &PgPool,
+    credential: Uuid,
+    observation: &Observation,
+) -> sqlx::Result<Option<bool>> {
     let mut tx = db.begin().await?;
     // An empty row older than any report, so a credential's first two reports lock the same row too.
     sqlx::query(
@@ -383,7 +413,10 @@ pub async fn store(db: &PgPool, credential: Uuid, observation: &Observation) -> 
     .bind(credential)
     .fetch_one(&mut *tx)
     .await?;
+    let at = observation.observed_at;
+    let was = current.limited_at(at);
     let state = merge(current, observation);
+    let is = state.limited_at(at);
     sqlx::query(
         "update credential_quotas set limited = $2, resets_at = $3, windows = $4, observed_at = $5 \
          where credential_id = $1",
@@ -395,7 +428,8 @@ pub async fn store(db: &PgPool, credential: Uuid, observation: &Observation) -> 
     .bind(state.observed_at)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok((was != is).then_some(is))
 }
 
 #[derive(sqlx::FromRow)]
@@ -554,11 +588,25 @@ pub async fn announce(state: &AppState, credential: &CredentialRow) {
 }
 
 async fn record(state: &AppState, credential: Uuid, owner: &str, observation: Observation) {
-    if let Err(e) = store(&state.db, credential, &observation).await {
-        tracing::warn!(%credential, error = %e, "keeping a credential's quota");
-        return;
-    }
+    let changed = match store(&state.db, credential, &observation).await {
+        Ok(changed) => changed,
+        Err(e) => {
+            tracing::warn!(%credential, error = %e, "keeping a credential's quota");
+            return;
+        }
+    };
     if let Ok(Some(quota)) = for_credential(&state.db, credential, Utc::now()).await {
+        if let Some(limited) = changed {
+            state.events.emit_unattached(events::quota_limited(
+                owner,
+                credential,
+                &quota.kind,
+                &quota.name,
+                limited,
+                "reported",
+                observation.resets_at.filter(|_| limited),
+            ));
+        }
         state.quotas.send(owner, credential, Some(quota));
     }
 }
@@ -673,6 +721,30 @@ mod tests {
             }],
             observed_at: "2026-11-03T10:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn a_passed_reset_is_an_event_for_each_window_and_the_limit() {
+        let mut limited = quota("work", 1.0);
+        limited.limited = true;
+        limited.resets_at = Some("2026-11-03T12:00:00Z".into());
+        limited.windows.push(QuotaWindow {
+            window: "seven_day".into(),
+            utilization: Some(0.5),
+            resets_at: Some("2026-11-08T00:00:00Z".into()),
+            status: QuotaStatus::Allowed,
+        });
+        assert!(passed("dev", &limited, at("2026-11-03T11:59:00Z")).is_empty());
+
+        let events: Vec<_> = passed("dev", &limited, at("2026-11-03T12:00:01Z"))
+            .iter()
+            .map(|e| e.attributes())
+            .collect();
+        assert_eq!(events.len(), 2, "the five-hour window and the limit");
+        assert_eq!(events[0]["sloppod.quota.window"].as_str(), "five_hour");
+        assert_eq!(events[0]["sloppod.credential.owner"].as_str(), "dev");
+        assert_eq!(events[0]["sloppod.credential.name"].as_str(), "work");
+        assert_eq!(events[1]["sloppod.quota.why"].as_str(), "reset");
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use sloppod_contracts::SessionContext;
 use sqlx::PgPool;
 
 use crate::credentials::{Account, CHATGPT, CredentialRow, Credentials};
+use crate::events::Events;
 use crate::link::RpcError;
 use crate::quota::{self, PROBE_AFTER};
 use crate::{AppState, db};
@@ -130,10 +131,12 @@ fn fallback_notice(kind: &str, from: &CredentialRow, to: &CredentialRow) -> Stri
 
 /// After a session's turn failed on its usage limit: the account it used then, kept as limited, and the next on its
 /// grant that isn't limited, if there is one. The account used is the one last attached to its requests, not the one
-/// that would be chosen now, which a quota report from that turn may already have moved on.
+/// that would be chosen now, which a quota report from that turn may already have moved on. Marking it limited is
+/// recorded in `events`.
 pub async fn fall_back(
     credentials: &Credentials,
     db: &PgPool,
+    events: &Events,
     session: &SessionContext,
     kind: &str,
     now: DateTime<Utc>,
@@ -141,7 +144,17 @@ pub async fn fall_back(
     let Some(used) = credentials.used(session, kind).await? else {
         return Ok((None, None));
     };
-    quota::mark_limited(db, used.id, now).await?;
+    if quota::mark_limited(db, used.id, now).await? {
+        events.emit_unattached(crate::events::quota_limited(
+            &used.owner,
+            used.id,
+            &used.kind,
+            &used.name,
+            true,
+            "failed_turn",
+            Some(now + PROBE_AFTER),
+        ));
+    }
     let next = match credentials.account(session, kind).await? {
         Account::Found(next)
             if next.id != used.id && !quota::is_limited(db, next.id, now).await? =>
@@ -169,11 +182,23 @@ pub async fn hit(state: &AppState, session: Uuid) -> Next {
     let Some((kind, context)) = of_session(state, session).await else {
         return wait(state, session, None).await;
     };
-    match fall_back(&state.credentials, &state.db, &context, &kind, now).await {
+    match fall_back(
+        &state.credentials,
+        &state.db,
+        &state.events,
+        &context,
+        &kind,
+        now,
+    )
+    .await
+    {
         Ok((Some(used), next)) => {
             quota::announce(state, &used).await;
             if let Some(next) = next {
                 tracing::info!(%session, from = %used.id, to = %next.id, "the session's account hit its usage limit; it carries on with the next");
+                state
+                    .events
+                    .emit(session, crate::events::fell_back(&kind, used.id, next.id));
                 return Next::Fallback(fallback_notice(&kind, &used, &next));
             }
         }
