@@ -963,12 +963,17 @@ pub fn tools(others: bool) -> Vec<Value> {
         }),
         json!({
             "name": SEARCH,
-            "description": format!("Search what was said and done in {scope}: messages, notices and tool call titles, best matches first, each with its session id and seq. Use it to find what an earlier session said or decided and why, or what was said in this one before compaction dropped it. Words match by stem; quote a phrase to match it exactly, put - before a word to leave it out. Then `sessions_read` around a hit's seq."),
+            "description": format!("Search what was said and done in {scope}: messages, notices and tool call titles, best matches first, each with its session id and seq. Use it to find what an earlier session said or decided and why, or what was said in this one before compaction dropped it. Words match by stem; quote a phrase to match it exactly, put - before a word to leave it out. Matching is also fuzzy, so identifiers (`session_text`, `ToSupervisor`, paths), typos and words in other languages are found too. The user's own words and recent matches rank a little higher. Narrow it with any of the filters. Then `sessions_read` around a hit's seq."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "session": {"type": "string", "description": "A session id: search only that one"},
+                    "since": {"type": "string", "description": "Only from this time on: a date (2026-12-01, from the start of that day in the user's timezone) or an RFC 3339 time"},
+                    "until": {"type": "string", "description": "Only before this time: a date (2026-12-01, up to the end of that day in the user's timezone) or an RFC 3339 time"},
+                    "role": {"type": "string", "enum": ["user", "agent"], "description": "Only what the user said, or only what the agent said"},
+                    "tag": {"type": "string", "description": "Only sessions with this tag, one of the user's"},
+                    "repository": {"type": "string", "description": "owner/name: only sessions on this repository"},
                     "limit": {"type": "integer", "description": "Default 10, at most 25"},
                 },
                 "required": ["query"],
@@ -1106,6 +1111,224 @@ async fn list(
     Ok(Ok(out))
 }
 
+/// How a search weighs a match on top of its text score, `ts_rank_cd` normalised by length for a full-text match and
+/// `word_similarity` for a fuzzy one:
+/// - the user's own words count 1.5 times as much as anything else (`role`);
+/// - a match's age counts 0.5 + 0.5 / (1 + days / 30): 1 today, 0.75 at a month, 0.625 at three months, never below
+///   0.5. Gentle on purpose: a match at least twice as good as a recent one still wins, however old it is.
+const WEIGHT: &str = "(case when t.role = 'user' then 1.5 else 1 end) \
+     * (0.5 + 0.5 / (1 + extract(epoch from now() - e.created_at) / 2592000))";
+
+/// What every search narrows the rows to, besides the sessions: `$4` the role, `$5` and `$6` the times.
+const NARROWED: &str = "t.session_id = any($2) and ($4::text is null or t.role = $4) \
+     and ($5::timestamptz is null or e.created_at >= $5) and ($6::timestamptz is null or e.created_at < $6)";
+
+const HEADLINE: &str = "'MaxFragments=1, MaxWords=40, MinWords=15, StartSel=**, StopSel=**'";
+
+/// A search's narrowing beyond the sessions it reads.
+struct Narrowing {
+    role: Option<&'static str>,
+    since: Option<DateTime<Utc>>,
+    /// Exclusive.
+    until: Option<DateTime<Utc>>,
+}
+
+struct Hit {
+    session: Uuid,
+    seq: i64,
+    role: String,
+    at: DateTime<Utc>,
+    snippet: String,
+}
+
+impl Hit {
+    fn of(row: &sqlx::postgres::PgRow, snippet: String) -> Self {
+        Self {
+            session: row.get(0),
+            seq: row.get(1),
+            role: row.get(2),
+            at: row.get(3),
+            snippet,
+        }
+    }
+}
+
+/// `since` or `until` as a time: an RFC 3339 time as it is, a date as the start of that day in the owner's timezone,
+/// or for `until`, the start of the next, so the day is included.
+fn bound(
+    arguments: &Value,
+    key: &str,
+    zone: chrono_tz::Tz,
+) -> Result<Option<DateTime<Utc>>, String> {
+    use chrono::TimeZone;
+    let Some(text) = arguments[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return Ok(None);
+    };
+    if let Ok(at) = DateTime::parse_from_rfc3339(text) {
+        return Ok(Some(at.with_timezone(&Utc)));
+    }
+    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| {
+            if key == "until" {
+                d.succ_opt()
+            } else {
+                Some(d)
+            }
+        })
+        .ok_or_else(|| {
+            format!(
+                "`{key}` is a date (2026-12-01) or an RFC 3339 time (2026-12-01T09:00:00+01:00)"
+            )
+        })?;
+    let midnight = day.and_time(chrono::NaiveTime::MIN);
+    Ok(Some(
+        zone.from_local_datetime(&midnight).earliest().map_or_else(
+            || Utc.from_utc_datetime(&midnight),
+            |at| at.with_timezone(&Utc),
+        ),
+    ))
+}
+
+/// Whether a query looks like an identifier, which English stemming takes apart: `session_text`, `a::b`, a path, a
+/// file name, `ToSupervisor`, `v2`.
+fn identifier(query: &str) -> bool {
+    query.contains(['_', '/', '.'])
+        || query.contains("::")
+        || query.chars().any(|c| c.is_ascii_digit())
+        || query
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+
+/// How many of a query's words are matched loosely, each costing a lookup; the rest still have to match as they are.
+const LOOSE_MAX: usize = 8;
+
+/// A `websearch` query split for matching it loosely.
+#[derive(Debug, PartialEq)]
+struct Loose<'a> {
+    /// The words that may match loosely: not quoted, not left out, not `or`, and only the first [`LOOSE_MAX`].
+    words: Vec<&'a str>,
+    /// What has to hold as it is, as a `websearch` query of its own: the phrases, the words and phrases left out, and
+    /// the words past the first [`LOOSE_MAX`].
+    strict: String,
+}
+
+fn loosen(query: &str) -> Loose<'_> {
+    let segments: Vec<&str> = query.split('"').collect();
+    let mut words = Vec::new();
+    let mut strict: Vec<String> = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if i % 2 == 1 {
+            if segment.chars().any(char::is_alphanumeric) {
+                let left_out = segments[i - 1].ends_with('-');
+                strict.push(format!("{}\"{segment}\"", if left_out { "-" } else { "" }));
+            }
+            continue;
+        }
+        for word in segment.split_whitespace() {
+            if !word.chars().any(char::is_alphanumeric) || word.eq_ignore_ascii_case("or") {
+                continue;
+            }
+            if word.starts_with('-') || words.len() == LOOSE_MAX {
+                strict.push(word.to_owned());
+            } else {
+                words.push(word);
+            }
+        }
+    }
+    Loose {
+        words,
+        strict: strict.join(" "),
+    }
+}
+
+/// A word as typed and with two neighbouring letters swapped, the typo trigrams catch worst (`recieve` shares only
+/// half its trigrams with `receive`).
+fn forms(word: &str) -> Vec<String> {
+    let letters: Vec<char> = word.to_lowercase().chars().collect();
+    let mut forms = vec![letters.iter().collect::<String>()];
+    if letters.len() >= 4 && letters.iter().all(|c| c.is_alphabetic()) {
+        for i in 0..letters.len() - 1 {
+            if letters[i] != letters[i + 1] {
+                let mut swap = letters.clone();
+                swap.swap(i, i + 1);
+                forms.push(swap.into_iter().collect());
+            }
+        }
+    }
+    forms
+}
+
+/// A `tsquery` matching any of each group's lexemes, and every group: lexemes as they are, not stemmed again.
+fn any_of(groups: &[Vec<String>]) -> String {
+    groups
+        .iter()
+        .map(|lexemes| {
+            let quoted: Vec<String> = lexemes
+                .iter()
+                .map(|l| format!("'{}'", l.replace('\\', "\\\\").replace('\'', "''")))
+                .collect();
+            format!("({})", quoted.join(" | "))
+        })
+        .collect::<Vec<_>>()
+        .join(" & ")
+}
+
+/// A snippet of `body` around the first mention of `needle`, marked with `**`: what `ts_headline` does for a
+/// full-text match, which it can't do for a match by substring.
+fn centred(body: &str, needle: &str) -> String {
+    const AROUND: usize = 15;
+    let at = body
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
+        .unwrap_or(0);
+    let end = at + needle.len();
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut start = None;
+    for (i, c) in body.char_indices().chain([(body.len(), ' ')]) {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                words.push((s, &body[s..i]));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let first = words
+        .iter()
+        .position(|(s, w)| s + w.len() > at)
+        .unwrap_or(0);
+    let last = words
+        .iter()
+        .rposition(|(s, _)| *s < end)
+        .unwrap_or(first)
+        .max(first);
+    let mut out: Vec<String> = Vec::new();
+    for (i, (_, word)) in words
+        .iter()
+        .enumerate()
+        .take(last + AROUND + 1)
+        .skip(first.saturating_sub(AROUND))
+    {
+        let mut word = (*word).to_owned();
+        if i == first {
+            word.insert_str(0, "**");
+        }
+        if i == last {
+            word.push_str("**");
+        }
+        out.push(word);
+    }
+    out.join(" ")
+}
+
 async fn search(
     db: &PgPool,
     reader: &SessionRow,
@@ -1122,27 +1345,115 @@ async fn search(
         Ok(only) => only,
         Err(e) => return Ok(Err(e)),
     };
-    let limit = arguments["limit"].as_i64().unwrap_or(10).clamp(1, 25);
-    let sessions = readable(db, reader, only).await?;
+    let role = match arguments["role"].as_str().map(str::trim) {
+        None | Some("") => None,
+        Some("user") => Some("user"),
+        Some("agent") => Some("agent"),
+        Some(_) => return Ok(Err("`role` is user or agent".into())),
+    };
+    let zone = db::user_zone(db, &reader.owner).await?;
+    let (since, until) = match (
+        bound(arguments, "since", zone),
+        bound(arguments, "until", zone),
+    ) {
+        (Ok(since), Ok(until)) => (since, until),
+        (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+    };
+    let narrowing = Narrowing { role, since, until };
+    let limit = arguments["limit"].as_i64().unwrap_or(10).clamp(1, 25) as usize;
+    let mut sessions = readable(db, reader, only).await?;
     if sessions.is_empty() {
         return Ok(Err(NO_SUCH.into()));
     }
+    if let Some(repo) = arguments["repository"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        let past = exposed(db, &sessions).await?;
+        let repos: Vec<Vec<String>> = sessions
+            .iter()
+            .map(|s| repos_of(s, past.get(&s.id).map_or(&[][..], |e| e.repos.as_slice())))
+            .collect();
+        if !repos.iter().flatten().any(|r| same_repo(r, repo)) {
+            let mut known: Vec<String> = repos
+                .into_iter()
+                .flatten()
+                .map(|r| r.to_lowercase())
+                .collect();
+            known.sort();
+            known.dedup();
+            return Ok(Err(if known.is_empty() {
+                format!("none of the sessions you can search is on {repo:?}, nor on any repository")
+            } else {
+                format!(
+                    "none of the sessions you can search is on {repo:?}; their repositories are: {}",
+                    known.join(", ")
+                )
+            }));
+        }
+        let mut on = repos.into_iter();
+        sessions.retain(|_| {
+            on.next()
+                .is_some_and(|r| r.iter().any(|r| same_repo(r, repo)))
+        });
+    }
+    if let Some(tag) = arguments["tag"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let tagged: Option<Vec<Uuid>> = sqlx::query_scalar(
+            "select array(select st.session_id from session_tags st where st.tag_id = t.id) \
+             from tags t where t.owner = $1 and lower(t.name) = lower($2)",
+        )
+        .bind(&reader.owner)
+        .bind(tag)
+        .fetch_optional(db)
+        .await?;
+        let Some(tagged) = tagged else {
+            let tags: Vec<String> = crate::tags::list(db, &reader.owner)
+                .await?
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            return Ok(Err(if tags.is_empty() {
+                format!("{tag:?} isn't one of the user's tags; they have none")
+            } else {
+                format!(
+                    "{tag:?} isn't one of the user's tags; they are: {}",
+                    tags.join(", ")
+                )
+            }));
+        };
+        sessions.retain(|s| tagged.contains(&s.id));
+    }
     let ids: Vec<Uuid> = sessions.iter().map(|s| s.id).collect();
-    let rows = sqlx::query(
-        "select x.session_id, x.seq, x.role, e.created_at, \
-                ts_headline('english', x.body, x.q, 'MaxFragments=1, MaxWords=40, MinWords=15, StartSel=**, StopSel=**') \
-         from (select t.session_id, t.seq, t.role, t.body, q.q, ts_rank_cd(t.tsv, q.q, 1) as rank \
-               from session_text t, (select websearch_to_tsquery('english', $1) as q) q \
-               where t.session_id = any($2) and t.tsv @@ q.q \
-               order by rank desc, t.seq desc limit $3) x \
-         join session_events e on e.seq = x.seq \
-         order by x.rank desc, x.seq desc",
-    )
-    .bind(query)
-    .bind(&ids)
-    .bind(limit)
-    .fetch_all(db)
-    .await?;
+    let mut hits = full_text(db, query, &ids, &narrowing, limit).await?;
+    let found = |hits: &[Hit]| hits.iter().map(|h| h.seq).collect::<Vec<i64>>();
+    // Stemming takes an identifier apart (`session_text` is `session` followed by `text`), so prose sharing its words
+    // ranks alongside its mentions: up to half the answer is kept for the mentions full-text search ranked lower.
+    if identifier(query) {
+        let mentions = mentions(db, query, &ids, &narrowing, limit, &found(&hits)).await?;
+        let reserved = mentions.len().min(limit / 2);
+        hits.truncate(limit - reserved);
+        let room = limit - hits.len();
+        hits.extend(mentions.into_iter().take(room));
+    }
+    if hits.len() < limit {
+        let room = limit - hits.len();
+        let similar = similar(
+            db,
+            &reader.owner,
+            query,
+            &ids,
+            &narrowing,
+            room,
+            &found(&hits),
+        )
+        .await?;
+        hits.extend(similar);
+    }
     let pending = unindexed(db, &ids).await?;
     let incomplete = if pending > 0 {
         format!(
@@ -1152,25 +1463,168 @@ async fn search(
     } else {
         String::new()
     };
-    if rows.is_empty() {
+    if hits.is_empty() {
         return Ok(Ok(format!("No matches for \"{query}\".{incomplete}")));
     }
     let titles: HashMap<Uuid, &str> = sessions.iter().map(|s| (s.id, s.title.as_str())).collect();
-    let mut out = format!("{} matches for \"{query}\", best first:\n\n", rows.len());
-    for row in rows {
-        let session: Uuid = row.get(0);
-        let snippet: String = row.get(4);
+    let mut out = format!("{} matches for \"{query}\", best first:\n\n", hits.len());
+    for hit in hits {
         out.push_str(&format!(
-            "session {session} \"{}\", #{} {} ({}): {}\n\n",
-            titles.get(&session).copied().unwrap_or_default(),
-            row.get::<i64, _>(1),
-            row.get::<String, _>(2),
-            when(row.get(3)),
-            snippet.split_whitespace().collect::<Vec<_>>().join(" "),
+            "session {} \"{}\", #{} {} ({}): {}\n\n",
+            hit.session,
+            titles.get(&hit.session).copied().unwrap_or_default(),
+            hit.seq,
+            hit.role,
+            when(hit.at),
+            hit.snippet.split_whitespace().collect::<Vec<_>>().join(" "),
         ));
     }
     out.push_str(&incomplete);
     Ok(Ok(out))
+}
+
+/// The best full-text matches, by stem, in `websearch` syntax.
+async fn full_text(
+    db: &PgPool,
+    query: &str,
+    ids: &[Uuid],
+    narrowing: &Narrowing,
+    limit: usize,
+) -> sqlx::Result<Vec<Hit>> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select x.session_id, x.seq, x.role, x.created_at, ts_headline('english', x.body, x.q, {HEADLINE}) \
+         from (select t.session_id, t.seq, t.role, t.body, e.created_at, q.q, \
+                      ts_rank_cd(t.tsv, q.q, 1) * {WEIGHT} as rank \
+               from session_text t join session_events e on e.seq = t.seq, \
+                    (select websearch_to_tsquery('english', $1) as q) q \
+               where t.tsv @@ q.q and {NARROWED} \
+               order by rank desc, t.seq desc limit $3) x \
+         order by x.rank desc, x.seq desc"
+    )))
+    .bind(query)
+    .bind(ids)
+    .bind(limit as i64)
+    .bind(narrowing.role)
+    .bind(narrowing.since)
+    .bind(narrowing.until)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(|row| Hit::of(row, row.get(4))).collect())
+}
+
+/// The rows that aren't among `found` and mention `query` as it is, without regard to case: the trigram index on
+/// `session_text.body` answers a substring of three characters or more.
+async fn mentions(
+    db: &PgPool,
+    query: &str,
+    ids: &[Uuid],
+    narrowing: &Narrowing,
+    limit: usize,
+    found: &[i64],
+) -> sqlx::Result<Vec<Hit>> {
+    let needle = query.trim_matches('"');
+    if needle.chars().count() < 3 {
+        return Ok(Vec::new());
+    }
+    let pattern = format!(
+        "%{}%",
+        needle
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select t.session_id, t.seq, t.role, e.created_at, t.body, {WEIGHT} as rank \
+         from session_text t join session_events e on e.seq = t.seq \
+         where t.body ilike $1 and not t.seq = any($7) and {NARROWED} \
+         order by rank desc, t.seq desc limit $3"
+    )))
+    .bind(pattern)
+    .bind(ids)
+    .bind(limit as i64)
+    .bind(narrowing.role)
+    .bind(narrowing.since)
+    .bind(narrowing.until)
+    .bind(found)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| Hit::of(row, centred(row.get(4), needle)))
+        .collect())
+}
+
+/// How alike a word and a lexeme of the index have to be (pg_trgm's `similarity`) for the lexeme to stand in for it.
+const SIMILAR: f32 = 0.4;
+/// How many of the index's lexemes most like a word stand in for it.
+const SIMILAR_MAX: i64 = 5;
+
+/// The best matches that aren't among `found` for the query's words matched loosely: each word stands for itself,
+/// itself with two neighbouring letters swapped, and the lexemes of the index most like it (`session_lexemes`), so a
+/// typo or a word English stemming doesn't know (another language's) still finds what it was meant to. Found by the
+/// full-text index on the lexemes that stand in, so `ts_headline` marks what matched.
+async fn similar(
+    db: &PgPool,
+    owner: &str,
+    query: &str,
+    ids: &[Uuid],
+    narrowing: &Narrowing,
+    limit: usize,
+    found: &[i64],
+) -> sqlx::Result<Vec<Hit>> {
+    let loose = loosen(query);
+    let mut groups = Vec::new();
+    for word in &loose.words {
+        let lexemes: Option<Vec<String>> = sqlx::query_scalar(
+            "select case when ts_lexize('english_stem', $1) = '{}' then null else array( \
+                 select l from (select (ts_lexize('english_stem', f))[1] as l from unnest($2::text[]) f) forms \
+                 where l is not null \
+                 union \
+                 select lexeme from ( \
+                     select x.lexeme from session_lexemes x, \
+                            (select coalesce((ts_lexize('english_stem', $1))[1], $1) as s) s \
+                     where x.owner = $5 and (x.lexeme % $1 or x.lexeme % s.s) \
+                       and greatest(similarity(x.lexeme, $1), similarity(x.lexeme, s.s)) >= $3 \
+                     order by greatest(similarity(x.lexeme, $1), similarity(x.lexeme, s.s)) desc, x.lexeme \
+                     limit $4) alike) end",
+        )
+        .bind(word.to_lowercase())
+        .bind(forms(word))
+        .bind(SIMILAR)
+        .bind(SIMILAR_MAX)
+        .bind(owner)
+        .fetch_one(db)
+        .await?;
+        // A stop word, which the index leaves out, needn't match.
+        if let Some(lexemes) = lexemes.filter(|l| !l.is_empty()) {
+            groups.push(lexemes);
+        }
+    }
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select x.session_id, x.seq, x.role, x.created_at, ts_headline('english', x.body, x.q, {HEADLINE}) \
+         from (select t.session_id, t.seq, t.role, t.body, e.created_at, q.q, \
+                      ts_rank_cd(t.tsv, q.q, 1) * {WEIGHT} as rank \
+               from session_text t join session_events e on e.seq = t.seq, \
+                    (select case when $8 = '' then $1::tsquery \
+                                 else $1::tsquery && websearch_to_tsquery('english', $8) end as q) q \
+               where t.tsv @@ q.q and not t.seq = any($7) and {NARROWED} \
+               order by rank desc, t.seq desc limit $3) x \
+         order by x.rank desc, x.seq desc"
+    )))
+    .bind(any_of(&groups))
+    .bind(ids)
+    .bind(limit as i64)
+    .bind(narrowing.role)
+    .bind(narrowing.since)
+    .bind(narrowing.until)
+    .bind(found)
+    .bind(&loose.strict)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.iter().map(|row| Hit::of(row, row.get(4))).collect())
 }
 
 async fn read(
@@ -2402,5 +2856,320 @@ mod db_tests {
         for id in [child.id, deleted.id, review.id] {
             assert_eq!(has(id).await, 0);
         }
+    }
+
+    /// Dates the event `seq` at `at`.
+    async fn date(db: &PgPool, seq: i64, at: &str) {
+        sqlx::query("update session_events set created_at = $2::timestamptz where seq = $1")
+            .bind(seq)
+            .bind(at)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    /// Where each of `seqs` comes in a search's answer, if it does.
+    fn places(found: &str, seqs: &[i64]) -> Vec<Option<usize>> {
+        seqs.iter()
+            .map(|seq| found.find(&format!(", #{seq} ")))
+            .collect()
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn search_narrows_by_role_time_tag_and_repository(db: PgPool) {
+        db::set_user_timezone(&db, "alice", "Europe/Amsterdam")
+            .await
+            .unwrap();
+        let reader = make(&db, "alice", "reader", Some("a/one"), vec![history()]).await;
+        let one = make(&db, "alice", "one", Some("a/one"), vec![]).await;
+        let two = make(&db, "alice", "two", Some("a/two"), vec![]).await;
+        db::add_grant(
+            &db,
+            reader.id,
+            &Grant::new(
+                "repo",
+                json!({"repo": "a/two", "access": "rw", "branch": "b"}),
+            ),
+        )
+        .await
+        .unwrap();
+        crate::tags::create(&db, "alice", "ui", &[]).await.unwrap();
+        crate::tags::add_to_session(&db, "alice", two.id, "ui")
+            .await
+            .unwrap();
+        let said = say(&db, &one, "user", "deploy the widget").await;
+        let answered = say(&db, &one, "agent", "deploy the widget").await;
+        let elsewhere = say(&db, &two, "agent", "deploy the widget").await;
+        // 23:30 in Amsterdam on 10 January, 22:30 UTC.
+        date(&db, said, "2026-01-10T22:30:00Z").await;
+        date(&db, answered, "2026-01-12T10:00:00Z").await;
+        let all = [said, answered, elsewhere];
+        let search = |arguments: Value| {
+            let (db, reader) = (db.clone(), reader.clone());
+            async move {
+                let mut arguments = arguments;
+                arguments["query"] = json!("widget");
+                ask(&db, &reader, SEARCH, arguments).await
+            }
+        };
+        let only = |found: Result<String, String>, wanted: &[i64]| {
+            let found = found.unwrap();
+            for (seq, place) in all.iter().zip(places(&found, &all)) {
+                assert_eq!(place.is_some(), wanted.contains(seq), "#{seq}: {found}");
+            }
+        };
+
+        only(search(json!({})).await, &all);
+        only(search(json!({"role": "user"})).await, &[said]);
+        only(
+            search(json!({"role": "agent"})).await,
+            &[answered, elsewhere],
+        );
+        assert!(search(json!({"role": "tool"})).await.is_err());
+        only(
+            search(json!({"session": one.id.to_string()})).await,
+            &[said, answered],
+        );
+        only(search(json!({"repository": "A/Two"})).await, &[elsewhere]);
+        let unknown = search(json!({"repository": "a/three"})).await.unwrap_err();
+        assert!(unknown.contains("a/one, a/two"), "{unknown}");
+        only(search(json!({"tag": "UI"})).await, &[elsewhere]);
+        only(search(json!({"tag": "a/one"})).await, &[said, answered]);
+        let unknown = search(json!({"tag": "backend"})).await.unwrap_err();
+        assert!(unknown.contains("a/one, a/two, ui"), "{unknown}");
+        // A date is a day in the owner's timezone: 10 January there ends at 23:00 UTC.
+        only(search(json!({"until": "2026-01-10"})).await, &[said]);
+        only(
+            search(json!({"since": "2026-01-11", "until": "2026-01-12"})).await,
+            &[answered],
+        );
+        only(
+            search(json!({"since": "2026-01-10T22:31:00Z", "session": one.id.to_string()})).await,
+            &[answered],
+        );
+        only(
+            search(json!({"until": "2026-01-10T22:30:00+00:00"})).await,
+            &[],
+        );
+        only(
+            search(json!({"since": "2026-01-11", "role": "agent", "tag": "a/one"})).await,
+            &[answered],
+        );
+        assert!(search(json!({"since": "last week"})).await.is_err());
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn search_ranks_the_users_words_and_recent_ones_higher(db: PgPool) {
+        let me = make(&db, "alice", "me", Some("a/one"), vec![history()]).await;
+        let user = say(&db, &me, "user", "the frobnicator broke again").await;
+        let agent = say(&db, &me, "agent", "the frobnicator broke again").await;
+        let found = ask(&db, &me, SEARCH, json!({"query": "frobnicator"}))
+            .await
+            .unwrap();
+        let [Some(user), Some(agent)] = places(&found, &[user, agent])[..] else {
+            panic!("{found}");
+        };
+        assert!(user < agent, "{found}");
+
+        let newer = make(&db, "alice", "newer", Some("a/one"), vec![]).await;
+        let older = make(&db, "alice", "older", Some("a/one"), vec![]).await;
+        let new = say(&db, &newer, "agent", "the quasar cache filled up").await;
+        let old = say(&db, &older, "agent", "the quasar cache filled up").await;
+        date(&db, old, "2026-01-01T00:00:00Z").await;
+        let found = ask(&db, &me, SEARCH, json!({"query": "quasar cache"}))
+            .await
+            .unwrap();
+        let [Some(new), Some(old)] = places(&found, &[new, old])[..] else {
+            panic!("{found}");
+        };
+        assert!(new < old, "{found}");
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn search_matches_typos_identifiers_and_other_languages(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let parcel = say(&db, &me, "user", "did we receive the parcel").await;
+        let table = say(&db, &me, "agent", "the rows live in session_text now").await;
+        say(&db, &me, "user", "and the frames?").await;
+        let frames = say(&db, &me, "agent", "ToSupervisor carries them").await;
+        say(&db, &me, "user", "where?").await;
+        let path = say(
+            &db,
+            &me,
+            "agent",
+            "in crates/runtime/src/history.rs, at the end",
+        )
+        .await;
+        say(
+            &db,
+            &me,
+            "user",
+            "de fietsenstallingen bij het station zijn vol",
+        )
+        .await;
+        let chunked = say(&db, &me, "agent", "it was gezellig").await;
+        say(&db, &me, "agent", "heid all round").await;
+        let search = |query: &'static str| {
+            let (db, me) = (db.clone(), me.clone());
+            async move {
+                ask(&db, &me, SEARCH, json!({"query": query}))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let found = search("recieve").await;
+        assert!(
+            found.contains(&format!("#{parcel} user")) && found.contains("**receive**"),
+            "{found}"
+        );
+        let found = search("session_text").await;
+        assert!(found.contains(&format!("#{table} agent")), "{found}");
+        let found = search("ToSupervisor").await;
+        assert!(
+            found.contains(&format!("#{frames} agent")) && found.contains("**ToSupervisor**"),
+            "{found}"
+        );
+        // Stemming makes one token of the path, so only the substring finds it, and the snippet is centred on it.
+        let found = search("history.rs").await;
+        assert!(found.contains(&format!("#{path} agent")), "{found}");
+        assert!(
+            found.contains("**crates/runtime/src/history.rs,**"),
+            "{found}"
+        );
+        let found = search("fietsenstalling").await;
+        assert!(found.contains("**fietsenstallingen**"), "{found}");
+        // A word that arrived in two chunks, misspelled.
+        let found = search("gezeligheid").await;
+        assert!(found.contains(&format!("#{chunked} agent")), "{found}");
+        assert!(search("zebra").await.starts_with("No matches"));
+
+        // Another user's words don't stand in for this one's.
+        let bobs = make(&db, "bob", "bobs", None, vec![]).await;
+        say(&db, &bobs, "agent", "zebrafish everywhere").await;
+        let owners: Vec<String> =
+            sqlx::query_scalar("select owner from session_lexemes where lexeme = 'zebrafish'")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(owners, ["bob"]);
+        assert!(search("zebrafsh").await.starts_with("No matches"));
+    }
+
+    #[test]
+    fn what_looks_like_an_identifier() {
+        for query in [
+            "session_text",
+            "a::b",
+            "src/history.rs",
+            "Cargo.toml",
+            "ToSupervisor",
+            "v2",
+            "#506",
+        ] {
+            assert!(identifier(query), "{query}");
+        }
+        for query in [
+            "why did we pick postgres",
+            "Postgres",
+            "\"full-text search\" -sqlite",
+        ] {
+            assert!(!identifier(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn what_of_a_query_matches_loosely() {
+        assert_eq!(
+            loosen("Recieve it -not or & -\"left out\" \"a phrase\" \"unclosed"),
+            Loose {
+                words: vec!["Recieve", "it"],
+                strict: "-not -\"left out\" \"a phrase\" \"unclosed\"".into(),
+            }
+        );
+        let nine = loosen("a b c d e f g h i j");
+        assert_eq!(nine.words.len(), LOOSE_MAX);
+        assert_eq!(nine.strict, "i j");
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn loose_matches_keep_what_the_query_leaves_out_and_its_phrases(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let mut seqs = Vec::new();
+        for text in [
+            "deploy postgres",
+            "deploy sqlite",
+            "full text search",
+            "search before full text",
+            "alpha bravo charlie delta echo foxtrot golf hotel india",
+            "alpha bravo charlie delta echo foxtrot golf hotel",
+        ] {
+            seqs.push(say(&db, &me, "user", text).await);
+            say(&db, &me, "agent", "ok").await;
+        }
+        let search = |query: &'static str| {
+            let (db, me) = (db.clone(), me.clone());
+            async move {
+                ask(&db, &me, SEARCH, json!({"query": query}))
+                    .await
+                    .unwrap()
+            }
+        };
+        let only = |found: String, wanted: &[usize]| {
+            for (i, place) in places(&found, &seqs).into_iter().enumerate() {
+                assert_eq!(place.is_some(), wanted.contains(&i), "{i}: {found}");
+            }
+        };
+        // There's room for loose matches in each answer, and none may break what the query says.
+        only(search("deploy -sqlite").await, &[0]);
+        only(search("\"full text search\"").await, &[2]);
+        only(search("serch \"full text\"").await, &[2, 3]);
+        only(
+            search("alpha bravo charlie delta echo foxtrot golf hotel india").await,
+            &[4],
+        );
+        // Past the first words, a word still has to match, as it is.
+        only(
+            search("alpah bravo charlie delta echo foxtrot golf hotel india").await,
+            &[4],
+        );
+        only(
+            search("alpha bravo charlie delta echo foxtrot golf hotel indai").await,
+            &[],
+        );
+    }
+
+    #[test]
+    fn typos_with_swapped_letters() {
+        assert_eq!(forms("teh"), ["teh"]);
+        assert_eq!(forms("session_text"), ["session_text"]);
+        let forms = forms("Recieve");
+        assert_eq!(forms[0], "recieve");
+        assert!(forms.contains(&"receive".to_owned()), "{forms:?}");
+        assert_eq!(forms.len(), 7);
+        assert_eq!(
+            any_of(&[vec!["a".into(), "it's".into()], vec!["back\\slash".into()]]),
+            r"('a' | 'it''s') & ('back\\slash')"
+        );
+    }
+
+    #[test]
+    fn a_snippet_centred_on_the_mention() {
+        let words = |n: usize| {
+            (0..n)
+                .map(|i| format!("w{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let body = words(100) + " in Crates/Runtime/src/History.rs, " + &"x ".repeat(50);
+        let snippet = centred(&body, "history.rs");
+        assert!(
+            snippet.starts_with("w86 ")
+                && snippet.contains(" in **Crates/Runtime/src/History.rs,** x"),
+            "{snippet}"
+        );
+        assert_eq!(snippet.split_whitespace().count(), 31);
+        let snippet = centred(&body, "w3 w4");
+        assert!(snippet.starts_with("w0 w1 w2 **w3 w4** w5"), "{snippet}");
     }
 }
