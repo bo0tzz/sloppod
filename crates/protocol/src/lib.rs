@@ -844,6 +844,33 @@ pub mod link {
         /// its next one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub skills: Option<Skills>,
+        /// Who the session's commits are by, for a supervisor that writes them into git's config
+        /// (`Hello::git_identities`); the runtime sends them again as they change (`ToSupervisor::GitIdentities`).
+        /// Without them, the identity is in `env`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub git_identities: Option<GitIdentities>,
+    }
+
+    /// Who the session's commits are by (ADR 29): `default` on every repository but those in `repos`, which the
+    /// session acts on as someone else, e.g. the user with their own GitHub token.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitIdentities {
+        pub default: GitIdentity,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub repos: Vec<RepoIdentity>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GitIdentity {
+        pub name: String,
+        pub email: String,
+    }
+
+    /// The identity of commits on a GitHub repository, `owner/name`, in whichever checkout has it as a remote.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RepoIdentity {
+        pub repo: String,
+        pub identity: GitIdentity,
     }
 
     /// An endpoint the agent reaches through the pod's local proxy, by what it is and its URL.
@@ -907,6 +934,9 @@ pub mod link {
         Restart,
         /// Report the checkouts' state now (`Checkouts`, with `requested`), e.g. as a turn ends (ADR 25).
         ReportCheckouts,
+        /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
+        /// `git_identities`.
+        GitIdentities(GitIdentities),
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -927,6 +957,10 @@ pub mod link {
             /// The supervisor restarts the agent when asked (`Restart`); older ones don't.
             #[serde(default)]
             restart: bool,
+            /// The supervisor writes who commits are by into git's config (`Launch::git_identities`, and
+            /// `GitIdentities` as they change); older ones take one identity for everything from the environment.
+            #[serde(default)]
+            git_identities: bool,
         },
         Status {
             message: String,
