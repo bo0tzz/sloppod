@@ -1,14 +1,18 @@
 //! Suggesting a run before an account's weekly reset (ADR 32, step 4). Quota left in the weekly window when it resets
 //! is lost, so when the reset is near and any of it is left, the owner is offered a run on a graph whose autopilot hands
-//! that account over, ending at the last window boundary before the reset. How much of the week its windows could use
-//! is estimated from the account's quota gauges over the past week, read back through the metrics query API.
+//! that account over, ending at the last window boundary before the reset. How much of the week it could use is
+//! estimated from the account's quota gauges and its sessions' spend over the past week, read back through the metrics
+//! query API, as pacing reads them, and from how much work the graph has for it.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::pace::{self, Query, Reading};
+use super::pace::{self, Query, Reading, Spent};
 use crate::AppState;
 
 /// How far back the rates are read: a week holds every kind of use of the account, earlier runs among them.
@@ -61,58 +65,217 @@ pub async fn save_prefs(db: &PgPool, owner: &str, prefs: Prefs) -> sqlx::Result<
     Ok(())
 }
 
-/// How fast sessions in a turn spend an account's windows, per hour each.
+/// How fast a session holding one of a run's slots spends one of the account's windows, and how fast the account's
+/// other use does, in utilization per hour.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rates {
-    pub five_hour: f64,
-    pub seven_day: f64,
+pub struct Rate {
+    pub per_slot: f64,
+    pub others: f64,
 }
 
-/// The rates from an account's five-hour and weekly utilization and its sessions in a turn over the same time: each
-/// window's rise over the hours its sessions were in a turn. `None` without enough to go by: fewer than two readings
-/// of either window, no time in a turn, or no rise of the five-hour window.
-pub fn rates(five_hour: &[Reading], seven_day: &[Reading], in_turn: &[Reading]) -> Option<Rates> {
-    if five_hour.len() < 2 || seven_day.len() < 2 {
-        return None;
+/// What a suggested run's estimate goes by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rates {
+    pub five_hour: Rate,
+    pub seven_day: Rate,
+    /// How much of the week a session takes to see an item through, from the owner's finished autopilot sessions;
+    /// `None` without any.
+    pub need: Option<f64>,
+}
+
+/// What's read of an account from the query API for its [`Rates`]: its five-hour and weekly utilization, the slots
+/// taken of its runs, and what every session spent.
+#[derive(Debug, Clone, Default)]
+pub struct Usage {
+    pub five_hour: Vec<Reading>,
+    pub seven_day: Vec<Reading>,
+    pub slots_taken: Vec<Reading>,
+    pub spent: Vec<Spent>,
+}
+
+/// One of the owner's autopilot sessions that has finished: its id, and the hours it held a slot.
+pub type Finished = (Uuid, f64);
+
+/// An account's [`Rates`] from its `usage`, the sessions of its runs (`autopilot`) and the owner's `finished` autopilot
+/// sessions: by spend ([`by_spend`]) where the account's spend is fitted, by slots ([`by_slots`]) otherwise.
+pub fn rates(
+    usage: &Usage,
+    account: Uuid,
+    autopilot: &HashSet<Uuid>,
+    finished: &[Finished],
+) -> Option<Rates> {
+    by_spend(usage, account, autopilot, finished).or_else(|| by_slots(usage, finished))
+}
+
+/// The [`Rates`] by the account's [`pace::fit`] of each window to its sessions' spend, as pacing goes by: a session's
+/// rate is what the run's sessions spent per hour of slots taken, in window by the fit; the other use is the fit's
+/// baseline and what the account's other sessions spent per hour; and a session's need is what the finished ones
+/// spent on average, in week. Over the readings from the first spend stamped with an account on, so the spend and the
+/// time it's over agree. `None` without a fit of both windows, or the [`pace::per_slot`] it needs.
+fn by_spend(
+    usage: &Usage,
+    account: Uuid,
+    autopilot: &HashSet<Uuid>,
+    finished: &[Finished],
+) -> Option<Rates> {
+    let five_hour = pace::fit_spent(&usage.five_hour, &usage.spent, account)?;
+    let seven_day = pace::fit_spent(&usage.seven_day, &usage.spent, account)?;
+    let stamped = pace::stamped(&usage.five_hour, &usage.spent);
+    let (from, to) = (stamped.first()?.0, stamped.last()?.0);
+    let slots_taken: Vec<Reading> = usage
+        .slots_taken
+        .iter()
+        .copied()
+        .filter(|(at, _)| *at >= from && *at <= to)
+        .collect();
+    let (mut runs, mut others) = (0.0, 0.0);
+    let mut totals: HashMap<Uuid, f64> = HashMap::new();
+    for series in &usage.spent {
+        if let Some(session) = series.session {
+            *totals.entry(session).or_default() += series.total();
+        }
+        if series.account != Some(account) {
+            continue;
+        }
+        let dollars: f64 = series
+            .steps
+            .iter()
+            .filter(|(at, _)| *at > from && *at <= to)
+            .map(|(_, dollars)| dollars)
+            .sum();
+        if series.session.is_some_and(|id| autopilot.contains(&id)) {
+            runs += dollars;
+        } else {
+            others += dollars;
+        }
     }
-    // Each reading of the sessions in a turn holds until the next.
-    let hours: f64 = in_turn
-        .windows(2)
-        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0) / 3600.0)
-        .sum();
-    let rise = pace::rise(five_hour);
-    (hours > 0.0 && rise > 0.0).then(|| Rates {
-        five_hour: rise / hours,
-        seven_day: pace::rise(seven_day) / hours,
+    let per_slot = pace::per_slot(runs, &slots_taken)?;
+    let hours = (to - from) / 3600.0;
+    let rate = |fit: &pace::Fit| Rate {
+        per_slot: fit.per_dollar * per_slot,
+        others: fit.baseline + fit.per_dollar * others / hours,
+    };
+    let spent: Vec<f64> = finished
+        .iter()
+        .filter_map(|(id, _)| totals.get(id).copied())
+        .filter(|total| *total > 0.0)
+        .collect();
+    Some(Rates {
+        five_hour: rate(&five_hour),
+        seven_day: rate(&seven_day),
+        need: (!spent.is_empty())
+            .then(|| seven_day.per_dollar * spent.iter().sum::<f64>() / spent.len() as f64),
     })
 }
 
-/// An account's [`rates`] over the [`RATES_OVER`] before `now`.
-pub async fn read_rates(
-    query: &Query<'_>,
-    account: Uuid,
-    now: DateTime<Utc>,
-) -> anyhow::Result<Option<Rates>> {
-    let (five_hour, seven_day, in_turn) = query.usage(account, now - RATES_OVER, now).await?;
-    Ok(rates(&five_hour, &seven_day, &in_turn))
+/// The [`Rates`] without a fit: each window's whole rise (every step up) over the hours sessions held the account's
+/// runs' slots, which counts all of its use as theirs, and a session's need is the weekly rate times how long the
+/// finished ones held a slot on average. `None` with fewer than two readings of either window, no slots held, or no
+/// rise of the five-hour window.
+fn by_slots(usage: &Usage, finished: &[Finished]) -> Option<Rates> {
+    if usage.five_hour.len() < 2 || usage.seven_day.len() < 2 {
+        return None;
+    }
+    let hours = pace::slot_hours(&usage.slots_taken);
+    let rise = pace::rise(&usage.five_hour);
+    if hours <= 0.0 || rise <= 0.0 {
+        return None;
+    }
+    let seven_day = pace::rise(&usage.seven_day) / hours;
+    let held: Vec<f64> = finished
+        .iter()
+        .map(|(_, held)| *held)
+        .filter(|held| *held > 0.0)
+        .collect();
+    Some(Rates {
+        five_hour: Rate {
+            per_slot: rise / hours,
+            others: 0.0,
+        },
+        seven_day: Rate {
+            per_slot: seven_day,
+            others: 0.0,
+        },
+        need: (!held.is_empty()).then(|| seven_day * held.iter().sum::<f64>() / held.len() as f64),
+    })
 }
 
-/// How much of the week a run from `now` to `ends_at` could use, with `slots` sessions at `rates`: each five-hour
-/// window up to what's left of it (all of it, but for the one running now) or as much as its sessions spend in it,
-/// and each window's share of the week in proportion.
+/// An account's [`Usage`] over the [`RATES_OVER`] before `now`, read again every [`pace::FIT_KEPT`]: it holds a week
+/// of every session's spend.
+async fn usage(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Usage> {
+    static READ: LazyLock<Mutex<HashMap<Uuid, (DateTime<Utc>, Usage)>>> =
+        LazyLock::new(Default::default);
+    if let Some((at, usage)) = READ.lock().unwrap().get(&account)
+        && now >= *at
+        && now < *at + pace::FIT_KEPT
+    {
+        return Ok(usage.clone());
+    }
+    let start = now - RATES_OVER;
+    let usage = Usage {
+        five_hour: query
+            .readings(pace::UTILIZATION, account, Some("five_hour"), start, now)
+            .await?,
+        seven_day: query
+            .readings(pace::UTILIZATION, account, Some("seven_day"), start, now)
+            .await?,
+        slots_taken: query
+            .readings(pace::SLOTS_TAKEN, account, None, start, now)
+            .await?,
+        spent: query.spent(start, now).await?,
+    };
+    READ.lock().unwrap().insert(account, (now, usage.clone()));
+    Ok(usage)
+}
+
+/// The sessions of the account's runs that went in the week before `now`, and the owner's autopilot sessions added in
+/// it that have finished, their work landed.
+async fn sessions(
+    db: &PgPool,
+    owner: &str,
+    account: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<(HashSet<Uuid>, Vec<Finished>)> {
+    let since = now - RATES_OVER;
+    let autopilot: Vec<Uuid> = sqlx::query_scalar(
+        "select r.session_id from autopilot_run_sessions r join autopilot_runs a on a.id = r.run_id \
+         where a.account = $1 and (a.stopped_at is null or a.stopped_at > $2)",
+    )
+    .bind(account)
+    .bind(since)
+    .fetch_all(db)
+    .await?;
+    let finished: Vec<Finished> = sqlx::query_as(
+        "select r.session_id, sum(r.slot_seconds)::float8 / 3600 from autopilot_run_sessions r \
+         join sessions s on s.id = r.session_id join autopilot_runs a on a.id = r.run_id \
+         where s.settled_at is not null and a.owner = $1 and r.added_at > $2 \
+         group by r.session_id",
+    )
+    .bind(owner)
+    .bind(since)
+    .fetch_all(db)
+    .await?;
+    Ok((autopilot.into_iter().collect(), finished))
+}
+
+/// How much of the week a run's windows could use from `now` to `ends_at`, with `slots` sessions at `rates`: each
+/// five-hour window up to what's left of it (all of it, but for the one running now) less what the account's other
+/// use takes over its hours, or as much as its sessions spend in it if that's less, and each window's share of the
+/// week in proportion.
 pub fn estimate(
     now: DateTime<Utc>,
     five_hour_used: f64,
     five_hour_resets_at: Option<DateTime<Utc>>,
     ends_at: DateTime<Utc>,
     slots: i64,
-    rates: Rates,
+    rates: &Rates,
 ) -> f64 {
     let mut ends = pace::boundaries(now, five_hour_resets_at, ends_at);
     if ends.is_empty() {
         ends.push(ends_at);
     }
     let running = five_hour_resets_at.is_some_and(|at| at > now);
+    let (five_hour, seven_day) = (rates.five_hour, rates.seven_day);
     let mut start = now;
     let mut weekly = 0.0;
     for (i, end) in ends.into_iter().enumerate() {
@@ -122,11 +285,21 @@ pub fn estimate(
             1.0
         };
         let hours = (end - start).num_seconds().max(0) as f64 / 3600.0;
-        let used = room.min(slots as f64 * rates.five_hour * hours);
-        weekly += used * rates.seven_day / rates.five_hour;
+        let room = (room - five_hour.others * hours).max(0.0);
+        let used = room.min(slots as f64 * five_hour.per_slot * hours);
+        weekly += used * seven_day.per_slot / five_hour.per_slot;
         start = end;
     }
     weekly
+}
+
+/// A run's [`estimate`] `windows`, capped by what's `left` of the week less what the account's other use takes of it
+/// over the run's `hours`, and by the work there is for it: `ready` items, each a session's need. Without a need to
+/// go by, the work doesn't cap it.
+pub fn capped(windows: f64, left: f64, hours: f64, ready: i64, rates: &Rates) -> f64 {
+    let room = (left - rates.seven_day.others * hours).max(0.0);
+    let work = rates.need.map_or(f64::INFINITY, |need| ready as f64 * need);
+    windows.min(room).min(work)
 }
 
 /// A run the runtime suggests to the owner.
@@ -213,29 +386,38 @@ pub async fn suggested(
         if ends_at < now + SHORTEST {
             continue;
         }
-        let Some((graph_id, graph_name, slots)) = graph_for(db, owner, quota.credential_id).await?
+        let Some((graph_id, graph_name, slots, ready)) =
+            graph_for(db, owner, quota.credential_id).await?
         else {
             continue;
         };
-        let rates = match query {
-            Some(query) => read_rates(query, quota.credential_id, now)
+        let usage = match query {
+            Some(query) => usage(query, quota.credential_id, now)
                 .await
-                .unwrap_or_else(|e| {
-                    tracing::info!(account = %quota.credential_id, error = %format!("{e:#}"), "reading an account's rates for a suggestion");
-                    None
-                }),
+                .inspect_err(|e| {
+                    tracing::info!(account = %quota.credential_id, error = %format!("{e:#}"), "reading an account's usage for a suggestion");
+                })
+                .ok(),
+            None => None,
+        };
+        let rates = match usage {
+            Some(usage) => {
+                let (autopilot, finished) = sessions(db, owner, quota.credential_id, now).await?;
+                rates(&usage, quota.credential_id, &autopilot, &finished)
+            }
             None => None,
         };
         let estimate = rates.map(|rates| {
-            estimate(
+            let windows = estimate(
                 now,
                 five_hour_used,
                 five_hour_resets_at,
                 ends_at,
                 i64::from(slots),
-                rates,
-            )
-            .min(left)
+                &rates,
+            );
+            let hours = (ends_at - now).num_seconds() as f64 / 3600.0;
+            capped(windows, left, hours, ready, &rates)
         });
         recheck(ends_at - SHORTEST);
         suggestions.push(Suggestion {
@@ -256,12 +438,13 @@ pub async fn suggested(
 }
 
 /// The graph a run on `account` would go on: the first of the owner's by name whose settings hand it over, with no
-/// run going on it or the account, and a ready item marked unattended. Its id, name and slots.
+/// run going on it or the account, and a ready item marked unattended. Its id, name and slots, and how many items it
+/// has that a run could start, now or once what they wait on is done: open, marked unattended, with no open parts.
 async fn graph_for(
     db: &PgPool,
     owner: &str,
     account: Uuid,
-) -> sqlx::Result<Option<(Uuid, String, i32)>> {
+) -> sqlx::Result<Option<(Uuid, String, i32, i64)>> {
     let graphs: Vec<(Uuid, String, i32)> = sqlx::query_as(
         "select g.id, g.name, s.slots from autopilot_settings s join work_graphs g on g.id = s.graph_id \
          where g.owner = $1 and s.account = $2 \
@@ -278,7 +461,15 @@ async fn graph_for(
             .await?
             .unwrap_or_default();
         if ready.iter().any(|item| item.unattended) {
-            return Ok(Some((graph, name, slots)));
+            let items: i64 = sqlx::query_scalar(
+                "select count(*) from work_items i where i.graph_id = $1 and i.state = 'open' and i.unattended \
+                   and not exists (select 1 from work_items p where p.parent_id = i.id \
+                     and p.state in ('open', 'active'))",
+            )
+            .bind(graph)
+            .fetch_one(db)
+            .await?;
+            return Ok(Some((graph, name, slots, items)));
         }
     }
     Ok(None)
@@ -292,34 +483,74 @@ mod tests {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(minutes)
     }
 
-    // 10% of the five-hour window an hour a session, and each full window a tenth of the week.
+    // 10% of the five-hour window an hour a session, and each full window a tenth of the week, with no other use.
     const RATES: Rates = Rates {
-        five_hour: 0.1,
-        seven_day: 0.01,
+        five_hour: Rate {
+            per_slot: 0.1,
+            others: 0.0,
+        },
+        seven_day: Rate {
+            per_slot: 0.01,
+            others: 0.0,
+        },
+        need: None,
     };
 
     #[test]
     fn each_window_uses_its_share_of_the_week() {
         // Two whole windows, with sessions enough to fill them: a tenth of the week each.
-        let weekly = estimate(at(0), 0.0, None, at(600), 4, RATES);
+        let weekly = estimate(at(0), 0.0, None, at(600), 4, &RATES);
         assert!((weekly - 0.2).abs() < 1e-9, "{weekly}");
         // One running, 60% used with two hours left, then one whole one: 0.04 and 0.1.
-        let weekly = estimate(at(0), 0.6, Some(at(120)), at(420), 4, RATES);
+        let weekly = estimate(at(0), 0.6, Some(at(120)), at(420), 4, &RATES);
         assert!((weekly - 0.14).abs() < 1e-9, "{weekly}");
     }
 
     #[test]
     fn fewer_slots_than_fill_a_window_use_less_of_it() {
         // One session spends half a window in five hours.
-        let weekly = estimate(at(0), 0.0, None, at(600), 1, RATES);
+        let weekly = estimate(at(0), 0.0, None, at(600), 1, &RATES);
         assert!((weekly - 0.1).abs() < 1e-9, "{weekly}");
     }
 
     #[test]
     fn an_end_before_the_first_boundary_is_part_of_a_window() {
         // An hour of the running window, 20% left, two sessions: 20% of the window, a fiftieth of the week.
-        let weekly = estimate(at(0), 0.8, Some(at(120)), at(60), 2, RATES);
+        let weekly = estimate(at(0), 0.8, Some(at(120)), at(60), 2, &RATES);
         assert!((weekly - 0.02).abs() < 1e-9, "{weekly}");
+    }
+
+    #[test]
+    fn the_accounts_other_use_comes_off_each_window_and_the_week() {
+        // Other use takes 6% of the five-hour window an hour, 30% of a window: the run gets 70% of each.
+        let rates = Rates {
+            five_hour: Rate {
+                per_slot: 0.1,
+                others: 0.06,
+            },
+            seven_day: Rate {
+                per_slot: 0.01,
+                others: 0.005,
+            },
+            need: None,
+        };
+        let weekly = estimate(at(0), 0.0, None, at(600), 4, &rates);
+        assert!((weekly - 0.14).abs() < 1e-9, "{weekly}");
+        // With 12% of the week left, the other use takes 5% of it over the 10 hours.
+        let capped = capped(weekly, 0.12, 10.0, 5, &rates);
+        assert!((capped - 0.07).abs() < 1e-9, "{capped}");
+    }
+
+    #[test]
+    fn the_estimate_is_capped_by_the_work_there_is() {
+        let rates = Rates {
+            need: Some(0.01),
+            ..RATES
+        };
+        // One ready item: one session's need. Without a need to go by, the windows alone.
+        assert!((capped(0.2, 0.5, 10.0, 1, &rates) - 0.01).abs() < 1e-9);
+        assert!((capped(0.2, 0.5, 10.0, 30, &rates) - 0.2).abs() < 1e-9);
+        assert!((capped(0.2, 0.5, 10.0, 1, &RATES) - 0.2).abs() < 1e-9);
     }
 
     fn readings(values: &[(i64, f64)]) -> Vec<Reading> {
@@ -329,31 +560,140 @@ mod tests {
             .collect()
     }
 
+    /// 31 hours of an account like the one of 2026-12-06 (session 534bb07a): its five-hour window rose 3.77 and its
+    /// week 0.39, with a run's two sessions holding slots for 11 of those hours and spending $8 an hour each, the
+    /// account's other sessions $4.40 an hour, and use outside sloppod 5% of the window an hour. A dollar takes 1% of
+    /// the window and 0.105% of the week. The window's resets are left out.
+    fn a_day_and_a_half() -> (Usage, Uuid, Uuid) {
+        let (account, run_session, other_session) =
+            (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (mut five_hour, mut seven_day, mut slots_taken) = (vec![], vec![], vec![]);
+        let (mut run_spent, mut other_spent) = (vec![], vec![]);
+        let (mut five, mut seven) = (0.2, 0.5);
+        for k in 0..=62 {
+            let minutes = k * 30;
+            five_hour.push((minutes, five));
+            seven_day.push((minutes, seven));
+            let slots = if (40..51).contains(&k) { 2.0 } else { 0.0 };
+            slots_taken.push((minutes, slots));
+            if k == 62 {
+                break;
+            }
+            let (run, other) = (4.0 * slots, [0.0, 2.0, 5.0, 1.0, 3.0][k as usize % 5]);
+            run_spent.push((minutes + 30, run));
+            other_spent.push((minutes + 30, other));
+            five += 0.01 * (run + other) + 0.05 * 0.5;
+            seven += 0.00105 * (run + other) + 0.005 * 0.5;
+        }
+        let spent = |session, steps: &[(i64, f64)]| Spent {
+            session: Some(session),
+            account: Some(account),
+            steps: readings(steps),
+        };
+        let usage = Usage {
+            five_hour: readings(&five_hour),
+            seven_day: readings(&seven_day),
+            slots_taken: readings(&slots_taken),
+            spent: vec![
+                spent(run_session, &run_spent),
+                spent(other_session, &other_spent),
+            ],
+        };
+        (usage, account, run_session)
+    }
+
     #[test]
-    fn the_rates_are_each_windows_rise_over_the_hours_in_a_turn() {
-        // Two sessions for two hours, then one for four: 8 hours. The five-hour window rose 0.6 and 0.4 across a
-        // reset, the week 0.1.
-        let five_hour = readings(&[(0, 0.2), (120, 0.8), (130, 0.0), (360, 0.4)]);
-        let seven_day = readings(&[(0, 0.5), (360, 0.6)]);
-        let in_turn = readings(&[(0, 2.0), (120, 1.0), (360, 1.0)]);
-        let rates = rates(&five_hour, &seven_day, &in_turn).unwrap();
-        assert!((rates.five_hour - 0.125).abs() < 1e-9, "{rates:?}");
-        assert!((rates.seven_day - 0.0125).abs() < 1e-9, "{rates:?}");
+    fn the_rates_go_by_the_spend_fit_and_charge_a_run_only_for_whats_left_of_each_window() {
+        let (usage, account, run_session) = a_day_and_a_half();
+        assert!((pace::rise(&usage.five_hour) - 3.77).abs() < 0.01);
+        let fitted = rates(&usage, account, &HashSet::from([run_session]), &[]).unwrap();
+        // A session 8% of the window an hour, as pacing measured (6–10%), where the rise over the hours in a turn said
+        // 25%; the other use 9.4%.
+        assert!(
+            (fitted.five_hour.per_slot - 0.08).abs() < 1e-6,
+            "{fitted:?}"
+        );
+        assert!(
+            (fitted.five_hour.others - 0.0939).abs() < 1e-3,
+            "{fitted:?}"
+        );
+        assert!(
+            (fitted.seven_day.per_slot - 0.0084).abs() < 1e-6,
+            "{fitted:?}"
+        );
+        // Two slots fill none of a window: 47% of each goes to the other use, and the run gets about 5.6% of the
+        // week a window, where by the time in a turn it was charged 10.5%.
+        let window = estimate(at(0), 0.0, None, at(300), 2, &fitted);
+        assert!((0.05..0.06).contains(&window), "{window}");
+        // A finished session that spent $4 (on another account, which the fits leave out) needs 0.42% of the week.
+        let finished = Uuid::now_v7();
+        let mut usage = usage;
+        usage.spent.push(Spent {
+            session: Some(finished),
+            account: Some(Uuid::now_v7()),
+            steps: readings(&[(10, 4.0)]),
+        });
+        let need = rates(
+            &usage,
+            account,
+            &HashSet::from([run_session]),
+            &[(finished, 0.5)],
+        )
+        .unwrap()
+        .need
+        .unwrap();
+        assert!((need - 0.0042).abs() < 1e-6, "{need}");
+    }
+
+    #[test]
+    fn without_a_fit_the_rates_are_each_windows_rise_over_the_slot_hours() {
+        // Two slots for two hours, then one for four: 8 hours. The five-hour window rose 0.6 and 0.4 across a reset,
+        // the week 0.1. Finished sessions held a slot for an hour and for half of one on average; one with no slot
+        // time counted isn't averaged.
+        let usage = Usage {
+            five_hour: readings(&[(0, 0.2), (120, 0.8), (130, 0.0), (360, 0.4)]),
+            seven_day: readings(&[(0, 0.5), (360, 0.6)]),
+            slots_taken: readings(&[(0, 2.0), (120, 1.0), (360, 1.0)]),
+            spent: vec![],
+        };
+        let finished = [
+            (Uuid::now_v7(), 1.0),
+            (Uuid::now_v7(), 0.5),
+            (Uuid::now_v7(), 0.0),
+        ];
+        let rates = rates(&usage, Uuid::now_v7(), &HashSet::new(), &finished).unwrap();
+        assert!((rates.five_hour.per_slot - 0.125).abs() < 1e-9, "{rates:?}");
+        assert!(
+            (rates.seven_day.per_slot - 0.0125).abs() < 1e-9,
+            "{rates:?}"
+        );
+        assert_eq!((rates.five_hour.others, rates.seven_day.others), (0.0, 0.0));
+        assert!(
+            (rates.need.unwrap() - 0.0125 * 0.75).abs() < 1e-9,
+            "{rates:?}"
+        );
     }
 
     #[test]
     fn there_are_no_rates_without_enough_to_go_by() {
         let window = readings(&[(0, 0.2), (60, 0.4)]);
         let one = readings(&[(0, 1.0), (60, 1.0)]);
+        let usage = |five_hour: &[Reading], seven_day: &[Reading], slots_taken: &[Reading]| Usage {
+            five_hour: five_hour.to_vec(),
+            seven_day: seven_day.to_vec(),
+            slots_taken: slots_taken.to_vec(),
+            spent: vec![],
+        };
+        let rates = |usage: Usage| rates(&usage, Uuid::now_v7(), &HashSet::new(), &[]);
         // A window with no readings, or one: not taken for spending nothing.
-        assert_eq!(rates(&window, &[], &one), None);
-        assert_eq!(rates(&window, &readings(&[(0, 0.3)]), &one), None);
-        // No time in a turn, or no rise.
+        assert_eq!(rates(usage(&window, &[], &one)), None);
+        assert_eq!(rates(usage(&window, &readings(&[(0, 0.3)]), &one)), None);
+        // No slots held, or no rise.
         assert_eq!(
-            rates(&window, &window, &readings(&[(0, 0.0), (60, 0.0)])),
+            rates(usage(&window, &window, &readings(&[(0, 0.0), (60, 0.0)]))),
             None
         );
         let flat = readings(&[(0, 0.2), (60, 0.2)]);
-        assert_eq!(rates(&flat, &window, &one), None);
+        assert_eq!(rates(usage(&flat, &window, &one)), None);
     }
 }
