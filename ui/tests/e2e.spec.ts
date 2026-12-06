@@ -6822,6 +6822,28 @@ test('code, maths and diagrams stay inert with hostile input', async ({ page }) 
   expect(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
 });
 
+
+test('rendering a diagram makes no request, even to this site', async ({ page }) => {
+  const requests: string[] = [];
+  // What reaches the network: the browser reports an attempt the frame's policy blocks, but it goes no further.
+  await page.route('**/leak**', (route) => {
+    requests.push(route.request().url());
+    return route.fulfill({ status: 404 });
+  });
+  const id = await createSession(page, 'Look at sloppod');
+  await finishTurn(page);
+  const pictured = 'flowchart LR\n  A@{ img: "/leak?secret=123", label: "Pictured", h: 60 }\n  A --> B';
+  const plain = 'flowchart LR\n  Still --> Drawn';
+  const text = [pictured, plain].map((source) => `${FENCE}mermaid\n${source}\n${FENCE}`).join('\n\n');
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent(text)}`);
+  const markdown = agentMessages(page).last().locator('.markdown');
+  await expect(markdown.locator('img.mermaid-diagram')).toHaveCount(1);
+  expect(await diagramSvg(markdown.locator('img.mermaid-diagram'))).toContain('Drawn');
+  // Mermaid draws in a frame that may load nothing, so the image node can't load and the diagram shows as its source.
+  await expect(markdown.locator('code.language-mermaid')).toContainText('/leak?secret=123');
+  expect(requests).toEqual([]);
+});
+
 test('a diagram in a message still streaming in shows as its source until the message is done', async ({ page }) => {
   const id = await createSession(page, 'Look at sloppod');
   // The turn waits on the user; what the agent says meanwhile is the last thing in a running turn.

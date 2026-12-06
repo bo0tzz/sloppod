@@ -4,6 +4,7 @@ import { Theme, themeManager } from "@immich/ui";
 import type { HLJSApi } from "highlight.js";
 import type katexModule from "katex";
 import { inlineImage } from "./images.ts";
+import mermaidFrameUrl from "./mermaid-frame.ts?worker&url";
 
 // Everything rendered here is hostile: an agent's words follow what it read, and a user pastes pages. Markdown is all
 // that's meant to render, so raw HTML shows as the text it was written as, and what the sanitizer lets through is only
@@ -52,7 +53,6 @@ const needKatex = () =>
 /** Diagrams by theme and source: the image, or null for one Mermaid couldn't render. */
 const diagrams = new Map<string, string | null>();
 let diagramQueue = Promise.resolve();
-let diagramCount = 0;
 /** Whether the Markdown being parsed now draws its diagrams: not while a message streams in. */
 let drawDiagrams = false;
 
@@ -71,21 +71,33 @@ function diagram(source: string): string | null | undefined {
   return diagrams.get(key);
 }
 
-async function renderDiagram(source: string, dark: boolean): Promise<string> {
-  const mermaid = (await import("mermaid")).default;
-  mermaid.initialize({
-    startOnLoad: false,
-    securityLevel: "strict",
-    theme: dark ? "dark" : "default",
-    // Labels as SVG text: HTML labels are a foreignObject, which the sanitizer removes.
-    htmlLabels: false,
-    flowchart: { htmlLabels: false },
-    suppressErrorRendering: true,
-    // Settings a diagram's own `%%{init}%%` can't change.
-    secure: ["securityLevel", "startOnLoad", "maxTextSize", "theme", "themeCSS", "themeVariables", "htmlLabels", "darkMode"],
+/** Mermaid's renderer, in a frame of its own (`mermaid-frame.ts`), loaded with the first diagram. */
+let frame: Promise<NonNullable<Window["renderMermaid"]>> | null = null;
+
+function mermaidFrame() {
+  frame ??= new Promise((resolve, reject) => {
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("aria-hidden", "true");
+    iframe.tabIndex = -1;
+    // Laid out, as Mermaid measures text, but out of sight.
+    iframe.style.cssText = "position:fixed;left:-10000px;top:0;width:1600px;height:1200px;border:0;visibility:hidden";
+    // Its own policy narrows the page's: the frame's script and its chunks, and no other request.
+    iframe.srcdoc =
+      `<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; ` +
+      `style-src 'unsafe-inline'; img-src data:"><script type="module" src="${escape(mermaidFrameUrl)}"></script>`;
+    iframe.addEventListener("load", () => {
+      const render = iframe.contentWindow?.renderMermaid;
+      if (render) resolve(render);
+      else reject(new Error("Mermaid's frame didn't load"));
+    });
+    document.body.append(iframe);
   });
-  const { svg } = await mermaid.render(`mermaid-${++diagramCount}`, source);
-  return svgImage(svg);
+  return frame;
+}
+
+async function renderDiagram(source: string, dark: boolean): Promise<string> {
+  const render = await mermaidFrame();
+  return svgImage(await render(source, dark));
 }
 
 const svgPurify = DOMPurify(window);
