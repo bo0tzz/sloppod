@@ -94,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
     defaults:
       run:
         working-directory: ui
@@ -107,7 +107,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       # The scripts build the page the way the tests expect it — with a build of its own (`SLOPPOD_BUILD=e2e`) — so CI
       # and a developer's run can't drift (#448).
-      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/3
+      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/5
 
   # The scrolling tests again in Firefox, which the chat is read in: its scroll and resize timing differ from Chromium's.
   e2e-firefox:
