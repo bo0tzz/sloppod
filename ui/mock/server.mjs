@@ -177,12 +177,18 @@ class MockSession {
     this.log.push(params);
     this.data.active_at = now();
     for (const conn of this.subscribers) conn.notify('session/update', params);
-    // Like the runtime, the seq of its last agent message, which a list goes by for what's unread.
-    const reply = update.sessionUpdate === 'agent_message_chunk';
-    if (reply) this.data.reply_seq = params._meta.sloppod.seq;
+    // Like the runtime, the seq of its last agent message, which a list goes by for what's unread: pushed a moment
+    // after, once for a run of chunks, not with every one.
+    if (update.sessionUpdate === 'agent_message_chunk') {
+      this.data.reply_seq = params._meta.sloppod.seq;
+      this.replyPush ??= setTimeout(() => {
+        this.replyPush = undefined;
+        this.push();
+      }, 250);
+    }
     const doing = nextDoing(this.data.doing, update, at);
-    if (doing) this.data.doing = doing;
-    if (doing || reply) {
+    if (doing) {
+      this.data.doing = doing;
       this.push();
     }
     // Like the runtime, it keeps how full the context is with the session (#508).

@@ -4273,6 +4273,8 @@ test('an archived session is read-only, listed apart, and resumed from its menu 
   const id = await createSession(page, 'Archive me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, id);
+  // Read, or it would stay listed with the running ones once parked, and its row move under the menu once read.
+  await readPosition(page, id);
   const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
 
   // Parked with work not pushed, it says so, and archiving it by hand warns that the work goes.
