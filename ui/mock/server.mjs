@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
-import { handleSkills } from './skills.mjs';
+import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
 import { autopilotGoing, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
@@ -1243,6 +1243,28 @@ async function agentScript(session, turn, prompt) {
     proposals.set(proposal.id, proposal);
     broadcastProposal(proposal);
     await say(`I've asked to act as you on **${repo}**. I'll carry on once you approve it.`);
+    return;
+  }
+
+  if (/propose a skill/i.test(prompt)) {
+    await step(2);
+    const script = /again/i.test(prompt) ? 'git tag "v$1" && git push --tags\n' : 'git tag "v$1"\n';
+    const contents = [
+      { path: 'SKILL.md', content: '---\nname: release\ndescription: Cuts a release of this repository.\n---\n\nRun `scripts/release.sh <version>`.\n', executable: false },
+      { path: 'scripts/release.sh', content: script, executable: true },
+    ];
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.skill.save',
+      status: 'pending',
+      payload: proposedSkill(contents, 'You cut releases by hand every week; this does it the same way each time.'),
+      summary: 'skill release',
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've proposed a **release** skill.");
     return;
   }
 
@@ -2651,6 +2673,7 @@ async function handleApi(req, res, url) {
     if (!proposal) return json(res, 404, { error: 'proposal not found' });
     if (parts.length === 2 && method === 'GET') {
       if (proposalDetailDelay) await sleep(proposalDetailDelay);
+      if (proposal.kind === 'sloppod.skill.save') return json(res, 200, { ...proposal, ...proposedSkillDetail(proposal.payload) });
       if (proposal.kind !== 'sloppod.repo.act_as_owner') return json(res, 200, proposal);
       // As the runtime's detail: the tokens the user can pick from.
       const tokens = credentials
@@ -2825,6 +2848,19 @@ function approve(proposal, body, decidedBy) {
     }
     notice = `This session now has ${capability}: ${description}`;
     ack = `Thanks, I have ${capability} now.`;
+  } else if (proposal.kind === 'sloppod.skill.save') {
+    const saved = saveProposedSkill(proposal.payload);
+    if (saved.error) {
+      proposal.status = 'failed';
+      proposal.error = saved.error;
+      notice = `Your proposal was approved, but carrying it out failed: ${saved.error}`;
+      ack = 'I see.';
+    } else {
+      proposal.status = 'executed';
+      proposal.result = { id: saved.id, message: `The user has the skill ${proposal.payload.name} now.` };
+      notice = `Your skill proposal was approved: ${proposal.result.message}`;
+      ack = 'Thanks, the skill is yours now.';
+    }
   } else if (proposal.kind === 'sloppod.repo.grant') {
     proposal.status = 'executed';
     if (session) grantRepo(session, proposal.payload.repo);

@@ -137,6 +137,7 @@ export const proposalKinds: Record<string, { title: string; plural: string; exec
   'sloppod.session.report': { title: 'Report to the parent session', plural: 'Reports', executed: 'Delivered' },
   'sloppod.code_review': { title: 'Code review', plural: 'Code reviews', executed: 'Reviewed' },
   'sloppod.work.plan': { title: 'Work plan', plural: 'Work plans', executed: 'Changed' },
+  'sloppod.skill.save': { title: 'Skill proposal', plural: 'Skills', executed: 'Added' },
 };
 
 export function proposalStatus(proposal: Proposal): { label: string; color: Color } {
@@ -272,6 +273,13 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Plan for ${payloadText(payload.graph_name)}: ${planCounts(planChanges(proposal))}`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiFileTreeOutline,
+      };
+    case 'sloppod.skill.save':
+      return {
+        label: payload.replaces ? 'Skill update' : 'Skill',
+        title: `${payload.replaces ? 'Update the skill' : 'Add the skill'} ${payloadText(payload.name)}`,
+        detail: payloadText(payload.description) || undefined,
+        icon: mdiToolboxOutline,
       };
     default:
       // A kind this UI doesn't know yet reads by the runtime's own summary of it.

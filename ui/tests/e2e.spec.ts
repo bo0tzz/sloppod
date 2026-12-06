@@ -7044,6 +7044,41 @@ test('Settings writes skills, adds one from GitHub and updates it after showing 
   await expect(section.getByTestId('skill')).toHaveCount(1);
 });
 
+
+test('a skill a session proposes is reviewed as its files, then as a diff when it updates one (propose_skill)', async ({ page }) => {
+  await createSession(page, 'Propose a skill for releases');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.skill.save');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Add the skill release');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-title')).toHaveText('Add the skill release');
+  await expect(detail).toContainText('Written by the session, 2 files');
+  await expect(detail.getByTestId('proposal-reason')).toContainText('You cut releases by hand');
+  // A new skill's files, every one shown as added.
+  await expect(detail.getByTestId('skill-changes').getByTestId('diff')).toHaveCount(2);
+  await expect(detail.getByTestId('skill-changes')).toContainText('git tag');
+  await page.getByRole('button', { name: 'Approve' }).click();
+  await expect(detail).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('The user has the skill release now');
+  const skills: { id: string; name: string }[] = await (await page.request.get('/api/v1/skills')).json();
+  const release = skills.find((skill) => skill.name === 'release');
+  expect(release).toBeDefined();
+
+  try {
+    // Proposed again with a changed script, it's an update, shown as what changes.
+    await createSession(page, 'Propose a skill for releases again');
+    await expect(card.getByTestId('proposal-card-title')).toHaveText('Update the skill release');
+    await card.getByRole('button', { name: 'Review' }).click();
+    await expect(detail).toContainText('What changes from your release');
+    const changes = detail.getByTestId('skill-changes');
+    await expect(changes.getByTestId('diff')).toHaveCount(1);
+    await expect(changes).toContainText('git push --tags');
+  } finally {
+    await page.request.delete(`/api/v1/skills/${release!.id}`);
+  }
+});
+
 test('a new session can be started for a ready work item, which it claims', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Tidy the parser ${Math.random().toString(36).slice(2, 8)}`;
