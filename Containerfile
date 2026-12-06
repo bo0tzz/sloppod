@@ -50,7 +50,7 @@ FROM runtime-headless AS runtime
 COPY --from=ui /ui/build /usr/share/sloppod/ui
 
 FROM debian:trixie-slim AS memini
-ARG MEMINI_VERSION=v0.7.37
+ARG MEMINI_VERSION=v0.7.41
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
