@@ -6967,6 +6967,60 @@ test('Settings lists the tags, and adds, renames, merges and deletes them (ADR 3
   expect(session.tags).toEqual([]);
 });
 
+test('Settings writes skills, adds one from GitHub and updates it after showing the diff (#403)', async ({ page }) => {
+  await page.goto('/settings');
+  const section = page.getByTestId('skills-section');
+  const skill = (name: string) => section.getByTestId('skill').filter({ has: page.getByTestId('skill-name').getByText(name, { exact: true }) });
+  await expect(section).toContainText('No skills yet.');
+
+  // Written here: a SKILL.md and a script.
+  await section.getByRole('button', { name: 'Write a skill' }).click();
+  const form = section.getByTestId('skill-form');
+  await form.getByLabel('SKILL.md').fill('---\nname: Bad Name\ndescription: Plain words.\n---\n');
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(form.getByRole('alert')).toContainText("isn't a skill name");
+  await form.getByLabel('SKILL.md').fill('---\nname: plain-words\ndescription: Plain words.\n---\n\nWrite plainly.\n');
+  await form.getByRole('button', { name: 'Add a file' }).click();
+  await form.getByLabel('File path').fill('scripts/check.sh');
+  await form.getByLabel('Content of scripts/check.sh').fill('#!/bin/sh\n');
+  await form.getByLabel('Executable').check();
+  await form.getByRole('button', { name: 'Save' }).click();
+  await expect(form).toBeHidden();
+  await expect(skill('plain-words').getByTestId('skill-source')).toContainText('Written here · 2 files');
+  const [written] = await (await page.request.get('/api/v1/skills')).json();
+  expect(written.files).toContainEqual({ path: 'scripts/check.sh', size: 10, executable: true });
+
+  // From GitHub, at the commit its default branch is at.
+  await section.getByRole('button', { name: 'Add from GitHub' }).click();
+  const fetch = section.getByTestId('skill-fetch');
+  await fetch.getByLabel('Repository').fill('Dodaios/ste80-humanizer');
+  await fetch.getByRole('button', { name: 'Fetch' }).click();
+  await expect(fetch.getByTestId('skill-fetched')).toContainText('ste80-humanizer');
+  await expect(fetch.getByTestId('skill-fetched')).toContainText('at 4f1c2d3');
+  await fetch.getByRole('button', { name: 'Add skill' }).click();
+  await expect(fetch).toBeHidden();
+  await expect(skill('ste80-humanizer').getByTestId('skill-source')).toContainText('From Dodaios/ste80-humanizer at 4f1c2d3 · 2 files');
+
+  // Updated to another commit, only once its diff is shown.
+  await skill('ste80-humanizer').getByRole('button', { name: 'Update ste80-humanizer' }).click();
+  await expect(fetch.getByLabel('Repository')).toHaveValue('Dodaios/ste80-humanizer');
+  await fetch.getByLabel('Branch, tag or commit').fill('v5');
+  await fetch.getByRole('button', { name: 'Fetch' }).click();
+  const changes = fetch.getByTestId('skill-changes');
+  await expect(changes.getByTestId('diff')).toHaveCount(2);
+  await expect(changes).toContainText('references/new.md');
+  await expect(changes).toContainText('5.0.0');
+  await fetch.getByRole('button', { name: 'Update to 9a8b7c6' }).click();
+  await expect(fetch).toBeHidden();
+  await expect(skill('ste80-humanizer').getByTestId('skill-source')).toContainText('at 9a8b7c6 · 3 files');
+
+  // Deleted, after asking.
+  await skill('plain-words').getByRole('button', { name: 'Delete plain-words' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+  await expect(skill('plain-words')).toHaveCount(0);
+  await expect(section.getByTestId('skill')).toHaveCount(1);
+});
+
 test('a new session can be started for a ready work item, which it claims', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Tidy the parser ${Math.random().toString(36).slice(2, 8)}`;

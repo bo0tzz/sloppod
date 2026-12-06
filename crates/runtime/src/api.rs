@@ -97,6 +97,7 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::autopilot::api::routes())
         .merge(crate::board::routes())
         .merge(crate::tags::routes())
+        .merge(crate::skills::routes())
 }
 
 pub struct ApiError(pub StatusCode, pub String);

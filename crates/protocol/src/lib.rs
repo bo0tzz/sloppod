@@ -715,6 +715,31 @@ pub mod link {
             && !name.contains(['/', '\\', '\0'])
     }
 
+    /// Whether `name` is a skill's name by the Agent Skills spec (#403): 1 to 64 lowercase letters, digits and
+    /// hyphens, not starting or ending with one and with no two in a row. A skill's directory is named after it, so
+    /// this is also what keeps it in the skills directory. Checked when the runtime takes a skill and again when a
+    /// supervisor writes it.
+    pub fn is_skill_name(name: &str) -> bool {
+        (1..=64).contains(&name.chars().count())
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && !name.contains("--")
+            && name
+                .chars()
+                .all(|c| c == '-' || (c.is_alphanumeric() && !c.is_uppercase()))
+    }
+
+    /// Whether `path` can be a file of a skill: relative, `/`-separated, with no part empty, `.` or `..`, so it
+    /// stays in the skill's directory.
+    pub fn is_skill_file_path(path: &str) -> bool {
+        !path.is_empty()
+            && path.len() <= 1024
+            && !path.contains(['\\', '\0'])
+            && path
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != ".." && part.len() <= 255)
+    }
+
     /// Path of the supervisor link WebSocket on the runtime.
     pub const PATH: &str = "/link/v1";
     /// Where a supervisor fetches a transcript file the runtime has: `GET {TRANSCRIPT_PATH}/{name}`, with the pod's
@@ -728,6 +753,29 @@ pub mod link {
         pub path: String,
         pub content: String,
         pub overwrite: bool,
+    }
+
+    /// The owner's skills (#403), for the supervisor to write into `dir`, where the agent loads them: each in a
+    /// directory named after it, replacing what was there. Those it wrote before that aren't among them any more go.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct Skills {
+        pub dir: String,
+        pub skills: Vec<Skill>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct Skill {
+        pub name: String,
+        pub files: Vec<SkillFile>,
+    }
+
+    /// A file of a skill, relative to its directory.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SkillFile {
+        pub path: String,
+        pub content_b64: String,
+        #[serde(default)]
+        pub executable: bool,
     }
 
     /// A transcript file, relative to the agent's transcript directory.
@@ -792,6 +840,10 @@ pub mod link {
         /// started without answer after all (`EndpointsUp`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub wait_for: Vec<Endpoint>,
+        /// The owner's skills, when the agent loads skills; written at every start, so a change reaches the agent at
+        /// its next one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub skills: Option<Skills>,
     }
 
     /// An endpoint the agent reaches through the pod's local proxy, by what it is and its URL.
@@ -998,6 +1050,42 @@ mod transcript_name_tests {
             "",
         ] {
             assert!(!is_transcript_file_name(refused), "{refused}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod skill_name_tests {
+    use super::link::{is_skill_file_path, is_skill_name};
+
+    #[test]
+    fn skill_names_follow_the_spec() {
+        for name in ["pdf-processing", "ste80-humanizer", "a", "x1", "données"] {
+            assert!(is_skill_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "PDF-Processing",
+            "-pdf",
+            "pdf-",
+            "pdf--processing",
+            "a/b",
+            "..",
+            "a.b",
+            "a b",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_skill_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn skill_files_stay_in_their_directory() {
+        for path in ["SKILL.md", "scripts/check.py", ".hidden", "a/.b/c"] {
+            assert!(is_skill_file_path(path), "{path}");
+        }
+        for path in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "a/./b", "a\\b", "a/", "a\0b"] {
+            assert!(!is_skill_file_path(path), "{path:?}");
         }
     }
 }

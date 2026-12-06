@@ -983,6 +983,70 @@ impl GitHubApp {
             .context("commit without sha")
     }
 
+    /// A token that reads `repo`'s contents for the runtime (#403's skills): its installation's when the App is on it,
+    /// else one for public data, or none when the App can't mint that either and the read goes unauthenticated.
+    async fn reading_token(&self, repo: &str) -> anyhow::Result<Option<String>> {
+        if let Some(token) = self.user_token() {
+            return Ok(Some(token));
+        }
+        if self.installation(repo).await?.is_some() {
+            return self.token_for(repo).await.map(Some);
+        }
+        Ok(self.public_read_token().await.ok())
+    }
+
+    /// The commit `reference` (a branch, tag or commit) names in `repo`, or `None` when there's no such repository or
+    /// reference that the runtime can read.
+    pub async fn commit_of(&self, repo: &str, reference: &str) -> anyhow::Result<Option<String>> {
+        let mut request = self
+            .http
+            .get(self.url(&format!(
+                "/repos/{repo}/commits/{}",
+                branch_in_path(reference)
+            )))
+            .header("accept", "application/vnd.github.sha");
+        if let Some(token) = self.reading_token(repo).await? {
+            request = request.bearer_auth(token);
+        }
+        self.audit("GET", &format!("/repos/{repo}/commits"));
+        let response = request.send().await?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return Ok(None);
+        }
+        let sha = response.error_for_status()?.text().await?.trim().to_owned();
+        anyhow::ensure!(
+            sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "GitHub answered with something that isn't a commit"
+        );
+        Ok(Some(sha.to_ascii_lowercase()))
+    }
+
+    /// `repo`'s tree at commit `sha`, as the gzipped tarball GitHub makes of it, refused when it's over `limit` bytes.
+    pub async fn tarball(&self, repo: &str, sha: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+        use futures::StreamExt;
+
+        let mut request = self.http.get(self.url(&format!("/repos/{repo}/tarball/{sha}")));
+        if let Some(token) = self.reading_token(repo).await? {
+            request = request.bearer_auth(token);
+        }
+        self.audit("GET", &format!("/repos/{repo}/tarball"));
+        let response = request.send().await?.error_for_status()?;
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk?);
+            anyhow::ensure!(
+                body.len() <= limit,
+                "{repo} is over {} MiB as an archive",
+                limit >> 20
+            );
+        }
+        Ok(body)
+    }
+
     /// Whether `branch` is on GitHub: a merged pull request's head is gone once GitHub deletes it.
     pub async fn branch_exists(&self, repo: &str, branch: &str) -> anyhow::Result<bool> {
         let response = self

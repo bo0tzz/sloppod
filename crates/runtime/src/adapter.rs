@@ -493,6 +493,10 @@ impl AgentAdapter for ClaudeCode {
         true
     }
 
+    fn skills_dir(&self, workdir: &str) -> Option<String> {
+        Some(format!("{workdir}/.claude/skills"))
+    }
+
     fn launch(&self, context: &AgentContext) -> AgentLaunch {
         let session_id = &context.session.session_id;
         let config_dir = format!("{}/.claude", context.workdir);
@@ -737,6 +741,11 @@ impl AgentAdapter for Codex {
 
     fn inference_capability(&self) -> String {
         capability::CODEX.into()
+    }
+
+    /// Codex reads the user's skills from `~/.agents/skills` (`$CODEX_HOME/skills` is its deprecated place).
+    fn skills_dir(&self, workdir: &str) -> Option<String> {
+        Some(format!("{}/.agents/skills", crate::placement::home_dir(workdir)))
     }
 
     fn launch(&self, context: &AgentContext) -> AgentLaunch {
