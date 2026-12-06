@@ -81,12 +81,15 @@ pub struct WaitingOnIssues {
     pub issues: Vec<String>,
 }
 
-/// The items of the owner's that pull request `target`, now merged, left waiting only on their issues: the items it's
-/// linked to, and those they're part of, up to the first one that isn't done. Read after [`follow`] has settled them.
+/// The items of the owner's that pull request `target`, now merged, leaves waiting only on their issues once
+/// `session`, which opened it, settles: the items it's linked to, and those they're part of, up to the first one that
+/// wouldn't be done. Read after [`follow`] has settled them. The session's own links still hold its parts open at the
+/// merge (#610), and it's the one to tell while it's at hand.
 pub async fn left_to_issues(
     db: &PgPool,
     owner: &str,
     target: &str,
+    session: Uuid,
 ) -> WorkResult<Vec<WaitingOnIssues>> {
     let linked: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select l.item_id, i.graph_id from work_links l join work_items i on i.id = l.item_id \
@@ -101,7 +104,19 @@ pub async fn left_to_issues(
     let mut waiting: Vec<WaitingOnIssues> = Vec::new();
     let mut conn = db.acquire().await?;
     for (item, graph) in linked {
-        let rules = super::snapshot(&mut conn, graph).await?;
+        let mut rules = super::snapshot_assuming(&mut conn, graph, Some(session)).await?;
+        let held: Vec<Uuid> = sqlx::query_scalar(
+            "select l.item_id from work_links l join work_items i on i.id = l.item_id \
+             where i.graph_id = $1 and l.kind = $2 and l.target = $3",
+        )
+        .bind(graph)
+        .bind(kind_str(LinkKind::Session))
+        .bind(session.to_string())
+        .fetch_all(&mut *conn)
+        .await?;
+        for at in held {
+            rules.resettle(at);
+        }
         for at in std::iter::once(item).chain(rules.ancestors(item)) {
             if rules.waits_only_on_issues(at) && waiting.iter().all(|w| w.item != at) {
                 let title: String =
@@ -605,7 +620,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                left_to_issues(&db, "dev", pull).await.unwrap()
+                left_to_issues(&db, "dev", pull, Uuid::nil()).await.unwrap()
             }
         };
 
@@ -625,7 +640,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state(&db, parent).await, "done");
-        assert_eq!(left_to_issues(&db, "dev", "o/r#2").await.unwrap(), []);
+        assert_eq!(
+            left_to_issues(&db, "dev", "o/r#2", Uuid::nil())
+                .await
+                .unwrap(),
+            []
+        );
 
         // A pull request linked to the item itself, its parts already done, leaves it to its issue just the same.
         let item = new_item(&db, graph, "quota").await;
@@ -648,6 +668,64 @@ mod tests {
                 issues: vec!["o/r#500".into()],
             }]
         );
+    }
+
+    /// As with #405: the session that did the last part still holds it open at the merge, so its item only waits on its
+    /// issue once that session settles. It's told at the merge; another session isn't.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn the_last_part_s_session_is_told_before_it_settles(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let worker = session(&db).await;
+        let parent = new_item(&db, graph, "telemetry").await;
+        link(&db, parent, LinkKind::Issue, "o/r#405", Role::Completes).await;
+        let mut parts = Vec::new();
+        for (title, pull) in [("step 1", "o/r#1"), ("step 2", "o/r#2")] {
+            let new = NewItem {
+                title: title.into(),
+                description: String::new(),
+                parent_id: Some(parent),
+                after: None,
+            };
+            let part = create_item(&db, DEV, graph, &new).await.unwrap().id;
+            link(&db, part, LinkKind::PullRequest, pull, Role::Completes).await;
+            link(
+                &db,
+                part,
+                LinkKind::Session,
+                &worker.to_string(),
+                Role::Completes,
+            )
+            .await;
+            parts.push(part);
+        }
+        let merged = |pull: &'static str, by: Uuid| {
+            let db = db.clone();
+            async move {
+                follow(
+                    &db,
+                    "dev",
+                    LinkKind::PullRequest,
+                    pull,
+                    LinkStatus::Finished,
+                )
+                .await
+                .unwrap();
+                left_to_issues(&db, "dev", pull, by).await.unwrap()
+            }
+        };
+        assert_eq!(merged("o/r#1", worker).await, []);
+        assert_eq!(state(&db, parts[0]).await, "active");
+        assert_eq!(merged("o/r#2", Uuid::nil()).await, []);
+        assert_eq!(
+            left_to_issues(&db, "dev", "o/r#2", worker).await.unwrap(),
+            [WaitingOnIssues {
+                item: parent,
+                title: "telemetry".into(),
+                issues: vec!["o/r#405".into()],
+            }]
+        );
+        // Only assumed: the parts stay held until the session really settles.
+        assert_eq!(state(&db, parts[1]).await, "active");
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

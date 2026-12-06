@@ -22,14 +22,14 @@ use sloppod_contracts::capability;
 use sloppod_contracts::{AgentContext, InferenceContext, MemoryContext};
 use sloppod_protocol::api::SessionKind;
 use sloppod_protocol::link::{
-    AgentReady, Endpoint, FromSupervisor, Launch, Repo, RunningAgent, ToSupervisor, TranscriptFile,
-    TranscriptRef,
+    AgentReady, Endpoint, FromSupervisor, GitIdentities, GitIdentity, Launch, Repo, RepoIdentity,
+    RunningAgent, ToSupervisor, TranscriptFile, TranscriptRef,
 };
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::adapter::{self, PLACEHOLDER};
-use crate::github::GitIdentity;
 use crate::placement::WORKDIR;
 use crate::pods::SESSION_LABEL;
 use crate::session::Hub;
@@ -109,6 +109,8 @@ pub struct AgentConn {
     servers: Mutex<Option<Vec<String>>>,
     /// Endpoints the agent was started without, as they didn't answer, answer now.
     late: std::sync::atomic::AtomicBool,
+    /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
+    git_identities: std::sync::atomic::AtomicBool,
 }
 
 impl AgentConn {
@@ -123,6 +125,7 @@ impl AgentConn {
             restarts: std::sync::atomic::AtomicBool::new(false),
             servers: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
+            git_identities: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -228,6 +231,22 @@ impl AgentConn {
             .filter(|name| !started.contains(name))
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn allow_git_identities(&self) {
+        self.git_identities.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the supervisor takes who commits are by as git config (`Launch::git_identities`).
+    pub(crate) fn takes_git_identities(&self) -> bool {
+        self.git_identities.load(Ordering::Relaxed)
+    }
+
+    /// Tells the supervisor who commits are by now, if it takes that.
+    pub(crate) fn set_git_identities(&self, identities: GitIdentities) {
+        if self.takes_git_identities() {
+            let _ = self.tx.send(ToSupervisor::GitIdentities(identities));
+        }
     }
 
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
@@ -427,9 +446,79 @@ pub async fn transcript(
         .into_response()
 }
 
+/// Who the session's commits are by (ADR 29): whoever it acts as on each repository. That's the owner's GitHub App,
+/// but on a repository its grant has it act on with one of the owner's GitHub tokens, the token's user. An identity
+/// that can't be read leaves that repository's commits to the App's.
+pub async fn git_identities(state: &AppState, session: &db::SessionRow) -> GitIdentities {
+    identities_for(
+        &state.credentials,
+        &session.owner,
+        session.id,
+        &session.context().grants,
+    )
+    .await
+}
+
+async fn identities_for(
+    credentials: &crate::credentials::Credentials,
+    owner: &str,
+    session: Uuid,
+    grants: &[sloppod_contracts::Grant],
+) -> GitIdentities {
+    let default = git_identity(credentials, owner).await;
+    let mut repos = Vec::new();
+    for grant in grants {
+        if grant.capability != capability::REPO {
+            continue;
+        }
+        let (Some(repo), Some(credential)) = (grant.param("repo"), grant.param("credential"))
+        else {
+            continue;
+        };
+        let identity = match credentials.github_as(owner, Some(credential)).await {
+            Ok(user) => {
+                user.identity()
+                    .instrument(crate::github::acting_span(
+                        &session.to_string(),
+                        Some(credential),
+                    ))
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match identity {
+            Ok(identity) => repos.push(RepoIdentity {
+                repo: repo.to_owned(),
+                identity,
+            }),
+            Err(e) => {
+                tracing::warn!(%session, %repo, error = %e, "no git identity from the GitHub token")
+            }
+        }
+    }
+    GitIdentities { default, repos }
+}
+
+/// Tells a session's supervisor who its commits are by now, e.g. after its grants changed.
+pub async fn refresh_git_identities(state: &AppState, id: Uuid) {
+    let Some(agent) = state.hub.agent(id).await else {
+        return;
+    };
+    if !agent.takes_git_identities() {
+        return;
+    }
+    match db::get_session(&state.db, id).await {
+        Ok(Some(session)) => agent.set_git_identities(git_identities(state, &session).await),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(session = %id, error = %e, "reading a session for its git identities")
+        }
+    }
+}
+
 /// Commits are by whoever pushes them: the owner's GitHub App.
-async fn git_identity(state: &AppState, owner: &str) -> GitIdentity {
-    let identity = match state.credentials.github(owner).await {
+async fn git_identity(credentials: &crate::credentials::Credentials, owner: &str) -> GitIdentity {
+    let identity = match credentials.github(owner).await {
         Ok(app) => app.identity().await,
         Err(e) => Err(e),
     };
@@ -447,6 +536,7 @@ async fn launch_for(
     session: &db::SessionRow,
     context: &AgentContext,
     fetch_transcript: bool,
+    takes_git_identities: bool,
 ) -> anyhow::Result<(Launch, sloppod_contracts::AgentLaunch)> {
     let adapter = state
         .agents
@@ -482,16 +572,25 @@ async fn launch_for(
             .collect();
         (files, Vec::new())
     };
-    let identity = git_identity(state, &session.owner).await;
     let mut env = agent.env.clone();
     env.extend([
         ("GH_TOKEN".to_owned(), PLACEHOLDER.to_owned()),
         ("GITHUB_TOKEN".to_owned(), PLACEHOLDER.to_owned()),
-        ("GIT_AUTHOR_NAME".to_owned(), identity.name.clone()),
-        ("GIT_AUTHOR_EMAIL".to_owned(), identity.email.clone()),
-        ("GIT_COMMITTER_NAME".to_owned(), identity.name),
-        ("GIT_COMMITTER_EMAIL".to_owned(), identity.email),
     ]);
+    // In the environment, an identity would override the config's, so it goes there only for a supervisor that
+    // doesn't write the config.
+    let git_identities = if takes_git_identities {
+        Some(git_identities(state, session).await)
+    } else {
+        let identity = git_identity(&state.credentials, &session.owner).await;
+        env.extend([
+            ("GIT_AUTHOR_NAME".to_owned(), identity.name.clone()),
+            ("GIT_AUTHOR_EMAIL".to_owned(), identity.email.clone()),
+            ("GIT_COMMITTER_NAME".to_owned(), identity.name),
+            ("GIT_COMMITTER_EMAIL".to_owned(), identity.email),
+        ]);
+        None
+    };
     // The owner's clock for the agent and its commands, and so for the date Claude Code puts in its prompt (#253).
     match db::user_zone(&state.db, &session.owner).await {
         Ok(zone) => env.push(("TZ".to_owned(), zone.name().to_owned())),
@@ -557,6 +656,7 @@ async fn launch_for(
         runtime_build: state.config.build.clone(),
         wait_for: wait_for(context),
         skills,
+        git_identities,
     };
     Ok((launch, agent))
 }
@@ -688,7 +788,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((version, running, local_proxy, fetch_transcript, restart)) = hello(&mut stream).await
+    let Some((version, running, local_proxy, fetch_transcript, restart, takes_identities)) =
+        hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
         writer.abort();
@@ -704,6 +805,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if restart {
         agent.allow_restart();
     }
+    if takes_identities {
+        agent.allow_git_identities();
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
@@ -714,6 +818,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             });
             agent.started_with(running.ready.mcp_servers.clone());
             state.hub.adopt_agent(session_id, &agent, running).await;
+            // The grants may have changed while the link was down.
+            if agent.takes_git_identities() {
+                let (state, agent, session) = (state.clone(), agent.clone(), session.clone());
+                tokio::spawn(async move {
+                    agent.set_git_identities(git_identities(&state, &session).await);
+                });
+            }
             None
         }
         None => {
@@ -725,7 +836,15 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state.hub.notify(session_id, notice).await;
             }
             let context = agent_context(&state, &session, local_proxy).await;
-            match launch_for(&state, &session, &context, fetch_transcript).await {
+            match launch_for(
+                &state,
+                &session,
+                &context,
+                fetch_transcript,
+                agent.takes_git_identities(),
+            )
+            .await
+            {
                 Ok((launch, agent_launch)) => {
                     let _ = tx.send(ToSupervisor::Launch(Box::new(launch)));
                     let servers = crate::definitions::server_names(&context.session.grants);
@@ -1278,7 +1397,7 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(
     stream: &mut futures::stream::SplitStream<WebSocket>,
-) -> Option<(String, Option<RunningAgent>, bool, bool, bool)> {
+) -> Option<(String, Option<RunningAgent>, bool, bool, bool, bool)> {
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -1293,7 +1412,15 @@ async fn hello(
                         local_proxy,
                         fetch_transcript,
                         restart,
-                    } => Some((version, agent, local_proxy, fetch_transcript, restart)),
+                        git_identities,
+                    } => Some((
+                        version,
+                        agent,
+                        local_proxy,
+                        fetch_transcript,
+                        restart,
+                        git_identities,
+                    )),
                     _ => None,
                 };
             }
@@ -1416,5 +1543,70 @@ mod shutdown_tests {
             notice.contains("\n- `bash -c cargo test`, which last wrote:\n```\ntest a ... ok\n```")
         );
         assert!(notice.ends_with("\n- `bash -c npm run dev`"));
+    }
+}
+
+#[cfg(test)]
+mod git_identity_tests {
+    use base64::Engine;
+    use serde_json::json;
+    use sloppod_contracts::{Grant, capability};
+    use sloppod_protocol::link::{GitIdentities, GitIdentity, RepoIdentity};
+    use uuid::Uuid;
+
+    use crate::credentials::{Credentials, GITHUB_APP, GITHUB_USER};
+    use crate::github::GitHubApp;
+
+    #[sqlx::test]
+    async fn commits_are_by_the_app_but_on_repositories_acted_on_with_a_token(db: sqlx::PgPool) {
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let credentials = Credentials::new(db, crate::vault::Vault::from_base64(&key).unwrap())
+            .await
+            .unwrap();
+        let (_fake, app) = crate::github::tests::fake_github().await;
+        let api = app.api().to_owned();
+        credentials
+            .add_github_client("dev", GITHUB_APP, json!({}), app)
+            .await;
+        let token = credentials
+            .add_github_client(
+                "dev",
+                GITHUB_USER,
+                json!({"login": "ada"}),
+                GitHubApp::for_user_with_api(&api, "github_pat_x".into(), "ada".into()).unwrap(),
+            )
+            .await
+            .to_string();
+        let repo = |repo: &str, credential: Option<&str>| {
+            let mut params = json!({"repo": repo, "access": "rw", "branch": "b"});
+            if let Some(credential) = credential {
+                params["credential"] = json!(credential);
+            }
+            Grant::new(capability::REPO, params)
+        };
+        let grants = [
+            repo("o/r", None),
+            repo("ada/mine", Some(&token)),
+            // A token that's gone leaves the repository to the App.
+            repo("ada/gone", Some(&Uuid::new_v4().to_string())),
+            Grant::new(capability::GITHUB, json!({})),
+        ];
+        let identities = super::identities_for(&credentials, "dev", Uuid::new_v4(), &grants).await;
+        assert_eq!(
+            identities,
+            GitIdentities {
+                default: GitIdentity {
+                    name: "sloppod-test[bot]".into(),
+                    email: "3+sloppod-test[bot]@users.noreply.github.com".into(),
+                },
+                repos: vec![RepoIdentity {
+                    repo: "ada/mine".into(),
+                    identity: GitIdentity {
+                        name: "ada".into(),
+                        email: "7+ada@users.noreply.github.com".into(),
+                    },
+                }],
+            }
+        );
     }
 }

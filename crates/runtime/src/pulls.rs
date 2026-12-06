@@ -358,7 +358,9 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
             .as_ref()
             .is_none_or(|before| before.state != "MERGED")
     {
-        match crate::work::follow::left_to_issues(&state.db, &pull.owner, &target).await {
+        match crate::work::follow::left_to_issues(&state.db, &pull.owner, &target, pull.session_id)
+            .await
+        {
             Ok(waiting) => changes.extend(waiting.iter().map(last_part)),
             Err(e) => {
                 tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "finding items left to their issues")

@@ -3,6 +3,7 @@
 
 mod checkouts;
 mod endpoints;
+mod git_identity;
 mod guard;
 mod proxy;
 mod shutdown;
@@ -114,6 +115,8 @@ struct Agent {
     cwd: String,
     /// Whether the endpoints the agent started without, as they didn't answer, answer now.
     late: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Who commits are by, for the task that keeps git's config up to date with them.
+    git_identities: Option<tokio::sync::watch::Sender<sloppod_protocol::link::GitIdentities>>,
 }
 
 impl Agent {
@@ -283,6 +286,7 @@ async fn run(
             local_proxy: LOCAL_PROXY_UP.load(std::sync::atomic::Ordering::SeqCst),
             fetch_transcript: true,
             restart: true,
+            git_identities: true,
         },
     )
     .await?;
@@ -426,6 +430,14 @@ async fn run(
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
+                        Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
+                            Some(keeper) => {
+                                keeper.send_replace(identities);
+                            }
+                            // An agent launched by a runtime that didn't send them: its environment names the
+                            // identity, which outranks the config.
+                            None => tracing::info!("not writing who commits are by for an agent started without"),
+                        },
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
@@ -622,10 +634,14 @@ async fn launch_agent(
             .map(|f| (f.name.clone(), f.len))
             .collect(),
         helpers: None,
-        env: agent_env,
+        env: agent_env.clone(),
         cwd: launch.cwd.clone(),
         late: (!missing.is_empty())
             .then(|| endpoints::watch(client, missing, endpoints::WATCH_EVERY)),
+        git_identities: launch
+            .git_identities
+            .clone()
+            .map(|identities| git_identity::keep(args.workdir.clone(), agent_env, identities)),
     })
 }
 
@@ -902,14 +918,26 @@ async fn prepare(
     ));
     env.push(("MISE_YES".into(), "1".into()));
     env.push(("GH_STACK_NO_UPDATE_NOTIFIER".into(), "1".into()));
-    env.push(("GIT_CONFIG_COUNT".into(), "2".into()));
-    env.push(("GIT_CONFIG_KEY_0".into(), "credential.helper".into()));
-    env.push((
-        "GIT_CONFIG_VALUE_0".into(),
-        "!f() { echo username=x-access-token; echo password=sloppod-placeholder; }; f".into(),
-    ));
-    env.push(("GIT_CONFIG_KEY_1".into(), "push.default".into()));
-    env.push(("GIT_CONFIG_VALUE_1".into(), "current".into()));
+    let mut git_config = vec![
+        (
+            "credential.helper".to_owned(),
+            "!f() { echo username=x-access-token; echo password=sloppod-placeholder; }; f"
+                .to_owned(),
+        ),
+        ("push.default".to_owned(), "current".to_owned()),
+    ];
+    if let Some(identities) = &launch.git_identities {
+        git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
+        git_config.push((
+            "include.path".to_owned(),
+            git_identity::main_file(&args.workdir).display().to_string(),
+        ));
+    }
+    env.push(("GIT_CONFIG_COUNT".into(), git_config.len().to_string()));
+    for (i, (key, value)) in git_config.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), key));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), value));
+    }
 
     write_runtime_info(args, launch.runtime_build.as_deref());
 
