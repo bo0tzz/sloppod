@@ -39,6 +39,18 @@
   "customManagers": [
     {
       "customType": "regex",
+      "description": "pgvector, built into the test Postgres for semantic search tests",
+      "managerFilePatterns": [
+        "/(^|/)dev/pgvector\\.sh$/"
+      ],
+      "matchStrings": [
+        "PGVECTOR_VERSION=(?<currentValue>\\S+)"
+      ],
+      "depNameTemplate": "pgvector/pgvector",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
       "description": "cargo-chef, built into the Rust build stage",
       "managerFilePatterns": [
         "/(^|/)Containerfile$/"

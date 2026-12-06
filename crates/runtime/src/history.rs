@@ -1229,6 +1229,11 @@ struct Loose<'a> {
 }
 
 fn loosen(query: &str) -> Loose<'_> {
+    loosen_up_to(query, LOOSE_MAX)
+}
+
+/// A query split for matching it loosely, with up to `max` words that may.
+fn loosen_up_to(query: &str, max: usize) -> Loose<'_> {
     let segments: Vec<&str> = query.split('"').collect();
     let mut words = Vec::new();
     let mut strict: Vec<String> = Vec::new();
@@ -1244,7 +1249,7 @@ fn loosen(query: &str) -> Loose<'_> {
             if !word.chars().any(char::is_alphanumeric) || word.eq_ignore_ascii_case("or") {
                 continue;
             }
-            if word.starts_with('-') || words.len() == LOOSE_MAX {
+            if word.starts_with('-') || words.len() == max {
                 strict.push(word.to_owned());
             } else {
                 words.push(word);
@@ -1654,8 +1659,31 @@ async fn similar(
     Ok(rows.iter().map(|row| Hit::of(row, row.get(4))).collect())
 }
 
-/// The messages nearest the query in meaning, from their embeddings, nearest first. Each one's snippet is its opening
-/// words, which is what was embedded.
+/// A query as related matching takes it: what it's about, to embed, which is its words and the phrases it doesn't
+/// leave out, without the operators; and what has to hold as it is, as a `websearch` query: its phrases and the words
+/// and phrases it leaves out, which a match in meaning keeps to like any other.
+fn related_terms(query: &str) -> (String, String) {
+    let segments: Vec<&str> = query.split('"').collect();
+    let mut about: Vec<&str> = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        if i % 2 == 1 {
+            if !segments[i - 1].ends_with('-') {
+                about.push(segment.trim());
+            }
+            continue;
+        }
+        about.extend(
+            segment
+                .split_whitespace()
+                .filter(|w| !w.starts_with('-') && !w.eq_ignore_ascii_case("or")),
+        );
+    }
+    let about: Vec<&str> = about.into_iter().filter(|a| !a.is_empty()).collect();
+    (about.join(" "), loosen_up_to(query, usize::MAX).strict)
+}
+
+/// The messages nearest the query in meaning, from their embeddings, nearest first, among those that keep to its
+/// phrases and what it leaves out. Each one's snippet is its opening words, which is what was embedded.
 async fn related(
     db: &PgPool,
     semantic: &Semantic,
@@ -1664,21 +1692,27 @@ async fn related(
     narrowing: &Narrowing,
     limit: usize,
 ) -> Result<Vec<Hit>, String> {
+    let (about, strict) = related_terms(query);
+    if about.is_empty() {
+        return Ok(Vec::new());
+    }
     let vector = semantic
-        .embed_query(query)
+        .embed_query(&about)
         .await
         .map_err(|e| format!("{e:#}"))?;
     let failed = |e: sqlx::Error| e.to_string();
     let mut tx = db.begin().await.map_err(failed)?;
     semantic.tune(&mut tx).await.map_err(failed)?;
+    // The query's own terms are checked as the index is scanned, before the limit, so they can't leave it short.
     let rows = sqlx::query(
-        "select x.session_id, x.seq, x.role, x.at, t.body \
-         from (select v.session_id, v.seq, v.role, v.at, v.embedding <=> $1::vector as distance \
+        "select x.session_id, x.seq, x.role, x.at, x.body \
+         from (select v.session_id, v.seq, v.role, v.at, t.body, v.embedding <=> $1::vector as distance \
                from session_text_vectors v \
+               join session_text t on t.session_id = v.session_id and t.seq = v.seq \
                where v.session_id = any($2) and ($4::text is null or v.role = $4) \
                  and ($5::timestamptz is null or v.at >= $5) and ($6::timestamptz is null or v.at < $6) \
+                 and ($7 = '' or t.tsv @@ websearch_to_tsquery('english', $7)) \
                order by v.embedding <=> $1::vector limit $3) x \
-         join session_text t on t.session_id = x.session_id and t.seq = x.seq \
          order by x.distance, x.seq desc",
     )
     .bind(vector)
@@ -1687,6 +1721,7 @@ async fn related(
     .bind(narrowing.role)
     .bind(narrowing.since)
     .bind(narrowing.until)
+    .bind(&strict)
     .fetch_all(&mut *tx)
     .await
     .map_err(failed)?;
@@ -1819,6 +1854,21 @@ mod tests {
         // Without text matches, the related ones in their order; without related ones, the text matches as they were.
         assert_eq!(order(&fuse(Vec::new(), hits(&[5, 4], "near"), 10)), [5, 4]);
         assert_eq!(order(&fuse(hits(&[2, 1], "text"), Vec::new(), 1)), [2]);
+    }
+
+    #[test]
+    fn related_matching_embeds_what_a_query_is_about_and_keeps_its_operators() {
+        assert_eq!(
+            related_terms("login -password \"sign in\" -\"left out\" or a b c d e f g h i"),
+            (
+                "login sign in a b c d e f g h i".to_owned(),
+                "-password \"sign in\" -\"left out\"".to_owned()
+            )
+        );
+        assert_eq!(
+            related_terms("-password"),
+            (String::new(), "-password".to_owned())
+        );
     }
 
     #[test]
@@ -2261,6 +2311,12 @@ mod db_tests {
             "{found}"
         );
         assert!(!found.contains("aren't embedded yet"), "{found}");
+        // What the query leaves out, and its phrases, hold for matches in meaning too.
+        let left_out = search("authentication -password").await;
+        assert!(!left_out.contains(&format!(", #{login} ")), "{left_out}");
+        let phrase = search("authentication \"login page\"").await;
+        assert!(phrase.contains(&format!(", #{login} ")), "{phrase}");
+        assert!(!phrase.contains(&format!(", #{helm} ")), "{phrase}");
         // A text match still comes first.
         let found = search("chart").await;
         let [Some(exact), related] = places(&found, &[helm, login])[..] else {

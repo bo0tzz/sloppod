@@ -641,7 +641,8 @@ pub mod tests {
         }
     }
 
-    /// Semantic matching on `Topics`, or none where the database has no pgvector.
+    /// Semantic matching on `Topics`, or none where the database has no pgvector: unless `SLOPPOD_TEST_PGVECTOR` is
+    /// set, which makes that a failure.
     pub async fn on_topics(db: &PgPool) -> Option<Arc<Semantic>> {
         let available: bool = sqlx::query_scalar(
             "select exists (select 1 from pg_available_extensions where name = 'vector')",
@@ -650,7 +651,12 @@ pub mod tests {
         .await
         .unwrap();
         if !available {
-            eprintln!("skipped: the database has no pgvector");
+            // CI builds pgvector in (dev/pgvector.sh) and says so, so there the test can't pass by skipping.
+            assert!(
+                std::env::var_os("SLOPPOD_TEST_PGVECTOR").is_none(),
+                "SLOPPOD_TEST_PGVECTOR is set, but the database has no pgvector"
+            );
+            eprintln!("skipped: the database has no pgvector (dev/pgvector.sh builds it in)");
             return None;
         }
         Some(
