@@ -491,6 +491,9 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         stop_requested_at: null,
         sessions: [],
         pace: windowsOf(settings.account) ? { at: now(), rate: null, target: null, last_window: false, waiting: null } : null,
+        waiting_on: null,
+        stuck_since: null,
+        ends_stuck_at: null,
       };
       autopilotRuns.push(run);
       return [201, run];
@@ -611,6 +614,27 @@ export function wrapUp(id, { session, note, repo = 'bo0tzz/sloppod', branch = nu
 /** The groomers of the runs going leave off, as finishing or parking them does. */
 export function groomersDone() {
   for (const run of autopilotRuns) if (!run.stopped_at) run.grooming = false;
+}
+
+/**
+ * A pass of the run going on `graph` finds nothing it may start, as the runtime's does: it records what it waits on,
+ * and an aimed one is stuck from now unless it was already. With `end`, it has been stuck long enough and ends.
+ */
+export function autopilotNothingReady(graph, { end = false } = {}) {
+  const run = autopilotRuns.find((r) => r.graph_id === graph && !r.stopped_at);
+  if (!run) throw [404, 'no run is going on that graph'];
+  const needed = run.target ? needs(graph, run.target) : [];
+  run.waiting_on = needed.flatMap((item) => {
+    const wait = (on, session_id = null) => [{ item_id: item.id, title: item.title, on, session_id }];
+    if (item.state === 'active') return wait('session', itemLinks(item.id).find((l) => l.kind === 'session' && l.status === 'open')?.target ?? null);
+    if (item.state !== 'open' || needed.some((part) => part.parent_id === item.id)) return [];
+    return item.unattended ? [] : wait('owner');
+  });
+  run.stuck_since = run.target ? (run.stuck_since ?? now()) : null;
+  run.ends_stuck_at = run.stuck_since ? new Date(Date.parse(run.stuck_since) + 12 * 3600_000).toISOString() : null;
+  if (run.pace) run.pace = { ...run.pace, waiting: 'nothing it may start is ready' };
+  if (end) Object.assign(run, { stopped_at: now(), stop_reason: 'stuck', pace: null, ends_stuck_at: null });
+  return run;
 }
 
 /** Whether a run is going on an account (ADR 32). */

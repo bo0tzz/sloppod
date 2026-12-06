@@ -94,6 +94,8 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
         stop_requested_at: None,
         target: None,
         groomer: None,
+        waiting_on: None,
+        stuck_since: None,
     };
     traces.write(crate::autopilot::run_span(&run, &[]));
     traces.write(crate::session::question_span(now, now, "accept"));

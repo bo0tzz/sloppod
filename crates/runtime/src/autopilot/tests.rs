@@ -1188,3 +1188,230 @@ async fn a_stopped_runs_span_has_its_sessions_as_events_and_the_context_they_lin
             .contains(&KeyValue::new("sloppod.work_item", item.to_string()))
     );
 }
+
+async fn aimed_run(db: &PgPool, graph: Uuid, target: Uuid) -> Run {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target) \
+         values ($1, $2, 'dev', $3, now() + interval '7 days', $4) returning {RUN_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(graph)
+    .bind(Uuid::now_v7())
+    .bind(target)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+async fn reread(db: &PgPool, run: &Run) -> Run {
+    super::run(db, "dev", run.id).await.unwrap().unwrap()
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_with_nothing_ready_says_what_it_waits_on(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    // `target` waits on `unmarked`, which the owner hasn't marked, and on `claimed`, which another session is on; its
+    // part `part` is marked but blocked by `unmarked` too.
+    let unmarked = item(&db, graph, "unmarked", false).await;
+    let claimed = item(&db, graph, "claimed", true).await;
+    let target = item(&db, graph, "target", false).await;
+    let part = work::create_item(
+        &db,
+        DEV,
+        graph,
+        &NewItem {
+            title: "part".into(),
+            description: String::new(),
+            parent_id: Some(target),
+            after: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    work::edit_item(
+        &db,
+        DEV,
+        part,
+        &ItemEdit {
+            title: None,
+            description: None,
+            unattended: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    work::add_block(&db, DEV, unmarked, part).await.unwrap();
+    work::add_block(&db, DEV, claimed, target).await.unwrap();
+    let elsewhere = session(&db, "working").await;
+    work::claim(&db, DEV, claimed, elsewhere).await.unwrap();
+
+    let run = aimed_run(&db, graph, target).await;
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
+    let (waiting, _) = nothing_ready(&db, &run, Utc::now()).await.unwrap();
+    let mut got: Vec<(&str, &str, Option<Uuid>)> = waiting
+        .iter()
+        .map(|w| (w.title.as_str(), w.on.as_str(), w.session_id))
+        .collect();
+    got.sort();
+    // The target waits on its part, which waits on `unmarked`.
+    assert_eq!(
+        got,
+        [
+            ("claimed", "session", Some(elsewhere)),
+            ("unmarked", "owner", None)
+        ]
+    );
+    let run = reread(&db, &run).await;
+    assert_eq!(run.waiting_on.as_ref().map(|w| w.0.clone()), Some(waiting));
+
+    // Starting something clears it.
+    moved(&db, run.id, true).await.unwrap();
+    assert!(reread(&db, &run).await.waiting_on.is_none());
+
+    // A run until a time has no list of what it needs, and is never stuck.
+    let until = new_run(
+        &db,
+        work::create_graph(&db, "dev", "h").await.unwrap().id,
+        false,
+    )
+    .await;
+    let later = Utc::now() + Duration::days(2);
+    let (waiting, due) = nothing_ready(&db, &until, later).await.unwrap();
+    assert!(waiting.is_empty());
+    assert!(!due);
+    let until = reread(&db, &until).await;
+    assert_eq!(until.waiting_on.map(|w| w.0), Some(Vec::new()));
+    assert!(until.stuck_since.is_none());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_aimed_run_stuck_on_the_owner_ends_after_a_while(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let unmarked = item(&db, graph, "unmarked", false).await;
+    let other = item(&db, graph, "other", false).await;
+    let target = item(&db, graph, "target", true).await;
+    work::add_block(&db, DEV, unmarked, target).await.unwrap();
+    work::add_block(&db, DEV, other, target).await.unwrap();
+    let run = aimed_run(&db, graph, target).await;
+    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+    let at = |hours: i64| now + Duration::hours(hours);
+
+    assert!(!nothing_ready(&db, &run, at(0)).await.unwrap().1);
+    assert_eq!(reread(&db, &run).await.stuck_since, Some(at(0)));
+    assert!(!nothing_ready(&db, &run, at(11)).await.unwrap().1);
+    assert!(
+        nothing_ready(&db, &run, at(12)).await.unwrap().1,
+        "stuck for 12 hours"
+    );
+
+    // What it waits on changing, as when the owner finishes an item, starts the clock again.
+    work::move_state(&db, DEV, other, work::rules::State::Done)
+        .await
+        .unwrap();
+    assert!(!nothing_ready(&db, &run, at(12)).await.unwrap().1);
+    assert_eq!(reread(&db, &run).await.stuck_since, Some(at(12)));
+    assert!(!nothing_ready(&db, &run, at(23)).await.unwrap().1);
+    assert!(nothing_ready(&db, &run, at(24)).await.unwrap().1);
+
+    // A session of its holding a slot moves it, and starts the clock again.
+    let session = session(&db, "idle").await;
+    adopt(&db, "dev", session, &start(&run), None)
+        .await
+        .unwrap();
+    assert!(moving(&db, &run).await.unwrap());
+    moved(&db, run.id, false).await.unwrap();
+    assert!(reread(&db, &run).await.stuck_since.is_none());
+    assert!(!nothing_ready(&db, &run, at(30)).await.unwrap().1);
+    assert!(reread(&db, &run).await.stuck_since.is_none());
+
+    // Parked, it moves the run only while it's on an item.
+    let park = |phase: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query("update sessions set phase = $2 where id = $1")
+                .bind(session)
+                .bind(phase)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    };
+    park("parked").await;
+    assert!(!moving(&db, &run).await.unwrap());
+    work::claim(&db, DEV, unmarked, session).await.unwrap();
+    assert!(moving(&db, &run).await.unwrap());
+    sqlx::query("update work_links set status = 'abandoned' where target = $1")
+        .bind(session.to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!moving(&db, &run).await.unwrap());
+
+    // Nor while a proposal of its waits, or its groomer is at it.
+    let proposal = Uuid::now_v7();
+    sqlx::query(
+        "insert into proposals (id, session_id, kind, status, payload) values ($1, $2, 'github.pr.create', 'pending', '{}')",
+    )
+    .bind(proposal)
+    .bind(session)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(moving(&db, &run).await.unwrap());
+    sqlx::query("update proposals set status = 'withdrawn' where id = $1")
+        .bind(proposal)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!moving(&db, &run).await.unwrap());
+    let mut groomed = run.clone();
+    groomed.groomer = Some(super::tests::session(&db, "working").await);
+    assert!(moving(&db, &groomed).await.unwrap());
+
+    // The clock is on the row, so a restart picks it up.
+    assert!(!nothing_ready(&db, &run, at(31)).await.unwrap().1);
+    assert!(nothing_ready(&db, &run, at(43)).await.unwrap().1);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_holding_a_slot_restarts_the_stuck_clock_before_anything_else_in_a_pass(
+    db: PgPool,
+) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let unmarked = item(&db, graph, "unmarked", false).await;
+    let target = item(&db, graph, "target", true).await;
+    work::add_block(&db, DEV, unmarked, target).await.unwrap();
+    let run = aimed_run(&db, graph, target).await;
+    nothing_ready(&db, &run, Utc::now() - Duration::hours(11))
+        .await
+        .unwrap();
+    assert!(reread(&db, &run).await.stuck_since.is_some());
+
+    // No slot held: the clock and what it waits on stay.
+    assert_eq!(taken_now(&db, run.id, 2).await.unwrap(), 0);
+    assert!(reread(&db, &run).await.stuck_since.is_some());
+
+    // A session of its holding one of two slots, as a pass sees first thing, even one that then can't measure its
+    // account: the clock is reset, and what it waits on for the other slot stays.
+    let session = session(&db, "working").await;
+    adopt(&db, "dev", session, &start(&run), None)
+        .await
+        .unwrap();
+    assert_eq!(taken_now(&db, run.id, 2).await.unwrap(), 1);
+    let now = reread(&db, &run).await;
+    assert!(now.stuck_since.is_none());
+    assert!(now.waiting_on.is_some());
+
+    // With every slot taken, what it waited on for a free one is out of date too.
+    assert_eq!(taken_now(&db, run.id, 1).await.unwrap(), 1);
+    assert!(reread(&db, &run).await.waiting_on.is_none());
+
+    // Parked again without an item, a nothing-ready pass starts the clock over rather than ending the run.
+    sqlx::query("update sessions set phase = 'parked' where id = $1")
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!nothing_ready(&db, &run, Utc::now()).await.unwrap().1);
+}
