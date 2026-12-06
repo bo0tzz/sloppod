@@ -1815,9 +1815,13 @@ pub(crate) mod tests {
                             .find(|kind| name.contains(kind))
                     };
                     let asked = kind(&params["query"]);
+                    // A delta series' readings are sums over each step; read as it is, it says nothing useful.
+                    let summed = params["query"].starts_with("sum_over_time(")
+                        && params["query"].ends_with(&format!("[{}s])", params["step"]));
                     let result: Vec<Value> = series
                         .into_iter()
                         .filter(|s| kind(s["metric"]["__name__"].as_str().unwrap()) == asked)
+                        .filter(|s| summed || s["metric"]["sloppod.temporality"] != "delta")
                         .collect();
                     axum::Json(json!({
                         "status": "success",
