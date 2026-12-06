@@ -7114,7 +7114,7 @@ test('work items named in messages show as links to them, by title', async ({ pa
   // It opens in the app, in the item's graph.
   await links.first().click();
   await expect(page).toHaveURL(new RegExp(`/work/${graph}\\?item=${item.id}$`));
-  await expect(page.getByTestId('work-item-detail')).toContainText(title);
+  await expect(page.getByRole('dialog').filter({ has: page.getByTestId('work-item-detail') })).toContainText(title);
 });
 
 test('a repository only the work item names is added as the work item\'s', async ({ page }) => {
