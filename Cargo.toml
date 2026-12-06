@@ -40,7 +40,6 @@ bytes = "1.12.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
 diffy = "0.5.2"
-envoy-types = "0.7.7"
 flate2 = "1.1.11"
 futures = "0.3.34"
 graphql-parser = "0.4.1"

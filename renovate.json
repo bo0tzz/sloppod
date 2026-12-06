@@ -211,17 +211,16 @@
       "automerge": false
     },
     {
-      "description": "tonic, prost and envoy-types move together (envoy-types pins tonic/prost)",
+      "description": "tonic and prost move together (opentelemetry-proto pins them)",
       "matchManagers": [
         "cargo"
       ],
       "matchPackageNames": [
         "tonic",
         "tonic-prost",
-        "prost",
-        "envoy-types"
+        "prost"
       ],
-      "groupName": "tonic + prost + envoy-types",
+      "groupName": "tonic + prost",
       "separateMajorMinor": false,
       "automerge": false
     },
