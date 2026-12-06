@@ -1119,13 +1119,19 @@ pub async fn user_spoke(state: &AppState, id: Uuid) {
 /// parked.
 const SETTLED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 
+/// How long a session that declared itself done has to have been quiet before it settles: its own word stands in for
+/// most of [`SETTLED_AFTER`], but a user who answers its last reply straight away still finds it up.
+const FINISHED_AFTER: chrono::Duration = chrono::Duration::minutes(1);
+
 /// Parks the work sessions that are done for now, quiet for [`SETTLED_AFTER`] with nothing waiting on the user: those
-/// whose pull requests have all merged or closed, or that declared themselves done, which settle (#509), and those
+/// whose pull requests have all merged or closed, or that declared themselves done (quiet for [`FINISHED_AFTER`]),
+/// which settle (#509), and those
 /// woken for news (#539) that have dealt with it. One that raised something for the user stays up until that's dealt
 /// with too.
 pub async fn park_settled(state: &AppState) {
-    let quiet_since = chrono::Utc::now() - SETTLED_AFTER;
-    let landed = db::settled_after_pulls(&state.db, quiet_since)
+    let now = chrono::Utc::now();
+    let quiet_since = now - SETTLED_AFTER;
+    let landed = db::settled_after_pulls(&state.db, quiet_since, now - FINISHED_AFTER)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %e, "listing sessions whose pull requests have landed");

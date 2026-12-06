@@ -3918,12 +3918,16 @@ async fn the_agents_name_outranks_its_adapters_title_and_a_chosen_one_outranks_b
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_work_session_settles_once_its_pull_requests_have_landed_and_it_is_quiet(db: PgPool) {
     let settled = |db: PgPool| async move {
-        db::settled_after_pulls(&db, Utc::now() + Duration::minutes(1))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect::<Vec<_>>()
+        db::settled_after_pulls(
+            &db,
+            Utc::now() + Duration::minutes(1),
+            Utc::now() + Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect::<Vec<_>>()
     };
     let opened = |db: PgPool, session: Uuid, number: i64| async move {
         let proposal = db::insert_proposal(
@@ -3961,10 +3965,14 @@ async fn a_work_session_settles_once_its_pull_requests_have_landed_and_it_is_qui
     seen(db.clone(), s, 1, "MERGED").await;
     assert_eq!(settled(db.clone()).await, [s]);
     assert!(
-        db::settled_after_pulls(&db, Utc::now() - Duration::minutes(1))
-            .await
-            .unwrap()
-            .is_empty(),
+        db::settled_after_pulls(
+            &db,
+            Utc::now() - Duration::minutes(1),
+            Utc::now() + Duration::minutes(1)
+        )
+        .await
+        .unwrap()
+        .is_empty(),
         "not quiet for long enough"
     );
 
@@ -4049,12 +4057,16 @@ async fn a_work_session_settles_once_its_pull_requests_have_landed_and_it_is_qui
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_work_session_that_declared_itself_done_settles_under_the_same_guards(db: PgPool) {
     let settled = |db: PgPool| async move {
-        db::settled_after_pulls(&db, Utc::now() + Duration::minutes(1))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect::<Vec<_>>()
+        db::settled_after_pulls(
+            &db,
+            Utc::now() + Duration::minutes(1),
+            Utc::now() + Duration::minutes(1),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect::<Vec<_>>()
     };
     let s = session(&db, "dev").await;
     db::set_phase(&db, s, Phase::Idle).await.unwrap();
@@ -4064,6 +4076,23 @@ async fn a_work_session_that_declared_itself_done_settles_under_the_same_guards(
         .await
         .unwrap();
     assert_eq!(settled(db.clone()).await, [s]);
+    // Quiet by its own threshold, not that of sessions whose pull requests landed.
+    let quiet_for = |db: PgPool, landed: i64, finished: i64| async move {
+        db::settled_after_pulls(
+            &db,
+            Utc::now() + Duration::minutes(landed),
+            Utc::now() + Duration::minutes(finished),
+        )
+        .await
+        .unwrap()
+        .len()
+    };
+    assert_eq!(quiet_for(db.clone(), -1, 1).await, 1);
+    assert_eq!(
+        quiet_for(db.clone(), 1, -1).await,
+        0,
+        "not quiet for long enough"
+    );
     let row = db::get_session(&db, s).await.unwrap().unwrap();
     let finished = row.to_api().finished.unwrap();
     assert_eq!(finished.summary, "Answered the question");
