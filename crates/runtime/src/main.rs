@@ -5,7 +5,6 @@ mod authz;
 mod autopilot;
 mod board;
 mod checkouts;
-mod config;
 mod credentials;
 mod csp;
 #[cfg(test)]
@@ -15,7 +14,6 @@ mod definitions;
 #[cfg(test)]
 mod elicitation_tests;
 mod endpoint;
-mod events;
 mod fetch;
 mod grants;
 mod highlights;
@@ -51,7 +49,6 @@ mod subsessions;
 mod tags;
 mod telemetry;
 mod texts;
-mod traces;
 mod users;
 mod work;
 mod work_done;
@@ -73,6 +70,7 @@ use sloppod_contracts::{Enforcer, PlacementBackend};
 use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
+use sloppod_observe::{config, events, traces};
 use sloppod_protocol::api::Phase;
 use sqlx::PgPool;
 
@@ -308,7 +306,7 @@ async fn main() -> anyhow::Result<()> {
         .flatten()
         .collect();
     let meters = metrics::provider(&config);
-    let texts = Arc::new(texts::Texts::new(&proposals, config.version.clone()));
+    let texts = Arc::new(texts::registry(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     let state = AppState(Arc::new(Inner {

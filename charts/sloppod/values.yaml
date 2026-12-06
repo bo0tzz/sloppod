@@ -28,7 +28,7 @@ session:
   # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi
   # Hosts sessions may reach without the authorizer, e.g. package registries. Empty keeps the built-in list
-  # (`DEFAULT_DIRECT_HOSTS` in crates/runtime/src/config.rs): language package registries and toolchain downloads,
+  # (`DEFAULT_DIRECT_HOSTS` in crates/observe/src/config.rs): language package registries and toolchain downloads,
   # GitHub's release and raw hosts, and the public container and chart registries (ghcr.io, registry.k8s.io, gcr.io,
   # quay.io, Docker Hub, public ECR, factory.talos.dev, artifacthub.io) with the hosts their downloads redirect to.
   # A `*` matches within one DNS label, e.g. `productionresultssa*.blob.core.windows.net`, and a leading `**.` any

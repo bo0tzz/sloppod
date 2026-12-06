@@ -12,7 +12,6 @@ use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Meter, MeterProvider};
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use sloppod_protocol::api::Quota;
 use uuid::Uuid;
@@ -41,17 +40,6 @@ struct Readings {
     slots_taken: Vec<Reading>,
 }
 
-/// What the runtime's own metrics and events say they come from.
-pub(crate) fn resource(config: &Config) -> Resource {
-    let mut resource = Resource::builder()
-        .with_service_name("sloppod-runtime")
-        .with_attribute(KeyValue::new("service.namespace", "sloppod"));
-    if let Some(version) = &config.version {
-        resource = resource.with_attribute(KeyValue::new("service.version", version.clone()));
-    }
-    resource.build()
-}
-
 /// The runtime's meter provider, when the deployment collects metrics. The export stops once every clone is dropped.
 pub fn provider(config: &Config) -> Option<SdkMeterProvider> {
     let url = Signal::Metrics.upstream(&config.otlp)?;
@@ -69,7 +57,7 @@ pub fn provider(config: &Config) -> Option<SdkMeterProvider> {
     };
     Some(
         SdkMeterProvider::builder()
-            .with_resource(resource(config))
+            .with_resource(crate::telemetry::runtime_resource(config))
             .with_periodic_exporter(exporter)
             .build(),
     )

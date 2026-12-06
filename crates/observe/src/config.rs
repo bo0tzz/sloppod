@@ -100,7 +100,7 @@ pub struct Config {
     pub session_storage_grow_at: f64,
 
     /// How much bigger each growth makes it, as a fraction of its size (`0.5` is half again), never less than
-    /// [`storage::LEAST_GROWTH`](crate::storage) (#479).
+    /// the runtime's `storage::LEAST_GROWTH` (#479).
     #[arg(
         long,
         env = "SLOPPOD_SESSION_STORAGE_GROW_BY",

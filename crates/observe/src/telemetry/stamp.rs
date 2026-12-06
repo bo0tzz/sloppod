@@ -13,7 +13,7 @@ use prost::Message;
 
 use super::Signal;
 
-/// The runtime's own `service.name` (`crate::metrics::resource`), which a session's resource can't carry.
+/// The runtime's own `service.name` ([`runtime_resource`](super::runtime_resource)), which a session's resource can't carry.
 const RUNTIME_SERVICE: &str = "sloppod-runtime";
 
 /// A key as a metrics store makes it a label: VictoriaMetrics and Prometheus turn what isn't a letter, digit or `_`
@@ -76,7 +76,7 @@ fn string(key: &str, value: &str) -> KeyValue {
 
 /// The label naming how a counter's or histogram's points add up, `delta` or `cumulative`: a store keeps both as they
 /// come, and they're read differently (`sum_over_time` and `increase`), so what reads them picks one by it.
-pub(crate) const TEMPORALITY: &str = "sloppod.temporality";
+pub const TEMPORALITY: &str = "sloppod.temporality";
 
 /// Strips a counter's or histogram's point, and stamps it with [`TEMPORALITY`] when its temporality is known.
 fn strip_point(attributes: &mut Vec<KeyValue>, temporality: i32) {
@@ -116,7 +116,7 @@ fn stamp_resource(resource: &mut Option<Resource>, session: &[(String, String)],
 
 /// Decodes an OTLP/HTTP protobuf export of `signal`, stamps the session's resource on it, and encodes it again.
 /// `session` is [`super::resource`] for the calling session.
-pub(super) fn stamp(
+pub fn stamp(
     signal: Signal,
     body: &[u8],
     session: &[(String, String)],

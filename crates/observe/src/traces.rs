@@ -196,7 +196,7 @@ impl Traces {
     }
 
     /// Traces kept in memory, for tests to read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn in_memory() -> (Self, opentelemetry_sdk::trace::InMemorySpanExporter) {
         let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
         let provider = builder().with_simple_exporter(exporter.clone()).build();

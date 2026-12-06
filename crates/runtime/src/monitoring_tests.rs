@@ -59,7 +59,11 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
     // Stamped on sessions' counters as they're forwarded.
     known.insert(crate::telemetry::TEMPORALITY.to_owned());
     let mut metrics = crate::metrics::tests::emitted(&db).await;
-    let emitted = crate::events::tests::emitted(db.clone()).await;
+    let emitted = crate::events::test_util::emitted(
+        db.clone(),
+        [crate::autopilot::pace::tests::a_pass_event()],
+    )
+    .await;
     metrics.extend(emitted.metrics);
     for (name, keys) in metrics {
         // A histogram is queried by its series: VictoriaMetrics keeps OTLP's names, adding these.
