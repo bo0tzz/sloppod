@@ -575,7 +575,7 @@ pub fn tools(endpoint_models: &[String], may_spawn: bool) -> Vec<Value> {
                     "agent": {"type": "string", "description": "claude-code or codex; defaults to yours"},
                     "model": {"type": "string", "description": model},
                     "workspace": {"type": "string", "enum": ["copy", "fresh"], "description": "Where its workspace starts. \"copy\": a copy of your volume — your checkout, tools, dependencies and caches — so it starts quickly, with your uncommitted work left out and your keys and agent state cleared. Pick it for related work on the same repository, which is the default there. \"fresh\": an empty volume, which it clones the repository into and installs tools in; the default for another repository, for an independent task, or to keep a mess of yours out of it (your caches, its own mess)"},
-                    "may_spawn": {"type": "boolean", "description": "Whether the child may start sub-sessions of its own. Off by default: a child asks you with `message_session` if its work should be split, so you start the sessions and keep coordinating models, migration numbers and branches. Turn it on only when the child clearly needs to fan out itself."},
+                    "may_spawn": {"type": "boolean", "description": "Whether the child may start sub-sessions of its own. Off by default: a child asks you with `message_session` if its work should be split, so you start the sessions and keep coordinating models and branches. Turn it on only when the child clearly needs to fan out itself."},
                 },
                 "required": ["task"],
             },

@@ -92,7 +92,7 @@ fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> Stri
         } else {
             prompt.push_str(
                 "If your work should be split, ask your parent with `message_session`: it starts the sessions and \
-                 keeps coordinating models, migration numbers and branches.\n",
+                 keeps coordinating models and branches.\n",
             );
         }
     }
