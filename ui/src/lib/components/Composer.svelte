@@ -73,11 +73,15 @@
     if (id && ref) {
       // Where it lands, so only what was pasted is replaced, and only if it's still there as pasted.
       const at = Math.min(ref.selectionStart, ref.selectionEnd) + raw.length - raw.trimStart().length;
-      void findWorkTitle(id).then((title) => {
-        if (title && text.slice(at, at + pasted.length) === pasted) {
-          text = text.slice(0, at) + workMarkdown(id, title) + text.slice(at + pasted.length);
-        }
-      });
+      const lookup = findWorkTitle(id);
+      // The text lands after this handler, and a title found already would be back before it.
+      setTimeout(() =>
+        lookup.then((title) => {
+          if (title && text.slice(at, at + pasted.length) === pasted) {
+            text = text.slice(0, at) + workMarkdown(id, title) + text.slice(at + pasted.length);
+          }
+        }),
+      );
     }
     const files = images(event.clipboardData);
     if (!onFiles || files.length === 0) return;
