@@ -28,7 +28,7 @@ pub const WINDOW: Duration = Duration::hours(5);
 const MEASURED_OVER: Duration = Duration::minutes(20);
 
 /// The least span of readings a rate is measured over: less is too noisy to pace by.
-const LEAST_MEASURED: Duration = Duration::minutes(10);
+pub(super) const LEAST_MEASURED: Duration = Duration::minutes(10);
 
 /// How long a run waits after adding a session before adding another.
 const ADD_EVERY: Duration = Duration::minutes(10);
@@ -40,7 +40,7 @@ const UNMEASURED_MOST: i64 = 2;
 const BOUNDARIES_OFFERED: usize = 12;
 
 /// How far back an account's spend is fitted to its five-hour window's rise.
-const FITTED_OVER: Duration = Duration::days(3);
+pub(super) const FITTED_OVER: Duration = Duration::days(3);
 
 /// The least span of the intervals the fit compares spend and rise over: the window catches up with spend a few
 /// minutes late, which over shorter intervals would look like spend that took nothing.
@@ -60,7 +60,7 @@ const LEAST_VARIATION: f64 = 0.05;
 const LEAST_PER_DOLLAR: f64 = 1e-6;
 
 /// How long a fit is used before it's fitted again.
-const FIT_KEPT: Duration = Duration::minutes(15);
+pub(super) const FIT_KEPT: Duration = Duration::minutes(15);
 
 /// How far back what the run's sessions spend is measured.
 const SPENT_OVER: Duration = Duration::minutes(30);
@@ -354,10 +354,16 @@ fn spend_rate(
 }
 
 /// The hours sessions held a run's slots over `slots_taken`, the gauge of them: each reading holds until the next.
-fn slot_hours(slots_taken: &[Reading]) -> f64 {
+pub(super) fn slot_hours(slots_taken: &[Reading]) -> f64 {
+    slot_hours_within(slots_taken, f64::INFINITY)
+}
+
+/// [`slot_hours`], with each reading holding for `most` seconds at most: the gauge is only exported while a run goes,
+/// so a gap in its readings is time with none going.
+pub(super) fn slot_hours_within(slots_taken: &[Reading], most: f64) -> f64 {
     slots_taken
         .windows(2)
-        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0) / 3600.0)
+        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0).min(most) / 3600.0)
         .sum()
 }
 
@@ -753,13 +759,10 @@ fn event(run: &Run, pass: &Pass) -> crate::events::Event {
 }
 
 /// The utilization gauge's name under either spelling.
-const UTILIZATION: &str = "sloppod[._]quota[._]utilization(_ratio)?";
-
-/// The gauge of sessions in a turn on an account, under either spelling.
-const IN_TURN: &str = "sloppod[._]quota[._]sessions[._]in[._]turn";
+pub(super) const UTILIZATION: &str = "sloppod[._]quota[._]utilization(_ratio)?";
 
 /// The gauge of the slots taken of the run going on an account, under either spelling.
-const SLOTS_TAKEN: &str = "sloppod[._]autopilot[._]slots[._]taken";
+pub(super) const SLOTS_TAKEN: &str = "sloppod[._]autopilot[._]slots[._]taken";
 
 /// Claude Code's counter of what a session spent, in dollars, under either spelling (as converted to Prometheus'
 /// naming, with its unit and `_total`).
@@ -767,6 +770,12 @@ const COST: &str = "claude_code[._]cost[._]usage(_USD)?(_total)?";
 
 /// The most readings of a series a range query asks for.
 const MOST_READINGS: i64 = 1000;
+
+/// How far apart a range query from `start` to `end` asks for readings, in seconds: further apart over a long span, so
+/// it stays within what a store answers for one series.
+pub(super) fn step(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
+    ((end - start).num_seconds() / MOST_READINGS).max(60)
+}
 
 /// A Prometheus-compatible query API (`/api/v1/query_range`).
 pub struct Query<'a> {
@@ -805,7 +814,7 @@ pub struct Spent {
 }
 
 impl Spent {
-    fn total(&self) -> f64 {
+    pub(super) fn total(&self) -> f64 {
         self.steps.iter().map(|(_, dollars)| dollars).sum()
     }
 }
@@ -824,8 +833,7 @@ impl Query<'_> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Series>> {
-        // Further apart over a long span, so it stays within what a store answers for one series.
-        let step = ((end - start).num_seconds() / MOST_READINGS).max(60);
+        let step = step(start, end);
         let selector = format!("{{__name__=~\"{name}\"}}");
         let query = if summed {
             format!("sum_over_time({selector}[{step}s])")
@@ -875,7 +883,7 @@ impl Query<'_> {
     /// A gauge's readings for an account from `start` to `end`, a minute apart or more, for one window of it if `window`
     /// says which. `name` is a regex of the gauge's name under either spelling. Series that differ in other labels
     /// are merged, keeping the highest reading at each time.
-    async fn readings(
+    pub(super) async fn readings(
         &self,
         name: &str,
         account: Uuid,
@@ -946,23 +954,6 @@ impl Query<'_> {
                     .collect(),
             });
         Ok(deltas.chain(cumulative).collect())
-    }
-
-    /// An account's five-hour and weekly utilization, and its sessions in a turn, from `start` to `end`.
-    pub async fn usage(
-        &self,
-        account: Uuid,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> anyhow::Result<(Vec<Reading>, Vec<Reading>, Vec<Reading>)> {
-        let five_hour = self
-            .readings(UTILIZATION, account, Some("five_hour"), start, end)
-            .await?;
-        let seven_day = self
-            .readings(UTILIZATION, account, Some("seven_day"), start, end)
-            .await?;
-        let in_turn = self.readings(IN_TURN, account, None, start, end).await?;
-        Ok((five_hour, seven_day, in_turn))
     }
 
     /// An account's [`rate`] per session holding a slot over the last [`MEASURED_OVER`] before `now`.
@@ -1110,25 +1101,32 @@ impl Query<'_> {
                 *totals.entry(session).or_default() += series.total();
             }
         }
-        let steps: Vec<Reading> = spent
-            .iter()
-            .filter(|series| series.account == Some(account))
-            .flat_map(|series| series.steps.iter().copied())
-            .collect();
-        // Before the runtime stamped spend with its account, the window rose with none of it counted, which would
-        // read as use outside sloppod.
-        let utilization: Vec<Reading> = match labelled_since(&spent) {
-            Some(since) => utilization
-                .into_iter()
-                .filter(|(at, _)| *at >= since)
-                .collect(),
-            None => utilization,
-        };
         Ok(Fitted {
-            fit: fit(&utilization, &steps),
+            fit: fit_spent(&utilization, &spent, account),
             totals,
         })
     }
+}
+
+/// An account's [`fit`] of one window's `utilization` to what its sessions `spent`, over the readings [`stamped`].
+pub(super) fn fit_spent(utilization: &[Reading], spent: &[Spent], account: Uuid) -> Option<Fit> {
+    let steps: Vec<Reading> = spent
+        .iter()
+        .filter(|series| series.account == Some(account))
+        .flat_map(|series| series.steps.iter().copied())
+        .collect();
+    fit(&stamped(utilization, spent), &steps)
+}
+
+/// The `utilization` readings from the first spend stamped with an account on: before the runtime stamped it, the
+/// window rose with none of it counted, which would read as use outside sloppod.
+pub(super) fn stamped(utilization: &[Reading], spent: &[Spent]) -> Vec<Reading> {
+    let since = labelled_since(spent).unwrap_or(f64::MIN);
+    utilization
+        .iter()
+        .copied()
+        .filter(|(at, _)| *at >= since)
+        .collect()
 }
 
 /// When the earliest spend stamped with an account was: whatever account, as the runtime stamps every session's.
@@ -2266,36 +2264,6 @@ pub(crate) mod tests {
         let fit = query.fitted(account, at(1000)).await.unwrap().fit.unwrap();
         assert!((fit.per_dollar - 0.01).abs() < 1e-9, "{fit:?}");
         assert!((fit.baseline - 0.02).abs() < 1e-9, "{fit:?}");
-    }
-
-    #[tokio::test]
-    async fn an_accounts_usage_is_each_window_and_its_sessions_in_a_turn() {
-        let account = Uuid::now_v7();
-        let id = account.to_string();
-        let base = query_api(vec![
-            series(
-                json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": "five_hour"}),
-                &[(0, 0.5), (100, 0.9)],
-            ),
-            series(
-                json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": "seven_day"}),
-                &[(0, 0.30), (100, 0.42)],
-            ),
-            series(
-                json!({"__name__": "sloppod.quota.sessions_in_turn", "sloppod.credential.id": id}),
-                &[(0, 2.0), (100, 1.0)],
-            ),
-        ])
-        .await;
-        let http = reqwest::Client::new();
-        let query = Query {
-            http: &http,
-            base: &base,
-        };
-        let (five_hour, seven_day, in_turn) = query.usage(account, at(0), at(100)).await.unwrap();
-        assert_eq!(five_hour, minutes(&[(0, 0.5), (100, 0.9)]));
-        assert_eq!(seven_day, minutes(&[(0, 0.30), (100, 0.42)]));
-        assert_eq!(in_turn, minutes(&[(0, 2.0), (100, 1.0)]));
     }
 
     #[tokio::test]

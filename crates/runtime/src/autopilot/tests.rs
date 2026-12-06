@@ -952,8 +952,8 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
     // Nothing to estimate by without a query API.
     assert_eq!(s.estimate, None);
 
-    // With one: over the week, the five-hour window rose 100% and the week 10% in 10 hours of a session in a turn,
-    // so a five-hour window is a tenth of the week, and three sessions fill one.
+    // With one: over the week, the five-hour window rose 100% and the week 10% in 10 hours of a session holding a
+    // slot, with no spend to fit, so a five-hour window is a tenth of the week, and three sessions fill one.
     use pace::tests::{query_api, series};
     let id = account.to_string();
     let window = |name: &str| json!({"__name__": "sloppod_quota_utilization_ratio", "sloppod_credential_id": id, "sloppod_quota_window": name});
@@ -964,8 +964,9 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         ),
         series(window("seven_day"), &[(0, 0.3), (600, 0.4)]),
         series(
-            json!({"__name__": "sloppod_quota_sessions_in_turn", "sloppod_credential_id": id}),
-            &[(0, 1.0), (600, 1.0)],
+            json!({"__name__": "sloppod_autopilot_slots_taken", "sloppod_credential_id": id}),
+            // A reading every 10 minutes, as a store answers a range query over a week.
+            &(0..=60).map(|i| (i * 10, 1.0)).collect::<Vec<_>>(),
         ),
     ])
     .await;
@@ -974,14 +975,49 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         http: &http,
         base: &base,
     };
-    let s = &suggest::suggested(&db, "dev", now, Some(&query))
+    let estimate = async || {
+        suggest::suggested(&db, "dev", now, Some(&query))
+            .await
+            .unwrap()
+            .suggestions[0]
+            .estimate
+            .unwrap()
+    };
+    // With no finished sessions to say what an item takes, by the windows alone: of the running window, what three
+    // sessions spend in its two hours (60%, short of the 80% left), and two whole ones: 2.6 windows, 0.26 of the week.
+    let windows = estimate().await;
+    assert!((windows - 0.26).abs() < 1e-6, "{windows}");
+
+    // An earlier run's session that held a slot for an hour has finished: the one item ready takes about that, 1%
+    // of the week.
+    let earlier = new_run_on(&db, graph, true, account).await;
+    let done = session(&db, "parked").await;
+    adopt(&db, "dev", done, &start(&earlier), None)
         .await
-        .unwrap()
-        .suggestions[0];
-    // Of the running window, what three sessions spend in its two hours (60%, short of the 80% left), and two whole
-    // ones: 2.6 windows, 0.26 of the week.
-    let estimate = s.estimate.unwrap();
-    assert!((estimate - 0.26).abs() < 1e-6, "{estimate}");
+        .unwrap();
+    sqlx::query("update autopilot_run_sessions set slot_seconds = 3600 where session_id = $1")
+        .bind(done)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("update sessions set settled_at = now(), autopilot_run = null where id = $1")
+        .bind(done)
+        .execute(&db)
+        .await
+        .unwrap();
+    let one = estimate().await;
+    assert!((one - 0.01).abs() < 1e-6, "{one}");
+    // A second one ready, a part of an item marked unattended: a parent with an open part waits on it, so two.
+    let parent = item(&db, graph, "parent", true).await;
+    let part = item(&db, graph, "part", true).await;
+    sqlx::query("update work_items set parent_id = $1 where id = $2")
+        .bind(parent)
+        .bind(part)
+        .execute(&db)
+        .await
+        .unwrap();
+    let two = estimate().await;
+    assert!((two - 0.02).abs() < 1e-6, "{two}");
 
     // A run going on the account: nothing to suggest.
     let going = new_run_on(&db, graph, false, account).await;
