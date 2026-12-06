@@ -243,17 +243,17 @@
       "automerge": true
     },
     {
-      "description": "docker/* actions only run in publish.yml on main, which PR CI never exercises",
+      "description": "docker/login-action only runs in publish.yml on main, which PR CI never exercises; the build actions run in ci.yml's images job",
       "matchManagers": [
         "github-actions"
       ],
       "matchPackageNames": [
-        "docker/**"
+        "docker/login-action"
       ],
       "automerge": false
     },
     {
-      "description": "Rust toolchain: rust-toolchain.toml and the Containerfile build image in one PR",
+      "description": "Rust toolchain: rust-toolchain.toml and the Containerfile build image in one PR; check and images build with it",
       "matchDepNames": [
         "rust"
       ],
@@ -262,11 +262,11 @@
         "dockerfile"
       ],
       "groupName": "Rust toolchain",
-      "automerge": false,
+      "automerge": true,
       "separateMajorMinor": false
     },
     {
-      "description": "Node: mise.toml (CI, dev) and the Containerfile ui/session images in one PR",
+      "description": "Node: mise.toml (CI, dev) and the Containerfile ui/session images in one PR; ui and images build with it",
       "matchDepNames": [
         "node"
       ],
@@ -275,11 +275,11 @@
         "dockerfile"
       ],
       "groupName": "Node.js",
-      "automerge": false,
+      "automerge": true,
       "separateMajorMinor": false
     },
     {
-      "description": "Base-image digest refreshes (debian, node, rust), batched weekly",
+      "description": "Base-image digest refreshes (debian, node, rust), batched weekly; images builds them",
       "matchManagers": [
         "dockerfile"
       ],
@@ -291,27 +291,29 @@
       "schedule": [
         "* 0-5 * * 1"
       ],
-      "automerge": false
+      "automerge": true
     },
     {
-      "description": "Session image tools: PR CI doesn't build the Containerfile, so these are reviewed by hand",
+      "description": "Session image tools: images builds the Containerfile on the PR and runs dev/e2e.sh in it",
       "matchFileNames": [
         "Containerfile"
       ],
       "matchManagers": [
         "custom.regex"
       ],
-      "automerge": false
+      "automerge": true
     },
     {
-      "description": "Agent adapters change fast and decide agent behaviour; batch them weekly, one PR each",
+      "description": "Agent adapters and the memini plugin decide agent behaviour that dev/e2e.sh barely covers (the Codex adapter and memini not at all); weekly, one PR each, reviewed by hand",
       "matchPackageNames": [
         "@agentclientprotocol/claude-agent-acp",
-        "@agentclientprotocol/codex-acp"
+        "@agentclientprotocol/codex-acp",
+        "eleboucher/memini"
       ],
       "schedule": [
         "* 0-5 * * 1"
-      ]
+      ],
+      "automerge": false
     },
     {
       "description": "Renovate cannot compute release-asset sha256s; the PR needs the checksum updated by hand",
@@ -328,7 +330,7 @@
       ]
     },
     {
-      "description": "Dev-cluster pins (kind, helm, kubectl, kopium, Cilium, agent-sandbox, postgres): weekly, reviewed by hand",
+      "description": "Dev-cluster pins (kind, helm, kubectl, kopium, Cilium, agent-sandbox, postgres, pgvector): weekly; images runs dev/up.sh and dev/e2e.sh with them, check builds pgvector",
       "matchFileNames": [
         "mise.toml",
         "dev/**",
@@ -345,7 +347,7 @@
       "schedule": [
         "* 0-5 * * 1"
       ],
-      "automerge": false
+      "automerge": true
     },
     {
       "description": "postgresql-binaries minor and patch updates run the DB tests in CI, so they merge themselves",
