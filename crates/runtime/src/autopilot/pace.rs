@@ -337,6 +337,22 @@ fn leaned(live: f64, slot_hours: f64, finished: Option<f64>) -> (f64, &'static s
     }
 }
 
+/// A fitted run's rate by spend: [`leaned`] from `live`, once its sessions have spent over enough slot time to measure
+/// it ([`per_slot`]). Without, as when no slot was held of late, the finished sessions' rate (`finished`), or else the
+/// run's `last` rate (`last`), so what's left of the window for it holds across the gap. `None` with none of them.
+fn spend_rate(
+    live: Option<f64>,
+    slot_hours: f64,
+    finished: Option<f64>,
+    last: Option<f64>,
+) -> Option<(f64, &'static str)> {
+    match (live, finished) {
+        (Some(live), _) => Some(leaned(live, slot_hours, finished)),
+        (None, Some(finished)) => Some((finished, "finished")),
+        (None, None) => last.map(|last| (last, "last")),
+    }
+}
+
 /// The hours sessions held a run's slots over `slots_taken`, the gauge of them: each reading holds until the next.
 fn slot_hours(slots_taken: &[Reading]) -> f64 {
     slots_taken
@@ -363,8 +379,9 @@ pub struct Basis {
     /// How long the sessions it goes by held a slot on average, in hours ([`slot_time`]).
     pub held_hours: Option<f64>,
     /// What the rate is by: `spend`; `blend`, the run's spend leaning on its finished sessions' while it has measured
-    /// less than [`SPENT_OVER`] of slot time ([`leaned`]); or `slots`, the account's whole rise over the time the run's
-    /// slots were held.
+    /// less than [`SPENT_OVER`] of slot time ([`leaned`]); `finished` or `last`, its finished sessions' rate or its own
+    /// last one while it has too little slot time to measure ([`spend_rate`]); or `slots`, the account's whole rise
+    /// over the time the run's slots were held.
     pub rate_by: Option<&'static str>,
     /// Where the need came from: what the run's finished sessions spent (`run_spend`), or the owner's earlier runs'
     /// (`earlier_spend`), or the rate times the slot time (`slot_time`).
@@ -435,7 +452,8 @@ pub struct Pace {
     #[serde(skip)]
     pub waiting_for: Option<&'static str>,
     /// Whether the run is done: in its last window, with no session holding a slot and too little left of the window
-    /// to see one through. Left going, it would start one anyway once its rate, with no slot held, goes unmeasured.
+    /// to see one through. Left going without a fit, it would start one anyway once its rate, with no slot held, goes
+    /// unmeasured.
     #[serde(skip)]
     pub spent: bool,
 }
@@ -528,6 +546,12 @@ static PACES: LazyLock<Mutex<HashMap<Uuid, Paced>>> = LazyLock::new(Default::def
 /// A run's last pace, if it's paced.
 pub fn last(run: Uuid) -> Option<Pace> {
     PACES.lock().unwrap().get(&run).map(|p| p.pace.clone())
+}
+
+/// A pace's rate, if it's by the run's sessions' spend, which is when it has `others`: one by the account's whole rise
+/// counts the account's other use already, which a fitted pass's `others` would count again.
+fn own_rate(pace: &Pace) -> Option<f64> {
+    pace.others.and(pace.rate)
 }
 
 /// Every run's last pace, by run.
@@ -1014,13 +1038,17 @@ pub async fn measure(
         .await?
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
     basis.held_hours = held_hours;
+    let by_spend = by_spend.and_then(|by_spend| {
+        let (rate, by) = spend_rate(
+            by_spend.rate,
+            basis.slot_hours.unwrap_or(0.0),
+            by_spend.finished,
+            last(run.id).as_ref().and_then(own_rate),
+        )?;
+        Some((by_spend, rate, by))
+    });
     let (rate, others, need) = match by_spend {
-        Some(by_spend) => {
-            let (rate, by) = leaned(
-                by_spend.rate,
-                basis.slot_hours.unwrap_or(0.0),
-                by_spend.finished,
-            );
+        Some((by_spend, rate, by)) => {
             basis.rate_by = Some(by);
             (
                 Some(rate),
@@ -1030,6 +1058,7 @@ pub async fn measure(
                     .or_else(|| held_hours.map(|hours| rate * hours)),
             )
         }
+        // Unfitted, or with nothing yet to go by: the account's whole rise, which counts its other use already.
         None => {
             let rate = match query.rate(run.account, now).await {
                 Ok(rate) => rate,
@@ -1134,7 +1163,9 @@ async fn fitted(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow:
 /// A run's pace by what its sessions spend.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BySpend {
-    rate: f64,
+    /// Utilization per hour per session holding a slot, by what they spent ([`per_slot`]); `None` with too little
+    /// slot time to measure.
+    rate: Option<f64>,
     others: f64,
     need: Option<f64>,
     /// Utilization per hour of slot time its finished sessions took ([`paired_per_slot`]).
@@ -1144,7 +1175,7 @@ struct BySpend {
 /// A run's [`BySpend`] at `now`: its sessions' spend over the last [`SPENT_OVER`] per hour a session held a slot, and
 /// the account's other sessions' per hour over the last [`OTHERS_OVER`], in utilization by the account's [`fit`], with
 /// its baseline added to the others ([`others`]); and what its finished sessions (the owner's earlier runs' when it has none yet) spent each on
-/// average, in all. `None` until the account's spend is fitted and the run's sessions have spent. What it goes by goes
+/// average, in all. `None` until the account's spend is fitted. What it goes by goes
 /// in `basis` as it's read, so the record has it even when it comes to `None`.
 async fn by_spend(
     db: &PgPool,
@@ -1177,10 +1208,8 @@ async fn by_spend(
     basis.spent = Some(spent);
     basis.others_spent = Some(others_spent);
     basis.slot_hours = Some(slot_hours(&slots_taken));
-    let Some(per_slot) = per_slot(spent, &slots_taken) else {
-        return Ok(None);
-    };
-    basis.per_slot = Some(per_slot);
+    let per_slot = per_slot(spent, &slots_taken);
+    basis.per_slot = per_slot;
     let (mut need, mut finished_per_slot) = (None, None);
     for only_this_run in [true, false] {
         let finished = finished(db, run, only_this_run, now - FITTED_OVER).await?;
@@ -1206,7 +1235,7 @@ async fn by_spend(
     }
     basis.finished_per_slot = finished_per_slot;
     Ok(Some(BySpend {
-        rate: fit.per_dollar * per_slot,
+        rate: per_slot.map(|dollars| fit.per_dollar * dollars),
         others: others(&fit, others_spent),
         need,
         finished: finished_per_slot.map(|dollars| fit.per_dollar * dollars),
@@ -1782,6 +1811,51 @@ pub(crate) mod tests {
         // With the whole of the last 30 minutes measured, or nothing finished to lean on, the live rate is the rate.
         assert_eq!(leaned(live, 0.5, Some(0.05)), (live, "spend"));
         assert_eq!(leaned(live, 0.17, None), (live, "spend"));
+    }
+
+    #[test]
+    fn with_too_little_slot_time_to_measure_a_fitted_run_keeps_a_rate() {
+        // Passes of 2026-12-06: at 13:28:34 the run had a rate of 0.066 and the window room for none; a minute later,
+        // with no slot held, it had no rate, and would have started up to two.
+        let now: DateTime<Utc> = "2026-12-06T13:29:34Z".parse().unwrap();
+        assert_eq!(
+            spend_rate(None, 0.1, None, Some(0.066)),
+            Some((0.066, "last"))
+        );
+        assert_eq!(
+            spend_rate(None, 0.1, Some(0.05), Some(0.066)),
+            Some((0.05, "finished"))
+        );
+        assert_eq!(spend_rate(None, 0.1, None, None), None);
+        assert_eq!(
+            spend_rate(Some(0.1), 0.5, Some(0.05), Some(0.066)),
+            Some((0.1, "spend"))
+        );
+        let measure = |rate| Measure {
+            now,
+            used: 0.08,
+            resets_at: Some("2026-12-06T18:10:00Z".parse().unwrap()),
+            limited: false,
+            rate,
+            others: Some(0.364),
+            need: None,
+            basis: Basis::default(),
+        };
+        let pace = decide(&measure(Some(0.066)), 2, 0, None, now + WINDOW * 2);
+        assert_eq!(pace.target, Some(0));
+        assert_eq!(pace.waiting_for, Some("room"));
+        assert_eq!(own_rate(&pace), Some(0.066));
+        // A last rate by the account's whole rise counts its other use already: with the fitted others on top it
+        // would count twice, so it isn't gone by.
+        let by_slots = Pace {
+            others: None,
+            ..pace
+        };
+        assert_eq!(own_rate(&by_slots), None);
+        assert_eq!(
+            decide(&measure(None), 2, 0, None, now + WINDOW * 2).waiting_for,
+            None
+        );
     }
 
     #[test]
