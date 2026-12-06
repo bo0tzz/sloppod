@@ -927,7 +927,7 @@ pub async fn roll_images(state: &AppState) {
 
 /// How long a work session has to have been quiet, with commands of its agent running, before the agent is asked about
 /// them.
-const COMMANDS_ASK_AFTER: chrono::Duration = chrono::Duration::minutes(45);
+const COMMANDS_ASK_AFTER: chrono::Duration = chrono::Duration::minutes(20);
 
 /// Whether a work session has been idle long enough that commands its agent left running may be stuck: a hung test, a
 /// server or watcher that never exits. Running commands hold off every automatic park, so the session would keep its
