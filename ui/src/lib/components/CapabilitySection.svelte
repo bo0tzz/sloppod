@@ -35,9 +35,10 @@
   ]);
   const credentialName = (id: string) => tokens.find((token) => token.id === id)?.name ?? 'a credential that no longer exists';
   const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  /** The definitions that follow an offered server, so its entry can say it's added already. */
-  const addedAs = (server: OfferedServer) =>
-    (definitions ?? []).filter((definition) => definition.source?.reference === server.reference).map((d) => d.name);
+  /** Offered servers the user hasn't added yet: one they have shows in their list above, following it. */
+  const unadded = $derived(
+    offered.filter((server) => !(definitions ?? []).some((definition) => definition.source?.reference === server.reference)),
+  );
 
   async function refresh() {
     try {
@@ -197,14 +198,11 @@
   </form>
 {/snippet}
 
-<section class="flex flex-col gap-3" data-testid="capabilities" aria-labelledby="capabilities-title">
-  <div class="flex flex-col gap-1">
-    <Heading tag="h2" size="tiny" id="capabilities-title">Capabilities</Heading>
-    <Text color="muted" size="small">
-      Your own MCP servers, e.g. your logs or metrics. A session gets one when you grant it by its name from the session's
-      Grants; sloppod serves it to the session, so its token never enters the pod.
-    </Text>
-  </div>
+<div class="flex flex-col gap-3" data-testid="capabilities">
+  <Text color="muted" size="small">
+    Your own MCP servers, e.g. your logs or metrics. A session gets one when you grant it by its name from the session's
+    Grants; sloppod serves it to the session, so its token never enters the pod.
+  </Text>
 
   {#if loadError}
     <Alert color="danger" size="small" title="Couldn't load your capabilities">{loadError}</Alert>
@@ -278,19 +276,18 @@
 
   {#if offeredError}
     <Alert color="danger" size="small" title="Couldn't load the offered servers">{offeredError}</Alert>
-  {:else if offered.length > 0}
+  {:else if unadded.length > 0}
     <div class="flex flex-col gap-3 pt-2" data-testid="offered-servers">
       <div class="flex flex-col gap-1">
         <Heading tag="h3" size="tiny">Offered servers</Heading>
         <Text color="muted" size="small">
-          MCP servers run in the cluster, offered to everyone. One that needs no credential can be granted to a session
-          as it is, and is added as yours then. Add one here to name or describe it yourself, or to give it a credential;
-          it follows the server wherever it moves.
+          MCP servers run in the cluster, offered to everyone, that you haven't added yet. One that needs no credential
+          can be granted to a session as it is, and is added as yours then. Add one here to name or describe it yourself,
+          or to give it a credential; it follows the server wherever it moves.
         </Text>
       </div>
       <ul class="border-light-200 divide-light-200 divide-y rounded-2xl border">
-        {#each offered as server (server.reference)}
-          {@const added = addedAs(server)}
+        {#each unadded as server (server.reference)}
           <li class="flex flex-col gap-3 px-4 py-3" data-testid="offered-server">
             <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
               <div class="flex min-w-0 grow flex-col gap-0.5">
@@ -306,9 +303,6 @@
                 {/if}
                 {#if server.headers.length > 0}
                   <span class="text-muted truncate text-xs">Takes {server.headers.join(', ')}</span>
-                {/if}
-                {#if added.length > 0}
-                  <span class="text-muted truncate text-xs">Added as {added.join(', ')}</span>
                 {/if}
               </div>
               {#if !(form?.kind === 'offered' && form.server.reference === server.reference)}
@@ -332,4 +326,4 @@
       </ul>
     </div>
   {/if}
-</section>
+</div>

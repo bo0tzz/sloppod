@@ -4971,7 +4971,8 @@ test('adds a server the cluster offers as a capability, which follows it and sho
   await expect(listed.getByTestId('capability-source')).toContainText('Follows MCPServer observability/victoriatraces');
   await expect(listed).toContainText('mcp-victoriatraces-proxy.observability');
   await expect(listed.getByTestId('capability-unavailable')).toHaveCount(0);
-  await expect(traces).toContainText('Added as traces');
+  // Once added, it's no longer offered: it's in the list above.
+  await expect(traces).toHaveCount(0);
 
   // Its description can be edited, its URL can't.
   await listed.getByRole('button', { name: 'Edit traces' }).click();
@@ -4994,6 +4995,7 @@ test('adds a server the cluster offers as a capability, which follows it and sho
   await section.getByRole('button', { name: 'Delete traces' }).click();
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(section.getByTestId('capability')).toHaveCount(0);
+  await expect(offered.getByTestId('offered-server').filter({ hasText: 'victoriatraces' })).toHaveCount(1);
 });
 
 test('an offered server that takes a header from a Secret is added with a token for it', async ({ page }) => {
@@ -5056,7 +5058,7 @@ test("an offered server that needs no credential is granted straight away, and a
     const listed = section.getByTestId('capability');
     await expect(listed).toHaveCount(1);
     await expect(listed.getByTestId('capability-source')).toContainText('Follows MCPServer observability/victoriatraces');
-    await expect(section.getByTestId('offered-server').filter({ hasText: 'victoriatraces' })).toContainText('Added as victoriatraces');
+    await expect(section.getByTestId('offered-server').filter({ hasText: 'victoriatraces' })).toHaveCount(0);
   } finally {
     await deleteCapabilities(page);
   }
