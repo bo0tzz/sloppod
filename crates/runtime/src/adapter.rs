@@ -271,7 +271,7 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     answered it in the chat, or you decided otherwise) is taken back with `withdraw_question`, saying why.\n\
     - Run long commands (builds, test suites) in the background and keep working. Don't end your turn saying \
     something is running unless it is.\n\
-    - Save a long command's output to a file (in `$TMPDIR` if you have it) and filter that, rather than piping the \
+    - Save a long command's output to a file in `$TMPDIR` and filter that, rather than piping the \
     command into `grep`, `tail` or `head`: a filter that misses then costs a second look at the file, not a second \
     run.\n\
     - Before saying something waits on the user, check it still does, e.g. a pull request's state: things get \
