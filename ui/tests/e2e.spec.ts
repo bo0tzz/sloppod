@@ -7081,6 +7081,46 @@ test('a session can be started for any open item from its graph', async ({ page 
   await expect(page.getByRole('link', { name: `Start a session for ${title}` })).toHaveCount(0);
 });
 
+test('work items named in messages show as links to them, by title', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const graph = '0192f000-0000-7000-8000-000000000001';
+  const title = `Tidy the flags ${Math.random().toString(36).slice(2, 8)}`;
+  const item = await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title } })).json();
+  await createSession(page, `mention work item ${item.id}`);
+
+  // A link keeps its text; the bare id and the one in a code span show the title. An id that isn't an item stays text.
+  const message = agentMessages(page).filter({ hasText: 'Took' });
+  const links = message.locator(`a[href="/work/${item.id}"]`);
+  await expect(links).toHaveText(['it', title, title]);
+  await expect(message).toContainText("00000000-0000-4000-8000-000000000000 isn't one");
+  await expect(links.first()).not.toHaveAttribute('target');
+  // The tool card links the item the call touched.
+  await expandFolds(page);
+  await expect(page.getByTestId('tool-work-items').getByRole('link', { name: title })).toBeVisible();
+
+  // A link to an item pasted into the box becomes one with its title, which the message then shows.
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  const url = new URL(`/work/${item.id}`, page.url()).href;
+  await page.evaluate((text) => navigator.clipboard.writeText(text), url);
+  await box.fill('About ');
+  await box.press('ControlOrMeta+v');
+  const link = `[${title}](/work/${item.id})`;
+  await expect(box).toHaveValue(`About ${link}`);
+  // Pasted again, it's the new paste that's replaced, not the link already there, which holds the id too.
+  await box.pressSequentially(' and ');
+  await page.evaluate((text) => navigator.clipboard.writeText(text), item.id);
+  await box.press('ControlOrMeta+v');
+  await expect(box).toHaveValue(`About ${link} and ${link}`);
+  await box.press('Enter');
+  await expect(userMessages(page).last().locator(`a[href="/work/${item.id}"]`)).toHaveText([title, title]);
+
+  // It opens in the app, in the item's graph.
+  await links.first().click();
+  await expect(page).toHaveURL(new RegExp(`/work/${graph}\\?item=${item.id}$`));
+  await expect(page.getByRole('dialog').filter({ has: page.getByTestId('work-item-detail') })).toContainText(title);
+});
+
 test('a repository only the work item names is added as the work item\'s', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Prune the cache ${Math.random().toString(36).slice(2, 8)}`;

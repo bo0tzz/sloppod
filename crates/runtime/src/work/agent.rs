@@ -463,6 +463,12 @@ const TAKING: &str = "When you work on an item, link this session to it before s
     without finishing it, remove your link (`unlink`) so it's free again: a session link's status follows the session, \
     so one set `abandoned` is open again while this session runs.\n";
 
+/// How a session and the user point each other at an item: the web UI shows a link to `/work/<id>`, and a bare id
+/// of one of the user's items, as a link with the item's title, and a pasted link to an item becomes one.
+const MENTIONING: &str = "To point the user at an item, write a Markdown link to `/work/<id>` with its title, e.g. \
+    `[Fix the login](/work/<id>)`: it shows as a link they can click. A link like that in their message is the item \
+    they mean.\n";
+
 /// How a session hands back an item the user cleared to run without them (#542) when it turns out to need them.
 const HANDING_BACK: &str = "An item marked `unattended` is one the user has cleared to run without them: its \
     description says what done looks like, and they may not be there to answer. If one you work on needs a decision \
@@ -543,6 +549,7 @@ pub fn prompt_for(
              than going by memory.\n",
             grants.join(", ")
         ));
+        text.push_str(MENTIONING);
         if granted(session)
             .iter()
             .any(|(_, level)| *level >= Level::Track)
@@ -1244,6 +1251,7 @@ mod tests {
         // How to claim what it works on, from the level that can link an item.
         assert!(told.contains("link this session to it"), "{told}");
         assert!(told.contains("marked `unattended`"), "{told}");
+        assert!(told.contains("(/work/<id>)"), "{told}");
         let reader = prompt(&db, &granted_at(&db, graph, "read").await)
             .await
             .unwrap();

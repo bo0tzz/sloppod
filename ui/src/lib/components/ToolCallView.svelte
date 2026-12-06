@@ -4,6 +4,7 @@
   import type { ToolItem } from '#lib/acp/transcript.svelte.ts';
   import { toolImages } from '#lib/images.ts';
   import { hasInput, toolKindIcons, toolStatuses, toolTitle } from '#lib/presentation.ts';
+  import { toolWorkIds, workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import ToolContent from './ToolContent.svelte';
 
   let { tool }: { tool: ToolItem } = $props();
@@ -13,6 +14,14 @@
   const display = $derived(toolTitle(tool.title));
   /** Shown below the call, folded or not: an image the agent read, such as a screenshot, is for the user to see too. */
   const images = $derived(toolImages(tool.content));
+  /** The work items a work tool touched, to click through to. */
+  const workItems = $derived.by(() => {
+    const output = tool.content.map((block) => (block.type === 'content' && block.content.type === 'text' ? block.content.text : '')).join('\n');
+    return toolWorkIds(tool.title, tool.rawInput, output).flatMap((id) => {
+      const title = workTitle(id);
+      return title ? [{ id, title }] : [];
+    });
+  });
   const hasDetails = $derived(tool.content.length > 0 || tool.locations.length > 0 || hasInput(tool.rawInput));
 </script>
 
@@ -50,6 +59,13 @@
       </div>
     {/if}
   </details>
+  {#if workItems.length > 0}
+    <div class="flex flex-wrap gap-x-3 gap-y-1 px-3 pb-2 text-sm" data-testid="tool-work-items">
+      {#each workItems as item (item.id)}
+        <a href={workHref(item.id)} class="text-primary min-w-0 truncate underline">{item.title}</a>
+      {/each}
+    </div>
+  {/if}
   {#if images.length > 0}
     <div class="flex flex-wrap gap-2 px-3 pb-3" data-testid="tool-images">
       {#each images as src, index (index)}
