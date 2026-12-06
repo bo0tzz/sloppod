@@ -1011,6 +1011,7 @@ async fn create_session(
             workspace_copied_from: None,
             work_item: item.as_ref().map(|item| item.id),
             run: None,
+            started_from: None,
             images: &images,
         },
     )

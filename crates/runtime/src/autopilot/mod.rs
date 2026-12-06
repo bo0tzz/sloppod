@@ -1061,18 +1061,12 @@ async fn launch(
             workspace_copied_from: None,
             work_item: new.work_item,
             run: new.run,
+            // Its turns link to the run's span, written when the run stops.
+            started_from: crate::traces::traceparent_of(&crate::traces::autopilot_run(run.id)),
             images: &[],
         },
     )
     .await?;
-    // Its turns link to the run's span, written when the run stops.
-    if let Some(traceparent) = crate::traces::traceparent_of(&crate::traces::autopilot_run(run.id))
-    {
-        state
-            .traces
-            .keep_started_from(&state.db, id, &traceparent)
-            .await;
-    }
     Ok(id)
 }
 

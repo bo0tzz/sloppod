@@ -106,6 +106,8 @@ pub struct NewSession<'a> {
     pub work_item: Option<Uuid>,
     /// The autopilot run that starts it (ADR 32): it's held to the run, and gets the run's standing approval.
     pub run: Option<crate::autopilot::RunStart>,
+    /// The span its turns link to, as a traceparent, kept before its pod is placed so its first turn links to it too.
+    pub started_from: Option<String>,
     /// Images sent with the first message, as ACP image blocks.
     pub images: &'a [Value],
 }
@@ -187,6 +189,12 @@ pub async fn start_session(
     }
     if let Some(run) = &new.run {
         crate::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;
+    }
+    if let Some(traceparent) = &new.started_from {
+        state
+            .traces
+            .keep_started_from(&state.db, id, traceparent)
+            .await;
     }
     state
         .hub
@@ -415,7 +423,10 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             clone_from: copy.map(|parent| parent.to_string()),
         })
         .await?;
-    db::begin_stretch(&state.db, session.id, why).await?;
+    // Only telemetry: the pod is placed either way.
+    if let Err(e) = db::begin_stretch(&state.db, session.id, why).await {
+        tracing::warn!(session = %session.id, error = %e, "noting when a session's active stretch began");
+    }
     Ok(())
 }
 
