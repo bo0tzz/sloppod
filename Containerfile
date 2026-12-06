@@ -7,16 +7,19 @@ RUN cargo install cargo-chef --locked --version ${CARGO_CHEF_VERSION}
 WORKDIR /src
 
 FROM chef AS plan
-COPY . .
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates crates
 RUN cargo chef prepare --recipe-path recipe.json
 
 # Dependencies build in their own layer, which only changes with the manifests and lockfile, so CI's layer cache
-# keeps it across commits.
+# keeps it across commits. The crates are all the build reads, so a change elsewhere (the UI, the chart) reuses the
+# build too.
 FROM chef AS build
 ARG CARGO_BUILD_JOBS=4
 COPY --from=plan /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json
-COPY . .
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates crates
 RUN cargo build --release --locked -p sloppod-runtime -p sloppod-supervisor -p sloppod-cli \
     && mkdir /out && cp target/release/sloppod target/release/sloppod-supervisor target/release/sloppodctl /out/
 
