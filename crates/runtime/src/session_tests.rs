@@ -4500,11 +4500,17 @@ async fn news_for_information_waits_rather_than_taking_back_an_idle_sessions_fin
 
     // A turn for it would take the finish back, and the session wouldn't settle.
     h.hub
-        .notify_info(h.id, "sloppod: your proposal (skill slop) was approved and done.".into())
+        .notify_info(
+            h.id,
+            "sloppod: your proposal (skill slop) was approved and done.".into(),
+        )
         .await;
     tokio::task::yield_now().await;
     assert!(h.to_agent.try_recv().is_err());
-    assert_eq!(kept_texts(&h).await, ["sloppod: your proposal (skill slop) was approved and done."]);
+    assert_eq!(
+        kept_texts(&h).await,
+        ["sloppod: your proposal (skill slop) was approved and done."]
+    );
     let row = h.store.get_session(h.id).await.unwrap().unwrap();
     assert!(row.finished_at.is_some());
 
