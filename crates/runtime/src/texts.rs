@@ -50,6 +50,7 @@ mod tests {
             "copy_to_clipboard",
             "retract_clipboard",
             "name_session",
+            "set_status",
             "add_tag",
             "remove_tag",
             "ask_user",

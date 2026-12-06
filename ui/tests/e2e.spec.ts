@@ -4226,6 +4226,61 @@ test("a session's card says how many messages wait behind its turn, and the work
   await expect(row.getByTestId('session-doing')).toHaveCount(0);
 });
 
+test("a session's card shows the status its agent set, with its age, and its progress by its plan and its item's parts", async ({ page }) => {
+  const name = await workGraph(page, ['Status on cards']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const item = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.find(
+    (i: { title: string }) => i.title === 'Status on cards',
+  );
+  const parts = [];
+  for (const title of ['The tool', 'The cards', 'The prompt']) {
+    parts.push(await (await page.request.post(`/api/v1/work/graphs/${graph}/items`, { data: { title, parent_id: item.id } })).json());
+  }
+  await page.request.post(`/api/v1/work/items/${parts[0].id}/state`, { data: { state: 'done' } });
+  const session = await (await page.request.post('/api/v1/sessions', { data: { prompt: 'Build the status line', work_item: item.id, grants: [] } })).json();
+  await page.goto('/');
+  const card = sessionCard(page, session.id);
+  await expect(card.getByTestId('session-work-parts')).toHaveText('· 1/3 parts');
+  await expect(card.getByTestId('session-status')).toHaveCount(0);
+
+  // Its turn keeps a plan, one step of four done by the time it asks to edit a file.
+  await expect(card.getByTestId('session-waiting')).toHaveText('Waiting on you: 1 permission request');
+  await expect(card.getByTestId('session-plan-count')).toHaveText('1/4');
+  await expect(card.getByTestId('session-plan-current')).toHaveText('Add exponential backoff');
+  await expect(card.getByRole('progressbar', { name: 'Plan' })).toHaveAttribute('aria-valuenow', '1');
+  await page.request.post(`/_mock/update?session=${session.id}`, {
+    data: {
+      sessionUpdate: 'plan',
+      entries: [
+        { content: 'Read', priority: 'medium', status: 'completed' },
+        { content: 'Write', priority: 'medium', status: 'completed' },
+        { content: 'Test', priority: 'medium', status: 'completed' },
+        { content: 'Push', priority: 'medium', status: 'pending' },
+      ],
+    },
+  });
+  await expect(card.getByTestId('session-plan-count')).toHaveText('3/4');
+  await expect(card.getByTestId('session-plan-current')).toHaveCount(0);
+
+  // The agent says what it's working on; the card says how long ago, and the sidebar has the line too.
+  const text = 'Adding the status column; migration done, wiring the API next';
+  const at = new Date(Date.now() - 2 * 3600_000).toISOString();
+  await page.request.post(`/_mock/status?session=${session.id}&text=${encodeURIComponent(text)}&at=${at}`);
+  await expect(card.getByTestId('session-status-text')).toHaveText(text);
+  await expect(card.getByTestId('session-status').locator('time')).toHaveText('2 hours ago');
+  await page.goto(`/sessions/${session.id}`);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const row = page.getByRole('navigation', { name: 'Sessions' }).locator(`[data-testid="session-row"][href="/sessions/${session.id}"]`);
+  await expect(row.getByTestId('session-status-text')).toHaveText(text);
+  await expect(row.getByTestId('session-plan')).toHaveCount(0);
+
+  // Declaring itself done, its summary takes the status's place.
+  await page.goto('/');
+  await page.request.post(`/_mock/finish?session=${session.id}&summary=Built the status line`);
+  await expect(card.getByTestId('session-finish-summary')).toHaveText('Built the status line');
+  await expect(card.getByTestId('session-status')).toHaveCount(0);
+});
+
 test('the list page folds sub-sessions under their parent into a line saying how they stand', async ({ page }) => {
   await createSession(page, 'Fan out the cards in sloppod');
   await finishTurn(page);

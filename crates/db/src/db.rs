@@ -138,6 +138,11 @@ pub struct SessionRow {
     pub finish_summary: Option<String>,
     /// The seq of its last agent message, so UIs can tell a reply the user hasn't read; null before it has one.
     pub reply_seq: Option<i64>,
+    /// What its agent says it's working on (`set_status`, ADR 35), and when it said so.
+    pub status: Option<String>,
+    pub status_at: Option<DateTime<Utc>>,
+    /// How far along its agent's latest plan is (ADR 35), an [`api::PlanProgress`].
+    pub(crate) plan: Option<Value>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
 }
@@ -190,6 +195,9 @@ impl SessionRow {
             finished_at: None,
             finish_summary: None,
             reply_seq: None,
+            status: None,
+            status_at: None,
+            plan: None,
             tags: Value::Array(Vec::new()),
         }
     }
@@ -303,6 +311,18 @@ impl SessionRow {
             doing: None,
             queued: 0,
             work_item: None,
+            status: self
+                .status
+                .clone()
+                .zip(self.status_at)
+                .map(|(text, at)| api::Status {
+                    text,
+                    at: at.to_rfc3339(),
+                }),
+            plan: self
+                .plan
+                .clone()
+                .and_then(|plan| serde_json::from_value(plan).ok()),
         }
     }
 
@@ -335,7 +355,7 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, \
+const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -815,11 +835,12 @@ pub async fn set_settled(db: &PgPool, session: Uuid, settled: bool) -> sqlx::Res
     Ok(())
 }
 
-/// Notes that the session's agent declared it done (`finish_session`), with what it said it did, or with `None` takes
-/// that back; says whether it changed anything.
+/// Notes that the session's agent declared it done (`finish_session`), with what it said it did, whose summary takes
+/// its status's place (ADR 35), or with `None` takes that back; says whether it changed anything.
 pub async fn set_finished(db: &PgPool, session: Uuid, summary: Option<&str>) -> sqlx::Result<bool> {
     let done = sqlx::query(
-        "update sessions set finished_at = case when $2::text is null then null else now() end, finish_summary = $2 \
+        "update sessions set finished_at = case when $2::text is null then null else now() end, finish_summary = $2, \
+         status = case when $2::text is null then status end, status_at = case when $2::text is null then status_at end \
          where id = $1 and (finished_at is not null or $2::text is not null)",
     )
     .bind(session)
@@ -827,6 +848,37 @@ pub async fn set_finished(db: &PgPool, session: Uuid, summary: Option<&str>) -> 
     .execute(db)
     .await?;
     Ok(done.rows_affected() > 0)
+}
+
+/// Sets what the session's agent says it's working on (`set_status`, ADR 35), or with `None` clears it, as when it
+/// settles; says whether it changed anything.
+pub async fn set_status(db: &PgPool, session: Uuid, text: Option<&str>) -> sqlx::Result<bool> {
+    let changed = sqlx::query(
+        "update sessions set status = $2, status_at = case when $2::text is null then null else now() end \
+         where id = $1 and ($2::text is not null or status is not null)",
+    )
+    .bind(session)
+    .bind(text)
+    .execute(db)
+    .await?;
+    Ok(changed.rows_affected() > 0)
+}
+
+/// Keeps how far along the session's agent's latest plan is (ADR 35), or with `None` that it has none; says whether
+/// that changed what was kept.
+pub async fn set_plan(
+    db: &PgPool,
+    session: Uuid,
+    plan: Option<&api::PlanProgress>,
+) -> sqlx::Result<bool> {
+    let plan = plan.map(|p| serde_json::to_value(p).expect("a plan serializes"));
+    let changed =
+        sqlx::query("update sessions set plan = $2 where id = $1 and plan is distinct from $2")
+            .bind(session)
+            .bind(plan)
+            .execute(db)
+            .await?;
+    Ok(changed.rows_affected() > 0)
 }
 
 pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
@@ -1097,7 +1149,7 @@ pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "update sessions set archived_at = now(), archive_requested_at = null, archive_started_at = null, \
          released_at = coalesce(released_at, now()), disk_used = null, disk_size = null, disk_seen_at = null, \
-         checkouts = null, checkouts_complete = false, checkouts_final = false, checkouts_seen_at = null, updated_at = now() where id = $1",
+         checkouts = null, checkouts_complete = false, checkouts_final = false, checkouts_seen_at = null, status = null, status_at = null, updated_at = now() where id = $1",
     )
     .bind(id)
     .execute(db)
@@ -2911,8 +2963,11 @@ pub async fn session_work_item(
     session: Uuid,
     owner: &str,
 ) -> sqlx::Result<Option<api::WorkItemRef>> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "select i.id, i.title from work_links l join work_items i on i.id = l.item_id \
+    let row: Option<(Uuid, String, i64, i64)> = sqlx::query_as(
+        "select i.id, i.title, \
+         (select count(*) from work_items p where p.parent_id = i.id and p.state = 'done'), \
+         (select count(*) from work_items p where p.parent_id = i.id and p.state <> 'dropped') \
+         from work_links l join work_items i on i.id = l.item_id \
          join work_graphs g on g.id = i.graph_id \
          where l.kind = 'session' and l.target = $1 and l.role = 'completes' and l.status = 'open' \
          and i.state in ('open', 'active') and g.owner = $2 order by l.created_at limit 1",
@@ -2921,7 +2976,14 @@ pub async fn session_work_item(
     .bind(owner)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|(id, title)| api::WorkItemRef { id, title }))
+    Ok(row.map(|(id, title, done, total)| api::WorkItemRef {
+        id,
+        title,
+        parts: (total > 0).then_some(api::Parts {
+            done: done as usize,
+            total: total as usize,
+        }),
+    }))
 }
 
 /// The user puts one of the session's open highlights off until `until` (#467); none if it isn't the session's, or is

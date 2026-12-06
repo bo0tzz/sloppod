@@ -596,6 +596,7 @@ const RETRACT_CLIPBOARD: &str = "retract_clipboard";
 const RETRACT_HIGHLIGHT: &str = "retract_highlight";
 const WITHDRAW_QUESTION: &str = "withdraw_question";
 const NAME_SESSION: &str = "name_session";
+const SET_STATUS: &str = "set_status";
 const FINISH_SESSION: &str = "finish_session";
 const ADD_TAG: &str = "add_tag";
 const REMOVE_TAG: &str = "remove_tag";
@@ -720,6 +721,7 @@ fn listed(
     if !custom_title {
         tools.push(name_session_tool());
     }
+    tools.push(set_status_tool());
     tools.push(withdraw_question_tool());
     tools.push(tag_tool(ADD_TAG, "Tag this session with one of the user's existing tags, labels they find sessions by (UI work, say, once you know the session is about it). You can't create tags or change what they mean; an unknown name is refused with the list of the user's tags. The user sees the tag in the session and can take it off."));
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it."));
@@ -958,6 +960,7 @@ async fn call(
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
+        SET_STATUS => set_status(state, session, &arguments).await,
         FINISH_SESSION => finish_session(state, session, &arguments).await,
         ADD_TAG | REMOVE_TAG => tag_session(state, &row, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
@@ -1097,6 +1100,41 @@ async fn name_session(
     }
     state.hub.broadcast_session(session).await;
     Ok(format!("The session is named \"{title}\"."))
+}
+
+/// How long a session's status may be, in characters: it's a line on its card (ADR 35).
+const STATUS_LIMIT: usize = 140;
+
+fn set_status_tool() -> Value {
+    json!({
+        "name": SET_STATUS,
+        "description": "Say in one line what this session is working on and where that stands, for the user's view of their sessions, e.g. \"Adding the status column; migration done, wiring the API next\" or \"Waiting on review of #702; nothing else to do\". It's shown with how long ago you set it, next to what the runtime sees of the session, and replaces the line you set before. Set it once you know the task, when the work moves to another stage (building, waiting on CI or review, blocked on the user) and before you go quiet, saying what you wait for; call it in the same message as another tool call where you can. `finish_session`'s summary takes its place.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The status, one line, under 140 characters"},
+            },
+            "required": ["text"],
+        },
+    })
+}
+
+async fn set_status(state: &AppState, session: Uuid, arguments: &Value) -> Result<String, String> {
+    let text = arguments["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("give the status's `text`")?;
+    if text.contains('\n') || text.chars().count() > STATUS_LIMIT {
+        return Err(format!(
+            "keep the status to one line under {STATUS_LIMIT} characters"
+        ));
+    }
+    db::set_status(&state.db, session, Some(text))
+        .await
+        .map_err(|e| e.to_string())?;
+    state.hub.broadcast_session(session).await;
+    Ok("Status set.".into())
 }
 
 async fn ask_user(state: &AppState, session: Uuid, arguments: &Value) -> Result<String, String> {

@@ -511,6 +511,22 @@ impl Doing {
     }
 }
 
+/// How much of the plan's entry in progress the session keeps, in characters.
+const PLAN_STEP_CHARS: usize = 200;
+
+/// How far along the plan in an ACP `plan` update is (ADR 35); `None` for one with no entries, which clears it.
+pub fn plan_progress(update: &Value) -> Option<sloppod_protocol::api::PlanProgress> {
+    let entries = update["entries"].as_array().filter(|e| !e.is_empty())?;
+    let with = |status: &'static str| entries.iter().filter(move |e| e["status"] == status);
+    Some(sloppod_protocol::api::PlanProgress {
+        done: with("completed").count(),
+        total: entries.len(),
+        current: with("in_progress")
+            .find_map(|e| e["content"].as_str())
+            .map(|c| c.trim().chars().take(PLAN_STEP_CHARS).collect()),
+    })
+}
+
 /// What `run_queued` does with its batch.
 enum Start {
     /// Runs it on the agent it was taken for, in this agent session.
@@ -1033,6 +1049,17 @@ impl Hub {
     pub async fn record(&self, id: Uuid, update: Value) {
         self.heard_at(id).await;
         self.note_doing(id, &update);
+        if update["sessionUpdate"] == "plan" {
+            match self
+                .store
+                .set_plan(id, plan_progress(&update).as_ref())
+                .await
+            {
+                Ok(true) => self.push_soon(id),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(session = %id, error = %e, "keeping the session's plan"),
+            }
+        }
         match self.store.append_event(id, &update).await {
             Ok((seq, at)) => {
                 // The session's `reply_seq` moved, which the owner's lists go by for what's unread.

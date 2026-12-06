@@ -38,6 +38,18 @@ for (const [form, device] of Object.entries(viewports)) {
         await shot(page, 'settings');
       });
 
+      test("session cards with their agents' status and plan progress", async ({ page }) => {
+        const session: Session = await (await page.request.post('/api/v1/sessions', { data: { prompt: 'Add backoff to the reconnects' } })).json();
+        const at = new Date(Date.now() - 20 * 60_000).toISOString();
+        const text = 'Backoff in place; running the end-to-end tests next, then a pull request';
+        await page.request.post(`/_mock/status?session=${session.id}&text=${encodeURIComponent(text)}&at=${at}`);
+        await page.goto('/');
+        const card = page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${session.id}"]`);
+        await expect(card.getByTestId('session-plan-current')).toBeVisible();
+        await expect(card.getByTestId('session-status-text')).toHaveText(text);
+        await shot(page, 'session-cards');
+      });
+
       test('queued messages while the agent starts', async ({ page }) => {
         const response = await page.request.post('/api/v1/sessions', {
           data: { prompt: 'slow start: what can you tell me about this runtime?' },
