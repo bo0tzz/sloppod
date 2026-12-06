@@ -237,7 +237,7 @@ impl SessionStore for PgStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub mod memory {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;

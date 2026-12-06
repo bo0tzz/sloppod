@@ -925,10 +925,12 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::raw_sql(include_str!("../../migrations/0030_work_link_ids.sql"))
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../db/migrations/0030_work_link_ids.sql"
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
         for item in [one, two] {
             let links = super::super::item(&db, "dev", item)
                 .await

@@ -1025,7 +1025,7 @@ mod tests {
             .collect()
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_model_grant_names_every_account_default_first_and_keeps_them(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let personal = add(&credentials, "dev", claude("Personal")).await;
@@ -1082,7 +1082,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_session_uses_the_first_account_its_grant_names_that_is_still_there(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let personal = add(&credentials, "dev", claude("Personal")).await;
@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(used(&unnamed).await.as_deref(), Some("Another"));
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_session_moves_to_the_next_account_while_one_is_at_its_limit(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1208,7 +1208,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_limit_is_kept_against_the_account_that_was_used(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1284,7 +1284,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_limit_with_no_known_reset_is_tried_again_after_a_while(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1322,7 +1322,7 @@ mod tests {
         assert_eq!(used().await, "Work");
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_wait_ends_when_a_limit_with_no_known_reset_is_tried_again(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1364,7 +1364,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_report_is_kept_against_the_account_attached_when_it_came(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1396,7 +1396,7 @@ mod tests {
             .unwrap();
         assert_eq!(name(reported).as_deref(), Some("Work"));
     }
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn the_owner_gives_a_model_grant_only_their_own_accounts_of_its_kind(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let personal = add(&credentials, "dev", claude("Personal")).await;
@@ -1469,7 +1469,7 @@ mod tests {
             .collect()
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_grant_s_github_token_is_used_as_it_is_and_never_swapped_for_the_app(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let id = Uuid::now_v7();
@@ -1509,7 +1509,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn an_endpoint_needs_its_url_and_models(db: PgPool) {
         let credentials = credentials(db).await;
         let endpoint = |url: &str, models: Value| {
@@ -1588,7 +1588,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_github_user_token_has_to_be_fine_grained(db: PgPool) {
         let credentials = credentials(db).await;
         for (secret, why) in [
@@ -1608,7 +1608,7 @@ mod tests {
         assert_eq!(user_token_shape("github_pat_11ABC"), Ok(()));
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn two_first_credentials_at_once_leave_one_default(db: PgPool) {
         let credentials = credentials(db).await;
         let (a, b) = tokio::join!(
@@ -1619,7 +1619,7 @@ mod tests {
         assert_eq!(defaults(&credentials).await.len(), 1);
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn deleting_the_default_while_another_is_chosen_leaves_one_default(db: PgPool) {
         let credentials = credentials(db).await;
         let x = credentials

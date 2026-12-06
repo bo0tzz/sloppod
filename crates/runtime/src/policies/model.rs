@@ -106,7 +106,7 @@ mod tests {
         }
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn attaches_the_account_the_grant_names_and_refuses_one_deleted(db: sqlx::PgPool) {
         use base64::Engine;
         use sloppod_contracts::Grant;

@@ -1114,7 +1114,7 @@ mod tests {
         .unwrap()
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_session_s_requests_reach_its_endpoint_with_the_key_and_stream_back(
         db: sqlx::PgPool,
     ) {
@@ -1199,7 +1199,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn an_answer_that_goes_quiet_for_too_long_is_given_up_on(db: sqlx::PgPool) {
         let (url, _) = endpoint(Duration::from_millis(800), 3).await;
         let (credentials, id) = credentials_with(db, &url).await;
@@ -1224,7 +1224,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn an_endpoint_model_is_one_of_the_owner_s_by_its_id_or_name(db: sqlx::PgPool) {
         let (credentials, id) =
             credentials_with(db, "http://litellm.ai.svc.cluster.local:4000").await;
@@ -1304,7 +1304,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn moving_back_to_claude_needs_an_account_the_session_s_grant_names(db: sqlx::PgPool) {
         let (credentials, _) = credentials_with(db, "http://litellm:4000").await;
         let claude = |name: &str| NewCredential {

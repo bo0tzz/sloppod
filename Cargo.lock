@@ -3441,6 +3441,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-db"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sloppod-base",
+ "sloppod-contracts",
+ "sloppod-protocol",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-enforcer"
 version = "0.1.1"
 dependencies = [
@@ -3522,6 +3543,7 @@ dependencies = [
  "sha2 0.11.1",
  "sloppod-base",
  "sloppod-contracts",
+ "sloppod-db",
  "sloppod-enforcer",
  "sloppod-github",
  "sloppod-protocol",
