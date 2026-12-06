@@ -8,7 +8,6 @@ mod checkouts;
 mod config;
 mod credentials;
 mod csp;
-mod db;
 #[cfg(test)]
 mod db_tests;
 mod debug_bundle;
@@ -20,7 +19,6 @@ mod events;
 mod fetch;
 mod grants;
 mod highlights;
-mod history;
 mod identity;
 mod inference;
 mod lifecycle;
@@ -40,7 +38,6 @@ mod quota;
 mod rebases;
 mod reviews;
 mod room;
-mod semantic;
 mod sent_links;
 mod session;
 #[cfg(test)]
@@ -50,7 +47,6 @@ mod sources;
 mod spend;
 mod starting;
 mod storage;
-mod store;
 mod subsessions;
 mod tags;
 mod telemetry;
@@ -74,6 +70,7 @@ use sloppod_base::{
     capabilities, memini, paging, placement, pods, proxy, questions, toolhive, vault, watches,
 };
 use sloppod_contracts::{Enforcer, PlacementBackend};
+use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_protocol::api::Phase;

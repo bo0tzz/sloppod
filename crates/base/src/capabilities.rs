@@ -3,7 +3,8 @@
 //! own capabilities are definitions (`definitions.rs`); this is the built-ins' side of the same picture, and a
 //! built-in that's an MCP server is served like one of those.
 
-use sloppod_contracts::{Grant, SessionContext, capability};
+use serde_json::Value;
+use sloppod_contracts::{Grant, READ_WRITE, SessionContext, capability, operation};
 
 use crate::credential_kinds::{CHATGPT, CLAUDE, ENDPOINT};
 
@@ -250,6 +251,71 @@ pub fn offered(has: impl Fn(&str) -> bool) -> Vec<&'static str> {
 /// Whether an offered built-in is on in a starting set unless the user leaves it out.
 pub fn on_by_default(name: &str) -> bool {
     builtin(name).is_some_and(|b| b.start == Start::Offered)
+}
+
+/// What a grant lets a session do, in the words both its owner and its agent see.
+pub fn describe(grant: &Grant) -> String {
+    match grant.capability.as_str() {
+        capability::MODEL => "Claude's API, with the first of the owner's Claude accounts this grant names.".into(),
+        capability::GITHUB => "GitHub's API and git: reads of public repositories and the ones granted below, pushes to \
+                     granted session branches. Other writes go through proposals."
+            .into(),
+        capability::PACKAGES => "Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, \
+                       public container and chart registries and others)."
+            .into(),
+        capability::CODEX => "Codex's API on chatgpt.com, with the first of the owner's ChatGPT logins this grant names.".into(),
+        capability::ENDPOINT => "The inference API of the owner's model endpoint this grant names, which the session's model is on, through the runtime with its key; it follows the model.".into(),
+        capability::DOCS => "Library documentation, searched by library and topic, through Context7's MCP server (the `docs` \
+                   tools)."
+            .into(),
+        capability::SUBSESSIONS => "Start sub-sessions of its own (`spawn_session`), each with its own pod and at most \
+                   this session's grants."
+            .into(),
+        capability::HISTORY => "Search and read the user's other sessions' histories (`sessions_search`, `sessions_read`), on the \
+                   repositories this session holds. Its own history it can always read."
+            .into(),
+        capability::MEMORY => match grant.param("namespace") {
+            Some(namespace) => format!("Long-term memory (memini), in the namespace {namespace}."),
+            None => "Long-term memory (memini).".into(),
+        },
+        capability::REPO => {
+            let repo = grant.param("repo").unwrap_or("?");
+            let access = match (grant.param("access"), grant.param("branch")) {
+                (Some(READ_WRITE), Some(branch)) => format!(
+                    "{repo}: read, and push the session branch `{branch}` and branches named after it"
+                ),
+                _ => format!("{repo}: read only"),
+            };
+            let limited = grant
+                .params
+                .get("operations")
+                .and_then(Value::as_array)
+                .is_some_and(|ops| !ops.iter().any(|o| o == operation::PROPOSE));
+            match grant.param("as") {
+                Some(login) if limited => format!(
+                    "{access}, as {login} (the user's own GitHub token, inherited from the parent session for reading \
+                     and pushing only: proposals there are the parent's)."
+                ),
+                Some(login) => format!("{access}, as {login} (the user's own GitHub token)."),
+                None => format!("{access}."),
+            }
+        }
+        capability::WORK => format!(
+            "The work graph {} ({}): {}.",
+            grant.param("name").unwrap_or("?"),
+            grant.param("graph").unwrap_or("?"),
+            match grant.param("level") {
+                Some("plan") => "read it, track work in it, and propose plan changes (ranking, reparenting, dropping)",
+                Some("track") => "read it and track work in it: add items and edges, link work, move items between open, active and done",
+                _ => "read it",
+            }
+        ),
+        // A capability the owner defined says what it is itself.
+        other => match grant.param("description") {
+            Some(description) => description.to_owned(),
+            None => format!("{other}."),
+        },
+    }
 }
 
 #[cfg(test)]

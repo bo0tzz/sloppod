@@ -1605,7 +1605,7 @@ mod git_identity_tests {
     use crate::credentials::{Credentials, GITHUB_APP, GITHUB_USER};
     use crate::github::GitHubApp;
 
-    #[sqlx::test]
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn commits_are_by_the_app_but_on_repositories_acted_on_with_a_token(db: sqlx::PgPool) {
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         let credentials = Credentials::new(db, crate::vault::Vault::from_base64(&key).unwrap())

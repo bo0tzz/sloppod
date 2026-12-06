@@ -55,6 +55,10 @@ mod migration_tests {
     }
 }
 
+/// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
+pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
+                        and r.stopped_at is not null)";
+
 #[derive(Debug, Clone, FromRow)]
 pub struct SessionRow {
     pub id: Uuid,
@@ -138,7 +142,7 @@ pub struct SessionRow {
 
 impl SessionRow {
     /// A fresh session as the tests need it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn for_test(id: Uuid, owner: &str) -> Self {
         Self {
             id,
@@ -187,7 +191,7 @@ impl SessionRow {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn set_grants(&mut self, grants: &[Grant]) {
         self.grants = serde_json::to_value(grants).expect("grants serialize");
     }
@@ -240,7 +244,7 @@ impl SessionRow {
                 .map(|(row, g)| api::Grant {
                     capability: g.capability.clone(),
                     params: g.params.clone(),
-                    description: Some(crate::grants::describe(g)),
+                    description: Some(sloppod_base::capabilities::describe(g)),
                     id: row["id"].as_str().and_then(|id| id.parse().ok()),
                     created_at: row["created_at"].as_str().map(str::to_owned),
                     expires_at: row["expires_at"].as_str().map(str::to_owned),
@@ -970,7 +974,7 @@ pub async fn due_for_archive_check(
            and archive_started_at is null and archive_requested_at is null and deleted_at is null \
            and purged_at is null and not pinned and active_at <= $1 and archive_checked_at is null \
            and not ({FINAL_REPORT}) and not {} order by active_at",
-        crate::autopilot::HELD
+        HELD
     )))
     .bind(quiet_since)
     .fetch_all(db)
@@ -2572,7 +2576,7 @@ pub async fn set_user_instructions(
 }
 
 /// The model the owner's sub-sessions default to (#283), as
-/// [`subsessions::child_model`](crate::subsessions::child_model) reads it.
+/// the runtime's `subsessions::child_model` reads it.
 pub async fn user_sub_session_model(db: &PgPool, owner: &str) -> sqlx::Result<Option<String>> {
     let row: Option<(Option<String>,)> =
         sqlx::query_as("select sub_session_model from user_settings where owner = $1")

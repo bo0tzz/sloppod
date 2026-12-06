@@ -26,6 +26,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::credentials::{CredentialRow, ENDPOINT};
+use crate::db::HELD;
 use crate::{AppState, db, lifecycle};
 
 /// The agent autopilot's sessions run.
@@ -591,10 +592,6 @@ async fn wind_down_locked(db: &PgPool, run: Uuid, reason: &str) -> sqlx::Result<
     .rows_affected()
         > 0)
 }
-
-/// Whether the row of `sessions` in a query is held after its run ended ([`held`]).
-pub const HELD: &str = "exists (select 1 from autopilot_runs r where r.id = sessions.autopilot_run \
-                        and r.stopped_at is not null)";
 
 /// Whether a session is held after its run ended (ADR 32): only the owner or the next run on the graph wakes it.
 pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {

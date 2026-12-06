@@ -12,6 +12,7 @@ repository = "https://github.com/bo0tzz/sloppod"
 [workspace.dependencies]
 sloppod-base = { path = "crates/base" }
 sloppod-contracts = { path = "crates/contracts" }
+sloppod-db = { path = "crates/db" }
 sloppod-enforcer = { path = "crates/enforcer" }
 sloppod-github = { path = "crates/github" }
 sloppod-protocol = { path = "crates/protocol" }
