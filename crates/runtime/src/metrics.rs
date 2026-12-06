@@ -382,9 +382,13 @@ pub(crate) mod tests {
     }
 
     /// The gauges' values for what's stored, with `in_turn` sessions in a turn on each account, as exported.
-    async fn gauges(db: &PgPool, in_turn: &HashMap<Uuid, u64>) -> HashMap<String, Points> {
+    async fn gauges(
+        db: &PgPool,
+        in_turn: &HashMap<Uuid, u64>,
+        slots_taken: &HashMap<Uuid, u64>,
+    ) -> HashMap<String, Points> {
         let quotas = quota::all(db, Utc::now()).await.unwrap();
-        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, &HashMap::new())));
+        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, slots_taken)));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -396,9 +400,9 @@ pub(crate) mod tests {
 
     /// Each gauge's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
-        reported(db).await;
+        let (credential, _) = reported(db).await;
         crate::autopilot::pace::tests::a_pace_going();
-        gauges(db, &HashMap::new())
+        gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
             .await
             .into_iter()
             .map(|(name, points)| {
@@ -414,7 +418,7 @@ pub(crate) mod tests {
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_runs_pace_has_gauges_by_run(db: PgPool) {
         let run = crate::autopilot::pace::tests::a_pace_going().to_string();
-        let gauges = gauges(&db, &HashMap::new()).await;
+        let gauges = gauges(&db, &HashMap::new(), &HashMap::new()).await;
         let of_run = |name: &str| -> Vec<f64> {
             gauges[name]
                 .iter()
@@ -431,7 +435,7 @@ pub(crate) mod tests {
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_usage_report_sets_the_quota_gauges(db: PgPool) {
         let (credential, resets_at) = reported(&db).await;
-        let gauges = gauges(&db, &HashMap::from([(credential, 2)])).await;
+        let gauges = gauges(&db, &HashMap::from([(credential, 2)]), &HashMap::new()).await;
 
         let account = |window: Option<&str>| {
             let mut attributes = HashMap::from([
