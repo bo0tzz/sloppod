@@ -373,6 +373,24 @@ pub async fn session_traces(db: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
     .await
 }
 
+/// The items a session is linked to, in its owner's graphs: id, title, state, whether unattended, and the graph's
+/// name.
+pub async fn linked_work(
+    db: &PgPool,
+    session: &SessionContext,
+) -> Vec<(Uuid, String, String, bool, String)> {
+    sqlx::query_as(
+        "select i.id, i.title, i.state, i.unattended, g.name from work_links l join work_items i on i.id = l.item_id \
+         join work_graphs g on g.id = i.graph_id \
+         where l.kind = 'session' and l.target = $1 and g.owner = $2 order by g.name, i.rank",
+    )
+    .bind(&session.session_id)
+    .bind(&session.owner)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+}
+
 /// Makes `child` a sub-session of `parent` (ADR 27).
 pub async fn set_parent(db: &PgPool, child: Uuid, parent: Uuid) -> sqlx::Result<()> {
     sqlx::query("update sessions set parent_id = $2 where id = $1")

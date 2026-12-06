@@ -483,23 +483,7 @@ const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, u
     session should know; a later run starts a session on it from your branch and note. A session that hasn't wrapped \
     up by the end is parked still linked to its item, and a later run wakes it to carry on.\n";
 
-/// The items a session is linked to, in its owner's graphs: id, title, state, whether unattended, and the graph's
-/// name.
-pub async fn linked(
-    db: &PgPool,
-    session: &SessionContext,
-) -> Vec<(Uuid, String, String, bool, String)> {
-    sqlx::query_as(
-        "select i.id, i.title, i.state, i.unattended, g.name from work_links l join work_items i on i.id = l.item_id \
-         join work_graphs g on g.id = i.graph_id \
-         where l.kind = 'session' and l.target = $1 and g.owner = $2 order by g.name, i.rank",
-    )
-    .bind(&session.session_id)
-    .bind(&session.owner)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default()
-}
+pub use crate::db::linked_work as linked;
 
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.

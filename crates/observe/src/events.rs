@@ -47,7 +47,7 @@ pub struct Event {
 }
 
 impl Event {
-    pub(crate) fn new(name: &'static str) -> Self {
+    pub fn new(name: &'static str) -> Self {
         Self {
             name,
             labels: Vec::new(),
@@ -57,19 +57,19 @@ impl Event {
         }
     }
 
-    pub(crate) fn label(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+    pub fn label(mut self, key: &'static str, value: impl Into<Value>) -> Self {
         self.labels.push(KeyValue::new(key, value));
         self
     }
 
-    pub(crate) fn detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+    pub fn detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
         self.details.push(KeyValue::new(key, value));
         self
     }
 
     /// Its labels and details, by key.
-    #[cfg(test)]
-    pub(crate) fn attributes(&self) -> std::collections::HashMap<String, Value> {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn attributes(&self) -> std::collections::HashMap<String, Value> {
         self.labels
             .iter()
             .chain(&self.details)
@@ -78,7 +78,7 @@ impl Event {
     }
 
     /// A detail that's left out when there's none.
-    pub(crate) fn maybe(self, key: &'static str, value: Option<impl Into<Value>>) -> Self {
+    pub fn maybe(self, key: &'static str, value: Option<impl Into<Value>>) -> Self {
         match value {
             Some(value) => self.detail(key, value),
             None => self,
@@ -392,7 +392,7 @@ impl Events {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     async fn record(&self, session: Uuid, event: Event) {
         if let Some(sink) = &self.0 {
             sink.record(session, event).await;
@@ -473,53 +473,23 @@ fn logger_provider(config: &Config) -> Option<SdkLoggerProvider> {
     };
     Some(
         SdkLoggerProvider::builder()
-            .with_resource(crate::metrics::resource(config))
+            .with_resource(crate::telemetry::runtime_resource(config))
             .with_batch_exporter(exporter)
             .build(),
     )
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::collections::HashMap;
 
     use opentelemetry_sdk::logs::InMemoryLogExporter;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
     use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
-    use sloppod_protocol::api::{ReviewPolicy, SessionKind};
 
+    use super::test_util::{exported, session_on_an_item};
     use super::*;
     use crate::db;
-    use crate::db::NewSessionRow;
-
-    /// Each event's name and attributes, as they were exported.
-    fn exported(exporter: &InMemoryLogExporter) -> Vec<(String, HashMap<String, String>)> {
-        exporter
-            .get_emitted_logs()
-            .unwrap()
-            .into_iter()
-            .map(|log| {
-                let attributes = log
-                    .record
-                    .attributes_iter()
-                    .map(|(key, value)| {
-                        let value = match value {
-                            AnyValue::String(s) => s.to_string(),
-                            AnyValue::Boolean(b) => b.to_string(),
-                            AnyValue::Int(i) => i.to_string(),
-                            AnyValue::Double(d) => d.to_string(),
-                            other => format!("{other:?}"),
-                        };
-                        (key.to_string(), value)
-                    })
-                    .collect();
-                (
-                    log.record.event_name().unwrap_or_default().to_owned(),
-                    attributes,
-                )
-            })
-            .collect()
-    }
 
     /// Each count of `sloppod.events`, by its attributes.
     fn counted(exporter: &InMemoryMetricExporter) -> Vec<(HashMap<String, String>, u64)> {
@@ -541,53 +511,6 @@ pub(crate) mod tests {
             }
         }
         counts
-    }
-
-    /// A work session on a model, linked to a work item: its id and the item's.
-    async fn session_on_an_item(db: &PgPool) -> (Uuid, Uuid) {
-        let session = Uuid::now_v7();
-        db::insert_session(
-            db,
-            NewSessionRow {
-                id: session,
-                owner: "dev",
-                title: "test",
-                custom_title: false,
-                pending_prompt: "",
-                agent: "claude-code",
-                kind: SessionKind::Work,
-                review: ReviewPolicy::Off,
-                model: Some("claude-opus"),
-                repo: None,
-                grants: &[],
-            },
-        )
-        .await
-        .unwrap();
-        let (graph, item) = (Uuid::now_v7(), Uuid::now_v7());
-        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
-            .bind(graph)
-            .execute(db)
-            .await
-            .unwrap();
-        sqlx::query(
-            "insert into work_items (id, graph_id, title, rank) values ($1, $2, 'the item', 1)",
-        )
-        .bind(item)
-        .bind(graph)
-        .execute(db)
-        .await
-        .unwrap();
-        sqlx::query(
-            "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'completes')",
-        )
-        .bind(Uuid::now_v7())
-        .bind(item)
-        .bind(session.to_string())
-        .execute(db)
-        .await
-        .unwrap();
-        (session, item)
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -674,16 +597,107 @@ pub(crate) mod tests {
             .expect("the judgement is counted");
         assert_eq!(judged.0["sloppod.prompt.judge"], "1a1a");
     }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util {
+    use std::collections::HashMap;
+
+    use opentelemetry_sdk::logs::InMemoryLogExporter;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
+    use sloppod_protocol::api::{ReviewPolicy, SessionKind};
+
+    use super::*;
+    use crate::db;
+    use crate::db::NewSessionRow;
+
+    /// Each event's name and attributes, as they were exported.
+    pub fn exported(exporter: &InMemoryLogExporter) -> Vec<(String, HashMap<String, String>)> {
+        exporter
+            .get_emitted_logs()
+            .unwrap()
+            .into_iter()
+            .map(|log| {
+                let attributes = log
+                    .record
+                    .attributes_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            AnyValue::String(s) => s.to_string(),
+                            AnyValue::Boolean(b) => b.to_string(),
+                            AnyValue::Int(i) => i.to_string(),
+                            AnyValue::Double(d) => d.to_string(),
+                            other => format!("{other:?}"),
+                        };
+                        (key.to_string(), value)
+                    })
+                    .collect();
+                (
+                    log.record.event_name().unwrap_or_default().to_owned(),
+                    attributes,
+                )
+            })
+            .collect()
+    }
+
+    /// A work session on a model, linked to a work item: its id and the item's.
+    pub async fn session_on_an_item(db: &PgPool) -> (Uuid, Uuid) {
+        let session = Uuid::now_v7();
+        db::insert_session(
+            db,
+            NewSessionRow {
+                id: session,
+                owner: "dev",
+                title: "test",
+                custom_title: false,
+                pending_prompt: "",
+                agent: "claude-code",
+                kind: SessionKind::Work,
+                review: ReviewPolicy::Off,
+                model: Some("claude-opus"),
+                repo: None,
+                grants: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let (graph, item) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
+            .bind(graph)
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into work_items (id, graph_id, title, rank) values ($1, $2, 'the item', 1)",
+        )
+        .bind(item)
+        .bind(graph)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'completes')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(item)
+        .bind(session.to_string())
+        .execute(db)
+        .await
+        .unwrap();
+        (session, item)
+    }
 
     /// What the runtime emits: each event's name and attribute keys, and each metric's, for checking what the chart's
     /// dashboards and alert rules query (#563).
-    pub(crate) struct Emitted {
+    pub struct Emitted {
         pub events: Vec<(String, Vec<String>)>,
         pub metrics: Vec<(String, Vec<String>)>,
     }
 
-    /// Records one of every event, about a session with every attribute, and returns what came out.
-    pub(crate) async fn emitted(db: PgPool) -> Emitted {
+    /// Records one of every event, about a session with every attribute, and the `unattached` events the runtime
+    /// builds itself (autopilot's pacing), and returns what came out.
+    pub async fn emitted(db: PgPool, unattached: impl IntoIterator<Item = Event>) -> Emitted {
         let (session, _) = session_on_an_item(&db).await;
         let logs = InMemoryLogExporter::default();
         let metrics = InMemoryMetricExporter::default();
@@ -729,7 +743,9 @@ pub(crate) mod tests {
         ] {
             events.record(session, event).await;
         }
-        events.emit_unattached(crate::autopilot::pace::tests::a_pass_event());
+        for event in unattached {
+            events.emit_unattached(event);
+        }
         events.emit_unattached(quota_reset("dev", id, "claude", "Work", "five_hour"));
         events.emit_unattached(quota_limited(
             "dev",

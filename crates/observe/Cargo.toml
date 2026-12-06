@@ -1,0 +1,38 @@
+[package]
+name = "sloppod-observe"
+description = "The sloppod runtime's events, traces, texts, config and telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Helpers the runtime's tests use.
+test-util = ["opentelemetry_sdk/testing"]
+
+[dependencies]
+sloppod-contracts.workspace = true
+sloppod-db.workspace = true
+sloppod-protocol.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sloppod-db = { workspace = true, features = ["test-util"] }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
