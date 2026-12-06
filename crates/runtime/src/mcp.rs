@@ -880,6 +880,7 @@ async fn finish_session(
     db::set_finished(&state.db, session, Some(summary))
         .await
         .map_err(|e| e.to_string())?;
+    state.hub.broadcast_session(session).await;
     Ok("Noted: the session settles once it has been quiet for 5 minutes, with every pull request it opened merged or closed and nothing of yours waiting on review or the user. Anything that reaches you before then takes this back.".into())
 }
 

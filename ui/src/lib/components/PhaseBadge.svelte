@@ -9,6 +9,7 @@
     commandLines = [],
     waiting,
     archived = false,
+    finished,
     unknown = false,
     size = 'tiny',
   }: {
@@ -20,6 +21,8 @@
     unknown?: boolean;
     /** It's archived (ADR 25), which its phase, parked, doesn't say. */
     archived?: boolean;
+    /** Its agent declared it done (`finish_session`) and it hasn't settled yet: what it said it did. */
+    finished?: string;
     size?: 'tiny' | 'small';
   } = $props();
 
@@ -28,7 +31,7 @@
       ? { label: 'Unknown', color: 'secondary' as const, description: "The connection is down: what it's doing shows again once it's back" }
       : archived && phase === 'parked'
         ? { label: 'Archived', color: 'secondary' as const, description: 'Archived: its workspace is gone. Resuming it starts it afresh from its branch and transcript' }
-      : phaseShown(phase, commands, commandLines, waiting),
+      : phaseShown(phase, commands, commandLines, waiting, finished),
   );
   const live = $derived(!unknown && (phase === 'working' || phase === 'starting'));
 </script>

@@ -23,7 +23,7 @@ import {
 } from '@mdi/js';
 import type { Color } from '@immich/ui';
 import type { ConfigSelectGroup, ConfigSelectOption, PlanEntry, ToolCallStatus, ToolKind } from './acp/types.ts';
-import type { CredentialKind, Grant, IssueUpdate, Phase, Proposal, ProposalStatus, Waiting, WorkPlanChange } from './api.ts';
+import type { CredentialKind, Grant, IssueUpdate, Phase, Proposal, ProposalStatus, Session, Waiting, WorkPlanChange } from './api.ts';
 import { timeAgo } from './format.ts';
 
 export const phases: Record<Phase, { label: string; color: Color; description: string }> = {
@@ -51,19 +51,29 @@ export function waitingParts(waiting?: Waiting): string[] {
 /**
  * How a session's phase shows. A session that's idle but has a proposal or a question open for the user is waiting on
  * them, not doing nothing (#368). An idle session whose agent still has commands running (a test run, a build) is
- * waiting on them, not doing nothing (#413); hovering lists their command lines when the runtime has them.
+ * waiting on them, not doing nothing (#413); hovering lists their command lines when the runtime has them. One whose
+ * agent declared it done (`finish_session`; `finished` is its summary) but that hasn't settled yet is finished, not
+ * idle or parked like any other, and hovering says what it still waits for.
  */
 export function phaseShown(
   phase: Phase,
   commands: number | null | undefined,
   commandLines: string[] | undefined,
   waiting?: Waiting,
+  finished?: string,
 ): { label: string; color: Color; description: string } {
   const info = phases[phase] ?? { label: phase, color: 'secondary' as Color, description: '' };
+  const done = (then: string) => ({ label: 'Finished', color: 'success' as Color, description: `Finished: ${finished}\n${then}` });
+  // Parked before it settled, it isn't always settled later (only under autopilot), so this promises nothing.
+  if (phase === 'parked' && finished !== undefined) return done('Parked before it settled into Done');
   if (phase !== 'idle') return info;
   const open = waitingParts(waiting);
   if (open.length > 0) {
     return { label: 'Waiting on you', color: 'warning', description: `Waiting for you: ${open.join(', ')}` };
+  }
+  if (finished !== undefined) {
+    const running = commands ? `, and its commands have ended (${plural(commands, 'is', 'are')} still running)` : '';
+    return done(`It moves to Done once every pull request it opened has merged or closed and it has been quiet for 5 minutes${running}`);
   }
   if (!commands) return info;
   const lines = commandLines?.length ? `:\n${commandLines.join('\n')}` : '';
@@ -503,3 +513,7 @@ export function planChangeText(change: WorkPlanChange, titles: Map<string, strin
   else where = parent ? `to the end of ${parent}` : 'to the end';
   return `Move ${quoted} ${where}`;
 }
+
+/** What a session's agent said it did when it declared itself done (`finish_session`), while it hasn't settled yet. */
+export const finishing = (session: Pick<Session, 'finished' | 'settled_at'>): string | undefined =>
+  session.settled_at ? undefined : session.finished?.summary;
