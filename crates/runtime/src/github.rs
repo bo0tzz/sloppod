@@ -270,12 +270,8 @@ pub struct GitHubApp {
     public_scope: Mutex<Option<(u64, String, Instant)>>,
 }
 
-/// Who commits made with an app's access are by: its bot user.
-#[derive(Clone, Debug)]
-pub struct GitIdentity {
-    pub name: String,
-    pub email: String,
-}
+/// Who commits made with an app's access are by: its bot user; with a user's token, the user.
+pub use sloppod_protocol::link::GitIdentity;
 
 #[derive(Deserialize)]
 struct AccessToken {
@@ -387,12 +383,32 @@ impl GitHubApp {
     }
 
     /// The app's bot user as a git identity, so commits are attributed to it on GitHub; the user, for a user's token.
+    /// Either way the email is the account's noreply address, which GitHub attributes by its id.
     pub async fn identity(&self) -> anyhow::Result<GitIdentity> {
-        if let Some(login) = self.user_login() {
-            return Ok(GitIdentity {
-                name: login.to_owned(),
-                email: format!("{login}@users.noreply.github.com"),
-            });
+        if let Some(token) = self.user_token() {
+            return self
+                .identity
+                .get_or_try_init(|| async {
+                    self.audit("GET", "/user");
+                    let user: Value = self
+                        .http
+                        .get(self.url("/user"))
+                        .bearer_auth(token)
+                        .header("accept", "application/vnd.github+json")
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    let login = user["login"].as_str().context("user without login")?;
+                    let id = user["id"].as_u64().context("user without id")?;
+                    Ok(GitIdentity {
+                        email: format!("{id}+{login}@users.noreply.github.com"),
+                        name: login.to_owned(),
+                    })
+                })
+                .await
+                .cloned();
         }
         self.identity
             .get_or_try_init(|| async {
@@ -422,6 +438,11 @@ impl GitHubApp {
             })
             .await
             .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api(&self) -> &str {
+        &self.api
     }
 
     fn url(&self, path: &str) -> String {
@@ -2091,7 +2112,7 @@ pub(crate) mod tests {
         State(fake): State<Arc<Fake>>,
         axum::extract::Query(page): axum::extract::Query<HashMap<String, usize>>,
     ) -> Json<Value> {
-        if page["page"] > 1 {
+        if page.get("page").copied().unwrap_or(1) > 1 {
             return Json(json!([]));
         }
         Json(json!([{"id": fake.installation.load(Ordering::SeqCst)}]))
@@ -2245,6 +2266,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// The App, and its bot user.
+    async fn app() -> Json<Value> {
+        Json(json!({"slug": "sloppod-test"}))
+    }
+
+    async fn bot(Path(login): Path<String>) -> Json<Value> {
+        Json(json!({"login": login, "id": 3}))
+    }
+
+    /// The user a token is for.
+    async fn user() -> Json<Value> {
+        Json(json!({"login": "ada", "id": 7}))
+    }
+
     async fn repository() -> Json<Value> {
         Json(json!({"allow_squash_merge": true}))
     }
@@ -2357,6 +2392,9 @@ pub(crate) mod tests {
             .route("/repos/{owner}/{name}/commits/{reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
             .route("/graphql", post(graphql))
+            .route("/user", get(user))
+            .route("/app", get(app))
+            .route("/users/{login}", get(bot))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
@@ -2859,8 +2897,17 @@ pub(crate) mod tests {
             "github_pat_x"
         );
         assert_eq!(user.push_token("o/r").await.unwrap(), "github_pat_x");
-        assert_eq!(user.identity().await.unwrap().name, "ada");
         assert!(user.jwt().is_err(), "it never acts as the App");
+    }
+
+    #[tokio::test]
+    async fn commits_with_a_users_token_are_by_their_noreply_address() {
+        let (_, app) = fake_github().await;
+        let user =
+            GitHubApp::for_user_with_api(app.api(), "github_pat_x".into(), "ada".into()).unwrap();
+        let identity = user.identity().await.unwrap();
+        assert_eq!(identity.name, "ada");
+        assert_eq!(identity.email, "7+ada@users.noreply.github.com");
     }
 
     #[test]

@@ -47,9 +47,26 @@ pub async fn message(
 /// The state of each repository directly under `workdir`, and of each of its worktrees, wherever they are. Clones
 /// further down (scratch clones in `tmp`, say) aren't the session's work.
 pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
-    let Ok(entries) = std::fs::read_dir(workdir) else {
+    let Some((trees, mut complete)) = trees(env, workdir).await else {
         return Report::default();
     };
+    let mut checkouts = Vec::new();
+    for tree in trees {
+        match state(env, workdir, &tree).await {
+            Some(checkout) => checkouts.push(checkout),
+            None => complete = false,
+        }
+    }
+    Report {
+        checkouts,
+        complete,
+    }
+}
+
+/// The session's checkouts: each repository directly under `workdir` and each of its worktrees, wherever they are,
+/// with whether all of them could be listed. `None` when `workdir` can't be read.
+pub async fn trees(env: &[(String, String)], workdir: &Path) -> Option<(BTreeSet<PathBuf>, bool)> {
+    let entries = std::fs::read_dir(workdir).ok()?;
     let mut repos: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -65,17 +82,7 @@ pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
             None => complete = false,
         }
     }
-    let mut checkouts = Vec::new();
-    for tree in trees {
-        match state(env, workdir, &tree).await {
-            Some(checkout) => checkouts.push(checkout),
-            None => complete = false,
-        }
-    }
-    Report {
-        checkouts,
-        complete,
-    }
+    Some((trees, complete))
 }
 
 /// The repository's worktrees, its main one included; `None` when git can't list them.
@@ -123,7 +130,7 @@ async fn state(env: &[(String, String)], workdir: &Path, tree: &Path) -> Option<
 }
 
 /// What `git -C dir args` prints, if it succeeds in time.
-async fn git(env: &[(String, String)], dir: &Path, args: &[&str]) -> Option<String> {
+pub async fn git(env: &[(String, String)], dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
