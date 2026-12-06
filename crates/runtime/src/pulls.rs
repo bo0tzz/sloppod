@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
@@ -336,6 +337,17 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
         };
         if let Err(e) = crate::board::pull_seen(&state.db, &state.hub, &*app, &seen).await {
             tracing::warn!(repo = %pull.repo, number = pull.number, error = ?e, "posting a pull request on the board");
+        }
+        // A merge isn't saved, which would end the watch, until the sessions sharing its files are told; the next poll
+        // tries again.
+        if now.state == "MERGED"
+            && before
+                .as_ref()
+                .is_none_or(|before| before.state != "MERGED")
+        {
+            crate::board::merged(&state.db, &state.hub, &*app, &seen)
+                .await
+                .context("telling the sessions sharing a merged pull request's files")?;
         }
     }
     let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);

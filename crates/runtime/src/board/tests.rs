@@ -13,6 +13,8 @@ struct Fake {
     compared: Mutex<Vec<(String, String)>>,
     /// How many comparisons fail before they work.
     failing: Mutex<u32>,
+    /// How many reads of the default branch fail before they work.
+    default_failing: Mutex<u32>,
     /// Branches GitHub says are gone.
     gone: Mutex<BTreeSet<String>>,
 }
@@ -29,6 +31,11 @@ impl Fake {
 #[async_trait]
 impl Source for Fake {
     async fn default_branch(&self, _: &str) -> anyhow::Result<String> {
+        let mut failing = self.default_failing.lock().unwrap();
+        if *failing > 0 {
+            *failing -= 1;
+            anyhow::bail!("GitHub is down");
+        }
         Ok("main".into())
     }
 
@@ -1068,4 +1075,104 @@ async fn a_change_delivered_meanwhile_is_not_taken_back(db: PgPool) {
     assert!(told[1].contains("changed its plan"), "{}", told[1]);
     assert!(!told.iter().any(|t| t.contains("no longer touches")));
     assert_eq!(db::plan_told(&db, id).await.unwrap(), [api.id]);
+}
+
+/// The merge notices waiting for the session's agent, as text.
+async fn told_merged(db: &PgPool, id: Uuid) -> Vec<String> {
+    db::queues(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(session, _)| *session == id)
+        .flat_map(|(_, queue)| queue)
+        .map(|message| message.to_string())
+        .filter(|text| text.contains("merged into"))
+        .collect()
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let merging = session(&db, "merging", &[]).await;
+    let sharing = session(&db, "sharing", &[]).await;
+    let apart = session(&db, "apart", &[]).await;
+    let child = session(&db, "child", &[]).await;
+    db::set_parent(&db, child.id, merging.id).await.unwrap();
+    fake.changes("sloppod/merging", &["a", "b"]);
+    fake.changes("sloppod/sharing", &["b", "c"]);
+    fake.changes("sloppod/apart", &["c"]);
+    fake.changes("sloppod/merging-child", &["a"]);
+    for (s, branch) in [
+        (&merging, "sloppod/merging"),
+        (&sharing, "sloppod/sharing"),
+        (&apart, "sloppod/apart"),
+        (&child, "sloppod/merging-child"),
+    ] {
+        branch_changed(&db, &hub, &fake, s, "o/r", branch, None)
+            .await
+            .unwrap();
+    }
+    let merged_pull = db::PullSeen {
+        owner: "dev",
+        repo: "o/r",
+        session: merging.id,
+        number: 9,
+        branch: "sloppod/merging",
+        base: "main",
+        state: "MERGED",
+    };
+    // GitHub can't say what the default branch is: nobody is told, and the watcher tries again.
+    *fake.default_failing.lock().unwrap() = 1;
+    pull_seen(&db, &hub, &fake, &merged_pull).await.unwrap();
+    assert!(merged(&db, &hub, &fake, &merged_pull).await.is_err());
+    assert!(told_merged(&db, sharing.id).await.is_empty());
+
+    // The merge ended the branch's post, but its files are still there to tell of.
+    merged(&db, &hub, &fake, &merged_pull).await.unwrap();
+    let notices = told_merged(&db, sharing.id).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("o/r#9"), "{}", notices[0]);
+    assert!(notices[0].contains("`sloppod/sharing`"), "{}", notices[0]);
+    assert!(notices[0].contains("`b`"), "{}", notices[0]);
+    assert!(!notices[0].contains("`a`"), "{}", notices[0]);
+    assert!(
+        told_merged(&db, apart.id).await.is_empty(),
+        "no shared file"
+    );
+    assert!(told_merged(&db, child.id).await.is_empty(), "one tree");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_merge_into_another_branch_is_not_told(db: PgPool) {
+    let (hub, fake) = (hub(&db), Fake::default());
+    let merging = session(&db, "merging", &[]).await;
+    let sharing = session(&db, "sharing", &[]).await;
+    fake.changes("sloppod/merging", &["a"]);
+    fake.changes("sloppod/sharing", &["a"]);
+    branch_changed(&db, &hub, &fake, &sharing, "o/r", "sloppod/sharing", None)
+        .await
+        .unwrap();
+    branch_changed(
+        &db,
+        &hub,
+        &fake,
+        &merging,
+        "o/r",
+        "sloppod/merging",
+        Some("sloppod/base"),
+    )
+    .await
+    .unwrap();
+    let pull = db::PullSeen {
+        owner: "dev",
+        repo: "o/r",
+        session: merging.id,
+        number: 4,
+        branch: "sloppod/merging",
+        base: "sloppod/base",
+        state: "MERGED",
+    };
+    pull_seen(&db, &hub, &fake, &pull).await.unwrap();
+    merged(&db, &hub, &fake, &pull).await.unwrap();
+    assert!(told_merged(&db, sharing.id).await.is_empty());
 }

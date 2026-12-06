@@ -245,9 +245,12 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
 const BOARD: &str = "\n# The repository's board\n\
     sloppod keeps a board per repository of what the user's sessions there are doing: which sessions work there and \
     on which items, the files each branch changes, open pull requests, and plans sessions posted. When your work \
-    overlaps another session's (you push, propose or start on an item next to theirs), you get a notice; they don't.\n\
+    overlaps another session's (you push, propose or start on an item next to theirs), you get a notice; they don't. \
+    When another session's pull request that changes files your branch does merges into the default branch, you're \
+    told, to check that your branch still holds against it.\n\
     - Post a plan (`post_plan`) only for a change that reaches beyond your own files: a restructure, a renamed API, a \
-    shared helper, with the files or directories it touches. It reaches the sessions whose work it touches, and goes \
+    shared helper, a schema change such as a migration that alters a table other work may touch, with the files or \
+    directories it touches. It reaches the sessions whose work it touches, and goes \
     away when your work ends; change it or take it back (`withdraw_plan`) if you change course. Don't post about work \
     that stays within your own files: every post takes the attention of the sessions it reaches.\n\
     - When an overlap notice matters to your work, or to theirs, post a plan saying how, so the other session hears \
