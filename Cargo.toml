@@ -33,6 +33,7 @@ chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
 diffy = "0.5.2"
 envoy-types = "0.7.7"
+flate2 = "1.1.11"
 futures = "0.3.34"
 graphql-parser = "0.4.1"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
@@ -49,6 +50,8 @@ tonic = "0.14.6"
 tonic-prost = "0.14.6"
 prost = "0.14.4"
 rustls = "0.23.46"
+serde_norway = "0.9.42"
+tar = { version = "0.4.46", default-features = false }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }

@@ -434,11 +434,19 @@ async fn launch_for(
     context: &AgentContext,
     fetch_transcript: bool,
 ) -> anyhow::Result<(Launch, sloppod_contracts::AgentLaunch)> {
-    let agent = state
+    let adapter = state
         .agents
         .get(&session.agent)
-        .with_context(|| format!("no agent called {}", session.agent))?
-        .launch(context);
+        .with_context(|| format!("no agent called {}", session.agent))?;
+    let agent = adapter.launch(context);
+    let skills = crate::skills::for_launch(
+        &state.db,
+        adapter.as_ref(),
+        &session.owner,
+        session.kind,
+        session.id,
+    )
+    .await;
     let (transcript, transcript_files) = if fetch_transcript {
         let files = db::transcript_lens(&state.db, session.id)
             .await?
@@ -534,6 +542,7 @@ async fn launch_for(
         cwd: work_dir(session).to_owned(),
         runtime_build: state.config.build.clone(),
         wait_for: wait_for(context),
+        skills,
     };
     Ok((launch, agent))
 }

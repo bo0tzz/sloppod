@@ -9,6 +9,7 @@
   import SessionDefaults from '#lib/components/SessionDefaults.svelte';
   import TimezoneSetting from '#lib/components/TimezoneSetting.svelte';
   import InstructionsSetting from '#lib/components/InstructionsSetting.svelte';
+  import SkillsSection from '#lib/components/SkillsSection.svelte';
   import StandingApprovals from '#lib/components/StandingApprovals.svelte';
   import AutopilotSuggestionSetting from '#lib/components/AutopilotSuggestionSetting.svelte';
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
@@ -73,6 +74,7 @@
         <SessionDefaults />
         <TimezoneSetting />
         <InstructionsSetting />
+        <SkillsSection />
         <StandingApprovals />
         <AutopilotSuggestionSetting />
       </section>

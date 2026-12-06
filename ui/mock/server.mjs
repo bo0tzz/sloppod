@@ -15,6 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
+import { handleSkills } from './skills.mjs';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
 import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
@@ -2238,6 +2239,7 @@ async function handleApi(req, res, url) {
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
   if (parts[0] === 'tags') return handleTags(req, res, parts, { json, readBody, sessions });
+  if (parts[0] === 'skills') return handleSkills(req, res, parts, { json, readBody });
   if (parts[0] === 'boards') return handleBoards(req, res, parts, { json, sessions });
 
   if (parts[0] === 'storage' && parts.length === 1 && method === 'GET') {

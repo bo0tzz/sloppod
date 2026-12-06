@@ -942,6 +942,9 @@ async fn prepare(
         &launch.files,
         launch.workspace_copied,
     )?;
+    if let Some(skills) = &launch.skills {
+        write_skills(skills)?;
+    }
 
     std::fs::create_dir_all(&launch.transcript_dir)?;
     // Sessions without a repository work in an empty directory of their own.
@@ -1353,6 +1356,70 @@ fn write_launch_files(
         }
     }
     Ok(())
+}
+
+/// The file in a skills directory naming the skills the supervisor wrote there, one per line, so it takes away
+/// those the owner no longer has and leaves the rest (the agent's own) alone.
+const SKILLS_WRITTEN: &str = ".sloppod-skills";
+
+/// Writes the owner's skills where the agent loads them (#403), each into a directory of its own that's emptied
+/// first, and removes the ones it wrote before that aren't among them now.
+fn write_skills(skills: &sloppod_protocol::link::Skills) -> anyhow::Result<()> {
+    use sloppod_protocol::link::{is_skill_file_path, is_skill_name};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Path::new(&skills.dir);
+    std::fs::create_dir_all(dir)?;
+    let record = dir.join(SKILLS_WRITTEN);
+    let before = std::fs::read_to_string(&record).unwrap_or_default();
+    let now: Vec<&str> = skills
+        .skills
+        .iter()
+        .map(|s| s.name.as_str())
+        .filter(|name| is_skill_name(name))
+        .collect();
+    for gone in before
+        .lines()
+        .filter(|name| is_skill_name(name) && !now.contains(name))
+    {
+        remove_dir_if_there(&dir.join(gone))?;
+    }
+    for skill in &skills.skills {
+        if !is_skill_name(&skill.name) {
+            tracing::warn!(skill = %skill.name, "not writing a skill with that name");
+            continue;
+        }
+        let skill_dir = dir.join(&skill.name);
+        remove_dir_if_there(&skill_dir)?;
+        let written = skill.files.iter().try_for_each(|file| {
+            if !is_skill_file_path(&file.path) {
+                tracing::warn!(skill = %skill.name, file = %file.path, "not writing a skill file with that path");
+                return Ok(());
+            }
+            let path = skill_dir.join(&file.path);
+            let content = base64::engine::general_purpose::STANDARD.decode(&file.content_b64)?;
+            write_file(&path, &content)?;
+            let mode = if file.executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            anyhow::Ok(())
+        });
+        // One skill that can't be written leaves the agent without it, not without a start.
+        if let Err(e) = written {
+            tracing::warn!(skill = %skill.name, error = %e, "leaving out a skill that couldn't be written");
+            remove_dir_if_there(&skill_dir)?;
+        }
+    }
+    let mut written = now.join("\n");
+    written.push('\n');
+    write_file(&record, written.as_bytes())
+}
+
+fn remove_dir_if_there(dir: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", dir.display())),
+    }
 }
 
 /// Where the agents sloppod runs keep their state and transcripts, under the workdir.
@@ -2059,5 +2126,93 @@ mod copied_workspace_tests {
         assert!(config.join("settings.json").exists());
         assert!(!config.join("projects/parent").exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod skills_tests {
+    use super::*;
+    use sloppod_protocol::link::{Skill, SkillFile, Skills};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn file(path: &str, content: &str, executable: bool) -> SkillFile {
+        SkillFile {
+            path: path.into(),
+            content_b64: base64::engine::general_purpose::STANDARD.encode(content),
+            executable,
+        }
+    }
+
+    fn skill(name: &str, files: Vec<SkillFile>) -> Skill {
+        Skill {
+            name: name.into(),
+            files,
+        }
+    }
+
+    #[test]
+    fn skills_replace_the_ones_written_before_and_leave_the_agents_own() {
+        let dir = std::env::temp_dir().join(format!("skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("own")).unwrap();
+        std::fs::write(dir.join("own/SKILL.md"), "the agent's own").unwrap();
+        let skills = |list| Skills {
+            dir: dir.display().to_string(),
+            skills: list,
+        };
+
+        write_skills(&skills(vec![
+            skill(
+                "writing",
+                vec![
+                    file("SKILL.md", "v1", false),
+                    file("scripts/check.py", "print()", true),
+                    file("old.md", "dropped in v2", false),
+                ],
+            ),
+            skill("gone-next", vec![file("SKILL.md", "x", false)]),
+        ]))
+        .unwrap();
+        let script = dir.join("writing/scripts/check.py");
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(dir.join("gone-next/SKILL.md").exists());
+
+        write_skills(&skills(vec![
+            skill("writing", vec![file("SKILL.md", "v2", false)]),
+            skill("bad--name", vec![file("SKILL.md", "x", false)]),
+            skill("escape", vec![file("../outside", "x", false)]),
+            skill(
+                "clash",
+                vec![
+                    file("scripts", "a file", false),
+                    file("scripts/x", "", false),
+                ],
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("writing/SKILL.md")).unwrap(),
+            "v2"
+        );
+        assert!(!dir.join("writing/old.md").exists(), "emptied first");
+        assert!(!dir.join("gone-next").exists(), "no longer the owner's");
+        assert!(!dir.join("bad--name").exists());
+        assert!(!dir.join("outside").exists());
+        assert!(
+            !dir.join("clash").exists(),
+            "left out, without failing the rest"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("own/SKILL.md")).unwrap(),
+            "the agent's own"
+        );
+
+        write_skills(&skills(Vec::new())).unwrap();
+        assert!(!dir.join("writing").exists());
+        assert!(dir.join("own").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

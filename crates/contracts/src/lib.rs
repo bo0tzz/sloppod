@@ -861,6 +861,34 @@ pub trait AgentAdapter: Send + Sync {
         false
     }
     fn launch(&self, context: &AgentContext) -> AgentLaunch;
+    /// Where it loads skills in the Agent Skills format from (#403): a directory it reads each `<name>/SKILL.md` of.
+    /// The supervisor writes the owner's skills there at every start. `None` for an agent that doesn't load skills:
+    /// its sessions go without them, and Settings says so by each skill.
+    fn skills_dir(&self, _workdir: &str) -> Option<String> {
+        None
+    }
+    /// Why it can't take `skill`, when there's something about it the agent can't load: its sessions go without it,
+    /// and Settings says why by the skill.
+    fn refuses_skill(&self, _skill: &Skill) -> Option<String> {
+        None
+    }
+}
+
+/// A skill in the open Agent Skills format (#403): the files of a directory named after it, `SKILL.md` among them,
+/// whose frontmatter gives its name and description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub files: Vec<SkillFile>,
+}
+
+/// A file of a skill, by its path in the skill's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFile {
+    pub path: String,
+    pub content: Vec<u8>,
+    pub executable: bool,
 }
 
 /// A tool the agent gets for creating proposals of one kind.

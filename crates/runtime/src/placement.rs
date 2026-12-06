@@ -12,6 +12,11 @@ use sloppod_contracts::{
 pub const WORKDIR: &str = "/workspace";
 pub const TOKEN_DIR: &str = "/var/run/secrets/sloppod";
 
+/// The home directory in a session pod with its workspace at `workdir`: `HOME` for everything it runs.
+pub fn home_dir(workdir: &str) -> String {
+    format!("{workdir}/home")
+}
+
 pub fn sandbox_name(session_id: &str) -> String {
     format!("sloppod-{session_id}")
 }

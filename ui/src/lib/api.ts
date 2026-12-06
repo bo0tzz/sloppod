@@ -85,6 +85,53 @@ export type Tag = {
   created_at: string;
 };
 
+
+/** Where one of the user's skills comes from in a GitHub repository: a directory (`""` its root) at a commit. */
+export type SkillSource = { repo: string; path: string; commit: string };
+
+export type SkillFileInfo = { path: string; size: number; executable: boolean };
+
+/** One of the user's skills (#403), in the Agent Skills format, which every one of their work sessions gets. */
+export type Skill = {
+  id: string;
+  name: string;
+  description: string;
+  /** Absent for one written in Settings. */
+  git?: SkillSource;
+  files: SkillFileInfo[];
+  /** The agents whose sessions go without it, and why. */
+  refused: { agent: string; reason: string }[];
+  created_at: string;
+  updated_at: string;
+};
+
+/** A skill's file as the API takes and gives it: text in `content`, anything else base64 in `content_b64`. */
+export type SkillFile = { path: string; content?: string; content_b64?: string; executable?: boolean };
+
+export type SkillWithContents = Skill & { contents: SkillFile[] };
+
+/** How a file differs from the skill an update would replace. */
+export type SkillChange = {
+  path: string;
+  status: 'added' | 'removed' | 'changed';
+  /** A text file's change, as a unified diff. */
+  patch?: string;
+  /** A file that isn't text: its size before and after. */
+  sizes?: [number | null, number | null];
+  /** Whether it's executable now, when that changes. */
+  executable?: boolean;
+};
+
+/** A skill as fetched from a repository, before it's stored. */
+export type FetchedSkill = {
+  git: SkillSource;
+  name: string;
+  description: string;
+  files: SkillFileInfo[];
+  skill_md: string;
+  /** Against the skill it would replace, when one was named. */
+  changes?: SkillChange[];
+};
 /** What a session has open for the user to answer. */
 export type Waiting = {
   /** Proposals awaiting a decision. */
@@ -786,6 +833,16 @@ export const api = {
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`, change),
   revokeGrant: (id: string, grant: string) =>
     call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/grants/${encodeURIComponent(grant)}`),
+  listSkills: () => call<Skill[]>('GET', '/skills'),
+  getSkill: (id: string) => call<SkillWithContents>('GET', `/skills/${encodeURIComponent(id)}`),
+  /** Written in Settings (`files`), or from a repository at a commit fetched before (`git`). */
+  createSkill: (body: { files: SkillFile[] } | { git: SkillSource }) => call<Skill>('POST', '/skills', body),
+  replaceSkill: (id: string, body: { files: SkillFile[] } | { git: SkillSource }) =>
+    call<Skill>('PUT', `/skills/${encodeURIComponent(id)}`, body),
+  deleteSkill: (id: string) => call<void>('DELETE', `/skills/${encodeURIComponent(id)}`),
+  /** Fetches a skill from a repository's directory at `ref` (its default branch when empty), diffed against `skill`. */
+  fetchSkill: (body: { repo: string; path?: string; ref?: string; skill?: string }) =>
+    call<FetchedSkill>('POST', '/skills/fetch', body),
   listTags: () => call<Tag[]>('GET', '/tags'),
   createTag: (body: { name: string; rules?: string[] }) => call<Tag>('POST', '/tags', body),
   editTag: (id: string, body: { name?: string; rules?: string[] }) =>

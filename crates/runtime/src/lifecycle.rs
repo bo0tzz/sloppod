@@ -412,7 +412,7 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             env: vec![
                 ("SLOPPOD_URL".into(), state.config.runtime_url()),
                 ("SLOPPOD_TOKEN_FILE".into(), format!("{TOKEN_DIR}/token")),
-                ("HOME".into(), format!("{WORKDIR}/home")),
+                ("HOME".into(), crate::placement::home_dir(WORKDIR)),
                 // On the volume, so scratch work outlives a restart of the pod.
                 ("TMPDIR".into(), format!("{WORKDIR}/tmp")),
             ],

@@ -696,6 +696,55 @@ type Tag = {
 };
 ```
 
+### Skills
+
+Skills the user defines, which every one of their work sessions gets ([#403](https://github.com/bo0tzz/sloppod/issues/403), ADR 23's 2026-12-06 note), sub-sessions included; review and utility sessions get none. A skill is in the open [Agent Skills](https://agentskills.io) format: a directory named after it with a `SKILL.md`, whose YAML frontmatter has its `name` and `description`, and any files it refers to (scripts, references, assets). It's validated by the spec's rules: the frontmatter has only `name`, `description`, `license`, `allowed-tools`, `metadata` (a mapping) and `compatibility` (1 to 500 characters); `name` is 1 to 64 lowercase letters, digits and hyphens, not starting or ending with one and with no two in a row, unique among the user's skills, and for one from a repository the same as its directory's name (the repository's, for its root); `description` is 1 to 1024 characters. Every path stays in the skill's directory. A skill is at most 500 files and 4 MiB, a user has at most 50, and all of a user's together are at most 8 MiB, since every session start carries them. `400` with `{error}` for one that breaks a rule, `409` for a name taken.
+
+A skill comes from one of two places:
+- **Written in Settings** (`files`): its files as text (`content`), or base64 (`content_b64`) for one that isn't, each with `executable`.
+- **A directory of a GitHub repository at a commit** (`git`): the runtime fetches the repository's tarball at that commit, with the GitHub App's installation token when it's on the repository and a public-data token otherwise, and keeps the directory's regular files (symbolic links are left out) with whether each is executable. `POST /api/v1/skills/fetch` fetches one at a branch, tag or commit (`ref`; the default branch when empty) without storing it, and answers with the commit it named, which is what `POST` and `PUT` then take: a skill from a repository is pinned to a commit, and moving it to another is the owner's own change. Given `skill`, the fetch also answers with `changes` against that skill, which Settings shows as a diff before the owner takes the update, since a skill's scripts run in their pods.
+
+```
+GET    /api/v1/skills             -> Skill[]                by name
+GET    /api/v1/skills/{id}        -> Skill & {contents: SkillFile[]}
+POST   /api/v1/skills             -> Skill (201)            body: {files: SkillFile[]} | {git: {repo, path?, commit}}; commit is a full SHA
+PUT    /api/v1/skills/{id}        -> Skill                  body as for POST; replaces it whole, its files and source
+DELETE /api/v1/skills/{id}        -> 204
+POST   /api/v1/skills/fetch       -> FetchedSkill           body: {repo, path?, ref?, skill?}; 400 for a repository, reference or directory the runtime can't read, or no skill there
+```
+
+```ts
+type Skill = {
+  id: string;
+  name: string;
+  description: string;
+  git?: {repo: string; path: string; commit: string}; // absent for one written in Settings; path "" is the root
+  files: {path: string; size: number; executable: boolean}[];
+  refused: {agent: string; reason: string}[];          // the agents whose sessions go without it, and why
+  created_at: string;
+  updated_at: string;
+};
+
+type SkillFile = {path: string; content?: string; content_b64?: string; executable?: boolean};
+
+type FetchedSkill = {
+  git: {repo: string; path: string; commit: string};
+  name: string;
+  description: string;
+  files: {path: string; size: number; executable: boolean}[];
+  skill_md: string;
+  changes?: {                                  // with `skill`: how each file differs from it
+    path: string;
+    status: "added" | "removed" | "changed";
+    patch?: string;                            // a text file's change, as a unified diff
+    sizes?: [number | null, number | null];    // a file that isn't text: its size before and after
+    executable?: boolean;                      // whether it's executable now, when that changes
+  }[];
+};
+```
+
+**Delivery.** The runtime holds the skills, and the supervisor writes them into the pod at every start of the agent (the pod never fetches them), in the launch's `skills` (`crates/protocol`): each into a directory named after it, emptied first, where the session's agent loads skills natively: Claude Code's `$CLAUDE_CONFIG_DIR/skills`, Codex's `~/.agents/skills`. It notes the names it wrote in `.sloppod-skills` there and removes those that are gone at the next start, leaving any skill the agent made itself. A change reaches a running session at its agent's next start. An agent adapter that doesn't load skills, or can't take a particular one (`refuses_skill`), leaves it out of its sessions, and `refused` says so by the skill, as Settings does.
+
 ### Boards
 
 What your sessions are doing on each repository ([ADR 33](adr/0033-coordination-board.md)), as the runtime writes it from what it already tracks: one board per owner and repository. A board has posts of four kinds, stored as rows (`board_posts`, migrations 0070 and 0071) and served grouped by session:
