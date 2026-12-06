@@ -189,12 +189,13 @@ class MockSession {
   }
 
   setPhase(phase) {
+    // The agent's declaration that it's done stands until something reaches it, which starts a turn, or it's woken.
+    if (phase === 'working' || (this.data.phase === 'parked' && phase !== 'parked')) delete this.data.finished;
     this.data.phase = phase;
     // As in the runtime: settling (#509) holds only while it's parked.
     // And being archived (ADR 25): waking resumes it.
     if (phase !== 'parked') {
       delete this.data.settled_at;
-      delete this.data.finished;
       delete this.data.archived_at;
     }
     this.broadcast();
@@ -3564,6 +3565,14 @@ const server = http.createServer(async (req, res) => {
       const summary = url.searchParams.get('summary');
       if (summary) session.data.finished = { at: now(), summary };
       session.setPhase('parked');
+      return json(res, 200, session.data);
+    }
+    // The agent declares the session done (`finish_session`) with a `summary`; it settles later, if at all.
+    if (url.pathname === '/_mock/finish' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      session.data.finished = { at: now(), summary: url.searchParams.get('summary') ?? 'Done' };
+      session.broadcast();
       return json(res, 200, session.data);
     }
     // What the session's supervisor last said of its checkouts (ADR 25): `unpushed` checkouts with work not pushed.

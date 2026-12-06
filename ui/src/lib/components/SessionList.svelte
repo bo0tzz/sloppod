@@ -15,7 +15,7 @@
   import type { Doing, Session } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, plainLine, timeAgo, tokens } from '#lib/format.ts';
   import { openMenu } from '#lib/menu.ts';
-  import { waitingParts } from '#lib/presentation.ts';
+  import { finishing, waitingParts } from '#lib/presentation.ts';
   import { sessionActions } from '#lib/session-actions.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
@@ -67,7 +67,9 @@
     [
       { key: 'waiting', title: 'Waiting on you', sessions: running.filter((s) => rank(s) === 0) },
       { key: 'working', title: 'Working', sessions: running.filter((s) => rank(s) === 1) },
-      { key: 'rest', title: 'Other', sessions: running.filter((s) => rank(s) === 2) },
+      { key: 'rest', title: 'Other', sessions: running.filter((s) => rank(s) === 2 && !finishing(s)) },
+      // Declared done by their agents, they're on their way to Done once quiet with their pull requests landed.
+      { key: 'finished', title: 'Finished', sessions: running.filter((s) => rank(s) === 2 && finishing(s)) },
     ].filter((group) => group.sessions.length > 0),
   );
   // Only told apart by a heading when there's more than one group; a long working group can be folded away.
@@ -158,7 +160,7 @@
             <Icon icon={mdiTimerSandComplete} size="1.1em" aria-label="Waiting for the usage limit" />
           </span>
         {/if}
-        <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={session.waiting} archived={Boolean(session.archived_at)} {unknown} />
+        <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={session.waiting} archived={Boolean(session.archived_at)} finished={finishing(session)} {unknown} />
       </div>
       <div class="text-muted flex min-w-0 items-center gap-1.5 text-xs">
         {#if session.repo}
@@ -216,7 +218,7 @@
           </div>
         {/if}
       {/if}
-      {#if session.settled_at && session.finished?.summary}
+      {#if session.finished?.summary && (session.settled_at || !compact)}
         <p class="text-muted line-clamp-2 text-xs" title={session.finished.summary} data-testid="session-finish-summary">{session.finished.summary}</p>
       {/if}
       {#if shownTags(session).length > 0}

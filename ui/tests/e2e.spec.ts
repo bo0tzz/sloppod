@@ -4404,6 +4404,29 @@ test('a session that declared itself done shows its summary under Done', async (
   await expect(page.getByTestId('session-finish-summary')).toHaveCount(0);
 });
 
+test('a session that declared itself done but has not settled is marked finished until something reaches it', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Look into finishing in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, id);
+  await page.request.post(`/_mock/finish?session=${id}&summary=${encodeURIComponent('Answered how finishing works')}`);
+  await expect(phase(page)).toHaveText('Finished');
+  await expect(phase(page)).toHaveAttribute('title', /Answered how finishing works/);
+  const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(row.getByTestId('phase')).toHaveText('Finished');
+  await expect(page.getByTestId('done-sessions')).toHaveCount(0);
+
+  await page.goto('/');
+  await expect(row.getByTestId('session-finish-summary')).toHaveText('Answered how finishing works');
+
+  await row.click();
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('One more thing to look at');
+  await box.press('Enter');
+  await expect(phase(page)).not.toHaveText('Finished');
+  await expect(row.getByTestId('phase')).not.toHaveText('Finished');
+});
+
 test('a settled session whose snoozed highlight comes back is listed as waiting on the user, not under Done', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Highlight: Check the CI run in sloppod');

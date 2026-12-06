@@ -26,7 +26,7 @@
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
   import { api, type Proposal } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, timeAgo, tokens } from '#lib/format.ts';
-  import { toolTitle } from '#lib/presentation.ts';
+  import { finishing, toolTitle } from '#lib/presentation.ts';
   import { boardHref } from '#lib/repos.ts';
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
@@ -824,7 +824,7 @@
     >
       {#snippet actions()}
         {#if session}
-          <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={waitingOnYou} archived={Boolean(session.archived_at)} unknown={showReconnecting} />
+          <PhaseBadge phase={session.phase} commands={session.commands} commandLines={session.command_lines} waiting={waitingOnYou} archived={Boolean(session.archived_at)} finished={finishing(session)} unknown={showReconnecting} />
           {#if session.disk}
             <span
               class="text-muted hidden shrink-0 text-xs sm:inline"
