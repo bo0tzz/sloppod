@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills } from './skills.mjs';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -3249,6 +3249,10 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(e)) return json(res, e[0], { error: e[1] });
         throw e;
       }
+    }
+    if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
+      groomersDone();
+      return json(res, 200, {});
     }
     if (url.pathname === '/_mock/spend' && req.method === 'POST') {
       spend = await readBody(req);

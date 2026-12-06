@@ -34,6 +34,7 @@ async fn with_sessions(state: &AppState, run: &Run) -> ApiResult<serde_json::Val
     let sessions = super::run_sessions(&state.db, run.id).await?;
     let mut value = json!(run);
     value["sessions"] = json!(sessions);
+    value["grooming"] = json!(super::grooming(&state.db, run).await?);
     if run.stopped_at.is_none() {
         value["pace"] = json!(super::pace::last(run.id));
     }

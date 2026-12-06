@@ -815,6 +815,42 @@ fn a_groomer_gets_the_open_needed_items_that_are_not_marked() {
     assert!(text.contains("Before you stop, look at the target and what it waits on again"));
 }
 
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_run_is_grooming_only_while_its_groomer_is_at_it(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let mut run = new_run(&db, graph, false).await;
+    assert!(!grooming(&db, &run).await.unwrap());
+
+    let groomer = session(&db, "working").await;
+    run.groomer = Some(groomer);
+    assert!(grooming(&db, &run).await.unwrap());
+    sqlx::query("update sessions set phase = 'idle' where id = $1")
+        .bind(groomer)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(grooming(&db, &run).await.unwrap());
+
+    sqlx::query("update sessions set finished_at = now() where id = $1")
+        .bind(groomer)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!grooming(&db, &run).await.unwrap(), "finished");
+
+    for phase in ["parked", "stopped"] {
+        run.groomer = Some(session(&db, phase).await);
+        assert!(!grooming(&db, &run).await.unwrap(), "{phase}");
+    }
+    run.groomer = Some(session(&db, "idle").await);
+    sqlx::query("update sessions set deleted_at = now() where id = $1")
+        .bind(run.groomer)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!grooming(&db, &run).await.unwrap(), "deleted");
+}
+
 /// A Claude account of dev's with a quota: the five-hour window `five_hour` used, resetting at `five_hour_reset`, and the week
 /// `week` used, resetting at `weekly_reset`.
 async fn account_with_quota(

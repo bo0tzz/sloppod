@@ -353,6 +353,8 @@ export type AutopilotRun = {
   target: string | null;
   /** The session started with an aimed run to groom what its target needs that isn't marked unattended. */
   groomer: string | null;
+  /** Whether that session is still at it: not finished, parked, stopped or deleted. */
+  grooming: boolean;
   stopped_at: string | null;
   /** `ended` at its time, `stopped` by the user, or its target `done` or `dropped`. */
   stop_reason: 'ended' | 'spent' | 'stopped' | 'done' | 'dropped' | null;

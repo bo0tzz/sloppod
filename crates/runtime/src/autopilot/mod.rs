@@ -310,6 +310,21 @@ pub async fn run_sessions(db: &PgPool, run: Uuid) -> sqlx::Result<Vec<RunSession
     .await
 }
 
+/// Whether `run`'s groomer is still at it: not finished, parked, stopped or deleted. Once it has left off, what it
+/// proposed waits in the owner's list like any proposal.
+pub async fn grooming(db: &PgPool, run: &Run) -> sqlx::Result<bool> {
+    let Some(groomer) = run.groomer else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "select exists (select 1 from sessions where id = $1 and deleted_at is null and finished_at is null \
+           and phase not in ('parked', 'stopped'))",
+    )
+    .bind(groomer)
+    .fetch_one(db)
+    .await
+}
+
 /// Why a run couldn't start.
 #[derive(Debug)]
 pub enum StartError {
