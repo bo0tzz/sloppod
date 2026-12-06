@@ -1604,6 +1604,19 @@ async function readPosition(page: Page, id: string, above = 0) {
   return seq;
 }
 
+/** Waits for the runtime to have the session's last reply read, or a session parked or settled stays listed as unread. */
+async function readReply(page: Page, id: string) {
+  await expect
+    .poll(
+      async () => {
+        const session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+        return (session.read_seq ?? 0) >= (session.reply_seq ?? 0);
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+}
+
 const LONG_SAY = Array.from({ length: 12 }, (_, line) => `line ${line}`).join('%0A%0A');
 
 test('marks where the reader left off, and opens there, on this device or another', { tag: '@scroll' }, async ({ page, context }) => {
@@ -4274,7 +4287,7 @@ test('an archived session is read-only, listed apart, and resumed from its menu 
   await finishTurn(page);
   await rejectProposal(page, id);
   // Read, or it would stay listed with the running ones once parked, and its row move under the menu once read.
-  await readPosition(page, id);
+  await readReply(page, id);
   const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
 
   // Parked with work not pushed, it says so, and archiving it by hand warns that the work goes.
@@ -4322,7 +4335,7 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   await finishTurn(page);
   await rejectProposal(page, first);
   // Read, or it would stay listed with the running ones once parked.
-  await readPosition(page, first);
+  await readReply(page, first);
   const second = await createSession(page, 'Leave me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, second);
@@ -4436,7 +4449,7 @@ test('a session with a reply the user has not read is marked, and stays listed o
   const id = await createSession(page, 'Land my pull request in sloppod');
   await finishTurn(page);
   await rejectProposal(page, id);
-  await readPosition(page, id);
+  await readReply(page, id);
   const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
   await expect(row.getByTestId('session-unread')).toHaveCount(0);
 
