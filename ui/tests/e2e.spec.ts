@@ -7674,14 +7674,12 @@ test('when autopilot is suggested is a setting', async ({ page }) => {
   await page.goto('/settings');
   const setting = page.getByTestId('autopilot-suggestion-setting');
   await expect(setting.getByTestId('autopilot-suggest-hours')).toHaveValue('24');
-  await expect(setting.getByTestId('autopilot-suggest-left')).toHaveValue('30');
   await setting.getByTestId('autopilot-suggest-hours').fill('12');
-  await setting.getByTestId('autopilot-suggest-left').fill('50');
   await setting.getByRole('button', { name: 'Save' }).click();
   await expect
     .poll(async () => (await (await page.request.get('/api/v1/settings')).json()))
-    .toMatchObject({ autopilot_suggest_hours: 12, autopilot_suggest_left: 0.5 });
-  await setting.getByTestId('autopilot-suggest-left').fill('120');
+    .toMatchObject({ autopilot_suggest_hours: 12 });
+  await setting.getByTestId('autopilot-suggest-hours').fill('200');
   await expect(setting.getByRole('button', { name: 'Save' })).toBeDisabled();
 });
 

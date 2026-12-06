@@ -48,7 +48,7 @@ const MODELS = [
   { value: 'haiku', name: 'Haiku' },
 ];
 /** The user's defaults for new sessions. `models` fills in once a session has offered them. */
-const settings = { model: null, sub_session_model: null, models: [], review: 'off', timezone: null, instructions: null, session_budget: null, autopilot_suggest_hours: 24, autopilot_suggest_left: 0.3 };
+const settings = { model: null, sub_session_model: null, models: [], review: 'off', timezone: null, instructions: null, session_budget: null, autopilot_suggest_hours: 24 };
 const CANCELLED = Symbol('cancelled');
 
 /** @type {Map<string, MockSession>} */
@@ -2340,7 +2340,6 @@ async function handleApi(req, res, url) {
       }
       for (const [field, most] of [
         ['autopilot_suggest_hours', 168],
-        ['autopilot_suggest_left', 1],
       ]) {
         if (!(field in body)) continue;
         const value = body[field];
