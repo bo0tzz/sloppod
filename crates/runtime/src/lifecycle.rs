@@ -1829,20 +1829,14 @@ mod tests {
         session.active_at = now - chrono::Duration::hours(1);
         assert!(due_to_ask_about_commands(&session, now));
         // Not while recently active, nor in a turn, nor a reviewer, which is parked when stuck instead.
-        let recent = db::SessionRow {
-            active_at: now - chrono::Duration::minutes(10),
-            ..session.clone()
-        };
+        let mut recent = session.clone();
+        recent.active_at = now - chrono::Duration::minutes(10);
         assert!(!due_to_ask_about_commands(&recent, now));
-        let working = db::SessionRow {
-            phase: "working".to_owned(),
-            ..session.clone()
-        };
+        let mut working = session.clone();
+        working.phase = "working".to_owned();
         assert!(!due_to_ask_about_commands(&working, now));
-        let reviewer = db::SessionRow {
-            kind: SessionKind::Review,
-            ..session
-        };
+        let mut reviewer = session;
+        reviewer.kind = sloppod_protocol::api::SessionKind::Review;
         assert!(!due_to_ask_about_commands(&reviewer, now));
         assert!(commands_notice(&["npm run dev".to_owned()]).contains("\n- `npm run dev`"));
     }
