@@ -20,7 +20,6 @@ mod endpoint;
 mod enforcer;
 mod events;
 mod fetch;
-mod github;
 mod grants;
 mod highlights;
 mod history;
@@ -84,6 +83,7 @@ use clap::Parser;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
 use sloppod_contracts::{Enforcer, PlacementBackend};
+use sloppod_github as github;
 use sloppod_protocol::api::Phase;
 use sqlx::PgPool;
 

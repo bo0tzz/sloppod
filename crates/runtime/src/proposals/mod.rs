@@ -23,6 +23,7 @@ use sloppod_protocol::api::{Proposal, ProposalStatus, ReviewPolicy};
 use tracing::Instrument;
 use uuid::Uuid;
 
+pub use crate::github::names::{is_session_branch, session_branch};
 use crate::github::{GitHubApp, StackWatch};
 use crate::{AppState, db, events, lifecycle, reviews};
 
@@ -73,28 +74,6 @@ impl ProposalKinds {
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::new(e.to_string())
-}
-
-/// The branch a session pushes to; the same in every repository it can write to.
-pub fn session_branch(session: Uuid) -> String {
-    format!("sloppod/{}", &session.simple().to_string()[..8])
-}
-
-/// Whether a session may push `branch`: its session branch, or one named after it (`<session branch>-<name>`).
-/// Not `<session branch>/<name>`, which git can't have next to the session branch itself.
-/// The name may only have letters, digits, `.`, `_` and `-`, so it means the same in a URL as in git: a `+` or `#` in
-/// it would change which branch the GitHub API is asked about, e.g. when turning off auto-merge after a push.
-pub fn is_session_branch(session_branch: &str, branch: &str) -> bool {
-    branch == session_branch
-        || branch
-            .strip_prefix(session_branch)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            })
 }
 
 /// The branch a pull request or report is from: the session branch unless one named after it is named.

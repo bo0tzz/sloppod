@@ -11,6 +11,7 @@ repository = "https://github.com/bo0tzz/sloppod"
 
 [workspace.dependencies]
 sloppod-contracts = { path = "crates/contracts" }
+sloppod-github = { path = "crates/github" }
 sloppod-protocol = { path = "crates/protocol" }
 
 agent-client-protocol-schema = "1.12.0"

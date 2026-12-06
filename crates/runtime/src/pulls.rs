@@ -13,22 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
 
+pub use crate::github::names::{TELL_THE_USER, pull_ref, pull_url};
 use crate::{AppState, db};
 
 pub const POLL: Duration = Duration::from_secs(60);
-
-/// A pull request as a notice names it: the repository too, since a session can push to several.
-pub fn pull_ref(repo: &str, number: u64) -> String {
-    format!("{repo}#{number}")
-}
-
-/// Where the user finds a pull request.
-pub fn pull_url(repo: &str, number: u64) -> String {
-    format!("https://github.com/{repo}/pull/{number}")
-}
-
-/// What ends a notice that a pull request needs merging by hand: the agent can't merge, so the next step is the user's.
-pub const TELL_THE_USER: &str = "Tell the user, with the link, since you can't merge it yourself.";
 
 /// What a pull request looked like when last polled. Checks and mergeability keep their last settled value, so
 /// a re-run or a recomputation in progress isn't a change.
