@@ -138,6 +138,21 @@ spec:
             - name: SLOPPOD_METRICS_QUERY
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.embeddings.url }}
+            - name: SLOPPOD_EMBEDDINGS_URL
+              value: {{ . | quote }}
+            - name: SLOPPOD_EMBEDDINGS_MODEL
+              value: {{ required "embeddings.model is required with embeddings.url" $.Values.embeddings.model | quote }}
+            - name: SLOPPOD_EMBEDDINGS_DIMENSIONS
+              value: {{ required "embeddings.dimensions is required with embeddings.url" $.Values.embeddings.dimensions | quote }}
+            {{- with $.Values.embeddings.keySecret.name }}
+            - name: SLOPPOD_EMBEDDINGS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.embeddings.keySecret.key }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080

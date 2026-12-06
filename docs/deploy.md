@@ -257,6 +257,24 @@ A session's volume also grows before it fills up (#479). When a report says 85% 
 
 A sub-session's workspace can start as a **copy** of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478)). `spawn_session`'s `workspace: "copy"` has the child's claim cloned from the parent's (`dataSource: {kind: PersistentVolumeClaim, name: workdir-sloppod-<parent>}`, which the storage class has to support: `CloneVolume` on a CSI driver), at least as big as the one it copies; `"fresh"` gives it a volume of its own. It's the default for a child working on the parent's repository and fresh for one working elsewhere, and the parent's answer says which the child got — including when a copy it asked for couldn't be made, which is where a storage class with no clone support shows. The child gets the parent's checkout, tools, dependencies and caches, and nothing of the parent's identity or work: before its agent starts, its supervisor puts the checkout on the child's own branch from the parent's pushed head, without the parent's uncommitted, untracked or stashed changes, and clears what the parent left of its agent state, transcripts and keys. The clone is of what's on the parent's disk, so the runtime has a running parent's pod flush its workspace (`sync -f`) first; a copy that's still missing objects (the remote-tracking refs of a fetch that hadn't reached the disk) has those refs dropped and fetched again, or is cloned afresh if more is missing, and the child is told which ([#512](https://github.com/bo0tzz/sloppod/issues/512)). A clone that never provisions — the storage class refuses it, or it keeps failing — is replaced by a fresh volume a couple of minutes in, and the child is told; Settings → Storage shows the claim either way.
 
+## Semantic search (optional)
+
+`sessions_search` matches text: stems, phrases, identifiers and typos. Give it an OpenAI-compatible embeddings endpoint and it also finds related wording, so a search for "authentication" finds a message about logging in (`docs/api.md` has how). One endpoint serves the whole install, set in the chart's values rather than per user, since vectors from different models can't be compared. Reuse the one memini runs on ([ADR 8](adr/0008-shared-memory-service.md)) if you have it:
+
+```yaml
+embeddings:
+  url: http://litellm.ai.svc:4000/v1   # the API's base: requests go to {url}/embeddings
+  model: text-embedding-3-small
+  dimensions: 1536                    # the size of the model's vectors
+  keySecret:                          # leave name empty for an endpoint without a key
+    name: sloppod-embeddings
+    key: api-key
+```
+
+- **It needs pgvector in the database.** The runtime creates the `vector` extension at startup (`create extension if not exists vector`) and a table of vectors next to the search index; neither is a migration, so a database without it runs fine and search stays text-only, which the runtime logs once (`semantic search is off`). VectorChord provides pgvector's `vector` type, so a Postgres set up for memini has it; stock `postgres` images don't, `pgvector/pgvector`'s do, and CloudNativePG's vary by flavour: check with `select * from pg_available_extensions where name = 'vector';`. pgvector isn't a trusted extension, so unless the runtime's user is a superuser, an admin runs `create extension vector;` in the database first. pgvector 0.8 or later is best: its iterative index scans keep a filtered search (`since`, `role`, a tag) from coming back short.
+- **The messages go to the endpoint.** A background worker sends the first 2,000 characters of every user and agent message in every history to it, and search sends each query. That's whatever came up in sessions, private repositories included, so use an endpoint you'd trust with them: one you run yourself, or a provider you already send that content to. The runtime needs egress to it if its namespace restricts that.
+- **Catching up.** After it's turned on, the worker embeds existing histories newest first, 32 messages a request with a short pause between, and retries with backoff when the endpoint fails (a message it refuses outright is tried shortened, then left out); nothing waits on it, and a search says how many of the sessions searched aren't embedded yet. Changing the model or the dimensions embeds everything again.
+
 ## Telemetry
 
 Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too. Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:

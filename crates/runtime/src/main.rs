@@ -49,6 +49,7 @@ mod quota;
 mod rebases;
 mod reviews;
 mod room;
+mod semantic;
 mod sent_links;
 mod session;
 #[cfg(test)]
@@ -143,6 +144,8 @@ pub struct Inner {
     pub traces: traces::Traces,
     /// The version of each text agents are given, for telemetry to name (#564).
     pub texts: Arc<texts::Texts>,
+    /// Semantic matching for `sessions_search`, when an embeddings endpoint is configured and the database keeps vectors.
+    pub semantic: Option<Arc<semantic::Semantic>>,
 }
 
 #[derive(Clone)]
@@ -313,6 +316,7 @@ async fn main() -> anyhow::Result<()> {
     let meters = metrics::provider(&config);
     let texts = Arc::new(texts::Texts::new(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
+    let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -344,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
         spending: Default::default(),
         events,
         texts,
+        semantic,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -457,6 +462,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(work::follow::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
+    if let Some(semantic) = state.semantic.clone() {
+        tokio::spawn(semantic.run(state.db.clone()));
+    }
     metrics::start(&state, meters);
     {
         let state = state.clone();

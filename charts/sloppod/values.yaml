@@ -58,6 +58,23 @@ memory:
   # Prepended to every memory namespace, e.g. `dev/` for a test install.
   namespacePrefix: ""
 
+# An OpenAI-compatible embeddings endpoint (LiteLLM, vLLM, Ollama, text-embeddings-inference, OpenAI), with which
+# sessions_search also finds related wording: a search for "authentication" finds a message about logging in. Off when
+# `url` is empty. One for the install, since vectors from different models can't be compared: changing the model or the
+# dimensions embeds every history again. It also needs pgvector's `vector` extension (VectorChord brings it) in the
+# database; without it, search stays text-only and the runtime says so once. The messages of every history are sent to
+# this endpoint, so use one you'd trust with them, such as the one memini uses. See docs/deploy.md.
+embeddings:
+  # The API's base, e.g. http://litellm:4000/v1: requests go to {url}/embeddings.
+  url: ""
+  model: ""
+  # How many dimensions the model's vectors have, e.g. 1024.
+  dimensions: ~
+  # The API key, from an existing Secret; leave `name` empty for an endpoint without one.
+  keySecret:
+    name: ""
+    key: api-key
+
 # The cluster's DNS domain. Sessions can look up names under it, and otherwise only the hosts they may reach.
 clusterDomain: cluster.local
 
