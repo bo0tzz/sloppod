@@ -1056,8 +1056,8 @@ pub fn grooming_message(
          aren't, so they hold it up:\n{}\n\n\
          Get each ready to run without the user. Read it (`list_work` with `view: \"item\"`), what it links, and the \
          code and ADRs it touches. Make its description say what done looks like (`edit_item`), and split one that's \
-         too big for one session into parts (`add_item` with `parent_id`). Ask the user the decisions only they can \
-         make (`ask_user`, a few questions at a time), and write their answers into the description. Once nothing in \
+         too big for one session into parts (`add_item` with `parent_id`, and `split: true` for its first part). Ask \
+         the user the decisions only they can make (`ask_user`, a few questions at a time), and write their answers into the description. Once nothing in \
          an item waits on them, propose marking it (`propose_work_plan` with `mark_unattended`): the run starts it as \
          soon as they approve. Don't edit an item after proposing its mark, since a changed description clears the \
          mark and the proposal is refused. Take the items in the order listed, each after what it waits on, which is \

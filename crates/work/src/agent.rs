@@ -163,6 +163,25 @@ async fn in_graph(
     }
 }
 
+async fn has_parts(db: &PgPool, item: Uuid) -> std::result::Result<bool, String> {
+    sqlx::query_scalar("select exists (select 1 from work_items where parent_id = $1)")
+        .bind(item)
+        .fetch_one(db)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// An item with parts is done once they are, if nothing completing is linked to it: a first part added to an item
+/// with work of its own would finish it without that work (session 4e4af275, the second-tier map).
+fn first_part_refused(title: &str) -> String {
+    format!(
+        "\"{title}\" has no parts yet, and a first part makes it done once its parts are, if nothing completing is \
+         linked to it. If you're splitting it, pass `split: true` and add all of its remaining work as parts. If \
+         the new item only feeds into it, add it beside it (with its `parent_id`, if it has one) and `block` it with \
+         the new item."
+    )
+}
+
 /// How many lines `list_work`'s `graph` and `frontier` views answer with by default, and at most.
 const LIST_PAGE: usize = 100;
 const LIST_MAX: usize = 500;
@@ -206,7 +225,8 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
         json!({
             "name": UPDATE,
             "description": "Track work in the graph, applied at once and recorded in the item's history, which the \
-                user can undo: add an item (`add_item`, last among its siblings), edit one (`edit_item`; changing \
+                user can undo: add an item (`add_item`, last among its siblings; an item's first part \
+                needs `split: true`, since one with parts and no links of its own is done once they are), edit one (`edit_item`; changing \
                 the description clears the item's `unattended` mark), move it \
                 between open, active and done (`set_state`), say one blocks another (`block`, `unblock`), and link \
                 an issue, pull request, session or proposal (`link`, with `role` completes or related; a session \
@@ -225,6 +245,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "title": {"type": "string"},
                     "description": {"type": "string"},
                     "parent_id": {"type": "string", "description": "For add_item: the item it's part of"},
+                    "split": {"type": "boolean", "description": "For add_item: the parent has no parts yet, and you're splitting all of its remaining work into parts"},
                     "state": {"type": "string", "enum": ["open", "active", "done"]},
                     "blocks": {"type": "string", "description": "For block and unblock: the item that `item` blocks"},
                     "kind": {"type": "string", "enum": ["issue", "pull_request", "session", "proposal"]},
@@ -270,11 +291,14 @@ pub async fn call(
     match arguments["action"].as_str().unwrap_or_default() {
         "add_item" => {
             let parent_id = match arguments["parent_id"].as_str() {
-                Some(_) => Some(
-                    in_graph(db, owner, graph, uuid_arg(arguments, "parent_id")?)
-                        .await?
-                        .id,
-                ),
+                Some(_) => {
+                    let parent =
+                        in_graph(db, owner, graph, uuid_arg(arguments, "parent_id")?).await?;
+                    if arguments["split"] != json!(true) && !has_parts(db, parent.id).await? {
+                        return Err(first_part_refused(&parent.title));
+                    }
+                    Some(parent.id)
+                }
                 None => None,
             };
             let new = NewItem {
@@ -1252,5 +1276,49 @@ mod tests {
         .unwrap();
         let told = prompt(&db, &tracker).await.unwrap();
         assert!(told.contains("- stage 2 (open, in `sloppod`"), "{told}");
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn an_item_s_first_part_is_a_split_said_so(db: PgPool) {
+        let graph = super::super::create_graph(&db, "dev", "sloppod")
+            .await
+            .unwrap()
+            .id;
+        let tracker = granted_at(&db, graph, "track").await;
+        let add = |title: &str, extra: Value| {
+            let mut arguments = json!({"action": "add_item", "title": title});
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            update(&db, &tracker, arguments)
+        };
+        let map = add("map the second tier", json!({})).await.unwrap()["id"].clone();
+
+        // A follow-up filed as its first part would finish it without its own work: refused, saying what to do.
+        let refused = add("place authz.rs", json!({"parent_id": map}))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("split: true") && refused.contains("`block`"),
+            "{refused}"
+        );
+        assert!(
+            add("place authz.rs", json!({"parent_id": map, "split": false}))
+                .await
+                .is_err()
+        );
+
+        // Said to be a split, it's added, and the parts after it need nothing.
+        add("stage 1", json!({"parent_id": map, "split": true}))
+            .await
+            .unwrap();
+        add("stage 2", json!({"parent_id": map})).await.unwrap();
+        let parts: i64 = sqlx::query_scalar("select count(*) from work_items where parent_id = $1")
+            .bind(map.as_str().unwrap().parse::<Uuid>().unwrap())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(parts, 2);
     }
 }
