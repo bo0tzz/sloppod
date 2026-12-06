@@ -33,11 +33,19 @@ mod migration_tests {
     #[test]
     fn migration_versions_are_unique_and_new_ones_are_timestamps() {
         let mut seen = HashSet::new();
-        for m in MIGRATOR.iter().filter(|m| !m.migration_type.is_down_migration()) {
-            assert!(seen.insert(m.version), "two migrations have version {}", m.version);
+        for m in MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+        {
+            assert!(
+                seen.insert(m.version),
+                "two migrations have version {}",
+                m.version
+            );
             if m.version > LAST_SEQUENTIAL {
                 assert!(
-                    chrono::NaiveDateTime::parse_from_str(&m.version.to_string(), "%Y%m%d%H%M%S").is_ok(),
+                    chrono::NaiveDateTime::parse_from_str(&m.version.to_string(), "%Y%m%d%H%M%S")
+                        .is_ok(),
                     "migration {} ({}) isn't named by a UTC timestamp (YYYYMMDDHHMMSS)",
                     m.version,
                     m.description
