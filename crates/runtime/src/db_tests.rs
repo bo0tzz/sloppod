@@ -516,8 +516,30 @@ async fn a_question_is_kept_until_forgotten(db: PgPool) {
     let questions = json!([{"question": "Which?"}]);
     db::save_question(&db, s, first, &questions).await.unwrap();
     db::save_question(&db, s, second, &questions).await.unwrap();
-    db::forget_question(&db, first).await.unwrap();
+    let asked = db::forget_question(&db, first).await.unwrap();
+    assert!(asked.is_some_and(|at| at <= chrono::Utc::now()));
     assert_eq!(db::questions(&db).await.unwrap(), [(s, second, questions)]);
+    // Forgotten already: there's nothing to say when it was asked.
+    assert_eq!(db::forget_question(&db, first).await.unwrap(), None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_stretch_goes_from_its_start_or_wake_until_it_ends(db: PgPool) {
+    let s = session(&db, "dev").await;
+    assert_eq!(db::end_stretch(&db, s).await.unwrap(), None);
+    db::begin_stretch(&db, s, "started").await.unwrap();
+    // Placed again while it runs, e.g. after a restart: the stretch it's in goes on.
+    db::begin_stretch(&db, s, "runtime_restarted")
+        .await
+        .unwrap();
+    let (_, why) = db::end_stretch(&db, s).await.unwrap().unwrap();
+    assert_eq!(why, "started");
+    assert_eq!(db::end_stretch(&db, s).await.unwrap(), None);
+    db::begin_stretch(&db, s, "a message is queued for it")
+        .await
+        .unwrap();
+    let (_, why) = db::end_stretch(&db, s).await.unwrap().unwrap();
+    assert_eq!(why, "a message is queued for it");
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

@@ -1072,6 +1072,81 @@
         "x": 0,
         "y": 50
       }
+    },
+    {
+      "type": "table",
+      "title": "Autopilot runs",
+      "datasource": {
+        "type": "jaeger",
+        "uid": "${traces}"
+      },
+      "description": "Each autopilot run that stopped, from its start to its stop: open one for how it ended and, as its events, the sessions it started and told to wrap up. A run is written once it stops.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "jaeger",
+            "uid": "${traces}"
+          },
+          "refId": "A",
+          "queryType": "search",
+          "service": "sloppod-runtime",
+          "operation": "sloppod.autopilot.run",
+          "limit": 50
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "id": 15,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 60
+      }
+    },
+    {
+      "type": "table",
+      "title": "Questions of $session",
+      "datasource": {
+        "type": "jaeger",
+        "uid": "${traces}"
+      },
+      "description": "Each question the session asked the user that was answered or withdrawn: its duration is how long the session waited on them. Set the session above.",
+      "targets": [
+        {
+          "datasource": {
+            "type": "jaeger",
+            "uid": "${traces}"
+          },
+          "refId": "A",
+          "queryType": "search",
+          "service": "sloppod-runtime",
+          "operation": "sloppod.question",
+          "tags": "sloppod.session.id=$session",
+          "limit": 50
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 60
+      }
     }
   ]
 }

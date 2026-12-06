@@ -152,7 +152,7 @@ async fn utility_session(state: &AppState, owner: &str) -> anyhow::Result<Uuid> 
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the utility session vanished"))?;
-    lifecycle::place(state, &session).await?;
+    lifecycle::place(state, &session, "started").await?;
     Ok(id)
 }
 

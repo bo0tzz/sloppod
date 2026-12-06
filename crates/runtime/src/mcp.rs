@@ -1150,6 +1150,7 @@ async fn retract_highlight(
         .map_err(|e| e.to_string())?
     {
         db::Retraction::Retracted(row) => {
+            crate::highlights::trace_closed(state, &row);
             state.hub.broadcast_highlight(&row.to_api());
             Ok("Retracted: it leaves the user's list, and stays in the chat, muted, with your reason. If it changed, highlight the new state.".into())
         }

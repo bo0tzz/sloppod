@@ -1392,13 +1392,12 @@ pub async fn save_question(
         .map(|_| ())
 }
 
-/// Forgets an answered question.
-pub async fn forget_question(db: &PgPool, question: Uuid) -> sqlx::Result<()> {
-    sqlx::query("delete from session_questions where id = $1")
+/// Forgets an answered question, giving when it was asked, if it was still kept.
+pub async fn forget_question(db: &PgPool, question: Uuid) -> sqlx::Result<Option<DateTime<Utc>>> {
+    sqlx::query_scalar("delete from session_questions where id = $1 returning created_at")
         .bind(question)
-        .execute(db)
+        .fetch_optional(db)
         .await
-        .map(|_| ())
 }
 
 /// Every kept question, `(session, question, questions)`, oldest first.
@@ -3832,5 +3831,31 @@ pub async fn plan_told(db: &PgPool, post: Uuid) -> sqlx::Result<Vec<Uuid>> {
     )
     .bind(post)
     .fetch_all(db)
+    .await
+}
+
+/// A session's pod came up from a start or a wake (`why`): its active stretch begins, unless one is going already, e.g.
+/// when the runtime places it again after a restart.
+pub async fn begin_stretch(db: &PgPool, id: Uuid, why: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set stretch_started_at = now(), stretch_why = $2 where id = $1 and stretch_started_at is null",
+    )
+    .bind(id)
+    .bind(why)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// A session parked or stopped: its active stretch ends. Gives when it began and why, if one was going.
+pub async fn end_stretch(db: &PgPool, id: Uuid) -> sqlx::Result<Option<(DateTime<Utc>, String)>> {
+    sqlx::query_as(
+        "with old as (select id, stretch_started_at, stretch_why from sessions \
+           where id = $1 and stretch_started_at is not null for update) \
+         update sessions s set stretch_started_at = null, stretch_why = null from old where s.id = old.id \
+         returning old.stretch_started_at, coalesce(old.stretch_why, '')",
+    )
+    .bind(id)
+    .fetch_optional(db)
     .await
 }

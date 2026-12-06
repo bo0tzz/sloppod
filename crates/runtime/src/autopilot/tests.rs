@@ -1110,3 +1110,42 @@ async fn the_suggestions_say_when_the_clock_alone_changes_them(db: PgPool) {
         Some(s.ends_at - Duration::minutes(30))
     );
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_stopped_runs_span_has_its_sessions_as_events_and_the_context_they_link_to(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let mut run = new_run(&db, graph, true).await;
+    run.stop_reason = Some("done".into());
+    let started = session(&db, "parked").await;
+    let item = item(&db, graph, "a", true).await;
+    hold(&db, run.id, started, Some(item), false).await.unwrap();
+    sqlx::query("update autopilot_run_sessions set told_to_wrap_up_at = now() where run_id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let span = run_span(&run, &run_sessions(&db, run.id).await.unwrap());
+    assert_eq!(span.context, Some(crate::traces::autopilot_run(run.id)));
+    assert_eq!(
+        (span.start, Some(span.end)),
+        (run.started_at, run.stopped_at)
+    );
+    assert!(
+        span.attributes
+            .contains(&KeyValue::new("sloppod.autopilot.end", "done"))
+    );
+    let events: Vec<_> = span.events.iter().map(|(name, ..)| *name).collect();
+    assert_eq!(
+        events,
+        [
+            "sloppod.autopilot.session",
+            "sloppod.autopilot.told_to_wrap_up"
+        ]
+    );
+    assert!(
+        span.events[0]
+            .2
+            .contains(&KeyValue::new("sloppod.work_item", item.to_string()))
+    );
+}

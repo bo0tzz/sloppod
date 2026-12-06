@@ -196,7 +196,7 @@ pub async fn start(
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the review session vanished"))?;
-    lifecycle::place(state, &session).await?;
+    lifecycle::place(state, &session, "started").await?;
     watch_round(state, proposal.id, id, round);
     Ok(())
 }

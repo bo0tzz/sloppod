@@ -17,6 +17,7 @@ pub mod suggest;
 mod tests;
 
 use chrono::{DateTime, Utc};
+use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sloppod_contracts::{Grant, capability, find_repo};
@@ -443,19 +444,20 @@ async fn stop_locked(
     reason: &str,
     release: bool,
 ) -> anyhow::Result<bool> {
-    let stopped: Option<Uuid> = sqlx::query_scalar(
+    let stopped: Option<Run> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "update autopilot_runs set stopped_at = now(), stop_reason = coalesce(stop_reason, $2), released = $3 \
-         where id = $1 and stopped_at is null returning id",
-    )
+         where id = $1 and stopped_at is null returning {RUN_COLUMNS}"
+    )))
     .bind(run.id)
     .bind(reason)
     .bind(release)
     .fetch_optional(&state.db)
     .await?;
-    if stopped.is_none() {
+    let Some(stopped) = stopped else {
         return Ok(false);
-    }
+    };
     tracing::info!(run = %run.id, graph = %run.graph_id, reason, release, "an autopilot run stopped");
+    trace_run(state, &stopped).await;
     pace::forget(run.id);
     if release {
         sqlx::query("update sessions set autopilot_run = null where autopilot_run = $1")
@@ -476,6 +478,69 @@ async fn stop_locked(
     }
     park_held(state).await;
     Ok(true)
+}
+
+/// Writes a run that stopped as a span from its start (#487): the root of its own trace, with the context the sessions
+/// it started link to, and what it did with each of its sessions as events.
+async fn trace_run(state: &AppState, run: &Run) {
+    if !state.traces.on() {
+        return;
+    }
+    let sessions = run_sessions(&state.db, run.id).await.unwrap_or_else(|e| {
+        tracing::warn!(run = %run.id, error = %e, "listing a run's sessions for its span");
+        Vec::new()
+    });
+    state.traces.write(run_span(run, &sessions));
+}
+
+/// [`trace_run`]'s span, for `run` that stopped and the sessions it started or woke.
+pub(crate) fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Written {
+    let mut span = crate::traces::Written::new(
+        "sloppod.autopilot.run",
+        run.started_at,
+        run.stopped_at.unwrap_or_else(Utc::now),
+    )
+    .attribute("sloppod.autopilot.run.id", run.id.to_string())
+    .attribute("sloppod.autopilot.graph.id", run.graph_id.to_string())
+    .attribute("sloppod.autopilot.owner", run.owner.clone())
+    .attribute("sloppod.credential.id", run.account.to_string())
+    .attribute("sloppod.autopilot.ends_at", run.ends_at.to_rfc3339())
+    .attribute(
+        "sloppod.autopilot.end",
+        run.stop_reason.clone().unwrap_or_default(),
+    )
+    .attribute("sloppod.autopilot.released", run.released)
+    .attribute("sloppod.autopilot.sessions", sessions.len() as i64);
+    span.context = Some(crate::traces::autopilot_run(run.id));
+    if let Some(target) = run.target {
+        span = span.attribute("sloppod.autopilot.target", target.to_string());
+    }
+    if let Some(at) = run.stop_requested_at {
+        span.events
+            .push(("sloppod.autopilot.stop_requested", at, Vec::new()));
+    }
+    for session in sessions {
+        let id = KeyValue::new("sloppod.session.id", session.session_id.to_string());
+        let mut added = vec![
+            id.clone(),
+            KeyValue::new("sloppod.autopilot.woken", session.woken),
+        ];
+        if let Some(item) = session.item_id {
+            added.push(KeyValue::new("sloppod.work_item", item.to_string()));
+        }
+        span.events
+            .push(("sloppod.autopilot.session", session.added_at, added));
+        if let Some(at) = session.told_to_wrap_up_at {
+            span.events
+                .push(("sloppod.autopilot.told_to_wrap_up", at, vec![id.clone()]));
+        }
+        if let Some(at) = session.wrapped_up_at {
+            span.events
+                .push(("sloppod.autopilot.wrapped_up", at, vec![id]));
+        }
+    }
+    span.events.sort_by_key(|(_, at, _)| *at);
+    span
 }
 
 /// Stops a run that's going by wrapping its sessions up (ADR 32): it starts nothing more, its sessions are told to wrap
@@ -996,6 +1061,8 @@ async fn launch(
             workspace_copied_from: None,
             work_item: new.work_item,
             run: new.run,
+            // Its turns link to the run's span, written when the run stops.
+            started_from: crate::traces::traceparent_of(&crate::traces::autopilot_run(run.id)),
             images: &[],
         },
     )

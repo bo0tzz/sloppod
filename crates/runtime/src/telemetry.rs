@@ -139,6 +139,26 @@ pub(crate) async fn session_resource(
     Ok(Some(resource(&row, &work_items, texts)))
 }
 
+/// The `sloppod.*` attributes of [`session_resource`], which the runtime's own events and spans about the session carry;
+/// only its id when it can't be read.
+pub(crate) async fn session_attributes(
+    db: &PgPool,
+    session: Uuid,
+    texts: &Texts,
+) -> Vec<(String, String)> {
+    match session_resource(db, session, texts).await {
+        Ok(Some(resource)) => resource
+            .into_iter()
+            .filter(|(key, _)| key.starts_with("sloppod."))
+            .collect(),
+        Ok(None) => vec![("sloppod.session.id".to_owned(), session.to_string())],
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "reading a session's attributes");
+            vec![("sloppod.session.id".to_owned(), session.to_string())]
+        }
+    }
+}
+
 /// The resource a session's export of `signal` is stamped with: [`session_resource`], and on metrics the account the
 /// session spends now (`sloppod.credential.id`), so autopilot can read what each account's sessions spend
 /// (`crate::autopilot::pace`).
