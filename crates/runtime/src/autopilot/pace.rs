@@ -548,6 +548,12 @@ pub fn last(run: Uuid) -> Option<Pace> {
     PACES.lock().unwrap().get(&run).map(|p| p.pace.clone())
 }
 
+/// A pace's rate, if it's by the run's sessions' spend, which is when it has `others`: one by the account's whole rise
+/// counts the account's other use already, which a fitted pass's `others` would count again.
+fn own_rate(pace: &Pace) -> Option<f64> {
+    pace.others.and(pace.rate)
+}
+
 /// Every run's last pace, by run.
 pub fn paces() -> Vec<(Uuid, Paced)> {
     PACES
@@ -1037,7 +1043,7 @@ pub async fn measure(
             by_spend.rate,
             basis.slot_hours.unwrap_or(0.0),
             by_spend.finished,
-            last(run.id).and_then(|pace| pace.rate),
+            last(run.id).as_ref().and_then(own_rate),
         )?;
         Some((by_spend, rate, by))
     });
@@ -1838,6 +1844,14 @@ pub(crate) mod tests {
         let pace = decide(&measure(Some(0.066)), 2, 0, None, now + WINDOW * 2);
         assert_eq!(pace.target, Some(0));
         assert_eq!(pace.waiting_for, Some("room"));
+        assert_eq!(own_rate(&pace), Some(0.066));
+        // A last rate by the account's whole rise counts its other use already: with the fitted others on top it
+        // would count twice, so it isn't gone by.
+        let by_slots = Pace {
+            others: None,
+            ..pace
+        };
+        assert_eq!(own_rate(&by_slots), None);
         assert_eq!(
             decide(&measure(None), 2, 0, None, now + WINDOW * 2).waiting_for,
             None
