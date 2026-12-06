@@ -341,7 +341,10 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
             "- Once the batch is done and written down, call `finish_session` with a line on what it did, whether or \
              not it opened pull requests. The session is then parked as done by itself once those have merged or \
              closed and nothing waits on the user. Anything that reaches you meanwhile takes that back; a message \
-             wakes a parked session.\n",
+             wakes a parked session.\n\
+             - A session whose work is an answer (a question, a discussion) is done once you've answered, with \
+             nothing to write down: call `finish_session` then, rather than waiting to hear whether the user has \
+             more. It settles only after a minute of quiet, and a message after that wakes it.\n",
         );
     }
     text
@@ -1084,7 +1087,7 @@ mod tests {
         assert!(memory.contains("memory: decisions") && !memory.contains("session:seq"));
 
         // A work session declares itself done and settles (#509); a sub-session parks after its report instead.
-        assert!(bare.contains("`finish_session`"));
+        assert!(bare.contains("`finish_session`") && bare.contains("done once you've answered"));
         let mut child = context();
         child.session.role = SessionRole::SubSession { parent: "p".into() };
         let child = session_prompt(&child, true, false);
