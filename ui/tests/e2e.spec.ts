@@ -7113,7 +7113,7 @@ test('work items named in messages show as links to them, by title', async ({ pa
   await box.press('ControlOrMeta+v');
   await expect(box).toHaveValue(`About ${link} and ${link}`);
   await box.press('Enter');
-  await expect(userMessages(page).last().getByRole('link', { name: title })).toBeVisible();
+  await expect(userMessages(page).last().locator(`a[href="/work/${item.id}"]`)).toHaveText([title, title]);
 
   // It opens in the app, in the item's graph.
   await links.first().click();
