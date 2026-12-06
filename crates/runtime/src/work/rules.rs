@@ -285,6 +285,18 @@ impl Graph {
         }
     }
 
+    /// Moves `from` and the items it's part of to the states [`Graph::settle`] gives them, in this snapshot only.
+    pub fn resettle(&mut self, from: Uuid) {
+        for id in std::iter::once(from).chain(self.ancestors(from)) {
+            let now = self.settle(id);
+            if let Some(item) = self.items.get_mut(&id)
+                && item.state != now
+            {
+                (item.state, item.automatic) = (now, true);
+            }
+        }
+    }
+
     /// Whether the item's state is the rules' doing: what's linked to it finishes it, or works on it.
     pub fn derived(&self, id: Uuid) -> bool {
         self.items
