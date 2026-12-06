@@ -936,7 +936,8 @@ const FINAL_REPORT: &str = "checkouts is not null and checkouts_complete and che
 
 /// The parked sessions that would be archived by time but for a final checkout report (ADR 25), quiet since `$1`, the
 /// longest quiet first: from before the report was taken as the pod stops, or whose last one couldn't read every
-/// checkout. Each is checked once: woken, without a turn, and parked again, which takes one.
+/// checkout. Each is checked once: woken, without a turn, and parked again, which takes one. Not one held after its
+/// autopilot run (ADR 32), which would take the news waiting for it in a turn.
 pub async fn due_for_archive_check(
     db: &PgPool,
     quiet_since: DateTime<Utc>,
@@ -945,7 +946,8 @@ pub async fn due_for_archive_check(
         "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
            and archive_started_at is null and archive_requested_at is null and deleted_at is null \
            and purged_at is null and not pinned and active_at <= $1 and archive_checked_at is null \
-           and not ({FINAL_REPORT}) order by active_at limit 10"
+           and not ({FINAL_REPORT}) and not {} order by active_at",
+        crate::autopilot::HELD
     )))
     .bind(quiet_since)
     .fetch_all(db)

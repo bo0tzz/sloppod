@@ -4448,6 +4448,36 @@ async fn a_long_parked_session_without_a_final_report_is_checked_once(db: PgPool
         to_check(db.clone(), since()).await.is_empty(),
         "final report"
     );
+
+    // Sessions held after their autopilot run aren't listed, so however many there are, they don't stand in front of
+    // one that can be checked.
+    let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = Uuid::now_v7();
+    sqlx::query(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, stopped_at) \
+         values ($1, $2, 'dev', $3, now(), now())",
+    )
+    .bind(run)
+    .bind(graph)
+    .bind(Uuid::now_v7())
+    .execute(&db)
+    .await
+    .unwrap();
+    for _ in 0..12 {
+        let held = session(&db, "dev").await;
+        db::set_phase(&db, held, Phase::Parked).await.unwrap();
+        quiet(db.clone(), held, 30).await;
+        sqlx::query("update sessions set autopilot_run = $2 where id = $1")
+            .bind(held)
+            .bind(run)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let v = session(&db, "dev").await;
+    db::set_phase(&db, v, Phase::Parked).await.unwrap();
+    quiet(db.clone(), v, 20).await;
+    assert_eq!(to_check(db.clone(), since()).await, [v]);
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

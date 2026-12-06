@@ -1268,16 +1268,8 @@ async fn check_for_archive(state: &AppState, quiet_since: chrono::DateTime<chron
             return;
         }
     };
+    // A sub-session whose tree runs as many as it may is passed over for the next.
     for session in due {
-        // A session held after its autopilot run would take the news waiting for it in a turn (ADR 32).
-        match crate::autopilot::held(&state.db, session.id).await {
-            Ok(false) => {}
-            Ok(true) => continue,
-            Err(e) => {
-                tracing::warn!(session = %session.id, error = %e, "asking whether a session is held");
-                continue;
-            }
-        }
         let woke = if session.parent_id.is_none() {
             wake_to_check(state, &session).await.map(|()| true)
         } else {
