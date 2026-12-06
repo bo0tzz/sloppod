@@ -63,3 +63,11 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Session pods build with 4Gi; full debuginfo doubles target/ and its page cache, which thrashed builds there.
+# File and line in backtraces is what we use.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
