@@ -65,6 +65,10 @@ const FIT_KEPT: Duration = Duration::minutes(15);
 /// How far back what the run's sessions spend is measured.
 const SPENT_OVER: Duration = Duration::minutes(30);
 
+/// How far back what the account's other sessions spend is measured, to project their use over what's left of the
+/// window: they come in bursts, which over [`SPENT_OVER`] would read as their pace for hours.
+const OTHERS_OVER: Duration = WINDOW;
+
 /// The windows an account's run can end at, for the owner's end picker. `None` for an endpoint, which has none.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Windows {
@@ -333,10 +337,11 @@ fn slot_hours(slots_taken: &[Reading]) -> f64 {
 pub struct Basis {
     /// The account's fit, and when it was fitted.
     pub fit: Option<(DateTime<Utc>, Fit)>,
-    /// What the run's own sessions, and the account's other sessions, spent over the last [`SPENT_OVER`], in dollars.
+    /// What the run's own sessions spent over the last [`SPENT_OVER`], and the account's other sessions over the last
+    /// [`OTHERS_OVER`], in dollars.
     pub spent: Option<f64>,
     pub others_spent: Option<f64>,
-    /// The hours sessions held the run's slots over the same time.
+    /// The hours sessions held the run's slots over the last [`SPENT_OVER`].
     pub slot_hours: Option<f64>,
     /// Dollars an hour a session holding a slot spent then ([`per_slot`]).
     pub per_slot: Option<f64>,
@@ -1111,8 +1116,8 @@ struct BySpend {
 }
 
 /// A run's [`BySpend`] at `now`: its sessions' spend over the last [`SPENT_OVER`] per hour a session held a slot, and
-/// the account's other sessions' over the same time, in utilization by the account's [`fit`], with its baseline
-/// added to the others; and what its finished sessions (the owner's earlier runs' when it has none yet) spent each on
+/// the account's other sessions' per hour over the last [`OTHERS_OVER`], in utilization by the account's [`fit`], with
+/// its baseline added to the others ([`others`]); and what its finished sessions (the owner's earlier runs' when it has none yet) spent each on
 /// average, in all. `None` until the account's spend is fitted and the run's sessions have spent. What it goes by goes
 /// in `basis` as it's read, so the record has it even when it comes to `None`.
 async fn by_spend(
@@ -1127,7 +1132,6 @@ async fn by_spend(
         return Ok(None);
     };
     basis.fit = Some((fitted_at, fit));
-    let start = now - SPENT_OVER;
     let own: HashSet<Uuid> =
         sqlx::query_scalar("select session_id from autopilot_run_sessions where run_id = $1")
             .bind(run.id)
@@ -1135,25 +1139,22 @@ async fn by_spend(
             .await?
             .into_iter()
             .collect();
-    let (mut spent, mut others) = (0.0, 0.0);
-    for series in query.spent(start, now).await? {
-        if series.session.is_some_and(|id| own.contains(&id)) {
-            spent += series.total();
-        } else if series.account == Some(run.account) {
-            others += series.total();
-        }
-    }
+    let (spent, others_spent) = split_spent(
+        &query.spent(now - OTHERS_OVER, now).await?,
+        &own,
+        run.account,
+        now,
+    );
     let slots_taken = query
-        .readings(SLOTS_TAKEN, run.account, None, start, now)
+        .readings(SLOTS_TAKEN, run.account, None, now - SPENT_OVER, now)
         .await?;
     basis.spent = Some(spent);
-    basis.others_spent = Some(others);
+    basis.others_spent = Some(others_spent);
     basis.slot_hours = Some(slot_hours(&slots_taken));
     let Some(per_slot) = per_slot(spent, &slots_taken) else {
         return Ok(None);
     };
     basis.per_slot = Some(per_slot);
-    let hours = SPENT_OVER.num_seconds() as f64 / 3600.0;
     let mut need = None;
     for only_this_run in [true, false] {
         let finished = finished(db, run, only_this_run, now - FITTED_OVER).await?;
@@ -1174,9 +1175,40 @@ async fn by_spend(
     }
     Ok(Some(BySpend {
         rate: fit.per_dollar * per_slot,
-        others: fit.baseline + fit.per_dollar * others / hours,
+        others: others(&fit, others_spent),
         need,
     }))
+}
+
+/// What the run's own sessions (`own`) spent over the last [`SPENT_OVER`] before `now`, and the account's other
+/// sessions over all of `spent`, in dollars.
+fn split_spent(
+    spent: &[Spent],
+    own: &HashSet<Uuid>,
+    account: Uuid,
+    now: DateTime<Utc>,
+) -> (f64, f64) {
+    let since = (now - SPENT_OVER).timestamp() as f64;
+    let (mut run, mut others) = (0.0, 0.0);
+    for series in spent {
+        if series.session.is_some_and(|id| own.contains(&id)) {
+            run += series
+                .steps
+                .iter()
+                .filter(|(at, _)| *at > since)
+                .map(|(_, dollars)| dollars)
+                .sum::<f64>();
+        } else if series.account == Some(account) {
+            others += series.total();
+        }
+    }
+    (run, others)
+}
+
+/// Utilization per hour the account's use other than the run's sessions takes, by `fit`, its other sessions having
+/// spent `dollars` over the last [`OTHERS_OVER`]: what they spent per hour, plus its use outside sloppod.
+fn others(fit: &Fit, dollars: f64) -> f64 {
+    fit.baseline + fit.per_dollar * dollars / (OTHERS_OVER.num_seconds() as f64 / 3600.0)
 }
 
 /// The sessions autopilot started or woke since `since` that have finished, their work landed: the run's own, or the
@@ -1611,6 +1643,65 @@ pub(crate) mod tests {
         assert_eq!(
             decide(&measure(Some(0.1)), 8, 0, None, at(LATER)).others,
             None
+        );
+    }
+
+    #[test]
+    fn the_accounts_other_sessions_are_projected_by_what_they_spent_over_a_window() {
+        // A pass of 2026-12-06 just after the window reset: the other sessions had spent $8.55 over the last 30
+        // minutes, which as their pace for the five hours left (0.196 an hour) left room for none. Over the window
+        // they took about 0.11 an hour; here they spent $53 over the last five hours, the $8.55 of them the last.
+        let now: DateTime<Utc> = "2026-12-06T13:10:34Z".parse().unwrap();
+        let ago = |minutes: i64| (now - Duration::minutes(minutes)).timestamp() as f64;
+        let (account, run, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let spent = [
+            Spent {
+                session: Some(other),
+                account: Some(account),
+                steps: vec![(ago(200), 44.45), (ago(10), 8.55)],
+            },
+            // The run's own count over the last 30 minutes only.
+            Spent {
+                session: Some(run),
+                account: Some(account),
+                steps: vec![(ago(60), 5.0), (ago(5), 1.0)],
+            },
+            Spent {
+                session: Some(Uuid::now_v7()),
+                account: Some(Uuid::now_v7()),
+                steps: vec![(ago(5), 100.0)],
+            },
+        ];
+        let (own, others_spent) = split_spent(&spent, &HashSet::from([run]), account, now);
+        assert!((own - 1.0).abs() < 1e-9, "{own}");
+        assert!((others_spent - 53.0).abs() < 1e-9, "{others_spent}");
+        let fit = Fit {
+            per_dollar: 0.0110,
+            baseline: 0.0074,
+            intervals: 0,
+            hours: 0.0,
+            dollars: 0.0,
+        };
+        let projected = others(&fit, others_spent);
+        assert!((projected - 0.124).abs() < 1e-3, "{projected}");
+        let measure = |others| Measure {
+            now,
+            used: 0.0,
+            resets_at: Some("2026-12-06T18:10:00Z".parse().unwrap()),
+            limited: false,
+            rate: Some(0.086),
+            others: Some(others),
+            need: None,
+            basis: Basis::default(),
+        };
+        let pace = decide(&measure(projected), 2, 0, None, now + WINDOW * 2);
+        assert_eq!(pace.target, Some(1));
+        assert_eq!(pace.waiting, None);
+        assert_eq!(pace.others, Some(projected));
+        // As the last 30 minutes projected it.
+        assert_eq!(
+            decide(&measure(0.196), 2, 0, None, now + WINDOW * 2).target,
+            Some(0)
         );
     }
 
