@@ -115,6 +115,8 @@ struct Agent {
     cwd: String,
     /// Whether the endpoints the agent started without, as they didn't answer, answer now.
     late: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Who commits are by, for the task that keeps git's config up to date with them.
+    git_identities: Option<tokio::sync::watch::Sender<sloppod_protocol::link::GitIdentities>>,
 }
 
 impl Agent {
@@ -428,11 +430,14 @@ async fn run(
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
-                        Ok(ToSupervisor::GitIdentities(identities)) => {
-                            if let Err(e) = git_identity::write(&args.workdir.join(git_identity::DIR), &identities) {
-                                tracing::warn!(error = %e, "writing who commits are by");
+                        Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
+                            Some(keeper) => {
+                                keeper.send_replace(identities);
                             }
-                        }
+                            // An agent launched by a runtime that didn't send them: its environment names the
+                            // identity, which outranks the config.
+                            None => tracing::info!("not writing who commits are by for an agent started without"),
+                        },
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
@@ -629,10 +634,14 @@ async fn launch_agent(
             .map(|f| (f.name.clone(), f.len))
             .collect(),
         helpers: None,
-        env: agent_env,
+        env: agent_env.clone(),
         cwd: launch.cwd.clone(),
         late: (!missing.is_empty())
             .then(|| endpoints::watch(client, missing, endpoints::WATCH_EVERY)),
+        git_identities: launch
+            .git_identities
+            .clone()
+            .map(|identities| git_identity::keep(args.workdir.clone(), agent_env, identities)),
     })
 }
 
@@ -918,7 +927,7 @@ async fn prepare(
         ("push.default".to_owned(), "current".to_owned()),
     ];
     if let Some(identities) = &launch.git_identities {
-        git_identity::write(&args.workdir.join(git_identity::DIR), identities)?;
+        git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
         git_config.push((
             "include.path".to_owned(),
             git_identity::main_file(&args.workdir).display().to_string(),
