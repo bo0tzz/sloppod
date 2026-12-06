@@ -38,9 +38,6 @@ mod rebases;
 mod reviews;
 mod room;
 mod sent_links;
-mod session;
-#[cfg(test)]
-mod session_tests;
 mod skills;
 mod sources;
 mod spend;
@@ -66,7 +63,7 @@ use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
 use sloppod_accounts::credentials;
 use sloppod_base::{
-    capabilities, memini, paging, placement, pods, proxy, questions, toolhive, vault, watches,
+    capabilities, memini, paging, placement, pods, proxy, toolhive, vault, watches,
 };
 use sloppod_contracts::{Enforcer, PlacementBackend};
 use sloppod_db::{db, history, semantic, store};
@@ -74,6 +71,7 @@ use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_observe::{config, events, traces};
 use sloppod_protocol::api::Phase;
+use sloppod_session::session;
 use sqlx::PgPool;
 
 use crate::capabilities::{Part, Provider};

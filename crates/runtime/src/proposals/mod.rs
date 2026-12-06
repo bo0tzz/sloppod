@@ -12,12 +12,11 @@ mod report;
 mod skill;
 mod updates;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    Error, Followed, ProposalKind, RepoGrant, Result, SessionContext, ToolSpec, operation,
+    Error, Followed, ProposalKind, RepoGrant, Result, SessionContext, operation,
 };
 use sloppod_protocol::api::{Proposal, ProposalStatus, ReviewPolicy};
 use tracing::Instrument;
@@ -38,39 +37,7 @@ pub use pull_request_updates::PullRequestUpdates;
 pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_granted_as};
 pub use report::{REPORT, Report};
 pub use skill::ProposeSkill;
-
-#[derive(Default, Clone)]
-pub struct ProposalKinds {
-    by_kind: HashMap<String, Arc<dyn ProposalKind>>,
-}
-
-impl ProposalKinds {
-    pub fn register(&mut self, kind: Arc<dyn ProposalKind>) {
-        self.by_kind.insert(kind.kind(), kind);
-    }
-
-    pub fn get(&self, kind: &str) -> Option<&Arc<dyn ProposalKind>> {
-        self.by_kind.get(kind)
-    }
-
-    pub fn by_tool(&self, tool: &str) -> Option<&Arc<dyn ProposalKind>> {
-        self.by_kind.values().find(|k| k.tool().name == tool)
-    }
-
-    /// `proposal` with its kind's summary, as UIs get it.
-    pub fn summarized(&self, mut proposal: Proposal) -> Proposal {
-        proposal.summary = self
-            .get(&proposal.kind)
-            .map(|k| k.summary(&proposal.payload));
-        proposal
-    }
-
-    pub fn tools(&self) -> Vec<ToolSpec> {
-        let mut tools: Vec<ToolSpec> = self.by_kind.values().map(|k| k.tool()).collect();
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
-        tools
-    }
-}
+pub use sloppod_session::proposal_kinds::ProposalKinds;
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::new(e.to_string())
@@ -1332,7 +1299,7 @@ pub async fn detail(state: &AppState, id: Uuid, owner: &str) -> anyhow::Result<O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sloppod_contracts::Grant;
+    use sloppod_contracts::{Grant, ToolSpec};
 
     fn session(repos: &[&str]) -> SessionContext {
         SessionContext {
