@@ -18,6 +18,8 @@ use crate::{AppState, db};
 
 mod stamp;
 
+pub(crate) use stamp::TEMPORALITY;
+
 /// Where sessions send OTLP on the runtime's sessions port: `/otlp/v1/<signal>`, OTLP/HTTP's own paths.
 pub const PREFIX: &str = "/otlp";
 

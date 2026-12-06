@@ -6,6 +6,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
@@ -73,6 +74,21 @@ fn string(key: &str, value: &str) -> KeyValue {
     }
 }
 
+/// The label naming how a counter's or histogram's points add up, `delta` or `cumulative`: a store keeps both as they
+/// come, and they're read differently (`sum_over_time` and `increase`), so what reads them picks one by it.
+pub(crate) const TEMPORALITY: &str = "sloppod.temporality";
+
+/// Strips a counter's or histogram's point, and stamps it with [`TEMPORALITY`] when its temporality is known.
+fn strip_point(attributes: &mut Vec<KeyValue>, temporality: i32) {
+    strip(attributes);
+    let temporality = match AggregationTemporality::try_from(temporality) {
+        Ok(AggregationTemporality::Delta) => "delta",
+        Ok(AggregationTemporality::Cumulative) => "cumulative",
+        _ => return,
+    };
+    attributes.push(string(TEMPORALITY, temporality));
+}
+
 /// The session's resource in place of what the agent said about itself, keeping the rest (`service.name`, the host,
 /// the SDK). `service.name` stays the agent's unless it claims the runtime's, when it becomes the agent's name.
 fn stamp_resource(resource: &mut Option<Resource>, session: &[(String, String)], agent: &str) {
@@ -130,18 +146,26 @@ pub(super) fn stamp(
                                     .for_each(|p| strip(&mut p.attributes));
                             }
                             Some(Data::Sum(sum)) => {
-                                sum.data_points
-                                    .iter_mut()
-                                    .for_each(|p| strip(&mut p.attributes));
+                                sum.data_points.iter_mut().for_each(|p| {
+                                    strip_point(&mut p.attributes, sum.aggregation_temporality)
+                                });
                             }
-                            Some(Data::Histogram(histogram)) => histogram
-                                .data_points
-                                .iter_mut()
-                                .for_each(|p| strip(&mut p.attributes)),
-                            Some(Data::ExponentialHistogram(histogram)) => histogram
-                                .data_points
-                                .iter_mut()
-                                .for_each(|p| strip(&mut p.attributes)),
+                            Some(Data::Histogram(histogram)) => {
+                                histogram.data_points.iter_mut().for_each(|p| {
+                                    strip_point(
+                                        &mut p.attributes,
+                                        histogram.aggregation_temporality,
+                                    )
+                                })
+                            }
+                            Some(Data::ExponentialHistogram(histogram)) => {
+                                histogram.data_points.iter_mut().for_each(|p| {
+                                    strip_point(
+                                        &mut p.attributes,
+                                        histogram.aggregation_temporality,
+                                    )
+                                })
+                            }
                             Some(Data::Summary(summary)) => summary
                                 .data_points
                                 .iter_mut()
@@ -195,7 +219,7 @@ mod tests {
     use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValueList};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::metrics::v1::{
-        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
     };
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, span};
 
@@ -318,6 +342,59 @@ mod tests {
         assert_eq!(
             attributes(&gauge.data_points[0].attributes),
             [("type".to_owned(), "input".to_owned())]
+        );
+    }
+
+    #[test]
+    fn counters_say_how_their_points_add_up() {
+        let sum = |name: &str, temporality: AggregationTemporality| Metric {
+            name: name.into(),
+            data: Some(Data::Sum(Sum {
+                data_points: vec![NumberDataPoint {
+                    attributes: vec![
+                        string("sloppod.temporality", "delta"),
+                        string("model", "opus"),
+                    ],
+                    ..Default::default()
+                }],
+                aggregation_temporality: temporality as i32,
+                is_monotonic: true,
+            })),
+            ..Default::default()
+        };
+        let export = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![
+                        sum("delta", AggregationTemporality::Delta),
+                        sum("cumulative", AggregationTemporality::Cumulative),
+                        sum("unknown", AggregationTemporality::Unspecified),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session()).unwrap();
+        let export = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
+        let labels: Vec<_> = export.resource_metrics[0].scope_metrics[0]
+            .metrics
+            .iter()
+            .map(|metric| {
+                let Some(Data::Sum(sum)) = &metric.data else {
+                    panic!("not a sum");
+                };
+                attributes(&sum.data_points[0].attributes)
+            })
+            .collect();
+        let model = ("model".to_owned(), "opus".to_owned());
+        assert_eq!(
+            labels,
+            [
+                vec![model.clone(), (TEMPORALITY.into(), "delta".into())],
+                vec![model.clone(), (TEMPORALITY.into(), "cumulative".into())],
+                vec![model],
+            ]
         );
     }
 

@@ -56,6 +56,8 @@ fn without_actions(template: &str) -> String {
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
     let mut known: HashSet<String> = CLAUDE_CODE.iter().map(|&n| n.to_owned()).collect();
+    // Stamped on sessions' counters as they're forwarded.
+    known.insert(crate::telemetry::TEMPORALITY.to_owned());
     let mut metrics = crate::metrics::tests::emitted(&db).await;
     let emitted = crate::events::tests::emitted(db.clone()).await;
     metrics.extend(emitted.metrics);
