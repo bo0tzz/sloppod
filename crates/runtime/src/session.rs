@@ -3563,8 +3563,9 @@ impl Hub {
             return Ok(false);
         }
         // Due before the restart, which the new agent's start can follow at once.
+        let live = self.live(id);
         let added: Vec<String> = {
-            let mut state = self.live(id).state.lock().await;
+            let mut state = live.state.lock().await;
             let added: Vec<String> = agent
                 .new_servers(servers)
                 .into_iter()
@@ -3575,7 +3576,7 @@ impl Hub {
         };
         let restarted = self.restart_agent(id).await;
         if !matches!(restarted, Ok(true)) {
-            let mut state = self.live(id).state.lock().await;
+            let mut state = live.state.lock().await;
             state.tools_due.retain(|name| !added.contains(name));
         }
         restarted
