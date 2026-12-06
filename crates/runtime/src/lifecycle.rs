@@ -405,13 +405,23 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             session_id: id,
             image: state.config.session_image.clone(),
             labels,
-            env: vec![
+            env: [
                 ("SLOPPOD_URL".into(), state.config.runtime_url()),
                 ("SLOPPOD_TOKEN_FILE".into(), format!("{TOKEN_DIR}/token")),
                 ("HOME".into(), crate::placement::home_dir(WORKDIR)),
                 // On the volume, so scratch work outlives a restart of the pod.
                 ("TMPDIR".into(), format!("{WORKDIR}/tmp")),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                state
+                    .config
+                    .session_memory
+                    .as_deref()
+                    .and_then(crate::placement::build_jobs)
+                    .map(|jobs| ("CARGO_BUILD_JOBS".into(), jobs.to_string())),
+            )
+            .collect(),
             cpu: state.config.session_cpu.clone(),
             memory: state.config.session_memory.clone(),
             storage_size: storage_size(state, session, copy).await,

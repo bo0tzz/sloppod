@@ -21,7 +21,7 @@ Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` 
   - the runtime → the Kubernetes API, GitHub and Postgres
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
-- **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another. When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits. Size the nodes for the sessions you expect to have working at once; parked ones take no room. The runtime reads pods' `PodScheduled` condition, through its watch on session pods.
+- **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another. When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits. Size the nodes for the sessions you expect to have working at once; parked ones take no room. The runtime reads pods' `PodScheduled` condition, through its watch on session pods. Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4.
 
 ## Secrets
 
