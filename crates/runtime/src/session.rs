@@ -1344,13 +1344,19 @@ impl Hub {
                         .await;
                 }
             }
-            // The first message's files are written while it's still stored, so a link that goes meanwhile leaves it
-            // for the next agent rather than losing it.
-            let mut pending = pending;
-            let delivered = match pending.as_mut() {
-                Some(blocks) => self.deliver_uploads(id, &taken_for, blocks).await.is_ok(),
-                None => true,
-            };
+            // Every file the turn links to is written while the first message is still stored, so a link that goes
+            // meanwhile leaves it, and the rest of the batch, for the next agent rather than losing it.
+            let (mut pending, mut queued) = (pending, queued);
+            let mut delivered = true;
+            for blocks in pending
+                .iter_mut()
+                .chain(queued.iter_mut().map(|q| &mut q.blocks))
+            {
+                if self.deliver_uploads(id, &taken_for, blocks).await.is_err() {
+                    delivered = false;
+                    break;
+                }
+            }
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
             // the user's message, which is what the prompt's guidance about them tells the agent to expect.
             let mut blocks: Vec<Value> = queued

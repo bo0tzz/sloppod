@@ -4857,3 +4857,95 @@ async fn a_file_linked_by_a_prompt_and_a_steer_at_once_is_written_once() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_first_message_and_one_queued_behind_it_both_wait_for_a_link_that_went_mid_write() {
+    let mut h = Harness::starting().await;
+    h.agent.allow_uploads();
+    let (first_upload, first_link) = uploaded(&h, "brief.md", b"# Brief");
+    let (second_upload, second_link) = uploaded(&h, "data.csv", b"a,b");
+    let first = vec![json!({"type": "text", "text": "Start here"}), first_link];
+    h.store
+        .pending_prompts
+        .lock()
+        .unwrap()
+        .insert(h.id, first.clone());
+    let (hub, id) = (h.hub.clone(), h.id);
+    let queued =
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "And this"}, second_link]});
+    tokio::spawn(async move { hub.prompt(id, queued).await });
+    for _ in 0..100 {
+        if !h
+            .store
+            .queues
+            .lock()
+            .unwrap()
+            .get(&h.id)
+            .is_none_or(Vec::is_empty)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.hub
+        .agent_ready(
+            h.id,
+            &h.agent,
+            "agent-session".into(),
+            json!({}),
+            Some(first),
+        )
+        .await;
+    let (sent, _, _) = receive_upload(&mut h.to_agent).await;
+    assert_eq!(sent, first_upload);
+    h.agent.upload_written(
+        first_upload,
+        Some("/workspace/home/uploads/brief.md".into()),
+        None,
+    );
+    let (sent, _, _) = receive_upload(&mut h.to_agent).await;
+    assert_eq!(sent, second_upload);
+    h.agent.close();
+    h.hub.detach_agent(h.id, &h.agent).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        h.store.cleared_prompts.lock().unwrap().is_empty(),
+        "the first message is still stored"
+    );
+
+    let (tx, mut to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    agent.allow_uploads();
+    h.hub.attach_agent(h.id, agent.clone()).await;
+    let pending = h.store.pending_prompt(h.id).await.unwrap();
+    h.hub
+        .agent_ready(h.id, &agent, "agent-session".into(), json!({}), pending)
+        .await;
+    // The first file is written already; only the second goes again.
+    let (sent, _, _) = receive_upload(&mut to_agent).await;
+    assert_eq!(sent, second_upload);
+    agent.upload_written(
+        second_upload,
+        Some("/workspace/home/uploads/data.csv".into()),
+        None,
+    );
+    let request = next_prompt(&mut to_agent).await;
+    let text = prompt_text(&request);
+    assert!(
+        text.contains(&"Start here".to_owned()) && text.contains(&"And this".to_owned()),
+        "{text:?}"
+    );
+    let uris: Vec<Value> = prompt_links(&request)
+        .iter()
+        .map(|l| l["uri"].clone())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            json!("file:///workspace/home/uploads/brief.md"),
+            json!("file:///workspace/home/uploads/data.csv")
+        ]
+    );
+}
