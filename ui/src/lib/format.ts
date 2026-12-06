@@ -15,10 +15,18 @@ export function timeAgo(iso: string, now = Date.now()): string {
   const seconds = (Date.parse(iso) - now) / 1000;
   for (const [unit, size] of units) {
     if (Math.abs(seconds) >= size) {
+      // Days are counted on the calendar: 34 hours from Sunday evening is Tuesday morning, not "tomorrow".
+      if (unit === 'day') return relative.format(calendarDays(new Date(now), new Date(iso)), unit);
       return relative.format(Math.round(seconds / size), unit);
     }
   }
   return 'just now';
+}
+
+/** How many midnights lie between `from` and `to`, in local time: negative when `to` is earlier. */
+function calendarDays(from: Date, to: Date): number {
+  const day = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  return Math.round((day(to) - day(from)) / 86_400_000);
 }
 
 export function absoluteTime(iso: string): string {

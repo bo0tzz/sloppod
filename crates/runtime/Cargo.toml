@@ -21,6 +21,7 @@ sloppod-github.workspace = true
 sloppod-observe.workspace = true
 sloppod-protocol.workspace = true
 sloppod-session.workspace = true
+sloppod-work.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

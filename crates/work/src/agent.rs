@@ -193,7 +193,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                 context was compacted rather than relying on memory. `view: \"item\"` shows one item in full: its \
                 description, parts, links with their ids (for `unlink` and `link_status`) and history. Long lists \
                 come a page at a time, and say how to read on.",
-            "inputSchema": crate::paging::schema(json!({
+            "inputSchema": sloppod_base::paging::schema(json!({
                 "type": "object",
                 "properties": {
                     "graph": {"type": "string", "description": "The graph's id; defaults to the only one granted"},
@@ -369,7 +369,7 @@ pub async fn call(
             let pushed = session.writable_repo();
             let branch = match (text("branch"), pushed.as_ref()) {
                 (Some(branch), Some(pushed))
-                    if !crate::proposals::is_session_branch(pushed.branch, &branch) =>
+                    if !sloppod_github::names::is_session_branch(pushed.branch, &branch) =>
                 {
                     return Err(format!(
                         "`branch` is your session branch, {}, or one named after it",
@@ -425,7 +425,7 @@ async fn list(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("that graph is gone")?;
-    let window = crate::paging::Window::of(arguments, LIST_PAGE, LIST_MAX);
+    let window = sloppod_base::paging::Window::of(arguments, LIST_PAGE, LIST_MAX);
     match arguments["view"].as_str().unwrap_or("graph") {
         "frontier" => {
             let ready = super::frontier(db, owner, graph)
@@ -483,7 +483,7 @@ const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, u
     session should know; a later run starts a session on it from your branch and note. A session that hasn't wrapped \
     up by the end is parked still linked to its item, and a later run wakes it to carry on.\n";
 
-pub use crate::db::linked_work as linked;
+pub use sloppod_db::db::linked_work as linked;
 
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
@@ -822,7 +822,7 @@ mod tests {
         })
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn each_level_does_what_it_covers_and_no_more(db: PgPool) {
         let graph = super::super::create_graph(&db, "dev", "g")
             .await
@@ -974,7 +974,7 @@ mod tests {
         assert!(named.unwrap_err().contains("no work grant"));
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn an_approved_plan_moves_drops_and_reopens(db: PgPool) {
         let graph = super::super::create_graph(&db, "dev", "g")
             .await
@@ -1045,7 +1045,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_plan_carries_out_only_while_the_grant_still_covers_it(db: PgPool) {
         let graph = super::super::create_graph(&db, "dev", "g")
             .await
@@ -1102,7 +1102,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn tracking_never_reopens_a_drop_that_landed_first(db: PgPool) {
         // The agent's read saw it open; the owner's drop lands before its change takes the graph's lock.
         let graph = super::super::create_graph(&db, "dev", "g")
@@ -1142,7 +1142,7 @@ mod tests {
             "dropped"
         );
     }
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn only_the_user_approves_marking_an_item_unattended(db: PgPool) {
         let graph = super::super::create_graph(&db, "dev", "g")
             .await
@@ -1211,7 +1211,7 @@ mod tests {
         assert_eq!(read.param("level"), Some("read"));
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_session_is_told_its_graph_and_the_items_it_works_on(db: PgPool) {
         let graph = super::super::create_graph(&db, "dev", "sloppod")
             .await

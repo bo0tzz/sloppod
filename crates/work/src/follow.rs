@@ -13,7 +13,7 @@ use super::{
     Actor, LINK_COLUMNS, Link, WorkResult, kind_str, lock_item_graph, lock_link, record, settle,
     status_str, write_link_status,
 };
-use crate::credentials::Credentials;
+use sloppod_accounts::credentials::Credentials;
 
 /// Who the runtime's own changes are by, in an item's history.
 pub const RUNTIME: &str = "sloppod";
@@ -196,7 +196,7 @@ pub async fn opened(
     .await?;
     for (item, role) in items {
         for number in numbers {
-            let target = crate::pulls::pull_ref(repo, *number);
+            let target = sloppod_github::names::pull_ref(repo, *number);
             let mut tx = db.begin().await?;
             let graph = lock_item_graph(&mut tx, owner, item).await?;
             if let Some(link) = insert_link(&mut tx, item, &target, &role).await? {
@@ -348,20 +348,20 @@ pub async fn issues(db: &PgPool, credentials: &Credentials) -> WorkResult<usize>
 }
 
 /// Follows linked sessions, proposals and issues every [`POLL`].
-pub async fn run(state: crate::AppState) {
+pub async fn run(db: PgPool, credentials: std::sync::Arc<Credentials>) {
     let mut every = tokio::time::interval(POLL);
     loop {
         every.tick().await;
-        if let Err(e) = sessions(&state.db, None).await {
+        if let Err(e) = sessions(&db, None).await {
             tracing::warn!(error = ?e, "following linked sessions");
         }
-        if let Err(e) = proposals(&state.db, None).await {
+        if let Err(e) = proposals(&db, None).await {
             tracing::warn!(error = ?e, "following linked proposals");
         }
-        if let Err(e) = issues(&state.db, &state.credentials).await {
+        if let Err(e) = issues(&db, &credentials).await {
             tracing::warn!(error = ?e, "following linked issues");
         }
-        if let Err(e) = unfollowed(&state.db).await {
+        if let Err(e) = unfollowed(&db).await {
             tracing::warn!(error = ?e, "linking pull requests proposals opened");
         }
     }
@@ -440,8 +440,8 @@ mod tests {
     use sloppod_protocol::api::{ReviewPolicy, SessionKind};
 
     use super::*;
-    use crate::work::rules::State;
-    use crate::work::{NewItem, NewLink, create_graph, create_item, item, item_history};
+    use crate::rules::State;
+    use crate::{NewItem, NewLink, create_graph, create_item, item, item_history};
 
     const DEV: Actor = Actor {
         user: "dev",
@@ -464,7 +464,7 @@ mod tests {
             target: target.into(),
             role,
         };
-        crate::work::add_link(db, DEV, item, &new).await.unwrap();
+        crate::add_link(db, DEV, item, &new).await.unwrap();
     }
 
     async fn state(db: &PgPool, id: Uuid) -> String {
@@ -473,9 +473,9 @@ mod tests {
 
     async fn session(db: &PgPool) -> Uuid {
         let id = Uuid::new_v4();
-        crate::db::insert_session(
+        sloppod_db::db::insert_session(
             db,
-            crate::db::NewSessionRow {
+            sloppod_db::db::NewSessionRow {
                 id,
                 owner: "dev",
                 title: "t",
@@ -521,7 +521,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_merged_pull_request_finishes_its_item_as_the_runtime(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let fix = new_item(&db, graph, "fix").await;
@@ -552,7 +552,7 @@ mod tests {
             target: "o/r#7".into(),
             role: Role::Completes,
         };
-        crate::work::add_link(&db, eve, other, &new).await.unwrap();
+        crate::add_link(&db, eve, other, &new).await.unwrap();
 
         let moved = follow(
             &db,
@@ -591,7 +591,7 @@ mod tests {
         assert_eq!(by_runtime, ["link_status", "state"]);
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn the_last_part_s_merge_leaves_its_parent_to_its_issue(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let parent = new_item(&db, graph, "telemetry").await;
@@ -672,7 +672,7 @@ mod tests {
 
     /// As with #405: the session that did the last part still holds it open at the merge, so its item only waits on its
     /// issue once that session settles. It's told at the merge; another session isn't.
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn the_last_part_s_session_is_told_before_it_settles(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(state(&db, parts[1]).await, "active");
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_proposal_s_pull_request_joins_its_session_s_items(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -765,7 +765,7 @@ mod tests {
             let db = db.clone();
             async move { item(&db, "dev", id).await.unwrap().unwrap().links }
         };
-        let pr = |links: Vec<crate::work::Link>| {
+        let pr = |links: Vec<crate::Link>| {
             links
                 .into_iter()
                 .find(|l| l.kind == "pull_request")
@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(links(background).await.len(), 4);
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_pull_request_linking_missed_at_execution_is_made_up_once(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -828,7 +828,7 @@ mod tests {
         )
         .await;
         // Carried out, but the runtime stopped before linking what it opened.
-        let proposal = crate::db::insert_proposal(
+        let proposal = sloppod_db::db::insert_proposal(
             &db,
             worker,
             "github.pr.create",
@@ -846,15 +846,15 @@ mod tests {
         .await
         .unwrap();
         unfollowed(&db).await.unwrap();
-        let pull = |links: Vec<crate::work::Link>| links.into_iter().find(|l| l.target == "o/r#12");
+        let pull = |links: Vec<crate::Link>| links.into_iter().find(|l| l.target == "o/r#12");
         let linked = pull(item(&db, "dev", fix).await.unwrap().unwrap().links).unwrap();
         // Once made up, it's left be, also after the user unlinks it.
-        crate::work::remove_link(&db, DEV, linked.id).await.unwrap();
+        crate::remove_link(&db, DEV, linked.id).await.unwrap();
         unfollowed(&db).await.unwrap();
         assert!(pull(item(&db, "dev", fix).await.unwrap().unwrap().links).is_none());
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_session_link_is_found_however_its_id_was_written(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -873,7 +873,7 @@ mod tests {
     }
 
     /// A session that settled with its pull requests landed (#509) has finished its work, and one woken again hasn't.
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_settled_session_finishes_its_link(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -886,14 +886,16 @@ mod tests {
             Role::Completes,
         )
         .await;
-        crate::db::set_settled(&db, worker, true).await.unwrap();
-        crate::db::set_phase(&db, worker, sloppod_protocol::api::Phase::Parked)
+        sloppod_db::db::set_settled(&db, worker, true)
+            .await
+            .unwrap();
+        sloppod_db::db::set_phase(&db, worker, sloppod_protocol::api::Phase::Parked)
             .await
             .unwrap();
         sessions(&db, None).await.unwrap();
         assert_eq!(stored_status(&db, fix).await, "finished");
         assert_eq!(state(&db, fix).await, "done");
-        crate::db::set_phase(&db, worker, sloppod_protocol::api::Phase::Starting)
+        sloppod_db::db::set_phase(&db, worker, sloppod_protocol::api::Phase::Starting)
             .await
             .unwrap();
         sessions(&db, None).await.unwrap();
@@ -901,7 +903,7 @@ mod tests {
         assert_eq!(state(&db, fix).await, "active");
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn older_links_name_their_ids_canonically_once_each(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -925,12 +927,10 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::raw_sql(include_str!(
-            "../../../db/migrations/0030_work_link_ids.sql"
-        ))
-        .execute(&db)
-        .await
-        .unwrap();
+        sqlx::raw_sql(include_str!("../../db/migrations/0030_work_link_ids.sql"))
+            .execute(&db)
+            .await
+            .unwrap();
         for item in [one, two] {
             let links = super::super::item(&db, "dev", item)
                 .await
@@ -950,7 +950,7 @@ mod tests {
 
     /// The release a session's prompt teaches: an item a running session stops working on is free again, and stays
     /// free after the follower's next round.
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn an_item_a_running_session_lets_go_of_stays_free(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -965,15 +965,15 @@ mod tests {
             target: worker.to_string(),
             role: Role::Related,
         };
-        let claim = crate::work::add_link(&db, DEV, fix, &new).await.unwrap();
+        let claim = crate::add_link(&db, DEV, fix, &new).await.unwrap();
         sessions(&db, None).await.unwrap();
         assert_eq!(state(&db, fix).await, "active");
-        crate::work::remove_link(&db, DEV, claim.id).await.unwrap();
+        crate::remove_link(&db, DEV, claim.id).await.unwrap();
         sessions(&db, None).await.unwrap();
         assert_eq!(state(&db, fix).await, "open");
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn session_links_follow_the_session(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
         let worker = session(&db).await;
@@ -1004,7 +1004,7 @@ mod tests {
             .unwrap();
         sessions(&db, None).await.unwrap();
         assert_eq!(state(&db, fix).await, "active");
-        let report = crate::db::insert_proposal(
+        let report = sloppod_db::db::insert_proposal(
             &db,
             worker,
             "sloppod.session.report",
@@ -1032,7 +1032,7 @@ mod tests {
         assert_eq!(state(&db, fix).await, State::Done.as_str());
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn proposal_links_follow_the_proposal(db: PgPool) {
         use sloppod_protocol::api::ProposalStatus;
 
@@ -1046,7 +1046,7 @@ mod tests {
             ProposalStatus::Withdrawn,
             ProposalStatus::Failed,
         ] {
-            let proposal = crate::db::insert_proposal(
+            let proposal = sloppod_db::db::insert_proposal(
                 &db,
                 worker,
                 "github.issue.create",
@@ -1086,16 +1086,18 @@ mod tests {
         assert_eq!(proposals(&db, None).await.unwrap(), 0);
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn linked_issues_and_pull_requests_are_polled(db: PgPool) {
-        use crate::credentials::GITHUB_APP;
+        use sloppod_accounts::credentials::GITHUB_APP;
 
         let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
-        let credentials =
-            Credentials::new(db.clone(), crate::vault::Vault::from_base64(&key).unwrap())
-                .await
-                .unwrap();
-        let (_, app) = crate::github::tests::fake_github().await;
+        let credentials = Credentials::new(
+            db.clone(),
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        let (_, app) = sloppod_github::tests::fake_github().await;
         credentials
             .add_github_client("dev", GITHUB_APP, json!({}), app)
             .await;

@@ -47,7 +47,7 @@ fn pull(target: &str) -> NewLink {
     }
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn graphs_are_their_owners_own(db: PgPool) {
     let graph = create_graph(&db, "dev", " sloppod ").await.unwrap();
     assert_eq!(graph.name, "sloppod");
@@ -94,7 +94,7 @@ async fn graphs_are_their_owners_own(db: PgPool) {
     assert!(super::item(&db, "dev", item.id).await.unwrap().is_none());
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn the_frontier_follows_blocks_parts_and_ranks(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let design = add(&db, graph, "design", None).await;
@@ -167,7 +167,7 @@ async fn the_frontier_follows_blocks_parts_and_ranks(db: PgPool) {
     assert!(item.blocked_by.is_empty());
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn links_and_parts_move_items(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let epic = add(&db, graph, "epic", None).await;
@@ -227,7 +227,7 @@ async fn links_and_parts_move_items(db: PgPool) {
     assert_eq!(state(&db, retry.id).await, "done");
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn changes_are_recorded_and_undone_by_their_inverse(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let item = add(&db, graph, "draft", None).await;
@@ -337,7 +337,7 @@ async fn changes_are_recorded_and_undone_by_their_inverse(db: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn what_the_rules_finished_reopens_when_its_cause_goes(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let fix = add(&db, graph, "fix", None).await;
@@ -386,7 +386,7 @@ async fn what_the_rules_finished_reopens_when_its_cause_goes(db: PgPool) {
     ));
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_link_whose_status_changed_isnt_unmade_over_it(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let item = add(&db, graph, "item", None).await;
@@ -414,7 +414,7 @@ async fn a_link_whose_status_changed_isnt_unmade_over_it(db: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_state_an_undo_restores_still_follows_its_cause(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let item = add(&db, graph, "item", None).await;
@@ -434,9 +434,9 @@ async fn a_state_an_undo_restores_still_follows_its_cause(db: PgPool) {
 
 async fn session(db: &PgPool) -> Uuid {
     let id = Uuid::now_v7();
-    crate::db::insert_session(
+    sloppod_db::db::insert_session(
         db,
-        crate::db::NewSessionRow {
+        sloppod_db::db::NewSessionRow {
             id,
             owner: "dev",
             title: "test",
@@ -455,7 +455,7 @@ async fn session(db: &PgPool) -> Uuid {
     id
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_session_started_for_an_item_claims_it_once(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let fix = add(&db, graph, "fix", None).await;
@@ -494,7 +494,7 @@ async fn a_session_started_for_an_item_claims_it_once(db: PgPool) {
     ));
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_changed_description_clears_the_unattended_mark(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let item = add(&db, graph, "fix", None).await;
@@ -558,7 +558,7 @@ fn wrapping(session: Uuid, note: &str) -> WrapUp {
     }
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_wrapped_up_item_is_handed_back_with_its_note_and_mark(db: PgPool) {
     let graph = create_graph(&db, "dev", "g").await.unwrap().id;
     let item = add(&db, graph, "fix", None).await;

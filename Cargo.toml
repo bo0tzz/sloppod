@@ -19,6 +19,7 @@ sloppod-github = { path = "crates/github" }
 sloppod-observe = { path = "crates/observe" }
 sloppod-protocol = { path = "crates/protocol" }
 sloppod-session = { path = "crates/session" }
+sloppod-work = { path = "crates/work" }
 
 agent-client-protocol-schema = "1.12.0"
 anyhow = "1.0.104"
