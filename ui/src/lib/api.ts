@@ -132,6 +132,19 @@ export type FetchedSkill = {
   /** Against the skill it would replace, when one was named. */
   changes?: SkillChange[];
 };
+
+/** A skill a session proposes for the user (`sloppod.skill.save`): written into the proposal (`contents`) or from a
+ * repository pinned to a commit (`git`), updating the user's skill of its name when they had one (`replaces`). */
+export type SkillProposalPayload = {
+  name: string;
+  description: string;
+  reason: string;
+  git: SkillSource | null;
+  files: SkillFileInfo[];
+  contents: SkillFile[] | null;
+  replaces: string | null;
+};
+
 /** What a session has open for the user to answer. */
 export type Waiting = {
   /** Proposals awaiting a decision. */
@@ -550,6 +563,10 @@ export type ProposalDetail = Proposal & {
   layers?: { diff: string; commits: { sha: string; message: string }[] }[];
   /** Issue updates: each issue whose title or body they replace, as it is now. */
   current?: { number: number; title: string; body: string }[];
+  /** `sloppod.skill.save`: what it changes from the user's skill of its name, or every file as added for a new one. */
+  changes?: SkillChange[];
+  /** `sloppod.skill.save`: the user's skill of its name, as it is now. */
+  existing?: { id: string; git: SkillSource | null } | null;
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */

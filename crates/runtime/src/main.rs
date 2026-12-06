@@ -274,6 +274,10 @@ async fn main() -> anyhow::Result<()> {
         credentials.clone(),
     )));
     proposals.register(Arc::new(proposals::GrantRequest::new(db.clone())));
+    proposals.register(Arc::new(proposals::ProposeSkill::new(
+        db.clone(),
+        credentials.clone(),
+    )));
     proposals.register(Arc::new(work::agent::WorkPlan::new(db.clone())));
 
     let mut agents = adapter::Agents::default();

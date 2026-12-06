@@ -30,6 +30,7 @@
     type ProposalEdits,
     type PullRequestPayload,
     type RepoGrantPayload,
+    type SkillProposalPayload,
     type StackPayload,
   } from '#lib/api.ts';
   import { diffStats, diffTexts, parseUnifiedDiff } from '#lib/diff.ts';
@@ -49,6 +50,7 @@
   import Markdown from './Markdown.svelte';
   import PullRequestChanges from './PullRequestChanges.svelte';
   import ReviewHistory from './ReviewHistory.svelte';
+  import SkillChanges from './SkillChanges.svelte';
 
   let {
     proposal,
@@ -131,6 +133,7 @@
   const summary = $derived(proposalSummary(shown));
   const stack = $derived(shown.kind === 'github.stack.create' ? (shown.payload as StackPayload) : null);
   const plan = $derived(shown.kind === 'sloppod.work.plan' ? planChanges(shown) : null);
+  const skill = $derived(shown.kind === 'sloppod.skill.save' ? (shown.payload as SkillProposalPayload) : null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -317,7 +320,7 @@
 <Dialog
   title={proposalKinds[kind]?.title ?? 'Proposal'}
   icon={summary.icon}
-  size={pr || stack ? 'giant' : issues ? 'large' : 'medium'}
+  size={pr || stack ? 'giant' : issues || skill ? 'large' : 'medium'}
   onClose={requestClose}
   onEscapeKeydown={onEscape}
 >
@@ -409,6 +412,10 @@
                 <li class="text-danger">{failure.title}: {failure.error}</li>
               {/each}
             </ul>
+          </Alert>
+        {:else if shown.status === 'executed' && skill}
+          <Alert color="success" size="small" title={skill.replaces ? 'Skill updated' : 'Skill added'}>
+            Your sessions get {skill.name} from their agent's next start. It's in <a class="underline" href="/settings">Settings</a> with your other skills.
           </Alert>
         {:else if shown.status === 'failed'}
           <Alert color="danger" size="small" title="Execution failed">{shown.error ?? 'Unknown error'}</Alert>
@@ -507,6 +514,8 @@
               pull requests from it. Merging stays with you.
             </Text>
           </div>
+        {:else if skill}
+          {@render skillProposal(skill)}
         {:else if plan}
           <div class="flex flex-col gap-3">
             <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
@@ -758,4 +767,41 @@
       Loading the changes…
     </div>
   {/if}
+{/snippet}
+
+{#snippet skillProposal(skill: SkillProposalPayload)}
+  <div class="flex flex-col gap-3" data-testid="skill-proposal">
+    <div class="flex flex-col gap-1">
+      <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
+      <Text size="small">{skill.description}</Text>
+      <Text color="muted" size="small">
+        {#if skill.git}
+          From <a class="underline" href="https://github.com/{skill.git.repo}/tree/{skill.git.commit}/{skill.git.path}" target="_blank" rel="noopener noreferrer"
+            >{skill.git.repo}{skill.git.path ? `/${skill.git.path}` : ''}</a
+          >
+          at <span class="font-mono">{skill.git.commit.slice(0, 7)}</span>,
+        {:else}
+          Written by the session,
+        {/if}
+        {skill.files.length} file{skill.files.length === 1 ? '' : 's'}. Its scripts would run in all your sessions’ pods.
+      </Text>
+    </div>
+    <div class="flex flex-col gap-1">
+      <Text size="small" fontWeight="semi-bold">The agent's reason</Text>
+      <p class="bg-light-100 rounded-xl p-3 text-sm whitespace-pre-wrap" data-testid="proposal-reason">{skill.reason || 'No reason given.'}</p>
+    </div>
+    {#if detail?.changes}
+      <Text size="small" fontWeight="semi-bold">
+        {detail.existing ? `What changes from your ${skill.name}` : 'Its files'}
+      </Text>
+      {#if skill.replaces && detail.existing?.id !== skill.replaces}
+        <Alert color="warning" size="small">Your skill {skill.name} that this updates was deleted or renamed since it was proposed, so approving it fails.</Alert>
+      {:else if !skill.replaces && detail.existing}
+        <Alert color="warning" size="small">You've added a skill named {skill.name} since this was proposed, so approving it fails.</Alert>
+      {/if}
+      <SkillChanges changes={detail.changes} />
+    {:else if !detail}
+      {@render loadingChanges()}
+    {/if}
+  </div>
 {/snippet}

@@ -129,3 +129,37 @@ export async function handleSkills(req, res, parts, { json, readBody }) {
   }
   return json(res, 404, { error: 'not found' });
 }
+
+/** A `sloppod.skill.save` proposal's payload for `contents` written by a session, as the runtime prepares it. */
+export function proposedSkill(contents, reason) {
+  const parsed = parse(contents);
+  const current = skills.find((skill) => skill.name === parsed.name);
+  return {
+    ...parsed,
+    reason,
+    git: null,
+    files: view({ contents }).files,
+    contents,
+    replaces: current?.id ?? null,
+  };
+}
+
+/** A skill proposal's detail: what it changes from the user's skill of its name, or every file as added. */
+export function proposedSkillDetail(payload) {
+  const current = skills.find((skill) => skill.name === payload.name);
+  return {
+    changes: changes(current?.contents ?? [], payload.contents),
+    existing: current ? { id: current.id, git: current.git ?? null } : null,
+  };
+}
+
+/** Carries out a skill proposal as the user's own save; says why it fails, if it does. */
+export function saveProposedSkill(payload) {
+  const current = skills.find((skill) => skill.name === payload.name);
+  if (payload.replaces ? current?.id !== payload.replaces : current) return { error: `the user's skill ${payload.name} changed since this was proposed` };
+  const now = new Date().toISOString();
+  const stored = current ?? { id: randomUUID(), created_at: now };
+  Object.assign(stored, { name: payload.name, description: payload.description, git: undefined, contents: payload.contents, updated_at: now });
+  if (!current) skills.push(stored);
+  return { id: stored.id };
+}

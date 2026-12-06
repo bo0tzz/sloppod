@@ -246,7 +246,7 @@ fn source_path(path: &str) -> SkillResult<String> {
 }
 
 /// Fetches the skill in `path` of `repo` at `reference` (a branch, tag or commit), with the commit it named.
-async fn fetch(
+pub(crate) async fn fetch(
     github: &GitHubApp,
     repo: &str,
     path: &str,
@@ -464,7 +464,7 @@ pub struct FileInfo {
     pub executable: bool,
 }
 
-fn file_infos(files: &[SkillFile]) -> Vec<FileInfo> {
+pub(crate) fn file_infos(files: &[SkillFile]) -> Vec<FileInfo> {
     files
         .iter()
         .map(|f| FileInfo {
@@ -589,12 +589,47 @@ pub async fn save(
     skill: &Skill,
     git: Option<&GitSource>,
 ) -> SkillResult<Uuid> {
+    Ok(save_for(db, owner, id, skill, git, None).await?.0)
+}
+
+/// The skill `proposal` saved, if it was carried out.
+pub async fn saved_by(db: &PgPool, proposal: Uuid) -> sqlx::Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_as::<_, (Uuid,)>("select skill_id from skill_proposals where proposal = $1")
+            .bind(proposal)
+            .fetch_optional(db)
+            .await?
+            .map(|(id,)| id),
+    )
+}
+
+/// Saves a skill as `save` does, for `proposal` when one carries it out: its receipt is written with the skill, and
+/// one already there (it was carried out before a restart) is answered with, changing nothing, so what the owner did
+/// to the skill since stands. Says whether it saved.
+pub async fn save_for(
+    db: &PgPool,
+    owner: &str,
+    id: Option<Uuid>,
+    skill: &Skill,
+    git: Option<&GitSource>,
+    proposal: Option<Uuid>,
+) -> SkillResult<(Uuid, bool)> {
     let mut tx = db.begin().await?;
     // One owner's saves one at a time, so two can't each find room for themselves and together go over.
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('sloppod.skills:' || $1, 0))")
         .bind(owner)
         .execute(&mut *tx)
         .await?;
+    if let Some(proposal) = proposal {
+        let saved: Option<(Uuid,)> =
+            sqlx::query_as("select skill_id from skill_proposals where proposal = $1")
+                .bind(proposal)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((saved,)) = saved {
+            return Ok((saved, false));
+        }
+    }
     if let Some(id) = id {
         let theirs: Option<(Uuid,)> =
             sqlx::query_as("select id from skills where id = $1 and owner = $2")
@@ -695,8 +730,15 @@ pub async fn save(
         .execute(&mut *tx)
         .await?;
     }
+    if let Some(proposal) = proposal {
+        sqlx::query("insert into skill_proposals (proposal, skill_id) values ($1, $2)")
+            .bind(proposal)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
-    Ok(id)
+    Ok((id, true))
 }
 
 pub async fn delete(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<bool> {
@@ -776,7 +818,7 @@ fn body_limit() -> axum::extract::DefaultBodyLimit {
 
 /// A file as the API takes and gives it: its content as text, or base64 for one that isn't UTF-8.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ApiFile {
+pub(crate) struct ApiFile {
     path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
@@ -787,7 +829,7 @@ struct ApiFile {
 }
 
 impl ApiFile {
-    fn from_file(file: SkillFile) -> Self {
+    pub(crate) fn from_file(file: SkillFile) -> Self {
         let (content, content_b64) = match String::from_utf8(file.content) {
             Ok(text) => (Some(text), None),
             Err(e) => (
@@ -803,7 +845,7 @@ impl ApiFile {
         }
     }
 
-    fn into_file(self) -> SkillResult<SkillFile> {
+    pub(crate) fn into_file(self) -> SkillResult<SkillFile> {
         let content = match (self.content, self.content_b64) {
             (Some(text), None) => text.into_bytes(),
             (None, Some(b64)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -864,7 +906,7 @@ async fn github(state: &AppState, owner: &str) -> SkillResult<std::sync::Arc<Git
     })
 }
 
-fn is_commit(sha: &str) -> bool {
+pub(crate) fn is_commit(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

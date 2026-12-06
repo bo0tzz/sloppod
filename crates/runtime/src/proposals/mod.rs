@@ -9,6 +9,7 @@ mod pull_request;
 mod pull_request_updates;
 mod repo_access;
 mod report;
+mod skill;
 mod updates;
 
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ pub use pull_request::{PullRequest, Stack};
 pub use pull_request_updates::PullRequestUpdates;
 pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_granted_as};
 pub use report::{REPORT, Report};
+pub use skill::ProposeSkill;
 
 #[derive(Default, Clone)]
 pub struct ProposalKinds {

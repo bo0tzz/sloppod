@@ -2,9 +2,8 @@
   import { Alert, Button, Checkbox, Field, Heading, IconButton, Input, Text, Textarea, modalManager } from '@immich/ui';
   import { mdiClose, mdiGithub, mdiPencilOutline, mdiPlus, mdiRefresh, mdiTrashCanOutline } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { api, type FetchedSkill, type Skill, type SkillChange, type SkillFile } from '#lib/api.ts';
-  import DiffView from '#lib/components/DiffView.svelte';
-  import { parseUnifiedDiff } from '#lib/diff.ts';
+  import { api, type FetchedSkill, type Skill, type SkillFile } from '#lib/api.ts';
+  import SkillChanges from '#lib/components/SkillChanges.svelte';
   import { opensForAdding } from '#lib/forms.ts';
 
   /** The user's skills (#403): every one of their work sessions gets them, written where its agent loads skills. */
@@ -148,16 +147,6 @@
       loadError = errorMessage(e);
     }
   }
-
-  function describe(change: SkillChange) {
-    const parts: string[] = [];
-    if (change.sizes) {
-      const [before, after] = change.sizes;
-      parts.push(`${before ?? 'none'} → ${after ?? 'none'} bytes`);
-    }
-    if (change.executable !== undefined) parts.push(change.executable ? 'now executable' : 'no longer executable');
-    return parts.join(', ');
-  }
 </script>
 
 {#snippet writeForm(title: string)}
@@ -237,21 +226,7 @@
           </Text>
         </div>
         {#if fetched.changes}
-          {#if fetched.changes.length === 0}
-            <Text size="small" data-testid="skill-unchanged">Nothing changes.</Text>
-          {:else}
-            <div class="flex flex-col gap-2" data-testid="skill-changes">
-              {#each fetched.changes as change (change.path)}
-                {@const parsed = change.patch ? parseUnifiedDiff(change.patch)?.[0] : undefined}
-                {#if parsed}
-                  <DiffView diff={{ ...parsed, path: change.path }} open={change.status !== 'removed'} wrap />
-                {/if}
-                {#if !parsed || describe(change)}
-                  <Text size="small" class="font-mono">{change.path}: {change.status}{describe(change) ? `, ${describe(change)}` : ''}</Text>
-                {/if}
-              {/each}
-            </div>
-          {/if}
+          <SkillChanges changes={fetched.changes} />
         {:else}
           <details class="text-sm">
             <summary class="cursor-pointer">SKILL.md and its files</summary>
