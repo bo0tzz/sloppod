@@ -1250,10 +1250,16 @@ mod tests {
             name(credentials.used(&session, CLAUDE).await.unwrap()).as_deref(),
             Some("Work")
         );
-        let (used, next) =
-            crate::limits::fall_back(&credentials, &db, &session, CLAUDE, Utc::now())
-                .await
-                .unwrap();
+        let (used, next) = crate::limits::fall_back(
+            &credentials,
+            &db,
+            &Default::default(),
+            &session,
+            CLAUDE,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (name(used).as_deref(), name(next).as_deref()),
             (Some("Work"), Some("Personal"))
@@ -1266,10 +1272,16 @@ mod tests {
 
         // Then Personal is attached, and hits its limit too: nothing is left to fall back to.
         credentials.attach(&session, CLAUDE).await.unwrap();
-        let (used, next) =
-            crate::limits::fall_back(&credentials, &db, &session, CLAUDE, Utc::now())
-                .await
-                .unwrap();
+        let (used, next) = crate::limits::fall_back(
+            &credentials,
+            &db,
+            &Default::default(),
+            &session,
+            CLAUDE,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (name(used).as_deref(), name(next).as_deref()),
             (Some("Personal"), None)

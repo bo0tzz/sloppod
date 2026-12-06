@@ -67,7 +67,56 @@
     ]
   },
   "annotations": {
-    "list": []
+    "list": [
+      {
+        "name": "Quota limits",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "red",
+        "expr": "sum by (event.name, sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.name, sloppod.quota.why) (increase(sloppod.events{event.name=~\"sloppod.quota.limited|sloppod.quota.unlimited\", sloppod.credential.owner=~\"$owner\"}[1m])) > 0",
+        "step": "1m",
+        "titleFormat": "{{event.name}}",
+        "textFormat": "{{sloppod.credential.kind}} account {{sloppod.credential.name}} of {{sloppod.credential.owner}} ({{sloppod.quota.why}})",
+        "tagKeys": "sloppod.credential.name,sloppod.quota.why",
+        "useValueForTime": false
+      },
+      {
+        "name": "Quota resets",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "enable": false,
+        "hide": false,
+        "iconColor": "blue",
+        "expr": "sum by (sloppod.credential.owner, sloppod.credential.kind, sloppod.credential.name, sloppod.quota.window) (increase(sloppod.events{event.name=\"sloppod.quota.reset\", sloppod.credential.owner=~\"$owner\"}[1m])) > 0",
+        "step": "1m",
+        "titleFormat": "{{sloppod.quota.window}} window reset",
+        "textFormat": "{{sloppod.credential.kind}} account {{sloppod.credential.name}} of {{sloppod.credential.owner}}",
+        "tagKeys": "sloppod.credential.name,sloppod.quota.window",
+        "useValueForTime": false
+      },
+      {
+        "name": "Account fallbacks",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "orange",
+        "expr": "sum by (sloppod.session.owner, sloppod.credential.kind, sloppod.credential.from, sloppod.credential.to) (increase(sloppod.events{event.name=\"sloppod.quota.fell_back\", sloppod.session.owner=~\"$owner\"}[1m])) > 0",
+        "step": "1m",
+        "titleFormat": "A session fell back to another account",
+        "textFormat": "{{sloppod.credential.kind}} account {{sloppod.credential.from}} to {{sloppod.credential.to}}, of {{sloppod.session.owner}}",
+        "tagKeys": "sloppod.credential.kind",
+        "useValueForTime": false
+      }
+    ]
   },
   "links": [
     {
