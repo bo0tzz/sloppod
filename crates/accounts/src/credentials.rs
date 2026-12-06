@@ -6,15 +6,14 @@ use std::sync::Arc;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sloppod_contracts::{SessionContext, SessionRole};
+use sloppod_base::memini::MeminiAdmin;
+use sloppod_base::vault::Vault;
+use sloppod_contracts::{Grant, SessionContext, SessionRole};
+use sloppod_github::GitHubApp;
 use sloppod_protocol::api::{Credential, NewCredential};
 use sqlx::{FromRow, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
-
-use crate::github::GitHubApp;
-use crate::memini::MeminiAdmin;
-use crate::vault::Vault;
 
 pub use sloppod_base::credential_kinds::{
     CHATGPT, CLAUDE, ENDPOINT, GITHUB_APP, GITHUB_USER, MEMINI, TOKEN,
@@ -33,6 +32,12 @@ const KINDS: &[&str] = &[
 /// Codex's OAuth client and token endpoint, which refresh a ChatGPT login.
 const CHATGPT_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+
+/// The accounts a model grant names, in the order they're used (ADR 29), if it names any.
+pub fn accounts(grant: &Grant) -> Option<Vec<&str>> {
+    let ids = grant.params.get("credentials")?.as_array()?;
+    Some(ids.iter().filter_map(Value::as_str).collect())
+}
 
 /// A ChatGPT login's tokens, as stored. Refresh tokens are single-use, so the runtime is their only holder.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -367,9 +372,9 @@ impl Credentials {
                 if let Err(why) = user_token_shape(&secret) {
                     return Ok(Err(Invalid(why.into())));
                 }
-                let token = match crate::github::inspect_user_token(
+                let token = match sloppod_github::inspect_user_token(
                     &self.http,
-                    crate::github::API,
+                    sloppod_github::API,
                     &secret,
                 )
                 .await?
@@ -671,8 +676,8 @@ impl Credentials {
         let Some(ids) = session
             .grants
             .iter()
-            .find(|g| crate::capabilities::account_kind(&g.capability) == Some(kind))
-            .and_then(crate::grants::accounts)
+            .find(|g| sloppod_base::capabilities::account_kind(&g.capability) == Some(kind))
+            .and_then(accounts)
         else {
             return Ok(None);
         };
@@ -928,11 +933,11 @@ impl Credentials {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl Credentials {
     /// Stores `client` as one of the owner's GitHub credentials of `kind`, with `config`, without asking GitHub, the
     /// App as the default, and returns its id.
-    pub(crate) async fn add_github_client(
+    pub async fn add_github_client(
         &self,
         owner: &str,
         kind: &str,
@@ -962,7 +967,6 @@ impl Credentials {
 mod tests {
     use base64::Engine;
     use serde_json::json;
-    use sloppod_contracts::Grant;
 
     use super::*;
 
@@ -988,9 +992,9 @@ mod tests {
 
     async fn session_with(db: &PgPool, owner: &str, grants: &[Grant]) -> Uuid {
         let id = Uuid::now_v7();
-        crate::db::insert_session(
+        sloppod_db::db::insert_session(
             db,
-            crate::db::NewSessionRow {
+            sloppod_db::db::NewSessionRow {
                 id,
                 owner,
                 title: "test",
@@ -1010,7 +1014,10 @@ mod tests {
     }
 
     async fn grant_of(db: &PgPool, session: Uuid, capability: &str) -> Grant {
-        let row = crate::db::get_session(db, session).await.unwrap().unwrap();
+        let row = sloppod_db::db::get_session(db, session)
+            .await
+            .unwrap()
+            .unwrap();
         row.grants()
             .into_iter()
             .find(|g| g.capability == capability)
@@ -1018,14 +1025,14 @@ mod tests {
     }
 
     fn named(grant: &Grant) -> Vec<String> {
-        crate::grants::accounts(grant)
+        accounts(grant)
             .unwrap_or_default()
             .into_iter()
             .map(str::to_owned)
             .collect()
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_model_grant_names_every_account_default_first_and_keeps_them(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let personal = add(&credentials, "dev", claude("Personal")).await;
@@ -1059,7 +1066,7 @@ mod tests {
         credentials.set_default("dev", personal.id).await.unwrap();
         assert_eq!(named(&grant_of(&db, session, "model").await), ids);
         let later = session_with(&db, "dev", &[]).await;
-        crate::db::add_grant(&db, later, &Grant::new("model", json!({})))
+        sloppod_db::db::add_grant(&db, later, &Grant::new("model", json!({})))
             .await
             .unwrap();
         assert_eq!(
@@ -1082,7 +1089,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_session_uses_the_first_account_its_grant_names_that_is_still_there(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let personal = add(&credentials, "dev", claude("Personal")).await;
@@ -1154,7 +1161,7 @@ mod tests {
         assert_eq!(used(&unnamed).await.as_deref(), Some("Another"));
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_session_moves_to_the_next_account_while_one_is_at_its_limit(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1208,83 +1215,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-    async fn a_limit_is_kept_against_the_account_that_was_used(db: PgPool) {
-        let credentials = credentials(db.clone()).await;
-        let work = add(&credentials, "dev", claude("Work")).await;
-        let personal = add(&credentials, "dev", claude("Personal")).await;
-        let session = SessionContext {
-            session_id: "s".into(),
-            owner: "dev".into(),
-            grants: vec![Grant::new(
-                "model",
-                json!({"credentials": [work.id.to_string(), personal.id.to_string()]}),
-            )],
-            role: SessionRole::Work,
-        };
-        let name = |row: Option<CredentialRow>| row.map(|r| r.name);
-        let attached = match credentials.attach(&session, CLAUDE).await.unwrap() {
-            Account::Found(row) => row.name,
-            _ => unreachable!(),
-        };
-        assert_eq!(attached, "Work");
-        // Work's report that it's limited comes before the turn fails: the account chosen now moves on, but the
-        // failure is still Work's.
-        let rejected = crate::quota::Observation {
-            observed_at: Utc::now(),
-            limited: true,
-            resets_at: Some(Utc::now() + chrono::Duration::hours(1)),
-            windows: Default::default(),
-        };
-        crate::quota::store(&db, work.id, &rejected).await.unwrap();
-        assert_eq!(
-            name(credentials.used(&session, CLAUDE).await.unwrap()).as_deref(),
-            Some("Work")
-        );
-        let (used, next) = crate::limits::fall_back(
-            &credentials,
-            &db,
-            &Default::default(),
-            &session,
-            CLAUDE,
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            (name(used).as_deref(), name(next).as_deref()),
-            (Some("Work"), Some("Personal"))
-        );
-        assert!(
-            !crate::quota::is_limited(&db, personal.id, Utc::now())
-                .await
-                .unwrap()
-        );
-
-        // Then Personal is attached, and hits its limit too: nothing is left to fall back to.
-        credentials.attach(&session, CLAUDE).await.unwrap();
-        let (used, next) = crate::limits::fall_back(
-            &credentials,
-            &db,
-            &Default::default(),
-            &session,
-            CLAUDE,
-            Utc::now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            (name(used).as_deref(), name(next).as_deref()),
-            (Some("Personal"), None)
-        );
-        assert!(
-            crate::quota::is_limited(&db, personal.id, Utc::now())
-                .await
-                .unwrap()
-        );
-    }
-
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_limit_with_no_known_reset_is_tried_again_after_a_while(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1322,49 +1253,7 @@ mod tests {
         assert_eq!(used().await, "Work");
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-    async fn a_wait_ends_when_a_limit_with_no_known_reset_is_tried_again(db: PgPool) {
-        let credentials = credentials(db.clone()).await;
-        let work = add(&credentials, "dev", claude("Work")).await;
-        let personal = add(&credentials, "dev", claude("Personal")).await;
-        let session = SessionContext {
-            session_id: "s".into(),
-            owner: "dev".into(),
-            grants: vec![Grant::new(
-                "model",
-                json!({"credentials": [work.id.to_string(), personal.id.to_string()]}),
-            )],
-            role: SessionRole::Work,
-        };
-        let now = Utc::now();
-        // Work said it's limited 20 minutes ago, without a reset; Personal is limited for five hours.
-        let unknown = crate::quota::Observation {
-            observed_at: now - chrono::Duration::minutes(20),
-            limited: true,
-            resets_at: None,
-            windows: Default::default(),
-        };
-        crate::quota::store(&db, work.id, &unknown).await.unwrap();
-        let known = crate::quota::Observation {
-            observed_at: now,
-            limited: true,
-            resets_at: Some(now + chrono::Duration::hours(5)),
-            windows: Default::default(),
-        };
-        crate::quota::store(&db, personal.id, &known).await.unwrap();
-        let lasts = crate::limits::lasts(&credentials, &db, CLAUDE, &session, now).await;
-        // Within the database's microseconds of Work's probe deadline, not Personal's reset.
-        let Some(crate::limits::Lasts::Until(until)) = lasts else {
-            panic!("{lasts:?}");
-        };
-        let deadline = unknown.observed_at + crate::quota::PROBE_AFTER;
-        assert!(
-            (until - deadline).num_milliseconds().abs() < 1,
-            "{until} {deadline}"
-        );
-    }
-
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_report_is_kept_against_the_account_attached_when_it_came(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let work = add(&credentials, "dev", claude("Work")).await;
@@ -1396,71 +1285,6 @@ mod tests {
             .unwrap();
         assert_eq!(name(reported).as_deref(), Some("Work"));
     }
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-    async fn the_owner_gives_a_model_grant_only_their_own_accounts_of_its_kind(db: PgPool) {
-        let credentials = credentials(db.clone()).await;
-        let personal = add(&credentials, "dev", claude("Personal")).await;
-        let work = add(&credentials, "dev", claude("Work")).await;
-        let theirs = add(&credentials, "someone", claude("Theirs")).await;
-        let model = Grant::new("model", json!({}));
-        let given = async |grant: &Grant, ids: &[Uuid]| {
-            let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
-            crate::grants::accounts_given(&credentials, "dev", grant, &ids)
-                .await
-                .unwrap()
-                .map(|rows| rows.into_iter().map(|r| r.name).collect::<Vec<_>>())
-        };
-        assert_eq!(
-            given(&model, &[work.id, personal.id]).await.unwrap(),
-            ["Work", "Personal"]
-        );
-        assert!(
-            given(&model, &[])
-                .await
-                .unwrap_err()
-                .contains("at least one")
-        );
-        assert!(given(&model, &[theirs.id]).await.is_err());
-        assert!(
-            given(&model, &[work.id, work.id])
-                .await
-                .unwrap_err()
-                .contains("twice")
-        );
-        assert!(
-            given(&Grant::new("codex", json!({})), &[work.id])
-                .await
-                .is_err()
-        );
-        assert!(
-            given(&Grant::new("github", json!({})), &[work.id])
-                .await
-                .is_err()
-        );
-        // An endpoint grant's endpoint is its model's: it changes with the model, never on its own (#461).
-        let endpoint = add(&credentials, "dev", {
-            let mut config = serde_json::Map::new();
-            config.insert("url".into(), json!("http://litellm:4000"));
-            config.insert("models".into(), json!("qwen3"));
-            NewCredential {
-                kind: ENDPOINT.into(),
-                name: "litellm".into(),
-                config,
-                secret: "sk".into(),
-            }
-        })
-        .await;
-        let refused = given(
-            &Grant::new(
-                "endpoint",
-                json!({"credentials": [endpoint.id.to_string()]}),
-            ),
-            &[endpoint.id],
-        )
-        .await
-        .unwrap_err();
-        assert!(refused.contains("model selector"), "{refused}");
-    }
     async fn defaults(credentials: &Credentials) -> Vec<String> {
         let rows = credentials.list("dev").await.unwrap();
         rows.into_iter()
@@ -1469,7 +1293,7 @@ mod tests {
             .collect()
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_grant_s_github_token_is_used_as_it_is_and_never_swapped_for_the_app(db: PgPool) {
         let credentials = credentials(db.clone()).await;
         let id = Uuid::now_v7();
@@ -1509,7 +1333,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn an_endpoint_needs_its_url_and_models(db: PgPool) {
         let credentials = credentials(db).await;
         let endpoint = |url: &str, models: Value| {
@@ -1588,7 +1412,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_github_user_token_has_to_be_fine_grained(db: PgPool) {
         let credentials = credentials(db).await;
         for (secret, why) in [
@@ -1608,7 +1432,7 @@ mod tests {
         assert_eq!(user_token_shape("github_pat_11ABC"), Ok(()));
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn two_first_credentials_at_once_leave_one_default(db: PgPool) {
         let credentials = credentials(db).await;
         let (a, b) = tokio::join!(
@@ -1619,7 +1443,7 @@ mod tests {
         assert_eq!(defaults(&credentials).await.len(), 1);
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn deleting_the_default_while_another_is_chosen_leaves_one_default(db: PgPool) {
         let credentials = credentials(db).await;
         let x = credentials

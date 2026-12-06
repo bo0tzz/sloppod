@@ -21,11 +21,7 @@ pub fn narrowed(grant: &Grant) -> Option<Value> {
     Some(params)
 }
 
-/// The accounts a model grant names, in the order they're used (ADR 29), if it names any.
-pub fn accounts(grant: &Grant) -> Option<Vec<&str>> {
-    let ids = grant.params.get("credentials")?.as_array()?;
-    Some(ids.iter().filter_map(Value::as_str).collect())
-}
+pub use crate::credentials::accounts;
 
 /// The accounts the owner gives a model grant, in order, checked (ADR 29): at least one, each one of theirs of the
 /// grant's kind, none twice. The first is the one it uses; putting another first is ADR 20's account switch.
