@@ -70,8 +70,8 @@ pub trait SessionStore: Send + Sync {
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>>;
     /// Keeps questions the session's agent asked with `ask_user`, until they're answered.
     async fn save_question(&self, id: Uuid, question: Uuid, questions: &Value) -> sqlx::Result<()>;
-    /// Forgets an answered question.
-    async fn forget_question(&self, question: Uuid) -> sqlx::Result<()>;
+    /// Forgets an answered question, giving when it was asked, if it was still kept.
+    async fn forget_question(&self, question: Uuid) -> sqlx::Result<Option<DateTime<Utc>>>;
     /// Every kept question, `(session, question, questions)`, oldest first, for after a restart.
     async fn questions(&self) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>>;
     /// The session's first message as prompt blocks, until a turn has started with it.
@@ -195,7 +195,7 @@ impl SessionStore for PgStore {
         db::save_question(&self.0, id, question, questions).await
     }
 
-    async fn forget_question(&self, question: Uuid) -> sqlx::Result<()> {
+    async fn forget_question(&self, question: Uuid) -> sqlx::Result<Option<DateTime<Utc>>> {
         db::forget_question(&self.0, question).await
     }
 
@@ -471,18 +471,17 @@ pub mod memory {
             Ok(())
         }
 
-        async fn forget_question(&self, question: Uuid) -> sqlx::Result<()> {
+        async fn forget_question(&self, question: Uuid) -> sqlx::Result<Option<DateTime<Utc>>> {
             if self
                 .fail_forgetting_questions
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
                 return Err(sqlx::Error::PoolTimedOut);
             }
-            self.questions
-                .lock()
-                .unwrap()
-                .retain(|(_, q, _)| *q != question);
-            Ok(())
+            let mut questions = self.questions.lock().unwrap();
+            let kept = questions.len();
+            questions.retain(|(_, q, _)| *q != question);
+            Ok((questions.len() < kept).then(Utc::now))
         }
 
         async fn questions(&self) -> sqlx::Result<Vec<(Uuid, Uuid, Value)>> {

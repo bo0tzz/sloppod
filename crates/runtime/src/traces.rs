@@ -11,26 +11,32 @@
 //! What starts later, from a span, links back to it: a sub-session's turns to its spawn, a reviewer's to the proposal
 //! it reviews. The proposal's review rounds are its children, written once each has its verdict. Those contexts are
 //! kept with the session and the proposal, so they hold across a restart.
+//!
+//! What lasts longer than the runtime stays up between deploys is written once it ends, from its start as the database
+//! has it, rather than held open: an autopilot run, a question to the user, a highlight, a session's active stretch.
+//! A run's span has a context worked out from its id, so the sessions it starts link to it before it's written.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{
-    Link, Span as _, SpanContext, SpanKind, Status, TraceContextExt, TraceId, Tracer as _,
-    TracerProvider as _,
+    Link, Span as _, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId,
+    TraceState, Tracer as _, TracerProvider as _,
 };
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
+use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SdkTracer, SdkTracerProvider};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::texts::Texts;
 
 /// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
 #[derive(Clone, Default)]
@@ -43,6 +49,89 @@ struct Inner {
     turns: Mutex<HashMap<Uuid, Running>>,
     /// The span each session was started from, which its turns link to.
     started_from: Mutex<HashMap<Uuid, SpanContext>>,
+    /// Where the attributes of the session a span is about are read from.
+    sessions: OnceLock<(PgPool, Arc<Texts>)>,
+}
+
+thread_local! {
+    /// The ids the next span built on this thread takes, for a span whose context was worked out before it's written.
+    static NEXT_IDS: Cell<Option<(TraceId, SpanId)>> = const { Cell::new(None) };
+}
+
+/// Random ids, unless [`NEXT_IDS`] says which.
+#[derive(Debug, Default)]
+struct Ids(RandomIdGenerator);
+
+impl IdGenerator for Ids {
+    fn new_trace_id(&self) -> TraceId {
+        NEXT_IDS
+            .get()
+            .map_or_else(|| self.0.new_trace_id(), |(trace, _)| trace)
+    }
+
+    fn new_span_id(&self) -> SpanId {
+        NEXT_IDS
+            .get()
+            .map_or_else(|| self.0.new_span_id(), |(_, span)| span)
+    }
+}
+
+/// A tracer provider whose spans take the ids [`NEXT_IDS`] says.
+fn builder() -> opentelemetry_sdk::trace::TracerProviderBuilder {
+    SdkTracerProvider::builder().with_id_generator(Ids::default())
+}
+
+/// A span written after the fact, from `start` to `end`.
+pub struct Written {
+    pub name: &'static str,
+    /// The span it's under, as a traceparent; with none, it's the root of a trace of its own.
+    pub parent: Option<String>,
+    /// Its own context, when that was worked out before it was written ([`autopilot_run`]).
+    pub context: Option<SpanContext>,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub attributes: Vec<KeyValue>,
+    /// What happened meanwhile: name, when, attributes.
+    pub events: Vec<(&'static str, DateTime<Utc>, Vec<KeyValue>)>,
+}
+
+impl Written {
+    pub fn new(name: &'static str, start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+        Self {
+            name,
+            parent: None,
+            context: None,
+            start,
+            end,
+            attributes: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn attribute(mut self, key: &'static str, value: impl Into<opentelemetry::Value>) -> Self {
+        self.attributes.push(KeyValue::new(key, value));
+        self
+    }
+}
+
+/// The context of autopilot run `run`'s span, worked out from its id: the sessions it starts link to it while it goes,
+/// and it's written when the run stops.
+pub fn autopilot_run(run: Uuid) -> SpanContext {
+    let bytes = run.as_bytes();
+    let mut span = [0; 8];
+    span.copy_from_slice(&bytes[8..]);
+    SpanContext::new(
+        TraceId::from_bytes(*bytes),
+        SpanId::from_bytes(span),
+        TraceFlags::SAMPLED,
+        false,
+        TraceState::NONE,
+    )
+}
+
+/// A span's context as a W3C `traceparent`.
+pub fn traceparent_of(context: &SpanContext) -> Option<String> {
+    traceparent(&Context::new().with_remote_span_context(context.clone()))
 }
 
 struct Running {
@@ -82,7 +171,7 @@ impl Traces {
             resource = resource.with_attribute(KeyValue::new("service.version", version.clone()));
         }
         Self::with_provider(
-            SdkTracerProvider::builder()
+            builder()
                 .with_resource(resource.build())
                 .with_batch_exporter(exporter)
                 .build(),
@@ -95,16 +184,22 @@ impl Traces {
             provider,
             turns: Mutex::default(),
             started_from: Mutex::default(),
+            sessions: OnceLock::new(),
         })))
+    }
+
+    /// Reads the attributes of the session a span is about ([`Traces::finished_about`]) from `db`.
+    pub fn read_sessions_from(&self, db: PgPool, texts: Arc<Texts>) {
+        if let Some(inner) = &self.0 {
+            let _ = inner.sessions.set((db, texts));
+        }
     }
 
     /// Traces kept in memory, for tests to read.
     #[cfg(test)]
     pub fn in_memory() -> (Self, opentelemetry_sdk::trace::InMemorySpanExporter) {
         let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
-        let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
+        let provider = builder().with_simple_exporter(exporter.clone()).build();
         (Self::with_provider(provider), exporter)
     }
 
@@ -267,21 +362,61 @@ impl Traces {
         end: DateTime<Utc>,
         attributes: Vec<KeyValue>,
     ) {
+        let mut span = Written::new(name, start, end);
+        span.parent = parent.map(str::to_owned);
+        span.attributes = attributes;
+        self.write(span);
+    }
+
+    /// Writes `span`, which has ended.
+    pub fn write(&self, span: Written) {
         let Some(inner) = &self.0 else {
             return;
         };
-        let parent = parent
+        let parent = span
+            .parent
+            .as_deref()
             .and_then(remote)
             .map(|parent| Context::new().with_remote_span_context(parent))
             .unwrap_or_default();
-        let mut span = inner
+        NEXT_IDS.set(
+            span.context
+                .as_ref()
+                .map(|context| (context.trace_id(), context.span_id())),
+        );
+        let mut written = inner
             .tracer
-            .span_builder(name)
+            .span_builder(span.name)
             .with_kind(SpanKind::Internal)
-            .with_start_time(SystemTime::from(start))
-            .with_attributes(attributes)
+            .with_start_time(SystemTime::from(span.start))
+            .with_attributes(span.attributes)
             .start_with_context(&inner.tracer, &parent);
-        span.end_with_timestamp(SystemTime::from(end));
+        NEXT_IDS.set(None);
+        for (name, at, attributes) in span.events {
+            written.add_event_with_timestamp(name, SystemTime::from(at), attributes);
+        }
+        written.end_with_timestamp(SystemTime::from(span.end));
+    }
+
+    /// Writes `span`, about `session`: it carries the session's attributes, as events about it do (`crate::events`).
+    /// In the background, as reading them takes a query.
+    pub fn finished_about(&self, session: Uuid, mut span: Written) {
+        let Some(inner) = self.0.clone() else {
+            return;
+        };
+        let traces = self.clone();
+        tokio::spawn(async move {
+            let attributes = match inner.sessions.get() {
+                Some((db, texts)) => crate::telemetry::session_attributes(db, session, texts).await,
+                None => vec![("sloppod.session.id".to_owned(), session.to_string())],
+            };
+            span.attributes.extend(
+                attributes
+                    .into_iter()
+                    .map(|(key, value)| KeyValue::new(key, value)),
+            );
+            traces.write(span);
+        });
     }
 
     fn running(&self, session: Uuid, turn: &Context, prompt: &Context) {
@@ -531,6 +666,79 @@ mod tests {
         let round = named(&spans, "sloppod.review_round");
         assert_eq!(round.parent_span_id, remote(parent).unwrap().span_id());
         assert_eq!(round.start_time, SystemTime::from(start));
+    }
+
+    #[test]
+    fn a_run_is_written_with_the_context_its_sessions_link_to() {
+        let (traces, exporter) = Traces::in_memory();
+        let run = Uuid::now_v7();
+        let context = autopilot_run(run);
+        let session = Uuid::now_v7();
+        // As `keep_started_from` has it, less the database.
+        let started_from = remote(&traceparent_of(&context).unwrap()).unwrap();
+        traces
+            .0
+            .as_ref()
+            .unwrap()
+            .started_from
+            .lock()
+            .unwrap()
+            .insert(session, started_from);
+        drop(traces.turn(session));
+        let start = Utc::now() - chrono::Duration::hours(3);
+        let mut span = Written::new("sloppod.autopilot.run", start, Utc::now())
+            .attribute("sloppod.autopilot.end", "done");
+        span.context = Some(context.clone());
+        span.events.push((
+            "sloppod.autopilot.session",
+            start + chrono::Duration::minutes(1),
+            vec![KeyValue::new("sloppod.session.id", session.to_string())],
+        ));
+        traces.write(span);
+        // What's built next has ids of its own again.
+        drop(traces.turn(Uuid::now_v7()));
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let written = named(&spans, "sloppod.autopilot.run");
+        assert_eq!(written.span_context.trace_id(), context.trace_id());
+        assert_eq!(written.span_context.span_id(), context.span_id());
+        assert_eq!(written.parent_span_id, SpanId::INVALID);
+        assert_eq!(written.start_time, SystemTime::from(start));
+        assert_eq!(written.events.events[0].name, "sloppod.autopilot.session");
+        let turns: Vec<_> = spans
+            .iter()
+            .filter(|span| span.name == "sloppod.turn")
+            .collect();
+        assert_eq!(
+            turns[0].links.links[0].span_context.span_id(),
+            context.span_id()
+        );
+        assert_ne!(turns[1].span_context.trace_id(), context.trace_id());
+        assert_ne!(turns[1].span_context.span_id(), context.span_id());
+    }
+
+    #[tokio::test]
+    async fn a_span_about_a_session_carries_its_id() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        traces.finished_about(
+            session,
+            Written::new("sloppod.question", Utc::now(), Utc::now())
+                .attribute("sloppod.question.end", "answered"),
+        );
+        for _ in 0..100 {
+            if !exporter.get_finished_spans().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let spans = exporter.get_finished_spans().unwrap();
+        let question = named(&spans, "sloppod.question");
+        assert!(
+            question
+                .attributes
+                .contains(&KeyValue::new("sloppod.session.id", session.to_string()))
+        );
     }
 
     /// Keeps the names of the spans exported, which the in-memory exporter forgets on shutdown.

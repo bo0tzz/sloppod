@@ -359,18 +359,7 @@ impl Sink {
                 .labels
                 .push(KeyValue::new(text.key(), self.texts.of(text).to_owned()));
         }
-        let attributes =
-            match crate::telemetry::session_resource(&self.db, session, &self.texts).await {
-                Ok(Some(resource)) => resource
-                    .into_iter()
-                    .filter(|(key, _)| key.starts_with("sloppod."))
-                    .collect(),
-                Ok(None) => vec![("sloppod.session.id".to_owned(), session.to_string())],
-                Err(e) => {
-                    tracing::warn!(%session, error = %e, "reading a session for an event about it");
-                    vec![("sloppod.session.id".to_owned(), session.to_string())]
-                }
-            };
+        let attributes = crate::telemetry::session_attributes(&self.db, session, &self.texts).await;
         self.write(&attributes, event);
     }
 

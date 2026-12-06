@@ -353,6 +353,9 @@ async fn main() -> anyhow::Result<()> {
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
+    state
+        .traces
+        .read_sessions_from(state.db.clone(), state.texts.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
     state.hub.set_waker(Arc::new(move |id, why| {
@@ -602,7 +605,7 @@ async fn reconcile(state: &AppState) {
         }
         let interrupted = matches!(session.phase(), Phase::Working | Phase::Waiting);
         state.hub.set_phase(session.id, Phase::Disconnected).await;
-        if let Err(e) = lifecycle::place(state, &session).await {
+        if let Err(e) = lifecycle::place(state, &session, "runtime_restarted").await {
             tracing::error!(session = %session.id, error = %e, "reconciling session");
         }
         if interrupted {

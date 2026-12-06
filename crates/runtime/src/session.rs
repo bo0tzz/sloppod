@@ -2048,8 +2048,17 @@ impl Hub {
                     .await;
                 if !kept {
                     tracing::warn!(session = %id, "keeping an answered question, as its answer couldn't be stored");
-                } else if let Err(e) = self.store.forget_question(key).await {
-                    tracing::warn!(session = %id, error = %e, "forgetting an answered question");
+                } else {
+                    match self.store.forget_question(key).await {
+                        Ok(Some(asked)) => {
+                            let how = answer["action"].as_str().unwrap_or("cancel");
+                            self.trace_question(id, asked, how);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(session = %id, error = %e, "forgetting an answered question")
+                        }
+                    }
                 }
             }
         }
@@ -2992,6 +3001,20 @@ impl Hub {
         Ok(key)
     }
 
+    /// Writes a question that closed as a span from when it was asked (#487): how long the session waited on the user.
+    /// `how` is the answer's action (`accept`, `decline`, `cancel`) or `withdrawn`.
+    fn trace_question(&self, id: Uuid, asked: DateTime<Utc>, how: &str) {
+        let end = match how {
+            "accept" => "answered",
+            "decline" => "declined",
+            "cancel" => "cancelled",
+            other => other,
+        };
+        let span = crate::traces::Written::new("sloppod.question", asked, self.now())
+            .attribute("sloppod.question.end", end.to_owned());
+        self.traces().finished_about(id, span);
+    }
+
     /// The agent takes back a question it asked with `ask_user` that no longer applies, saying why: it closes for the
     /// user, stops counting as waiting, and is kept out of the restart's restore; the chat says it was withdrawn. The
     /// agent is told nothing: it did this itself, and nothing answers it.
@@ -3015,7 +3038,8 @@ impl Hub {
         }
         // Forgotten for good first: if that can't be done, it stays open and can be withdrawn again, rather than
         // closing now and coming back after a restart.
-        self.store
+        let asked_at = self
+            .store
             .forget_question(key)
             .await
             .map_err(|e| format!("couldn't withdraw the question, it stays open: {e}"))?;
@@ -3037,6 +3061,9 @@ impl Hub {
                 tool_call_id: None,
             },
         );
+        if let Some(asked_at) = asked_at {
+            self.trace_question(id, asked_at, "withdrawn");
+        }
         let asked = questions[0]["question"].as_str().unwrap_or_default();
         self.record(
             id,

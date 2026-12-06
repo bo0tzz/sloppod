@@ -32,3 +32,16 @@ async fn wake_due(state: &AppState) {
         state.hub.broadcast_highlight(&row.to_api());
     }
 }
+
+/// Writes a highlight the user saw, or the agent took back, as a span from when it was made (#487).
+pub fn trace_closed(state: &AppState, row: &db::HighlightRow) {
+    let (end, at) = match (row.seen_at, row.retracted_at) {
+        (Some(at), _) => ("seen", at),
+        (None, Some(at)) => ("retracted", at),
+        (None, None) => return,
+    };
+    let span = crate::traces::Written::new("sloppod.highlight", row.created_at, at)
+        .attribute("sloppod.highlight.id", row.id.to_string())
+        .attribute("sloppod.highlight.end", end);
+    state.traces.finished_about(row.session_id, span);
+}

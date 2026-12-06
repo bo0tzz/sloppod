@@ -204,7 +204,7 @@ pub async fn start_session(
     {
         tracing::warn!(session = %id, error = ?e, "posting a session on the board");
     }
-    if let Err(e) = place(state, &row).await {
+    if let Err(e) = place(state, &row, "started").await {
         state
             .hub
             .set_phase(id, sloppod_protocol::api::Phase::Stopped)
@@ -365,7 +365,7 @@ pub async fn sweep_expired_grants(state: &AppState) {
 }
 
 /// Makes sure a session's pod and egress policy exist.
-pub async fn place(state: &AppState, session: &db::SessionRow) -> anyhow::Result<()> {
+pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
     if let Err(e) = ensure_memini_key(state, session).await {
         tracing::warn!(session = %session.id, error = %e, "minting the session's memini key; no memory");
     }
@@ -415,6 +415,7 @@ pub async fn place(state: &AppState, session: &db::SessionRow) -> anyhow::Result
             clone_from: copy.map(|parent| parent.to_string()),
         })
         .await?;
+    db::begin_stretch(&state.db, session.id, why).await?;
     Ok(())
 }
 
@@ -577,12 +578,41 @@ pub async fn park_quiet(
 async fn suspend(state: &AppState, id: Uuid, why: &'static str) -> anyhow::Result<()> {
     state.placement.suspend(&id.to_string()).await?;
     state.events.emit(id, crate::events::parked(why));
+    trace_stretch(state, id, "parked", Some(why)).await;
     // A parked session holds no listener; waking applies its policy again. Startup releases what's left here.
     // It's parked already, so no apply after this one gives its pod egress again.
     if let Err(e) = state.hub.release_egress(id, &*state.enforcer).await {
         tracing::warn!(session = %id, error = %e, "releasing a parked session's egress");
     }
     Ok(())
+}
+
+/// Ends the session's active stretch, as its pod went (`parked`, with why, or `stopped`), and writes it as a span
+/// from when the pod came up (#487).
+async fn trace_stretch(
+    state: &AppState,
+    id: Uuid,
+    end: &'static str,
+    parked: Option<&'static str>,
+) {
+    let (started, woken) = match db::end_stretch(&state.db, id).await {
+        Ok(Some(stretch)) => stretch,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(session = %id, error = %e, "ending a session's active stretch");
+            return;
+        }
+    };
+    let mut span =
+        crate::traces::Written::new("sloppod.session.active", started, chrono::Utc::now())
+            .attribute("sloppod.wake.why", woken)
+            .attribute("sloppod.session.end", end);
+    if let Some(why) = parked {
+        span = span
+            .attribute("sloppod.park.why", why)
+            .attribute("sloppod.session.finished", why == "finished");
+    }
+    state.traces.finished_about(id, span);
 }
 
 /// How long a session has to have been quiet before its pod is replaced for a newer session image.
@@ -801,7 +831,7 @@ pub async fn sweep_copied_workspaces(state: &AppState) {
             continue;
         };
         if !advance_dropped_copy(&*state.placement, &state.db, &session, || {
-            place(state, &session)
+            place(state, &session, "started")
         })
         .await
         {
@@ -951,7 +981,7 @@ async fn wake_as(
             db::set_woken_for_news(&state.db, session.id, news).await?;
             // Woken, it has more to do, and declares itself done again once it has.
             db::set_finished(&state.db, session.id, None).await?;
-            place(state, &current).await?;
+            place(state, &current, why).await?;
             db::set_unarchived(&state.db, session.id).await?;
             state
                 .events
@@ -1240,6 +1270,7 @@ pub async fn remove_session(state: &AppState, session: &db::SessionRow) -> anyho
     state.hub.stop(id).await?;
     state.tool_streams.forget(id);
     state.placement.delete(&id.to_string()).await?;
+    trace_stretch(state, id, "stopped", None).await;
     state.hub.remove_egress(id, &*state.enforcer).await?;
     remove_keys(state, session).await
 }

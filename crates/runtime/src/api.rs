@@ -1322,6 +1322,9 @@ async fn mark_highlight_seen(
         .await?
         .ok_or_else(not_found)?;
     let marked = db::mark_highlight_seen(&state.db, id, highlight).await?;
+    if let db::Marked::Seen(row) = &marked {
+        crate::highlights::trace_closed(&state, row);
+    }
     state.hub.note_highlight_seen(id, &marked).await;
     let row = marked.row().ok_or_else(not_found)?;
     let highlight = row.to_api();
