@@ -774,7 +774,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((version, running, local_proxy, fetch_transcript, restart, git_identities)) =
+    let Some((version, running, local_proxy, fetch_transcript, restart, takes_identities)) =
         hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -791,7 +791,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if restart {
         agent.allow_restart();
     }
-    if git_identities {
+    if takes_identities {
         agent.allow_git_identities();
     }
     state.hub.attach_agent(session_id, agent.clone()).await;

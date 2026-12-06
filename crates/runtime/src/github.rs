@@ -2112,7 +2112,7 @@ pub(crate) mod tests {
         State(fake): State<Arc<Fake>>,
         axum::extract::Query(page): axum::extract::Query<HashMap<String, usize>>,
     ) -> Json<Value> {
-        if page["page"] > 1 {
+        if page.get("page").copied().unwrap_or(1) > 1 {
             return Json(json!([]));
         }
         Json(json!([{"id": fake.installation.load(Ordering::SeqCst)}]))
