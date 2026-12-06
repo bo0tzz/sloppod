@@ -324,6 +324,19 @@ pub fn per_slot(spent: f64, slots_taken: &[Reading]) -> Option<f64> {
     (hours * 3600.0 >= LEAST_MEASURED.num_seconds() as f64 && spent > 0.0).then(|| spent / hours)
 }
 
+/// A run's rate by spend, from `live`, what its sessions spent over the `slot_hours` they held its slots in the last
+/// [`SPENT_OVER`], and `finished`, what its finished sessions took per hour of slot time on average, when that's known.
+/// A session spends fastest while it reads itself in, so until the slot time covers the whole of [`SPENT_OVER`] the
+/// live rate counts by the share of it measured and the finished sessions' for the rest: `blend`, or `spend` once
+/// it's all live or there's nothing finished to lean on.
+fn leaned(live: f64, slot_hours: f64, finished: Option<f64>) -> (f64, &'static str) {
+    let share = slot_hours / (SPENT_OVER.num_seconds() as f64 / 3600.0);
+    match finished {
+        Some(finished) if share < 1.0 => (share * live + (1.0 - share) * finished, "blend"),
+        _ => (live, "spend"),
+    }
+}
+
 /// The hours sessions held a run's slots over `slots_taken`, the gauge of them: each reading holds until the next.
 fn slot_hours(slots_taken: &[Reading]) -> f64 {
     slots_taken
@@ -347,7 +360,9 @@ pub struct Basis {
     pub per_slot: Option<f64>,
     /// How long the sessions it goes by held a slot on average, in hours ([`slot_time`]).
     pub held_hours: Option<f64>,
-    /// What the rate is by: `spend`, or `slots`, the account's whole rise over the time the run's slots were held.
+    /// What the rate is by: `spend`; `blend`, the run's spend leaning on its finished sessions' while it has measured
+    /// less than [`SPENT_OVER`] of slot time ([`leaned`]); or `slots`, the account's whole rise over the time the run's
+    /// slots were held.
     pub rate_by: Option<&'static str>,
     /// Where the need came from: what the run's finished sessions spent (`run_spend`), or the owner's earlier runs'
     /// (`earlier_spend`), or the rate times the slot time (`slot_time`).
@@ -997,13 +1012,21 @@ pub async fn measure(
         .map(|turn| turn.num_seconds() as f64 / 3600.0);
     basis.held_hours = held_hours;
     let (rate, others, need) = match by_spend {
-        Some(by_spend) => (
-            Some(by_spend.rate),
-            Some(by_spend.others),
-            by_spend
+        Some(by_spend) => {
+            let finished = by_spend
                 .need
-                .or_else(|| held_hours.map(|hours| by_spend.rate * hours)),
-        ),
+                .zip(held_hours.filter(|hours| *hours > 0.0))
+                .map(|(need, hours)| need / hours);
+            let (rate, by) = leaned(by_spend.rate, basis.slot_hours.unwrap_or(0.0), finished);
+            basis.rate_by = Some(by);
+            (
+                Some(rate),
+                Some(by_spend.others),
+                by_spend
+                    .need
+                    .or_else(|| held_hours.map(|hours| rate * hours)),
+            )
+        }
         None => {
             let rate = match query.rate(run.account, now).await {
                 Ok(rate) => rate,
@@ -1016,11 +1039,9 @@ pub async fn measure(
             )
         }
     };
-    basis.rate_by = match (rate, others) {
-        (None, _) => None,
-        (Some(_), Some(_)) => Some("spend"),
-        (Some(_), None) => Some("slots"),
-    };
+    if basis.rate_by.is_none() && rate.is_some() {
+        basis.rate_by = Some("slots");
+    }
     if need.is_some() && basis.need_from.is_none() {
         basis.need_from = Some("slot_time");
     }
@@ -1703,6 +1724,37 @@ pub(crate) mod tests {
             decide(&measure(0.196), 2, 0, None, now + WINDOW * 2).target,
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_rate_over_a_sessions_first_minutes_leans_on_the_finished_sessions() {
+        // A pass of 2026-12-06: the run's session had spent $2.39 over 0.17 slot-hours, reading itself in, which by
+        // the fit is 0.155 an hour; its finished sessions took 0.016 each over 0.31 hours, 0.052 an hour. By the live
+        // rate alone the window had room for none.
+        let now: DateTime<Utc> = "2026-12-06T14:29:28Z".parse().unwrap();
+        let live = 0.0108 * 2.39 / 0.17;
+        let (rate, by) = leaned(live, 0.17, Some(0.016 / 0.31));
+        assert_eq!(by, "blend");
+        assert!((0.05..0.10).contains(&rate), "{rate}");
+        let measure = |rate| Measure {
+            now,
+            used: 0.20,
+            resets_at: Some("2026-12-06T18:10:00Z".parse().unwrap()),
+            limited: false,
+            rate: Some(rate),
+            others: Some(0.144),
+            need: Some(0.016),
+            basis: Basis::default(),
+        };
+        let at = now - Duration::minutes(15);
+        assert!(decide(&measure(rate), 2, 1, Some(at), now + WINDOW).target >= Some(1));
+        assert_eq!(
+            decide(&measure(live), 2, 1, Some(at), now + WINDOW).target,
+            Some(0)
+        );
+        // With the whole of the last 30 minutes measured, or nothing finished to lean on, the live rate is the rate.
+        assert_eq!(leaned(live, 0.5, Some(0.05)), (live, "spend"));
+        assert_eq!(leaned(live, 0.17, None), (live, "spend"));
     }
 
     fn a_run() -> Run {
