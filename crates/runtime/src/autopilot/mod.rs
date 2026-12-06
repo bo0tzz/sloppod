@@ -1173,6 +1173,7 @@ async fn fill_slots(
                     lifecycle::wake(state, &session, "an autopilot run took it over").await
                 {
                     tracing::warn!(session = %id, run = %run.id, error = %e, "waking a held session");
+                    pass.error = Some(format!("waking session {id}: {e:#}"));
                     unhold(&state.db, run.id, id, before, &models).await?;
                     return Ok(());
                 }

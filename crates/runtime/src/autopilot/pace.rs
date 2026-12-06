@@ -569,12 +569,14 @@ impl Pass {
         });
     }
 
-    /// Why it started nothing more: the code of the last decision's reason, or `unpaced` for a run on an endpoint,
-    /// `draining` for one that has stopped starting sessions, and `failed` for a pass that failed first.
+    /// Why it started nothing more: `failed` for a pass that failed, else the code of the last decision's reason, or
+    /// `unpaced` for a run on an endpoint and `draining` for one that has stopped starting sessions.
     fn waiting_for(&self) -> &'static str {
+        if self.error.is_some() {
+            return "failed";
+        }
         match self.decisions.last() {
             Some(decision) => decision.pace.waiting_for.unwrap_or("none"),
-            None if self.error.is_some() => "failed",
             None if self.measure.is_some() => "draining",
             None => "unpaced",
         }
@@ -1668,6 +1670,17 @@ pub(crate) mod tests {
         assert_eq!(
             pass.decisions[0].pace.waiting.as_deref(),
             Some("the deployment has no metrics query API")
+        );
+        // A pass that decided to add a session and then failed to, failed.
+        let (mut pass, _, _) = a_full_pass();
+        pass.decisions.truncate(1);
+        pass.started.clear();
+        assert_eq!(pass.waiting_for(), "none");
+        pass.error = Some("waking session: the pod is gone".into());
+        assert_eq!(pass.waiting_for(), "failed");
+        assert_eq!(
+            event(&a_run(), &pass).attributes()["sloppod.pace.error"],
+            opentelemetry::Value::from("waking session: the pod is gone")
         );
     }
 
