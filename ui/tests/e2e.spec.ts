@@ -1604,6 +1604,19 @@ async function readPosition(page: Page, id: string, above = 0) {
   return seq;
 }
 
+/** Waits for the runtime to have the session's last reply read, or a session parked or settled stays listed as unread. */
+async function readReply(page: Page, id: string) {
+  await expect
+    .poll(
+      async () => {
+        const session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+        return (session.read_seq ?? 0) >= (session.reply_seq ?? 0);
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+}
+
 const LONG_SAY = Array.from({ length: 12 }, (_, line) => `line ${line}`).join('%0A%0A');
 
 test('marks where the reader left off, and opens there, on this device or another', { tag: '@scroll' }, async ({ page, context }) => {
@@ -4273,6 +4286,8 @@ test('an archived session is read-only, listed apart, and resumed from its menu 
   const id = await createSession(page, 'Archive me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, id);
+  // Read, or it would stay listed with the running ones once parked, and its row move under the menu once read.
+  await readReply(page, id);
   const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
 
   // Parked with work not pushed, it says so, and archiving it by hand warns that the work goes.
@@ -4319,6 +4334,8 @@ test("a session's context menu in the sidebar renames, pins, parks and wakes it"
   const first = await createSession(page, 'Pin me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, first);
+  // Read, or it would stay listed with the running ones once parked.
+  await readReply(page, first);
   const second = await createSession(page, 'Leave me in sloppod');
   await finishTurn(page);
   await rejectProposal(page, second);
@@ -4425,6 +4442,67 @@ test('a session that declared itself done but has not settled is marked finished
   await box.press('Enter');
   await expect(phase(page)).not.toHaveText('Finished');
   await expect(row.getByTestId('phase')).not.toHaveText('Finished');
+});
+
+test('a session with a reply the user has not read is marked, and stays listed once settled until it is read', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Land my pull request in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, id);
+  await readReply(page, id);
+  const row = page.locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(row.getByTestId('session-unread')).toHaveCount(0);
+
+  // Away from the session, its agent says one more thing and it settles: it stays in the list, marked, not under Done.
+  await page.goto('/');
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent('Merged, all done.')}`);
+  await page.request.post(`/_mock/settle?session=${id}`);
+  const listed = page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(listed.getByTestId('session-unread')).toBeVisible();
+  await expect(page.getByTestId('done-sessions')).toHaveCount(0);
+
+  // Marking it read puts it under Done.
+  await expect(async () => {
+    await listed.click({ button: 'right' });
+    await expect(page.getByRole('menu')).toBeVisible({ timeout: 2000 });
+  }).toPass();
+  await page.getByRole('menuitem', { name: 'Mark as read' }).click();
+  const done = page.getByTestId('done-sessions').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(done).toBeVisible();
+  await expect(done.getByTestId('session-unread')).toHaveCount(0);
+  await expect(listed).toHaveCount(0);
+
+  // So does reading it.
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent('One more note.')}`);
+  await expect(listed.getByTestId('session-unread')).toBeVisible();
+  await listed.click();
+  await expect(page.getByText('One more note.')).toBeInViewport();
+  await expect(done).toBeVisible();
+  await expect(done.getByTestId('session-unread')).toHaveCount(0);
+});
+
+test('marking a session read from a menu opened before more came to wait in it keeps what waits now', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Land my pull request in sloppod');
+  await finishTurn(page);
+  await rejectProposal(page, id);
+  await page.goto('/');
+  await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent('Merged, all done.')}`);
+  await page.request.post(`/_mock/highlight?session=${id}`);
+  const listed = page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(listed.getByTestId('session-unread')).toBeVisible();
+  await expect(listed.getByTestId('session-waiting')).toHaveText('Waiting on you: 1 highlight');
+
+  await expect(async () => {
+    await listed.click({ button: 'right' });
+    await expect(page.getByRole('menu')).toBeVisible({ timeout: 2000 });
+  }).toPass();
+  // Another highlight comes while the menu is open: marking it read doesn't take the list back to the menu's view.
+  await page.request.post(`/_mock/highlight?session=${id}`);
+  await expect(listed.getByTestId('session-waiting')).toHaveText('Waiting on you: 2 highlights');
+  await page.getByRole('menuitem', { name: 'Mark as read' }).click();
+  await expect(listed.getByTestId('session-unread')).toHaveCount(0);
+  await expect(listed.getByTestId('session-waiting')).toHaveText('Waiting on you: 2 highlights');
 });
 
 test('a settled session whose snoozed highlight comes back is listed as waiting on the user, not under Done', async ({ page }) => {

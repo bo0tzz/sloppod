@@ -15,7 +15,7 @@
   import type { Doing, Session } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, plainLine, timeAgo, tokens } from '#lib/format.ts';
   import { openMenu } from '#lib/menu.ts';
-  import { finishing, waitingParts } from '#lib/presentation.ts';
+  import { finishing, unread, waitingParts } from '#lib/presentation.ts';
   import { sessionActions } from '#lib/session-actions.ts';
   import { tagFilter } from '#lib/tags.svelte.ts';
   import PhaseBadge from './PhaseBadge.svelte';
@@ -59,17 +59,19 @@
           : 2;
     return Math.min(own, ...(children.get(session.id) ?? []).map(rank));
   };
-  // A parked or settled session that something waits in, such as a snoozed highlight come back, is listed with the
-  // running ones rather than put aside, or it would wait out of sight.
-  const isListed = (session: Session): boolean => isRunning(session) || rank(session) === 0;
+  // A parked or settled session that something waits in, such as a snoozed highlight come back, or whose agent's last
+  // reply the user hasn't read, is listed with the running ones rather than put aside, or it would wait out of sight.
+  const isListed = (session: Session): boolean => isRunning(session) || rank(session) === 0 || unread(session);
   const running = $derived(roots.filter(isListed).sort((a, b) => rank(a) - rank(b)));
+  // Declared done by their agents, they're on their way to Done once quiet with their pull requests landed; settled
+  // ones kept here until read are done already.
+  const isFinished = (session: Session): boolean => Boolean(finishing(session) || session.settled_at);
   const groups = $derived(
     [
       { key: 'waiting', title: 'Waiting on you', sessions: running.filter((s) => rank(s) === 0) },
       { key: 'working', title: 'Working', sessions: running.filter((s) => rank(s) === 1) },
-      { key: 'rest', title: 'Other', sessions: running.filter((s) => rank(s) === 2 && !finishing(s)) },
-      // Declared done by their agents, they're on their way to Done once quiet with their pull requests landed.
-      { key: 'finished', title: 'Finished', sessions: running.filter((s) => rank(s) === 2 && finishing(s)) },
+      { key: 'rest', title: 'Other', sessions: running.filter((s) => rank(s) === 2 && !isFinished(s)) },
+      { key: 'finished', title: 'Finished', sessions: running.filter((s) => rank(s) === 2 && isFinished(s)) },
     ].filter((group) => group.sessions.length > 0),
   );
   // Only told apart by a heading when there's more than one group; a long working group can be folded away.
@@ -149,6 +151,9 @@
         : 'hover:bg-light-100'}"
     >
       <div class="flex items-center gap-2">
+        {#if unread(session)}
+          <span class="bg-primary size-2 shrink-0 rounded-full" role="img" title="Unread reply" aria-label="Unread reply" data-testid="session-unread"></span>
+        {/if}
         {#if session.pinned}
           <Icon icon={mdiPin} size="1em" class="text-muted shrink-0" aria-label="Pinned" data-testid="session-pinned" />
         {/if}

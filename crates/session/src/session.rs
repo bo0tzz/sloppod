@@ -1009,6 +1009,12 @@ impl Hub {
                 None => return,
             }
         }
+        self.push_soon(id);
+    }
+
+    /// Has the owner's UIs told of the session in a moment, once for whatever changes meanwhile.
+    fn push_soon(&self, id: Uuid) {
+        let live = self.live(id);
         if !live
             .push_due
             .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1028,13 +1034,19 @@ impl Hub {
         self.heard_at(id).await;
         self.note_doing(id, &update);
         match self.store.append_event(id, &update).await {
-            Ok((seq, at)) => self.broadcast(
-                id,
-                UiEvent::Notification {
-                    seq: Some(seq),
-                    message: session_update_at(id, seq, at, &update),
-                },
-            ),
+            Ok((seq, at)) => {
+                // The session's `reply_seq` moved, which the owner's lists go by for what's unread.
+                if update["sessionUpdate"] == "agent_message_chunk" {
+                    self.push_soon(id);
+                }
+                self.broadcast(
+                    id,
+                    UiEvent::Notification {
+                        seq: Some(seq),
+                        message: session_update_at(id, seq, at, &update),
+                    },
+                )
+            }
             Err(e) => tracing::error!(session = %id, error = %e, "recording event"),
         }
     }
