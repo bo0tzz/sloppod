@@ -385,6 +385,16 @@ async fn lock_item_graph(tx: &mut PgConnection, owner: &str, item: Uuid) -> Work
 
 /// The graph as the rules see it.
 async fn snapshot(tx: &mut PgConnection, graph: Uuid) -> sqlx::Result<rules::Graph> {
+    snapshot_assuming(tx, graph, None).await
+}
+
+/// [`snapshot`], with the links to session `settled` finished as if it had settled. The items' states are as stored:
+/// [`rules::Graph::resettle`] moves them.
+async fn snapshot_assuming(
+    tx: &mut PgConnection,
+    graph: Uuid,
+    settled: Option<Uuid>,
+) -> sqlx::Result<rules::Graph> {
     let items: Vec<(Uuid, Option<Uuid>, String, f64, bool)> = sqlx::query_as(
         "select id, parent_id, state, rank, state_by_rules from work_items where graph_id = $1",
     )
@@ -397,10 +407,12 @@ async fn snapshot(tx: &mut PgConnection, graph: Uuid) -> sqlx::Result<rules::Gra
             .fetch_all(&mut *tx)
             .await?;
     let links: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "select l.item_id, l.kind, l.role, l.status from work_links l \
-         join work_items i on i.id = l.item_id where i.graph_id = $1",
+        "select l.item_id, l.kind, l.role, \
+           case when l.kind = 'session' and l.target = $2::uuid::text then 'finished' else l.status end \
+         from work_links l join work_items i on i.id = l.item_id where i.graph_id = $1",
     )
     .bind(graph)
+    .bind(settled)
     .fetch_all(&mut *tx)
     .await?;
     Ok(rules::Graph::new(
