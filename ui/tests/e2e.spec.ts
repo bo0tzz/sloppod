@@ -1977,44 +1977,49 @@ test('a session nobody has read yet, opened where nobody is looking, shows what 
   await readPosition(page, id);
 });
 
-test('sending a message scrolls the chat to it, and so does scrolling the session list past its end', { tag: '@scroll' }, async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 500 });
-  await createSession(page, 'Give me a long answer in sloppod');
-  const end = page.getByText('The end.');
-  await expect(end).toBeInViewport({ timeout: 20_000 });
-  const scroller = page.getByTestId('transcript-scroller');
-  const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+test.describe('with a turn that streams', () => {
+  // The sent message has to be in view before the answer below it pushes it out.
+  test.use({ mockDelay: 25 });
 
-  // Once the list has nowhere left to scroll (it may have a lot of sessions in it), the wheel goes on to the chat, either way.
-  await end.hover();
-  await page.mouse.wheel(0, -2000);
-  await expect(end).not.toBeInViewport();
-  const up = await scrollTop();
-  await page.getByTestId('sidebar').hover();
-  await expect
-    .poll(async () => {
-      await page.mouse.wheel(0, 300);
-      return scrollTop();
-    })
-    .toBeGreaterThan(up);
-  const down = await scrollTop();
-  // Back up through the list, however long it is, to its top; then the wheel goes on to the chat.
-  await page.mouse.wheel(0, -100_000);
-  await expect
-    .poll(async () => {
-      await page.mouse.wheel(0, -200);
-      return scrollTop();
-    })
-    .toBeLessThan(down);
+  test('sending a message scrolls the chat to it, and so does scrolling the session list past its end', { tag: '@scroll' }, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 500 });
+    await createSession(page, 'Give me a long answer in sloppod');
+    const end = page.getByText('The end.');
+    await expect(end).toBeInViewport({ timeout: 20_000 });
+    const scroller = page.getByTestId('transcript-scroller');
+    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
 
-  // A message sent from up there is scrolled to.
-  await page.request.post('/_mock/say?text=Unseen.');
-  await expect(page.getByText('Unseen.')).toBeAttached();
-  await expect(page.getByText('Unseen.')).not.toBeInViewport();
-  const message = 'Where did that go?';
-  await page.getByRole('textbox', { name: 'Prompt' }).fill(message);
-  await page.getByRole('button', { name: 'Send' }).click();
-  await expect(userMessages(page).filter({ hasText: message })).toBeInViewport();
+    // Once the list has nowhere left to scroll (it may have a lot of sessions in it), the wheel goes on to the chat, either way.
+    await end.hover();
+    await page.mouse.wheel(0, -2000);
+    await expect(end).not.toBeInViewport();
+    const up = await scrollTop();
+    await page.getByTestId('sidebar').hover();
+    await expect
+      .poll(async () => {
+        await page.mouse.wheel(0, 300);
+        return scrollTop();
+      })
+      .toBeGreaterThan(up);
+    const down = await scrollTop();
+    // Back up through the list, however long it is, to its top; then the wheel goes on to the chat.
+    await page.mouse.wheel(0, -100_000);
+    await expect
+      .poll(async () => {
+        await page.mouse.wheel(0, -200);
+        return scrollTop();
+      })
+      .toBeLessThan(down);
+
+    // A message sent from up there is scrolled to.
+    await page.request.post('/_mock/say?text=Unseen.');
+    await expect(page.getByText('Unseen.')).toBeAttached();
+    await expect(page.getByText('Unseen.')).not.toBeInViewport();
+    const message = 'Where did that go?';
+    await page.getByRole('textbox', { name: 'Prompt' }).fill(message);
+    await page.getByRole('button', { name: 'Send' }).click();
+    await expect(userMessages(page).filter({ hasText: message })).toBeInViewport();
+  });
 });
 
 /** Opens a session whose log is longer than one page of history: the latest in the transcript, the rest below it. */
