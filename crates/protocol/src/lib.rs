@@ -965,7 +965,12 @@ pub mod link {
         Status {
             message: String,
         },
-        AgentStarted,
+        AgentStarted {
+            /// The endpoints of `Launch::wait_for`, by name, that didn't answer in time, which the agent started without;
+            /// older supervisors don't say.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            missing: Vec<String>,
+        },
         Acp {
             message: Value,
         },

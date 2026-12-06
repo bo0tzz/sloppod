@@ -107,6 +107,8 @@ pub struct AgentConn {
     restarts: std::sync::atomic::AtomicBool,
     /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
     servers: Mutex<Option<Vec<String>>>,
+    /// Those of them that didn't answer when it started, so it runs without them.
+    missing: Mutex<Vec<String>>,
     /// Endpoints the agent was started without, as they didn't answer, answer now.
     late: std::sync::atomic::AtomicBool,
     /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
@@ -124,6 +126,7 @@ impl AgentConn {
             closed: std::sync::atomic::AtomicBool::new(false),
             restarts: std::sync::atomic::AtomicBool::new(false),
             servers: Mutex::default(),
+            missing: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
         }
@@ -192,6 +195,27 @@ impl AgentConn {
     /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
     pub(crate) fn started_with(&self, servers: Option<Vec<String>>) {
         *self.servers.lock().expect("servers lock") = servers;
+    }
+
+    /// Notes the endpoints the agent was started without, as they didn't answer in time.
+    pub(crate) fn started_without(&self, missing: Vec<String>) {
+        *self.missing.lock().expect("missing lock") = missing;
+    }
+
+    /// Of `servers`, those the agent has (its session was started with them, and they answered then) and those it was
+    /// started with that didn't answer. The rest it wasn't started with at all.
+    pub fn reaches(&self, servers: &[String]) -> (Vec<String>, Vec<String>) {
+        let started = self.servers.lock().expect("servers lock");
+        let missing = self.missing.lock().expect("missing lock");
+        servers
+            .iter()
+            .filter(|name| {
+                started
+                    .as_deref()
+                    .is_some_and(|started| started.contains(name))
+            })
+            .cloned()
+            .partition(|name| !missing.contains(name))
     }
 
     pub(crate) fn endpoints_up(&self) {
@@ -912,7 +936,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     }
                 }
             }
-            FromSupervisor::AgentStarted => {
+            FromSupervisor::AgentStarted { missing } => {
+                agent.started_without(missing);
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
@@ -1470,6 +1495,17 @@ mod restart_tests {
             servers(&["grafana"])
         );
         assert!(agent.new_servers(&servers(&["docs"])).is_empty());
+    }
+
+    #[test]
+    fn an_agent_reaches_the_servers_it_started_with_that_answered() {
+        let agent = AgentConn::new(mpsc::unbounded_channel().0);
+        agent.started_with(Some(servers(&["docs", "victorialogs"])));
+        agent.started_without(servers(&["victorialogs", "memory"]));
+        assert_eq!(
+            agent.reaches(&servers(&["docs", "victorialogs", "grafana"])),
+            (servers(&["docs"]), servers(&["victorialogs"]))
+        );
     }
 
     #[test]

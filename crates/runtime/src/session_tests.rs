@@ -1379,6 +1379,33 @@ fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
+impl Harness {
+    /// The agent restarted in its pod, with `servers`, of which `missing` didn't answer as it started.
+    async fn start_again(&mut self, servers: &[&str], missing: &[&str]) {
+        self.hub.detach_agent(self.id, &self.agent).await;
+        let (tx, to_agent) = mpsc::unbounded_channel();
+        let agent = AgentConn::new(tx);
+        agent.allow_restart();
+        agent.started_with(Some(names(servers)));
+        agent.started_without(names(missing));
+        self.agent = Arc::new(agent);
+        self.to_agent = to_agent;
+        self.hub.attach_agent(self.id, self.agent.clone()).await;
+        self.agent_ready().await;
+        self.hub
+            .set_commands(self.id, &self.agent, 0, Vec::new())
+            .await;
+    }
+}
+
+fn names_the_new_server(request: &Value) {
+    let text = prompt_text(request).join("\n");
+    assert!(
+        text.contains("the victorialogs MCP server is now available") && !text.contains("docs"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn an_agent_restarted_for_a_server_granted_while_it_was_idle_gets_a_turn_to_use_it() {
     let mut h = Harness::ready().await;
@@ -1398,13 +1425,30 @@ async fn an_agent_restarted_for_a_server_granted_while_it_was_idle_gets_a_turn_t
     tokio::time::sleep(Duration::from_millis(50)).await;
     h.agent_sent_nothing();
 
-    h.replace_agent().await;
-    let request = h.next().await;
-    let text = prompt_text(&request).join("\n");
-    assert!(
-        text.contains("the victorialogs MCP server is now available") && !text.contains("docs"),
-        "{text}"
-    );
+    h.start_again(&["docs", "victorialogs"], &[]).await;
+    names_the_new_server(&h.next().await);
+}
+
+#[tokio::test]
+async fn a_granted_server_that_was_down_as_the_agent_started_gets_its_turn_once_it_answers() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    h.agent.started_with(Some(names(&["docs"])));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let servers = names(&["docs", "victorialogs"]);
+    assert!(h.hub.restart_agent_for(h.id, &servers).await.unwrap());
+
+    // It didn't answer in time, so the agent hasn't got it yet.
+    h.start_again(&["docs", "victorialogs"], &["victorialogs"])
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent_sent_nothing();
+
+    // It answers now, and the agent is restarted again to have it.
+    h.agent.endpoints_up();
+    assert!(h.hub.restart_agent_for(h.id, &servers).await.unwrap());
+    h.start_again(&["docs", "victorialogs"], &[]).await;
+    names_the_new_server(&h.next().await);
 }
 
 #[tokio::test]
@@ -1420,7 +1464,7 @@ async fn an_agent_restarted_only_for_a_revoked_server_gets_no_turn() {
             .unwrap()
     );
 
-    h.replace_agent().await;
+    h.start_again(&["docs"], &[]).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     h.agent_sent_nothing();
     assert!(h.store.queues().await.unwrap().is_empty());

@@ -275,6 +275,9 @@ struct LiveState {
     in_flight: Vec<Held>,
     /// For an agent a runtime restart cut off, if it has to be launched again rather than attached to.
     restart_notice: Option<String>,
+    /// MCP servers the agent was restarted for and hasn't had yet: once a start brings them, it's told, and given a
+    /// turn to use them. One that didn't answer when the agent started stays due until a start that has it.
+    tools_due: Vec<String>,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -1320,6 +1323,13 @@ impl Hub {
             state.agent_state = agent_state;
             state.loading = false;
             self.settle_restored(id, &mut state, &[]).await;
+            // Those it wasn't started with at all are no longer granted.
+            let (arrived, missing) = agent.reaches(&std::mem::take(&mut state.tools_due));
+            state.tools_due = missing;
+            if let Some(notice) = tools_arrived(&arrived) {
+                state.enqueue(notice_queued(&notice));
+                self.save_queue(id, &state).await;
+            }
             // A session waiting for its usage limit keeps its queue until then, and a queue of notes riding along
             // with the next turn waits for one rather than being it (#462).
             let queued = if asks_for_agent(&state.queue) && state.limited_until.is_none() {
@@ -3552,14 +3562,23 @@ impl Hub {
         if !agent.restart_due(servers) {
             return Ok(false);
         }
-        let new = agent.new_servers(servers);
-        if !self.restart_agent(id).await? {
-            return Ok(false);
+        // Due before the restart, which the new agent's start can follow at once.
+        let added: Vec<String> = {
+            let mut state = self.live(id).state.lock().await;
+            let added: Vec<String> = agent
+                .new_servers(servers)
+                .into_iter()
+                .filter(|name| !state.tools_due.contains(name))
+                .collect();
+            state.tools_due.extend(added.iter().cloned());
+            added
+        };
+        let restarted = self.restart_agent(id).await;
+        if !matches!(restarted, Ok(true)) {
+            let mut state = self.live(id).state.lock().await;
+            state.tools_due.retain(|name| !added.contains(name));
         }
-        if let Some(notice) = tools_arrived(&new) {
-            self.notify(id, notice).await;
-        }
-        Ok(true)
+        restarted
     }
 
     /// Runs `f` with the session's agent once it has stopped getting work, if the session is quiet; see

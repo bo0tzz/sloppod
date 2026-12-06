@@ -616,7 +616,13 @@ async fn launch_agent(
     };
     let stdin = child.stdin.take().context("agent stdin")?;
     let stdout = BufReader::new(child.stdout.take().context("agent stdout")?).lines();
-    send(sink, &FromSupervisor::AgentStarted).await?;
+    let started = FromSupervisor::AgentStarted {
+        missing: missing
+            .iter()
+            .map(|endpoint| endpoint.name.clone())
+            .collect(),
+    };
+    send(sink, &started).await?;
     tracing::info!(session = %launch.session_id, "agent started");
     Ok(Agent {
         child,
