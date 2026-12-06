@@ -87,6 +87,8 @@ pub struct Rates {
 /// taken of its runs, and what every session spent.
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
+    /// How far apart the readings are, in seconds, when there are any.
+    pub step: f64,
     pub five_hour: Vec<Reading>,
     pub seven_day: Vec<Reading>,
     pub slots_taken: Vec<Reading>,
@@ -149,7 +151,11 @@ fn by_spend(
             others += dollars;
         }
     }
-    let per_slot = pace::per_slot(runs, &slots_taken)?;
+    let slot_hours = held(usage, &slots_taken);
+    if slot_hours * 3600.0 < pace::LEAST_MEASURED.num_seconds() as f64 || runs <= 0.0 {
+        return None;
+    }
+    let per_slot = runs / slot_hours;
     let hours = (to - from) / 3600.0;
     let rate = |fit: &pace::Fit| Rate {
         per_slot: fit.per_dollar * per_slot,
@@ -176,7 +182,7 @@ fn by_slots(usage: &Usage, finished: &[Finished]) -> Option<Rates> {
     if usage.five_hour.len() < 2 || usage.seven_day.len() < 2 {
         return None;
     }
-    let hours = pace::slot_hours(&usage.slots_taken);
+    let hours = held(usage, &usage.slots_taken);
     let rise = pace::rise(&usage.five_hour);
     if hours <= 0.0 || rise <= 0.0 {
         return None;
@@ -200,6 +206,12 @@ fn by_slots(usage: &Usage, finished: &[Finished]) -> Option<Rates> {
     })
 }
 
+/// The hours sessions held the account's runs' slots over `slots_taken`, read in `usage`: each reading holds until the
+/// next, but for a step at most, as the gauge is only exported while a run goes and a gap in it is time with none.
+fn held(usage: &Usage, slots_taken: &[Reading]) -> f64 {
+    pace::slot_hours_within(slots_taken, usage.step)
+}
+
 /// An account's [`Usage`] over the [`RATES_OVER`] before `now`, read again every [`pace::FIT_KEPT`]: it holds a week
 /// of every session's spend.
 async fn usage(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<Usage> {
@@ -213,6 +225,7 @@ async fn usage(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::
     }
     let start = now - RATES_OVER;
     let usage = Usage {
+        step: pace::step(start, now) as f64,
         five_hour: query
             .readings(pace::UTILIZATION, account, Some("five_hour"), start, now)
             .await?,
@@ -560,10 +573,11 @@ mod tests {
             .collect()
     }
 
-    /// 31 hours of an account like the one of 2026-12-06 (session 534bb07a): its five-hour window rose 3.77 and its
-    /// week 0.39, with a run's two sessions holding slots for 11 of those hours and spending $8 an hour each, the
-    /// account's other sessions $4.40 an hour, and use outside sloppod 5% of the window an hour. A dollar takes 1% of
-    /// the window and 0.105% of the week. The window's resets are left out.
+    /// 31 hours of an account like the one of 2026-12-06 (session 534bb07a): its five-hour window rose 3.9 and its
+    /// week 0.4, with two runs' sessions holding slots for 13 of those hours (two for 5.5 hours, and after a gap with no
+    /// run, which the gauge has no readings for, one for 2) and spending $8 an hour each, the account's other sessions
+    /// $4.40 an hour, and use outside sloppod 5% of the window an hour. A dollar takes 1% of the window and 0.105% of
+    /// the week. The window's resets are left out.
     fn a_day_and_a_half() -> (Usage, Uuid, Uuid) {
         let (account, run_session, other_session) =
             (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
@@ -574,8 +588,14 @@ mod tests {
             let minutes = k * 30;
             five_hour.push((minutes, five));
             seven_day.push((minutes, seven));
-            let slots = if (40..51).contains(&k) { 2.0 } else { 0.0 };
-            slots_taken.push((minutes, slots));
+            let slots = match k {
+                40..=50 => 2.0,
+                58.. => 1.0,
+                _ => 0.0,
+            };
+            if slots > 0.0 {
+                slots_taken.push((minutes, slots));
+            }
             if k == 62 {
                 break;
             }
@@ -591,6 +611,7 @@ mod tests {
             steps: readings(steps),
         };
         let usage = Usage {
+            step: 1800.0,
             five_hour: readings(&five_hour),
             seven_day: readings(&seven_day),
             slots_taken: readings(&slots_taken),
@@ -605,10 +626,10 @@ mod tests {
     #[test]
     fn the_rates_go_by_the_spend_fit_and_charge_a_run_only_for_whats_left_of_each_window() {
         let (usage, account, run_session) = a_day_and_a_half();
-        assert!((pace::rise(&usage.five_hour) - 3.77).abs() < 0.01);
+        assert!((pace::rise(&usage.five_hour) - 3.93).abs() < 0.01);
         let fitted = rates(&usage, account, &HashSet::from([run_session]), &[]).unwrap();
         // A session 8% of the window an hour, as pacing measured (6–10%), where the rise over the hours in a turn said
-        // 25%; the other use 9.4%.
+        // 25%; the other use 9.4%. Held on over the gap between the runs, the slots would make it 5%.
         assert!(
             (fitted.five_hour.per_slot - 0.08).abs() < 1e-6,
             "{fitted:?}"
@@ -648,12 +669,23 @@ mod tests {
     #[test]
     fn without_a_fit_the_rates_are_each_windows_rise_over_the_slot_hours() {
         // Two slots for two hours, then one for four: 8 hours. The five-hour window rose 0.6 and 0.4 across a reset,
-        // the week 0.1. Finished sessions held a slot for an hour and for half of one on average; one with no slot
+        // the week 0.1. A run went a day before, read once with two slots: 2 more hours, held for a step, and not over
+        // the day with no run, which the gauge has no readings for: 10. Finished sessions held a slot for an hour and for half of one on average; one with no slot
         // time counted isn't averaged.
         let usage = Usage {
+            step: 3600.0,
             five_hour: readings(&[(0, 0.2), (120, 0.8), (130, 0.0), (360, 0.4)]),
             seven_day: readings(&[(0, 0.5), (360, 0.6)]),
-            slots_taken: readings(&[(0, 2.0), (120, 1.0), (360, 1.0)]),
+            slots_taken: readings(&[
+                (-1500, 2.0),
+                (0, 2.0),
+                (60, 2.0),
+                (120, 1.0),
+                (180, 1.0),
+                (240, 1.0),
+                (300, 1.0),
+                (360, 1.0),
+            ]),
             spent: vec![],
         };
         let finished = [
@@ -662,14 +694,11 @@ mod tests {
             (Uuid::now_v7(), 0.0),
         ];
         let rates = rates(&usage, Uuid::now_v7(), &HashSet::new(), &finished).unwrap();
-        assert!((rates.five_hour.per_slot - 0.125).abs() < 1e-9, "{rates:?}");
-        assert!(
-            (rates.seven_day.per_slot - 0.0125).abs() < 1e-9,
-            "{rates:?}"
-        );
+        assert!((rates.five_hour.per_slot - 0.1).abs() < 1e-9, "{rates:?}");
+        assert!((rates.seven_day.per_slot - 0.01).abs() < 1e-9, "{rates:?}");
         assert_eq!((rates.five_hour.others, rates.seven_day.others), (0.0, 0.0));
         assert!(
-            (rates.need.unwrap() - 0.0125 * 0.75).abs() < 1e-9,
+            (rates.need.unwrap() - 0.01 * 0.75).abs() < 1e-9,
             "{rates:?}"
         );
     }
@@ -679,6 +708,7 @@ mod tests {
         let window = readings(&[(0, 0.2), (60, 0.4)]);
         let one = readings(&[(0, 1.0), (60, 1.0)]);
         let usage = |five_hour: &[Reading], seven_day: &[Reading], slots_taken: &[Reading]| Usage {
+            step: 3600.0,
             five_hour: five_hour.to_vec(),
             seven_day: seven_day.to_vec(),
             slots_taken: slots_taken.to_vec(),

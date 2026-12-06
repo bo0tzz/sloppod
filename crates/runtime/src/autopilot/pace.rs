@@ -28,7 +28,7 @@ pub const WINDOW: Duration = Duration::hours(5);
 const MEASURED_OVER: Duration = Duration::minutes(20);
 
 /// The least span of readings a rate is measured over: less is too noisy to pace by.
-const LEAST_MEASURED: Duration = Duration::minutes(10);
+pub(super) const LEAST_MEASURED: Duration = Duration::minutes(10);
 
 /// How long a run waits after adding a session before adding another.
 const ADD_EVERY: Duration = Duration::minutes(10);
@@ -339,9 +339,15 @@ fn leaned(live: f64, slot_hours: f64, finished: Option<f64>) -> (f64, &'static s
 
 /// The hours sessions held a run's slots over `slots_taken`, the gauge of them: each reading holds until the next.
 pub(super) fn slot_hours(slots_taken: &[Reading]) -> f64 {
+    slot_hours_within(slots_taken, f64::INFINITY)
+}
+
+/// [`slot_hours`], with each reading holding for `most` seconds at most: the gauge is only exported while a run goes,
+/// so a gap in its readings is time with none going.
+pub(super) fn slot_hours_within(slots_taken: &[Reading], most: f64) -> f64 {
     slots_taken
         .windows(2)
-        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0) / 3600.0)
+        .map(|pair| pair[0].1 * (pair[1].0 - pair[0].0).min(most) / 3600.0)
         .sum()
 }
 
@@ -741,6 +747,12 @@ const COST: &str = "claude_code[._]cost[._]usage(_USD)?(_total)?";
 /// The most readings of a series a range query asks for.
 const MOST_READINGS: i64 = 1000;
 
+/// How far apart a range query from `start` to `end` asks for readings, in seconds: further apart over a long span, so
+/// it stays within what a store answers for one series.
+pub(super) fn step(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
+    ((end - start).num_seconds() / MOST_READINGS).max(60)
+}
+
 /// A Prometheus-compatible query API (`/api/v1/query_range`).
 pub struct Query<'a> {
     pub http: &'a reqwest::Client,
@@ -797,8 +809,7 @@ impl Query<'_> {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> anyhow::Result<Vec<Series>> {
-        // Further apart over a long span, so it stays within what a store answers for one series.
-        let step = ((end - start).num_seconds() / MOST_READINGS).max(60);
+        let step = step(start, end);
         let selector = format!("{{__name__=~\"{name}\"}}");
         let query = if summed {
             format!("sum_over_time({selector}[{step}s])")

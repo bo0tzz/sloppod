@@ -965,7 +965,8 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         series(window("seven_day"), &[(0, 0.3), (600, 0.4)]),
         series(
             json!({"__name__": "sloppod_autopilot_slots_taken", "sloppod_credential_id": id}),
-            &[(0, 1.0), (600, 1.0)],
+            // A reading every 10 minutes, as a store answers a range query over a week.
+            &(0..=60).map(|i| (i * 10, 1.0)).collect::<Vec<_>>(),
         ),
     ])
     .await;
