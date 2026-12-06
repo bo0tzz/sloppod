@@ -475,6 +475,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
       if (target && needs(graph, target).length === 0) throw [400, "a run can only aim at an item of this graph that isn't done or dropped"];
       if (!target && !(Date.parse(ends_at) > Date.now() + 21 * 60_000)) throw [400, 'the end has to be more than 20 minutes away'];
       if (runs.some((r) => !r.stopped_at)) throw [409, 'a run is going on this graph already; stop it first'];
+      const groomer = groom && needs(graph, target).some((i) => i.state === 'open' && !i.unattended) ? randomUUID() : null;
       const run = {
         id: randomUUID(),
         graph_id: graph,
@@ -482,7 +483,8 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         started_at: now(),
         ends_at: new Date(target ? Date.now() + 7 * 24 * 3600_000 : ends_at).toISOString(),
         target,
-        groomer: groom && needs(graph, target).some((i) => i.state === 'open' && !i.unattended) ? randomUUID() : null,
+        groomer,
+        grooming: groomer !== null,
         stopped_at: null,
         stop_reason: null,
         released: false,
@@ -604,6 +606,11 @@ export function wrapUp(id, { session, note, repo = 'bo0tzz/sloppod', branch = nu
   item.wrapped_up = wrapped;
   settleFrom(item.graph_id, 'dev', [id]);
   return view(item);
+}
+
+/** The groomers of the runs going leave off, as finishing or parking them does. */
+export function groomersDone() {
+  for (const run of autopilotRuns) if (!run.stopped_at) run.grooming = false;
 }
 
 /** Whether a run is going on an account (ADR 32). */

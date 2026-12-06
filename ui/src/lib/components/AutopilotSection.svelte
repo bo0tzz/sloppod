@@ -233,7 +233,7 @@
             It starts nothing more, and its sessions are wrapping up.
           {/if}
         </Text>
-        {#if run.groomer}
+        {#if run.groomer && run.grooming}
           <Text size="small" data-testid="autopilot-groomer">
             <a class="underline" href="/sessions/{run.groomer}">A session is grooming</a> what it needs that isn't marked: approve its proposals to mark them, and the run starts them.
           </Text>
