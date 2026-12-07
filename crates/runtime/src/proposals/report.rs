@@ -104,7 +104,7 @@ impl ProposalKind for Report {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "summary": {"type": "string", "description": "What you did, what's left, and anything your parent should check"},
+                    "summary": {"type": "string", "description": "What was done, what's left, and what needs your parent or the user: the user's dashboard shows it too"},
                     "title": {"type": "string", "description": "What the task was; defaults to the session's title"},
                     "head": {"type": "string", "description": "The branch your work is on: the session branch (the default) or `<session branch>-<name>`"},
                     "review": {"type": "boolean", "description": "Have another model review your branch first, whatever your policy", "default": false},

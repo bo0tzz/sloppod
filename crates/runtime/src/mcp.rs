@@ -866,7 +866,7 @@ fn finish_session_tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "summary": {"type": "string", "description": "What the session did, a line or two, for the user's list of done sessions"},
+                "summary": {"type": "string", "description": "What was done, and what needs the user, if anything, in a line or two: their list of done sessions and their dashboard show it"},
             },
             "required": ["summary"],
         },

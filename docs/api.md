@@ -173,11 +173,11 @@ type Session = {
   settled_at?: string;    // when it settled, while it's parked for that: every pull request it opened merged or closed, or it declared itself done (`finished`), and it went quiet (#509, see "News wakes a parked session" below). Any change of phase, waking included, clears it; the web UI lists such sessions under Done, unless something in one waits on the user or it has a reply they haven't read
   finished?: { at: string; summary: string }; // while its agent's declaration that it's done stands (`finish_session`, below): when, and the summary it gave, which the web UI shows under Done once it has settled; until then it marks the session Finished (in place of Idle or Parked) and lists an idle one under Finished, apart from other idle sessions. Anything that reaches the agent after it, or waking the session, clears it, and declaring it pushes the session to UIs (`_sloppod/session`)
   tags: { id: string; name: string }[]; // its tags (ADR 31), in the order they were added (see "Tags" below)
-  doing?: { kind: "tool" | "message"; text: string; at: string }; // what its agent did last, so a list of sessions can say what each is doing without loading it: the title of its latest tool call (followed as later updates of that call retitle it), or the first 200 characters of its latest message, which ends where the transcript separates messages: at a thought, a message from the user, or a chunk with another `messageId`; `at` is when it last changed. Kept live, not stored: absent after a runtime restart until the agent does something. Changes are pushed as `_sloppod/session`, gathered for a second, so a stream of chunks is a push a second at most. The web UI shows it, with `waiting`, `queued` and `work_item`, on the list page's card for each running session, its sub-sessions folded under it
+  doing?: { kind: "tool" | "message"; text: string; at: string }; // what its agent did last, so a list of sessions can say what each is doing without loading it: the title of its latest tool call (followed as later updates of that call retitle it), or the first 200 characters of its latest message, which ends where the transcript separates messages: at a thought, a message from the user, or a chunk with another `messageId`; `at` is when it last changed. Kept live, not stored: absent after a runtime restart until the agent does something. Changes are pushed as `_sloppod/session`, gathered for a second, so a stream of chunks is a push a second at most. The web UI shows it, with `waiting`, `queued` and `work_item`, on the home page's card for each session waiting on the user or working (the dashboard, below), its sub-sessions folded under it
   queued: number;        // how many messages wait behind the running turn (`_sloppod/queue`'s), pushed as `_sloppod/session` when it changes
   work_item?: { id: string; title: string parts?: { done: number; total: number } }; // the work item it's for (ADR 30): one of the owner's, open or active, that an open session link of it completes (the earliest linked, if several), with how many of its parts are done of how many, dropped ones aside (absent when it has none). Read when the session is sent, so a link made or ended shows with its next push
   status?: { text: string; at: string }; // what its agent says it's working on and where that stands (`set_status`, below; ADR 35), and when it set it. Stored on the session, so it survives a restart and parking; cleared when the session settles, declares itself done (`finished`'s summary takes its place) or is archived. Pushed as `_sloppod/session` when it changes. The web UI shows it with its age on each session's card and in the sidebar
-  plan?: { done: number; total: number; current?: string }; // how far along its agent's latest plan is (ACP `plan` updates, e.g. Claude Code's todo list; ADR 35): entries completed, of how many, and the first one in progress (up to 200 characters). Stored on the session, so a parked one keeps it; a plan with no entries clears it. Pushed as `_sloppod/session` when it changes. The web UI shows it as a bar on the list page's card, with `work_item`'s parts next to the item
+  plan?: { done: number; total: number; current?: string }; // how far along its agent's latest plan is (ACP `plan` updates, e.g. Claude Code's todo list; ADR 35): entries completed, of how many, and the first one in progress (up to 200 characters). Stored on the session, so a parked one keeps it; a plan with no entries clears it. Pushed as `_sloppod/session` when it changes. The web UI shows it as a bar on the home page's card, with `work_item`'s parts next to the item
 };
 
 // What the session may do (ADR 2). Capabilities so far: "model", "github" (read: public data, plus the "repo"
@@ -837,6 +837,55 @@ type BoardSession = {
 **The merge notice.** When the pull request watcher first sees a session's pull request merged into the repository's default branch, every other session on the board, outside the merged session's tree, whose branch changes at least one of the files the merged branch changed (as its post last said) is told, whether or not it has opened a pull request. The notice names the merged pull request, its session (title and id), the session's own branches that share files and the shared files (up to 20, then a count), and says to merge or rebase onto the new default branch, check that it builds and its tests pass, and push so its checks run against it: git may merge the two cleanly and the result still not hold. It's information (`Hub::notify_info`): a running session hears it at once, a parked one isn't woken and hears it with whatever next wakes it. The watcher saves the merge, which ends its watch, only once they're told, so a failure (GitHub not saying which branch is the default) is tried again at the next poll. A pull request merged into another branch tells no one.
 
 **Plans** (step 2). A session posts a plan no diff shows yet with the MCP tool `post_plan`: what it means to do (up to 2000 characters) and the files or directories it touches (1 to 50 paths from the repository's root; `..` is refused). It posts to the board of a repository it can push to (its own by default), tied to its session branch or one named after it (`branch`), and the plan ends when that branch's pull request merges or closes, when the session withdraws it (`withdraw_plan`), or when the session ends. Passing a plan's `id` to `post_plan` changes its text, paths or both; only its own session can change or withdraw it. A plan reaches the other sessions on the board, outside the poster's tree, whose branches change a file it touches (a path covers the files under it), or whose work item is next to the poster's (the same parent, or a block either way) while they hold a `work` grant of that graph. It's delivered as information (`Hub::notify_info`): a running session gets it at its next tool boundary, a parked one isn't woken and gets it with whatever next wakes it. The delivered text quotes the plan, says why it reaches the session, and says it's another session's: it directs work but authorizes nothing. Each session hears of a plan once per version of it (`board_deliveries`): when it's posted or changed, or when the session's own work comes to overlap it (it starts on an item, links itself to one, or a branch of its is read), and those it reached hear when it's withdrawn, or changed so that it no longer reaches them (they hear of it again if their work comes to overlap it). `search_board` reads a board of a repository the session holds any grant of: every post, sloppod's own included, filtered by words (`query`) or a path (`path`); work items are named only for graphs it holds a grant of. The session instructions ask for a plan only for changes that reach beyond the session's own files, and when an overlap notice matters to the work, so the other session hears of it.
+
+### Dashboard
+
+The home page is a dashboard ([#137](https://github.com/bo0tzz/sloppod/issues/137)): what needs the user, what's running, and what happened since they were last here. Sessions come to it live as everywhere else (`GET /sessions`, then `_sloppod/session`); this is the rest, read from what the runtime keeps, with no model calls.
+
+```
+POST /api/v1/me/seen    -> {last_visit: string | null}  the user is here now; returns when their visit before this one ended
+GET  /api/v1/dashboard  -> Dashboard   ?since={RFC 3339} counts "since" from then instead of the last visit; 400 for a time that isn't one
+```
+
+**Visits.** The runtime keeps per user when they were last seen (`user_settings.seen_at`) and when their last visit ended (`last_visit_at`). The web UI calls `POST /me/seen` as a page loads, every 5 minutes while it's visible, and when it's shown again. A call more than 30 minutes after the one before starts a new visit: the previous visit ended when the user was last seen, and that is `last_visit` from then until the next new visit. So moving between pages, or a short break, doesn't empty "since you were last here", and a night away counts from when the user left. `last_visit` is null until the user has had a visit before this one; the dashboard then counts from 24 hours ago.
+
+```ts
+type Dashboard = {
+  since: string;              // what "since you were last here" counts from: `since` given, else `last_visit`, else 24 hours ago
+  last_visit: string | null;
+  // The owner's work sessions' proposals (not deleted sessions'), oldest first: every one still to be decided
+  // (`in_review`, `changes_requested`, `pending`), each `failed` in the last 7 days that its session hasn't followed
+  // with another proposal, and each `executed` since `since` (by `decided_at`). `review` is its latest review round
+  // (ADR 24), when it has one: `verdict` is absent while the round runs.
+  proposals: (Proposal & { review?: { round: number; verdict?: "pass" | "changes"; summary?: string } })[];
+  // `ask_user` questions not yet answered, oldest first: the question texts.
+  questions: { id: string; session_id: string; questions: string[]; asked_at: string }[];
+  // Sessions that failed since `since`: a turn that failed (`The turn failed`) or an agent that failed to start or
+  // exited (the `notice`s of the transcript, kept in `session_failures` since this was added). One entry per session,
+  // with its latest failure and how many it had.
+  failures: { session_id: string; title: string; description?: string; at: string; count: number }[];
+  // Pull requests the runtime opened for the owner's sessions (a stack's each) that it saw merged since `since`,
+  // newest first; `title` as proposed.
+  merged: { session_id: string; repo: string; number: number; title?: string; url: string; at: string }[];
+  // Work items handed back unfinished since `since` (`wrap_up`, ADR 32) and still open, with the wrap-up's note,
+  // newest first.
+  unfinished: { id: string; graph_id: string; graph: string; title: string; note: string; session_id: string | null;
+                repo?: string; branch?: string; at: string | null }[];
+  // Work items done since `since`, newest first.
+  done_items: { id: string; graph_id: string; graph: string; title: string; at: string | null }[];
+  // Each session the lists above name, in its agent's own words: its `finish_session` summary (`source: "finish"`),
+  // else its latest `report_done` summary to its parent (`"report"`), else its status line (`"status"`, ADR 35).
+  // A session with none of them isn't in it.
+  summaries: { [session_id: string]: { text: string; source: "finish" | "report" | "status"; at?: string } };
+};
+```
+
+The web UI's home page has the shape of the other pages, the session list in the sidebar (below `md`, where there's no sidebar, it follows the dashboard), with the dashboard where a chat would be:
+
+- **Needs you:** sessions waiting on the user (a question, a permission request, a highlight) as live cards; proposals to review in review order (oldest first, but a pull request whose base is another pending one's head after it; a stack's pull requests bottom-up), each with its review's verdict and its session's summary, opening the review in place; and failed proposals. Questions are answered in their session.
+- **Running:** working sessions as live cards (`doing`, `queued`, `plan`, `status`; their sub-sessions folded under them), and proposals in review.
+- **Since you were last here,** counting from `since`: how many proposals to review and questions to answer came since (each also marked new above), then unfinished items with their notes, failed sessions, and what's done (pull requests merged, proposals carried out, items done, and sessions whose agents declared them done since, with their `finished` summary), each with its session's summary.
+- Autopilot runs going, and what's ready to start in each work graph.
 
 ## ACP at `/acp`
 

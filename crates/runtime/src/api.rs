@@ -95,6 +95,7 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/reviews", get(list_reviews))
         .route("/proposals/{id}/approve", post(approve))
         .route("/proposals/{id}/reject", post(reject))
+        .merge(crate::dashboard::routes())
         .merge(crate::work::api::routes())
         .merge(crate::autopilot::api::routes())
         .merge(crate::board::routes())

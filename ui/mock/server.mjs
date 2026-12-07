@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { addSessionTag, handleSessionTags, handleTags, namedTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotSet, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotSet, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -603,7 +603,7 @@ function grantRepo(session, repo) {
  */
 function requestFromUser(session, { method, params, toolCallId, cancelled, blocking = true }) {
   return new Promise((resolve) => {
-    const pending = { method, params, toolCallId, cancelled, blocking, resolve, requests: new Map() };
+    const pending = { method, params, toolCallId, cancelled, blocking, resolve, requests: new Map(), at: now() };
     session.pending.set(pending, pending);
     if (blocking) session.setPhase('waiting');
     else session.push();
@@ -2273,6 +2273,18 @@ async function handleApi(req, res, url) {
     return json(res, 200, { user: req.headers['x-forwarded-user'] ?? 'bo0tzz', ...runtimeBuild });
   }
 
+  if (parts[0] === 'me' && parts[1] === 'seen' && parts.length === 2 && method === 'POST') {
+    // A visit ends once the user has been away for half an hour (#137).
+    if (visit.seen_at && Date.now() - Date.parse(visit.seen_at) > VISIT_GAP_MS) visit.last_visit = visit.seen_at;
+    visit.seen_at = now();
+    return json(res, 200, { last_visit: visit.last_visit });
+  }
+  if (parts[0] === 'dashboard' && parts.length === 1 && method === 'GET') {
+    const since = url.searchParams.get('since');
+    if (since && Number.isNaN(Date.parse(since))) return json(res, 400, { error: "since isn't an RFC 3339 time" });
+    return json(res, 200, dashboard(since ?? undefined));
+  }
+
   // A link to a .png is a 1×1 image; one with "missing" in it fails; anything else isn't an image (#282).
   if (parts[0] === 'image-link' && parts.length === 1 && method === 'POST') {
     const { url: link } = await readBody(req);
@@ -2743,6 +2755,8 @@ function didOf(update) {
 
 /** What the runtime last saw of pull requests, by `repo#number`: `{state, checks, failing}`. */
 const pullStates = new Map();
+/** When each of them was last seen to change, as `pull_watches.updated_at`. */
+const pullSeenAt = new Map();
 
 /** The issues and pull requests a session acted on, from its executed proposals: as the runtime builds them. */
 function workDone(sessionId) {
@@ -2786,6 +2800,86 @@ function workDone(sessionId) {
       at: item.at,
       ...(item.pullRequest && pullStates.has(`${item.repo}#${item.number}`) ? { state: pullStates.get(`${item.repo}#${item.number}`) } : {}),
     }));
+}
+
+
+/** The user's visits (#137), as `user_settings` keeps them: when they were last seen, and when their last visit ended. */
+const visit = { seen_at: null, last_visit: null };
+const VISIT_GAP_MS = 30 * 60_000;
+/** Sessions' failures, as `session_failures` keeps them: `{session_id, title, description?, at}`. */
+const failures = [];
+
+/** The home page's dashboard (`GET /api/v1/dashboard`), as the runtime gathers it. */
+function dashboard(sinceParam) {
+  const since = sinceParam ?? visit.last_visit ?? new Date(Date.now() - 24 * 3600_000).toISOString();
+  const after = (at) => Boolean(at) && Date.parse(at) > Date.parse(since);
+  const work = (id) => sessions.get(id)?.data.kind === 'work' && !sessions.get(id)?.data.deleted_at;
+  const all = [...proposals.values()].filter((p) => work(p.session_id)).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const weekAgo = Date.now() - 7 * 24 * 3600_000;
+  const shown = all.filter(
+    (p) =>
+      ['in_review', 'changes_requested', 'pending'].includes(p.status) ||
+      (p.status === 'failed' &&
+        Date.parse(p.decided_at ?? p.created_at) > weekAgo &&
+        !all.some((later) => later.session_id === p.session_id && later.created_at > p.created_at)) ||
+      (p.status === 'executed' && after(p.decided_at)),
+  );
+  const latestReview = (id) => {
+    const rounds = reviews.get(id) ?? [];
+    const last = rounds[rounds.length - 1];
+    return last ? { round: last.round, ...(last.verdict ? { verdict: last.verdict } : {}), ...(last.summary ? { summary: last.summary } : {}) } : undefined;
+  };
+  const questions = [...sessions.values()]
+    .filter((s) => work(s.data.id))
+    .flatMap((s) =>
+      [...s.pending.values()]
+        .filter((p) => p.method === 'elicitation/create' && p.params._meta?.sloppod?.questionId)
+        .map((p) => ({ id: p.params._meta.sloppod.questionId, session_id: s.data.id, questions: [p.params.message], asked_at: p.at })),
+    )
+    .sort((a, b) => a.asked_at.localeCompare(b.asked_at));
+  const failed = new Map();
+  for (const failure of failures.filter((f) => work(f.session_id) && after(f.at)).sort((a, b) => a.at.localeCompare(b.at))) {
+    failed.set(failure.session_id, { ...failure, count: (failed.get(failure.session_id)?.count ?? 0) + 1 });
+  }
+  const merged = all
+    .filter((p) => p.status === 'executed' && (p.kind === 'github.pr.create' || p.kind === 'github.stack.create'))
+    .flatMap((p) =>
+      p.kind === 'github.pr.create'
+        ? [{ p, number: p.result.number, url: p.result.url, title: p.payload.title }]
+        : p.result.pull_requests.map((pull, i) => ({ p, number: pull.number, url: pull.url, title: p.payload.pull_requests[i]?.title })),
+    )
+    .map(({ p, number, url, title }) => ({ p, number, url, title, key: `${p.payload.repo.toLowerCase()}#${number}` }))
+    .filter(({ key }) => pullStates.get(key)?.state === 'merged' && after(pullSeenAt.get(key)))
+    .map(({ p, number, url, title, key }) => ({ session_id: p.session_id, repo: p.payload.repo.toLowerCase(), number, title, url, at: pullSeenAt.get(key) }))
+    .sort((a, b) => b.at.localeCompare(a.at));
+  const { unfinished, done_items } = dashboardItems(since);
+  const named = new Set([
+    ...shown.map((p) => p.session_id),
+    ...questions.map((q) => q.session_id),
+    ...failed.keys(),
+    ...merged.map((m) => m.session_id),
+    ...unfinished.map((u) => u.session_id).filter(Boolean),
+  ]);
+  const summaries = {};
+  for (const id of named) {
+    const data = sessions.get(id)?.data;
+    if (!data) continue;
+    const report = all.filter((p) => p.session_id === id && p.kind === 'sloppod.session.report').at(-1);
+    if (data.finished) summaries[id] = { text: data.finished.summary, source: 'finish', at: data.finished.at };
+    else if (report) summaries[id] = { text: report.payload.summary, source: 'report', at: report.created_at };
+    else if (data.status) summaries[id] = { text: data.status.text, source: 'status', at: data.status.at };
+  }
+  return {
+    since,
+    last_visit: visit.last_visit,
+    proposals: shown.map((p) => ({ ...publicProposal(p), ...(latestReview(p.id) ? { review: latestReview(p.id) } : {}) })),
+    questions,
+    failures: [...failed.values()].map(({ session_id, title, description, at, count }) => ({ session_id, title, ...(description ? { description } : {}), at, count })),
+    merged,
+    unfinished,
+    done_items,
+    summaries,
+  };
 }
 
 /** Approves a proposal; like the runtime, it answers right away and the outcome follows as a proposal update. */
@@ -3312,6 +3406,44 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   try {
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname === '/_mock/visit' && req.method === 'POST') {
+      // When the user's last visit ended (#137): `{last_visit}`, null for none; they're seen now.
+      const body = await readBody(req);
+      visit.last_visit = body.last_visit ?? null;
+      visit.seen_at = now();
+      return json(res, 200, visit);
+    }
+    if (url.pathname === '/_mock/failure' && req.method === 'POST') {
+      // A session failed, as `session_failures` keeps it: ?session=&title=&description=
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      const description = url.searchParams.get('description') ?? undefined;
+      failures.push({ session_id: session.data.id, title: url.searchParams.get('title') ?? 'The turn failed', description, at: now() });
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/proposal' && req.method === 'POST') {
+      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary} }.
+      const body = await readBody(req);
+      const session = sessions.get(body.session ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      const decided = ['executed', 'failed', 'rejected', 'approved'].includes(body.status);
+      const proposal = {
+        id: randomUUID(),
+        session_id: session.data.id,
+        kind: body.kind,
+        status: body.status,
+        payload: body.payload,
+        ...(body.result ? { result: body.result } : {}),
+        ...(body.error ? { error: body.error } : {}),
+        created_at: now(),
+        ...(decided ? { decided_at: now(), decided_by: 'dev' } : {}),
+      };
+      if (body.review) reviews.set(proposal.id, [{ round: 1, head_sha: sha(), findings: [], resolved: [], created_at: now(), finished_at: now(), ...body.review }]);
+      proposals.set(proposal.id, proposal);
+      broadcastProposal(proposal);
+      session.broadcast();
+      return json(res, 200, publicProposal(proposal));
+    }
     if (url.pathname === '/_mock/wrap-up' && req.method === 'POST') {
       // A session wraps its item up, as `update_work`'s `wrap_up` does: { item, session, note, branch? }.
       const body = await readBody(req);
@@ -3549,6 +3681,7 @@ const server = http.createServer(async (req, res) => {
       // What the runtime last saw of a pull request: ?repo=o/r&number=9&state=open&checks=failure&failing=check,lint
       const { searchParams } = url;
       const state = { state: searchParams.get('state') ?? 'open' };
+      pullSeenAt.set(`${searchParams.get('repo').toLowerCase()}#${searchParams.get('number')}`, now());
       if (searchParams.get('checks')) state.checks = searchParams.get('checks');
       if (searchParams.get('failing')) state.failing = searchParams.get('failing').split(',');
       pullStates.set(`${searchParams.get('repo').toLowerCase()}#${searchParams.get('number')}`, state);
