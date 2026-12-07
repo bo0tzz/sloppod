@@ -40,8 +40,12 @@ How the agent asks:
 - **A tool, `request_secret`,** with:
   - `sealer`: which sealer, e.g. `sops`;
   - `repo` and `path`: the repository and where the sealed file goes in it, for sealers that make a file;
-  - `template`: the file's content, with a placeholder `{{secret:NAME}}` wherever a value goes;
-  - `fields`: one per placeholder name, with a label and a description the form shows ("The OAuth client secret from the provider's console").
+  - `template`: the file's content, with a placeholder `{{secret:NAME}}` as the whole of each value that's a secret;
+  - `fields`: one per placeholder name, with a label and a description the form shows ("The OAuth client secret from the provider's console"), whether it takes several lines (a certificate, a key, a kubeconfig), and its encoding: `plain`, or `base64` where the file holds values base64-encoded, as a Kubernetes Secret's `data` does.
+
+  The values go into the parsed file, never into its text: a placeholder is replaced by the value as a string (base64-encoded first where its field says so), and the file is written out again, so a value with newlines or quotes can't change the file's structure.
+
+  A Kubernetes Secret, the case #375 came from, is such a template: `metadata` as the agent writes it, and each value under `stringData` (or base64-encoded under `data`) a placeholder, sealed under the usual rule `encrypted_regex: '^(data|stringData)$'`, and read by whatever decrypts sops files in the cluster (Flux, KSOPS) as any other. One Secret per file at first, since a template has one document.
 
   Like `ask_user` ([ADR 4](0004-asynchronous-interaction.md)) it returns at once, with the request's id, and the answer comes later as a notice. `withdraw_secret_request {id, reason}` takes it back.
 - **Not `ask_user`.** An answer to a question goes to the agent as text. A question with a field marked secret would be one bug, or one misread card, away from sending the value to the model. The user's rule is simpler: secrets go only into the secret form, and nothing typed there goes to the agent. The card looks like nothing else in the chat: a lock, the sealer, the destination and the keys it seals to, and inputs that don't echo.
@@ -84,7 +88,7 @@ What sealing can't hide: an encrypted value reveals the length of the plaintext.
 
 ### Sealing in the browser
 
-- **sops with age seals in the browser.** A sops file is values encrypted with AES-256-GCM under a fresh data key, the data key encrypted to each age recipient, and a MAC over the values: WebCrypto and an age implementation (typage) cover all of it. Whether the module is sops itself compiled to WebAssembly or the format written in TypeScript is decided when it's built; either way the tests decrypt its output with the real `sops` and an age key, and compare it with the template filled in. They cover each of the rule's encryption settings, and templates that mix ordinary values and placeholders under keys the rule encrypts, where sops encrypts both.
+- **sops with age seals in the browser, and it's sops itself:** sops's own Go packages and age's, compiled to WebAssembly, behind a small Go entry point that links only the age key source, fills the placeholders in sops's own parsed tree and encrypts it as `sops encrypt` would. sloppod never writes its own implementation of the sops format, age or any other sealer's cryptography (bo0tzz, 2026-12-07): a format written again drifts from the real one, and a mistake there is a secret leaked or a file nobody can open. The module is loaded only when the form opens, since it's several megabytes. Its tests decrypt its output with the real `sops` and an age key, and compare it with the template filled in. They cover each of the rule's encryption settings, and templates that mix ordinary values and placeholders under keys the rule encrypts, where sops encrypts both.
 - **Only the sealed result leaves the browser.** The values live in the form's inputs and the sealing call, and nowhere else: no draft is saved, nothing goes to `localStorage`, the composer or the runtime, and the inputs are cleared once the result is sent or the form is closed. The request the browser makes to the runtime carries only the sealed file.
 - **First formats:** YAML and JSON, with age recipients only. A rule that also names PGP, a KMS, Vault or key groups is refused for now, rather than sealed to only some of its keys, which would make a file the others can't open.
 - **A whole file, not a value added to one.** Adding a value to an existing sops file needs its data key, which only a private key opens; the browser doesn't have one. A request makes or replaces a whole file, so the user enters all its values, and a session that needs to change one value of many asks for the file again (or splits it into files of their own).
@@ -105,7 +109,7 @@ A sealer whose manifest says `runtime` gets the values in one request from the f
 - Good: a session can ship encrypted secrets in its pull request without the user leaving sloppod, and nothing a model sees ever held the plaintext: not the pod, the transcript, the reviewer, nor the runtime for a sealer that seals in the browser.
 - Good: safety doesn't depend on the agent. It chooses where values go and what they're called, but not the keys, and a template that would leave a value in plaintext is refused twice.
 - Good: one form and one request serve every sealer to come; a new one is a sealer, not a new flow.
-- Bad: a sealer brings browser code, which no other extension point does, and the sops module has to match sops's format exactly. Tests against the real `sops` are what holds it to that.
+- Bad: a sealer brings browser code, which no other extension point does, and for sops a WebAssembly build of several megabytes, kept in step with sops's releases.
 - Bad: a repository needs `.sops.yaml` on its default branch before a session can seal to it, so a new repository takes a pull request first.
 - Bad: changing one value means re-entering the whole file.
 - Bad: nothing stops a user pasting a secret into the chat anyway; the form only gives them somewhere better to put it.
@@ -117,8 +121,8 @@ Later sealers, each through the same request and form:
 | Sealer | Sealed with | Where | The agent gets |
 |---|---|---|---|
 | sops / age | recipients from `.sops.yaml` on the default branch | browser | the encrypted file, in its checkout |
-| Sealed Secrets (`kubeseal`) | the controller's public certificate, fetched by the runtime from the cluster a grant names | browser (RSA-OAEP and AES-GCM in WebCrypto) | a `SealedSecret` manifest, in its checkout |
-| GitHub Actions secret | the repository's or environment's public key, from GitHub's API | browser (a libsodium sealed box) | nothing: the runtime sets it, and the notice says so |
+| Sealed Secrets (`kubeseal`) | the controller's public certificate, fetched by the runtime from the cluster a grant names | browser (kubeseal's own Go code, in WebAssembly) | a `SealedSecret` manifest, in its checkout |
+| GitHub Actions secret | the repository's or environment's public key, from GitHub's API | browser (a sealed box from libsodium's own WebAssembly build, libsodium.js) | nothing: the runtime sets it, and the notice says so |
 | A sloppod secret bound to a grant ([ADR 11](0011-enforcement-at-the-pod-boundary.md): "secrets a human wants a session to use") | the runtime's master key ([ADR 21](0021-credentials-live-in-the-runtime.md)) | runtime: it has to attach the value to requests, so it has to hold it | a placeholder, as for credentials today |
 
 Also left for later: sops with PGP, KMS or Vault keys and key groups; dotenv, INI and binary files; the user giving recipients in the form for a repository without `.sops.yaml`; and a warning in the chat's composer when what's typed there looks like a secret.
