@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Alert, Badge, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
+  import { Alert, Badge, Button, Field, Heading, Icon, Input, Select, Text, toastManager } from '@immich/ui';
+  import { mdiChevronRight, mdiInformationOutline } from '@mdi/js';
   import { onMount, untrack } from 'svelte';
   import {
     api,
@@ -208,15 +209,33 @@
 
   const accountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'a deleted account';
   const itemTitle = (id: string | null) => items.find((i) => i.id === id)?.title ?? 'a deleted item';
+
+  /** How a past run ended, as a badge; `ended` has the whole of it, for its tooltip. */
+  const endings = {
+    done: { label: 'done', color: 'success' },
+    dropped: { label: 'target dropped', color: 'secondary' },
+    ended: { label: 'ended', color: 'info' },
+    spent: { label: 'spent', color: 'info' },
+    stuck: { label: 'stuck', color: 'warning' },
+    stopped: { label: 'stopped', color: 'secondary' },
+  } as const;
   function ended(run: AutopilotRun): string {
-    if (run.stop_reason === 'done') return `done, ${itemTitle(run.target)} with it`;
-    if (run.stop_reason === 'dropped') return `stopped as ${itemTitle(run.target)} was dropped, its sessions wrapped up and parked`;
-    if (run.stop_reason === 'ended') return 'ended at its time';
-    if (run.stop_reason === 'spent') return 'ended early, its last window too short for another session';
-    if (run.stop_reason === 'stuck') return 'ended after 12 hours with nothing it could start and nothing of its own to move it';
-    if (run.released) return 'stopped, its sessions let go';
-    return run.stop_requested_at ? 'stopped, its sessions wrapped up and parked' : 'stopped, its sessions parked';
+    if (run.stop_reason === 'done') return `${itemTitle(run.target)} is done`;
+    if (run.stop_reason === 'dropped') return `${itemTitle(run.target)} was dropped: its sessions wrapped up and parked`;
+    if (run.stop_reason === 'ended') return 'Ended at its time';
+    if (run.stop_reason === 'spent') return 'Ended early: its last window was too short for another session';
+    if (run.stop_reason === 'stuck') return 'Ended after 12 hours with nothing it could start and nothing of its own to move it';
+    if (run.released) return 'Stopped: its sessions let go';
+    return run.stop_requested_at ? 'Stopped: its sessions wrapped up and parked' : 'Stopped: its sessions parked';
   }
+
+  /** The items a past run's sessions were on that are done, by the graph's items as they are now. */
+  const itemsDone = (run: AutopilotRun) =>
+    new Set(run.sessions.flatMap((s) => (s.item_id && items.find((i) => i.id === s.item_id)?.state === 'done' ? [s.item_id] : []))).size;
+
+  /** The past runs whose sessions are shown. */
+  let expanded = $state<string[]>([]);
+  const toggle = (id: string) => (expanded = expanded.includes(id) ? expanded.filter((e) => e !== id) : [...expanded, id]);
 </script>
 
 {#snippet waiting(run: AutopilotRun)}
@@ -291,12 +310,15 @@
 {/snippet}
 
 <section class="flex flex-col gap-3" data-testid="autopilot">
-  <div class="flex flex-col gap-1">
+  <div class="flex items-center gap-1">
     <Heading tag="h2" size="tiny">Autopilot</Heading>
-    <Text size="small" color="muted">
-      While you're away, a run starts sessions for ready items marked unattended, on the account you hand over, until the time you pick, or until an item you aim it at is done. Their
-      pull requests are approved once their review passes, and merge when their checks do.
-    </Text>
+    <Icon
+      icon={mdiInformationOutline}
+      size="1rem"
+      class="text-muted"
+      title="While you're away, a run starts sessions for ready items marked unattended, until a time or an item you aim it at is done. Their pull requests merge once review and checks pass."
+      data-testid="autopilot-about"
+    />
   </div>
   {#if error}
     <Alert color="danger" size="small">{error}</Alert>
@@ -381,7 +403,15 @@
       </div>
     {:else}
       <form class="flex flex-col gap-3 rounded-lg border border-light-200 p-3" onsubmit={start} data-testid="autopilot-start">
-        <Heading tag="h3" size="tiny">Start a run</Heading>
+        <div class="flex items-center gap-1">
+          <Heading tag="h3" size="tiny">Start a run</Heading>
+          <Icon
+            icon={mdiInformationOutline}
+            size="1rem"
+            class="text-muted"
+            title="To run until one item is done, start a session for it, or open it if it's under way: one that waits on others offers a run aimed at it."
+          />
+        </div>
         <div class="grid items-start gap-3 sm:grid-cols-2">
           {#if windows}
             <div>
@@ -416,19 +446,25 @@
             Start a run
           </Button>
           {#if unsaved}
-            <Text size="small" color="muted" data-testid="autopilot-unsaved">Save the settings below first: a run starts with them as saved.</Text>
+            <Badge size="small" shape="round" color="warning" title="A run starts with the settings as saved: save them first" data-testid="autopilot-unsaved">
+              unsaved settings
+            </Badge>
           {:else if !autopilot.settings.account}
-            <Text size="small" color="muted">Choose the account it runs on below, and save it, first.</Text>
+            <Badge size="small" shape="round" color="warning" title="Choose the account it runs on in the settings, and save them" data-testid="autopilot-no-account">
+              no account
+            </Badge>
           {:else if windows && !windows.metrics_query}
-            <Text size="small" color="muted" data-testid="autopilot-no-metrics">
-              A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
-              (telemetry.metricsQuery).
-            </Text>
+            <Badge
+              size="small"
+              shape="round"
+              color="warning"
+              title="A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none (telemetry.metricsQuery)"
+              data-testid="autopilot-no-metrics"
+            >
+              no metrics query API
+            </Badge>
           {/if}
         </div>
-        <Text size="small" color="muted">
-          To work towards one item until it's done, start a session for it, or open it if it's under way: one that waits on others offers a run aimed at it.
-        </Text>
       </form>
     {/if}
 
@@ -472,17 +508,78 @@
     {#if autopilot.runs.length > 0}
       <div class="flex flex-col gap-2" data-testid="autopilot-past-runs">
         <Heading tag="h3" size="tiny">Past runs</Heading>
-        {#each autopilot.runs as past (past.id)}
-          <div class="flex flex-col gap-1 rounded-lg border p-3">
-            <Text size="small">
-              {clockTime(past.started_at)} to {clockTime(past.stopped_at ?? past.ends_at)} on {accountName(past.account)}: {ended(past)}.
-            </Text>
-            {#if past.stop_reason === 'stuck' && past.waiting_on}
-              {@render waiting(past)}
-            {/if}
-            {@render sessions(past)}
-          </div>
-        {/each}
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-muted text-left text-xs">
+                <th class="py-1 pe-3 font-normal">Started</th>
+                <th class="py-1 pe-3 font-normal">Ended</th>
+                <th class="py-1 pe-3 font-normal">How</th>
+                <th class="py-1 pe-3 font-normal">Account</th>
+                <th class="py-1 pe-3 text-end font-normal">Sessions</th>
+                <th class="py-1 pe-3 text-end font-normal" title="Items its sessions were on that are done now">Done</th>
+                <th class="py-1 text-end font-normal" title="Sessions that handed their item back unfinished">Wrapped up</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each autopilot.runs as past (past.id)}
+                {@const reason = past.stop_reason ?? 'stopped'}
+                {@const open = expanded.includes(past.id)}
+                {@const stuck = past.stop_reason === 'stuck' && (past.waiting_on?.length ?? 0) > 0}
+                <tr class="border-light-200 border-t align-middle" data-testid="autopilot-past-run" data-run={past.id}>
+                  <td class="py-1 pe-3 tabular-nums" data-testid="autopilot-past-started">{clockTime(past.started_at)}</td>
+                  <td class="py-1 pe-3 tabular-nums" data-testid="autopilot-past-ended">{clockTime(past.stopped_at ?? past.ends_at)}</td>
+                  <td class="py-1 pe-3">
+                    <Badge
+                      size="tiny"
+                      shape="round"
+                      color={endings[reason].color}
+                      title={ended(past)}
+                      data-testid="autopilot-past-how"
+                      data-reason={reason}
+                    >
+                      {endings[reason].label}
+                    </Badge>
+                  </td>
+                  <td class="py-1 pe-3" data-testid="autopilot-past-account">{accountName(past.account)}</td>
+                  <td class="py-1 pe-3 text-end tabular-nums">
+                    {#if past.sessions.length > 0}
+                      <button
+                        type="button"
+                        class="inline-flex items-center underline"
+                        aria-expanded={open}
+                        aria-label="{past.sessions.length} sessions"
+                        onclick={() => toggle(past.id)}
+                        data-testid="autopilot-past-sessions"
+                      >
+                        {past.sessions.length}
+                        <Icon icon={mdiChevronRight} size="1rem" class="transition-transform {open ? 'rotate-90' : ''}" aria-hidden />
+                      </button>
+                    {:else}
+                      <span data-testid="autopilot-past-sessions">0</span>
+                    {/if}
+                  </td>
+                  <td class="py-1 pe-3 text-end tabular-nums" data-testid="autopilot-past-done">{itemsDone(past)}</td>
+                  <td class="py-1 text-end tabular-nums" data-testid="autopilot-past-wrapped-up">{past.sessions.filter((s) => s.wrapped_up_at).length}</td>
+                </tr>
+                {#if stuck || open}
+                  <tr data-testid="autopilot-past-run-detail" data-run={past.id}>
+                    <td colspan="7" class="pb-2 ps-4">
+                      <div class="flex flex-col gap-2">
+                        {#if stuck}
+                          {@render waiting(past)}
+                        {/if}
+                        {#if open}
+                          {@render sessions(past)}
+                        {/if}
+                      </div>
+                    </td>
+                  </tr>
+                {/if}
+              {/each}
+            </tbody>
+          </table>
+        </div>
       </div>
     {/if}
   {/if}
