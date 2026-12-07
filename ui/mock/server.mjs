@@ -3280,6 +3280,8 @@ function inspectUserToken(secret) {
 }
 
 function addCredential({ kind, name, config }) {
+  // A GitHub App shows whether its webhook secret is set (#204).
+  if (kind === 'github-app') config = { ...config, webhook: config.webhook ?? false };
   const credential = {
     id: randomUUID(),
     kind,
@@ -3326,6 +3328,15 @@ async function handleCredentials(req, res, parts) {
   if (!credential) return json(res, 404, { error: 'credential not found' });
   if (parts.length === 3 && parts[2] === 'default' && method === 'POST') {
     for (const c of credentials) if (c.kind === credential.kind) c.default = c === credential;
+    return json(res, 200, credential);
+  }
+  if (parts.length === 3 && parts[2] === 'webhook-secret' && method === 'PUT') {
+    if (credential.kind !== 'github-app') return json(res, 404, { error: 'credential not found' });
+    const body = await readBody(req);
+    if (body.secret !== null && !String(body.secret ?? '').trim()) {
+      return json(res, 400, { error: "a webhook secret can't be empty; send null to clear it" });
+    }
+    credential.config.webhook = body.secret !== null;
     return json(res, 200, credential);
   }
   if (parts.length === 2 && method === 'DELETE') {

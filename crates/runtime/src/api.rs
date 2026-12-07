@@ -83,6 +83,7 @@ pub fn routes() -> Router<AppState> {
             delete(delete_definition).patch(update_definition),
         )
         .route("/credentials/{id}/default", post(default_credential))
+        .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
         .route(
@@ -1692,6 +1693,29 @@ async fn default_credential(
         .await?
         .ok_or_else(not_found)?;
     Ok(Json(row.to_api()))
+}
+
+#[derive(Deserialize)]
+struct WebhookSecret {
+    secret: Option<String>,
+}
+
+/// Sets or clears a GitHub App's webhook secret (#204).
+async fn set_webhook_secret(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(body): Json<WebhookSecret>,
+) -> ApiResult<impl IntoResponse> {
+    match state
+        .credentials
+        .set_webhook_secret(&user, id, body.secret.as_deref())
+        .await?
+    {
+        Ok(Some(row)) => Ok(Json(row.to_api())),
+        Ok(None) => Err(not_found()),
+        Err(invalid) => Err(bad_request(invalid.0)),
+    }
 }
 
 #[derive(Deserialize)]

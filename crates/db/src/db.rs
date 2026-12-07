@@ -639,6 +639,29 @@ pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     .await
 }
 
+/// Records a GitHub webhook delivery by its id (#204); false for one already taken, which is a replay.
+pub async fn take_delivery(db: &PgPool, id: &str) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("insert into github_deliveries (id) values ($1) on conflict do nothing")
+            .bind(id)
+            .execute(db)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// Forgets the webhook deliveries taken longer ago than `days`.
+pub async fn purge_deliveries(db: &PgPool, days: i32) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "delete from github_deliveries where received_at < now() - make_interval(days => $1)",
+    )
+    .bind(days)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
 /// What the runtime last saw of each pull request it watches for a session.
 pub async fn session_pull_watches(
     db: &PgPool,

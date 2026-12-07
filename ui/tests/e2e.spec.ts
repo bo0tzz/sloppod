@@ -3936,6 +3936,20 @@ test('manages credentials and nudges when they are missing', async ({ page }) =>
   await expect(row('claude', 'Personal').getByTestId('default-badge')).toBeVisible();
   await expect(row('github-app', 'sloppod-dev')).toContainText('App ID: 1234567');
 
+  // A GitHub App's webhook secret is set and cleared from its row, and never shown (#204).
+  const app = row('github-app', 'sloppod-dev');
+  await expect(app.getByTestId('webhook-status')).toHaveText('No webhook: GitHub is polled');
+  await app.getByRole('button', { name: 'Set webhook secret' }).click();
+  await expect(app.getByTestId('webhook-form')).toContainText('/webhooks/github');
+  await app.getByLabel('Webhook secret').fill('hook-secret');
+  await app.getByRole('button', { name: 'Save' }).click();
+  await expect(app.getByTestId('webhook-status')).toHaveText('Webhook secret set');
+  await expect(app.getByTestId('webhook-form')).toHaveCount(0);
+  await expect(page.getByText('hook-secret')).toHaveCount(0);
+  await app.getByRole('button', { name: 'Change webhook secret' }).click();
+  await app.getByRole('button', { name: 'Clear' }).click();
+  await expect(app.getByTestId('webhook-status')).toHaveText('No webhook: GitHub is polled');
+
   // A new kind's first credential becomes its default; secrets are never shown.
   await add('memini', 'memini server', { Name: 'Home', URL: 'https://memini.example.com', 'Admin key': 'top-secret-key' });
   await expect(row('memini', 'Home')).toContainText('URL: https://memini.example.com');
