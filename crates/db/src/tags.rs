@@ -354,7 +354,8 @@ pub async fn set_on_session(
 }
 
 /// Carries out an approved proposal of the agent's to create a tag that's only a label (a name, no rules or
-/// instructions) and put it on its session; a tag the owner made by that name meanwhile is used instead. Recorded like
+/// instructions) and put it on its session. A tag the owner made by that name meanwhile is used instead, unless it
+/// carries instructions, which the owner hasn't seen in this proposal: that fails, and changes nothing. Recorded like
 /// `set_on_session`'s, so carried out again it answers as before and changes nothing.
 pub async fn create_on_session(
     db: &PgPool,
@@ -376,26 +377,40 @@ pub async fn create_on_session(
     if let Some(message) = done {
         return Ok(message);
     }
-    let message = match named(&mut *tx, owner, name).await.map_err(fail)? {
-        Some(tag) => {
-            set(&mut tx, session, tag.id, true).await.map_err(fail)?;
-            format!(
-                "The owner made a tag {} meanwhile; the session is tagged with it.",
-                tag.name
-            )
+    // A tag Settings makes meanwhile doesn't take this lock: the insert waits for it, then finds it.
+    let id = Uuid::now_v7();
+    let created = sqlx::query(
+        "insert into tags (id, owner, name) values ($1, $2, $3) on conflict do nothing",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(name)
+    .execute(&mut *tx)
+    .await
+    .map_err(fail)?
+    .rows_affected()
+        > 0;
+    let message = if created {
+        set(&mut tx, session, id, true).await.map_err(fail)?;
+        format!("The tag {name} is created, and the session is tagged with it.")
+    } else {
+        let tag = named(&mut *tx, owner, name)
+            .await
+            .map_err(fail)?
+            .ok_or("the tag couldn't be created")?;
+        // The owner approved a name, not instructions: those are a proposal of their own, which shows them.
+        if tag.instructions.is_some() {
+            return Err(format!(
+                "The owner made a tag {} meanwhile, and it carries instructions, so it isn't added with this \
+                 proposal; call add_tag {} again to propose adding it.",
+                tag.name, tag.name
+            ));
         }
-        None => {
-            let id = Uuid::now_v7();
-            sqlx::query("insert into tags (id, owner, name) values ($1, $2, $3)")
-                .bind(id)
-                .bind(owner)
-                .bind(name)
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
-            set(&mut tx, session, id, true).await.map_err(fail)?;
-            format!("The tag {name} is created, and the session is tagged with it.")
-        }
+        set(&mut tx, session, tag.id, true).await.map_err(fail)?;
+        format!(
+            "The owner made a tag {} meanwhile; the session is tagged with it.",
+            tag.name
+        )
     };
     sqlx::query("insert into tag_proposals (proposal, message) values ($1, $2)")
         .bind(proposal)

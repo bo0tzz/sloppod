@@ -613,3 +613,44 @@ async fn a_merge_whose_instructions_would_be_too_long_changes_nothing(db: PgPool
     let (merged, _) = merge(&db, "alice", a.id, c.id).await.unwrap();
     assert_eq!(merged.instructions.unwrap().len(), MAX_INSTRUCTIONS);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_tag_isnt_swapped_for_one_with_instructions_made_meanwhile(db: PgPool) {
+    let id = session(&db, "alice", &[]).await;
+    create(&db, "alice", "photos", &[], Some("Use Immich's API."))
+        .await
+        .unwrap();
+    let err = create_on_session(&db, "alice", id, "Photos", Uuid::now_v7())
+        .await
+        .unwrap_err();
+    assert!(err.contains("instructions"), "{err}");
+    assert!(tags_of(&db, id).await.is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_tag_settings_creates_at_the_same_moment_is_used(db: PgPool) {
+    let id = session(&db, "alice", &[]).await;
+    // Settings creating the tag, not yet committed, without the owner's lock.
+    let mut tx = db.begin().await.unwrap();
+    let made = Uuid::now_v7();
+    sqlx::query("insert into tags (id, owner, name) values ($1, 'alice', 'photos')")
+        .bind(made)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let pool = db.clone();
+    let approving = tokio::spawn(async move {
+        create_on_session(&pool, "alice", id, "Photos", Uuid::now_v7()).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !approving.is_finished(),
+        "the insert didn't wait for Settings'"
+    );
+    tx.commit().await.unwrap();
+
+    let said = approving.await.unwrap().unwrap();
+    assert!(said.contains("meanwhile"), "{said}");
+    assert_eq!(tags_of(&db, id).await, ["photos"]);
+    assert_eq!(list(&db, "alice").await.unwrap()[0].id, made);
+}

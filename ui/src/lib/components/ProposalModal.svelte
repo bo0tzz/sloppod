@@ -526,7 +526,8 @@
             </div>
             <Text color="muted" size="small">
               Approving creates the tag {newTag.name}, only a name, and puts it on the session; give it rules or instructions
-              in Settings → Tags. If you've made a tag by that name meanwhile, that one is used.
+              in Settings → Tags. If you've made a tag by that name meanwhile, that one is used, unless it carries instructions:
+              then approving fails, and the agent can propose adding that tag.
             </Text>
           </div>
         {:else if skill}
