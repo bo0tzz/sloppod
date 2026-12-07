@@ -7466,7 +7466,7 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   const start = autopilot.getByTestId('autopilot-start');
   // Nothing runs before an account is chosen.
   await expect(start.getByRole('button', { name: 'Start a run' })).toBeDisabled();
-  await expect(start).toContainText('Choose the account');
+  await expect(start.getByTestId('autopilot-no-account')).toHaveText('no account');
 
   const settings = autopilot.getByTestId('autopilot-settings');
   await settings.getByRole('combobox', { name: 'Account' }).click();
@@ -7507,7 +7507,13 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
 
   await run.getByRole('button', { name: 'Stop and park them' }).click();
   await expect(run).toHaveCount(0);
-  await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions parked');
+  // Past runs are rows: when, how it ended (the whole of it in the badge's tooltip), on what, and what came of it.
+  const past = autopilot.getByTestId('autopilot-past-run');
+  await expect(past).toHaveCount(1);
+  await expect(past.getByTestId('autopilot-past-how')).toHaveAttribute('data-reason', 'stopped');
+  await expect(past.getByTestId('autopilot-past-how')).toHaveAttribute('title', 'Stopped: its sessions parked');
+  await expect(past.getByTestId('autopilot-past-account')).toHaveText('Personal');
+  await expect(past.getByTestId('autopilot-past-sessions')).toHaveText('0');
   // The settings stay for the next run.
   await page.reload();
   await expect(page.getByTestId('autopilot-slots')).toHaveValue('3');
@@ -7603,7 +7609,7 @@ test('the graph page follows the run as the runtime changes it, and keeps grants
   await expect(page.getByTestId('work-autopilot-running')).toHaveCount(0);
   await page.getByRole('tab', { name: 'Autopilot' }).click();
   await expect(autopilot.getByTestId('autopilot-run')).toHaveCount(0);
-  await expect(autopilot.getByTestId('autopilot-past-runs')).toContainText('stopped, its sessions let go');
+  await expect(autopilot.getByTestId('autopilot-past-how')).toHaveAttribute('title', 'Stopped: its sessions let go');
 });
 
 test('starting a session for an item that waits on others offers a run aimed at it, which goes until that is done', async ({ page }) => {
@@ -7624,19 +7630,23 @@ test('starting a session for an item that waits on others offers a run aimed at 
   await expect(page.getByTestId('new-work-item')).toContainText('Elsewhere');
   await expect(page.getByTestId('aimed-run-offer')).toHaveCount(0);
 
-  // Ship says what it needs, and what a run can't start.
+  // Ship lists what it needs, each with its state and mark, and what a run can't start.
   await page.goto(`/new?item=${ids.Ship}`);
   const offer = page.getByTestId('aimed-run-offer');
-  await expect(offer).toContainText('It waits on 2 other items');
-  await expect(offer).toContainText('all 3');
-  await expect(offer).toContainText('until you mark or finish them: Design.');
+  await expect(offer.getByTestId('autopilot-needs-count')).toHaveText('2');
+  await expect(offer.getByTestId('autopilot-needs-unmarked')).toHaveText('1');
+  const needs = offer.getByTestId('autopilot-need');
+  await expect(needs.getByRole('link')).toHaveText(['Design', 'Build', 'Ship']);
+  await expect(needs.getByTestId('autopilot-need-state')).toHaveText(['open', 'open', 'open']);
+  await expect(needs.getByTestId('autopilot-need-mark')).toHaveText(['not marked', 'unattended', 'unattended']);
+  await expect(needs.filter({ hasText: 'Design' }).getByRole('link')).toHaveAttribute('href', `/work/${graph}?item=${ids.Design}`);
   await expect(offer).not.toContainText('Elsewhere');
-  await expect(offer).toContainText('On Personal');
+  await expect(offer.getByTestId('aimed-run-account')).toHaveText('Personal');
   // Marked, Design no longer holds it up.
   await page.request.patch(`/api/v1/work/items/${ids.Design}`, { data: { unattended: true } });
   await page.reload();
-  await expect(offer).toContainText('all 3');
-  await expect(offer).not.toContainText('until you mark or finish them');
+  await expect(offer.getByTestId('autopilot-needs-unmarked')).toHaveText('0');
+  await expect(needs.getByTestId('autopilot-need-mark')).toHaveText(['unattended', 'unattended', 'unattended']);
   await expect(offer.getByRole('checkbox', { name: 'Groom them' })).toHaveCount(0);
   await offer.getByRole('button', { name: "Run autopilot until it's done" }).click();
   await expect(page).toHaveURL(new RegExp(`/work/${graph}\\?view=autopilot$`));
@@ -7645,7 +7655,7 @@ test('starting a session for an item that waits on others offers a run aimed at 
   await expect(run.getByTestId('autopilot-ends')).toHaveCount(0);
   // While it runs, another can't be aimed.
   await page.goto(`/new?item=${ids.Ship}`);
-  await expect(offer).toContainText('Autopilot is already running on this graph');
+  await expect(offer.getByTestId('aimed-run-blocked')).toHaveAttribute('data-why', 'running');
   await expect(offer.getByRole('button', { name: "Run autopilot until it's done" })).toHaveCount(0);
   // Stopped, so the account is free for the tests after.
   await page.goto(`/work/${graph}?view=autopilot`);
@@ -7699,7 +7709,11 @@ test('an autopilot run with nothing it may start says what it waits on, and one 
   await page.goto(`/work/${graph}?view=autopilot`);
   await expect(run).toHaveCount(0);
   const past = page.getByTestId('autopilot').getByTestId('autopilot-past-runs');
-  await expect(past).toContainText('ended after 12 hours with nothing it could start and nothing of its own to move it');
+  await expect(past.getByTestId('autopilot-past-how')).toHaveAttribute('data-reason', 'stuck');
+  await expect(past.getByTestId('autopilot-past-how')).toHaveAttribute(
+    'title',
+    'Ended after 12 hours with nothing it could start and nothing of its own to move it',
+  );
   await expect(past.getByTestId('autopilot-waiting-on-you').getByTestId('autopilot-waiting-item')).toHaveText(['Design']);
   await expect(past.getByTestId('autopilot-state')).toHaveCount(0);
 });
@@ -7786,6 +7800,54 @@ test('the run going shows its window, pace and sessions as figures and a table',
     const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
     await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'park' } });
   }
+});
+
+test('past runs are a table of how each ended and what came of it, with its sessions a click away', async ({ page }) => {
+  const name = await workGraph(page, ['Parser', 'Docs']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { name: string }) => c.name === 'Personal').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 2 } });
+  await page.request.post(`/api/v1/work/graphs/${graph}/autopilot/runs`, { data: { ends_at: new Date(Date.now() + 5 * 3600_000).toISOString() } });
+  const first = await createSession(page, 'Write the parser');
+  const second = await createSession(page, 'Write the docs');
+  // The parser's session saw its item done; the docs' handed its item back.
+  await page.request.post('/_mock/autopilot-run', {
+    data: {
+      graph,
+      sessions: [
+        { session_id: first, title: 'Write the parser', phase: 'parked', item_id: ids.Parser, slot_seconds: 3600 },
+        { session_id: second, title: 'Write the docs', phase: 'parked', item_id: ids.Docs, wrapped_up_at: new Date().toISOString(), slot_seconds: 1200 },
+      ],
+    },
+  });
+  await page.request.post(`/api/v1/work/items/${ids.Parser}/state`, { data: { state: 'done' } });
+  const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
+  await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'park' } });
+
+  await page.goto(`/work/${graph}?view=autopilot`);
+  const past = page.getByTestId('autopilot').getByTestId('autopilot-past-runs');
+  const row = past.getByTestId('autopilot-past-run');
+  await expect(row).toHaveCount(1);
+  await expect(row.getByTestId('autopilot-past-started')).not.toBeEmpty();
+  await expect(row.getByTestId('autopilot-past-ended')).not.toBeEmpty();
+  await expect(row.getByTestId('autopilot-past-how')).toHaveText('stopped');
+  await expect(row.getByTestId('autopilot-past-account')).toHaveText('Personal');
+  await expect(row.getByTestId('autopilot-past-sessions')).toHaveText('2');
+  await expect(row.getByTestId('autopilot-past-done')).toHaveText('1');
+  await expect(row.getByTestId('autopilot-past-wrapped-up')).toHaveText('1');
+  // No prose about it.
+  await expect(past).not.toContainText('its sessions parked');
+
+  // Its sessions show below it on a click, and go again on another.
+  await expect(past.getByTestId('autopilot-run-session')).toHaveCount(0);
+  await row.getByTestId('autopilot-past-sessions').click();
+  await expect(past.getByTestId('autopilot-run-session')).toHaveCount(2);
+  await expect(past.getByTestId('autopilot-run-session').filter({ hasText: 'Write the docs' }).getByTestId('autopilot-session-flag')).toContainText(['wrapped up']);
+  await row.getByTestId('autopilot-past-sessions').click();
+  await expect(past.getByTestId('autopilot-run-session')).toHaveCount(0);
 });
 
 test('the usage meter suggests an autopilot run before the weekly reset, started in one click', async ({ page }) => {
@@ -7959,7 +8021,7 @@ test('an active item that still waits on others offers a run aimed at it in its 
   const detail = await openWorkItem(page, 'Epic');
   await expect(detail.getByRole('link', { name: 'Start a session' })).toHaveCount(0);
   const offer = detail.getByTestId('aimed-run-offer');
-  await expect(offer).toContainText('It waits on another item');
+  await expect(offer.getByTestId('autopilot-needs-count')).toHaveText('1');
   await offer.getByRole('button', { name: "Run autopilot until it's done" }).click();
   await expect(page).toHaveURL(new RegExp(`/work/${graph}\\?view=autopilot$`));
   await expect(page.getByTestId('work-item-detail')).toHaveCount(0);

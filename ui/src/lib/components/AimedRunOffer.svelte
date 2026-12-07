@@ -1,7 +1,9 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { Button, Checkbox, Text, toastManager } from '@immich/ui';
+  import { Badge, Button, Checkbox, Icon, toastManager } from '@immich/ui';
+  import { mdiInformationOutline } from '@mdi/js';
   import { api, type Autopilot, type Credential, type WorkItem } from '#lib/api.ts';
+  import { stateColor } from '#lib/work.ts';
 
   /**
    * Offered where a session is started for an item that waits on others (its blockers, or its parts), and on an active
@@ -61,41 +63,92 @@
 
 {#if needs && autopilot && others > 0}
   {@const windows = autopilot.windows}
-  <div class="mt-4 flex w-full flex-col gap-2 rounded-lg border border-light-200 p-3 text-start" data-testid="aimed-run-offer">
-    <Text size="small" data-testid="autopilot-needs">
-      It waits on {others === 1 ? 'another item' : `${others} other items`}. Rather than one session, autopilot can work through
-      all {needs.length}, as each is ready, until {item.title} is done.
-      {#if unmarked.length > 0}
-        Not marked unattended, so not started, and holding the run up until you mark or finish them:
-        {unmarked.map((i) => i.title).join(', ')}.
-      {/if}
-    </Text>
+  <div class="mt-4 flex w-full flex-col gap-2 rounded-lg border border-light-200 p-3 text-start text-sm" data-testid="aimed-run-offer">
+    <div class="flex flex-wrap items-center gap-1">
+      <span class="font-medium">Autopilot run</span>
+      <Icon
+        icon={mdiInformationOutline}
+        size="1rem"
+        class="text-muted"
+        title="Rather than one session, a run works through all it needs, as each is ready, until this item is done. Only items marked unattended are started."
+      />
+    </div>
+    <dl class="flex flex-wrap gap-x-4 gap-y-1">
+      <div class="flex gap-1">
+        <dt class="text-muted">Waits on</dt>
+        <dd data-testid="autopilot-needs-count">{others}</dd>
+      </div>
+      <div class="flex gap-1" title="Not started, and holding the run up until you mark or finish them">
+        <dt class="text-muted">Not marked</dt>
+        <dd data-testid="autopilot-needs-unmarked">{unmarked.length}</dd>
+      </div>
+    </dl>
+    <ul class="flex flex-col" data-testid="autopilot-needs">
+      {#each needs as need (need.id)}
+        <li class="border-light-200 flex items-center gap-2 border-t py-1" data-testid="autopilot-need" data-item={need.id}>
+          <a class="min-w-0 grow truncate underline" href="/work/{encodeURIComponent(item.graph_id)}?item={encodeURIComponent(need.id)}">{need.title}</a>
+          {#if need.id === item.id}
+            <Badge size="tiny" shape="round" color="secondary">target</Badge>
+          {/if}
+          <Badge size="tiny" shape="round" color={stateColor[need.state]} data-testid="autopilot-need-state">{need.state}</Badge>
+          {#if need.unattended}
+            <Badge size="tiny" shape="round" color="success" data-testid="autopilot-need-mark" data-unattended="true">unattended</Badge>
+          {:else}
+            <Badge
+              size="tiny"
+              shape="round"
+              color="warning"
+              title="Not started, and holding the run up until you mark or finish it"
+              data-testid="autopilot-need-mark"
+              data-unattended="false">not marked</Badge
+            >
+          {/if}
+        </li>
+      {/each}
+    </ul>
     {#if autopilot.run}
-      <Text size="small" color="muted">
-        Autopilot is already running on this graph: <a class="underline" href={settingsHref}>stop it</a> to aim one at this item.
-      </Text>
+      <div class="flex flex-wrap items-center gap-2" data-testid="aimed-run-blocked" data-why="running">
+        <Badge size="small" shape="round" color="warning" title="One run at a time on a graph: stop it to aim one at this item">run going</Badge>
+        <a class="underline" href={settingsHref}>Stop it</a>
+      </div>
     {:else if !autopilot.settings.account}
-      <Text size="small" color="muted">
-        <a class="underline" href={settingsHref}>Choose the account autopilot runs on</a> first.
-      </Text>
+      <div class="flex flex-wrap items-center gap-2" data-testid="aimed-run-blocked" data-why="account">
+        <Badge size="small" shape="round" color="warning">no account</Badge>
+        <a class="underline" href={settingsHref}>Choose one</a>
+      </div>
     {:else if windows && !windows.metrics_query}
-      <Text size="small" color="muted">
-        A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none
-        (telemetry.metricsQuery).
-      </Text>
+      <div class="flex flex-wrap items-center gap-2" data-testid="aimed-run-blocked" data-why="metrics">
+        <Badge
+          size="small"
+          shape="round"
+          color="warning"
+          title="A run on this account paces itself by its windows, read from the metrics query API, and the deployment has none (telemetry.metricsQuery)"
+          >no metrics query API</Badge
+        >
+      </div>
     {:else}
       {#if toGroom.length > 0}
-        <label class="flex items-center gap-2 text-sm">
+        <label
+          class="flex w-fit items-center gap-2"
+          title="Also start a session that grooms the unmarked items nobody's on: it asks you what only you can decide, and proposes marking each for you to approve"
+        >
           <Checkbox bind:checked={groom} aria-label="Groom them" size="tiny" />
-          Also start a session that grooms {toGroom.length === 1 ? 'it' : 'them'}: it asks you what only you can decide, and
-          proposes marking each for you to approve.
+          Groom them ({toGroom.length})
         </label>
       {/if}
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
         <Button size="small" shape="round" color="secondary" disabled={busy || disabled} onclick={start}>Run autopilot until it's done</Button>
-        <Text size="small" color="muted">
-          On {accountName}, with <a class="underline" href={settingsHref}>its settings</a>, for at most a week.
-        </Text>
+        <dl class="flex flex-wrap gap-x-4 gap-y-1">
+          <div class="flex gap-1">
+            <dt class="text-muted">Account</dt>
+            <dd data-testid="aimed-run-account">{accountName}</dd>
+          </div>
+          <div class="flex gap-1" title="As far as a run can be set to go">
+            <dt class="text-muted">At most</dt>
+            <dd>1 week</dd>
+          </div>
+          <a class="underline" href={settingsHref}>Settings</a>
+        </dl>
       </div>
     {/if}
   </div>
