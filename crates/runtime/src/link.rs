@@ -937,6 +937,11 @@ fn trace_pod_start(state: &AppState, session: Uuid) {
 async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
     match db::set_agent_error(&state.db, session, error).await {
         Ok(true) => {
+            if let Err(e) =
+                sloppod_db::dashboard::record_failure(&state.db, session, title, Some(error)).await
+            {
+                tracing::warn!(%session, error = %e, "keeping the session's failure");
+            }
             state
                 .hub
                 .record(

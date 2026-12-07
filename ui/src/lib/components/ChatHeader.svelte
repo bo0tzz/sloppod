@@ -9,20 +9,24 @@
     subtitle,
     subtitleHref,
     mono = true,
+    back = true,
     actions,
-  }: { title: string; subtitle?: string; /** Where the subtitle leads, if anywhere. */ subtitleHref?: string; mono?: boolean; actions?: Snippet } = $props();
+  }: {
+    title: string;
+    subtitle?: string;
+    /** Where the subtitle leads, if anywhere. */
+    subtitleHref?: string;
+    mono?: boolean;
+    /** Whether a phone gets a way back to the home page, which the home page itself doesn't need. */
+    back?: boolean;
+    actions?: Snippet;
+  } = $props();
 </script>
 
 <header class="border-light-200 flex h-14 shrink-0 items-center gap-1 border-b ps-1 pe-2 md:gap-2 md:ps-2">
-  <IconButton
-    href="/"
-    icon={mdiArrowLeft}
-    aria-label="All sessions"
-    variant="ghost"
-    shape="round"
-    color="secondary"
-    class="md:hidden"
-  />
+  {#if back}
+    <IconButton href="/" icon={mdiArrowLeft} aria-label="All sessions" variant="ghost" shape="round" color="secondary" class="md:hidden" />
+  {/if}
   <!-- On narrow screens the open sidebar covers this button and has its own. -->
   {#if sidebar.available && (sidebar.wide || !sidebar.open)}
     <IconButton

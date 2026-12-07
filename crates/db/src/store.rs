@@ -95,6 +95,15 @@ pub trait SessionStore: Send + Sync {
     async fn tools_due(&self, id: Uuid) -> sqlx::Result<Vec<String>>;
 
     async fn set_tools_due(&self, id: Uuid, due: &[String]) -> sqlx::Result<()>;
+    /// Keeps that the session failed (a turn that failed), for the dashboard (#137).
+    async fn record_failure(
+        &self,
+        _id: Uuid,
+        _title: &str,
+        _description: Option<&str>,
+    ) -> sqlx::Result<()> {
+        Ok(())
+    }
     /// The timezone of a session's owner, for the times its agent is told.
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz>;
 }
@@ -240,6 +249,15 @@ impl SessionStore for PgStore {
 
     async fn set_tools_due(&self, id: Uuid, due: &[String]) -> sqlx::Result<()> {
         db::set_tools_due(&self.0, id, due).await
+    }
+
+    async fn record_failure(
+        &self,
+        id: Uuid,
+        title: &str,
+        description: Option<&str>,
+    ) -> sqlx::Result<()> {
+        crate::dashboard::record_failure(&self.0, id, title, description).await
     }
 }
 
