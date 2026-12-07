@@ -474,10 +474,10 @@ pub async fn agent_context(
         // A review session's instructions are the reviewer's own, not the ones the owner's sessions work by.
         instructions: match session.kind {
             SessionKind::Review => Some(crate::reviews::INSTRUCTIONS.to_owned()),
-            SessionKind::Work => db::user_instructions(&state.db, &session.owner)
+            SessionKind::Work => crate::tags::session_instructions(&state.db, &session.owner, session.id)
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!(session = %session.id, error = %e, "reading the owner's instructions");
+                    tracing::warn!(session = %session.id, error = %e, "reading the session's instructions");
                     None
                 }),
             SessionKind::Utility => None,

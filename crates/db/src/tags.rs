@@ -1,5 +1,6 @@
 //! Tags, labels to find sessions by (ADR 31). A tag is its owner's, and may have rules: repository patterns that tag
-//! a session when it's granted a repository they match. Applying them is the database's (`tag_session_repo` in
+//! a session when it's granted a repository they match, and instructions, added to those of every work session it's
+//! on (`session_instructions`). Applying rules is the database's (`tag_session_repo` in
 //! migration 0049), from the trigger that records each repository a session is granted, so no way of granting one can
 //! miss it. Their REST API is the runtime's.
 
@@ -15,6 +16,8 @@ pub struct Tag {
     pub id: Uuid,
     pub name: String,
     pub rules: Vec<String>,
+    /// Added to the instructions of every work session it's on; `None` for a tag that's only a label.
+    pub instructions: Option<String>,
     /// How many of the owner's sessions carry it, deleted ones left out.
     pub sessions: i64,
     pub created_at: DateTime<Utc>,
@@ -50,6 +53,8 @@ pub type TagResult<T> = Result<T, TagError>;
 /// As long as the longest repository name, owner included, since a repository no rule matches names a tag.
 const MAX_NAME: usize = 140;
 const MAX_RULES: usize = 50;
+/// As much as the owner's own instructions take.
+pub const MAX_INSTRUCTIONS: usize = 32 * 1024;
 
 /// A tag's name, trimmed: 1 to 140 characters, none of them control characters.
 fn check_name(name: &str) -> TagResult<&str> {
@@ -99,6 +104,18 @@ fn check_rules(rules: &[String]) -> TagResult<Vec<String>> {
     Ok(checked)
 }
 
+/// Instructions as they're stored: trimmed, `None` for none.
+fn check_instructions(instructions: Option<&str>) -> TagResult<Option<&str>> {
+    let instructions = instructions.map(str::trim).filter(|i| !i.is_empty());
+    if instructions.is_some_and(|i| i.len() > MAX_INSTRUCTIONS) {
+        return Err(TagError::Invalid(format!(
+            "a tag's instructions are at most {} KiB",
+            MAX_INSTRUCTIONS / 1024
+        )));
+    }
+    Ok(instructions)
+}
+
 fn name_taken(name: &str) -> TagError {
     TagError::Conflict(format!("you have a tag called {name} already"))
 }
@@ -110,7 +127,7 @@ fn is_name_taken(e: &sqlx::Error) -> bool {
         .is_some_and(|c| c == "tags_by_name")
 }
 
-const TAG_COLUMNS: &str = "t.id, t.name, t.rules, t.created_at, \
+const TAG_COLUMNS: &str = "t.id, t.name, t.rules, t.instructions, t.created_at, \
      (select count(*) from session_tags st join sessions s on s.id = st.session_id \
       where st.tag_id = t.id and s.deleted_at is null) as sessions";
 
@@ -166,14 +183,43 @@ async fn unknown(db: &PgPool, owner: &str, name: &str) -> String {
     )
 }
 
-/// The agent tags its own session with one of its owner's tags (`add_tag`). It can't create tags, and every tag is a
-/// label until tags carry instructions (ADR 31); adding one that does will be a proposal instead.
+/// What the agent's `add_tag` or `remove_tag` did.
+#[derive(Debug)]
+pub enum AgentTagging {
+    /// Done, with what to tell the agent.
+    Done(String),
+    /// Nothing yet: the tag carries instructions, so putting it on the session or taking it off is a proposal the
+    /// owner decides (ADR 31), and `set_on_session` carries it out once approved.
+    Instructed(Tag),
+}
+
+/// The agent tags its own session with one of its owner's tags (`add_tag`). It can't create tags.
 pub async fn agent_add(
     db: &PgPool,
     owner: &str,
     session: Uuid,
     name: &str,
-) -> Result<String, String> {
+) -> Result<AgentTagging, String> {
+    agent_tag(db, owner, session, name, true).await
+}
+
+/// The agent takes one of its owner's tags off its own session (`remove_tag`).
+pub async fn agent_remove(
+    db: &PgPool,
+    owner: &str,
+    session: Uuid,
+    name: &str,
+) -> Result<AgentTagging, String> {
+    agent_tag(db, owner, session, name, false).await
+}
+
+async fn agent_tag(
+    db: &PgPool,
+    owner: &str,
+    session: Uuid,
+    name: &str,
+    on: bool,
+) -> Result<AgentTagging, String> {
     // Under the owner's lock, like every change that races a merge or delete of the tag.
     let mut tx = db.begin().await.map_err(|e| e.to_string())?;
     lock(&mut tx, owner).await.map_err(|e| e.to_string())?;
@@ -184,78 +230,160 @@ pub async fn agent_add(
         drop(tx);
         return Err(unknown(db, owner, name).await);
     };
-    let added = sqlx::query(
-        "insert into session_tags (session_id, tag_id) values ($1, $2) on conflict do nothing",
-    )
-    .bind(session)
-    .bind(tag.id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| e.to_string())?
-    .rows_affected()
-        > 0;
+    let has = carries(&mut *tx, session, tag.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    match (on, has) {
+        (true, true) => {
+            return Ok(AgentTagging::Done(format!(
+                "The session already has the tag {}.",
+                tag.name
+            )));
+        }
+        (false, false) => return Err(format!("The session doesn't have the tag {}.", tag.name)),
+        _ if tag.instructions.is_some() => return Ok(AgentTagging::Instructed(tag)),
+        _ => {}
+    }
+    set(&mut tx, session, tag.id, on)
+        .await
+        .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(if added {
-        format!("The session is tagged {}.", tag.name)
-    } else {
-        format!("The session already has the tag {}.", tag.name)
-    })
+    Ok(AgentTagging::Done(tagged_message(&tag.name, on)))
 }
 
-/// The agent takes one of its owner's tags off its own session (`remove_tag`).
-pub async fn agent_remove(
+fn tagged_message(name: &str, on: bool) -> String {
+    if on {
+        format!("The session is tagged {name}.")
+    } else {
+        format!("The tag {name} is off the session.")
+    }
+}
+
+async fn carries(db: impl sqlx::PgExecutor<'_>, session: Uuid, tag: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists(select 1 from session_tags where session_id = $1 and tag_id = $2)",
+    )
+    .bind(session)
+    .bind(tag)
+    .fetch_one(db)
+    .await
+}
+
+/// Puts a tag on a session or takes it off; says whether that changed anything.
+async fn set(
+    tx: &mut sqlx::PgConnection,
+    session: Uuid,
+    tag: Uuid,
+    on: bool,
+) -> sqlx::Result<bool> {
+    let query = if on {
+        "insert into session_tags (session_id, tag_id) values ($1, $2) on conflict do nothing"
+    } else {
+        "delete from session_tags where session_id = $1 and tag_id = $2"
+    };
+    Ok(sqlx::query(query)
+        .bind(session)
+        .bind(tag)
+        .execute(tx)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+/// Carries out an approved proposal of the agent's to put one of its owner's tags on its session or take it off,
+/// answering with what to tell it. The tag may have been renamed since; one deleted since is refused. Carried out
+/// again (a restart before its outcome was recorded), it says it's done.
+pub async fn set_on_session(
     db: &PgPool,
     owner: &str,
     session: Uuid,
-    name: &str,
+    tag: Uuid,
+    on: bool,
 ) -> Result<String, String> {
     let mut tx = db.begin().await.map_err(|e| e.to_string())?;
     lock(&mut tx, owner).await.map_err(|e| e.to_string())?;
-    let Some(tag) = named(&mut *tx, owner, name)
+    let name: Option<String> =
+        sqlx::query_scalar("select name from tags where id = $1 and owner = $2")
+            .bind(tag)
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+    let name = name.ok_or("the tag was deleted meanwhile")?;
+    set(&mut tx, session, tag, on)
         .await
-        .map_err(|e| e.to_string())?
-    else {
-        drop(tx);
-        return Err(unknown(db, owner, name).await);
-    };
-    let removed = sqlx::query("delete from session_tags where session_id = $1 and tag_id = $2")
-        .bind(session)
-        .bind(tag.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?
-        .rows_affected()
-        > 0;
+        .map_err(|e| e.to_string())?;
     tx.commit().await.map_err(|e| e.to_string())?;
-    if removed {
-        Ok(format!("The tag {} is off the session.", tag.name))
-    } else {
-        Err(format!("The session doesn't have the tag {}.", tag.name))
+    Ok(tagged_message(&name, on))
+}
+
+/// The owner's tag called `name`, for an agent naming it: what the tag tools refuse an unknown name with otherwise.
+pub async fn agent_named(db: &PgPool, owner: &str, name: &str) -> Result<Tag, String> {
+    match named(db, owner, name).await.map_err(|e| e.to_string())? {
+        Some(tag) => Ok(tag),
+        None => Err(unknown(db, owner, name).await),
     }
+}
+
+/// A work session's instructions as its agent starts: the owner's, then those of each tag on it that has some, in
+/// the order they were put on it (ADR 31). Read at every start, so a change to them, or to the session's tags,
+/// reaches the agent at its next.
+pub async fn session_instructions(
+    db: &PgPool,
+    owner: &str,
+    session: Uuid,
+) -> sqlx::Result<Option<String>> {
+    let own = crate::db::user_instructions(db, owner).await?;
+    let tagged: Vec<(String, String)> = sqlx::query_as(
+        "select t.name, t.instructions from session_tags st join tags t on t.id = st.tag_id \
+         where st.session_id = $1 and t.instructions is not null order by st.added_at, t.name",
+    )
+    .bind(session)
+    .fetch_all(db)
+    .await?;
+    let parts: Vec<String> = own
+        .into_iter()
+        .chain(
+            tagged
+                .into_iter()
+                .map(|(name, text)| format!("# From the tag {name}\n\n{text}")),
+        )
+        .collect();
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }
 
 async fn fetch(db: &PgPool, owner: &str, id: Uuid) -> TagResult<Tag> {
     owned(db, owner, id).await?.ok_or(TagError::NotFound)
 }
 
-pub async fn create(db: &PgPool, owner: &str, name: &str, rules: &[String]) -> TagResult<Tag> {
+pub async fn create(
+    db: &PgPool,
+    owner: &str,
+    name: &str,
+    rules: &[String],
+    instructions: Option<&str>,
+) -> TagResult<Tag> {
     let name = check_name(name)?;
     let rules = check_rules(rules)?;
+    let instructions = check_instructions(instructions)?;
     let id = Uuid::now_v7();
-    sqlx::query("insert into tags (id, owner, name, rules) values ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(owner)
-        .bind(name)
-        .bind(&rules)
-        .execute(db)
-        .await
-        .map_err(|e| {
-            if is_name_taken(&e) {
-                name_taken(name)
-            } else {
-                e.into()
-            }
-        })?;
+    sqlx::query(
+        "insert into tags (id, owner, name, rules, instructions) values ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(name)
+    .bind(&rules)
+    .bind(instructions)
+    .execute(db)
+    .await
+    .map_err(|e| {
+        if is_name_taken(&e) {
+            name_taken(name)
+        } else {
+            e.into()
+        }
+    })?;
     fetch(db, owner, id).await
 }
 
@@ -278,26 +406,32 @@ async fn tagged(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<Vec<Uui
         .await
 }
 
-/// Renames a tag or replaces its rules; returns it with the sessions it's on. New rules apply from the next repository
-/// a session is granted: they don't tag sessions that hold a matching one already.
+/// Renames a tag, replaces its rules or its instructions (`Some(None)` clears them); returns it with the sessions it's
+/// on. New rules apply from the next repository a session is granted: they don't tag sessions that hold a matching
+/// one already. New instructions reach a session's agent at its next start.
 pub async fn edit(
     db: &PgPool,
     owner: &str,
     id: Uuid,
     name: Option<&str>,
     rules: Option<&[String]>,
+    instructions: Option<Option<&str>>,
 ) -> TagResult<(Tag, Vec<Uuid>)> {
     let name = name.map(check_name).transpose()?;
     let rules = rules.map(check_rules).transpose()?;
+    let instructions = instructions.map(check_instructions).transpose()?;
     let mut tx = db.begin().await?;
     lock(&mut tx, owner).await?;
     let updated = sqlx::query(
-        "update tags set name = coalesce($3, name), rules = coalesce($4, rules) where id = $1 and owner = $2",
+        "update tags set name = coalesce($3, name), rules = coalesce($4, rules), \
+         instructions = case when $5 then $6 else instructions end where id = $1 and owner = $2",
     )
     .bind(id)
     .bind(owner)
     .bind(name)
     .bind(rules)
+    .bind(instructions.is_some())
+    .bind(instructions.flatten())
     .execute(&mut *tx)
     .await
     .map_err(|e| match name {
@@ -329,8 +463,8 @@ pub async fn remove(db: &PgPool, owner: &str, id: Uuid) -> TagResult<Vec<Uuid>> 
     Ok(sessions)
 }
 
-/// Merges tag `from` into `into`: `into` gains its sessions and rules, and `from` goes. Returns `into` and the sessions
-/// `from` was on.
+/// Merges tag `from` into `into`: `into` gains its sessions and rules, and its instructions after its own, and `from`
+/// goes. Returns `into` and the sessions `from` was on.
 pub async fn merge(
     db: &PgPool,
     owner: &str,
@@ -363,7 +497,8 @@ pub async fn merge(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "update tags set rules = array(select distinct unnest(rules || (select rules from tags where id = $1)) order by 1) \
+        "update tags set rules = array(select distinct unnest(rules || (select rules from tags where id = $1)) order by 1), \
+         instructions = nullif(concat_ws(E'\n\n', instructions, (select instructions from tags where id = $1)), '') \
          where id = $2",
     )
     .bind(from)

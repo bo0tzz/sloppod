@@ -20,6 +20,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::proposals::ProposalKinds;
+use crate::tags::AgentTagging;
 use crate::{AppState, db, history, proposals, reviews, subsessions, work};
 
 /// Every protocol version the endpoint serves, newest first. The first is the stateless era (2026-07-28: every request
@@ -647,6 +648,8 @@ fn listed(
     let mut tools: Vec<Value> = proposals
         .tools()
         .into_iter()
+        // The tag tools propose only for a tag with instructions; they're listed below, as tools of their own.
+        .filter(|t| t.name != ADD_TAG && t.name != REMOVE_TAG)
         .filter(|t| work::agent::shown(context, &t.name))
         .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.input_schema}))
         .collect();
@@ -723,8 +726,8 @@ fn listed(
     }
     tools.push(set_status_tool());
     tools.push(withdraw_question_tool());
-    tools.push(tag_tool(ADD_TAG, "Tag this session with one of the user's existing tags, labels they find sessions by (UI work, say, once you know the session is about it). You can't create tags or change what they mean; an unknown name is refused with the list of the user's tags. The user sees the tag in the session and can take it off."));
-    tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it."));
+    tools.push(tag_tool(ADD_TAG, "Tag this session with one of the user's existing tags, labels they find sessions by (UI work, say, once you know the session is about it). You can't create tags or change what they mean; an unknown name is refused with the list of the user's tags. The user sees the tag in the session and can take it off. A tag that carries instructions changes what you're told, so adding it is a proposal the user decides, and its instructions reach you from your next start."));
+    tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
         "description": "After a review asked for changes to your proposal or to a branch you asked `request_code_review` for, ask for the next round once you've pushed fixes. The proposal is re-pinned to your branch's new head.",
@@ -962,7 +965,7 @@ async fn call(
         NAME_SESSION => name_session(state, session, &arguments).await,
         SET_STATUS => set_status(state, session, &arguments).await,
         FINISH_SESSION => finish_session(state, session, &arguments).await,
-        ADD_TAG | REMOVE_TAG => tag_session(state, &row, name, &arguments).await,
+        ADD_TAG | REMOVE_TAG => tag_session(state, &row, agent, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
         "withdraw_proposal" => withdraw_proposal(state, session, &arguments).await,
@@ -1061,6 +1064,7 @@ async fn retract_clipboard(
 async fn tag_session(
     state: &AppState,
     row: &db::SessionRow,
+    agent: Option<&SpanContext>,
     tool: &str,
     arguments: &Value,
 ) -> Result<String, String> {
@@ -1068,13 +1072,19 @@ async fn tag_session(
         .as_str()
         .filter(|n| !n.trim().is_empty())
         .ok_or("give the tag's `name`")?;
-    let message = if tool == ADD_TAG {
+    let tagging = if tool == ADD_TAG {
         crate::tags::agent_add(&state.db, &row.owner, row.id, name).await?
     } else {
         crate::tags::agent_remove(&state.db, &row.owner, row.id, name).await?
     };
-    state.hub.broadcast_session(row.id).await;
-    Ok(message)
+    match tagging {
+        AgentTagging::Done(message) => {
+            state.hub.broadcast_session(row.id).await;
+            Ok(message)
+        }
+        // It changes what the agent is told, so the owner decides (ADR 31).
+        AgentTagging::Instructed(_) => propose(state, row.id, agent, tool, arguments.clone()).await,
+    }
 }
 
 async fn name_session(
@@ -1477,6 +1487,29 @@ mod tests {
         assert_eq!(copy_to_clipboard_tool()["name"], COPY_TO_CLIPBOARD);
         assert_eq!(retract_clipboard_tool()["name"], RETRACT_CLIPBOARD);
         assert_eq!(withdraw_question_tool()["name"], WITHDRAW_QUESTION);
+    }
+
+    /// The tag tools propose for a tag with instructions (ADR 31) through kinds of the same names, which aren't listed
+    /// a second time.
+    #[tokio::test]
+    async fn the_tag_tools_are_listed_once_and_propose_through_their_kinds() {
+        let db = sqlx::PgPool::connect_lazy("postgres://unused").unwrap();
+        let mut kinds = ProposalKinds::default();
+        kinds.register(std::sync::Arc::new(proposals::SessionTag::adding(
+            db.clone(),
+        )));
+        kinds.register(std::sync::Arc::new(proposals::SessionTag::removing(db)));
+        let context = SessionContext {
+            session_id: Uuid::nil().to_string(),
+            owner: "dev".into(),
+            grants: Vec::new(),
+            role: SessionRole::Work,
+        };
+        let tools = listed(&kinds, SessionKind::Work, &context, false, &[], false);
+        for tool in [ADD_TAG, REMOVE_TAG] {
+            assert_eq!(tools.iter().filter(|t| t["name"] == tool).count(), 1, "{tool}");
+            assert!(kinds.by_tool(tool).is_some(), "{tool}");
+        }
     }
 
     #[test]

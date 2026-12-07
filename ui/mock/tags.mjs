@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-/** `{id, name, rules, created_at}`, the user's tags. */
+/** `{id, name, rules, instructions, created_at}`, the user's tags. */
 export const tags = [];
 
 const matches = (rule, repo) =>
@@ -44,7 +44,7 @@ export function tagSessionRepo(session, repo) {
   if (matching.length === 0) {
     let tag = byName(repo);
     if (tag) tag.rules = [...tag.rules, repo.toLowerCase()];
-    else tags.push((tag = { id: randomUUID(), name: repo, rules: [repo.toLowerCase()], created_at: new Date().toISOString() }));
+    else tags.push((tag = { id: randomUUID(), name: repo, rules: [repo.toLowerCase()], instructions: null, created_at: new Date().toISOString() }));
     matching = [tag];
   }
   const before = session.data.tags.length;
@@ -53,6 +53,9 @@ export function tagSessionRepo(session, repo) {
   }
   return session.data.tags.length !== before;
 }
+
+/** Instructions as they're kept: trimmed, `null` for none. */
+const instructionsOf = (text) => (typeof text === 'string' && text.trim()) || null;
 
 /** `/api/v1/tags…`; `sessions` the mock's sessions, each one whose tags change pushed to the UIs. */
 export async function handleTags(req, res, parts, { json, readBody, sessions }) {
@@ -69,7 +72,7 @@ export async function handleTags(req, res, parts, { json, readBody, sessions }) 
     const checked = checkRules(body.rules);
     if (checked.error) return json(res, 400, { error: checked.error });
     if (byName(body.name.trim())) return json(res, 409, { error: `you have a tag called ${body.name.trim()}` });
-    const tag = { id: randomUUID(), name: body.name.trim(), rules: checked.rules, created_at: new Date().toISOString() };
+    const tag = { id: randomUUID(), name: body.name.trim(), rules: checked.rules, instructions: instructionsOf(body.instructions), created_at: new Date().toISOString() };
     tags.push(tag);
     return json(res, 201, view(tag));
   }
@@ -87,6 +90,7 @@ export async function handleTags(req, res, parts, { json, readBody, sessions }) 
     if (checked?.error) return json(res, 400, { error: checked.error });
     if (body.name !== undefined) tag.name = body.name.trim();
     if (checked) tag.rules = checked.rules;
+    if (body.instructions !== undefined) tag.instructions = instructionsOf(body.instructions);
     for (const session of carrying(tag.id)) {
       session.data.tags = session.data.tags.map((on) => (on.id === tag.id ? { id: tag.id, name: tag.name } : on));
       session.push();
@@ -108,6 +112,7 @@ export async function handleTags(req, res, parts, { json, readBody, sessions }) 
     if (!into) return json(res, 404, { error: 'tag not found' });
     if (into === tag) return json(res, 400, { error: "a tag can't be merged into itself" });
     into.rules = [...new Set([...into.rules, ...tag.rules])].sort();
+    into.instructions = [into.instructions, tag.instructions].filter(Boolean).join('\n\n') || null;
     tags.splice(tags.indexOf(tag), 1);
     for (const session of carrying(tag.id)) {
       const kept = session.data.tags.some((on) => on.id === into.id);
@@ -128,7 +133,7 @@ export async function handleSessionTags(req, res, parts, session, { json, readBo
     const problem = nameProblem(body.name);
     if (problem) return json(res, 400, { error: problem });
     let tag = byName(body.name.trim());
-    if (!tag) tags.push((tag = { id: randomUUID(), name: body.name.trim(), rules: [], created_at: new Date().toISOString() }));
+    if (!tag) tags.push((tag = { id: randomUUID(), name: body.name.trim(), rules: [], instructions: null, created_at: new Date().toISOString() }));
     if (!session.data.tags.some((on) => on.id === tag.id)) {
       session.data.tags.push({ id: tag.id, name: tag.name });
       session.push();

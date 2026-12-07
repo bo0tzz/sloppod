@@ -261,6 +261,8 @@ async fn main() -> anyhow::Result<()> {
         credentials.clone(),
     )));
     proposals.register(Arc::new(proposals::GrantRequest::new(db.clone())));
+    proposals.register(Arc::new(proposals::SessionTag::adding(db.clone())));
+    proposals.register(Arc::new(proposals::SessionTag::removing(db.clone())));
     proposals.register(Arc::new(proposals::ProposeSkill::new(
         db.clone(),
         credentials.clone(),

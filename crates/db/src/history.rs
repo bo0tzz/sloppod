@@ -3188,7 +3188,9 @@ mod db_tests {
         )
         .await
         .unwrap();
-        crate::tags::create(&db, "alice", "ui", &[]).await.unwrap();
+        crate::tags::create(&db, "alice", "ui", &[], None)
+            .await
+            .unwrap();
         crate::tags::add_to_session(&db, "alice", two.id, "ui")
             .await
             .unwrap();
