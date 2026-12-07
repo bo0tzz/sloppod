@@ -55,9 +55,7 @@ pub async fn proxy(
         )
             .into_response();
     };
-    let Some(session) =
-        crate::identity::calling_session(&state, request.headers(), peer.ip()).await
-    else {
+    let Some(session) = crate::identity::calling_session(&state, request.headers()).await else {
         return (
             StatusCode::FORBIDDEN,
             "sloppod: telemetry is only for session pods\n",

@@ -1,12 +1,11 @@
 //! The runtime's MCP endpoint: tools for proposals, reached from session pods and identified by pod IP.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -379,11 +378,10 @@ fn sse(messages: Messages) -> Response {
 
 pub async fn handler(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
-    let Some(id) = crate::identity::calling_session(&state, &headers, peer.ip()).await else {
+    let Some(id) = crate::identity::calling_session(&state, &headers).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
     // In its header, as Claude Code sends it, or where MCP reserves it in the message.
@@ -514,12 +512,8 @@ async fn current_tools(state: &AppState, session: Uuid) -> Vec<Value> {
 /// `GET /mcp`: the stream the server sends the agent's MCP client notifications on (MCP's streamable HTTP until
 /// 2026-07-28, whose clients listen with `subscriptions/listen` instead). The only one sent is
 /// `notifications/tools/list_changed`.
-pub async fn stream(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    let Some(id) = crate::identity::calling_session(&state, &headers, peer.ip()).await else {
+pub async fn stream(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let Some(id) = crate::identity::calling_session(&state, &headers).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
     sse(tool_notices(&RuntimeSession {

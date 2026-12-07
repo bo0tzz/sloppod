@@ -1,9 +1,8 @@
 //! Which session a request on the sessions port comes from: its pod's ServiceAccount token, which the supervisor
-//! attaches (#196), verified by the Kubernetes API like the supervisor link's. Pods whose supervisor predates that
-//! send no token, and are still found by their IP until they're replaced.
+//! attaches (#196), verified by the Kubernetes API like the supervisor link's. A request without one isn't a
+//! session's: its IP says nothing about which session sent it.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,13 +19,10 @@ static VERIFIED: LazyLock<Mutex<HashMap<String, (Uuid, Instant)>>> =
     LazyLock::new(Default::default);
 
 /// The calling session, or `None` if the caller isn't one.
-pub async fn calling_session(state: &AppState, headers: &HeaderMap, peer: IpAddr) -> Option<Uuid> {
+pub async fn calling_session(state: &AppState, headers: &HeaderMap) -> Option<Uuid> {
     let Some(token) = pod_token(headers) else {
-        let session = state.pods.session_for_ip(&peer.to_string());
-        if let Some(session) = session {
-            tracing::warn!(%session, "a session called without its pod's token; found by IP");
-        }
-        return session;
+        tracing::warn!("a request on the sessions port without a pod's token");
+        return None;
     };
     if let Some(session) = cached(token) {
         return Some(session);
@@ -45,8 +41,8 @@ pub async fn calling_session(state: &AppState, headers: &HeaderMap, peer: IpAddr
     }
 }
 
-/// The pod token a request carries, if any. The placeholder an agent's memini client sends as its own key, when it
-/// calls the runtime directly rather than through its supervisor, isn't one: such a request is found by its IP.
+/// The pod token a request carries, if any. The placeholder an agent's memini client sends as its own key isn't one: the
+/// supervisor replaces it, so a request still carrying it didn't come through the supervisor, and isn't worth a TokenReview.
 fn pod_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
@@ -78,7 +74,7 @@ mod tests {
 
     #[test]
     fn only_a_real_bearer_token_is_a_pod_token() {
-        // No token, or the memini client's placeholder: found by IP while older agents remain.
+        // No token, or the memini client's placeholder: not a session's request.
         assert_eq!(pod_token(&with_auth(None)), None);
         let placeholder = format!("Bearer {}", crate::adapter::PLACEHOLDER);
         assert_eq!(pod_token(&with_auth(Some(&placeholder))), None);

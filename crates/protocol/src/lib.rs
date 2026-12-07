@@ -997,7 +997,8 @@ pub mod link {
             /// An agent still running from an earlier link; the runtime attaches to it rather than launching.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             agent: Option<RunningAgent>,
-            /// The supervisor serves the runtime's session endpoints at [`LOCAL_PROXY`]; older ones don't.
+            /// The supervisor serves the runtime's session endpoints at [`LOCAL_PROXY`], which every one since 2026-10-28 does;
+            /// the runtime refuses one that doesn't (#196).
             #[serde(default)]
             local_proxy: bool,
             /// The supervisor fetches transcript files it's missing rather than having them inline in `Launch`, which
