@@ -86,6 +86,8 @@ export type Tag = {
   id: string;
   name: string;
   rules: string[];
+  /** Added to the instructions of every session it's on; `null` for a tag that's only a label. */
+  instructions: string | null;
   /** How many of the user's sessions carry it. */
   sessions: number;
   created_at: string;
@@ -996,8 +998,8 @@ export const api = {
   fetchSkill: (body: { repo: string; path?: string; ref?: string; skill?: string }) =>
     call<FetchedSkill>('POST', '/skills/fetch', body),
   listTags: () => call<Tag[]>('GET', '/tags'),
-  createTag: (body: { name: string; rules?: string[] }) => call<Tag>('POST', '/tags', body),
-  editTag: (id: string, body: { name?: string; rules?: string[] }) =>
+  createTag: (body: { name: string; rules?: string[]; instructions?: string | null }) => call<Tag>('POST', '/tags', body),
+  editTag: (id: string, body: { name?: string; rules?: string[]; instructions?: string | null }) =>
     call<Tag>('PATCH', `/tags/${encodeURIComponent(id)}`, body),
   deleteTag: (id: string) => call<void>('DELETE', `/tags/${encodeURIComponent(id)}`),
   /** `into` gains this tag's sessions and rules, and this one goes. */

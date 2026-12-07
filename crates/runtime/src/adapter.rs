@@ -289,8 +289,9 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     it in the same message as another tool call, so it costs no round of its own. A plan of the work's steps (your \
     todo list) shows as its progress.\n\
     - If you have `add_tag` and `remove_tag`, the user's tags are labels they find sessions by: once you know what \
-    the session is about, add the user's existing tag that fits (you can't create tags; an unknown name is refused \
-    with their list), and take one off if the work turned out not to be about it.\n";
+    the session is about, add the user's tag that fits, and take one off if the work turned out not to be about it. \
+    If none of theirs fits, `add_tag` with a new name and a `reason` proposes creating it, which the user decides; \
+    its reply lists their tags, in case you meant one of those.\n";
 
 /// Working in short sessions (#532): a long context re-reads itself on every call, so what the next session needs is
 /// written down rather than kept in context. Each part goes only to a session that has its tools.

@@ -10,6 +10,7 @@ mod pull_request_updates;
 mod repo_access;
 mod report;
 mod skill;
+mod tag;
 mod updates;
 
 use std::sync::Arc;
@@ -38,6 +39,7 @@ pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_
 pub use report::{REPORT, Report};
 pub use skill::ProposeSkill;
 pub use sloppod_session::proposal_kinds::ProposalKinds;
+pub use tag::{NEW_TAG_TOOL, NewTag, SessionTag};
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::new(e.to_string())

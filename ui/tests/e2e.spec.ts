@@ -7455,7 +7455,7 @@ test("a session's tags are added and taken off in its details (ADR 31)", async (
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
 });
 
-test('Settings lists the tags, and adds, renames, merges and deletes them (ADR 31)', async ({ page }) => {
+test('Settings lists the tags, and adds, renames, instructs, merges and deletes them (ADR 31)', async ({ page }) => {
   const suffix = Date.now();
   const id = await createSession(page, 'Something to tag for the settings');
   await page.request.post(`/api/v1/sessions/${id}/tags`, { data: { name: `homelab-${suffix}` } });
@@ -7476,21 +7476,26 @@ test('Settings lists the tags, and adds, renames, merges and deletes them (ADR 3
   await section.getByRole('button', { name: /^Show \d+ unused$/ }).click();
   await expect(tag(`immich-${suffix}`)).toContainText('immich-app/*');
 
-  // Renamed.
+  // Renamed, and given instructions.
   await tag(`homelab-${suffix}`).getByRole('button', { name: `Edit homelab-${suffix}` }).click();
   await form.getByLabel('Name').fill(`home-${suffix}`);
+  await form.getByLabel('Instructions').fill('  Keep it in the homelab repo.  ');
   await form.getByRole('button', { name: 'Save' }).click();
   await expect(tag(`home-${suffix}`)).toBeVisible();
+  await expect(tag(`home-${suffix}`).getByTestId('tag-instructions')).toBeVisible();
+  const tags = await (await page.request.get('/api/v1/tags')).json();
+  expect(tags.find((t: { name: string }) => t.name === `home-${suffix}`).instructions).toBe('Keep it in the homelab repo.');
   let session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual([`home-${suffix}`]);
 
-  // Merged: the other tag gains its session and rules.
+  // Merged: the other tag gains its session, rules and instructions.
   await tag(`home-${suffix}`).getByRole('button', { name: `Merge home-${suffix} into another tag` }).click();
   await section.getByTestId('tag-merge').getByRole('combobox').click();
   await page.getByRole('option', { name: `immich-${suffix}` }).click();
   await section.getByTestId('tag-merge').getByRole('button', { name: 'Merge' }).click();
   await expect(tag(`home-${suffix}`)).toHaveCount(0);
   await expect(tag(`immich-${suffix}`)).toContainText('1 session');
+  await expect(tag(`immich-${suffix}`).getByTestId('tag-instructions')).toBeVisible();
   session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual([`immich-${suffix}`]);
 
@@ -7589,6 +7594,26 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
   } finally {
     await page.request.delete(`/api/v1/skills/${release!.id}`);
   }
+});
+
+test('a new tag a session proposes is reviewed with its reason, and approving tags the session with it (add_tag)', async ({ page }) => {
+  const id = await createSession(page, 'Please propose a new tag');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.tag.create');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Create the tag photos and tag the session with it');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-reason')).toContainText('none of your tags says so');
+  await expect(detail).toContainText('only a name');
+  await page.getByRole('button', { name: 'Approve' }).click();
+  await expect(detail).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('The tag photos is created');
+  const session: { tags: { name: string }[] } = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag) => tag.name)).toContain('photos');
+  const tags: { id: string; name: string; rules: string[]; instructions: string | null }[] = await (await page.request.get('/api/v1/tags')).json();
+  const photos = tags.find((tag) => tag.name === 'photos');
+  expect(photos).toMatchObject({ rules: [], instructions: null });
+  await page.request.delete(`/api/v1/tags/${photos!.id}`);
 });
 
 test('a new session can be started for a ready work item, which it claims', async ({ page }) => {
