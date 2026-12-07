@@ -7715,24 +7715,44 @@ test('the usage meter suggests an autopilot run before the weekly reset, started
       },
     ],
   });
-  const suggestion = { account: account.id, graph_id: graph, graph_name: name, weekly_reset: at(14), left: 0.45, ends_at: at(12), windows: 3 };
-  await page.request.post('/_mock/suggestions', { data: { suggestions: [{ ...suggestion, estimate: 0.26 }] } });
+  const suggestion = { account: account.id, graph_id: graph, graph_name: name, weekly_reset: at(14), left: 0.45, ends_at: at(12), windows: 3, slots: 3, ready: 2 };
+  // The work binds: two items, each 1.3% of the week, short of what the windows and the week leave.
+  const estimated = {
+    estimate: 0.026,
+    caps: { windows: 0.26, week: 0.4, work: 0.026, binding: 'work' },
+    rate_per_session: 0.01,
+    other_use_per_hour: 0.004,
+    need: 0.013,
+  };
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [{ ...suggestion, ...estimated }] } });
 
   // The sidebar's meter: the home page has another.
   await page.goto('/settings');
   const suggested = page.getByTestId('quota').getByTestId('autopilot-suggestion');
-  await expect(suggested).toContainText('with 45% left, and the 3 windows before then could use about 26%');
-  await expect(suggested).toContainText(`Run autopilot on ${name} until`);
+  await expect(suggested.getByTestId('autopilot-suggestion-graph')).toHaveText(name);
+  await expect(suggested.getByTestId('autopilot-suggestion-left')).toHaveText('45%');
+  await expect(suggested.getByTestId('autopilot-suggestion-windows')).toHaveText('3');
+  await expect(suggested.getByTestId('autopilot-suggestion-estimate')).toHaveText('~2.6%');
+  // Why: each cap, the binding one marked, and what they go by.
+  const caps = suggested.getByTestId('autopilot-suggestion-cap');
+  await expect(caps.first()).toBeHidden();
+  await suggested.getByText('Why').click();
+  await expect(caps).toHaveText(['26%', '40%', /^\s*Binds\s*2\.6%$/]);
+  await expect(suggested.locator('[data-binding="true"]')).toHaveAttribute('data-cap', 'work');
+  await expect(suggested.getByTestId('autopilot-suggestion-input')).toHaveText(['3', '2', '1.0%/h', '0.4%/h', '1.3%']);
   await suggested.getByTestId('autopilot-suggestion-start').click();
   await expect(suggested).toHaveCount(0);
   const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
   expect(Date.parse(run.ends_at)).toBe(Date.parse(suggestion.ends_at));
   await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'finish' } });
 
-  // Without an estimate, it says only what's left; put off, it stays off until that reset.
-  await page.request.post('/_mock/suggestions', { data: { suggestions: [{ ...suggestion, estimate: null }] } });
+  // Without an estimate, it shows none and has no why; put off, it stays off until that reset.
+  const unknown = { estimate: null, caps: null, rate_per_session: null, other_use_per_hour: null, need: null };
+  await page.request.post('/_mock/suggestions', { data: { suggestions: [{ ...suggestion, ...unknown }] } });
   await page.reload();
-  await expect(suggested).toContainText('with 45% left. Run autopilot');
+  await expect(suggested.getByTestId('autopilot-suggestion-estimate')).toHaveText('—');
+  await expect(suggested.getByTestId('autopilot-suggestion-left')).toHaveText('45%');
+  await expect(suggested.getByTestId('autopilot-suggestion-why')).toHaveCount(0);
   await suggested.getByRole('button', { name: 'Not now' }).click();
   await expect(suggested).toHaveCount(0);
   await page.reload();
