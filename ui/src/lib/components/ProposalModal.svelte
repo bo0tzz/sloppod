@@ -136,6 +136,7 @@
   const canAutoMerge = $derived((pr !== null && !pr.draft) || (stack !== null && !stack.pull_requests.some((layer) => layer.draft)));
   const plan = $derived(shown.kind === 'sloppod.work.plan' ? planChanges(shown) : null);
   const skill = $derived(shown.kind === 'sloppod.skill.save' ? (shown.payload as SkillProposalPayload) : null);
+  const newTag = $derived(shown.kind === 'sloppod.tag.create' ? (shown.payload as { name: string; reason?: string | null }) : null);
   // The titles of the items a plan's moves point at, from the graph as it is now.
   let planTitles = $state(new Map<string, string>());
   $effect(() => {
@@ -512,6 +513,20 @@
             <Text color="muted" size="small">
               Approving lets the session push to <span class="font-mono">{grant.branch}</span> on {grant.repo} and propose
               pull requests from it. Merging stays with you.
+            </Text>
+          </div>
+        {:else if newTag}
+          <div class="flex flex-col gap-3">
+            <Heading tag="h2" size="tiny" data-testid="proposal-title">{summary.title}</Heading>
+            <div class="flex flex-col gap-1">
+              <Text size="small" fontWeight="semi-bold">The agent's reason</Text>
+              <p class="bg-light-100 rounded-xl p-3 text-sm whitespace-pre-wrap" data-testid="proposal-reason">
+                {newTag.reason || 'No reason given.'}
+              </p>
+            </div>
+            <Text color="muted" size="small">
+              Approving creates the tag {newTag.name}, only a name, and puts it on the session; give it rules or instructions
+              in Settings → Tags. If you've made a tag by that name meanwhile, that one is used.
             </Text>
           </div>
         {:else if skill}

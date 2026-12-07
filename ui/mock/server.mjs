@@ -16,7 +16,7 @@ import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
-import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
+import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
 import { autopilotGoing, autopilotNothingReady, autopilotSet, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
@@ -1283,6 +1283,23 @@ async function agentScript(session, turn, prompt) {
     proposals.set(proposal.id, proposal);
     broadcastProposal(proposal);
     await say("I've proposed a **release** skill.");
+    return;
+  }
+
+  if (/propose a new tag/i.test(prompt)) {
+    await step(2);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.tag.create',
+      status: 'pending',
+      payload: { name: 'photos', reason: 'This session is about Immich, and none of your tags says so.' },
+      summary: 'creating the tag photos and tagging the session with it',
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("You have no tag that fits, so I've proposed **photos**.");
     return;
   }
 
@@ -2973,6 +2990,13 @@ function approve(proposal, body, decidedBy) {
       notice = `Your skill proposal was approved: ${proposal.result.message}`;
       ack = 'Thanks, the skill is yours now.';
     }
+  } else if (proposal.kind === 'sloppod.tag.create') {
+    proposal.status = 'executed';
+    const message = session ? createTagOnSession(session, proposal.payload.name) : '';
+    if (session) session.broadcast();
+    proposal.result = { message };
+    notice = `Your proposal was approved and done. ${message}`;
+    ack = 'Thanks, the session is tagged.';
   } else if (proposal.kind === 'sloppod.repo.grant') {
     proposal.status = 'executed';
     if (session) grantRepo(session, proposal.payload.repo);

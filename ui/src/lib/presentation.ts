@@ -141,6 +141,7 @@ export const proposalKinds: Record<string, { title: string; plural: string; exec
   'sloppod.skill.save': { title: 'Skill proposal', plural: 'Skills', executed: 'Added' },
   'sloppod.session.tag': { title: 'Tag', plural: 'Tags', executed: 'Tagged' },
   'sloppod.session.untag': { title: 'Untag', plural: 'Untags', executed: 'Untagged' },
+  'sloppod.tag.create': { title: 'New tag', plural: 'New tags', executed: 'Created' },
 };
 
 export function proposalStatus(proposal: Proposal): { label: string; color: Color } {
@@ -290,6 +291,13 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `Tag the session ${payloadText(payload.name)}`,
         // What the agent is told from then on.
         detail: payloadText(payload.instructions) || undefined,
+        icon: mdiTagOutline,
+      };
+    case 'sloppod.tag.create':
+      return {
+        label: 'New tag',
+        title: `Create the tag ${payloadText(payload.name)} and tag the session with it`,
+        detail: payloadText(payload.reason) || undefined,
         icon: mdiTagOutline,
       };
     case 'sloppod.session.untag':
