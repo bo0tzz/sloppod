@@ -1173,8 +1173,9 @@ test("the sidebar's actions park and wake the session, and add a repository", as
   await expect(page.getByTestId('side-panel').getByTestId('info-pod')).toContainText('Parked');
   await expect(actions.getByRole('button', { name: 'Park' })).toHaveCount(0);
   await actions.getByRole('button', { name: 'Wake' }).click();
-  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
   await expect(actions.getByRole('button', { name: 'Wake' })).toHaveCount(0);
+  await expect(actions.getByRole('button', { name: 'Park' })).toBeVisible();
 
   await actions.getByRole('button', { name: 'Add repository…' }).click();
   await expect(page.getByTestId('add-repo')).toBeVisible();
