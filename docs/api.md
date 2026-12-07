@@ -586,7 +586,7 @@ Graph autopilot ([ADR 32](adr/0032-graph-autopilot.md), #543): the owner hands o
 ```
 GET  /api/v1/work/graphs/{id}/autopilot            -> {settings: AutopilotSettings, windows: AutopilotWindows | null, run: AutopilotRun | null, runs: AutopilotRun[]}
                                                       the run going, and the last 20 that stopped, newest first
-PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?}; 400 if they don't fit
+PUT  /api/v1/work/graphs/{id}/autopilot/settings   -> AutopilotSettings   body: {account, slots, model?, grants?, excluded_paths?, digest?}; 400 if they don't fit
 GET  /api/v1/work/graphs/{id}/autopilot/needs/{item} -> {items: WorkItem[]}  what a run aimed at the item would work through: the item and
                                                       what it needs, not done or dropped, each after what it waits on, otherwise in frontier order (only those marked
                                                       `unattended` are started); empty for a done or dropped item; 404 if the graph isn't yours
@@ -610,6 +610,7 @@ type AutopilotSettings = {
   model: string | null;       // the agent's default when null; on an endpoint, one of its models (`endpoint:<id>:<model>`)
   grants: StartingGrant[];    // what each session starts with beyond its item's, as `grants` on creating a session
   excluded_paths: string[];   // what its standing approvals leave out; ["docs/adr/"] until set
+  digest: boolean;            // whether its runs end with a session that writes their digest (The digest); true until set
 };
 
 type AutopilotWindows = {     // for the settings' account when it's a Claude account; null on an endpoint
@@ -651,6 +652,12 @@ type AutopilotRun = {
     until?: string;           // for `time`: when the time blocker lets it go
   }[] | null;
   stuck_since: string | null; // an aimed run: since when it has been stuck, with nothing it may start and nothing of its own to move it
+  quota_at_start: AutopilotQuota | null;  // the account's windows as it started and as it stopped; null on an endpoint, or for a run from before they were kept
+  quota_at_stop: AutopilotQuota | null;
+  digest_session: string | null;  // the session that writes its digest (The digest), once started
+  digest: string | null;      // what that session wrote, in Markdown
+  digest_at: string | null;
+  digest_error: string | null; // why the digest session couldn't start
   ends_stuck_at?: string | null; // the run going: when it ends `stuck`, 12 hours after `stuck_since`, unless something changes
   sessions: {
     session_id: string;
@@ -666,6 +673,11 @@ type AutopilotRun = {
     wrapped_up_at: string | null;       // when it wrapped its item up (`item_id` is then that item, woken or not)
     slot_seconds: number;     // how long it has held one of the run's slots, counted a minute at a time (Pacing)
   }[];
+};
+
+type AutopilotQuota = {       // each as the account's quota last reported it
+  five_hour?: { utilization: number | null; resets_at: string | null };
+  seven_day?: { utilization: number | null; resets_at: string | null };
 };
 
 type AutopilotSuggestion = {
@@ -706,6 +718,8 @@ Started with `groom`, an aimed run also starts a grooming session for the items 
 **Wrapping up.** Twenty minutes before `ends_at`, the run drains: it starts and wakes nothing more, and each of its sessions that's up is told, once, to wrap up: to stop if its work is proposed already and only waits on review, checks or a merge, and otherwise to push what it has and hand its item back with `update_work`'s `wrap_up`. One woken by news while the run drains is told when the next pass sees it. Stopping the run with `wrap_up` drains it now: its `ends_at` becomes 20 minutes on (if that's sooner), and it ends then as at its time, with `stop_reason` `stopped`. A session that hasn't wrapped up by the end isn't wrapped up for it, since its work may be only on its volume: it keeps its link while it's held, and the next run wakes it before starting anything.
 
 **The end.** At `ends_at`, or when you stop the run with `park`, it starts nothing more, once a start or wake under way has finished, so that session is stopped with the rest; a running turn is stopped, its sessions are parked, and any wait for a usage limit's reset is dropped. From then on they're held: news doesn't wake them (it's kept for when they wake), only you do, from the session or by writing to it, which lets one go from the run, or the next run on the graph. Stopped with `finish`, its sessions carry on as ordinary sessions, no longer held to it.
+
+**The digest** ([#137](https://github.com/bo0tzz/sloppod/issues/137)). With the settings' `digest` on, a run that started or woke any session ends with one more, in the margin of its last window, that writes its digest: once the run drains and none of its sessions holds a slot, or 10 minutes before its end, whichever comes first; or, for a run that stopped early (`spent`, `stuck`, `done`), as it stops (up to an hour after, if the runtime was down). A run you stopped has none, since you're there, and nor does one whose end has passed. It starts on the run's account and model, with the repositories the run's sessions worked in (the most used first, as its checkout), the built-ins on by default, the settings' grants, `work` at `plan` on the graph and review `required`, and like the groomer it isn't one of the run's sessions: it holds no slot and has no standing approval. Its id is on the run (`digest_session`) before its pod is placed. Once the run is past its `ends_at`, the digest session is held to the run as the run's own sessions are (The end): a turn still running is stopped, it's parked, a wait for a usage limit's reset is dropped, and only you wake it (which lets it go, for good); the next run doesn't take it over. Its first message lists the run's sessions with their items, summaries, pull requests (with their state) and failures, and asks for what the list on the run's view (Dashboard) can't say: pull requests that conflict or overlap, patterns across sessions, an order for the morning, and the graph changes it proposes (`propose_work_plan`, not edited directly), linking what it mentions, and to be done by the run's end. It writes the digest with its own tool, `write_digest` (Markdown, up to 20,000 characters; again replaces it), which only a run's digest session has, and then calls `finish_session`. The run keeps the digest and when it was written, or why the session couldn't start (`digest_error`, not tried again; `digest_session` is then cleared).
 
 **Suggesting a run.** Quota left in an account's week when it resets is lost, so the runtime suggests a run before it, which the web UI shows by the account's usage meter with a one-click start (`POST .../autopilot/runs` with the suggestion's `ends_at`) and a "Not now" that puts it off, in the browser, until that reset; it reads them when its connection comes up, a minute after a quota changes, and at `recheck_at`: the next time they change with no quota changing, when an account's weekly reset comes within the hours or a suggested run would be under 30 minutes. A Claude account gets one while its `seven_day` window resets within the settings' `autopilot_suggest_hours` (24 until set; 0 for never) with any of it left, no run goes on it, and the deployment has the metrics query API; it's for the first of your graphs by name whose settings hand the account over, with no run going and a ready item marked `unattended`, and ends at the last window boundary at or before the reset, at least 30 minutes away (none when there's no such boundary). Its `estimate` is read from the account's gauges and Claude Code's cost counter over the past week (read again at most every 15 minutes), earlier runs and all other use of it alike. Where the account's spend can be fitted, as pacing fits it but over the week and for each window (the `five_hour` and the `seven_day` utilization's rise ≈ a share per dollar × the dollars the account's sessions spent + a baseline per hour), a session's rate in each window is what the sessions of the account's runs spent per hour of slots taken (`sloppod.autopilot.slots_taken`, each reading holding until the next but for one step of the query at most, since the gauge is only exported while a run goes) times that window's share per dollar, and the account's other use is the baseline plus what its other sessions spent per hour, in that window by the fit; all of it over the readings from the first spend stamped with an account on. Without a fit, a session's rate is each window's rise (every step up) over the hours sessions held the account's runs' slots, which counts all of the account's use as theirs, and there's no other use apart. It's `null` when the query API fails, or without a fit and with fewer than two readings of either window, no slots held or no rise of the five-hour window. Then each window before the end is given what's left of it (the running one) or all of it, less what the other use takes over its hours, or what the graph's `slots` spend in it if that's less, and the week's share of that in proportion to the two rates; that is capped by what's left of the week less what the other use takes of it until the end, and by the work there is for the run: the graph's open items marked `unattended` with no open parts (what a run could start, now or once what they wait on is done), each what a session takes to see one through, in week: what your autopilot sessions whose work landed in the past week spent on average, by the weekly fit, or without one the weekly rate times how long they held a slot on average. Without such sessions, the work doesn't cap it. The suggestion carries each of the three `caps`, which one binds, and what they go by (`slots`, `ready`, `rate_per_session`, `other_use_per_hour`, `need`), and the web UI shows them as figures: the graph, the week left as a meter, the reset, the run's end and windows and the estimate, and under "Why" the caps, the binding one marked, and their inputs.
 
@@ -849,6 +863,7 @@ The home page is a dashboard ([#137](https://github.com/bo0tzz/sloppod/issues/13
 ```
 POST /api/v1/me/seen    -> {last_visit: string | null}  the user is here now; returns when their visit before this one ended
 GET  /api/v1/dashboard  -> Dashboard   ?since={RFC 3339} counts "since" from then instead of the last visit; 400 for a time that isn't one
+                                       ?run={id} anchors it on one of your autopilot runs instead (below); 404 if it isn't yours, 400 with `since` too
 ```
 
 **Visits.** The runtime keeps per user when they were last seen (`user_settings.seen_at`) and when their last visit ended (`last_visit_at`). The web UI calls `POST /me/seen` as a page loads, every 5 minutes while it's visible, and when it's shown again. A call more than 30 minutes after the one before starts a new visit: the previous visit ended when the user was last seen, and that is `last_visit` from then until the next new visit. So moving between pages, or a short break, doesn't empty "since you were last here", and a night away counts from when the user left. `last_visit` is null until the user has had a visit before this one; the dashboard then counts from 24 hours ago.
@@ -881,14 +896,34 @@ type Dashboard = {
   // else its latest `report_done` summary to its parent (`"report"`), else its status line (`"status"`, ADR 35).
   // A session with none of them isn't in it.
   summaries: { [session_id: string]: { text: string; source: "finish" | "report" | "status"; at?: string } };
+  // Your autopilot runs that stopped since `since`, newest first, to open each one's view; `digest` says it has one.
+  runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null;
+          digest: boolean }[];
+  run?: DashboardRun;         // with ?run=
+};
+
+type DashboardRun = {
+  id: string; graph_id: string; graph: string; account: string; account_name?: string;
+  started_at: string; ends_at: string; stopped_at?: string; stop_reason?: string; target?: string;
+  sessions: string[];         // what it started or woke, its groomer and its digest session: what the lists above are limited to
+  windows?: { from: string; to: string }[];  // the five-hour windows it went through: the one running as it started (or one
+                              // starting with it) and each after, to its stop or now; absent on an endpoint, or for a run from
+                              // before its quota was kept
+  week?: { at_start: number; at_stop: number; spent?: number; reset_during: boolean };  // the account's weekly utilization
+                              // as it started and as it stopped (or now); `spent` is the rise, absent when the week reset during it
+  digest: { on: boolean; session_id?: string; text?: string; at?: string; error?: string };  // the settings' `digest` now,
+                              // and the run's digest (Autopilot, "The digest")
 };
 ```
+
+**A run's view.** With `?run=`, `since` is the run's start, and the lists (proposals, questions, failures, merged pull requests, unfinished items, sessions' summaries) are limited to `run.sessions`; `done_items` to the items the run started sessions for. `summaries` has each of the run's sessions. The web UI shows it at `/?run={id}`, from a run in the graph's past runs or one listed under "Since you were last here": the run's graph, account, start and stop and how it ended, its windows, how much of the week went, and its digest (rendered Markdown, or that its session is writing it, or why there's none) above the same sections as the home page, limited to the run's sessions and counting from its start.
 
 The web UI's home page has the shape of the other pages, the session list in the sidebar (below `md`, where there's no sidebar, it follows the dashboard), with the dashboard where a chat would be:
 
 - **Needs you:** sessions waiting on the user (a question, a permission request, a highlight) as live cards; proposals to review in review order (oldest first, but a pull request whose base is another pending one's head after it; a stack's pull requests bottom-up), each with its review's verdict and its session's summary, opening the review in place; and failed proposals. Questions are answered in their session.
 - **Running:** working sessions as live cards (`doing`, `queued`, `plan`, `status`; their sub-sessions folded under them), and proposals in review.
 - **Since you were last here,** counting from `since`: how many proposals to review and questions to answer came since (each also marked new above), then unfinished items with their notes, failed sessions, and what's done (pull requests merged, proposals carried out, items done, and sessions whose agents declared them done since, with their `finished` summary), each with its session's summary.
+- **Autopilot runs** that stopped since, each leading to its view (above), with its digest when it has one.
 - Autopilot runs going, and what's ready to start in each work graph.
 
 ## ACP at `/acp`

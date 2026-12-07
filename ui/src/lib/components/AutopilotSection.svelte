@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Badge, Button, Field, Heading, Icon, Input, Select, Text, toastManager } from '@immich/ui';
+  import { Alert, Badge, Button, Checkbox, Field, Heading, Icon, Input, Select, Text, toastManager } from '@immich/ui';
   import { mdiChevronRight, mdiInformationOutline } from '@mdi/js';
   import { onMount, untrack } from 'svelte';
   import {
@@ -53,6 +53,7 @@
   /** Extra grants with parameters (a repository, a graph, a token), set through the API: kept as they are. */
   let structured = $state<StartingGrant[]>([]);
   let excluded = $state('');
+  let digest = $state(true);
   let endsAt = $state('');
 
   /** Paths may hold a space, so they split only at commas; capabilities split at spaces too. */
@@ -75,12 +76,13 @@
       .join(', ');
     structured = s.grants.filter((g) => !plain(g));
     excluded = s.excluded_paths.join(', ');
+    digest = s.digest ?? true;
     savedForm = formState();
   }
 
   /** The form as fill() left it, compared as typed rather than parsed, since a saved path may hold a space. */
   let savedForm = $state<string | null>(null);
-  const formState = () => JSON.stringify([account, slots, model, extra, excluded]);
+  const formState = () => JSON.stringify([account, slots, model, extra, excluded, digest]);
 
   async function load() {
     try {
@@ -195,6 +197,7 @@
         model: model.trim() || null,
         grants: [...structured, ...list(extra).map((capability) => ({ capability }))],
         excluded_paths: list(excluded, /,/),
+        digest,
       }),
     );
   }
@@ -486,6 +489,10 @@
           </Field>
         </div>
       </div>
+      <label class="flex items-center gap-2 text-sm">
+        <Checkbox bind:checked={digest} aria-label="End each run with a digest" size="tiny" data-testid="autopilot-digest" />
+        End each run with a digest: one more session, in the last window's margin, writes what the run's list can't say
+      </label>
       <div><Button type="submit" shape="round" size="small" disabled={busy}>Save settings</Button></div>
     </form>
 
@@ -502,7 +509,8 @@
                 <th class="py-1 pe-3 font-normal">Account</th>
                 <th class="py-1 pe-3 text-end font-normal">Sessions</th>
                 <th class="py-1 pe-3 text-end font-normal" title="Items its sessions were on that are done now">Done</th>
-                <th class="py-1 text-end font-normal" title="Sessions that handed their item back unfinished">Wrapped up</th>
+                <th class="py-1 pe-3 text-end font-normal" title="Sessions that handed their item back unfinished">Wrapped up</th>
+                <th class="py-1 font-normal"><span class="sr-only">View</span></th>
               </tr>
             </thead>
             <tbody>
@@ -544,11 +552,16 @@
                     {/if}
                   </td>
                   <td class="py-1 pe-3 text-end tabular-nums" data-testid="autopilot-past-done">{itemsDone(past)}</td>
-                  <td class="py-1 text-end tabular-nums" data-testid="autopilot-past-wrapped-up">{past.sessions.filter((s) => s.wrapped_up_at).length}</td>
+                  <td class="py-1 pe-3 text-end tabular-nums" data-testid="autopilot-past-wrapped-up">{past.sessions.filter((s) => s.wrapped_up_at).length}</td>
+                  <td class="py-1 text-end">
+                    <a class="underline" href="/?run={encodeURIComponent(past.id)}" title="What it did, on the dashboard, with its digest" data-testid="autopilot-past-view">
+                      {past.digest ? 'Digest' : 'View'}
+                    </a>
+                  </td>
                 </tr>
                 {#if stuck || open}
                   <tr data-testid="autopilot-past-run-detail" data-run={past.id}>
-                    <td colspan="7" class="pb-2 ps-4">
+                    <td colspan="8" class="pb-2 ps-4">
                       <div class="flex flex-col gap-2">
                         {#if stuck}
                           {@render waiting(past)}

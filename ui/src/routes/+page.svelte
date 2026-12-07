@@ -2,6 +2,7 @@
   import { Alert, IconButton, LoadingSpinner } from '@immich/ui';
   import { mdiCogOutline, mdiFileTreeOutline, mdiPlus } from '@mdi/js';
   import { onMount } from 'svelte';
+  import { page } from '$app/state';
   import { api } from '#lib/api.ts';
   import AutopilotOverview from '#lib/components/AutopilotOverview.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
@@ -14,6 +15,8 @@
 
   let noClaude = $state(false);
   let noRepos = $state(false);
+  /** The autopilot run the dashboard is anchored on, if any (#137). */
+  const run = $derived(page.url.searchParams.get('run') ?? undefined);
 
   onMount(async () => {
     const [credentials, repos] = await Promise.allSettled([api.listCredentials(), api.listRepos()]);
@@ -23,11 +26,16 @@
 </script>
 
 <svelte:head>
-  <title>Home · sloppod</title>
+  <title>{run ? 'Autopilot run' : 'Home'} · sloppod</title>
 </svelte:head>
 
 <div class="flex h-full min-h-0 flex-col">
-  <ChatHeader title="Home" subtitle="What needs you, what's running, and what happened" mono={false} back={false}>
+  <ChatHeader
+    title={run ? 'Autopilot run' : 'Home'}
+    subtitle={run ? 'What it did, and its digest' : "What needs you, what's running, and what happened"}
+    mono={false}
+    back={Boolean(run)}
+  >
     {#snippet actions()}
       <!-- The sidebar has these while it's open; on a phone there isn't one. -->
       {#if !sidebar.available || !sidebar.open}
@@ -68,10 +76,14 @@
       {#if !sessions.loaded}
         <div class="flex justify-center py-12"><LoadingSpinner size="large" /></div>
       {:else}
-        <Dashboard />
+        {#key run}
+          <Dashboard {run} />
+        {/key}
       {/if}
 
-      <WorkFrontier />
+      {#if !run}
+        <WorkFrontier />
+      {/if}
 
       {#if !sidebar.available && sessions.loaded}
         <!-- On a phone the home page is where the session list is. -->

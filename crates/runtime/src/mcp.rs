@@ -620,14 +620,24 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
             .collect(),
         _ => Vec::new(),
     };
-    listed(
+    let mut tools = listed(
         &state.proposals,
         row.kind,
         &row.context(),
         row.custom_title,
         &models,
         state.semantic.is_some(),
-    )
+    );
+    // Only the session an autopilot run started to write its digest (#137).
+    if row.kind == SessionKind::Work
+        && matches!(
+            crate::autopilot::digest::run_of(&state.db, row.id).await,
+            Ok(Some(_))
+        )
+    {
+        tools.push(crate::autopilot::digest::tool());
+    }
+    tools
 }
 
 /// The tools a session of `kind` gets, given the endpoint models `spawn_session` names, and whether
@@ -773,6 +783,7 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
                 })
         })
         .map(|tool| tool.to_string())
+        .chain([crate::autopilot::digest::tool().to_string()])
         .collect();
     tools.sort();
     tools.dedup();
@@ -972,6 +983,9 @@ async fn call(
         NAME_SESSION => name_session(state, session, &arguments).await,
         SET_STATUS => set_status(state, session, &arguments).await,
         FINISH_SESSION => finish_session(state, session, &arguments).await,
+        crate::autopilot::digest::WRITE => {
+            crate::autopilot::digest::write(&state.db, session, &arguments).await
+        }
         ADD_TAG | REMOVE_TAG => tag_session(state, &row, agent, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,

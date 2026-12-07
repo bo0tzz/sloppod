@@ -1,17 +1,23 @@
 <script lang="ts">
   import { Badge, Heading, Icon, Text } from '@immich/ui';
-  import { mdiAlertCircleOutline, mdiCheckCircleOutline, mdiCommentQuestionOutline, mdiFileTreeOutline, mdiSourceMerge } from '@mdi/js';
+  import { mdiAlertCircleOutline, mdiCheckCircleOutline, mdiCommentQuestionOutline, mdiFileTreeOutline, mdiRobotOutline, mdiSourceMerge } from '@mdi/js';
   import { api, type Dashboard, type DashboardProposal, type Proposal } from '#lib/api.ts';
   import { isNew, reviewOrder } from '#lib/dashboard.ts';
-  import { absoluteTime, timeAgo } from '#lib/format.ts';
+  import { absoluteTime, clockTime, timeAgo } from '#lib/format.ts';
   import { presence } from '#lib/presence.svelte.ts';
   import { proposalSummary } from '#lib/presentation.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import AutopilotRunView from './AutopilotRunView.svelte';
   import ProposalCard from './ProposalCard.svelte';
   import ProposalModal from './ProposalModal.svelte';
   import SessionList from './SessionList.svelte';
 
-  /** What needs the user, what's running and what happened since their last visit (#137). */
+  /**
+   * What needs the user, what's running and what happened since their last visit (#137), or, anchored on an autopilot
+   * `run`, since it started and only what its sessions did.
+   */
+  let { run: runId }: { run?: string } = $props();
+
   let data = $state<Dashboard | null>(null);
   let error = $state<string | null>(null);
 
@@ -20,7 +26,7 @@
 
   async function load() {
     try {
-      data = await api.getDashboard();
+      data = await api.getDashboard(runId ? { run: runId } : {});
       error = null;
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
@@ -55,6 +61,8 @@
     return () => clearTimeout(timer);
   });
 
+  /** The sessions it covers: all of them, or the run's. */
+  const scoped = $derived(runId ? sessions.sorted.filter((s) => data?.run?.sessions.includes(s.id)) : sessions.sorted);
   const byId = $derived(new Map(sessions.sorted.map((session) => [session.id, session])));
   const sessionTitle = (id: string | null | undefined) => (id && byId.get(id)?.title) || 'A session';
   /** The session's own word on its work: what the runtime has, else what's pushed live. */
@@ -73,10 +81,10 @@
   const since = $derived(data?.since);
   const newToReview = $derived(toReview.filter((p) => isNew(p.created_at, since)).length);
   const newToAnswer = $derived(questions.filter((q) => isNew(q.asked_at, since)).length);
-  const waitingSessions = $derived(sessions.sorted.some((s) => s.phase === 'waiting' || Object.values(s.waiting ?? {}).some((n) => n > 0)));
-  const workingSessions = $derived(sessions.sorted.some((s) => s.phase === 'working' || s.phase === 'starting'));
+  const waitingSessions = $derived(scoped.some((s) => s.phase === 'waiting' || Object.values(s.waiting ?? {}).some((n) => n > 0)));
+  const workingSessions = $derived(scoped.some((s) => s.phase === 'working' || s.phase === 'starting'));
   /** Sessions whose agents declared them done since, with what they said. */
-  const finishedSessions = $derived(sessions.sorted.filter((s) => s.finished && isNew(s.finished.at, since)));
+  const finishedSessions = $derived(scoped.filter((s) => s.finished && isNew(s.finished.at, since)));
   const doneCount = $derived((data?.merged.length ?? 0) + carriedOut.length + (data?.done_items.length ?? 0) + finishedSessions.length);
 
   function upsert(proposal: Proposal) {
@@ -159,10 +167,13 @@
   {#if error}
     <Text size="small" color="danger">Couldn't load the dashboard: {error}</Text>
   {/if}
+  {#if data?.run}
+    <AutopilotRunView run={data.run} />
+  {/if}
 
   <section class="flex flex-col gap-3" data-testid="dashboard-needs-you">
     <Heading tag="h2" size="tiny">Needs you</Heading>
-    <SessionList sessions={sessions.sorted} only="waiting" testid="dashboard-waiting" />
+    <SessionList sessions={scoped} only="waiting" testid="dashboard-waiting" />
     {#if toReview.length}
       <div class="flex flex-col gap-2" id="dashboard-to-review">
         <Text size="tiny" color="muted" fontWeight="semi-bold">To review ({toReview.length})</Text>
@@ -212,7 +223,7 @@
 
   <section class="flex flex-col gap-3" data-testid="dashboard-running-section">
     <Heading tag="h2" size="tiny">Running</Heading>
-    <SessionList sessions={sessions.sorted} only="working" testid="dashboard-running" />
+    <SessionList sessions={scoped} only="working" testid="dashboard-running" />
     {#if inReview.length}
       <div class="flex flex-col gap-2">
         <Text size="tiny" color="muted" fontWeight="semi-bold">In review</Text>
@@ -241,7 +252,7 @@
   {#if data}
     <section class="flex flex-col gap-3" data-testid="dashboard-since" data-since={data.since}>
       <div class="flex flex-wrap items-baseline gap-x-2">
-        <Heading tag="h2" size="tiny">{data.last_visit ? 'Since you were last here' : 'In the last day'}</Heading>
+        <Heading tag="h2" size="tiny">{data.run ? 'During the run' : data.last_visit ? 'Since you were last here' : 'In the last day'}</Heading>
         <time class="text-muted text-xs" datetime={data.since} title={absoluteTime(data.since)}>{timeAgo(data.since, now)}</time>
       </div>
       {#if newToReview || newToAnswer}
@@ -249,6 +260,25 @@
           {#if newToReview}<a class="hover:underline" href="#dashboard-to-review" data-testid="dashboard-since-review">{newToReview} new to review</a>{/if}
           {#if newToAnswer}<a class="hover:underline" href="#dashboard-to-answer" data-testid="dashboard-since-answer">{newToAnswer} new to answer</a>{/if}
         </p>
+      {/if}
+
+      {#if !data.run && data.runs.length}
+        <div class="flex flex-col gap-2">
+          <Text size="tiny" color="muted" fontWeight="semi-bold">Autopilot runs</Text>
+          <ul class="flex flex-col gap-2" data-testid="dashboard-runs">
+            {#each data.runs as past (past.id)}
+              <li class="flex items-start gap-3 px-1" data-testid="dashboard-run" data-run={past.id}>
+                <Icon icon={mdiRobotOutline} size="1.2em" class="text-muted mt-0.5 shrink-0" aria-hidden />
+                <div class="flex min-w-0 grow flex-col">
+                  <a class="truncate text-sm hover:underline" href="/?run={encodeURIComponent(past.id)}">
+                    {past.graph}, {clockTime(past.started_at)} to {clockTime(past.stopped_at)}
+                  </a>
+                  <span class="text-muted text-xs">{past.digest ? 'its digest and what it did' : 'what it did'}</span>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        </div>
       {/if}
 
       {#if data.unfinished.length}
@@ -345,8 +375,8 @@
         </div>
       {/if}
 
-      {#if !newToReview && !newToAnswer && !data.unfinished.length && !data.failures.length && !doneCount}
-        <Text size="small" color="muted" data-testid="dashboard-nothing-new">Nothing new since then.</Text>
+      {#if !newToReview && !newToAnswer && !(!data.run && data.runs.length) && !data.unfinished.length && !data.failures.length && !doneCount}
+        <Text size="small" color="muted" data-testid="dashboard-nothing-new">{data.run ? 'Nothing from its sessions yet.' : 'Nothing new since then.'}</Text>
       {/if}
     </section>
   {/if}

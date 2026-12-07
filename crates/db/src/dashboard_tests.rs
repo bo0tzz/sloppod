@@ -171,7 +171,7 @@ async fn the_dashboard_shows_undecided_failed_and_recently_carried_out_proposals
     )
     .await;
 
-    let shown: Vec<Uuid> = dashboard::proposals(&db, "dev", since)
+    let shown: Vec<Uuid> = dashboard::proposals(&db, "dev", since, None)
         .await
         .unwrap()
         .iter()
@@ -215,7 +215,7 @@ async fn failures_since_the_last_visit_come_once_per_session_with_the_latest(db:
     dashboard::record_failure(&db, s, "The turn failed", Some("overloaded"))
         .await
         .unwrap();
-    let failures = dashboard::failures(&db, "dev", Utc::now() - Duration::hours(1))
+    let failures = dashboard::failures(&db, "dev", Utc::now() - Duration::hours(1), None)
         .await
         .unwrap();
     assert_eq!(failures.len(), 1);
@@ -252,7 +252,7 @@ async fn merged_pull_requests_of_single_proposals_and_stacks(db: PgPool) {
             .await
             .unwrap();
     }
-    let merged = dashboard::merged(&db, "dev", Utc::now() - Duration::minutes(5))
+    let merged = dashboard::merged(&db, "dev", Utc::now() - Duration::minutes(5), None)
         .await
         .unwrap();
     let mut seen: Vec<(i64, Option<String>)> =
@@ -260,7 +260,7 @@ async fn merged_pull_requests_of_single_proposals_and_stacks(db: PgPool) {
     seen.sort();
     assert_eq!(seen, [(1, Some("One".into())), (3, Some("Top".into()))]);
     assert!(
-        dashboard::merged(&db, "dev", Utc::now() + Duration::minutes(1))
+        dashboard::merged(&db, "dev", Utc::now() + Duration::minutes(1), None)
             .await
             .unwrap()
             .is_empty()
@@ -327,4 +327,74 @@ async fn a_session_summary_is_its_finish_else_its_report_else_its_status(db: PgP
     ];
     expected.sort();
     assert_eq!(summaries, expected);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_runs_view_keeps_to_its_sessions_and_items(db: PgPool) {
+    let ours = session(&db, "dev").await;
+    let theirs = session(&db, "dev").await;
+    let since = Utc::now() - Duration::hours(1);
+    for s in [ours, theirs] {
+        proposal(
+            &db,
+            s,
+            "github.pr.create",
+            "pending",
+            json!({"repo": "o/r"}),
+            None,
+            Duration::minutes(5),
+        )
+        .await;
+        proposal(
+            &db,
+            s,
+            "github.pr.create",
+            "executed",
+            json!({"repo": "o/r", "title": "Mine"}),
+            Some(json!({"number": if s == ours { 1 } else { 2 }, "url": "u"})),
+            Duration::minutes(10),
+        )
+        .await;
+        dashboard::record_failure(&db, s, "The turn failed", None)
+            .await
+            .unwrap();
+    }
+    db::save_pull_watch(&db, "o/r", 1, ours, &json!({"state": "MERGED"}))
+        .await
+        .unwrap();
+    db::save_pull_watch(&db, "o/r", 2, theirs, &json!({"state": "MERGED"}))
+        .await
+        .unwrap();
+    let only = Some(&[ours][..]);
+
+    let proposals = dashboard::proposals(&db, "dev", since, only).await.unwrap();
+    assert_eq!(proposals.len(), 2);
+    assert!(proposals.iter().all(|p| p.session_id == ours));
+    assert_eq!(
+        dashboard::proposals(&db, "dev", since, None)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    let failures = dashboard::failures(&db, "dev", since, only).await.unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].session_id, ours);
+    let merged = dashboard::merged(&db, "dev", since, only).await.unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].number, 1);
+    // An empty scope is nothing, not everything.
+    assert!(
+        dashboard::merged(&db, "dev", since, Some(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // What the runtime opened for them, with the state it saw.
+    let opened = dashboard::opened(&db, &[ours]).await.unwrap();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].number, 1);
+    assert_eq!(opened[0].title.as_deref(), Some("Mine"));
+    assert_eq!(opened[0].state.as_deref(), Some("MERGED"));
 }

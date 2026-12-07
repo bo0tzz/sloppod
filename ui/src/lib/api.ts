@@ -355,6 +355,8 @@ export type AutopilotSettings = {
   grants: StartingGrant[];
   /** Paths a pull request may not touch and still be approved without the user; a directory ends in `/`. */
   excluded_paths: string[];
+  /** Whether a run ends with a session that writes its digest (#137). */
+  digest: boolean;
 };
 /** A session an autopilot run started, or woke held from an earlier run. */
 export type AutopilotRunSession = {
@@ -406,6 +408,18 @@ export type AutopilotRun = {
   ends_stuck_at?: string | null;
   /** How the run going paces itself by its account's windows, as last decided; absent on an endpoint and once stopped. */
   pace?: AutopilotPace | null;
+  /** The account's windows as it started and as it stopped; null on an endpoint or from before they were kept. */
+  quota_at_start?: AutopilotQuota | null;
+  quota_at_stop?: AutopilotQuota | null;
+  /** The session that writes its digest (#137), what it wrote and when, or why it couldn't start. */
+  digest_session?: string | null;
+  digest?: string | null;
+  digest_at?: string | null;
+  digest_error?: string | null;
+};
+export type AutopilotQuota = {
+  five_hour?: { utilization: number | null; resets_at: string | null };
+  seven_day?: { utilization: number | null; resets_at: string | null };
 };
 /**
  * An item a run aimed at it needs and can't start: the user has to mark or finish it, a session is on it, or only a time
@@ -586,6 +600,31 @@ export type Dashboard = {
   }[];
   done_items: { id: string; graph_id: string; graph: string; title: string; at: string | null }[];
   summaries: Record<string, SessionSummary>;
+  /** The user's autopilot runs that stopped since, newest first, to open each one's view. */
+  runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null; digest: boolean }[];
+  /** The run it's anchored on, with `?run=`. */
+  run?: DashboardRun;
+};
+
+/** The autopilot run a dashboard is anchored on (#137): what it went through and spent, and its digest. */
+export type DashboardRun = {
+  id: string;
+  graph_id: string;
+  graph: string;
+  account: string;
+  account_name?: string;
+  started_at: string;
+  ends_at: string;
+  stopped_at?: string;
+  stop_reason?: string;
+  target?: string;
+  /** What it started or woke, its groomer and its digest session: what the dashboard keeps to. */
+  sessions: string[];
+  /** The five-hour windows it went through; absent on an endpoint or from before they were kept. */
+  windows?: { from: string; to: string }[];
+  /** The account's weekly utilization as it started and stopped; `spent` is absent when the week reset during it. */
+  week?: { at_start: number; at_stop: number; spent?: number; reset_during: boolean };
+  digest: { on: boolean; session_id?: string; text?: string; at?: string; error?: string };
 };
 
 /** A change a `sloppod.work.plan` proposal makes to a work graph (ADR 30). */
@@ -858,7 +897,8 @@ export const api = {
   listSessions: () => call<Session[]>('GET', '/sessions'),
   /** The user is here now; says when their visit before this one ended. */
   seen: () => call<{ last_visit: string | null }>('POST', '/me/seen', {}),
-  getDashboard: (since?: string) => call<Dashboard>('GET', `/dashboard${since ? `?since=${encodeURIComponent(since)}` : ''}`),
+  getDashboard: (anchor: { since?: string; run?: string } = {}) =>
+    call<Dashboard>('GET', `/dashboard${anchor.run ? `?run=${encodeURIComponent(anchor.run)}` : anchor.since ? `?since=${encodeURIComponent(anchor.since)}` : ''}`),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
   /** With `workItem`, what's suggested follows that item too. */
