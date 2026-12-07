@@ -564,6 +564,38 @@ async fn late_up(late: Option<&mut tokio::sync::watch::Receiver<bool>>) -> bool 
     }
 }
 
+/// What preparing the pod took, part by part, for the runtime's trace of the session's start.
+struct Stages {
+    from: u64,
+    done: Vec<sloppod_protocol::link::Stage>,
+}
+
+impl Stages {
+    fn new() -> Self {
+        Self {
+            from: epoch_ms(),
+            done: Vec::new(),
+        }
+    }
+
+    /// Ends the part since the last one ended (or since preparing began), as `name`.
+    fn done(&mut self, name: &str) {
+        let now = epoch_ms();
+        self.done.push(sloppod_protocol::link::Stage {
+            name: name.to_owned(),
+            start_ms: self.from,
+            end_ms: now,
+        });
+        self.from = now;
+    }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
 /// Prepares the pod and starts the agent; the link stays read meanwhile, so the runtime sees it's alive.
 async fn launch_agent(
     args: &Args,
@@ -571,16 +603,19 @@ async fn launch_agent(
     sink: &mut Sink,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
 ) -> anyhow::Result<Agent> {
+    let mut stages = Stages::new();
     let prepared = tokio::select! {
-        prepared = prepare(args, launch, sink) => prepared,
+        prepared = prepare(args, launch, sink, &mut stages) => prepared,
         _ = closed(stream) => bail!("link closed while preparing the pod"),
     };
     let client = endpoints::client();
     let missing = if prepared.is_ok() {
-        tokio::select! {
+        let missing = tokio::select! {
             missing = wait_for_endpoints(&client, &launch.wait_for, sink) => missing,
             _ = closed(stream) => bail!("link closed while waiting for the agent's endpoints"),
-        }
+        };
+        stages.done("endpoints");
+        missing
     } else {
         Vec::new()
     };
@@ -616,11 +651,13 @@ async fn launch_agent(
     };
     let stdin = child.stdin.take().context("agent stdin")?;
     let stdout = BufReader::new(child.stdout.take().context("agent stdout")?).lines();
+    stages.done("spawn");
     let started = FromSupervisor::AgentStarted {
         missing: missing
             .iter()
             .map(|endpoint| endpoint.name.clone())
             .collect(),
+        stages: stages.done,
     };
     send(sink, &started).await?;
     tracing::info!(session = %launch.session_id, "agent started");
@@ -908,6 +945,7 @@ async fn prepare(
     args: &Args,
     launch: &Launch,
     sink: &mut Sink,
+    stages: &mut Stages,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let home =
         std::env::var("HOME").unwrap_or_else(|_| args.workdir.join("home").display().to_string());
@@ -985,6 +1023,7 @@ async fn prepare(
     if launch.repo.is_none() {
         std::fs::create_dir_all(&launch.cwd)?;
     }
+    stages.done("files");
     for file in &launch.transcript {
         if !sloppod_protocol::link::is_transcript_file_name(&file.name) {
             tracing::warn!(file = %file.name, "not restoring a transcript file with that name");
@@ -1009,6 +1048,7 @@ async fn prepare(
             tracing::info!(file = %name, "restored transcript");
         }
     }
+    stages.done("transcript");
 
     if let Some(repo) = &launch.repo {
         let dir = Path::new(&repo.path);
@@ -1021,6 +1061,7 @@ async fn prepare(
             )
             .await;
             clone_checkout(&env, &home, repo).await?;
+            stages.done("clone");
         } else if launch.workspace_copied {
             let _ = send(
                 sink,
@@ -1047,6 +1088,7 @@ async fn prepare(
                 )
                 .await;
             }
+            stages.done("copy");
         }
         if let Some(commit) = &repo.commit {
             // The commit itself, which the branch may have moved away from since; the branch if the remote won't
@@ -1065,6 +1107,7 @@ async fn prepare(
                 .await?;
             }
             run_cmd(&env, &repo.path, "git", &["checkout", "--detach", commit]).await?;
+            stages.done("checkout");
         }
         if launch.install_tools && has_mise_config(dir) {
             let _ = send(
@@ -1099,6 +1142,7 @@ async fn prepare(
                 )
                 .await;
             }
+            stages.done("tools");
         }
     }
     Ok(env)

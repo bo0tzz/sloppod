@@ -28,9 +28,7 @@ pub async fn message(
     requested: bool,
     last: bool,
 ) -> FromSupervisor {
-    let taken_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64);
+    let taken_at = crate::epoch_ms();
     let Report {
         checkouts,
         complete,

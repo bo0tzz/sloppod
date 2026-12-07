@@ -843,6 +843,7 @@ async fn create_session(
     User(user): User,
     Json(new): Json<NewSession>,
 ) -> ApiResult<impl IntoResponse> {
+    let requested_at = chrono::Utc::now();
     let prompt = new.prompt.trim();
     if prompt.is_empty() && new.images.is_empty() {
         return Err(bad_request("a session starts from a message"));
@@ -983,6 +984,7 @@ async fn create_session(
             run: None,
             started_from: None,
             images: &images,
+            requested_at: Some(requested_at),
         },
     )
     .await

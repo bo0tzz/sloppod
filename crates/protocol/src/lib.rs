@@ -918,6 +918,15 @@ pub mod link {
         pub url: String,
     }
 
+    /// A part of preparing the pod for the agent (`AgentStarted::stages`), e.g. `clone`: when it began and ended, in
+    /// milliseconds since the epoch.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct Stage {
+        pub name: String,
+        pub start_ms: u64,
+        pub end_ms: u64,
+    }
+
     /// An agent that outlived the supervisor's last link, reported when it reconnects.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct RunningAgent {
@@ -1011,6 +1020,9 @@ pub mod link {
             /// older supervisors don't say.
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
             missing: Vec<String>,
+            /// How long each part of preparing the pod took, in order; older supervisors don't say.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            stages: Vec<Stage>,
         },
         Acp {
             message: Value,
