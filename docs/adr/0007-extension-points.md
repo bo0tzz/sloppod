@@ -45,6 +45,7 @@ Extension points so far:
 | Memory provider | Memory storage and recall ([ADR 8](0008-shared-memory-service.md)) |
 | Model provider | Offers models of Anthropic-compatible endpoints, and gives a session on one its grant, key and endpoint (#461) |
 | Definition source | Offers MCP servers that owners add as definitions: from an operator's resources (ToolHive first) or a catalog (the MCP Registry API) ([ADR 2](0002-capabilities.md), #405) |
+| Sealer | Seals a secret the user enters to keys from a source the agent can't write, in the browser where it can, verifies the result and says how it's delivered ([ADR 36](0036-secrets-sealed-outside-the-pod.md)) |
 
 ### Consequences
 
@@ -58,3 +59,5 @@ Extension points so far:
 2026-11-07: a model provider extension point, `ModelProvider` in `sloppod-contracts` ([#461](https://github.com/bo0tzz/sloppod/issues/461)). Sessions can run on models of Anthropic-compatible endpoints, which come from two places: the owner's own endpoint credentials, and the proxies the LiteLLM operator runs, discovered from its `LiteLLMProxy` and `LiteLLMModel` resources. Each provider offers its models (named `endpoint:<location>:<model>`, the location being the endpoint in the provider's terms, which it alone owns), turns one into the session's `endpoint` grant, makes ready what a session needs (the operator's provider makes a `LiteLLMVirtualKey` for it), says where its requests go and with which key, and removes what it made when the session no longer needs it. The core dispatches by location and never knows which provider it has; both built-ins register through it.
 
 2026-12-04: the table's "capability type" is now "capability part" ([#74](https://github.com/bo0tzz/sloppod/issues/74)). Since ADR 2's notes of 2026-10-29, a capability is a definition, data naming its parts, so what varies by code is the kind of part, not the capability. Part kinds are a `Part` enum in the runtime, not a contract yet. Of the table, `sloppod-contracts` has traits for the agent adapter, request policy, proposal kind, enforcer, placement backend and model provider; credential provider, wake source, memory provider and capability part have none yet.
+
+2026-12-07: a sealer extension point ([ADR 36](0036-secrets-sealed-outside-the-pod.md), [#375](https://github.com/bo0tzz/sloppod/issues/375)). It's the first with a half that runs in the browser: the runtime's `Sealer` trait finds the keys, checks the template and verifies the result, and a UI module registered under the same name seals the values, so for a sealer that seals in the browser their plaintext never reaches the runtime. A plugin that adds a sealer brings its browser half too. Not built yet.
