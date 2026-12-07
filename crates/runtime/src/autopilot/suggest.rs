@@ -306,13 +306,56 @@ pub fn estimate(
     weekly
 }
 
+/// What a suggested run's estimate is the least of, each in week.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Caps {
+    /// What the run's windows could use: [`estimate`].
+    pub windows: f64,
+    /// What's left of the week less what the account's other use takes of it until the run's end.
+    pub week: f64,
+    /// The work there is for the run: its ready items, each a session's need; `None` without a need to go by.
+    pub work: Option<f64>,
+    /// The one the estimate is: the least, the first of them on a tie.
+    pub binding: Cap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cap {
+    Windows,
+    Week,
+    Work,
+}
+
+impl Caps {
+    pub fn estimate(&self) -> f64 {
+        match self.binding {
+            Cap::Windows => self.windows,
+            Cap::Week => self.week,
+            Cap::Work => self.work.unwrap_or(f64::INFINITY),
+        }
+    }
+}
+
 /// A run's [`estimate`] `windows`, capped by what's `left` of the week less what the account's other use takes of it
 /// over the run's `hours`, and by the work there is for it: `ready` items, each a session's need. Without a need to
 /// go by, the work doesn't cap it.
-pub fn capped(windows: f64, left: f64, hours: f64, ready: i64, rates: &Rates) -> f64 {
-    let room = (left - rates.seven_day.others * hours).max(0.0);
-    let work = rates.need.map_or(f64::INFINITY, |need| ready as f64 * need);
-    windows.min(room).min(work)
+pub fn caps(windows: f64, left: f64, hours: f64, ready: i64, rates: &Rates) -> Caps {
+    let week = (left - rates.seven_day.others * hours).max(0.0);
+    let work = rates.need.map(|need| ready as f64 * need);
+    let binding = if work.is_some_and(|work| work < windows.min(week)) {
+        Cap::Work
+    } else if week < windows {
+        Cap::Week
+    } else {
+        Cap::Windows
+    };
+    Caps {
+        windows,
+        week,
+        work,
+        binding,
+    }
 }
 
 /// A run the runtime suggests to the owner.
@@ -329,9 +372,19 @@ pub struct Suggestion {
     pub ends_at: DateTime<Utc>,
     /// How many five-hour windows it runs into.
     pub windows: usize,
-    /// How much of the week those windows could use, from the account's past week; `None` when that can't be read
-    /// or doesn't say.
+    /// How much of the week those windows could use, from the account's past week: the least of its `caps`; `None`
+    /// when that can't be read or doesn't say.
     pub estimate: Option<f64>,
+    /// What the estimate is the least of; `None` with it.
+    pub caps: Option<Caps>,
+    /// What the caps go by: the graph's slots and the items a run could start, and in week, how much a session
+    /// holding a slot uses an hour, how much the account's other use does, and how much a session takes to see an
+    /// item through. The rates are `None` without an estimate, and the need without finished sessions to go by.
+    pub slots: i32,
+    pub ready: i64,
+    pub rate_per_session: Option<f64>,
+    pub other_use_per_hour: Option<f64>,
+    pub need: Option<f64>,
 }
 
 /// The runs suggested to the owner now, and when to look again.
@@ -420,7 +473,7 @@ pub async fn suggested(
             }
             None => None,
         };
-        let estimate = rates.map(|rates| {
+        let caps = rates.map(|rates| {
             let windows = estimate(
                 now,
                 five_hour_used,
@@ -430,7 +483,7 @@ pub async fn suggested(
                 &rates,
             );
             let hours = (ends_at - now).num_seconds() as f64 / 3600.0;
-            capped(windows, left, hours, ready, &rates)
+            caps(windows, left, hours, ready, &rates)
         });
         recheck(ends_at - SHORTEST);
         suggestions.push(Suggestion {
@@ -441,7 +494,13 @@ pub async fn suggested(
             left,
             ends_at,
             windows: pace::boundaries(now, five_hour_resets_at, ends_at).len(),
-            estimate,
+            estimate: caps.map(|caps| caps.estimate()),
+            caps,
+            slots,
+            ready,
+            rate_per_session: rates.map(|rates| rates.seven_day.per_slot),
+            other_use_per_hour: rates.map(|rates| rates.seven_day.others),
+            need: rates.and_then(|rates| rates.need),
         });
     }
     Ok(Suggested {
@@ -550,8 +609,10 @@ mod tests {
         let weekly = estimate(at(0), 0.0, None, at(600), 4, &rates);
         assert!((weekly - 0.14).abs() < 1e-9, "{weekly}");
         // With 12% of the week left, the other use takes 5% of it over the 10 hours.
-        let capped = capped(weekly, 0.12, 10.0, 5, &rates);
-        assert!((capped - 0.07).abs() < 1e-9, "{capped}");
+        let caps = caps(weekly, 0.12, 10.0, 5, &rates);
+        assert!((caps.week - 0.07).abs() < 1e-9, "{caps:?}");
+        assert_eq!((caps.work, caps.binding), (None, Cap::Week));
+        assert!((caps.estimate() - 0.07).abs() < 1e-9, "{caps:?}");
     }
 
     #[test]
@@ -560,10 +621,18 @@ mod tests {
             need: Some(0.01),
             ..RATES
         };
-        // One ready item: one session's need. Without a need to go by, the windows alone.
-        assert!((capped(0.2, 0.5, 10.0, 1, &rates) - 0.01).abs() < 1e-9);
-        assert!((capped(0.2, 0.5, 10.0, 30, &rates) - 0.2).abs() < 1e-9);
-        assert!((capped(0.2, 0.5, 10.0, 1, &RATES) - 0.2).abs() < 1e-9);
+        // One ready item: one session's need. Thirty: more than the windows could use. Without a need to go by, the
+        // windows alone.
+        let one = caps(0.2, 0.5, 10.0, 1, &rates);
+        assert_eq!(one.binding, Cap::Work);
+        assert!((one.estimate() - 0.01).abs() < 1e-9, "{one:?}");
+        let thirty = caps(0.2, 0.5, 10.0, 30, &rates);
+        assert_eq!(thirty.binding, Cap::Windows);
+        assert!((thirty.work.unwrap() - 0.3).abs() < 1e-9, "{thirty:?}");
+        assert!((thirty.estimate() - 0.2).abs() < 1e-9, "{thirty:?}");
+        let unknown = caps(0.2, 0.5, 10.0, 1, &RATES);
+        assert_eq!((unknown.work, unknown.binding), (None, Cap::Windows));
+        assert!((unknown.estimate() - 0.2).abs() < 1e-9, "{unknown:?}");
     }
 
     fn readings(values: &[(i64, f64)]) -> Vec<Reading> {
