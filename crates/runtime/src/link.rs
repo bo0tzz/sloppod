@@ -547,8 +547,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
             });
-            // Nothing was started: whatever placed it found the agent running.
-            state.traces.start_forgotten(session_id);
+            state.traces.found_running(session_id);
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             // The grants may have changed while the link was down.

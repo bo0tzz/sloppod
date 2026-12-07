@@ -58,9 +58,6 @@ impl Stage {
     }
 }
 
-/// A turn that starts later than this after the agent is ready wasn't waiting for it, so isn't part of the start.
-const FIRST_TURN_WITHIN: chrono::Duration = chrono::Duration::seconds(30);
-
 /// A start under way.
 pub(super) struct Pending {
     why: String,
@@ -156,10 +153,18 @@ impl Traces {
         }
     }
 
-    /// Forgets `session`'s start under way: its supervisor still had its agent running, so there was none to make.
-    pub fn start_forgotten(&self, session: Uuid) {
+    /// That `session`'s supervisor came back with its agent running. Unless this start launched it (and the link
+    /// dropped since), there was no start to make: the placement found the agent as it was, e.g. after a restart of
+    /// the runtime, so the start is forgotten.
+    pub fn found_running(&self, session: Uuid) {
         if let Some(inner) = &self.0 {
-            inner.starts.lock().unwrap().remove(&session);
+            let mut starts = inner.starts.lock().unwrap();
+            if starts
+                .get(&session)
+                .is_some_and(|pending| !pending.reached.contains_key(&Stage::LaunchSent))
+            {
+                starts.remove(&session);
+            }
         }
     }
 
@@ -168,26 +173,11 @@ impl Traces {
         let Some(inner) = &self.0 else {
             return;
         };
-        let now = Utc::now();
-        let pending = {
-            let mut starts = inner.starts.lock().unwrap();
-            let ready = starts
-                .get(&session)
-                .and_then(|pending| pending.reached.get(&Stage::AgentReady).copied());
-            match ready {
-                Some(_) => starts.remove(&session),
-                None => None,
-            }
-        };
-        let Some(mut pending) = pending else {
-            return;
-        };
-        let ready = pending.reached[&Stage::AgentReady];
-        if now - ready <= FIRST_TURN_WITHIN {
+        let pending = inner.starts.lock().unwrap().remove(&session);
+        if let Some(mut pending) = pending {
+            let now = Utc::now();
             pending.reached.insert(Stage::TurnStarted, now);
             self.write_start(session, pending, "turn", now);
-        } else {
-            self.write_start(session, pending, "ready", ready);
         }
     }
 
@@ -402,11 +392,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_whose_link_comes_back_before_its_first_turn_ends_with_it_however_late() {
+        let (traces, exporter) = Traces::in_memory();
+        let session = Uuid::now_v7();
+        traces.start_requested(
+            session,
+            "user_spoke",
+            Utc::now() - chrono::Duration::minutes(5),
+        );
+        traces.reached(session, Stage::LaunchSent);
+        traces.reached_at(
+            session,
+            Stage::AgentReady,
+            Utc::now() - chrono::Duration::minutes(2),
+        );
+        // The link dropped, and the supervisor came back with the agent this start launched.
+        traces.found_running(session);
+        traces.turn(session).send();
+
+        let (start, stages) = written(&exporter).await;
+        assert!(
+            start
+                .attributes
+                .contains(&KeyValue::new("sloppod.start.end", "turn"))
+        );
+        assert_eq!(
+            stages,
+            [
+                pair("launch_sent", "runtime"),
+                pair("agent_ready", "runtime"),
+                pair("turn_started", "runtime"),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_running_agent_found_again_is_no_start() {
         let (traces, exporter) = Traces::in_memory();
         let session = Uuid::now_v7();
         traces.placing(session, "runtime_restarted");
-        traces.start_forgotten(session);
+        traces.found_running(session);
         traces.reached(session, Stage::AgentReady);
         traces.turn(session).send();
         tokio::time::sleep(Duration::from_millis(50)).await;
