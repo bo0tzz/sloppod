@@ -64,6 +64,7 @@ fn done(tagging: AgentTagging) -> String {
     match tagging {
         AgentTagging::Done(said) => said,
         AgentTagging::Instructed(tag) => panic!("{} has instructions", tag.name),
+        AgentTagging::New(name) => panic!("{name} proposed as a new tag"),
     }
 }
 
