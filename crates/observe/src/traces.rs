@@ -267,7 +267,6 @@ impl Traces {
         let Some(inner) = &self.0 else {
             return Turn::default();
         };
-        self.turn_began(session);
         let links = inner
             .started_from
             .lock()
@@ -474,6 +473,7 @@ impl Turn {
     /// Starts the agent's work on the prompt: what's asked of the runtime meanwhile goes under it. Returns its
     /// context, as the `traceparent` to send the agent.
     pub fn send(&mut self) -> Option<String> {
+        self.traces.turn_began(self.session);
         let (Some(inner), Some(turn)) = (&self.traces.0, &self.turn) else {
             return None;
         };

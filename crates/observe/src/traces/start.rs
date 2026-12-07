@@ -140,7 +140,7 @@ impl Traces {
         }
     }
 
-    /// A turn of `session` begins: the end of its start, if it was waiting for one.
+    /// A turn of `session` is being sent: the end of its start, if it was waiting for one.
     pub(super) fn turn_began(&self, session: Uuid) {
         let Some(inner) = &self.0 else {
             return;
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_start_is_written_with_its_stages_once_its_first_turn_runs() {
+    async fn a_start_is_written_with_its_stages_once_its_first_turn_is_sent() {
         let (traces, exporter) = Traces::in_memory();
         let session = Uuid::now_v7();
         traces.placing(session, "started");
@@ -289,7 +289,17 @@ mod tests {
         );
         traces.reached(session, Stage::AgentStarted);
         traces.reached(session, Stage::AgentReady);
+        // A turn that isn't sent, as its link dropped, doesn't end it.
         drop(traces.turn(session));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            exporter
+                .get_finished_spans()
+                .unwrap()
+                .iter()
+                .all(|s| s.name != "sloppod.session.start")
+        );
+        traces.turn(session).send();
 
         let (start, stages) = written(&exporter).await;
         assert!(
@@ -320,7 +330,7 @@ mod tests {
             ]
         );
         // Written once: the next turn isn't part of it.
-        drop(traces.turn(session));
+        traces.turn(session).send();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let starts = exporter
             .get_finished_spans()
@@ -371,7 +381,7 @@ mod tests {
         traces.placing(session, "runtime_restarted");
         traces.start_forgotten(session);
         traces.reached(session, Stage::AgentReady);
-        drop(traces.turn(session));
+        traces.turn(session).send();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             exporter
