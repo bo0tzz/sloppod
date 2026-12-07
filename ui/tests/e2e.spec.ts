@@ -7486,9 +7486,11 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   await page.getByRole('option', { name: '(2 windows)' }).click();
   await start.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
-  await expect(run).toContainText('Running on Personal');
-  await expect(run.getByTestId('autopilot-pace')).toContainText('no rate measured yet');
-  await expect(run).toContainText('No sessions.');
+  await expect(run.getByTestId('autopilot-account')).toHaveText('Personal');
+  await expect(run.getByTestId('autopilot-state')).toHaveText('pacing');
+  await expect(run.getByTestId('autopilot-pace-rate')).toHaveText('not measured');
+  await expect(run.getByTestId('autopilot-pace-slots')).toHaveText('3');
+  await expect(run.getByTestId('autopilot-no-sessions')).toBeVisible();
 
   // The home page has the run in brief, how it paces itself and not what it runs, a click from the graph's autopilot.
   const graphUrl = page.url();
@@ -7496,7 +7498,7 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
   await expect(overview).toContainText('On Personal until');
   await expect(overview).toContainText('with 0 sessions');
-  await expect(overview.getByTestId('autopilot-overview-pace')).toContainText('no rate measured yet');
+  await expect(overview.getByTestId('autopilot-overview-pace').getByTestId('autopilot-pace-rate')).toHaveText('not measured');
   await overview.click();
   await expect(page).toHaveURL(/view=autopilot/);
   await page.goto(graphUrl);
@@ -7556,11 +7558,10 @@ test('a run stopped to wrap up starts nothing more and ends 20 minutes on', asyn
   expect(saved).toEqual(['private docs/', 'docs/adr/']);
   await autopilot.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
-  await expect(run).toContainText('Running on');
-  await expect(run).not.toContainText('wrapping up');
+  await expect(run.getByTestId('autopilot-state')).toHaveText('pacing');
 
   await run.getByTestId('autopilot-wrap-up').click();
-  await expect(run).toContainText('It starts nothing more, and its sessions are wrapping up.');
+  await expect(run.getByTestId('autopilot-state')).toHaveText('draining');
   await expect(run.getByTestId('autopilot-wrap-up')).toHaveCount(0);
   const ends = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run.ends_at;
   expect(Date.parse(ends) - Date.now()).toBeLessThanOrEqual(20 * 60_000);
@@ -7639,7 +7640,7 @@ test('starting a session for an item that waits on others offers a run aimed at 
   await expect(page).toHaveURL(new RegExp(`/work/${graph}\\?view=autopilot$`));
   const run = page.getByTestId('autopilot').getByTestId('autopilot-run');
   await expect(run.getByTestId('autopilot-target')).toHaveText('Ship');
-  await expect(run).toContainText("until it's done");
+  await expect(run.getByTestId('autopilot-ends')).toHaveCount(0);
   // While it runs, another can't be aimed.
   await page.goto(`/new?item=${ids.Ship}`);
   await expect(offer).toContainText('Autopilot is already running on this graph');
@@ -7669,14 +7670,16 @@ test('an autopilot run with nothing it may start says what it waits on, and one 
 
   await page.goto(`/work/${graph}?view=autopilot`);
   const run = page.getByTestId('autopilot').getByTestId('autopilot-run');
-  await expect(run.getByTestId('autopilot-pace')).toContainText('Starting nothing now: nothing it may start is ready.');
+  // Stuck, its badge says until when; the reason it waits is the runtime's.
+  await expect(run.getByTestId('autopilot-state')).toHaveAttribute('data-state', 'stuck');
+  await expect(run.getByTestId('autopilot-state')).toContainText('stuck until');
   const onYou = run.getByTestId('autopilot-waiting-on-you');
-  await expect(onYou).toHaveText('Waiting on you to mark unattended or finish: Design.');
+  await expect(onYou.getByTestId('autopilot-waiting-item')).toHaveText(['Design']);
   await expect(onYou.getByRole('link', { name: 'Design' })).toHaveAttribute('href', `/work/${graph}?item=${ids.Design}`);
   const onSessions = run.getByTestId('autopilot-waiting-on-sessions');
-  await expect(onSessions).toHaveText('Waiting on the sessions on: Review.');
+  await expect(onSessions.getByTestId('autopilot-waiting-item')).toHaveText(['Review']);
   await expect(onSessions.getByRole('link', { name: 'Review' })).toHaveAttribute('href', `/sessions/${session}`);
-  await expect(run.getByTestId('autopilot-stuck')).toContainText('Nothing of its own can move it: it ends at');
+  await expect(run).not.toContainText('Waiting on');
 
   // The home page says so in brief.
   await page.goto('/');
@@ -7689,8 +7692,88 @@ test('an autopilot run with nothing it may start says what it waits on, and one 
   await expect(run).toHaveCount(0);
   const past = page.getByTestId('autopilot').getByTestId('autopilot-past-runs');
   await expect(past).toContainText('ended after 12 hours with nothing it could start and nothing of its own to move it');
-  await expect(past.getByTestId('autopilot-waiting-on-you')).toHaveText('It was waiting on you to mark unattended or finish: Design.');
-  await expect(past.getByTestId('autopilot-stuck')).toHaveCount(0);
+  await expect(past.getByTestId('autopilot-waiting-on-you').getByTestId('autopilot-waiting-item')).toHaveText(['Design']);
+  await expect(past.getByTestId('autopilot-state')).toHaveCount(0);
+});
+
+test('the run going shows its window, pace and sessions as figures and a table', async ({ page }) => {
+  const name = await workGraph(page, ['Parser', 'Docs']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const ids: Record<string, string> = Object.fromEntries(
+    (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items.map((i: { id: string; title: string }) => [i.title, i.id]),
+  );
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { name: string }) => c.name === 'Personal').id;
+  await page.request.put(`/api/v1/work/graphs/${graph}/autopilot/settings`, { data: { account, slots: 3 } });
+  const ends = new Date(Date.now() + 5 * 3600_000).toISOString();
+  await page.request.post(`/api/v1/work/graphs/${graph}/autopilot/runs`, { data: { ends_at: ends } });
+  const first = await createSession(page, 'Write the parser');
+  const second = await createSession(page, 'Write the docs');
+  await page.request.post('/_mock/autopilot-run', {
+    data: {
+      graph,
+      pace: { rate: 0.061, rate_by: 'spend', others: 0.012, need: 0.14, target: 2, waiting: 'every slot it may fill is taken' },
+      sessions: [
+        { session_id: first, title: 'Write the parser', phase: 'working', item_id: ids.Parser, slot_seconds: 3900 },
+        { session_id: second, title: 'Write the docs', phase: 'parked', item_id: ids.Docs, woken: true, told_to_wrap_up_at: new Date().toISOString(), slot_seconds: 600 },
+      ],
+    },
+  });
+  const resets = new Date(Date.now() + 2 * 3600_000).toISOString();
+  await page.request.post('/_mock/quotas', {
+    data: [
+      {
+        credential_id: account,
+        kind: 'claude',
+        name: 'Personal',
+        limited: false,
+        resets_at: null,
+        windows: [{ window: 'five_hour', utilization: 0.42, resets_at: resets, status: 'allowed' }],
+        observed_at: new Date().toISOString(),
+      },
+    ],
+  });
+  try {
+    await page.goto(`/work/${graph}?view=autopilot`);
+    const run = page.getByTestId('autopilot').getByTestId('autopilot-run');
+    await expect(run.getByTestId('autopilot-state')).toHaveText('waiting: every slot it may fill is taken');
+    await expect(run.getByTestId('autopilot-time-left')).toHaveText(/^4 h 5\d min$/);
+
+    // The window as a meter, from the account's quota.
+    await expect(run.getByTestId('autopilot-window-used')).toHaveText('42%');
+    await expect(run.getByTestId('autopilot-window-left')).toHaveText('58%');
+    await expect(run.getByTestId('autopilot-window-resets')).not.toBeEmpty();
+
+    // Pace as label and value.
+    await expect(run.getByTestId('autopilot-pace-rate')).toHaveText('6.1%/h by spend');
+    await expect(run.getByTestId('autopilot-pace-others')).toHaveText('1.2%/h');
+    await expect(run.getByTestId('autopilot-pace-need')).toHaveText('14.0%');
+    await expect(run.getByTestId('autopilot-pace-target')).toHaveText('2');
+    await expect(run.getByTestId('autopilot-pace-taken')).toHaveText('1');
+    await expect(run.getByTestId('autopilot-pace-slots')).toHaveText('3');
+
+    // Sessions as rows: phase, session, item, slot time and flags.
+    const rows = run.getByTestId('autopilot-run-session');
+    await expect(rows).toHaveCount(2);
+    const parser = rows.filter({ hasText: 'Write the parser' });
+    await expect(parser.getByRole('link', { name: 'Write the parser' })).toHaveAttribute('href', `/sessions/${first}`);
+    await expect(parser.getByTestId('autopilot-session-item').getByRole('link')).toHaveAttribute('href', `/work/${graph}?item=${ids.Parser}`);
+    await expect(parser.getByTestId('autopilot-session-slot-time')).toHaveText('1 h 5 min');
+    await expect(parser.getByTestId('autopilot-session-flag')).toHaveCount(0);
+    const docs = rows.filter({ hasText: 'Write the docs' });
+    await expect(docs.getByTestId('autopilot-session-item')).toHaveText('Docs');
+    await expect(docs.getByTestId('autopilot-session-slot-time')).toHaveText('10 min');
+    await expect(docs.getByTestId('autopilot-session-flag')).toHaveText(['woken', 'wrap-up told']);
+
+    // The home card has the same figures, on a line.
+    await page.goto('/');
+    const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
+    await expect(overview.getByTestId('autopilot-pace-rate')).toHaveText('6.1%/h (by spend)');
+    await expect(overview.getByTestId('autopilot-pace-taken')).toHaveText('1');
+  } finally {
+    await page.request.post('/_mock/quotas', { data: [] });
+    const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
+    await page.request.post(`/api/v1/work/autopilot/runs/${run.id}/stop`, { data: { sessions: 'park' } });
+  }
 });
 
 test('the usage meter suggests an autopilot run before the weekly reset, started in one click', async ({ page }) => {

@@ -2,14 +2,15 @@
   import { Heading, Text } from '@immich/ui';
   import { onMount } from 'svelte';
   import { api, type AutopilotRun, type WorkGraph } from '#lib/api.ts';
-  import { draining, paceLine } from '#lib/autopilot.ts';
+  import { draining, holdsSlot } from '#lib/autopilot.ts';
   import { clockTime } from '#lib/format.ts';
+  import AutopilotPace from './AutopilotPace.svelte';
 
   /**
    * The autopilot runs going (ADR 32), a few lines each on the home page: how far and how fast, not their sessions or
    * items, which the graph's autopilot view lists.
    */
-  type Going = { graph: WorkGraph; run: AutopilotRun; target: string | null };
+  type Going = { graph: WorkGraph; run: AutopilotRun; target: string | null; slots: number };
   let going = $state<Going[]>([]);
   let accounts = $state<Map<string, string>>(new Map());
 
@@ -22,10 +23,11 @@
       accounts = new Map(credentials.map((c) => [c.id, c.name]));
       const runs = await Promise.all(
         graphs.map(async (graph) => {
-          const run = (await api.getAutopilot(graph.id).catch(() => null))?.run;
-          if (!run) return null;
+          const autopilot = await api.getAutopilot(graph.id).catch(() => null);
+          if (!autopilot?.run) return null;
+          const run = autopilot.run;
           const target = run.target ? ((await api.getWorkItem(run.target).catch(() => null))?.title ?? 'a deleted item') : null;
-          return { graph, run, target };
+          return { graph, run, target, slots: autopilot.settings.slots };
         }),
       );
       going = runs.filter((r): r is Going => r !== null);
@@ -46,7 +48,7 @@
 {#if going.length > 0}
   <section class="flex flex-col gap-3" data-testid="autopilot-overview">
     <Heading tag="h2" size="tiny">Autopilot</Heading>
-    {#each going as { graph, run, target } (run.id)}
+    {#each going as { graph, run, target, slots } (run.id)}
       {@const sessions = current(run)}
       {@const onYou = (run.waiting_on ?? []).filter((w) => w.on === 'owner').length}
       <a
@@ -66,7 +68,7 @@
           {#if draining(run)}Its sessions are wrapping up.{/if}
         </Text>
         {#if run.pace}
-          <Text size="small" color="muted" data-testid="autopilot-overview-pace">{paceLine(run.pace)}</Text>
+          <div data-testid="autopilot-overview-pace"><AutopilotPace pace={run.pace} taken={run.sessions.filter(holdsSlot).length} {slots} compact /></div>
         {/if}
         {#if onYou > 0}
           <Text size="small" data-testid="autopilot-overview-waiting">

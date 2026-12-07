@@ -161,6 +161,8 @@ pub struct RunSession {
     /// When the run told it to wrap up, and when it did.
     pub told_to_wrap_up_at: Option<DateTime<Utc>>,
     pub wrapped_up_at: Option<DateTime<Utc>>,
+    /// How long it has held one of the run's slots, counted a minute at a time ([`pace::count_slots`]).
+    pub slot_seconds: i32,
 }
 
 /// What a session started by a run needs to know of it.
@@ -311,7 +313,7 @@ pub async fn run_sessions(db: &PgPool, run: Uuid) -> sqlx::Result<Vec<RunSession
     sqlx::query_as(
         "select r.session_id, s.title, s.phase, s.deleted_at is not null as deleted, r.item_id, \
            i.title as item_title, r.woken, r.added_at, s.autopilot_run is not distinct from r.run_id as current, \
-           r.told_to_wrap_up_at, r.wrapped_up_at \
+           r.told_to_wrap_up_at, r.wrapped_up_at, r.slot_seconds \
          from autopilot_run_sessions r join sessions s on s.id = r.session_id \
          left join work_items i on i.id = r.item_id \
          where r.run_id = $1 order by r.added_at, r.session_id",

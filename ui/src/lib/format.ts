@@ -73,6 +73,15 @@ export function countdown(iso: string, now = Date.now()): string {
   return `in ${hours > 0 ? `${hours} h ` : ''}${hours > 0 && rest === 0 ? '' : `${rest} min`}`.trimEnd();
 }
 
+/** A length of time, to the minute: "1 h 23 min", "2 h", "12 min". */
+export function hoursMinutes(seconds: number): string {
+  const minutes = Math.max(0, Math.floor(seconds / 60));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours === 0) return `${rest} min`;
+  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
+}
+
 /** A size in bytes, in the largest unit that keeps it at one or more, e.g. "1.4 GB" (decimal units, as `df -H`). */
 export function bytes(n: number): string {
   const sizes = ['B', 'kB', 'MB', 'GB', 'TB'];

@@ -490,7 +490,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         released: false,
         stop_requested_at: null,
         sessions: [],
-        pace: windowsOf(settings.account) ? { at: now(), rate: null, target: null, last_window: false, waiting: null } : null,
+        pace: windowsOf(settings.account) ? { at: now(), rate: null, rate_by: null, others: null, target: null, need: null, last_window: false, waiting: null } : null,
         waiting_on: null,
         stuck_since: null,
         ends_stuck_at: null,
@@ -653,4 +653,31 @@ export function sessionWorkItem(session) {
     title: items.get(link.item_id).title,
     ...(parts.length ? { parts: { done: parts.filter((part) => part.state === 'done').length, total: parts.length } } : {}),
   };
+}
+
+/**
+ * What the runtime's passes made of the run going on `graph`, set as a test needs it: `sessions` it started or woke (the
+ * fields a session row has, each with its defaults) and `pace`, merged over what it has.
+ */
+export function autopilotSet(graph, { sessions, pace }) {
+  const run = autopilotRuns.find((r) => r.graph_id === graph && !r.stopped_at);
+  if (!run) throw [404, 'no run is going on that graph'];
+  if (sessions) {
+    run.sessions = sessions.map((s) => ({
+      title: 'A session',
+      phase: 'idle',
+      deleted: false,
+      item_id: null,
+      woken: false,
+      added_at: now(),
+      current: true,
+      told_to_wrap_up_at: null,
+      wrapped_up_at: null,
+      slot_seconds: 0,
+      ...s,
+      item_title: s.item_title ?? (s.item_id ? (items.get(s.item_id)?.title ?? null) : null),
+    }));
+  }
+  if (pace && run.pace) run.pace = { ...run.pace, ...pace };
+  return run;
 }

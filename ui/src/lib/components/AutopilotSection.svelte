@@ -1,9 +1,20 @@
 <script lang="ts">
-  import { Alert, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
+  import { Alert, Badge, Button, Field, Heading, Input, Select, Text, toastManager } from '@immich/ui';
   import { onMount, untrack } from 'svelte';
-  import { api, type Autopilot, type AutopilotRun, type Credential, type Settings, type StartingGrant, type WorkItem } from '#lib/api.ts';
-  import { draining, paceLine } from '#lib/autopilot.ts';
-  import { clockTime } from '#lib/format.ts';
+  import {
+    api,
+    type Autopilot,
+    type AutopilotRun,
+    type AutopilotRunSession,
+    type Credential,
+    type Settings,
+    type StartingGrant,
+    type WorkItem,
+  } from '#lib/api.ts';
+  import { holdsSlot, runState } from '#lib/autopilot.ts';
+  import { absoluteTime, clockTime, hoursMinutes } from '#lib/format.ts';
+  import { quotas } from '#lib/quotas.svelte.ts';
+  import AutopilotPace from './AutopilotPace.svelte';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
 
@@ -100,10 +111,34 @@
     }
   }
 
+  /** The clock the time left is counted by, moved on each refresh. */
+  let now = $state(Date.now());
+
   onMount(() => {
-    const timer = setInterval(() => void refresh(), REFRESH_MS);
-    return () => clearInterval(timer);
+    const unsubscribe = quotas.subscribe();
+    const timer = setInterval(() => {
+      now = Date.now();
+      void refresh();
+    }, REFRESH_MS);
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+    };
   });
+
+  /** The five-hour window of the account a run is on, from its quota. */
+  const fiveHour = (account: string) => quotas.list.find((q) => q.credential_id === account)?.windows.find((w) => w.window === 'five_hour') ?? null;
+
+  /** A run's session's flags, as short badges. */
+  function sessionFlags(run: AutopilotRun, s: AutopilotRunSession): { flag: string; label: string; help: string }[] {
+    const flags = [];
+    if (s.woken) flags.push({ flag: 'woken', label: 'woken', help: 'Held from an earlier run, and woken by this one' });
+    if (s.wrapped_up_at) flags.push({ flag: 'wrapped_up', label: 'wrapped up', help: `Handed its item back at ${clockTime(s.wrapped_up_at)}` });
+    else if (s.told_to_wrap_up_at && s.current) flags.push({ flag: 'told_to_wrap_up', label: 'wrap-up told', help: `Told to wrap up at ${clockTime(s.told_to_wrap_up_at)}` });
+    if (run.stopped_at && s.current && !s.deleted) flags.push({ flag: 'held', label: 'held', help: 'Parked and held: only you or the next run wake it' });
+    if (!s.current) flags.push({ flag: 'not_current', label: 'not current', help: 'No longer the run’s: let go, settled, woken by you or taken over by a later run' });
+    return flags;
+  }
 
   /** The end a new run defaults to: tomorrow morning at 07:00. */
   function morning(): string {
@@ -185,57 +220,73 @@
 </script>
 
 {#snippet waiting(run: AutopilotRun)}
-  {@const onYou = (run.waiting_on ?? []).filter((w) => w.on === 'owner')}
-  {@const onSessions = (run.waiting_on ?? []).filter((w) => w.on === 'session')}
-  <div class="flex flex-col gap-1" data-testid="autopilot-waiting">
-    {#if !run.stopped_at && !run.pace}
-      <Text size="small" color="muted">Starting nothing now: nothing it may start is ready.</Text>
-    {/if}
-    {#if onYou.length > 0}
-      <Text size="small" data-testid="autopilot-waiting-on-you">
-        {run.stopped_at ? 'It was waiting' : 'Waiting'} on you to mark unattended or finish:
-        {#each onYou as w, i (w.item_id)}{i > 0 ? ', ' : ''}<a class="underline" href="/work/{graphId}?item={encodeURIComponent(w.item_id)}">{w.title}</a>{/each}.
-      </Text>
-    {/if}
-    {#if onSessions.length > 0}
-      <Text size="small" color="muted" data-testid="autopilot-waiting-on-sessions">
-        Waiting on the sessions on:
-        {#each onSessions as w, i (w.item_id)}{i > 0 ? ', ' : ''}<a
-            class="underline"
-            href={w.session_id ? `/sessions/${w.session_id}` : `/work/${graphId}?item=${encodeURIComponent(w.item_id)}`}>{w.title}</a
-          >{/each}.
-      </Text>
-    {/if}
-    {#if run.ends_stuck_at && !run.stopped_at}
-      <Text size="small" color="muted" data-testid="autopilot-stuck">
-        Nothing of its own can move it: it ends at {clockTime(run.ends_stuck_at)} unless that changes, freeing the account and the graph.
-      </Text>
-    {/if}
-  </div>
+  {@const groups = [
+    { on: 'owner', label: 'On you', help: 'Mark it unattended or finish it', testid: 'autopilot-waiting-on-you' },
+    { on: 'session', label: 'On sessions', help: 'A session is on it', testid: 'autopilot-waiting-on-sessions' },
+  ].map((g) => ({ ...g, items: (run.waiting_on ?? []).filter((w) => w.on === g.on) }))}
+  {#if groups.some((g) => g.items.length > 0)}
+    <dl class="flex flex-col gap-1 text-sm" data-testid="autopilot-waiting">
+      {#each groups.filter((g) => g.items.length > 0) as group (group.on)}
+        <div class="flex flex-wrap items-center gap-2" data-testid={group.testid}>
+          <dt class="text-muted w-24 shrink-0 text-xs" title={group.help}>{group.label}</dt>
+          <dd class="flex flex-wrap gap-1">
+            {#each group.items as w (w.item_id)}
+              <a
+                class="border-light-300 hover:bg-light-100 rounded-full border px-2 py-0.5 text-xs"
+                href={w.on === 'session' && w.session_id ? `/sessions/${w.session_id}` : `/work/${graphId}?item=${encodeURIComponent(w.item_id)}`}
+                data-testid="autopilot-waiting-item">{w.title}</a
+              >
+            {/each}
+          </dd>
+        </div>
+      {/each}
+    </dl>
+  {/if}
 {/snippet}
 
 {#snippet sessions(run: AutopilotRun)}
   {#if run.sessions.length === 0}
-    <Text size="small" color="muted">No sessions.</Text>
+    <Text size="small" color="muted" data-testid="autopilot-no-sessions">No sessions</Text>
   {:else}
-    <ul class="flex flex-col gap-1" data-testid="autopilot-run-sessions">
-      {#each run.sessions as session (session.session_id)}
-        <li class="flex flex-wrap items-center gap-2 text-sm">
-          <PhaseBadge phase={session.phase} />
-          <a class="underline" href="/sessions/{session.session_id}">{session.title}</a>
-          {#if session.item_title && session.item_title !== session.title}
-            <Text size="small" color="muted">for {session.item_title}</Text>
-          {/if}
-          {#if session.woken}<Text size="small" color="muted">woken from an earlier run</Text>{/if}
-          {#if session.wrapped_up_at}
-            <Text size="small" color="muted" data-testid="autopilot-wrapped-up">wrapped up</Text>
-          {:else if session.told_to_wrap_up_at && session.current}
-            <Text size="small" color="muted">told to wrap up</Text>
-          {/if}
-          {#if run.stopped_at && session.current && !session.deleted}<Text size="small" color="muted">held</Text>{/if}
-        </li>
-      {/each}
-    </ul>
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm" data-testid="autopilot-run-sessions">
+        <thead>
+          <tr class="text-muted text-left text-xs">
+            <th class="py-1 pe-3 font-normal">Phase</th>
+            <th class="py-1 pe-3 font-normal">Session</th>
+            <th class="py-1 pe-3 font-normal">Item</th>
+            <th class="py-1 pe-3 text-end font-normal" title="How long it has held one of the run's slots">Slot time</th>
+            <th class="py-1 font-normal">Flags</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each run.sessions as session (session.session_id)}
+            {@const flags = sessionFlags(run, session)}
+            <tr class="border-light-200 border-t align-middle" data-testid="autopilot-run-session" data-session={session.session_id}>
+              <td class="py-1 pe-3"><PhaseBadge phase={session.phase} /></td>
+              <td class="py-1 pe-3"><a class="underline" href="/sessions/{session.session_id}">{session.title}</a></td>
+              <td class="py-1 pe-3" data-testid="autopilot-session-item">
+                {#if session.item_id}
+                  <a class="underline" href="/work/{graphId}?item={encodeURIComponent(session.item_id)}">{session.item_title ?? itemTitle(session.item_id)}</a>
+                {:else}
+                  <span class="text-muted">—</span>
+                {/if}
+              </td>
+              <td class="py-1 pe-3 text-end tabular-nums" data-testid="autopilot-session-slot-time">{hoursMinutes(session.slot_seconds ?? 0)}</td>
+              <td class="py-1">
+                <span class="flex flex-wrap gap-1">
+                  {#each flags as flag (flag.flag)}
+                    <Badge size="tiny" shape="round" color="secondary" title={flag.help} data-testid="autopilot-session-flag" data-flag={flag.flag}>
+                      {flag.label}
+                    </Badge>
+                  {/each}
+                </span>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
   {/if}
 {/snippet}
 
@@ -253,29 +304,68 @@
     {@const run = autopilot.run}
     {@const windows = autopilot.windows}
     {#if run}
-      <div class="flex flex-col gap-2 rounded-lg border p-3" data-testid="autopilot-run">
-        <Text size="small">
+      {@const state = runState(run)}
+      {@const window = fiveHour(run.account)}
+      <div class="flex flex-col gap-3 rounded-lg border p-3" data-testid="autopilot-run">
+        <div class="flex flex-wrap items-center gap-2">
+          <Heading tag="h3" size="tiny">Run going</Heading>
+          <Badge size="small" shape="round" color={state.color} data-testid="autopilot-state" data-state={state.state}>{state.label}</Badge>
+        </div>
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-1 text-sm sm:grid-cols-4" data-testid="autopilot-run-figures">
+          <div class="flex flex-col">
+            <dt class="text-muted text-xs">Account</dt>
+            <dd data-testid="autopilot-account">{accountName(run.account)}</dd>
+          </div>
+          <div class="flex flex-col">
+            <dt class="text-muted text-xs">Started</dt>
+            <dd data-testid="autopilot-started">{clockTime(run.started_at)}</dd>
+          </div>
           {#if run.target}
-            Aimed at <span data-testid="autopilot-target">{itemTitle(run.target)}</span>: running on {accountName(run.account)} since
-            {clockTime(run.started_at)}, until it's done.
+            <div class="flex flex-col" title="It goes until this item is done">
+              <dt class="text-muted text-xs">Target</dt>
+              <dd>
+                <a class="underline" href="/work/{graphId}?item={encodeURIComponent(run.target)}" data-testid="autopilot-target">{itemTitle(run.target)}</a>
+              </dd>
+            </div>
           {:else}
-            Running on {accountName(run.account)} since {clockTime(run.started_at)}, until {clockTime(run.ends_at)}.
+            <div class="flex flex-col">
+              <dt class="text-muted text-xs">Ends</dt>
+              <dd data-testid="autopilot-ends">{clockTime(run.ends_at)}</dd>
+            </div>
+            <div class="flex flex-col">
+              <dt class="text-muted text-xs">Time left</dt>
+              <dd data-testid="autopilot-time-left">{hoursMinutes((Date.parse(run.ends_at) - now) / 1000)}</dd>
+            </div>
           {/if}
-          {#if draining(run)}
-            It starts nothing more, and its sessions are wrapping up.
+          {#if run.groomer && run.grooming}
+            <div class="flex flex-col" title="Grooming what the target needs that isn't marked: approve its proposals to mark them, and the run starts them">
+              <dt class="text-muted text-xs">Groomer</dt>
+              <dd><a class="underline" href="/sessions/{run.groomer}" data-testid="autopilot-groomer">grooming</a></dd>
+            </div>
           {/if}
-        </Text>
-        {#if run.groomer && run.grooming}
-          <Text size="small" data-testid="autopilot-groomer">
-            <a class="underline" href="/sessions/{run.groomer}">A session is grooming</a> what it needs that isn't marked: approve its proposals to mark them, and the run starts them.
-          </Text>
+        </dl>
+        {#if window}
+          {@const used = Math.min(1, window.utilization ?? 0)}
+          <div class="flex flex-col gap-1 text-sm" data-testid="autopilot-window" title={window.resets_at ? `Resets ${absoluteTime(window.resets_at)}` : undefined}>
+            <div class="flex flex-wrap items-baseline justify-between gap-x-4">
+              <span class="text-muted text-xs">Five-hour window</span>
+              <span class="flex gap-3 text-xs">
+                <span><span class="text-muted">Used</span> <span data-testid="autopilot-window-used">{Math.round(used * 100)}%</span></span>
+                <span><span class="text-muted">Left</span> <span data-testid="autopilot-window-left">{Math.round((1 - used) * 100)}%</span></span>
+                {#if window.resets_at}
+                  <span><span class="text-muted">Resets</span> <span data-testid="autopilot-window-resets">{clockTime(window.resets_at)}</span></span>
+                {/if}
+              </span>
+            </div>
+            <div class="bg-light-200 h-1.5 overflow-hidden rounded-full">
+              <div class="bg-primary h-full rounded-full" style:width="{used * 100}%"></div>
+            </div>
+          </div>
         {/if}
         {#if run.pace}
-          <Text size="small" color="muted" data-testid="autopilot-pace">{paceLine(run.pace)}</Text>
+          <AutopilotPace pace={run.pace} taken={run.sessions.filter(holdsSlot).length} slots={autopilot.settings.slots} />
         {/if}
-        {#if run.waiting_on}
-          {@render waiting(run)}
-        {/if}
+        {@render waiting(run)}
         {@render sessions(run)}
         <div class="flex flex-wrap gap-2">
           <Button size="small" shape="round" color="secondary" disabled={busy} onclick={() => stop(run, 'finish')}>
