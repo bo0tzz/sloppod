@@ -21,3 +21,9 @@ export function offeredRepositories(repositories: string[], writable?: string[])
 export function boardHref(repo: string): string {
   return `/repos/${repo.split('/').map(encodeURIComponent).join('/')}`;
 }
+
+/** A branch of `owner/name` on GitHub; a branch name's slashes are path separators there. */
+export function branchHref(repo: string, branch: string): string {
+  const path = (value: string) => value.split('/').map(encodeURIComponent).join('/');
+  return `https://github.com/${path(repo)}/tree/${path(branch)}`;
+}

@@ -17,6 +17,15 @@ async function createSession(page: Page, prompt: string) {
   return page.url().split('/').pop()!;
 }
 
+/** The session's sidebar, opened if it's folded away (a screen too narrow for it beside the chat). */
+async function sessionDetails(page: Page) {
+  const toggle = page.getByRole('button', { name: /^(Show|Hide) details$/ });
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  const panel = page.getByTestId('side-panel');
+  await expect(panel).toBeVisible();
+  return panel;
+}
+
 const permissionCard = (page: Page) => page.getByTestId('permission-request');
 const phase = (page: Page) => page.getByTestId('session-screen').getByTestId('phase');
 const agentMessages = (page: Page) => page.getByTestId('message-agent');
@@ -594,28 +603,24 @@ test('a message taken back is not sent again when the connection drops before th
 
 test("a session from before repositories were tracked can be opened to the user's other sessions", async ({ page }) => {
   const id = await createSession(page, 'Fix the build in bo0tzz/sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
+  const verify = (await sessionDetails(page)).getByRole('button', { name: 'Let other sessions read this one' });
   // A new session has nothing to verify.
-  await expect(page.getByRole('menuitem', { name: 'Let other sessions read this one' })).toHaveCount(0);
-  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('sidebar-actions')).toBeVisible();
+  await expect(verify).toHaveCount(0);
 
   await page.request.post(`/_mock/unverify-history?session=${id}`);
   await page.reload();
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Let other sessions read this one' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Let other sessions read this one' }).click();
   // It says what's being agreed to, and declining changes nothing.
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText('search and read its history, including anything pasted or read in it');
   await dialog.getByRole('button', { name: 'Cancel' }).click();
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Let other sessions read this one' })).toBeVisible();
-  await page.getByRole('menuitem', { name: 'Let other sessions read this one' }).click();
+  await verify.click();
   await page.getByRole('dialog').getByRole('button', { name: 'Let them read it' }).click();
 
-  // Once done, the item is gone.
+  // Once done, the action is gone.
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Let other sessions read this one' })).toHaveCount(0);
+  await expect(verify).toHaveCount(0);
 });
 
 test('a queued message with more than text can be removed but not edited', async ({ page }) => {
@@ -1093,8 +1098,93 @@ test('on a narrow screen the sidebar is folded away, and opens over the chat', a
   await page.getByRole('button', { name: 'Show details' }).click();
   await expect(panel).toBeVisible();
   await expect(panel.getByTestId('work-done-empty')).toBeVisible();
+  for (const section of ['session-activity', 'session-info', 'sidebar-actions']) await expect(panel.getByTestId(section)).toBeVisible();
   await panel.getByRole('button', { name: 'Close the sidebar' }).click();
   await expect(panel).toBeHidden();
+});
+
+test("the sidebar says what's happening: the plan, the running turn and what's queued", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  const activity = page.getByTestId('side-panel').getByTestId('session-activity');
+  // The agent's latest plan as it stands, and what the turn is doing now.
+  const plan = activity.getByTestId('plan');
+  await expect(plan.locator('li')).toHaveCount(4);
+  await expect(plan.locator('li[data-status="in_progress"]')).toHaveCount(1);
+  await expect(activity.getByTestId('activity-turn')).toBeVisible();
+  await expect(activity.getByTestId('activity-doing')).not.toHaveText('');
+
+  // What the agent says it's working on.
+  await page.request.post(`/_mock/status?session=${id}&text=${encodeURIComponent('Adding backoff; tests next')}`);
+  await expect(activity.getByTestId('activity-status')).toContainText('Adding backoff; tests next');
+
+  // A message sent meanwhile waits behind the turn, and is listed until it's taken back.
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Use 250 ms as the base delay');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(activity.getByTestId('activity-queued')).toHaveText('Use 250 ms as the base delay');
+  await page.getByTestId('queued-message').getByRole('button', { name: 'Remove' }).click();
+  await expect(activity.getByTestId('activity-queue')).toBeHidden();
+
+  await finishTurn(page);
+  await expect(activity.getByTestId('activity-idle')).toBeVisible();
+  await expect(activity.getByTestId('activity-turn')).toBeHidden();
+  await expect(plan.locator('li[data-status="completed"]')).toHaveCount(4);
+});
+
+test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  await finishTurn(page);
+  const info = page.getByTestId('side-panel').getByTestId('session-info');
+  await expect(info.getByTestId('info-repo')).toContainText('bo0tzz/sloppod');
+  const branch = info.getByTestId('info-branch');
+  await expect(branch).toHaveText(/^sloppod\//);
+  await expect(branch).toHaveAttribute('href', /^https:\/\/github\.com\/bo0tzz\/sloppod\/tree\/sloppod\/[0-9a-f-]+$/);
+  await expect(info.getByTestId('info-grants')).toContainText('the model API');
+  await expect(info.getByTestId('info-model')).toContainText("The agent's default");
+  // The model grant's first account, which it runs on.
+  await expect(info.getByTestId('info-account')).toHaveText('Personal');
+  await expect(info.getByTestId('info-agent')).toHaveText('claude-code');
+  await expect(info.getByTestId('info-review')).toContainText('Off');
+  await expect(info.getByTestId('info-pod')).toContainText('Idle');
+  await expect(info.getByTestId('info-created')).toHaveText('just now');
+  await expect(info.getByTestId('info-active')).toHaveText('just now');
+
+  // Its grants are managed from here.
+  await info.getByRole('button', { name: 'Manage grants' }).click();
+  await expect(page.getByTestId('grants')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('grants')).toBeHidden();
+  // Review is changed here too.
+  await info.getByRole('button', { name: 'Require review by Codex' }).click();
+  await expect(info.getByTestId('info-review')).toContainText('Codex reviews its pull requests first');
+});
+
+test("the sidebar's actions park and wake the session, and add a repository", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await finishTurn(page);
+  const actions = page.getByTestId('side-panel').getByTestId('sidebar-actions');
+  await expect(actions.getByRole('button', { name: 'Wake' })).toHaveCount(0);
+  await actions.getByRole('button', { name: 'Park' }).click();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
+  await expect(page.getByTestId('side-panel').getByTestId('info-pod')).toContainText('Parked');
+  await expect(actions.getByRole('button', { name: 'Park' })).toHaveCount(0);
+  await actions.getByRole('button', { name: 'Wake' }).click();
+  await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
+  await expect(actions.getByRole('button', { name: 'Wake' })).toHaveCount(0);
+
+  await actions.getByRole('button', { name: 'Add repository…' }).click();
+  await expect(page.getByTestId('add-repo')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('add-repo')).toBeHidden();
+  // The session's own settings moved here from its menu; the lifecycle actions are in both.
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Park' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Add repository…' })).toHaveCount(0);
+  await expect(page.getByRole('menuitem', { name: 'Grants' })).toHaveCount(0);
 });
 
 test('lists the pull requests and issues a session acted on, with where a pull request stands', async ({ page }) => {
@@ -1528,12 +1618,9 @@ test('requires review by default, or per session', async ({ page }) => {
   const review = async () => (await (await page.request.get(`/api/v1/sessions/${id}`)).json()).review;
   expect(await review()).toBe('required');
 
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Stop requiring review' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Stop requiring review' }).click();
   await expect.poll(review).toBe('off');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Require review by Codex' })).toBeVisible();
-  await page.keyboard.press('Escape');
+  await expect((await sessionDetails(page)).getByRole('button', { name: 'Require review by Codex' })).toBeVisible();
 
   await choose('Only when the agent asks');
 });
@@ -2611,8 +2698,7 @@ test('approves a request to act as the user, with the token they pick', async ({
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('system-notice')).toContainText('On bo0tzz/dotfiles you now act as bo0tzz.');
 
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     await expect(page.getByTestId('grants').getByTestId('grant-repo')).toContainText('as bo0tzz');
   } finally {
     for (const { id } of [work, personal]) await page.request.delete(`/api/v1/credentials/${id}`);
@@ -2671,8 +2757,7 @@ test('the new-session page suggests a starting set, and sends the one the user e
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
   await expect(page.getByTestId('session-title')).toHaveText('Mend the build');
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/memini');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
   await expect(grants.getByTestId('grant-docs')).toBeVisible();
   await expect(grants.getByTestId('grant-packages')).toHaveCount(0);
@@ -2704,8 +2789,7 @@ test("a session starts acting as one of the user's GitHub tokens on its reposito
     await box.press('Enter');
     await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
     await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/dotfiles');
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     await expect(page.getByTestId('grants').getByTestId('grant-repo')).toContainText('as bo0tzz');
     // GitHub comes with a repository, whether or not it was ticked.
     await expect(page.getByTestId('grants').getByTestId('grant-github')).toBeVisible();
@@ -2739,8 +2823,7 @@ test("the card starts a session with one of the user's own capabilities, and wit
     await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
     await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
     await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     const grants = page.getByTestId('grants');
     await expect(grants.getByTestId('grant-victorialogs')).toContainText("Search the cluster's logs");
     await expect(grants.getByTestId('grant-repo')).toHaveCount(2);
@@ -2759,8 +2842,7 @@ test('with one work graph, a new session plans in it unless it is left out', asy
     await page.getByRole('textbox', { name: 'Prompt' }).fill(`Pick up the next item (${keep})`);
     await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
     await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     const work = page.getByTestId('grants').getByTestId('grant-work');
     if (keep) await expect(work).toContainText('propose plan changes');
     else await expect(work).toHaveCount(0);
@@ -2908,8 +2990,7 @@ test('a slow suggestion still gives the repository when only the work graph was 
   await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/, { timeout: 8000 });
   // The suggestion fills in the repository; the graph left out stays out.
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   await expect(page.getByTestId('grants').getByTestId('grant-work')).toHaveCount(0);
 });
 
@@ -2950,8 +3031,7 @@ test('adds a repository from the session menu', async ({ page }) => {
 
   const picker = page.getByTestId('add-repo');
   const openPicker = async () => {
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
     await picker.getByRole('combobox').click();
   };
   await openPicker();
@@ -2967,8 +3047,7 @@ test('adds a repository from the session menu', async ({ page }) => {
 
 test('the repository picker is filtered by typing, and Enter picks what is left', async ({ page }) => {
   await createSession(page, 'Just chat for now');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
   const filter = page.getByTestId('add-repo').getByRole('combobox', { name: 'Repository' });
 
   await filter.click();
@@ -2990,8 +3069,7 @@ test('Enter in the owner/name field adds the repository', async ({ page }) => {
   });
   try {
     await createSession(page, 'Just chat for now');
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
     const picker = page.getByTestId('add-repo');
     await picker.getByRole('combobox', { name: 'Act as' }).click();
     await page.getByRole('option', { name: 'bo0tzz (wide)' }).click();
@@ -3011,8 +3089,7 @@ test("adds a repository as one of the user's GitHub tokens", async ({ page }) =>
 
   const picker = page.getByTestId('add-repo');
   const openPicker = async () => {
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
   };
   await openPicker();
   await expect(picker.getByText('What the session pushes there is attributed to that person.')).toHaveCount(0);
@@ -3027,8 +3104,7 @@ test("adds a repository as one of the user's GitHub tokens", async ({ page }) =>
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/dotfiles');
 
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   await expect(page.getByRole('dialog').getByText('as bo0tzz')).toBeVisible();
   await page.keyboard.press('Escape');
 
@@ -3057,8 +3133,7 @@ test("a token's writable repositories come first, and the rest are marked", asyn
   });
   try {
     await createSession(page, 'Just chat for now');
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
     const picker = page.getByTestId('add-repo');
     await picker.getByRole('combobox', { name: 'Act as' }).click();
     await page.getByRole('option', { name: 'bo0tzz (mine)' }).click();
@@ -3079,8 +3154,7 @@ test('a token added before its writable repositories were kept offers them unmar
   });
   try {
     await createSession(page, 'Just chat for now');
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
     const picker = page.getByTestId('add-repo');
     await picker.getByRole('combobox', { name: 'Act as' }).click();
     await page.getByRole('option', { name: 'bo0tzz (older)' }).click();
@@ -3097,8 +3171,7 @@ test('a token that reaches more repositories than it lists can add one that is n
     data: { kind: 'github-user', name: 'wide', secret: 'github_pat_many', config: {} },
   });
   await createSession(page, 'Just chat for now');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
 
   const picker = page.getByTestId('add-repo');
   await picker.getByRole('combobox', { name: 'Act as' }).click();
@@ -3108,8 +3181,7 @@ test('a token that reaches more repositories than it lists can add one that is n
   await expect(page.getByTestId('session-subtitle')).toHaveText('someone/else');
 
   // The listed repositories are still offered, and a name that isn't one is refused.
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
   await picker.getByRole('combobox', { name: 'Act as' }).click();
   await page.getByRole('option', { name: 'bo0tzz (wide)' }).click();
   await picker.getByRole('combobox', { name: 'Repository' }).click();
@@ -3886,11 +3958,8 @@ test('manages credentials and nudges when they are missing', async ({ page }) =>
 
 test('a session whose pull requests are approved automatically', async ({ page }) => {
   const id = await createSession(page, 'Propose a PR for sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Approve its pull requests automatically' }).click();
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Stop approving its pull requests' })).toBeVisible();
-  await page.keyboard.press('Escape');
+  await (await sessionDetails(page)).getByRole('button', { name: 'Approve its pull requests automatically' }).click();
+  await expect(page.getByTestId('info-auto-approval')).toHaveText('Its pull requests are approved automatically');
   await finishTurn(page);
   await expect(page.getByTestId('system-notice')).toContainText(/github\.com\/bo0tzz\/sloppod\/pull\/\d+/);
   const proposals: Proposal[] = await (await page.request.get(`/api/v1/proposals?session=${id}`)).json();
@@ -3912,18 +3981,16 @@ test('a session whose pull requests are approved automatically', async ({ page }
 
 test('a stale Stop never turns automatic approval on', async ({ page }) => {
   const id = await createSession(page, 'Propose a PR for sloppod, stale menu');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Approve its pull requests automatically' }).click();
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Stop approving its pull requests' })).toBeVisible();
-  // Another tab revokes it while this menu still says Stop.
+  await (await sessionDetails(page)).getByRole('button', { name: 'Approve its pull requests automatically' }).click();
+  const stop = page.getByTestId('side-panel').getByRole('button', { name: 'Stop approving its pull requests' });
+  await expect(stop).toBeVisible();
+  // Another tab revokes it while this one still says Stop.
   const approvals: { id: string; session_id?: string }[] = await (await page.request.get('/api/v1/standing-approvals')).json();
   for (const approval of approvals.filter((a) => a.session_id === id)) {
     await page.request.delete(`/api/v1/standing-approvals/${approval.id}`);
   }
-  await page.getByRole('menuitem', { name: 'Stop approving its pull requests' }).click();
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Approve its pull requests automatically' })).toBeVisible();
+  await stop.click();
+  await expect(page.getByTestId('info-auto-approval')).toHaveText('You approve its pull requests');
   const after: { session_id?: string }[] = await (await page.request.get('/api/v1/standing-approvals')).json();
   expect(after.filter((a) => a.session_id === id)).toHaveLength(0);
 });
@@ -3937,16 +4004,14 @@ test('stopping automatic approval revokes every approval of the session', async 
     expect(created.ok()).toBe(true);
   }
   await page.reload();
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Stop approving its pull requests' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Stop approving its pull requests' }).click();
   await expect
     .poll(async () => {
       const approvals: { session_id?: string }[] = await (await page.request.get('/api/v1/standing-approvals')).json();
       return approvals.filter((a) => a.session_id === id).length;
     })
     .toBe(0);
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Approve its pull requests automatically' })).toBeVisible();
+  await expect(page.getByTestId('info-auto-approval')).toHaveText('You approve its pull requests');
 });
 
 test('a stale copy of a proposal does not undo its approval', async ({ page }) => {
@@ -4736,8 +4801,7 @@ test('a message that fails to arrive is kept apart from the draft', async ({ pag
 
 test('lists the session grants from the session menu', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
   await expect(grants.getByText("Claude's API, with the first of the owner's Claude accounts this grant names.")).toBeVisible();
   // The description is Markdown: the branch is code, not backticks (#292).
@@ -4752,8 +4816,7 @@ async function addCredential(page: Page, kind: string, name: string) {
 }
 
 async function openGrants(page: Page) {
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   return page.getByTestId('grants');
 }
 
@@ -4845,8 +4908,7 @@ test('grants, narrows, times and revokes the grants of a running session', async
   // The agent's first turn ends before anything is granted: a notice reaches a turn that's still running only when it
   // takes it, which a turn waiting on a permission request doesn't, so whether the last one showed depended on timing.
   await finishTurn(page);
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
 
   const add = grants.getByTestId('add-grant');
@@ -4909,8 +4971,7 @@ test("grants reading the user's other sessions' histories, revokes it, and grant
 
 test('grants a session one of the work graphs at a level', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
   // With the one graph there is, it started with it; revoked, it can be granted again at a level.
   await grants.getByTestId('grant-work').getByRole('button', { name: 'Revoke' }).click();
@@ -4939,8 +5000,7 @@ test('grants a session one of the work graphs at a level', async ({ page }) => {
 
 test('a grant gets a new expiry, and a refused change can be tried again', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const model = page.getByTestId('grants').getByTestId('grant-model');
 
   const runsOut = async (choice: string) => {
@@ -4998,8 +5058,7 @@ test("adds a capability of one's own, grants it to a session, and deletes it", a
 
   // It's offered when granting, after the built-ins, and its description shows like any grant's.
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
-  await page.getByRole('button', { name: 'Session actions' }).click();
-  await page.getByRole('menuitem', { name: 'Grants' }).click();
+  await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
   await grants.getByTestId('add-grant').getByRole('combobox', { name: 'Grant' }).click();
   await page.getByRole('option', { name: 'victorialogs' }).click();
@@ -5188,8 +5247,7 @@ async function deleteCapabilities(page: Page) {
 test("an offered server that needs no credential is granted straight away, and added as the user's then", async ({ page }) => {
   try {
     await createSession(page, 'Look at the traces');
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     const grants = page.getByTestId('grants');
     await grants.getByTestId('add-grant').getByRole('combobox', { name: 'Grant' }).click();
     // One that takes a header from a Secret, or isn't available, has to be added in Settings first.
@@ -5223,8 +5281,7 @@ test("the card starts a session with an offered server, added as the user's", as
     await page.getByRole('textbox', { name: 'Prompt' }).fill('Look at the traces');
     await page.getByRole('textbox', { name: 'Prompt' }).press('Enter');
     await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     await expect(page.getByTestId('grants').getByTestId('grant-victoriatraces')).toContainText('MCPServer observability/victoriatraces');
     const listed: { name: string; source?: { reference: string } }[] = await (await page.request.get('/api/v1/capabilities')).json();
     expect(listed.map((d) => [d.name, d.source?.reference])).toEqual([['victoriatraces', 'toolhive/MCPServer/observability/victoriatraces']]);
@@ -6186,8 +6243,7 @@ test.describe('on a phone', () => {
     await expect(model).toContainText('Default · Sonnet');
     expect(await model.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 
-    await page.getByRole('button', { name: 'Session actions' }).click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
     const revoke = page.getByTestId('grants').getByRole('button', { name: 'Revoke' }).first();
     const menu = page.getByTestId('grants').getByRole('button', { name: 'Change model' });
     const [revokeBox, selectBox] = [await revoke.boundingBox(), await menu.boundingBox()];
@@ -6198,35 +6254,40 @@ test.describe('on a phone', () => {
 test('dialogs take focus when they open and give it back when they close', async ({ page }) => {
   await createSession(page, 'Add backoff to the reconnect logic in sloppod');
   await finishTurn(page);
-  const menu = page.getByRole('button', { name: 'Session actions' });
+  const details = await sessionDetails(page);
   const focusInDialog = () => page.evaluate(() => Boolean(document.activeElement?.closest('[role="dialog"]')));
 
-  // From the session menu, every time: the first Esc closes the dialog, and focus goes back to ⋮.
+  // From the sidebar, every time: the first Esc closes the dialog, and focus goes back to the button that opened it.
+  const manage = details.getByRole('button', { name: 'Manage grants' });
   for (let round = 0; round < 3; round++) {
-    await menu.click();
-    await page.getByRole('menuitem', { name: 'Grants' }).click();
+    await manage.click();
     await expect(page.getByTestId('grants')).toBeVisible();
     await expect.poll(focusInDialog).toBe(true);
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('grants')).toBeHidden();
-    await expect(menu).toBeFocused();
+    await expect(manage).toBeFocused();
   }
 
-  await menu.click();
-  await page.getByRole('menuitem', { name: 'Add repository…' }).click();
+  const addRepo = details.getByRole('button', { name: 'Add repository…' });
+  await addRepo.click();
   await expect(page.getByTestId('add-repo')).toBeVisible();
   await expect.poll(focusInDialog).toBe(true);
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toBeHidden();
-  await expect(menu).toBeFocused();
+  await expect(addRepo).toBeFocused();
 
-  // Opened with the keyboard, the menu focuses its first item, so Enter picks it.
+  // From the session menu, opened with the keyboard: it focuses its first item, and focus goes back to ⋮.
+  const menu = page.getByRole('button', { name: 'Session actions' });
+  await menu.focus();
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('menuitem', { name: 'Grants' })).toBeFocused();
+  await expect(page.getByRole('menuitem', { name: 'Settings' })).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.getByRole('menuitem', { name: 'Rename…' })).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(page.getByTestId('grants')).toBeVisible();
+  await expect(page.getByRole('dialog')).toBeVisible();
   await expect.poll(focusInDialog).toBe(true);
   await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toBeHidden();
   await expect(menu).toBeFocused();
 
   // Not just from the menu: the proposals list gives focus back to its button.
