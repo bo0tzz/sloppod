@@ -7913,7 +7913,7 @@ test('an aimed run can start with a session that grooms what it needs that is no
   await expect(groom).toBeChecked();
   await offer.getByRole('button', { name: "Run autopilot until it's done" }).click();
   const run = page.getByTestId('autopilot').getByTestId('autopilot-run');
-  await expect(run.getByTestId('autopilot-groomer')).toContainText('A session is grooming');
+  await expect(run.getByTestId('autopilot-groomer')).toHaveText('grooming');
   await expect(run.getByTestId('autopilot-groomer').getByRole('link')).toHaveAttribute('href', /^\/sessions\/[0-9a-f-]+$/);
 
   // Once the groomer has left off, the run no longer says it's grooming.

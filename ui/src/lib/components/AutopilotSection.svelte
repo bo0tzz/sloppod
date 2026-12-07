@@ -340,7 +340,7 @@
           {#if run.groomer && run.grooming}
             <div class="flex flex-col" title="Grooming what the target needs that isn't marked: approve its proposals to mark them, and the run starts them">
               <dt class="text-muted text-xs">Groomer</dt>
-              <dd><a class="underline" href="/sessions/{run.groomer}" data-testid="autopilot-groomer">grooming</a></dd>
+              <dd data-testid="autopilot-groomer"><a class="underline" href="/sessions/{run.groomer}">grooming</a></dd>
             </div>
           {/if}
         </dl>
