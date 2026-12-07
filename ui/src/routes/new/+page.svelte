@@ -1,4 +1,4 @@
-    if (chosenTags.some((tag) => sameTag(tag, name)) || chosenTags.length >= MAX_STARTING_TAGS) return;<script lang="ts">
+<script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { Button, IconButton, Text } from '@immich/ui';
