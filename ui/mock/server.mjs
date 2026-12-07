@@ -2375,7 +2375,7 @@ async function handleApi(req, res, url) {
       await sleep(suggestDelay);
       const named = deriveRepo(prompt);
       // Picking a work item suggests no tags, as the runtime does.
-      const tags = body.work_item ? [] : namedTags(prompt);
+      const tags = body.work_item ? [] : namedTags(prompt, named ?? fromItem);
       if (named) return json(res, 200, suggestion(named, 'message', tags));
       return json(res, 200, suggestion(fromItem, fromItem ? 'work_item' : null, tags));
     }

@@ -63,7 +63,7 @@ fn check_name(name: &str) -> TagResult<&str> {
 }
 
 /// The most tags a new session is started with, besides those its rules apply.
-const MAX_STARTING: usize = 20;
+pub const MAX_STARTING: usize = 20;
 
 /// Checks the tags a new session is to start with, by name, before it's made, so tagging it can't fail on them.
 pub fn check_starting(names: &[String]) -> TagResult<()> {

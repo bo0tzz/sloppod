@@ -84,3 +84,6 @@ export function ruleTags(tags: Tag[], repos: string[]): string[] {
   }
   return names;
 }
+
+/** The most tags a new session starts with, besides those its repositories' rules give it, as the runtime allows. */
+export const MAX_STARTING_TAGS = 20;

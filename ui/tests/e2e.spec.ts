@@ -2627,6 +2627,12 @@ async function deleteGitHubTokens(page: Page) {
   }
 }
 
+// Deletes the tags a test made, named with its `suffix`, so other tests' tag filters don't fill up with them.
+async function deleteTags(page: Page, suffix: number) {
+  const tags: { id: string; name: string }[] = await (await page.request.get('/api/v1/tags')).json();
+  for (const tag of tags.filter((tag) => tag.name.endsWith(`-${suffix}`))) await page.request.delete(`/api/v1/tags/${tag.id}`);
+}
+
 async function openNewSession(page: Page) {
   await page.goto('/');
   await page.getByRole('link', { name: 'New session' }).click();
@@ -2706,6 +2712,36 @@ test('the new-session card suggests the tags the message names, beside the rules
   const id = page.url().split('/').pop();
   const session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name).sort()).toEqual(['bo0tzz/sloppod', `fresh-${suffix}`, `ops-${suffix}`].sort());
+  await deleteTags(page, suffix);
+});
+
+test('a new session starts with at most 20 tags besides the rules’, suggested or added (ADR 31)', async ({ page }) => {
+  const suffix = Date.now();
+  const names = Array.from({ length: 21 }, (_, i) => `many${i}-${suffix}`);
+  for (const name of names) await page.request.post('/api/v1/tags', { data: { name } });
+  await openNewSession(page);
+  const card = page.getByTestId('starting-card');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill(`Sort ${names.join(' ')} in bo0tzz/sloppod`);
+  await expect(card.getByTestId('starting-tag')).toHaveCount(20);
+  await expect(card.getByTestId('starting-tags-full')).toBeVisible();
+  await expect(card.getByRole('combobox', { name: 'Add a tag' })).toHaveCount(0);
+
+  // A place freed takes one more, and then it's full again.
+  await card.getByRole('button', { name: `Remove the tag ${names[0]}` }).click();
+  const field = card.getByRole('combobox', { name: 'Add a tag' });
+  await field.fill(names[20]);
+  await field.press('Enter');
+  await expect(card.getByTestId('starting-tag')).toHaveCount(20);
+  await expect(card.getByTestId('starting-tags-full')).toBeVisible();
+
+  // The rules' tag is sent by the rules, not counted among them.
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const id = page.url().split('/').pop();
+  const session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags).toHaveLength(21);
+  await deleteTags(page, suffix);
 });
 
 test("a session starts acting as one of the user's GitHub tokens on its repository", async ({ page }) => {

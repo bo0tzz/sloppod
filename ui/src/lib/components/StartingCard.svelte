@@ -14,6 +14,7 @@
   import { mdiClose, mdiPlus } from '@mdi/js';
   import RepoPicker, { type RepoOption } from './RepoPicker.svelte';
   import { offeredRepositories } from '#lib/repos.ts';
+  import { MAX_STARTING_TAGS } from '#lib/tags.svelte.ts';
   import { capabilityDescriptions } from '#lib/presentation.ts';
 
   let {
@@ -202,24 +203,28 @@
           </button>
         </li>
       {/each}
-      <li>
-        <form class="flex" onsubmit={addTag}>
-          <input
-            bind:value={tagName}
-            list="starting-tag-names"
-            maxlength={140}
-            autocomplete="off"
-            placeholder="Add a tag…"
-            aria-label="Add a tag"
-            class="border-light-300 bg-light w-32 rounded-full border px-3 py-0.5 text-xs"
-          />
-          <datalist id="starting-tag-names">
-            {#each tagOptions as option (option)}
-              <option value={option}></option>
-            {/each}
-          </datalist>
-        </form>
-      </li>
+      {#if chosenTags.length >= MAX_STARTING_TAGS}
+        <li class="text-muted text-xs" data-testid="starting-tags-full">At most {MAX_STARTING_TAGS} tags</li>
+      {:else}
+        <li>
+          <form class="flex" onsubmit={addTag}>
+            <input
+              bind:value={tagName}
+              list="starting-tag-names"
+              maxlength={140}
+              autocomplete="off"
+              placeholder="Add a tag…"
+              aria-label="Add a tag"
+              class="border-light-300 bg-light w-32 rounded-full border px-3 py-0.5 text-xs"
+            />
+            <datalist id="starting-tag-names">
+              {#each tagOptions as option (option)}
+                <option value={option}></option>
+              {/each}
+            </datalist>
+          </form>
+        </li>
+      {/if}
     </ul>
   </div>
 

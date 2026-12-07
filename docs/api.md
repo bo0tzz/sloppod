@@ -109,7 +109,7 @@ A session starts from its first message: the UI opens an empty chat, and sending
 type NewSession = {
   prompt: string;        // the first message; recorded right away and sent once the agent is up. May be empty with images: the title is then the first image's link, or "Image"
   images?: {mimeType: string; data: string; uri?: string}[]; // images sent with it, as `session/prompt`'s image blocks (below), prepared by the UI the same way, a link sent as its image included: at most 10, PNG, JPEG, GIF or WebP, each up to 5 MB base64-encoded (400 otherwise). They're kept with the first message and follow its text in the first turn
-  tags?: string[];       // tags it carries from the start (ADR 31), by name, beside those its repositories' rules give it; a name you have no tag by makes one. At most 20, each a valid tag name (see Tags), 400 otherwise
+  tags?: string[];       // tags it carries from the start (ADR 31), by name, beside those its repositories' rules give it; a name you have no tag by makes one. At most 20, each a valid tag name (see Tags), 400 otherwise; the UI doesn't send those the rules give it, so they don't count
   repo?: string | null;  // "owner/name"; derived from the prompt when absent; null for none (e.g. a suggested one the user cleared)
   title?: string;        // kept as given; without one, the agent names the session (`name_session`, below)
   agent?: string;        // the agent to run: "claude-code" (the default) or "codex"
@@ -133,7 +133,7 @@ type StartingSet = {
   repo_from: "message" | "work_item" | null; // which of them named it
   capabilities: string[]; // all those on by default (not "codex")
   offered: string[];     // the built-ins the user can choose from
-  tags: string[];        // those of the user's tags the message names as words of their own, whatever the case, as they spell them; none with `work_item`, whose message is the item's. The UI shows them beside the tags its repositories' rules apply (see Tags), which come anyway
+  tags: string[];        // those of the user's tags the message names as words of their own, whatever the case, as they spell them, less those the rules give for `repo` (which come anyway), at most 20 (as many as a session starts with); none with `work_item`, whose message is the item's. The UI shows them beside the tags its repositories' rules apply (see Tags), which come anyway
 };
 
 type Session = {

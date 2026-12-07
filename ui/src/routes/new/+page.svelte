@@ -17,7 +17,7 @@
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
-  import { ruleTags } from '#lib/tags.svelte.ts';
+  import { MAX_STARTING_TAGS, ruleTags } from '#lib/tags.svelte.ts';
   import { linkedRepositories } from '#lib/work.ts';
 
   /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
@@ -80,7 +80,9 @@
   const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   function addTag(name: string) {
     touched.tags = true;
-    if (!chosenTags.some((tag) => sameTag(tag, name))) chosenTags = [...chosenTags, knownTags.find((tag) => sameTag(tag.name, name))?.name ?? name];
+    const counted = chosenTags.filter((tag) => !byRules.some((rule) => sameTag(rule, tag)));
+    if (chosenTags.some((tag) => sameTag(tag, name)) || counted.length >= MAX_STARTING_TAGS) return;
+    chosenTags = [...chosenTags, knownTags.find((tag) => sameTag(tag.name, name))?.name ?? name];
   }
   function removeTag(name: string) {
     touched.tags = true;
@@ -307,7 +309,9 @@
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
       const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
-      const tags = touched.tags || !set ? chosenTags : set.tags;
+      // Those the rules give it anyway aren't sent, so they don't count towards the most it can start with.
+      const rulesGive = ruleTags(knownTags, repoRows.map((row) => row.repo).filter(Boolean));
+      const tags = (touched.tags || !set ? chosenTags : set.tags).filter((tag) => !rulesGive.some((rule) => sameTag(rule, tag)));
       const session = await api.createSession({
         // A link sent as its image is sent as only that; the suggestion above was still for it.
         prompt: embedded.length ? '' : prompt,

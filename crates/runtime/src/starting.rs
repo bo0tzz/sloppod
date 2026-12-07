@@ -73,7 +73,7 @@ pub fn grants(
     Ok(grants)
 }
 
-/// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered, tags}`. It starts from
+/// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered,     let tags = crate::tags::list(&state.db, owner).await?;s}`. It starts from
 /// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
 /// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches; `repo_from` says which. No model judges it, so it never leaves out what the user wants on almost every session: a
 /// missing grant stalls a session partway, while an extra one costs little in a pod whose outward actions are
@@ -86,11 +86,7 @@ pub async fn suggest(
     item: Option<&str>,
 ) -> anyhow::Result<Value> {
     let repos = api::accessible_repos(state, owner).await;
-    let tags: Vec<String> = crate::tags::list(&state.db, owner)
-        .await?
-        .into_iter()
-        .map(|tag| tag.name)
-        .collect();
+    let tags = crate::tags::list(&state.db, owner).await?;
     Ok(matched(
         prompt,
         item,
@@ -105,7 +101,7 @@ fn matched(
     item: Option<&str>,
     repos: &[String],
     offered: &[&'static str],
-    tags: &[String],
+    tags: &[crate::tags::Tag],
 ) -> Value {
     let (repo, from) = match api::derive_repo(prompt, repos) {
         Some(repo) => (Some(repo), Some("message")),
@@ -119,17 +115,20 @@ fn matched(
         "repo_from": from,
         "capabilities": on_by_default(offered),
         "offered": offered,
-        "tags": if item.is_some() { Vec::new() } else { named_tags(prompt, tags) },
+        "tags": if item.is_some() { Vec::new() } else { named_tags(prompt, tags, repo.as_deref()) },
     })
 }
 
 /// Those of `tags` that `prompt` names as words of their own, whatever the case: `ui` in "fix the UI's colours", not in
-/// "rebuild".
-fn named_tags<'a>(prompt: &str, tags: &'a [String]) -> Vec<&'a str> {
+/// "rebuild". Those the rules give a session for `repo` come anyway, so they're left out; of the rest, at most as many
+/// as a session can start with, so the suggestion is always one it can.
+fn named_tags<'a>(prompt: &str, tags: &'a [crate::tags::Tag], repo: Option<&str>) -> Vec<&'a str> {
     let text = prompt.to_lowercase();
     let in_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let by_rules = repo.map(|repo| rule_tags(tags, repo)).unwrap_or_default();
     tags.iter()
-        .map(String::as_str)
+        .map(|tag| tag.name.as_str())
+        .filter(|tag| !by_rules.contains(tag))
         .filter(|tag| {
             let tag = tag.to_lowercase();
             !tag.is_empty()
@@ -138,7 +137,49 @@ fn named_tags<'a>(prompt: &str, tags: &'a [String]) -> Vec<&'a str> {
                         && !text[at + tag.len()..].chars().next().is_some_and(in_word)
                 })
         })
+        .take(crate::tags::MAX_STARTING)
         .collect()
+}
+
+/// The tags a session granted `repo` gets by the rules, as `tag_session_repo` (migration 0049) gives them: those with a
+/// rule matching it, or failing that the one named after it, if the owner has it.
+fn rule_tags<'a>(tags: &'a [crate::tags::Tag], repo: &str) -> Vec<&'a str> {
+    let matching: Vec<&str> = tags
+        .iter()
+        .filter(|tag| tag.rules.iter().any(|rule| rule_matches(rule, repo)))
+        .map(|tag| tag.name.as_str())
+        .collect();
+    if !matching.is_empty() {
+        return matching;
+    }
+    tags.iter()
+        .filter(|tag| tag.name.eq_ignore_ascii_case(repo))
+        .map(|tag| tag.name.as_str())
+        .collect()
+}
+
+/// Whether a rule, `owner/name` with `*` for any run of characters, matches `repo`, whatever the case.
+fn rule_matches(rule: &str, repo: &str) -> bool {
+    let (rule, repo) = (rule.to_lowercase(), repo.to_lowercase());
+    let parts: Vec<&str> = rule.split('*').collect();
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if parts.len() == 1 {
+        return rule == repo;
+    }
+    if !repo.starts_with(first) || repo.len() < first.len() + last.len() {
+        return false;
+    }
+    let mut rest = &repo[first.len()..repo.len() - last.len()];
+    if !repo.ends_with(last) {
+        return false;
+    }
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
 }
 
 /// What a starting set's repository is matched from for a session started for a work item (ADR 30), when the draft
@@ -488,9 +529,20 @@ mod tests {
 
     #[test]
     fn a_suggestion_tags_with_the_owners_tags_the_message_names() {
-        let tags: Vec<String> = ["ui", "Homelab", "bo0tzz/sloppod", "home-assistant"]
-            .map(String::from)
-            .into();
+        let tag = |name: &str, rules: &[&str]| crate::tags::Tag {
+            id: Uuid::nil(),
+            name: name.into(),
+            rules: rules.iter().map(|r| r.to_string()).collect(),
+            sessions: 0,
+            created_at: chrono::Utc::now(),
+        };
+        let tags = [
+            tag("ui", &[]),
+            tag("Homelab", &[]),
+            tag("bo0tzz/sloppod", &[]),
+            tag("home-assistant", &[]),
+            tag("dots", &["bo0tzz/dot*"]),
+        ];
         let suggest = |prompt: &str, item: Option<&str>| {
             matched(prompt, item, &repos(), OFFERED, &tags)["tags"].clone()
         };
@@ -499,10 +551,11 @@ mod tests {
             suggest("Fix the UI's colours for the homelab", None),
             json!(["ui", "Homelab"])
         );
-        assert_eq!(
-            suggest("a flaky test in bo0tzz/sloppod", None),
-            json!(["bo0tzz/sloppod"])
-        );
+        assert_eq!(suggest("the dots of evil/repo", None), json!(["dots"]));
+        // Not those the rules give for the repository suggested, which come anyway: one whose rule matches it, or
+        // failing that the one named after it.
+        assert_eq!(suggest("the dots of bo0tzz/dotfiles", None), json!([]));
+        assert_eq!(suggest("the dots in bo0tzz/sloppod", None), json!(["dots"]));
         // Not inside another word, nor one only part of a tag's name.
         assert_eq!(suggest("rebuild the guide for home", None), json!([]));
         assert_eq!(
@@ -516,6 +569,33 @@ mod tests {
             suggest("Work on \"The UI's colours\".", Some("item")),
             json!([])
         );
+
+        // No more than a session can start with, however many the message names, the rules' not counted.
+        let mut many: Vec<_> = (0..30).map(|i| tag(&format!("t{i}"), &[])).collect();
+        many[0].rules = vec!["bo0tzz/*".into()];
+        let names: Vec<String> = many.iter().map(|t| t.name.clone()).collect();
+        let prompt = format!("{} in bo0tzz/sloppod", names.join(" "));
+        let suggested = matched(&prompt, None, &repos(), OFFERED, &many);
+        let suggested: Vec<String> = serde_json::from_value(suggested["tags"].clone()).unwrap();
+        assert_eq!(suggested, names[1..=crate::tags::MAX_STARTING]);
+        assert!(crate::tags::check_starting(&suggested).is_ok());
+    }
+
+    #[test]
+    fn a_rule_matches_as_the_database_does() {
+        for (rule, repo, matches) in [
+            ("bo0tzz/sloppod", "BO0TZZ/Sloppod", true),
+            ("bo0tzz/sloppod", "bo0tzz/sloppod2", false),
+            ("immich-app/*", "immich-app/immich", true),
+            ("immich-app/*", "immich/immich", false),
+            ("*/dot*", "bo0tzz/dotfiles", true),
+            ("*/*-ui", "bo0tzz/a-ui", true),
+            ("a*b*c/x", "abc/x", true),
+            ("a*b*c/x", "acb/x", false),
+            ("ab*ba/x", "aba/x", false),
+        ] {
+            assert_eq!(rule_matches(rule, repo), matches, "{rule} {repo}");
+        }
     }
 
     fn token(id: u128, login: &str, repositories: &[&str]) -> CredentialRow {

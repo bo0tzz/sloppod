@@ -144,11 +144,15 @@ export async function handleSessionTags(req, res, parts, session, { json, readBo
   return json(res, 404, { error: 'not found' });
 }
 
-/** The user's tags `prompt` names as words of their own, whatever the case, as the runtime's `named_tags`. */
-export function namedTags(prompt) {
+/** The user's tags `prompt` names as words of their own, whatever the case, at most 20, as the runtime's `named_tags`:
+ * not those the rules give a session for `repo`. */
+export function namedTags(prompt, repo) {
   const text = prompt.toLowerCase();
+  const matching = repo ? tags.filter((tag) => tag.rules.some((rule) => matches(rule, repo))) : [];
+  const byRules = repo ? (matching.length > 0 ? matching : [byName(repo)].filter(Boolean)) : [];
   const inWord = (c) => c !== undefined && /[\p{L}\p{N}_-]/u.test(c);
   return tags
+    .filter((tag) => !byRules.includes(tag))
     .map((tag) => tag.name)
     .filter((name) => {
       const wanted = name.toLowerCase();
@@ -156,7 +160,8 @@ export function namedTags(prompt) {
         if (!inWord(text[at - 1]) && !inWord(text[at + wanted.length])) return true;
       }
       return false;
-    });
+    })
+    .slice(0, 20);
 }
 
 /** Puts the tag called `name` on a session, making it if the user has none by that name. */
