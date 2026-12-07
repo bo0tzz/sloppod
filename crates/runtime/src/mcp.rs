@@ -1507,7 +1507,11 @@ mod tests {
         };
         let tools = listed(&kinds, SessionKind::Work, &context, false, &[], false);
         for tool in [ADD_TAG, REMOVE_TAG] {
-            assert_eq!(tools.iter().filter(|t| t["name"] == tool).count(), 1, "{tool}");
+            assert_eq!(
+                tools.iter().filter(|t| t["name"] == tool).count(),
+                1,
+                "{tool}"
+            );
             assert!(kinds.by_tool(tool).is_some(), "{tool}");
         }
     }
