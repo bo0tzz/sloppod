@@ -164,7 +164,8 @@ fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<Ch
         _ => {}
     }
     if now.state == "OPEN" {
-        if failed(&now.checks) && !failed(&before.checks) {
+        // Failing again on a new commit is news too: the push was meant to fix them, or to re-run them.
+        if settled(Some(&before), now) == Some("failed") {
             let which = if now.failing.is_empty() {
                 String::new()
             } else {
@@ -522,6 +523,16 @@ mod tests {
         assert!(told[0].text.starts_with("o/r#7's checks failed (check)"));
         assert!(told[0].act);
         assert!(changes("o/r", 7, Some(&red), &red).is_empty(), "said once");
+        let pushed = |seen: &Seen, commit: &str| Seen {
+            checked: commit.into(),
+            ..seen.clone()
+        };
+        assert!(
+            changes("o/r", 7, Some(&pushed(&red, "a")), &pushed(&red, "b"))[0]
+                .text
+                .starts_with("o/r#7's checks failed"),
+            "and again when a new commit fails them"
+        );
         assert_eq!(
             changes("o/r", 7, Some(&red), &ok),
             [Change::info("o/r#7's checks pass again.".into())]
