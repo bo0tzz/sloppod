@@ -29,12 +29,16 @@ struct NewTag {
     name: String,
     #[serde(default)]
     rules: Vec<String>,
+    instructions: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct TagEdit {
     name: Option<String>,
     rules: Option<Vec<String>>,
+    /// `null` clears them.
+    #[serde(default, deserialize_with = "crate::api::present")]
+    instructions: Option<Option<String>>,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +69,14 @@ async fn create_tag(
     User(user): User,
     Json(new): Json<NewTag>,
 ) -> ApiResult<impl IntoResponse> {
-    let tag = create(&state.db, &user, &new.name, &new.rules).await?;
+    let tag = create(
+        &state.db,
+        &user,
+        &new.name,
+        &new.rules,
+        new.instructions.as_deref(),
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(tag)))
 }
 
@@ -81,6 +92,7 @@ async fn edit_tag(
         id,
         change.name.as_deref(),
         change.rules.as_deref(),
+        change.instructions.as_ref().map(Option::as_deref),
     )
     .await?;
     if change.name.is_some() {

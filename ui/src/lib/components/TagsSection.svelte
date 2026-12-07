@@ -14,6 +14,7 @@
   let editing = $state<string | null>(null);
   let name = $state('');
   let rules = $state('');
+  let instructions = $state('');
   let saving = $state(false);
   let formError = $state<string | null>(null);
 
@@ -45,6 +46,7 @@
     editing = tag?.id ?? 'new';
     name = tag?.name ?? '';
     rules = tag?.rules.join('\n') ?? '';
+    instructions = tag?.instructions ?? '';
     formError = null;
   }
 
@@ -58,6 +60,7 @@
         .split(/[\n,]/)
         .map((rule) => rule.trim())
         .filter(Boolean),
+      instructions: instructions.trim() || null,
     };
     try {
       if (editing === 'new') await api.createTag(body);
@@ -122,6 +125,12 @@
     >
       <Textarea bind:value={rules} class="min-h-20 font-mono text-sm" placeholder="owner/name" />
     </Field>
+    <Field
+      label="Instructions"
+      description="Added to the instructions of every session with the tag, after yours and before the repository's AGENTS.md. A change reaches a running session at its agent's next start. The agent can't add or remove a tag with instructions without your approval."
+    >
+      <Textarea bind:value={instructions} class="min-h-24 font-mono text-sm" placeholder="Markdown, e.g. - Use @immich/ui's components." />
+    </Field>
     {#if formError}
       <Alert color="danger" size="small">{formError}</Alert>
     {/if}
@@ -137,8 +146,8 @@
     <Heading tag="h2" size="tiny" id="tags-title">Tags</Heading>
     <Text color="muted" size="small">
       Labels to find your sessions by, in the session list. A session is tagged with the repositories it's given, each
-      under its own tag unless one of yours names it; you add and remove the rest from a session's details. Tags change
-      nothing about how a session runs.
+      under its own tag unless one of yours names it; you add and remove the rest from a session's details. A tag changes
+      nothing about how a session runs unless you give it instructions.
     </Text>
   </div>
 
@@ -156,7 +165,7 @@
                 <div class="flex min-w-0 grow flex-col gap-0.5">
                   <span class="truncate text-sm font-medium" data-testid="tag-name">{tag.name}</span>
                   <span class="text-muted text-xs">
-                    {tag.sessions} session{tag.sessions === 1 ? '' : 's'}{#if tag.rules.length > 0}{' · '}<span class="font-mono">{tag.rules.join(', ')}</span>{/if}
+                    {tag.sessions} session{tag.sessions === 1 ? '' : 's'}{#if tag.rules.length > 0}{' · '}<span class="font-mono">{tag.rules.join(', ')}</span>{/if}{#if tag.instructions}{' · '}<span data-testid="tag-instructions">with instructions</span>{/if}
                   </span>
                 </div>
                 <IconButton icon={mdiPencilOutline} aria-label="Edit {tag.name}" variant="ghost" shape="round" size="small" color="secondary" onclick={() => edit(tag)} />
@@ -175,7 +184,7 @@
               {#if merging === tag.id}
                 <div class="flex flex-wrap items-end gap-2" data-testid="tag-merge">
                   <div class="min-w-48 grow">
-                    <Field label="Merge into" description="It gains this tag's sessions and repositories, and this tag goes.">
+                    <Field label="Merge into" description="It gains this tag's sessions, repositories and instructions, and this tag goes.">
                       <Select
                         options={[{ value: '', label: 'Choose a tag' }, ...sorted.filter((other) => other.id !== tag.id).map((other) => ({ value: other.id, label: other.name }))]}
                         bind:value={mergeInto}

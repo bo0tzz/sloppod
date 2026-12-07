@@ -207,7 +207,7 @@ async fn settings(state: &AppState, user: &str) -> ApiResult<serde_json::Value> 
 }
 
 /// Deserializes a field that's present, so `Option<Option<T>>` tells an absent field from a null one.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
@@ -228,7 +228,7 @@ async fn get_settings(
 }
 
 /// How long a user's own instructions may be: they go into every session's context.
-const MAX_INSTRUCTIONS: usize = 32 * 1024;
+const MAX_INSTRUCTIONS: usize = crate::tags::MAX_INSTRUCTIONS;
 
 /// Fields left out stay as they are.
 #[derive(Deserialize)]

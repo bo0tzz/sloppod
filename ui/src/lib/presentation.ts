@@ -18,6 +18,7 @@ import {
   mdiPencilOutline,
   mdiProgressClock,
   mdiSwapHorizontal,
+  mdiTagOutline,
   mdiToolboxOutline,
   mdiWeb,
 } from '@mdi/js';
@@ -138,6 +139,8 @@ export const proposalKinds: Record<string, { title: string; plural: string; exec
   'sloppod.code_review': { title: 'Code review', plural: 'Code reviews', executed: 'Reviewed' },
   'sloppod.work.plan': { title: 'Work plan', plural: 'Work plans', executed: 'Changed' },
   'sloppod.skill.save': { title: 'Skill proposal', plural: 'Skills', executed: 'Added' },
+  'sloppod.session.tag': { title: 'Tag', plural: 'Tags', executed: 'Tagged' },
+  'sloppod.session.untag': { title: 'Untag', plural: 'Untags', executed: 'Untagged' },
 };
 
 export function proposalStatus(proposal: Proposal): { label: string; color: Color } {
@@ -280,6 +283,21 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         title: `${payload.replaces ? 'Update the skill' : 'Add the skill'} ${payloadText(payload.name)}`,
         detail: payloadText(payload.description) || undefined,
         icon: mdiToolboxOutline,
+      };
+    case 'sloppod.session.tag':
+      return {
+        label: 'Tag',
+        title: `Tag the session ${payloadText(payload.name)}`,
+        // What the agent is told from then on.
+        detail: payloadText(payload.instructions) || undefined,
+        icon: mdiTagOutline,
+      };
+    case 'sloppod.session.untag':
+      return {
+        label: 'Tag',
+        title: `Take the tag ${payloadText(payload.name)} off the session`,
+        detail: payloadText(payload.instructions) || undefined,
+        icon: mdiTagOutline,
       };
     default:
       // A kind this UI doesn't know yet reads by the runtime's own summary of it.
