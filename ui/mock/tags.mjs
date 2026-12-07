@@ -150,3 +150,17 @@ export async function handleSessionTags(req, res, parts, session, { json, readBo
   }
   return json(res, 404, { error: 'not found' });
 }
+
+/**
+ * Carries out an approved `sloppod.tag.create`: makes the tag, a name only, and puts it on the session, or uses the
+ * user's tag by that name if they made one meanwhile. Returns what the agent is told.
+ */
+export function createTagOnSession(session, name) {
+  let tag = byName(name);
+  const made = !tag;
+  if (made) tags.push((tag = { id: randomUUID(), name, rules: [], instructions: null, created_at: new Date().toISOString() }));
+  if (!session.data.tags.some((on) => on.id === tag.id)) session.data.tags.push({ id: tag.id, name: tag.name });
+  return made
+    ? `The tag ${name} is created, and the session is tagged with it.`
+    : `The owner made a tag ${tag.name} meanwhile; the session is tagged with it.`;
+}

@@ -7596,6 +7596,26 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
   }
 });
 
+test('a new tag a session proposes is reviewed with its reason, and approving tags the session with it (add_tag)', async ({ page }) => {
+  const id = await createSession(page, 'Please propose a new tag');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.tag.create');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Create the tag photos and tag the session with it');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-reason')).toContainText('none of your tags says so');
+  await expect(detail).toContainText('only a name');
+  await page.getByRole('button', { name: 'Approve' }).click();
+  await expect(detail).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('The tag photos is created');
+  const session: { tags: { name: string }[] } = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag) => tag.name)).toContain('photos');
+  const tags: { id: string; name: string; rules: string[]; instructions: string | null }[] = await (await page.request.get('/api/v1/tags')).json();
+  const photos = tags.find((tag) => tag.name === 'photos');
+  expect(photos).toMatchObject({ rules: [], instructions: null });
+  await page.request.delete(`/api/v1/tags/${photos!.id}`);
+});
+
 test('a new session can be started for a ready work item, which it claims', async ({ page }) => {
   const graph = '0192f000-0000-7000-8000-000000000001';
   const title = `Tidy the parser ${Math.random().toString(36).slice(2, 8)}`;
