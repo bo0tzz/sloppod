@@ -608,6 +608,7 @@ type AutopilotWindows = {     // for the settings' account when it's a Claude ac
 type AutopilotPace = {
   at: string;
   rate: number | null;        // five-hour utilization per hour per session holding a slot, once measured
+  rate_by: "spend" | "blend" | "finished" | "last" | "slots" | null;  // what the rate is by, once there's one (Pacing): the run's spend, leaning on its finished sessions', theirs, its last, or the account's whole rise
   others: number | null;      // five-hour utilization per hour the account's other use takes, when the rate is by the run's sessions' spend
   target: number | null;      // how many sessions the window has room for, capped by the slots, once there's a rate
   need: number | null;        // five-hour utilization a session takes to see it through (Pacing), once known
@@ -649,6 +650,7 @@ type AutopilotRun = {
     current: boolean;         // still the run's: not let go, settled, woken by you or taken over by a later run
     told_to_wrap_up_at: string | null;  // when the run told it to wrap up
     wrapped_up_at: string | null;       // when it wrapped its item up (`item_id` is then that item, woken or not)
+    slot_seconds: number;     // how long it has held one of the run's slots, counted a minute at a time (Pacing)
   }[];
 };
 

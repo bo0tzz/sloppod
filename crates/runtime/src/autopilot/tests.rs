@@ -705,6 +705,14 @@ async fn a_runs_pace_counts_its_sessions_slot_time_and_goes_by_the_finished_ones
     assert_eq!(seconds(idle).await, 600);
     assert_eq!(seconds(parked).await, 0);
     assert_eq!(seconds(done).await, 3000);
+    // The run's sessions show it.
+    let shown: Vec<(Uuid, i32)> = run_sessions(&db, run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.session_id, s.slot_seconds))
+        .collect();
+    assert_eq!(shown, vec![(working, 600), (idle, 600), (parked, 0)]);
 
     // Once one of its own finishes, it goes by its own; one with no slot time counted isn't averaged.
     sqlx::query("update sessions set settled_at = now(), phase = 'parked' where id = any($1)")

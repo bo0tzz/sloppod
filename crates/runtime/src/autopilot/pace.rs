@@ -443,6 +443,8 @@ pub struct Pace {
     pub at: DateTime<Utc>,
     /// Utilization per hour per session, once measured ([`Measure::rate`]).
     pub rate: Option<f64>,
+    /// What the rate is by ([`Basis::rate_by`]), once there's one.
+    pub rate_by: Option<&'static str>,
     /// Utilization per hour the account's other use takes, when the rate is by the run's sessions' spend.
     pub others: Option<f64>,
     /// How many sessions the window has room for, capped by the slots, once there's a rate.
@@ -528,6 +530,7 @@ pub fn decide(
     Pace {
         at: now,
         rate: measure.rate,
+        rate_by: measure.basis.rate_by,
         others: measure.others,
         target,
         need: measure.need,
@@ -610,6 +613,7 @@ impl Pass {
             pace: Pace {
                 at: Utc::now(),
                 rate: None,
+                rate_by: None,
                 others: None,
                 target: None,
                 need: None,

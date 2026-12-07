@@ -361,6 +361,8 @@ export type AutopilotRunSession = {
   /** When the run told it to wrap up, and when it did. */
   told_to_wrap_up_at: string | null;
   wrapped_up_at: string | null;
+  /** How long it has held one of the run's slots, counted a minute at a time. */
+  slot_seconds: number;
 };
 export type AutopilotRun = {
   id: string;
@@ -407,6 +409,8 @@ export type AutopilotPace = {
   at: string;
   /** Utilization of the five-hour window per hour, per session holding a slot. */
   rate: number | null;
+  /** What the rate is by: `spend`, `blend`, `finished`, `last` or `slots` (docs/api.md, Pacing). */
+  rate_by?: 'spend' | 'blend' | 'finished' | 'last' | 'slots' | null;
   /** Utilization per hour the account's other use takes, when the rate is by what the run's sessions spend. */
   others?: number | null;
   target: number | null;
