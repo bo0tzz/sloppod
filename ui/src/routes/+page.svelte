@@ -29,8 +29,8 @@
 <div class="flex h-full min-h-0 flex-col">
   <ChatHeader title="Home" subtitle="What needs you, what's running, and what happened" mono={false} back={false}>
     {#snippet actions()}
-      <!-- The sidebar has these where there is one; on a phone there isn't. -->
-      {#if !sidebar.available}
+      <!-- The sidebar has these while it's open; on a phone there isn't one. -->
+      {#if !sidebar.available || !sidebar.open}
         <Button href="/new" leadingIcon={mdiPlus} shape="round" size="small">New session</Button>
         <IconButton href="/work" icon={mdiFileTreeOutline} aria-label="Work" variant="ghost" shape="round" color="secondary" />
         <IconButton href="/settings" icon={mdiCogOutline} aria-label="Settings" variant="ghost" shape="round" color="secondary" />
