@@ -366,6 +366,7 @@ pub async fn sweep_expired_grants(state: &AppState) {
 
 /// Makes sure a session's pod and egress policy exist.
 pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
+    state.traces.placing(session.id, why);
     if let Err(e) = ensure_memini_key(state, session).await {
         tracing::warn!(session = %session.id, error = %e, "minting the session's memini key; no memory");
     }
@@ -425,6 +426,9 @@ pub async fn place(state: &AppState, session: &db::SessionRow, why: &str) -> any
             clone_from: copy.map(|parent| parent.to_string()),
         })
         .await?;
+    state
+        .traces
+        .reached(session.id, crate::traces::StartStage::Placed);
     // Only telemetry: the pod is placed either way.
     if let Err(e) = db::begin_stretch(&state.db, session.id, why).await {
         tracing::warn!(session = %session.id, error = %e, "noting when a session's active stretch began");
@@ -608,6 +612,7 @@ async fn trace_stretch(
     end: &'static str,
     parked: Option<&'static str>,
 ) {
+    state.traces.start_ended(id, end);
     let (started, woken) = match db::end_stretch(&state.db, id).await {
         Ok(Some(stretch)) => stretch,
         Ok(None) => return,

@@ -60,7 +60,7 @@ fn has_pod(pods: &[std::sync::Arc<Pod>], session: Uuid, listed: bool) -> bool {
         })
 }
 
-/// The session's live pod: the image it runs, and when it was made.
+/// The session's live pod: the image it runs, when it was made, and when it got through starting.
 fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod> {
     pods.iter()
         .filter(|pod| session_of(pod) == Some(session) && is_live(pod))
@@ -73,19 +73,50 @@ fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod
                 .find(|c| c.name == "session")?
                 .image
                 .clone()?;
-            let made = pod
-                .metadata
-                .creation_timestamp
-                .as_ref()
-                .and_then(|t| chrono::DateTime::from_timestamp(t.0.as_second(), 0));
-            Some(SessionPod { image, made })
+            let made = pod.metadata.creation_timestamp.as_ref().and_then(time);
+            let status = pod.status.as_ref();
+            let condition = |kind: &str| {
+                status?
+                    .conditions
+                    .as_ref()?
+                    .iter()
+                    .find(|c| c.type_ == kind && c.status == "True")?
+                    .last_transition_time
+                    .as_ref()
+                    .and_then(time)
+            };
+            let container_started = status
+                .and_then(|s| s.container_statuses.as_ref())
+                .and_then(|statuses| statuses.iter().find(|c| c.name == "session"))
+                .and_then(|c| c.state.as_ref()?.running.as_ref()?.started_at.as_ref())
+                .and_then(time);
+            Some(SessionPod {
+                image,
+                made,
+                scheduled: condition("PodScheduled"),
+                ready_to_start: condition("PodReadyToStartContainers"),
+                container_started,
+            })
         })
+}
+
+/// A Kubernetes time, which is to the second.
+fn time(
+    t: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Time,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(t.0.as_second(), 0)
 }
 
 /// What's known of a session's live pod.
 pub struct SessionPod {
     pub image: String,
     pub made: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the scheduler bound it to a node.
+    pub scheduled: Option<chrono::DateTime<chrono::Utc>>,
+    /// When its volumes were mounted and its network set up, on clusters that say (`PodReadyToStartContainers`).
+    pub ready_to_start: Option<chrono::DateTime<chrono::Utc>>,
+    /// When its container last started.
+    pub container_started: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn is_live(pod: &Pod) -> bool {

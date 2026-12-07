@@ -32,6 +32,7 @@ use crate::adapter::{self, PLACEHOLDER};
 use crate::placement::WORKDIR;
 use crate::pods::SESSION_LABEL;
 use crate::session::Hub;
+use crate::traces::StartStage;
 use crate::{AppState, db};
 
 pub use sloppod_session::agent::{AgentConn, RpcError, from_agent};
@@ -546,6 +547,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
             });
+            // Nothing was started: whatever placed it found the agent running.
+            state.traces.start_forgotten(session_id);
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             // The grants may have changed while the link was down.
@@ -558,6 +561,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             None
         }
         None => {
+            state
+                .traces
+                .reached(session_id, StartStage::SupervisorLinked);
             state
                 .hub
                 .set_phase(session_id, sloppod_protocol::api::Phase::Starting)
@@ -577,6 +583,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             {
                 Ok((launch, agent_launch)) => {
                     let _ = tx.send(ToSupervisor::Launch(Box::new(launch)));
+                    state.traces.reached(session_id, StartStage::LaunchSent);
                     let servers = crate::definitions::server_names(&context.session.grants);
                     Some((agent_launch, servers))
                 }
@@ -642,7 +649,10 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     }
                 }
             }
-            FromSupervisor::AgentStarted { missing } => {
+            FromSupervisor::AgentStarted { missing, stages } => {
+                trace_pod_start(&state, session_id);
+                state.traces.reached(session_id, StartStage::AgentStarted);
+                state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
@@ -907,6 +917,24 @@ pub(crate) async fn store_transcript_piece(
 }
 
 /// Shows why the agent failed: on the session while it's started again, and in the transcript the first time.
+/// How the session's pod got through starting, as the cluster says, for the trace of its start: read once the agent has
+/// started, by when the pod's status has caught up.
+fn trace_pod_start(state: &AppState, session: Uuid) {
+    let Some(pod) = state.pods.session_pod(session) else {
+        return;
+    };
+    for (stage, at) in [
+        (StartStage::PodCreated, pod.made),
+        (StartStage::Scheduled, pod.scheduled),
+        (StartStage::PodReadyToStart, pod.ready_to_start),
+        (StartStage::ContainerStarted, pod.container_started),
+    ] {
+        if let Some(at) = at {
+            state.traces.reached_at(session, stage, at);
+        }
+    }
+}
+
 async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
     match db::set_agent_error(&state.db, session, error).await {
         Ok(true) => {
@@ -1049,6 +1077,7 @@ async fn start_agent_session(
     }
     // Cleared once a turn starts with it, so an agent that goes before then leaves it for the next.
     let pending = db::pending_prompt(&state.db, session.id).await?;
+    state.traces.reached(session.id, StartStage::AgentReady);
     agent.ready(AgentReady {
         agent_session_id: agent_session_id.clone(),
         capabilities: init,

@@ -1382,6 +1382,7 @@ impl Hub {
         };
         let (queued, held) = queued;
         if pending.is_none() && queued.is_empty() {
+            self.traces().start_ended(id, "ready");
             return;
         }
         tokio::spawn(

@@ -15,6 +15,8 @@
 //! What lasts longer than the runtime stays up between deploys is written once it ends, from its start as the database
 //! has it, rather than held open: an autopilot run, a question to the user, a highlight, a session's active stretch.
 //! A run's span has a context worked out from its id, so the sessions it starts link to it before it's written.
+//!
+//! A session's start or wake is timed a stage at a time, and written once its first turn runs (`start`).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +40,10 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::texts::Texts;
 
+mod start;
+
+pub use start::Stage as StartStage;
+
 /// The runtime's tracer, or nothing when the deployment doesn't collect traces. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Traces(Option<Arc<Inner>>);
@@ -49,6 +55,8 @@ struct Inner {
     turns: Mutex<HashMap<Uuid, Running>>,
     /// The span each session was started from, which its turns link to.
     started_from: Mutex<HashMap<Uuid, SpanContext>>,
+    /// Each session's start under way (`start`).
+    starts: Mutex<HashMap<Uuid, start::Pending>>,
     /// Where the attributes of the session a span is about are read from.
     sessions: OnceLock<(PgPool, Arc<Texts>)>,
 }
@@ -117,7 +125,12 @@ impl Written {
 /// The context of autopilot run `run`'s span, worked out from its id: the sessions it starts link to it while it goes,
 /// and it's written when the run stops.
 pub fn autopilot_run(run: Uuid) -> SpanContext {
-    let bytes = run.as_bytes();
+    context_of(run)
+}
+
+/// A span context whose ids are `id`'s bytes.
+fn context_of(id: Uuid) -> SpanContext {
+    let bytes = id.as_bytes();
     let mut span = [0; 8];
     span.copy_from_slice(&bytes[8..]);
     SpanContext::new(
@@ -184,6 +197,7 @@ impl Traces {
             provider,
             turns: Mutex::default(),
             started_from: Mutex::default(),
+            starts: Mutex::default(),
             sessions: OnceLock::new(),
         })))
     }
@@ -253,6 +267,7 @@ impl Traces {
         let Some(inner) = &self.0 else {
             return Turn::default();
         };
+        self.turn_began(session);
         let links = inner
             .started_from
             .lock()
