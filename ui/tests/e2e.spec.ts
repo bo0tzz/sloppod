@@ -7312,8 +7312,10 @@ test('sessions are tagged with their repository, and the list narrows to tags (A
   const session = await (await page.request.get(`/api/v1/sessions/${tagged}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
 
+  // The home page has the whole list, filter and all, where there's no sidebar for it.
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
-  const list = page.getByTestId('session-list');
+  const list = page.getByTestId('all-sessions').getByTestId('session-list');
   const row = (id: string) => list.locator(`a[href="/sessions/${id}"]`);
   await expect(row(tagged)).toBeVisible();
   await expect(row(untagged)).toBeVisible();
