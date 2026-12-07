@@ -1,4 +1,4 @@
-//! The runtime's MCP endpoint: tools for proposals, reached from session pods and identified by pod IP.
+//! The runtime's MCP endpoint: tools for proposals, reached from session pods and identified by their pod's token.
 
 use std::collections::HashMap;
 use std::pin::Pin;
