@@ -130,7 +130,7 @@
   async function addBlocker() {
     const chosen = blocker;
     const days = Number(blockerDays);
-    const delay = blockerDays.trim() && days > 0 ? Math.round(days * 86_400) : null;
+    const delay = days > 0 ? Math.round(days * 86_400) : null;
     if (chosen && (await act(() => api.addWorkBlock(chosen, itemId, delay)))) {
       blocker = undefined;
       blockerDays = '';
