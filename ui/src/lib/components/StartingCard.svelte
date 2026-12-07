@@ -98,8 +98,9 @@
   const listed = (row: RepoRow) => (tokenOf(row)?.repositories ?? repos).includes(row.repo);
 
   const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
-  /** Chosen tags the rules give anyway are shown once, as the rules'. */
-  const chosenTags = $derived(tags.filter((tag) => !ruleTags.some((rule) => same(rule, tag))));
+  /** A tag both chosen and given by the rules is shown once, as chosen: every chosen tag counts towards the most a
+   * session starts with, so none takes a place unseen, and it stays chosen if the repository giving it goes. */
+  const byRulesOnly = $derived(ruleTags.filter((rule) => !tags.some((tag) => same(rule, tag))));
   const tagOptions = $derived(knownTags.filter((known) => ![...ruleTags, ...tags].some((tag) => same(tag, known))));
   let tagName = $state('');
   function addTag(event: SubmitEvent) {
@@ -184,12 +185,12 @@
   <div class="flex flex-col gap-1" data-testid="starting-tags">
     <Text size="small" class="font-medium">Tags</Text>
     <ul class="flex flex-wrap items-center gap-1.5">
-      {#each ruleTags as tag (tag)}
+      {#each byRulesOnly as tag (tag)}
         <li class="bg-light-200 rounded-full px-2 py-0.5 text-xs" title="From the rules for its repositories" data-testid="starting-rule-tag">
           {tag}
         </li>
       {/each}
-      {#each chosenTags as tag (tag)}
+      {#each tags as tag (tag)}
         <li class="bg-light-200 flex items-center gap-0.5 rounded-full ps-2 pe-0.5 text-xs" data-testid="starting-tag">
           <span>{tag}</span>
           <button
@@ -203,7 +204,7 @@
           </button>
         </li>
       {/each}
-      {#if chosenTags.length >= MAX_STARTING_TAGS}
+      {#if tags.length >= MAX_STARTING_TAGS}
         <li class="text-muted text-xs" data-testid="starting-tags-full">At most {MAX_STARTING_TAGS} tags</li>
       {:else}
         <li>

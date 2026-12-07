@@ -1,4 +1,4 @@
-<script lang="ts">
+    if (chosenTags.some((tag) => sameTag(tag, name)) || chosenTags.length >= MAX_STARTING_TAGS) return;<script lang="ts">
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { Button, IconButton, Text } from '@immich/ui';
@@ -80,8 +80,8 @@
   const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
   function addTag(name: string) {
     touched.tags = true;
-    const counted = chosenTags.filter((tag) => !byRules.some((rule) => sameTag(rule, tag)));
-    if (chosenTags.some((tag) => sameTag(tag, name)) || counted.length >= MAX_STARTING_TAGS) return;
+    // Every chosen tag counts, the rules' too, so no edit of the repositories can leave more than a session starts with.
+    if (chosenTags.some((tag) => sameTag(tag, name)) || chosenTags.length >= MAX_STARTING_TAGS) return;
     chosenTags = [...chosenTags, knownTags.find((tag) => sameTag(tag.name, name))?.name ?? name];
   }
   function removeTag(name: string) {

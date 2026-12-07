@@ -2718,7 +2718,10 @@ test('the new-session card suggests the tags the message names, beside the rules
 test('a new session starts with at most 20 tags besides the rules’, suggested or added (ADR 31)', async ({ page }) => {
   const suffix = Date.now();
   const names = Array.from({ length: 21 }, (_, i) => `many${i}-${suffix}`);
-  for (const name of names) await page.request.post('/api/v1/tags', { data: { name } });
+  // One of them the rules give a session for bo0tzz/memini.
+  for (const [i, name] of names.entries()) {
+    await page.request.post('/api/v1/tags', { data: { name, rules: i === 1 ? ['bo0tzz/memini'] : [] } });
+  }
   await openNewSession(page);
   const card = page.getByTestId('starting-card');
   const box = page.getByRole('textbox', { name: 'Prompt' });
@@ -2727,11 +2730,23 @@ test('a new session starts with at most 20 tags besides the rules’, suggested 
   await expect(card.getByTestId('starting-tags-full')).toBeVisible();
   await expect(card.getByRole('combobox', { name: 'Add a tag' })).toHaveCount(0);
 
+  // A repository whose rules give one of them takes no place from it: it stays chosen, and counts.
+  await card.getByRole('button', { name: 'Add repository' }).click();
+  await card.getByTestId('starting-repo').nth(1).getByRole('combobox', { name: 'Repository' }).click();
+  await page.getByRole('option', { name: 'bo0tzz/memini' }).click();
+  await expect(card.getByTestId('starting-tag')).toHaveCount(20);
+  await expect(card.getByTestId('starting-tag').filter({ hasText: names[1] })).toHaveCount(1);
+  await expect(card.getByTestId('starting-rule-tag').filter({ hasText: names[1] })).toHaveCount(0);
+  await expect(card.getByTestId('starting-tags-full')).toBeVisible();
+
   // A place freed takes one more, and then it's full again.
   await card.getByRole('button', { name: `Remove the tag ${names[0]}` }).click();
   const field = card.getByRole('combobox', { name: 'Add a tag' });
   await field.fill(names[20]);
   await field.press('Enter');
+  await expect(card.getByTestId('starting-tag')).toHaveCount(20);
+  // Without the repository again, it's still no more than a session starts with.
+  await card.getByTestId('starting-repo').nth(1).getByRole('button', { name: 'Remove repository' }).click();
   await expect(card.getByTestId('starting-tag')).toHaveCount(20);
   await expect(card.getByTestId('starting-tags-full')).toBeVisible();
 
