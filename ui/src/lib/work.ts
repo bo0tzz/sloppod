@@ -1,4 +1,5 @@
 import type { WorkEvent, WorkItem, WorkLink, WorkState } from '#lib/api.ts';
+import { clockTime } from '#lib/format.ts';
 
 /** Done or dropped: nothing more happens to it. */
 export const settled = (item: Pick<WorkItem, 'state'>) => item.state === 'done' || item.state === 'dropped';
@@ -116,6 +117,19 @@ export function siblings(items: WorkItem[], item: WorkItem): WorkItem[] {
   return items.filter((i) => i.parent_id === item.parent_id).sort((a, b) => a.rank - b.rank);
 }
 
+/** A delay in the largest unit it's a whole number of: "7 days", "12 hours", "30 minutes". */
+export function delayLabel(seconds: number): string {
+  const units: [string, number][] = [
+    ['day', 86_400],
+    ['hour', 3_600],
+    ['minute', 60],
+  ];
+  for (const [unit, size] of units) {
+    if (seconds % size === 0) return `${seconds / size} ${unit}${seconds === size ? '' : 's'}`;
+  }
+  return `${seconds} seconds`;
+}
+
 /** What a change in an item's history did, in a line. */
 export function describeEvent(event: WorkEvent, titleOf: (id: unknown) => string): string {
   const before = event.before ?? {};
@@ -131,8 +145,15 @@ export function describeEvent(event: WorkEvent, titleOf: (id: unknown) => string
       return before.parent_id !== after.parent_id
         ? `moved it under ${after.parent_id ? titleOf(after.parent_id) : 'the top level'}`
         : 'reranked it';
-    case 'block':
-      return `${titleOf(after.blocker)} blocks ${titleOf(after.blocked)}`;
+    case 'block': {
+      const delay = typeof after.delay === 'number' ? delayLabel(after.delay) : null;
+      const edge = `${titleOf(after.blocker)} blocks ${titleOf(after.blocked)}`;
+      // With a `before`, the edge was there and only its delay changed.
+      if (event.before) return delay ? `${edge} until ${delay} after it's done` : `${edge} only until it's done`;
+      return delay ? `${edge}, and for ${delay} after it's done` : edge;
+    }
+    case 'until':
+      return typeof after.blocked_until === 'string' ? `blocked it until ${clockTime(after.blocked_until)}` : 'cleared the date it waited for';
     case 'unblock':
       return `${titleOf(before.blocker)} no longer blocks ${titleOf(before.blocked)}`;
     case 'link':

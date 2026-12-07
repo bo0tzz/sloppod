@@ -243,6 +243,7 @@
   {@const groups = [
     { on: 'owner', label: 'On you', help: 'Mark it unattended or finish it', testid: 'autopilot-waiting-on-you' },
     { on: 'session', label: 'On sessions', help: 'A session is on it', testid: 'autopilot-waiting-on-sessions' },
+    { on: 'time', label: 'On a date', help: 'Only a time blocker holds it: it is ready once its time comes', testid: 'autopilot-waiting-on-time' },
   ].map((g) => ({ ...g, items: (run.waiting_on ?? []).filter((w) => w.on === g.on) }))}
   {#if groups.some((g) => g.items.length > 0)}
     <dl class="flex flex-col gap-1 text-sm" {id} data-testid="autopilot-waiting">
@@ -254,7 +255,7 @@
               <a
                 class="border-light-300 hover:bg-light-100 rounded-full border px-2 py-0.5 text-xs"
                 href={w.on === 'session' && w.session_id ? `/sessions/${w.session_id}` : `/work/${graphId}?item=${encodeURIComponent(w.item_id)}`}
-                data-testid="autopilot-waiting-item">{w.title}</a
+                data-testid="autopilot-waiting-item">{w.title}{#if w.until}<span class="text-muted">&nbsp;· {clockTime(w.until)}</span>{/if}</a
               >
             {/each}
           </dd>

@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/work/items/{id}/move", post(move_item))
         .route("/work/items/{id}/blocks", post(add_block))
         .route("/work/items/{id}/blocks/{other}", delete(remove_block))
+        .route("/work/items/{id}/until", post(block_until))
         .route("/work/items/{id}/links", post(add_link))
         .route("/work/items/{id}/history", get(item_history))
         .route(
@@ -211,6 +212,9 @@ async fn move_item(
 #[derive(Deserialize)]
 struct Blocks {
     item: Uuid,
+    /// Seconds `item` waits after this one is done.
+    #[serde(default)]
+    delay: Option<i64>,
 }
 
 async fn add_block(
@@ -219,7 +223,33 @@ async fn add_block(
     Path(id): Path<Uuid>,
     Json(blocks): Json<Blocks>,
 ) -> ApiResult<impl IntoResponse> {
-    let item = super::add_block(&state.db, owner(&user), id, blocks.item)
+    let delay = match blocks.delay.map(chrono::Duration::try_seconds) {
+        Some(None) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "that delay is too long".into(),
+            ));
+        }
+        delay => delay.flatten(),
+    };
+    let item = super::add_block(&state.db, owner(&user), id, blocks.item, delay)
+        .await
+        .map_err(work_error)?;
+    Ok(Json(item))
+}
+
+#[derive(Deserialize)]
+struct Until {
+    until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn block_until(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(to): Json<Until>,
+) -> ApiResult<impl IntoResponse> {
+    let item = super::block_until(&state.db, owner(&user), id, to.until)
         .await
         .map_err(work_error)?;
     Ok(Json(item))

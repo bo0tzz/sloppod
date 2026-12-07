@@ -6,7 +6,7 @@ pub mod agent;
 pub mod rules;
 mod text;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -67,6 +67,10 @@ pub struct Item {
     pub unattended: bool,
     /// What the session that last wrapped it up left on it (ADR 32), until a session links it again or it's done.
     pub wrapped_up: Option<sqlx::types::Json<WrapUp>>,
+    /// The date it's blocked until, if it waits for one.
+    pub blocked_until: Option<DateTime<Utc>>,
+    /// When it was done or dropped.
+    pub settled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// What it links to.
@@ -78,6 +82,16 @@ pub struct Item {
     /// The items that block it.
     #[sqlx(skip)]
     pub blocked_by: Vec<Uuid>,
+    /// For each of `blocked_by` that holds it for a while after it's done, how long, in seconds.
+    #[sqlx(skip)]
+    pub delays: BTreeMap<Uuid, i64>,
+    /// When the time blockers holding it now (its own, or those of an item it's part of) let it go.
+    #[sqlx(skip)]
+    pub waits_until: Option<DateTime<Utc>>,
+    /// `waits_until`, when nothing but time holds it: no unfinished blocker or part.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub waits_only_until: Option<DateTime<Utc>>,
 }
 
 impl Item {
@@ -394,17 +408,28 @@ async fn snapshot_assuming(
     graph: Uuid,
     settled: Option<Uuid>,
 ) -> sqlx::Result<rules::Graph> {
-    let items: Vec<(Uuid, Option<Uuid>, String, f64, bool)> = sqlx::query_as(
-        "select id, parent_id, state, rank, state_by_rules from work_items where graph_id = $1",
+    type Row = (
+        Uuid,
+        Option<Uuid>,
+        String,
+        f64,
+        bool,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    );
+    let items: Vec<Row> = sqlx::query_as(
+        "select id, parent_id, state, rank, state_by_rules, settled_at, blocked_until from work_items \
+         where graph_id = $1",
     )
     .bind(graph)
     .fetch_all(&mut *tx)
     .await?;
-    let blocks: Vec<(Uuid, Uuid)> =
-        sqlx::query_as("select blocker_id, blocked_id from work_edges where graph_id = $1")
-            .bind(graph)
-            .fetch_all(&mut *tx)
-            .await?;
+    let edges: Vec<(Uuid, Uuid, Option<i64>)> = sqlx::query_as(
+        "select blocker_id, blocked_id, delay_seconds from work_edges where graph_id = $1",
+    )
+    .bind(graph)
+    .fetch_all(&mut *tx)
+    .await?;
     let links: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "select l.item_id, l.kind, l.role, \
            case when l.kind = 'session' and l.target = $2::uuid::text then 'finished' else l.status end \
@@ -414,18 +439,25 @@ async fn snapshot_assuming(
     .bind(settled)
     .fetch_all(&mut *tx)
     .await?;
-    Ok(rules::Graph::new(
+    let mut rules = rules::Graph::new(
         items
             .into_iter()
-            .map(|(id, parent, state, rank, automatic)| rules::Item {
-                id,
-                parent,
-                state: State::parse(&state).unwrap_or(State::Open),
-                rank,
-                automatic,
-            })
+            .map(
+                |(id, parent, state, rank, automatic, settled_at, until)| rules::Item {
+                    id,
+                    parent,
+                    state: State::parse(&state).unwrap_or(State::Open),
+                    rank,
+                    automatic,
+                    settled_at,
+                    until,
+                },
+            )
             .collect(),
-        blocks,
+        edges
+            .iter()
+            .map(|&(blocker, blocked, _)| (blocker, blocked))
+            .collect(),
         links
             .into_iter()
             .filter_map(|(item, kind, role, status)| {
@@ -437,7 +469,20 @@ async fn snapshot_assuming(
                 })
             })
             .collect(),
-    ))
+    );
+    rules.delays = delays(edges.into_iter());
+    Ok(rules)
+}
+
+/// The delays of the delayed edges among `edges` (blocker, blocked, seconds).
+fn delays(
+    edges: impl Iterator<Item = (Uuid, Uuid, Option<i64>)>,
+) -> HashMap<(Uuid, Uuid), chrono::Duration> {
+    edges
+        .filter_map(|(blocker, blocked, delay)| {
+            Some(((blocker, blocked), chrono::Duration::seconds(delay?)))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,7 +540,9 @@ async fn set_state(
     by_rules: bool,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "update work_items set state = $2, state_by_rules = $3, updated_at = now() where id = $1",
+        "update work_items set state = $2, state_by_rules = $3, updated_at = now(), \
+           settled_at = case when $2 = state then settled_at when $2 in ('done', 'dropped') then now() end \
+         where id = $1",
     )
     .bind(item)
     .bind(state.as_str())
@@ -642,14 +689,14 @@ async fn place(
     Ok(rules::rank_between(before, next).unwrap_or(index as f64 + 0.5))
 }
 
-/// The items of a graph, or just `only`, each with its links and edges.
+/// The items of a graph, or just `only`, each with its links and edges, and how long time blockers hold it. The whole
+/// graph is read either way, since what holds an item can be on what it's part of.
 async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec<Item>> {
     let mut items: Vec<Item> = sqlx::query_as(
-        "select id, graph_id, parent_id, title, description, state, rank, unattended, wrapped_up, created_at, \
-           updated_at from work_items where graph_id = $1 and ($2::uuid is null or id = $2) order by rank, id",
+        "select id, graph_id, parent_id, title, description, state, rank, unattended, wrapped_up, blocked_until, \
+           settled_at, created_at, updated_at from work_items where graph_id = $1 order by rank, id",
     )
     .bind(graph)
-    .bind(only)
     .fetch_all(db)
     .await?;
     let links: Vec<Link> = sqlx::query_as(
@@ -659,8 +706,8 @@ async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec
     .bind(graph)
     .fetch_all(db)
     .await?;
-    let edges: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "select blocker_id, blocked_id from work_edges where graph_id = $1 order by created_at",
+    let edges: Vec<(Uuid, Uuid, Option<i64>)> = sqlx::query_as(
+        "select blocker_id, blocked_id, delay_seconds from work_edges where graph_id = $1 order by created_at",
     )
     .bind(graph)
     .fetch_all(db)
@@ -671,15 +718,47 @@ async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec
             item.links.push(link);
         }
     }
-    for (blocker, blocked) in edges {
+    for &(blocker, blocked, delay) in &edges {
         if let Some(item) = by_id.get_mut(&blocker) {
             item.blocks.push(blocked);
         }
         if let Some(item) = by_id.get_mut(&blocked) {
             item.blocked_by.push(blocker);
+            if let Some(delay) = delay {
+                item.delays.insert(blocker, delay);
+            }
         }
     }
+    let mut rules = rules::Graph::new(
+        items.iter().map(rules_item).collect(),
+        edges
+            .iter()
+            .map(|&(blocker, blocked, _)| (blocker, blocked))
+            .collect(),
+        Vec::new(),
+    );
+    rules.delays = delays(edges.into_iter());
+    for item in &mut items {
+        item.waits_until = rules.waits_until(item.id);
+        item.waits_only_until = rules.waits_only_until(item.id);
+    }
+    if let Some(only) = only {
+        items.retain(|item| item.id == only);
+    }
     Ok(items)
+}
+
+/// An item as the rules see it, as far as time blockers go: its links and state's cause aren't read here.
+fn rules_item(item: &Item) -> rules::Item {
+    rules::Item {
+        id: item.id,
+        parent: item.parent_id,
+        state: State::parse(&item.state).unwrap_or(State::Open),
+        rank: item.rank,
+        automatic: false,
+        settled_at: item.settled_at,
+        until: item.blocked_until,
+    }
 }
 
 /// One of the owner's graphs with all its items.
@@ -1018,37 +1097,65 @@ async fn reposition(
         .map(|_| ())
 }
 
-/// Makes `blocker` block `blocked`; both in the same graph, and never closing a cycle.
+/// The longest a time blocker may hold an item: a delay, or how far off its date may be.
+const LONGEST_WAIT: chrono::Duration = chrono::Duration::days(366);
+
+fn check_delay(delay: Option<chrono::Duration>) -> WorkResult<Option<i64>> {
+    match delay {
+        None => Ok(None),
+        Some(d) if d < chrono::Duration::minutes(1) || d > LONGEST_WAIT => {
+            invalid("a delay is at least a minute and at most a year")
+        }
+        Some(d) => Ok(Some(d.num_seconds())),
+    }
+}
+
+/// Makes `blocker` block `blocked`; both in the same graph, and never closing a cycle. With a `delay`, `blocked` waits
+/// that long after `blocker` is done, too. On an edge that's there already, it sets the delay.
 pub async fn add_block(
     db: &PgPool,
     actor: Actor<'_>,
     blocker: Uuid,
     blocked: Uuid,
+    delay: Option<chrono::Duration>,
 ) -> WorkResult<Item> {
+    let delay = check_delay(delay)?;
     let mut tx = db.begin().await?;
     let graph = lock_item_graph(&mut tx, actor.user, blocker).await?;
     let rules = snapshot(&mut tx, graph).await?;
     if !rules.items.contains_key(&blocked) {
         return invalid("the item to block isn't in this graph");
     }
-    if !rules.blocks.contains(&(blocker, blocked)) {
+    let edge = |delay: Option<i64>| json!({"blocker": blocker, "blocked": blocked, "delay": delay});
+    let before = if rules.blocks.contains(&(blocker, blocked)) {
+        let was = rules
+            .delays
+            .get(&(blocker, blocked))
+            .map(|d| d.num_seconds());
+        if was == delay {
+            tx.commit().await?;
+            return item_after(db, actor.user, blocker).await;
+        }
+        set_delay(&mut tx, blocker, blocked, delay).await?;
+        Some(edge(was))
+    } else {
         if let Some(why) = rules.refuse_block(blocker, blocked) {
             return conflict(why);
         }
-        insert_block(&mut tx, graph, blocker, blocked).await?;
-        let edge = json!({"blocker": blocker, "blocked": blocked});
-        record(
-            &mut tx,
-            actor,
-            graph,
-            Some(blocked),
-            "block",
-            None,
-            Some(edge),
-            None,
-        )
-        .await?;
-    }
+        insert_block(&mut tx, graph, blocker, blocked, delay).await?;
+        None
+    };
+    record(
+        &mut tx,
+        actor,
+        graph,
+        Some(blocked),
+        "block",
+        before,
+        Some(edge(delay)),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     item_after(db, actor.user, blocker).await
 }
@@ -1058,26 +1165,50 @@ async fn insert_block(
     graph: Uuid,
     blocker: Uuid,
     blocked: Uuid,
+    delay: Option<i64>,
 ) -> sqlx::Result<()> {
-    sqlx::query("insert into work_edges (graph_id, blocker_id, blocked_id) values ($1, $2, $3)")
-        .bind(graph)
-        .bind(blocker)
-        .bind(blocked)
-        .execute(&mut *tx)
-        .await
-        .map(|_| ())
+    sqlx::query(
+        "insert into work_edges (graph_id, blocker_id, blocked_id, delay_seconds) values ($1, $2, $3, $4)",
+    )
+    .bind(graph)
+    .bind(blocker)
+    .bind(blocked)
+    .bind(delay)
+    .execute(&mut *tx)
+    .await
+    .map(|_| ())
 }
 
-async fn delete_block(tx: &mut PgConnection, blocker: Uuid, blocked: Uuid) -> sqlx::Result<bool> {
-    Ok(
-        sqlx::query("delete from work_edges where blocker_id = $1 and blocked_id = $2")
-            .bind(blocker)
-            .bind(blocked)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            > 0,
+async fn set_delay(
+    tx: &mut PgConnection,
+    blocker: Uuid,
+    blocked: Uuid,
+    delay: Option<i64>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "update work_edges set delay_seconds = $3 where blocker_id = $1 and blocked_id = $2",
     )
+    .bind(blocker)
+    .bind(blocked)
+    .bind(delay)
+    .execute(&mut *tx)
+    .await
+    .map(|_| ())
+}
+
+/// Removes an edge, if it's there: `Some` with the delay it had.
+async fn delete_block(
+    tx: &mut PgConnection,
+    blocker: Uuid,
+    blocked: Uuid,
+) -> sqlx::Result<Option<Option<i64>>> {
+    sqlx::query_scalar(
+        "delete from work_edges where blocker_id = $1 and blocked_id = $2 returning delay_seconds",
+    )
+    .bind(blocker)
+    .bind(blocked)
+    .fetch_optional(&mut *tx)
+    .await
 }
 
 pub async fn remove_block(
@@ -1088,10 +1219,10 @@ pub async fn remove_block(
 ) -> WorkResult<Item> {
     let mut tx = db.begin().await?;
     let graph = lock_item_graph(&mut tx, actor.user, blocker).await?;
-    if !delete_block(&mut tx, blocker, blocked).await? {
+    let Some(delay) = delete_block(&mut tx, blocker, blocked).await? else {
         return Err(WorkError::NotFound);
-    }
-    let edge = json!({"blocker": blocker, "blocked": blocked});
+    };
+    let edge = json!({"blocker": blocker, "blocked": blocked, "delay": delay});
     record(
         &mut tx,
         actor,
@@ -1105,6 +1236,62 @@ pub async fn remove_block(
     .await?;
     tx.commit().await?;
     item_after(db, actor.user, blocker).await
+}
+
+/// Blocks an item until a date, or with `None` lets it go of the one it had.
+pub async fn block_until(
+    db: &PgPool,
+    actor: Actor<'_>,
+    id: Uuid,
+    until: Option<DateTime<Utc>>,
+) -> WorkResult<Item> {
+    // Whole seconds, so the time in its history is the one stored, which an undo compares.
+    let until = until.and_then(|u| chrono::Timelike::with_nanosecond(&u, 0));
+    if let Some(until) = until {
+        let now = Utc::now();
+        if until <= now {
+            return invalid("that time has passed already");
+        }
+        if until > now + LONGEST_WAIT {
+            return invalid("an item can wait at most a year");
+        }
+    }
+    let mut tx = db.begin().await?;
+    let graph = lock_item_graph(&mut tx, actor.user, id).await?;
+    let was: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select blocked_until from work_items where id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if was != until {
+        write_until(&mut tx, id, until).await?;
+        record(
+            &mut tx,
+            actor,
+            graph,
+            Some(id),
+            "until",
+            Some(json!({"blocked_until": was})),
+            Some(json!({"blocked_until": until})),
+            None,
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    item_after(db, actor.user, id).await
+}
+
+async fn write_until(
+    tx: &mut PgConnection,
+    id: Uuid,
+    until: Option<DateTime<Utc>>,
+) -> sqlx::Result<()> {
+    sqlx::query("update work_items set blocked_until = $2, updated_at = now() where id = $1")
+        .bind(id)
+        .bind(until)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
 }
 
 const LINK_COLUMNS: &str = "id, item_id, kind, target, role, status, created_at";
@@ -1528,6 +1715,20 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
                 .execute(&mut *tx)
                 .await?;
         }
+        "until" => {
+            let Some(current) = current else {
+                return Err(WorkError::NotFound);
+            };
+            let until = |change: &Option<Value>| {
+                change.as_ref().and_then(|c| {
+                    serde_json::from_value::<DateTime<Utc>>(c["blocked_until"].clone()).ok()
+                })
+            };
+            if until(&before) != current.until {
+                return changed_since();
+            }
+            write_until(&mut tx, current.id, until(&after)).await?;
+        }
         "state" => {
             let Some(current) = current else {
                 return Err(WorkError::NotFound);
@@ -1573,10 +1774,21 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
             else {
                 return Err(WorkError::NotFound);
             };
-            if !delete_block(&mut tx, blocker, blocked).await? {
+            let delay = |change: &Option<Value>| change.as_ref().and_then(|c| c["delay"].as_i64());
+            let now = rules
+                .delays
+                .get(&(blocker, blocked))
+                .map(|d| d.num_seconds());
+            if !rules.blocks.contains(&(blocker, blocked)) || now != delay(&before) {
                 return changed_since();
             }
-            kind = "unblock";
+            if after.is_some() {
+                // A change of delay goes back to the delay it had.
+                set_delay(&mut tx, blocker, blocked, delay(&after)).await?;
+            } else {
+                delete_block(&mut tx, blocker, blocked).await?;
+                kind = "unblock";
+            }
         }
         "unblock" => {
             let (Some(blocker), Some(blocked)) =
@@ -1593,7 +1805,8 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
             if let Some(why) = rules.refuse_block(blocker, blocked) {
                 return conflict(why);
             }
-            insert_block(&mut tx, graph, blocker, blocked).await?;
+            let delay = after.as_ref().and_then(|a| a["delay"].as_i64());
+            insert_block(&mut tx, graph, blocker, blocked, delay).await?;
             kind = "block";
         }
         "link" => {

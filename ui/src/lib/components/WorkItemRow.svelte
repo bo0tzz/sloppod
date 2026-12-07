@@ -2,6 +2,7 @@
   import { Badge, Icon, IconButton } from '@immich/ui';
   import { mdiChevronDown, mdiChevronRight, mdiPlayCircleOutline, mdiPlus } from '@mdi/js';
   import type { WorkItem } from '#lib/api.ts';
+  import { absoluteTime, clockTime } from '#lib/format.ts';
   import { ancestors, linkHref, linkLabel, linkShort, progress, settled, stateColor, waitingOn } from '#lib/work.ts';
 
   /**
@@ -108,6 +109,11 @@
     {#if waiting.length > 0}
       <span class="text-muted max-w-full truncate text-xs" title="Blocked by {waiting.join(', ')}" data-testid="blocked-by">
         Blocked by {waiting.join(', ')}
+      </span>
+    {/if}
+    {#if item.waits_until && !settled(item)}
+      <span class="text-muted shrink-0 text-xs" title="A time blocker holds it until {absoluteTime(item.waits_until)}" data-testid="work-waits-until">
+        Waits until {clockTime(item.waits_until)}
       </span>
     {/if}
     {#each item.links as link (link.id)}

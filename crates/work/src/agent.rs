@@ -228,7 +228,10 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                 user can undo: add an item (`add_item`, last among its siblings; an item's first part \
                 needs `split: true`, since one with parts and no links of its own is done once they are), edit one (`edit_item`; changing \
                 the description clears the item's `unattended` mark), move it \
-                between open, active and done (`set_state`), say one blocks another (`block`, `unblock`), and link \
+                between open, active and done (`set_state`), say one blocks another (`block`, `unblock`; with a \
+                `delay` it also waits that long after the blocker is done, e.g. for data to build up after a \
+                deploy), or that an item waits until a date (`block` with `until`; `unblock` without `blocks` \
+                clears it), and link \
                 an issue, pull request, session or proposal (`link`, with `role` completes or related; a session \
                 link defaults to this session) or change or remove a link (`link_status`, `unlink`). Hand back an \
                 item you leave unfinished with `wrap_up`: push your branch first, and give a `note` of what's done \
@@ -248,6 +251,8 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "split": {"type": "boolean", "description": "For add_item: the parent has no parts yet, and you're splitting all of its remaining work into parts"},
                     "state": {"type": "string", "enum": ["open", "active", "done"]},
                     "blocks": {"type": "string", "description": "For block and unblock: the item that `item` blocks"},
+                    "delay": {"type": "string", "description": "For block: how long `blocks` waits after `item` is done, e.g. \"7d\", \"12h\" or \"2w\"; given again it changes, and left out it clears"},
+                    "until": {"type": "string", "description": "For block without `blocks`: the date `item` waits until, \"2026-12-20\" (midnight UTC) or an RFC 3339 time"},
                     "kind": {"type": "string", "enum": ["issue", "pull_request", "session", "proposal"]},
                     "target": {"type": "string", "description": "owner/repo#n for an issue or pull request, an id for a session or proposal"},
                     "role": {"type": "string", "enum": ["completes", "related"]},
@@ -341,15 +346,33 @@ pub async fn call(
                     .map_err(work_error)?,
             )
         }
+        action @ ("block" | "unblock") if arguments.get("blocks").is_none() => {
+            let item = in_graph(db, owner, graph, item()?).await?;
+            let until = match (action, text("until")) {
+                ("block", Some(until)) => Some(parse_until(&until)?),
+                ("block", None) => {
+                    return Err("give `blocks`, the item `item` blocks, or `until`, a date".into());
+                }
+                (_, _) => None,
+            };
+            done(
+                super::block_until(db, actor, item.id, until)
+                    .await
+                    .map_err(work_error)?,
+            )
+        }
         action @ ("block" | "unblock") => {
             let blocker = in_graph(db, owner, graph, item()?).await?;
             let blocked = in_graph(db, owner, graph, uuid_arg(arguments, "blocks")?).await?;
             let changed = if action == "block" {
-                super::add_block(db, actor, blocker.id, blocked.id).await
+                let delay = text("delay").map(|d| parse_delay(&d)).transpose()?;
+                super::add_block(db, actor, blocker.id, blocked.id, delay).await
             } else {
                 super::remove_block(db, actor, blocker.id, blocked.id).await
             };
-            done(changed.map_err(work_error)?)
+            changed.map_err(work_error)?;
+            // Answer with the blocked item, whose line shows what holds it.
+            done(in_graph(db, owner, graph, blocked.id).await?)
         }
         "link" => {
             let item = in_graph(db, owner, graph, item()?).await?;
@@ -426,6 +449,36 @@ pub async fn call(
         }
         other => Err(format!("{other:?} isn't one of update_work's actions")),
     }
+}
+
+/// A delay as agents write one: a whole number of minutes, hours, days or weeks, `30m`, `12h`, `7d` or `2w`.
+fn parse_delay(delay: &str) -> std::result::Result<chrono::Duration, String> {
+    let refused = || format!("{delay:?} isn't a delay: write one as 30m, 12h, 7d or 2w");
+    let delay = delay.trim();
+    let unit = delay.chars().last().ok_or_else(refused)?;
+    let count: i64 = delay[..delay.len() - unit.len_utf8()]
+        .trim()
+        .parse()
+        .map_err(|_| refused())?;
+    let parsed = match unit {
+        'm' => chrono::Duration::try_minutes(count),
+        'h' => chrono::Duration::try_hours(count),
+        'd' => chrono::Duration::try_days(count),
+        'w' => chrono::Duration::try_weeks(count),
+        _ => None,
+    };
+    parsed.ok_or_else(refused)
+}
+
+/// A date an item waits until: `2026-12-20`, midnight UTC, or an RFC 3339 time.
+fn parse_until(until: &str) -> std::result::Result<chrono::DateTime<chrono::Utc>, String> {
+    let until = until.trim();
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(until, "%Y-%m-%d") {
+        return Ok(date.and_time(chrono::NaiveTime::MIN).and_utc());
+    }
+    chrono::DateTime::parse_from_rfc3339(until)
+        .map(|t| t.to_utc())
+        .map_err(|_| format!("{until:?} isn't a date: write 2026-12-20, or an RFC 3339 time"))
 }
 
 /// Why a plan change was refused, and what to do instead.
@@ -1233,6 +1286,68 @@ mod tests {
         let mut read = Grant::new(capability::WORK, json!({"graph": "g", "level": "read"}));
         inherited(&mut read);
         assert_eq!(read.param("level"), Some("read"));
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_session_sets_time_blockers(db: PgPool) {
+        let graph = super::super::create_graph(&db, "dev", "g")
+            .await
+            .unwrap()
+            .id;
+        let tracker = granted_at(&db, graph, "track").await;
+        let add = |title: &str| json!({"action": "add_item", "title": title});
+        let deploy = update(&db, &tracker, add("deploy")).await.unwrap()["id"].clone();
+        let report = update(&db, &tracker, add("report")).await.unwrap()["id"].clone();
+
+        let blocked = update(
+            &db,
+            &tracker,
+            json!({"action": "block", "item": deploy, "blocks": report, "delay": "7d"}),
+        )
+        .await
+        .unwrap();
+        let text = blocked["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("blocked by: {} (+7d)", deploy.as_str().unwrap())),
+            "{text}"
+        );
+        for wrong in ["7", "7y", "d", "7é", "99999999999999w"] {
+            let refused = update(
+                &db,
+                &tracker,
+                json!({"action": "block", "item": deploy, "blocks": report, "delay": wrong}),
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.contains("isn't a delay"), "{wrong}: {refused}");
+        }
+
+        let date = (chrono::Utc::now() + chrono::Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+        let dated = update(
+            &db,
+            &tracker,
+            json!({"action": "block", "item": deploy, "until": date}),
+        )
+        .await
+        .unwrap();
+        let text = dated["text"].as_str().unwrap();
+        assert!(text.ends_with(&format!("blocked by: {date}")), "{text}");
+        let listed = call(&db, &tracker, LIST, &json!({"view": "frontier"}))
+            .await
+            .unwrap();
+        assert_eq!(listed.trim(), "Nothing is ready to start.");
+        let cleared = update(&db, &tracker, json!({"action": "unblock", "item": deploy}))
+            .await
+            .unwrap();
+        assert!(!cleared["text"].as_str().unwrap().contains("blocked by"));
+        assert!(
+            update(&db, &tracker, json!({"action": "block", "item": deploy}))
+                .await
+                .unwrap_err()
+                .contains("`until`")
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

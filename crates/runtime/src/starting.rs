@@ -365,11 +365,16 @@ mod tests {
             rank: 1.0,
             unattended: false,
             wrapped_up: None,
+            blocked_until: None,
+            settled_at: None,
             created_at: now,
             updated_at: now,
             links,
             blocks: vec![],
             blocked_by: vec![],
+            delays: Default::default(),
+            waits_until: None,
+            waits_only_until: None,
         };
         let linked = item(
             1,

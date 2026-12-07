@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -79,6 +80,10 @@ pub struct Item {
     pub rank: f64,
     /// Whether the rules set its state, rather than someone by hand.
     pub automatic: bool,
+    /// When it was done or dropped, which a delayed edge counts from.
+    pub settled_at: Option<DateTime<Utc>>,
+    /// The date it waits for, if it's blocked until one.
+    pub until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,12 +94,15 @@ pub struct Link {
     pub status: LinkStatus,
 }
 
-/// One graph's items, `blocks` edges (blocker, blocked) and links.
-#[derive(Debug, Clone, Default)]
+/// One graph's items, `blocks` edges (blocker, blocked) and links, as of `now`, which time blockers are judged by.
+#[derive(Debug, Clone)]
 pub struct Graph {
     pub items: HashMap<Uuid, Item>,
     pub blocks: Vec<(Uuid, Uuid)>,
+    /// How long after its blocker is done a delayed edge keeps holding the blocked item.
+    pub delays: HashMap<(Uuid, Uuid), Duration>,
     pub links: Vec<Link>,
+    pub now: DateTime<Utc>,
 }
 
 impl Graph {
@@ -102,7 +110,9 @@ impl Graph {
         Graph {
             items: items.into_iter().map(|item| (item.id, item)).collect(),
             blocks,
+            delays: HashMap::new(),
             links,
+            now: Utc::now(),
         }
     }
 
@@ -332,13 +342,58 @@ impl Graph {
         }
     }
 
-    /// Whether something unfinished blocks the item, or one of the items it's part of.
+    /// Whether something unfinished blocks the item, or one of the items it's part of, or a time blocker still holds
+    /// it.
     fn blocked(&self, id: Uuid) -> bool {
+        self.waits_until(id).is_some() || self.blocked_by_work(id)
+    }
+
+    /// Whether something unfinished blocks the item, or one of the items it's part of.
+    fn blocked_by_work(&self, id: Uuid) -> bool {
         std::iter::once(id).chain(self.ancestors(id)).any(|at| {
             self.blocks.iter().any(|(blocker, blocked)| {
                 *blocked == at && self.items.get(blocker).is_some_and(|b| !b.state.settled())
             })
         })
+    }
+
+    /// When the item's time blockers let it go, if they hold it now and nothing else does: no unfinished blocker
+    /// (its own or inherited) and no unfinished part. Only then does the clock alone make it ready.
+    pub fn waits_only_until(&self, id: Uuid) -> Option<DateTime<Utc>> {
+        self.waits_until(id)
+            .filter(|_| self.children_settled(id) && !self.blocked_by_work(id))
+    }
+
+    /// When the item's own time blockers let it go: its date, and the time each delayed blocker that's done was done
+    /// plus the delay, whichever is latest. A delay counts only once its blocker is done: before that the blocker is
+    /// work, not time, and a dropped one releases at once, since nothing landed to wait after.
+    pub fn time_blocked_until(&self, id: Uuid) -> Option<DateTime<Utc>> {
+        let delayed = self
+            .delays
+            .iter()
+            .filter_map(|((blocker, blocked), delay)| {
+                let blocker = self.items.get(blocker).filter(|_| *blocked == id)?;
+                (blocker.state == State::Done)
+                    .then_some(blocker.settled_at)
+                    .flatten()
+                    .map(|done| done + *delay)
+            });
+        self.items
+            .get(&id)
+            .and_then(|item| item.until)
+            .into_iter()
+            .chain(delayed)
+            .max()
+    }
+
+    /// When the time blockers still holding the item (its own, or those of an item it's part of) let it go, if any
+    /// hold it now. What waits only for time is a leaf nothing can start: no work moves it.
+    pub fn waits_until(&self, id: Uuid) -> Option<DateTime<Utc>> {
+        std::iter::once(id)
+            .chain(self.ancestors(id))
+            .filter_map(|at| self.time_blocked_until(at))
+            .max()
+            .filter(|until| *until > self.now)
     }
 
     /// The ranks from the item's outermost ancestor down to it, which order items across the graph.
@@ -446,6 +501,8 @@ mod tests {
             state,
             rank,
             automatic: false,
+            settled_at: None,
+            until: None,
         }
     }
 
@@ -647,6 +704,45 @@ mod tests {
         graph.items.get_mut(&id(1)).unwrap().state = Done;
         // 2 ranks first among the top level.
         assert_eq!(graph.frontier(), [id(2), id(5), id(4)]);
+    }
+
+    #[test]
+    fn a_time_blocker_holds_an_item_until_its_time() {
+        // 1 blocks 2 with a week's delay; 3 waits for a date, and holds its part 4 with it.
+        let now = Utc::now();
+        let week = Duration::days(7);
+        let mut graph = Graph::new(
+            vec![
+                item(1, None, Open, 1.0),
+                item(2, None, Open, 2.0),
+                item(3, None, Open, 3.0),
+                item(4, Some(3), Open, 1.0),
+            ],
+            vec![(id(1), id(2))],
+            vec![],
+        );
+        graph.now = now;
+        graph.delays.insert((id(1), id(2)), week);
+        graph.items.get_mut(&id(3)).unwrap().until = Some(now + Duration::days(2));
+        // Before its blocker is done, the delay is no wait of its own: the blocker is work.
+        assert_eq!(graph.frontier(), [id(1)]);
+        assert_eq!(graph.waits_until(id(2)), None);
+        assert_eq!(graph.waits_until(id(4)), Some(now + Duration::days(2)));
+        // Done a day ago, 1 holds 2 for six days more.
+        let blocker = graph.items.get_mut(&id(1)).unwrap();
+        (blocker.state, blocker.settled_at) = (Done, Some(now - Duration::days(1)));
+        assert_eq!(graph.waits_until(id(2)), Some(now + Duration::days(6)));
+        assert!(graph.frontier().is_empty());
+        // Once the times pass, both are ready.
+        graph.now = now + Duration::days(6) + Duration::seconds(1);
+        assert_eq!(graph.frontier(), [id(2), id(4)]);
+        assert_eq!(graph.waits_until(id(2)), None);
+        // A dropped blocker releases at once: nothing landed to wait after.
+        graph.now = now;
+        graph.items.get_mut(&id(1)).unwrap().state = Dropped;
+        assert_eq!(graph.waits_until(id(2)), None);
+        // Time blockers are no work: what an item needs is unchanged by them.
+        assert_eq!(graph.needs(id(2)), [id(1), id(2)]);
     }
 
     #[test]

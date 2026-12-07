@@ -1,3 +1,4 @@
+use chrono::{Timelike, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -113,16 +114,18 @@ async fn the_frontier_follows_blocks_parts_and_ranks(db: PgPool) {
     .unwrap();
     assert_eq!(ready(&db, graph).await, ["first", "design", "build"]);
 
-    add_block(&db, DEV, design.id, build.id).await.unwrap();
+    add_block(&db, DEV, design.id, build.id, None)
+        .await
+        .unwrap();
     assert_eq!(ready(&db, graph).await, ["first", "design"]);
     // No cycles, through blocks or parts.
     assert!(matches!(
-        add_block(&db, DEV, build.id, design.id).await,
+        add_block(&db, DEV, build.id, design.id, None).await,
         Err(WorkError::Conflict(_))
     ));
     let part = add(&db, graph, "part", Some(build.id)).await;
     assert!(matches!(
-        add_block(&db, DEV, build.id, part.id).await,
+        add_block(&db, DEV, build.id, part.id, None).await,
         Err(WorkError::Conflict(_))
     ));
     let to_part = ItemMove {
@@ -137,7 +140,7 @@ async fn the_frontier_follows_blocks_parts_and_ranks(db: PgPool) {
     let other = create_graph(&db, "dev", "other").await.unwrap().id;
     let elsewhere = add(&db, other, "elsewhere", None).await;
     assert!(matches!(
-        add_block(&db, DEV, design.id, elsewhere.id).await,
+        add_block(&db, DEV, design.id, elsewhere.id, None).await,
         Err(WorkError::Invalid(_))
     ));
 
@@ -165,6 +168,87 @@ async fn the_frontier_follows_blocks_parts_and_ranks(db: PgPool) {
     remove_block(&db, DEV, design.id, build.id).await.unwrap();
     let item = super::item(&db, "dev", build.id).await.unwrap().unwrap();
     assert!(item.blocked_by.is_empty());
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn time_blockers_hold_items_until_their_time(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    let deploy = add(&db, graph, "deploy", None).await;
+    let report = add(&db, graph, "report", None).await;
+    let later = add(&db, graph, "later", None).await;
+    let week = chrono::Duration::days(7);
+    add_block(&db, DEV, deploy.id, report.id, Some(week))
+        .await
+        .unwrap();
+    assert!(matches!(
+        add_block(
+            &db,
+            DEV,
+            deploy.id,
+            report.id,
+            Some(chrono::Duration::seconds(5))
+        )
+        .await,
+        Err(WorkError::Invalid(_))
+    ));
+    let in_two_days = (Utc::now() + chrono::Duration::days(2))
+        .with_nanosecond(0)
+        .unwrap();
+    block_until(&db, DEV, later.id, Some(in_two_days))
+        .await
+        .unwrap();
+    assert!(matches!(
+        block_until(&db, DEV, later.id, Some(Utc::now() - week)).await,
+        Err(WorkError::Invalid(_))
+    ));
+    let held = super::item(&db, "dev", later.id).await.unwrap().unwrap();
+    assert_eq!(held.blocked_until, Some(in_two_days));
+    assert_eq!(held.waits_until, Some(in_two_days));
+    assert_eq!(ready(&db, graph).await, ["deploy"]);
+
+    // Done, the deploy holds the report for a week from then.
+    move_state(&db, DEV, deploy.id, State::Done).await.unwrap();
+    let report_now = super::item(&db, "dev", report.id).await.unwrap().unwrap();
+    assert_eq!(report_now.delays.get(&deploy.id), Some(&week.num_seconds()));
+    let done_at = super::item(&db, "dev", deploy.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .settled_at
+        .unwrap();
+    assert_eq!(report_now.waits_until, Some(done_at + week));
+    assert!(ready(&db, graph).await.is_empty());
+
+    // Once the time has passed, it's ready without anything else moving.
+    sqlx::query("update work_items set settled_at = settled_at - interval '8 days' where id = $1")
+        .bind(deploy.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(ready(&db, graph).await, ["report"]);
+
+    // Changing a delay, and the date, are undone like any change.
+    add_block(&db, DEV, deploy.id, report.id, Some(week * 2))
+        .await
+        .unwrap();
+    assert_eq!(ready(&db, graph).await, Vec::<String>::new());
+    let history = item_history(&db, "dev", report.id).await.unwrap().unwrap();
+    undo(&db, DEV, history.last().unwrap().id).await.unwrap();
+    assert_eq!(ready(&db, graph).await, ["report"]);
+    let history = item_history(&db, "dev", later.id).await.unwrap().unwrap();
+    let dated = history.iter().find(|e| e.kind == "until").unwrap();
+    undo(&db, DEV, dated.id).await.unwrap();
+    assert_eq!(ready(&db, graph).await, ["report", "later"]);
+    let history = item_history(&db, "dev", later.id).await.unwrap().unwrap();
+    undo(&db, DEV, history.last().unwrap().id).await.unwrap();
+    assert_eq!(ready(&db, graph).await, ["report"]);
+
+    // Removing a delayed edge and undoing that brings back its delay.
+    remove_block(&db, DEV, deploy.id, report.id).await.unwrap();
+    let history = item_history(&db, "dev", report.id).await.unwrap().unwrap();
+    undo(&db, DEV, history.last().unwrap().id).await.unwrap();
+    let report_now = super::item(&db, "dev", report.id).await.unwrap().unwrap();
+    assert_eq!(report_now.delays.get(&deploy.id), Some(&week.num_seconds()));
 }
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -284,7 +368,7 @@ async fn changes_are_recorded_and_undone_by_their_inverse(db: PgPool) {
 
     // Edges and links come back as they were.
     let other = add(&db, graph, "other", None).await;
-    add_block(&db, DEV, other.id, item.id).await.unwrap();
+    add_block(&db, DEV, other.id, item.id, None).await.unwrap();
     remove_block(&db, DEV, other.id, item.id).await.unwrap();
     let link = add_link(&db, DEV, item.id, &pull("o/r#3")).await.unwrap();
     remove_link(&db, DEV, link.id).await.unwrap();
@@ -381,7 +465,7 @@ async fn what_the_rules_finished_reopens_when_its_cause_goes(db: PgPool) {
     // A part can't block what it's part of: it waits on what blocks its parent.
     let child = add(&db, graph, "child", Some(fix.id)).await;
     assert!(matches!(
-        add_block(&db, DEV, child.id, fix.id).await,
+        add_block(&db, DEV, child.id, fix.id, None).await,
         Err(WorkError::Conflict(_))
     ));
 }

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -72,16 +73,56 @@ pub fn line(item: &Item, by_id: &HashMap<Uuid, &Item>) -> String {
     if let Some(wrap_up) = item.wrap_up() {
         line.push_str(&format!("; wrapped up, {}", wrapped_on(wrap_up)));
     }
-    let blockers: Vec<String> = item
+    let now = Utc::now();
+    let mut blockers: Vec<String> = item
         .blocked_by
         .iter()
-        .filter(|b| by_id.get(b).is_none_or(|b| !settled(b)))
-        .map(Uuid::to_string)
+        .filter_map(|b| {
+            let delay = item.delays.get(b).copied();
+            match by_id.get(b) {
+                Some(blocker) if settled(blocker) => {
+                    let until = held_until(blocker, delay?)?;
+                    (until > now).then(|| format!("{b} (done, waits until {})", when(until)))
+                }
+                _ => Some(match delay {
+                    Some(delay) => format!("{b} (+{})", self::delay(delay)),
+                    None => b.to_string(),
+                }),
+            }
+        })
         .collect();
+    blockers.extend(item.blocked_until.filter(|until| *until > now).map(when));
     if !blockers.is_empty() {
         line.push_str(&format!("; blocked by: {}", blockers.join(", ")));
     }
     line
+}
+
+/// When a done blocker with a delay lets the item it blocks go.
+fn held_until(blocker: &Item, delay: i64) -> Option<DateTime<Utc>> {
+    (blocker.state == "done")
+        .then_some(blocker.settled_at)
+        .flatten()
+        .map(|done| done + chrono::Duration::seconds(delay))
+}
+
+/// A delay in the largest unit it's a whole number of: `7d`, `12h`, `30m`.
+pub fn delay(seconds: i64) -> String {
+    match seconds {
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3_600 == 0 => format!("{}h", s / 3_600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+/// A time an item waits until: its date alone at midnight UTC, as `until` dates are written.
+fn when(at: DateTime<Utc>) -> String {
+    if at.time() == chrono::NaiveTime::MIN {
+        at.format("%Y-%m-%d").to_string()
+    } else {
+        at.format("%Y-%m-%d %H:%M UTC").to_string()
+    }
 }
 
 /// The `graph` view: items as a tree, each part indented under the item it's part of, in rank order. Done and dropped
@@ -163,7 +204,28 @@ pub fn item(item: &Item, all: &[Item], history: &[Event]) -> String {
         .map(|i| i.id)
         .collect();
     related("Parts", &parts, &mut out);
-    related("Blocked by", &item.blocked_by, &mut out);
+    if !item.blocked_by.is_empty() || item.blocked_until.is_some() {
+        out.push_str("Blocked by:\n");
+        for id in &item.blocked_by {
+            let blocker = by_id.get(id).map_or_else(|| id.to_string(), |b| head(b));
+            match item.delays.get(id) {
+                Some(&delay) => out.push_str(&format!(
+                    "  {blocker}, and {} after it's done\n",
+                    self::delay(delay)
+                )),
+                None => out.push_str(&format!("  {blocker}\n")),
+            }
+        }
+        if let Some(until) = item.blocked_until {
+            out.push_str(&format!("  the date {}\n", when(until)));
+        }
+    }
+    if let Some(until) = item.waits_until {
+        out.push_str(&format!(
+            "Its time blockers hold it until {}\n",
+            when(until)
+        ));
+    }
     related("Blocks", &item.blocks, &mut out);
     if !item.links.is_empty() {
         out.push_str("Links:\n");
@@ -237,11 +299,16 @@ mod tests {
             rank: n as f64,
             unattended: false,
             wrapped_up: None,
+            blocked_until: None,
+            settled_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             links: Vec::new(),
             blocks: Vec::new(),
             blocked_by: Vec::new(),
+            delays: Default::default(),
+            waits_until: None,
+            waits_only_until: None,
         }
     }
 
@@ -304,6 +371,39 @@ mod tests {
             frontier(&items[5..6], &items),
             [format!("{} [open] left over; part of: old", id(6))]
         );
+    }
+
+    /// A delayed blocker shows its delay until it's done, then when it lets go; a date shows until it passes.
+    #[test]
+    fn lines_show_time_blockers_until_their_time() {
+        let id = |n: u128| Uuid::from_u128(n);
+        let deploy = item(1, "deploy", "open", None);
+        let mut report = item(2, "report", "open", None);
+        report.blocked_by = vec![id(1)];
+        report.delays.insert(id(1), 7 * 86_400);
+        report.blocked_until = "2999-12-20T00:00:00Z".parse().ok();
+        let mut items = vec![deploy, report];
+        assert_eq!(
+            graph(&items, false)[1],
+            format!(
+                "{} [open] report; blocked by: {} (+7d), 2999-12-20",
+                id(2),
+                id(1)
+            )
+        );
+        items[0].state = "done".into();
+        items[0].settled_at = "2999-12-01T09:30:00Z".parse().ok();
+        assert_eq!(
+            graph(&items, false)[0],
+            format!(
+                "{} [open] report; blocked by: {} (done, waits until 2999-12-08 09:30 UTC), 2999-12-20",
+                id(2),
+                id(1)
+            )
+        );
+        items[0].settled_at = "2000-12-01T09:30:00Z".parse().ok();
+        items[1].blocked_until = "2000-12-20T00:00:00Z".parse().ok();
+        assert_eq!(graph(&items, false)[0], format!("{} [open] report", id(2)));
     }
 
     /// The item view has everything, links with their ids, and a history that doesn't repeat the description.
