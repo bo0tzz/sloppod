@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Button, IconButton, LoadingSpinner } from '@immich/ui';
+  import { Alert, IconButton, LoadingSpinner } from '@immich/ui';
   import { mdiCogOutline, mdiFileTreeOutline, mdiPlus } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api } from '#lib/api.ts';
@@ -31,7 +31,7 @@
     {#snippet actions()}
       <!-- The sidebar has these while it's open; on a phone there isn't one. -->
       {#if !sidebar.available || !sidebar.open}
-        <Button href="/new" leadingIcon={mdiPlus} shape="round" size="small">New session</Button>
+        <IconButton href="/new" icon={mdiPlus} aria-label="New session" shape="round" />
         <IconButton href="/work" icon={mdiFileTreeOutline} aria-label="Work" variant="ghost" shape="round" color="secondary" />
         <IconButton href="/settings" icon={mdiCogOutline} aria-label="Settings" variant="ghost" shape="round" color="secondary" />
       {/if}
