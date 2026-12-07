@@ -13,9 +13,9 @@
     type WorkItem,
   } from '#lib/api.ts';
   import { holdsSlot, runState } from '#lib/autopilot.ts';
-  import { absoluteTime, clockTime, hoursMinutes } from '#lib/format.ts';
-  import { quotas } from '#lib/quotas.svelte.ts';
+  import { clockTime, hoursMinutes } from '#lib/format.ts';
   import AutopilotPace from './AutopilotPace.svelte';
+  import AutopilotWindow from './AutopilotWindow.svelte';
   import ModelField from './ModelField.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
 
@@ -116,19 +116,20 @@
   let now = $state(Date.now());
 
   onMount(() => {
-    const unsubscribe = quotas.subscribe();
     const timer = setInterval(() => {
       now = Date.now();
       void refresh();
     }, REFRESH_MS);
-    return () => {
-      clearInterval(timer);
-      unsubscribe();
-    };
+    return () => clearInterval(timer);
   });
 
-  /** The five-hour window of the account a run is on, from its quota. */
-  const fiveHour = (account: string) => quotas.list.find((q) => q.credential_id === account)?.windows.find((w) => w.window === 'five_hour') ?? null;
+  /** A link to the run's waiting list (the home card's "on you") lands on it once the run has loaded, which is after the page's scroll. */
+  let landed = false;
+  $effect(() => {
+    if (landed || !autopilot?.run?.waiting_on?.length || location.hash !== '#autopilot-waiting') return;
+    landed = true;
+    document.getElementById('autopilot-waiting')?.scrollIntoView({ block: 'center' });
+  });
 
   /** A run's session's flags, as short badges. */
   function sessionFlags(run: AutopilotRun, s: AutopilotRunSession): { flag: string; label: string; help: string }[] {
@@ -238,13 +239,13 @@
   const toggle = (id: string) => (expanded = expanded.includes(id) ? expanded.filter((e) => e !== id) : [...expanded, id]);
 </script>
 
-{#snippet waiting(run: AutopilotRun)}
+{#snippet waiting(run: AutopilotRun, id?: string)}
   {@const groups = [
     { on: 'owner', label: 'On you', help: 'Mark it unattended or finish it', testid: 'autopilot-waiting-on-you' },
     { on: 'session', label: 'On sessions', help: 'A session is on it', testid: 'autopilot-waiting-on-sessions' },
   ].map((g) => ({ ...g, items: (run.waiting_on ?? []).filter((w) => w.on === g.on) }))}
   {#if groups.some((g) => g.items.length > 0)}
-    <dl class="flex flex-col gap-1 text-sm" data-testid="autopilot-waiting">
+    <dl class="flex flex-col gap-1 text-sm" {id} data-testid="autopilot-waiting">
       {#each groups.filter((g) => g.items.length > 0) as group (group.on)}
         <div class="flex flex-wrap items-center gap-2" data-testid={group.testid}>
           <dt class="text-muted w-24 shrink-0 text-xs" title={group.help}>{group.label}</dt>
@@ -327,7 +328,6 @@
     {@const windows = autopilot.windows}
     {#if run}
       {@const state = runState(run)}
-      {@const window = fiveHour(run.account)}
       <div class="flex flex-col gap-3 rounded-lg border p-3" data-testid="autopilot-run">
         <div class="flex flex-wrap items-center gap-2">
           <Heading tag="h3" size="tiny">Run going</Heading>
@@ -366,28 +366,11 @@
             </div>
           {/if}
         </dl>
-        {#if window}
-          {@const used = Math.min(1, window.utilization ?? 0)}
-          <div class="flex flex-col gap-1 text-sm" data-testid="autopilot-window" title={window.resets_at ? `Resets ${absoluteTime(window.resets_at)}` : undefined}>
-            <div class="flex flex-wrap items-baseline justify-between gap-x-4">
-              <span class="text-muted text-xs">Five-hour window</span>
-              <span class="flex gap-3 text-xs">
-                <span><span class="text-muted">Used</span> <span data-testid="autopilot-window-used">{Math.round(used * 100)}%</span></span>
-                <span><span class="text-muted">Left</span> <span data-testid="autopilot-window-left">{Math.round((1 - used) * 100)}%</span></span>
-                {#if window.resets_at}
-                  <span><span class="text-muted">Resets</span> <span data-testid="autopilot-window-resets">{clockTime(window.resets_at)}</span></span>
-                {/if}
-              </span>
-            </div>
-            <div class="bg-light-200 h-1.5 overflow-hidden rounded-full">
-              <div class="bg-primary h-full rounded-full" style:width="{used * 100}%"></div>
-            </div>
-          </div>
-        {/if}
+        <AutopilotWindow account={run.account} />
         {#if run.pace}
           <AutopilotPace pace={run.pace} taken={run.sessions.filter(holdsSlot).length} slots={autopilot.settings.slots} />
         {/if}
-        {@render waiting(run)}
+        {@render waiting(run, 'autopilot-waiting')}
         {@render sessions(run)}
         <div class="flex flex-wrap gap-2">
           <Button size="small" shape="round" color="secondary" disabled={busy} onclick={() => stop(run, 'finish')}>
