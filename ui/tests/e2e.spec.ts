@@ -4589,126 +4589,6 @@ test('since the last visit, the dashboard has the items handed back unfinished, 
   await expect(done.locator('[data-kind="merged"]').filter({ hasText: 'Dash: merged change' })).toHaveCount(0);
 });
 
-/** A run that stopped on `graph`, as the runtime keeps it (#137): see the mock's `autopilotPast`. */
-async function pastRun(page: Page, data: object): Promise<{ id: string }> {
-  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude').id;
-  return (await page.request.post('/_mock/autopilot-past', { data: { account, ...data } })).json();
-}
-
-const hoursFromNow = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
-
-test("an autopilot run's view has its digest, windows and week, and only what its sessions did", async ({ page }) => {
-  await lastVisit(page, 3600_000);
-  const name = await workGraph(page, ['Run: its item', 'Run: not its item']);
-  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
-  const items: { id: string; title: string }[] = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items;
-  const item = (title: string) => items.find((i) => i.title === title)!.id;
-  const ours = await quietSession(page, 'run: ours');
-  const theirs = await quietSession(page, 'run: theirs');
-  const writer = await quietSession(page, 'run: the digest');
-  for (const [session, title] of [
-    [ours, 'Run: our change'],
-    [theirs, 'Run: their change'],
-  ]) {
-    await mockProposal(page, {
-      session,
-      kind: 'github.pr.create',
-      status: 'pending',
-      payload: { repo: 'bo0tzz/sloppod', head: `run-${title.length}-${session.slice(0, 4)}`, base: 'main', title, body: '', draft: false },
-    });
-    await page.request.post(`/_mock/failure?session=${session}&title=${encodeURIComponent(`The turn failed: ${title}`)}`);
-  }
-  for (const title of ['Run: its item', 'Run: not its item']) await page.request.post(`/api/v1/work/items/${item(title)}/state`, { data: { state: 'done' } });
-  const digest = `## Morning\n\nReview [our change](/sessions/${ours}) first: it moves the code theirs builds on.`;
-  const run = await pastRun(page, {
-    graph,
-    started_at: hoursFromNow(-8),
-    stopped_at: hoursFromNow(-0.5),
-    stop_reason: 'ended',
-    sessions: [{ session_id: ours, item_id: item('Run: its item'), title: 'Our session' }],
-    // Started an hour into a window: it went through that one and two more.
-    quota_at_start: { five_hour: { utilization: 0.2, resets_at: hoursFromNow(-7) }, seven_day: { utilization: 0.4, resets_at: hoursFromNow(72) } },
-    quota_at_stop: { five_hour: { utilization: 0.9, resets_at: hoursFromNow(3) }, seven_day: { utilization: 0.55, resets_at: hoursFromNow(72) } },
-    digest_session: writer,
-    digest,
-    digest_at: hoursFromNow(-0.6),
-  });
-
-  // The home page lists it as stopped since the last visit, leading to its view.
-  await page.goto('/');
-  const listed = page.getByTestId('dashboard-run').and(page.locator(`[data-run="${run.id}"]`));
-  await expect(listed).toContainText(name);
-  await expect(listed).toContainText('its digest and what it did');
-  await listed.getByRole('link').click();
-  await expect(page).toHaveURL(new RegExp(`\\?run=${run.id}`));
-  await expect(page.getByTestId('session-title')).toHaveText('Autopilot run');
-
-  const view = page.getByTestId('run-view');
-  await expect(view.getByTestId('run-view-graph')).toHaveText(name);
-  await expect(view.getByTestId('run-view-how')).toHaveText('ended at its time');
-  // The digest is at the top, rendered, linking into the list.
-  const shown = view.getByTestId('run-view-digest');
-  await expect(shown.getByRole('heading', { name: 'Morning' })).toBeVisible();
-  await expect(shown.getByRole('link', { name: 'our change' })).toHaveAttribute('href', `/sessions/${ours}`);
-  await expect(shown.getByTestId('run-view-digest-session')).toHaveAttribute('href', `/sessions/${writer}`);
-  await expect(view.getByTestId('run-view-account')).toHaveText('Personal');
-  await expect(view.getByTestId('run-view-windows')).toHaveAttribute('data-count', '3');
-  await expect(view.getByTestId('run-view-week')).toHaveText('15% spent, 40% to 55%');
-
-  // The lists keep to its sessions and its items, counted from its start.
-  await expect(page.getByTestId('dashboard-since').getByRole('heading')).toHaveText('During the run');
-  const toReview = page.getByTestId('dashboard-to-review');
-  await expect(toReview.getByTestId('dashboard-proposal').filter({ hasText: 'Run: our change' })).toBeVisible();
-  await expect(toReview.getByTestId('dashboard-proposal').filter({ hasText: 'Run: their change' })).toHaveCount(0);
-  const failures = page.getByTestId('dashboard-failures');
-  await expect(failures.getByTestId('dashboard-failure')).toHaveCount(1);
-  await expect(failures).toContainText('Run: our change');
-  const done = page.getByTestId('dashboard-done');
-  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Run: its item' })).toBeVisible();
-  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Run: not its item' })).toHaveCount(0);
-  await expect(page.getByTestId('work-frontier')).toHaveCount(0);
-
-  // The graph's past runs lead to it too.
-  await page.goto(`/work/${graph}?view=autopilot`);
-  const past = page.getByTestId('autopilot-past-run').and(page.locator(`[data-run="${run.id}"]`));
-  await expect(past.getByTestId('autopilot-past-view')).toHaveText('Digest');
-  await past.getByTestId('autopilot-past-view').click();
-  await expect(page.getByTestId('run-view')).toHaveAttribute('data-run', run.id);
-});
-
-test("a run's view says where its digest is, and the digest can be turned off", async ({ page }) => {
-  const name = await workGraph(page, []);
-  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
-  const writer = await quietSession(page, 'run: writing the digest');
-  const view = (id: string) => page.goto(`/?run=${id}`);
-  const digest = page.getByTestId('run-view-digest');
-  const at = { graph, started_at: hoursFromNow(-3), stopped_at: hoursFromNow(-1) };
-
-  await view((await pastRun(page, { ...at, digest_session: writer })).id);
-  await expect(digest.getByTestId('run-view-digest-pending').getByRole('link')).toHaveAttribute('href', `/sessions/${writer}`);
-  await view((await pastRun(page, { ...at, digest_error: 'no agent' })).id);
-  await expect(digest.getByTestId('run-view-digest-error')).toHaveText("The digest session didn't start: no agent");
-  // A run from before its quota was kept has no windows or week to show.
-  await expect(page.getByTestId('run-view-windows')).toHaveCount(0);
-  await expect(page.getByTestId('run-view-week')).toHaveCount(0);
-  const stopped = await pastRun(page, { ...at, stop_reason: 'stopped' });
-  await view(stopped.id);
-  await expect(digest.getByTestId('run-view-digest-none')).toBeVisible();
-
-  // Turned off in the settings, the run's view says so.
-  await page.goto(`/work/${graph}?view=autopilot`);
-  const settings = page.getByTestId('autopilot-settings');
-  await settings.getByTestId('autopilot-digest').click();
-  await settings.getByRole('button', { name: 'Save settings' }).click();
-  await expect.poll(async () => (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings.digest).toBe(false);
-  await view(stopped.id);
-  await expect(digest.getByTestId('run-view-digest-off')).toBeVisible();
-
-  // Someone else's run, or none, isn't there.
-  expect((await page.request.get('/api/v1/dashboard?run=00000000-0000-7000-8000-000000000000')).status()).toBe(404);
-  expect((await page.request.get(`/api/v1/dashboard?run=${stopped.id}&since=${hoursFromNow(-1)}`)).status()).toBe(400);
-});
-
 test('deleting a session deletes its sub-sessions, also below one already deleted', async ({ page }) => {
   await createSession(page, 'Root of a tree in sloppod');
   const a = page.url().split('/').pop();
@@ -8536,4 +8416,124 @@ test("a repository's board shows its sessions with their items, branches, pull r
   await page.reload();
   await expect(page.getByTestId('board-sessions')).toBeVisible();
   await expect(page.getByTestId('board-session').filter({ hasText: title })).toHaveCount(0);
+});
+
+/** A run that stopped on `graph`, as the runtime keeps it (#137): see the mock's `autopilotPast`. */
+async function pastRun(page: Page, data: object): Promise<{ id: string }> {
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude').id;
+  return (await page.request.post('/_mock/autopilot-past', { data: { account, ...data } })).json();
+}
+
+const hoursFromNow = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+
+test("an autopilot run's view has its digest, windows and week, and only what its sessions did", async ({ page }) => {
+  await lastVisit(page, 3600_000);
+  const name = await workGraph(page, ['Run: its item', 'Run: not its item']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const items: { id: string; title: string }[] = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items;
+  const item = (title: string) => items.find((i) => i.title === title)!.id;
+  const ours = await quietSession(page, 'run: ours');
+  const theirs = await quietSession(page, 'run: theirs');
+  const writer = await quietSession(page, 'run: the digest');
+  for (const [session, title] of [
+    [ours, 'Run: our change'],
+    [theirs, 'Run: their change'],
+  ]) {
+    await mockProposal(page, {
+      session,
+      kind: 'github.pr.create',
+      status: 'pending',
+      payload: { repo: 'bo0tzz/sloppod', head: `run-${title.length}-${session.slice(0, 4)}`, base: 'main', title, body: '', draft: false },
+    });
+    await page.request.post(`/_mock/failure?session=${session}&title=${encodeURIComponent(`The turn failed: ${title}`)}`);
+  }
+  for (const title of ['Run: its item', 'Run: not its item']) await page.request.post(`/api/v1/work/items/${item(title)}/state`, { data: { state: 'done' } });
+  const digest = `## Morning\n\nReview [our change](/sessions/${ours}) first: it moves the code theirs builds on.`;
+  const run = await pastRun(page, {
+    graph,
+    started_at: hoursFromNow(-8),
+    stopped_at: hoursFromNow(-0.5),
+    stop_reason: 'ended',
+    sessions: [{ session_id: ours, item_id: item('Run: its item'), title: 'Our session' }],
+    // Started an hour into a window: it went through that one and two more.
+    quota_at_start: { five_hour: { utilization: 0.2, resets_at: hoursFromNow(-7) }, seven_day: { utilization: 0.4, resets_at: hoursFromNow(72) } },
+    quota_at_stop: { five_hour: { utilization: 0.9, resets_at: hoursFromNow(3) }, seven_day: { utilization: 0.55, resets_at: hoursFromNow(72) } },
+    digest_session: writer,
+    digest,
+    digest_at: hoursFromNow(-0.6),
+  });
+
+  // The home page lists it as stopped since the last visit, leading to its view.
+  await page.goto('/');
+  const listed = page.getByTestId('dashboard-run').and(page.locator(`[data-run="${run.id}"]`));
+  await expect(listed).toContainText(name);
+  await expect(listed).toContainText('its digest and what it did');
+  await listed.getByRole('link').click();
+  await expect(page).toHaveURL(new RegExp(`\\?run=${run.id}`));
+  await expect(page.getByTestId('session-title')).toHaveText('Autopilot run');
+
+  const view = page.getByTestId('run-view');
+  await expect(view.getByTestId('run-view-graph')).toHaveText(name);
+  await expect(view.getByTestId('run-view-how')).toHaveText('ended at its time');
+  // The digest is at the top, rendered, linking into the list.
+  const shown = view.getByTestId('run-view-digest');
+  await expect(shown.getByRole('heading', { name: 'Morning' })).toBeVisible();
+  await expect(shown.getByRole('link', { name: 'our change' })).toHaveAttribute('href', `/sessions/${ours}`);
+  await expect(shown.getByTestId('run-view-digest-session')).toHaveAttribute('href', `/sessions/${writer}`);
+  await expect(view.getByTestId('run-view-account')).toHaveText('Personal');
+  await expect(view.getByTestId('run-view-windows')).toHaveAttribute('data-count', '3');
+  await expect(view.getByTestId('run-view-week')).toHaveText('15% spent, 40% to 55%');
+
+  // The lists keep to its sessions and its items, counted from its start.
+  await expect(page.getByTestId('dashboard-since').getByRole('heading')).toHaveText('During the run');
+  const toReview = page.getByTestId('dashboard-to-review');
+  await expect(toReview.getByTestId('dashboard-proposal').filter({ hasText: 'Run: our change' })).toBeVisible();
+  await expect(toReview.getByTestId('dashboard-proposal').filter({ hasText: 'Run: their change' })).toHaveCount(0);
+  const failures = page.getByTestId('dashboard-failures');
+  await expect(failures.getByTestId('dashboard-failure')).toHaveCount(1);
+  await expect(failures).toContainText('Run: our change');
+  const done = page.getByTestId('dashboard-done');
+  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Run: its item' })).toBeVisible();
+  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Run: not its item' })).toHaveCount(0);
+  await expect(page.getByTestId('work-frontier')).toHaveCount(0);
+
+  // The graph's past runs lead to it too.
+  await page.goto(`/work/${graph}?view=autopilot`);
+  const past = page.getByTestId('autopilot-past-run').and(page.locator(`[data-run="${run.id}"]`));
+  await expect(past.getByTestId('autopilot-past-view')).toHaveText('Digest');
+  await past.getByTestId('autopilot-past-view').click();
+  await expect(page.getByTestId('run-view')).toHaveAttribute('data-run', run.id);
+});
+
+test("a run's view says where its digest is, and the digest can be turned off", async ({ page }) => {
+  const name = await workGraph(page, []);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const writer = await quietSession(page, 'run: writing the digest');
+  const view = (id: string) => page.goto(`/?run=${id}`);
+  const digest = page.getByTestId('run-view-digest');
+  const at = { graph, started_at: hoursFromNow(-3), stopped_at: hoursFromNow(-1) };
+
+  await view((await pastRun(page, { ...at, digest_session: writer })).id);
+  await expect(digest.getByTestId('run-view-digest-pending').getByRole('link')).toHaveAttribute('href', `/sessions/${writer}`);
+  await view((await pastRun(page, { ...at, digest_error: 'no agent' })).id);
+  await expect(digest.getByTestId('run-view-digest-error')).toHaveText("The digest session didn't start: no agent");
+  // A run from before its quota was kept has no windows or week to show.
+  await expect(page.getByTestId('run-view-windows')).toHaveCount(0);
+  await expect(page.getByTestId('run-view-week')).toHaveCount(0);
+  const stopped = await pastRun(page, { ...at, stop_reason: 'stopped' });
+  await view(stopped.id);
+  await expect(digest.getByTestId('run-view-digest-none')).toBeVisible();
+
+  // Turned off in the settings, the run's view says so.
+  await page.goto(`/work/${graph}?view=autopilot`);
+  const settings = page.getByTestId('autopilot-settings');
+  await settings.getByTestId('autopilot-digest').click();
+  await settings.getByRole('button', { name: 'Save settings' }).click();
+  await expect.poll(async () => (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings.digest).toBe(false);
+  await view(stopped.id);
+  await expect(digest.getByTestId('run-view-digest-off')).toBeVisible();
+
+  // Someone else's run, or none, isn't there.
+  expect((await page.request.get('/api/v1/dashboard?run=00000000-0000-7000-8000-000000000000')).status()).toBe(404);
+  expect((await page.request.get(`/api/v1/dashboard?run=${stopped.id}&since=${hoursFromNow(-1)}`)).status()).toBe(400);
 });
