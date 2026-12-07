@@ -374,6 +374,7 @@ mod tests {
             blocked_by: vec![],
             delays: Default::default(),
             waits_until: None,
+            waits_only_until: None,
         };
         let linked = item(
             1,

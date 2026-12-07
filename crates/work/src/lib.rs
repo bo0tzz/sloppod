@@ -88,6 +88,10 @@ pub struct Item {
     /// When the time blockers holding it now (its own, or those of an item it's part of) let it go.
     #[sqlx(skip)]
     pub waits_until: Option<DateTime<Utc>>,
+    /// `waits_until`, when nothing but time holds it: no unfinished blocker or part.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub waits_only_until: Option<DateTime<Utc>>,
 }
 
 impl Item {
@@ -727,12 +731,16 @@ async fn items(db: &PgPool, graph: Uuid, only: Option<Uuid>) -> sqlx::Result<Vec
     }
     let mut rules = rules::Graph::new(
         items.iter().map(rules_item).collect(),
-        Vec::new(),
+        edges
+            .iter()
+            .map(|&(blocker, blocked, _)| (blocker, blocked))
+            .collect(),
         Vec::new(),
     );
     rules.delays = delays(edges.into_iter());
     for item in &mut items {
         item.waits_until = rules.waits_until(item.id);
+        item.waits_only_until = rules.waits_only_until(item.id);
     }
     if let Some(only) = only {
         items.retain(|item| item.id == only);

@@ -308,6 +308,7 @@ mod tests {
             blocked_by: Vec::new(),
             delays: Default::default(),
             waits_until: None,
+            waits_only_until: None,
         }
     }
 

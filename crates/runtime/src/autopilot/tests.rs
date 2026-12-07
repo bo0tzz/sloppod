@@ -374,6 +374,7 @@ fn the_first_message_says_nobody_is_there() {
         blocked_by: vec![],
         delays: Default::default(),
         waits_until: None,
+        waits_only_until: None,
     };
     let text = first_message(&item, "sloppod", &default_excluded_paths());
     assert!(text.starts_with("Work on \"Fix the thing\".\n\nDone means: the thing works."));
@@ -648,6 +649,7 @@ fn a_wrapped_up_item_tells_the_next_session_where_to_carry_on() {
         blocked_by: vec![],
         delays: Default::default(),
         waits_until: None,
+        waits_only_until: None,
     };
     let text = first_message(&item, "sloppod", &[]);
     assert!(text.contains(&format!("An earlier session ({earlier})")));
@@ -819,6 +821,7 @@ fn a_groomer_gets_the_open_needed_items_that_are_not_marked() {
         blocked_by: vec![],
         delays: Default::default(),
         waits_until: None,
+        waits_only_until: None,
     };
     let needs = [
         item("unmarked", "open", false),
@@ -1395,6 +1398,36 @@ async fn an_aimed_run_says_its_target_waits_on_a_date_and_isnt_stuck_before_it(d
         .unwrap();
     assert!(!nothing_ready(&db, &run, Utc::now()).await.unwrap().1);
     assert!(reread(&db, &run).await.stuck_since.is_some());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_date_doesnt_keep_a_run_going_while_work_still_holds_its_item(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let unmarked = item(&db, graph, "unmarked", false).await;
+    let target = item(&db, graph, "target", true).await;
+    work::add_block(&db, DEV, unmarked, target, None)
+        .await
+        .unwrap();
+    work::block_until(&db, DEV, target, Some(Utc::now() + Duration::days(2)))
+        .await
+        .unwrap();
+    let run = aimed_run(&db, graph, target).await;
+    let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+    let (waiting, due) = nothing_ready(&db, &run, now).await.unwrap();
+    // Its date passing wouldn't make the target ready: the blocker on the owner still holds it.
+    let got: Vec<(&str, &str)> = waiting
+        .iter()
+        .map(|w| (w.title.as_str(), w.on.as_str()))
+        .collect();
+    assert_eq!(got, [("unmarked", "owner")]);
+    assert!(!due);
+    assert!(
+        nothing_ready(&db, &run, now + Duration::hours(12))
+            .await
+            .unwrap()
+            .1,
+        "stuck for 12 hours"
+    );
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]

@@ -345,12 +345,23 @@ impl Graph {
     /// Whether something unfinished blocks the item, or one of the items it's part of, or a time blocker still holds
     /// it.
     fn blocked(&self, id: Uuid) -> bool {
-        self.waits_until(id).is_some()
-            || std::iter::once(id).chain(self.ancestors(id)).any(|at| {
-                self.blocks.iter().any(|(blocker, blocked)| {
-                    *blocked == at && self.items.get(blocker).is_some_and(|b| !b.state.settled())
-                })
+        self.waits_until(id).is_some() || self.blocked_by_work(id)
+    }
+
+    /// Whether something unfinished blocks the item, or one of the items it's part of.
+    fn blocked_by_work(&self, id: Uuid) -> bool {
+        std::iter::once(id).chain(self.ancestors(id)).any(|at| {
+            self.blocks.iter().any(|(blocker, blocked)| {
+                *blocked == at && self.items.get(blocker).is_some_and(|b| !b.state.settled())
             })
+        })
+    }
+
+    /// When the item's time blockers let it go, if they hold it now and nothing else does: no unfinished blocker
+    /// (its own or inherited) and no unfinished part. Only then does the clock alone make it ready.
+    pub fn waits_only_until(&self, id: Uuid) -> Option<DateTime<Utc>> {
+        self.waits_until(id)
+            .filter(|_| self.children_settled(id) && !self.blocked_by_work(id))
     }
 
     /// When the item's own time blockers let it go: its date, and the time each delayed blocker that's done was done

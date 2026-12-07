@@ -880,8 +880,8 @@ pub async fn waiting_on(db: &PgPool, run: &Run) -> sqlx::Result<Vec<Waiting>> {
             {
                 waiting.push(wait("owner", None));
             }
-            "open" if item.waits_until.is_some() => waiting.push(Waiting {
-                until: item.waits_until,
+            "open" if item.waits_only_until.is_some() => waiting.push(Waiting {
+                until: item.waits_only_until,
                 ..wait("time", None)
             }),
             _ => {}
