@@ -61,7 +61,9 @@ impl Auth {
             });
         };
         let Some(audience) = oidc.audience.as_deref().filter(|a| !a.is_empty()) else {
-            anyhow::bail!("auth.oidc.issuer is set without auth.oidc.audience, the gateway's client id");
+            anyhow::bail!(
+                "auth.oidc.issuer is set without auth.oidc.audience, the gateway's client id"
+            );
         };
         if default_user.is_some() {
             anyhow::bail!(
@@ -324,7 +326,10 @@ mod tests {
         named.insert("x-forwarded-user", "bob".parse().unwrap());
         assert_eq!(auth(None).user(&named, &db).await.unwrap(), "bob");
         assert_eq!(
-            auth(Some("dev")).user(&HeaderMap::new(), &db).await.unwrap(),
+            auth(Some("dev"))
+                .user(&HeaderMap::new(), &db)
+                .await
+                .unwrap(),
             "dev"
         );
         let (status, _) = auth(None).user(&HeaderMap::new(), &db).await.unwrap_err();

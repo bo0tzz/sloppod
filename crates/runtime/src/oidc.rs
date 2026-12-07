@@ -135,13 +135,15 @@ impl Verifier {
 
     /// The user a token names, once it passes every check.
     pub async fn verify(&self, token: &str) -> Result<String, Refusal> {
-        let header =
-            jsonwebtoken::decode_header(token).map_err(|_| invalid("malformed token"))?;
+        let header = jsonwebtoken::decode_header(token).map_err(|_| invalid("malformed token"))?;
         if !ALGORITHMS.contains(&header.alg) {
             return Err(invalid("algorithm not allowed"));
         }
         let key = self.key(header.kid.as_deref()).await?;
-        let data = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &self.validation)
+        // The library wants every algorithm it allows to be of the key's family, so each token allows only its own.
+        let mut validation = self.validation.clone();
+        validation.algorithms = vec![header.alg];
+        let data = jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation)
             .map_err(|e| invalid(reason(e.kind())))?;
         match data.claims.get(&self.settings.user_claim) {
             Some(Value::String(user)) if !user.trim().is_empty() => Ok(user.trim().to_owned()),
@@ -348,7 +350,10 @@ pub(crate) mod tests {
         let verifier = Verifier::new(settings(&base, None), reqwest::Client::new());
         let mut claims = claims();
         claims["iss"] = json!(base);
-        assert_eq!(verifier.verify(&signer.sign(claims)).await, Ok("alice".to_owned()));
+        assert_eq!(
+            verifier.verify(&signer.sign(claims)).await,
+            Ok("alice".to_owned())
+        );
     }
 
     fn refused(reason: &str) -> Result<String, Refusal> {
@@ -361,7 +366,10 @@ pub(crate) mod tests {
         let signer = Signer::rsa();
         provider.publish(vec![signer.jwk()]);
         let verifier = verifier(&provider).await;
-        assert_eq!(verifier.verify(&signer.sign(claims())).await, Ok("alice".to_owned()));
+        assert_eq!(
+            verifier.verify(&signer.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
         assert_eq!(
             verifier.verify(&Signer::ec().sign(claims())).await,
             refused("unknown signing key")
@@ -385,9 +393,18 @@ pub(crate) mod tests {
             (with("nbf", json!(now + 120)), "not valid yet"),
             (with("aud", json!("someone-else")), "audience mismatch"),
             (with("aud", json!(["a", "b"])), "audience mismatch"),
-            (with("iss", json!("https://evil.example.com")), "issuer mismatch"),
-            (with("preferred_username", json!("")), "no preferred_username claim"),
-            (with("preferred_username", json!(7)), "no preferred_username claim"),
+            (
+                with("iss", json!("https://evil.example.com")),
+                "issuer mismatch",
+            ),
+            (
+                with("preferred_username", json!("")),
+                "no preferred_username claim",
+            ),
+            (
+                with("preferred_username", json!(7)),
+                "no preferred_username claim",
+            ),
             ("not.a-token".to_owned(), "malformed token"),
         ] {
             assert_eq!(verifier.verify(&token).await, refused(reason), "{reason}");
@@ -399,7 +416,10 @@ pub(crate) mod tests {
         );
         let mut audiences = claims();
         audiences["aud"] = json!(["other", AUDIENCE]);
-        assert_eq!(verifier.verify(&signer.sign(audiences)).await, Ok("alice".to_owned()));
+        assert_eq!(
+            verifier.verify(&signer.sign(audiences)).await,
+            Ok("alice".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -419,8 +439,12 @@ pub(crate) mod tests {
         // HS256 keyed with the public key's bytes, as a confused verifier would accept.
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(signer.kid.to_owned());
-        let hmac = jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_secret(b"n")).unwrap();
-        assert_eq!(verifier.verify(&hmac).await, refused("algorithm not allowed"));
+        let hmac =
+            jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_secret(b"n")).unwrap();
+        assert_eq!(
+            verifier.verify(&hmac).await,
+            refused("algorithm not allowed")
+        );
     }
 
     #[tokio::test]
@@ -429,11 +453,24 @@ pub(crate) mod tests {
         let (old, new) = (Signer::rsa(), Signer::ec());
         provider.publish(vec![old.jwk()]);
         let verifier = verifier(&provider).await;
-        assert_eq!(verifier.verify(&old.sign(claims())).await, Ok("alice".to_owned()));
+        assert_eq!(
+            verifier.verify(&old.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
         assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
 
         provider.publish(vec![old.jwk(), new.jwk()]);
-        assert_eq!(verifier.verify(&new.sign(claims())).await, Ok("alice".to_owned()));
+        // Within 30 seconds of the last fetch, a new key id isn't fetched yet; after, it is.
+        assert_eq!(
+            verifier.verify(&new.sign(claims())).await,
+            refused("unknown signing key")
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
+        *verifier.last_refetch.lock().await = Some(Instant::now() - REFETCH_EVERY);
+        assert_eq!(
+            verifier.verify(&new.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
         assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
 
         // A made-up key id doesn't fetch again within 30 seconds.
@@ -441,11 +478,17 @@ pub(crate) mod tests {
         made_up.kid = Some("made-up".to_owned());
         let token = jsonwebtoken::encode(&made_up, &claims(), &new.key).unwrap();
         for _ in 0..5 {
-            assert_eq!(verifier.verify(&token).await, refused("unknown signing key"));
+            assert_eq!(
+                verifier.verify(&token).await,
+                refused("unknown signing key")
+            );
         }
         assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
         // Known keys keep working meanwhile, from the cache.
-        assert_eq!(verifier.verify(&old.sign(claims())).await, Ok("alice".to_owned()));
+        assert_eq!(
+            verifier.verify(&old.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
         assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
     }
 
