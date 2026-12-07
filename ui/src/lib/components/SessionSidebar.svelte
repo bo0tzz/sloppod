@@ -1,8 +1,12 @@
 <script lang="ts">
-  import { Icon, IconButton } from '@immich/ui';
+  import { Button, Icon, IconButton, type ActionItem } from '@immich/ui';
   import { mdiChevronDown, mdiChevronRight, mdiClose } from '@mdi/js';
   import type { Snippet } from 'svelte';
+  import type { PlanItem } from '#lib/acp/transcript.svelte.ts';
   import type { Session, WorkDone } from '#lib/api.ts';
+  import type { QueuedMessage } from '#lib/session.svelte.ts';
+  import SessionActivity from './SessionActivity.svelte';
+  import SessionInfo from './SessionInfo.svelte';
   import SessionTags from './SessionTags.svelte';
   import WorkDoneList from './WorkDoneList.svelte';
 
@@ -14,6 +18,14 @@
     workDone,
     session,
     onSessionChange,
+    plan,
+    running,
+    queue,
+    autoApproval,
+    onManageGrants,
+    onToggleReview,
+    onSetAutoApproval,
+    actions,
     docked,
     onClose,
   }: {
@@ -26,12 +38,26 @@
     workDone: WorkDone[];
     session: Session | null;
     onSessionChange: (session: Session) => void;
+    /** The agent's latest plan in the transcript loaded, if it holds one. */
+    plan: PlanItem | undefined;
+    /** A turn is running. */
+    running: boolean;
+    /** Messages waiting behind the running turn. */
+    queue: QueuedMessage[];
+    /** Whether a standing approval approves its pull requests. */
+    autoApproval: boolean;
+    onManageGrants: () => void;
+    onToggleReview: () => void;
+    onSetAutoApproval: (on: boolean) => void;
+    /** What can be done to the session, as they apply (ADR 25). */
+    actions: ActionItem[];
     /** Beside the chat; otherwise over it, on a narrow screen. */
     docked: boolean;
     onClose: () => void;
   } = $props();
 
   let snoozedOpen = $state(false);
+  const shownActions = $derived(actions.filter((action) => action.$if?.() ?? true));
 </script>
 
 <aside
@@ -71,11 +97,36 @@
       {/if}
     </section>
   {/if}
-  {#if session?.kind === 'work'}
-    <div class="border-t pt-3"><SessionTags {session} onChange={onSessionChange} /></div>
+  {#if session}
+    <SessionActivity {session} {plan} {running} {queue} />
   {/if}
-  <section class="mt-auto flex flex-col gap-2 border-t pt-3" aria-label="Work done">
+  <section class="flex flex-col gap-2 border-t pt-3" aria-label="Work done">
     <h2 class="text-sm font-semibold">Work done</h2>
     <WorkDoneList items={workDone} />
   </section>
+  {#if session}
+    <SessionInfo {session} {autoApproval} {onManageGrants} {onToggleReview} {onSetAutoApproval} />
+  {/if}
+  {#if session?.kind === 'work'}
+    <div class="border-t pt-3"><SessionTags {session} onChange={onSessionChange} /></div>
+  {/if}
+  {#if shownActions.length > 0}
+    <section class="flex flex-col gap-2 border-t pt-3" aria-label="Actions" data-testid="sidebar-actions">
+      <h2 class="text-sm font-semibold">Actions</h2>
+      <div class="flex flex-wrap gap-1.5">
+        {#each shownActions as action (action.title)}
+          <Button
+            size="small"
+            shape="round"
+            variant="outline"
+            color={action.color ?? 'secondary'}
+            leadingIcon={action.icon}
+            onclick={(event: MouseEvent) => action.onAction({ action, event })}
+          >
+            {action.title}
+          </Button>
+        {/each}
+      </div>
+    </section>
+  {/if}
 </aside>

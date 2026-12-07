@@ -3655,6 +3655,24 @@ const server = http.createServer(async (req, res) => {
       session.broadcast();
       return json(res, 200, session.data);
     }
+    // Puts a session on an endpoint's model (#461), with the grant that goes with it: `endpoint:<location>:<model>`,
+    // the location a credential's id (the grant names it) or an operator's LiteLLM proxy (it doesn't).
+    if (url.pathname === '/_mock/endpoint-model' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      const [, location, ...model] = (url.searchParams.get('model') ?? '').split(':');
+      const owned = /^[0-9a-f-]{36}$/.test(location);
+      session.data.model = `endpoint:${location}:${model.join(':')}`;
+      session.data.grants = session.data.grants.filter((grant) => grant.capability !== 'endpoint');
+      session.data.grants.push({
+        id: randomUUID(),
+        capability: 'endpoint',
+        params: { location, model: model.join(':'), ...(owned ? { credentials: [location] } : {}) },
+        created_at: now(),
+      });
+      session.broadcast();
+      return json(res, 200, session.data);
+    }
     // Settles a session (#509), as the runtime does once every pull request it opened has merged or closed, or, with
     // a `summary`, once it declared itself done.
     if (url.pathname === '/_mock/settle' && req.method === 'POST') {
