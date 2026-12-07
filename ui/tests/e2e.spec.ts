@@ -7492,14 +7492,16 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   await expect(run.getByTestId('autopilot-pace-slots')).toHaveText('3');
   await expect(run.getByTestId('autopilot-no-sessions')).toBeVisible();
 
-  // The home page has the run in brief, how it paces itself and not what it runs, a click from the graph's autopilot.
+  // The home page has the run as a row of figures, not what it runs: its graph's name links to the graph's autopilot.
   const graphUrl = page.url();
   await page.goto('/');
   const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
-  await expect(overview).toContainText('On Personal until');
-  await expect(overview).toContainText('with 0 sessions');
-  await expect(overview.getByTestId('autopilot-overview-pace').getByTestId('autopilot-pace-rate')).toHaveText('not measured');
-  await overview.click();
+  await expect(overview.getByTestId('autopilot-overview-ends')).toHaveText(/\d:\d\d/);
+  await expect(overview.getByTestId('autopilot-slots-figure')).toHaveText('0 / — / 3');
+  await expect(overview.getByTestId('autopilot-overview-state')).toHaveText('pacing');
+  await expect(overview.getByTestId('autopilot-overview-on-you')).toHaveCount(0);
+  await expect(overview.getByTestId('autopilot-pace')).toHaveCount(0);
+  await overview.getByTestId('autopilot-overview-graph').click();
   await expect(page).toHaveURL(/view=autopilot/);
   await page.goto(graphUrl);
 
@@ -7681,10 +7683,16 @@ test('an autopilot run with nothing it may start says what it waits on, and one 
   await expect(onSessions.getByRole('link', { name: 'Review' })).toHaveAttribute('href', `/sessions/${session}`);
   await expect(run).not.toContainText('Waiting on');
 
-  // The home page says so in brief.
+  // The home card counts what waits on you, and links to the list on the graph's autopilot.
   await page.goto('/');
   const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
-  await expect(overview.getByTestId('autopilot-overview-waiting')).toHaveText('Nothing it may start is ready: 1 item waits on you to mark or finish it.');
+  await expect(overview.getByTestId('autopilot-overview-target')).toHaveText('Ship');
+  await expect(overview.getByTestId('autopilot-overview-state')).toHaveAttribute('data-state', 'stuck');
+  const onYouLink = overview.getByTestId('autopilot-overview-on-you');
+  await expect(onYouLink).toHaveText('1 on you');
+  await expect(onYouLink).toHaveAttribute('href', `/work/${graph}?view=autopilot#autopilot-waiting`);
+  await onYouLink.click();
+  await expect(run.locator('#autopilot-waiting').getByTestId('autopilot-waiting-on-you')).toBeInViewport();
 
   // Stuck long enough, it ends, and says what it was waiting on.
   await page.request.post('/_mock/nothing-ready', { data: { graph, end: true } });
@@ -7764,14 +7772,15 @@ test('the run going shows its window, pace and sessions as figures and a table',
     await expect(docs.getByTestId('autopilot-session-slot-time')).toHaveText('10 min');
     await expect(docs.getByTestId('autopilot-session-flag')).toHaveText(['woken', 'wrap-up told']);
 
-    // The home card has the same figures, on a line.
+    // The home card has the same figures in brief: sessions against target and slots, and the window's meter.
     await page.goto('/');
     const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
-    await expect(overview.getByTestId('autopilot-pace-rate')).toHaveText('6.1%/h (by spend)');
-    await expect(overview.getByTestId('autopilot-pace-taken')).toHaveText('1');
+    await expect(overview.getByTestId('autopilot-slots-figure')).toHaveText('1 / 2 / 3');
+    await expect(overview.getByTestId('autopilot-slots-strip').locator('span')).toHaveCount(3);
+    await expect(overview.getByTestId('autopilot-window-used')).toHaveText('42%');
     // With nothing waiting on you, the runtime's reason still shows.
     await expect(overview.getByTestId('autopilot-overview-state')).toHaveText('waiting: every slot it may fill is taken');
-    await expect(overview.getByTestId('autopilot-overview-waiting')).toHaveCount(0);
+    await expect(overview.getByTestId('autopilot-overview-on-you')).toHaveCount(0);
   } finally {
     await page.request.post('/_mock/quotas', { data: [] });
     const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
