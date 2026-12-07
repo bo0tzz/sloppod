@@ -958,7 +958,12 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
     assert_eq!(s.ends_at, resets_at + Duration::hours(10));
     assert_eq!(s.windows, 3);
     // Nothing to estimate by without a query API.
-    assert_eq!(s.estimate, None);
+    assert_eq!((s.estimate, s.caps), (None, None));
+    assert_eq!((s.slots, s.ready), (3, 1));
+    assert_eq!(
+        (s.rate_per_session, s.other_use_per_hour, s.need),
+        (None, None, None)
+    );
 
     // With one: over the week, the five-hour window rose 100% and the week 10% in 10 hours of a session holding a
     // slot, with no spend to fit, so a five-hour window is a tenth of the week, and three sessions fill one.
@@ -983,16 +988,30 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         http: &http,
         base: &base,
     };
-    let estimate = async || {
+    let suggestion = async || {
         suggest::suggested(&db, "dev", now, Some(&query))
             .await
             .unwrap()
-            .suggestions[0]
-            .estimate
-            .unwrap()
+            .suggestions
+            .remove(0)
+    };
+    let estimate = async || {
+        let s = suggestion().await;
+        assert_eq!(s.estimate, s.caps.map(|caps| caps.estimate()));
+        s.estimate.unwrap()
     };
     // With no finished sessions to say what an item takes, by the windows alone: of the running window, what three
-    // sessions spend in its two hours (60%, short of the 80% left), and two whole ones: 2.6 windows, 0.26 of the week.
+    // sessions spend in its two hours (60%, short of the 80% left), and two whole ones: 2.6 windows, 0.26 of the week,
+    // short of the 45% left.
+    let s = suggestion().await;
+    let caps = s.caps.unwrap();
+    assert_eq!(
+        (caps.binding, caps.work, s.need),
+        (suggest::Cap::Windows, None, None)
+    );
+    assert!((caps.week - 0.45).abs() < 1e-6, "{caps:?}");
+    assert!((s.rate_per_session.unwrap() - 0.01).abs() < 1e-6, "{s:?}");
+    assert_eq!(s.other_use_per_hour, Some(0.0));
     let windows = estimate().await;
     assert!((windows - 0.26).abs() < 1e-6, "{windows}");
 
@@ -1013,6 +1032,9 @@ async fn a_run_is_suggested_when_the_weekly_reset_is_near_and_enough_is_left(db:
         .execute(&db)
         .await
         .unwrap();
+    let s = suggestion().await;
+    assert_eq!(s.caps.unwrap().binding, suggest::Cap::Work);
+    assert!((s.need.unwrap() - 0.01).abs() < 1e-6, "{s:?}");
     let one = estimate().await;
     assert!((one - 0.01).abs() < 1e-6, "{one}");
     // A second one ready, a part of an item marked unattended: a parent with an open part waits on it, so two.

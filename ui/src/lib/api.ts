@@ -445,8 +445,26 @@ export type AutopilotSuggestion = {
   /** The last five-hour boundary before the reset. */
   ends_at: string;
   windows: number;
-  /** How much of the week those windows could use, from the account's past week; null when that doesn't say. */
+  /** How much of the week those windows could use, from the account's past week: the least of `caps`; null when that doesn't say. */
   estimate: number | null;
+  /** What the estimate is the least of, in week; null with it. */
+  caps: AutopilotSuggestionCaps | null;
+  /** What the caps go by: the graph's slots, the items a run could start, and in week, a session's use per hour, the account's other use per hour and what a session takes to see an item through. */
+  slots: number;
+  ready: number;
+  rate_per_session: number | null;
+  other_use_per_hour: number | null;
+  need: number | null;
+};
+export type AutopilotSuggestionCaps = {
+  /** What the run's windows could use. */
+  windows: number;
+  /** What's left of the week less the account's other use until the run's end. */
+  week: number;
+  /** The ready items, each a session's need; null without a need to go by. */
+  work: number | null;
+  /** The one the estimate is. */
+  binding: 'windows' | 'week' | 'work';
 };
 
 export type ProposalStatus =
