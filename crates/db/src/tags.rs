@@ -291,30 +291,47 @@ async fn set(
 }
 
 /// Carries out an approved proposal of the agent's to put one of its owner's tags on its session or take it off,
-/// answering with what to tell it. The tag may have been renamed since; one deleted since is refused. Carried out
-/// again (a restart before its outcome was recorded), it says it's done.
+/// answering with what to tell it. The tag may have been renamed since; one deleted since is refused. The change is
+/// recorded with the proposal (`tag_proposals`) in the same transaction, so carried out again (a restart before its
+/// outcome was recorded) it answers as before and changes nothing: a change the owner made since stands.
 pub async fn set_on_session(
     db: &PgPool,
     owner: &str,
     session: Uuid,
     tag: Uuid,
     on: bool,
+    proposal: Uuid,
 ) -> Result<String, String> {
-    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
-    lock(&mut tx, owner).await.map_err(|e| e.to_string())?;
+    let fail = |e: sqlx::Error| e.to_string();
+    let mut tx = db.begin().await.map_err(fail)?;
+    lock(&mut tx, owner).await.map_err(fail)?;
+    let done: Option<String> =
+        sqlx::query_scalar("select message from tag_proposals where proposal = $1")
+            .bind(proposal)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(fail)?;
+    if let Some(message) = done {
+        return Ok(message);
+    }
     let name: Option<String> =
         sqlx::query_scalar("select name from tags where id = $1 and owner = $2")
             .bind(tag)
             .bind(owner)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(fail)?;
     let name = name.ok_or("the tag was deleted meanwhile")?;
-    set(&mut tx, session, tag, on)
+    set(&mut tx, session, tag, on).await.map_err(fail)?;
+    let message = tagged_message(&name, on);
+    sqlx::query("insert into tag_proposals (proposal, message) values ($1, $2)")
+        .bind(proposal)
+        .bind(&message)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(tagged_message(&name, on))
+        .map_err(fail)?;
+    tx.commit().await.map_err(fail)?;
+    Ok(message)
 }
 
 /// The owner's tag called `name`, for an agent naming it: what the tag tools refuse an unknown name with otherwise.
@@ -487,6 +504,20 @@ pub async fn merge(
     if owned != 2 {
         return Err(TagError::NotFound);
     }
+    let instructions = |id: Uuid| {
+        sqlx::query_scalar::<_, Option<String>>("select instructions from tags where id = $1")
+            .bind(id)
+    };
+    let kept = instructions(into).fetch_one(&mut *tx).await?;
+    let gained = instructions(from).fetch_one(&mut *tx).await?;
+    let merged: Vec<String> = kept.into_iter().chain(gained).collect();
+    let merged = (!merged.is_empty()).then(|| merged.join("\n\n"));
+    if merged.as_ref().is_some_and(|m| m.len() > MAX_INSTRUCTIONS) {
+        return Err(TagError::Invalid(format!(
+            "together their instructions are over {} KiB; shorten one first",
+            MAX_INSTRUCTIONS / 1024
+        )));
+    }
     let sessions = tagged(&mut *tx, from).await?;
     sqlx::query(
         "insert into session_tags (session_id, tag_id, added_at) \
@@ -498,11 +529,11 @@ pub async fn merge(
     .await?;
     sqlx::query(
         "update tags set rules = array(select distinct unnest(rules || (select rules from tags where id = $1)) order by 1), \
-         instructions = nullif(concat_ws(E'\n\n', instructions, (select instructions from tags where id = $1)), '') \
-         where id = $2",
+         instructions = $3 where id = $2",
     )
     .bind(from)
     .bind(into)
+    .bind(merged)
     .execute(&mut *tx)
     .await?;
     sqlx::query("delete from tags where id = $1")

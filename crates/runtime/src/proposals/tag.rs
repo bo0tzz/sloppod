@@ -88,7 +88,7 @@ impl ProposalKind for SessionTag {
     async fn execute(
         &self,
         session: &SessionContext,
-        _proposal: Uuid,
+        proposal: Uuid,
         payload: &Value,
     ) -> Result<Value> {
         let tag: Uuid = payload["tag"]
@@ -97,7 +97,7 @@ impl ProposalKind for SessionTag {
             .parse()
             .map_err(err)?;
         let id: Uuid = session.session_id.parse().map_err(err)?;
-        let message = tags::set_on_session(&self.db, &session.owner, id, tag, self.on)
+        let message = tags::set_on_session(&self.db, &session.owner, id, tag, self.on, proposal)
             .await
             .map_err(Error::new)?;
         let when = if self.on {

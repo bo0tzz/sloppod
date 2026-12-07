@@ -111,8 +111,10 @@ export async function handleTags(req, res, parts, { json, readBody, sessions }) 
     const into = tags.find((other) => other.id === body.into);
     if (!into) return json(res, 404, { error: 'tag not found' });
     if (into === tag) return json(res, 400, { error: "a tag can't be merged into itself" });
+    const instructions = [into.instructions, tag.instructions].filter(Boolean).join('\n\n') || null;
+    if (instructions && Buffer.byteLength(instructions) > 32 * 1024) return json(res, 400, { error: 'together their instructions are over 32 KiB; shorten one first' });
     into.rules = [...new Set([...into.rules, ...tag.rules])].sort();
-    into.instructions = [into.instructions, tag.instructions].filter(Boolean).join('\n\n') || null;
+    into.instructions = instructions;
     tags.splice(tags.indexOf(tag), 1);
     for (const session of carrying(tag.id)) {
       const kept = session.data.tags.some((on) => on.id === into.id);

@@ -465,35 +465,47 @@ async fn the_agent_changing_a_tag_with_instructions_waits_for_the_owner(db: PgPo
         panic!("tagged at once");
     };
     assert!(tags_of(&db, id).await.is_empty());
-    // Approved, it's carried out; carried out again after a restart, it's done still.
+    // Approved, it's carried out.
+    let adding = Uuid::now_v7();
     assert_eq!(
-        set_on_session(&db, "alice", id, tag.id, true)
+        set_on_session(&db, "alice", id, tag.id, true, adding)
             .await
             .unwrap(),
         "The session is tagged ui."
     );
     assert_eq!(tags_of(&db, id).await, ["ui"]);
-    set_on_session(&db, "alice", id, tag.id, true)
-        .await
-        .unwrap();
-    assert_eq!(tags_of(&db, id).await, ["ui"]);
     // Already on, adding needs nothing approved.
     assert!(done(agent_add(&db, "alice", id, "ui").await.unwrap()).contains("already"));
 
+    // The owner takes it off; the proposal carried out again after a restart answers as before and leaves that be.
+    remove_from_session(&db, id, tag.id).await.unwrap();
+    assert_eq!(
+        set_on_session(&db, "alice", id, tag.id, true, adding)
+            .await
+            .unwrap(),
+        "The session is tagged ui."
+    );
+    assert!(tags_of(&db, id).await.is_empty());
+
+    add_to_session(&db, "alice", id, "ui").await.unwrap();
     assert!(matches!(
         agent_remove(&db, "alice", id, "ui").await.unwrap(),
         AgentTagging::Instructed(_)
     ));
     assert_eq!(tags_of(&db, id).await, ["ui"]);
-    set_on_session(&db, "alice", id, tag.id, false)
+    set_on_session(&db, "alice", id, tag.id, false, Uuid::now_v7())
         .await
         .unwrap();
     assert!(tags_of(&db, id).await.is_empty());
 
     // Another owner's tag, or one deleted before approval, isn't carried out.
-    assert!(set_on_session(&db, "bob", id, tag.id, true).await.is_err());
+    assert!(
+        set_on_session(&db, "bob", id, tag.id, true, Uuid::now_v7())
+            .await
+            .is_err()
+    );
     remove(&db, "alice", tag.id).await.unwrap();
-    let err = set_on_session(&db, "alice", id, tag.id, true)
+    let err = set_on_session(&db, "alice", id, tag.id, true, Uuid::now_v7())
         .await
         .unwrap_err();
     assert!(err.contains("deleted"), "{err}");
@@ -512,4 +524,31 @@ async fn merging_keeps_both_tags_instructions(db: PgPool) {
     let label = create(&db, "alice", "c", &[], None).await.unwrap();
     let (merged, _) = merge(&db, "alice", merged.id, label.id).await.unwrap();
     assert_eq!(merged.instructions.as_deref(), Some("From b.\n\nFrom a."));
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_merge_whose_instructions_would_be_too_long_changes_nothing(db: PgPool) {
+    // The two blank lines between them count: exactly the limit merges, a byte more doesn't.
+    let half = MAX_INSTRUCTIONS / 2 - 1;
+    let a = create(&db, "alice", "a", &[], Some(&"a".repeat(half)))
+        .await
+        .unwrap();
+    let b = create(&db, "alice", "b", &[], Some(&"b".repeat(half + 1)))
+        .await
+        .unwrap();
+    let c = create(&db, "alice", "c", &[], Some(&"c".repeat(half)))
+        .await
+        .unwrap();
+    let id = session(&db, "alice", &[]).await;
+    add_to_session(&db, "alice", id, "b").await.unwrap();
+
+    assert!(matches!(
+        merge(&db, "alice", b.id, c.id).await,
+        Err(TagError::Invalid(_))
+    ));
+    assert_eq!(list(&db, "alice").await.unwrap().len(), 3);
+    assert_eq!(tags_of(&db, id).await, ["b"]);
+
+    let (merged, _) = merge(&db, "alice", a.id, c.id).await.unwrap();
+    assert_eq!(merged.instructions.unwrap().len(), MAX_INSTRUCTIONS);
 }
