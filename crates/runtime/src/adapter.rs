@@ -529,6 +529,13 @@ impl AgentAdapter for ClaudeCode {
                 "1".to_owned(),
             ),
             ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned()),
+            // In the SDK's stream-json mode Claude Code asks for `thinking.display: "updates"`, under which the API
+            // sometimes sends the agent's reply as a short thinking "update" with the text itself hidden: the user
+            // never sees it, while the agent believes it replied (docs/findings/2026-12-07-lost-replies.md).
+            (
+                "CLAUDE_CODE_THINKING_DISPLAY_UPDATES".to_owned(),
+                "0".to_owned(),
+            ),
             (
                 "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS".to_owned(),
                 "15000".to_owned(),
@@ -1277,6 +1284,8 @@ mod tests {
             env.contains_key("CLAUDE_CODE_OAUTH_TOKEN") && !env.contains_key("ANTHROPIC_BASE_URL")
         );
         assert!(!env.contains_key("CLAUDE_CODE_AUTO_MODE_SERVER"));
+        // Replies stay text, not thinking "updates" that hide them.
+        assert_eq!(env["CLAUDE_CODE_THINKING_DISPLAY_UPDATES"], "0");
         // Its own `default` leaves the choice to it.
         let mut by_default = context();
         by_default.model = Some("default".into());
