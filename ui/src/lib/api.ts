@@ -315,6 +315,14 @@ export type WorkItem = {
   blocks: string[];
   /** The items that block it. */
   blocked_by: string[];
+  /** For each of `blocked_by` that holds it for a while after it's done, how long, in seconds. */
+  delays: Record<string, number>;
+  /** The date it's blocked until, if it waits for one. */
+  blocked_until: string | null;
+  /** When it was done or dropped. */
+  settled_at: string | null;
+  /** When the time blockers holding it now (its own, or those of an item it's part of) let it go. */
+  waits_until: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -397,12 +405,16 @@ export type AutopilotRun = {
   /** How the run going paces itself by its account's windows, as last decided; absent on an endpoint and once stopped. */
   pace?: AutopilotPace | null;
 };
-/** An item a run aimed at it needs and can't start: the user has to mark or finish it, or a session is on it. */
+/**
+ * An item a run aimed at it needs and can't start: the user has to mark or finish it, a session is on it, or only a time
+ * blocker holds it, until `until`.
+ */
 export type AutopilotWaiting = {
   item_id: string;
   title: string;
-  on: 'owner' | 'session';
+  on: 'owner' | 'session' | 'time';
   session_id: string | null;
+  until?: string;
 };
 /** How a run paces itself (ADR 32): the rate measured, the sessions the window has room for, and why it waits. */
 export type AutopilotPace = {
@@ -864,8 +876,12 @@ export const api = {
   /** Reparents and reranks: `parent_id` `null` for the top level, left out to stay; `after` as for `addWorkItem`. */
   moveWorkItem: (id: string, to: { parent_id?: string | null; after?: string | null }) =>
     call<WorkItem>('POST', `/work/items/${encodeURIComponent(id)}/move`, to),
-  addWorkBlock: (blocker: string, blocked: string) =>
-    call<WorkItem>('POST', `/work/items/${encodeURIComponent(blocker)}/blocks`, { item: blocked }),
+  /** With a `delay` in seconds, `blocked` also waits that long after `blocker` is done; on an edge that's there, it sets the delay. */
+  addWorkBlock: (blocker: string, blocked: string, delay: number | null = null) =>
+    call<WorkItem>('POST', `/work/items/${encodeURIComponent(blocker)}/blocks`, { item: blocked, delay }),
+  /** Blocks it until a time, or with `null` lets it go of the one it had. */
+  blockWorkItemUntil: (id: string, until: string | null) =>
+    call<WorkItem>('POST', `/work/items/${encodeURIComponent(id)}/until`, { until }),
   removeWorkBlock: (blocker: string, blocked: string) =>
     call<WorkItem>('DELETE', `/work/items/${encodeURIComponent(blocker)}/blocks/${encodeURIComponent(blocked)}`),
   addWorkLink: (item: string, link: { kind: WorkLinkKind; target: string; role: 'completes' | 'related' }) =>

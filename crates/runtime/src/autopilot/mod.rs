@@ -829,14 +829,17 @@ pub struct Waiting {
     pub item_id: Uuid,
     pub title: String,
     /// `owner` for one they have to mark unattended or finish (or start again, once this run has started it), or
-    /// `session` for one active under a session, which moves it.
+    /// `session` for one active under a session, which moves it, or `time` for one only a time blocker holds
+    /// (ADR 30), which lets it go at `until`.
     pub on: String,
     pub session_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
 }
 
 /// What a run that finds nothing it may start waits on: for an aimed run, the open items its target needs that it
-/// won't start, and those active under a session. A parent with open parts waits on those instead. Nothing for a run
-/// until a time, which has no list of what it needs.
+/// won't start, those active under a session, and those only a time blocker holds. A parent with open parts waits on
+/// those instead. Nothing for a run until a time, which has no list of what it needs.
 pub async fn waiting_on(db: &PgPool, run: &Run) -> sqlx::Result<Vec<Waiting>> {
     let Some(target) = run.target else {
         return Ok(Vec::new());
@@ -858,6 +861,7 @@ pub async fn waiting_on(db: &PgPool, run: &Run) -> sqlx::Result<Vec<Waiting>> {
             title: item.title.clone(),
             on: on.into(),
             session_id,
+            until: None,
         };
         match item.state.as_str() {
             "active" => {
@@ -876,6 +880,10 @@ pub async fn waiting_on(db: &PgPool, run: &Run) -> sqlx::Result<Vec<Waiting>> {
             {
                 waiting.push(wait("owner", None));
             }
+            "open" if item.waits_until.is_some() => waiting.push(Waiting {
+                until: item.waits_until,
+                ..wait("time", None)
+            }),
             _ => {}
         }
     }
@@ -889,15 +897,18 @@ pub async fn moving(db: &PgPool, run: &Run) -> sqlx::Result<bool> {
 }
 
 /// Records that a pass with a free slot found nothing for `run` to start, and what it waits on. An aimed run that
-/// nothing of its own can move is stuck: since now, unless it was already, waiting on the same. Says whether it has
-/// been stuck for [`STUCK_FOR`], and is to end.
+/// nothing of its own can move is stuck: since now, unless it was already, waiting on the same. A time blocker that lets
+/// an item go before the run ends moves it too. Says whether it has been stuck for [`STUCK_FOR`], and is to end.
 pub async fn nothing_ready(
     db: &PgPool,
     run: &Run,
     now: DateTime<Utc>,
 ) -> sqlx::Result<(Vec<Waiting>, bool)> {
     let waiting = waiting_on(db, run).await?;
-    let stuck = run.target.is_some() && !moving(db, run).await?;
+    let in_time = waiting
+        .iter()
+        .any(|w| w.until.is_some_and(|until| until < run.ends_at));
+    let stuck = run.target.is_some() && !in_time && !moving(db, run).await?;
     let since: Option<DateTime<Utc>> = sqlx::query_scalar(
         "update autopilot_runs set \
            stuck_since = case when not $3 then null \

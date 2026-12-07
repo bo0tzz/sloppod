@@ -2040,6 +2040,7 @@ pub(crate) mod tests {
             title: "unmarked".into(),
             on: "owner".into(),
             session_id: None,
+            until: None,
         }]);
         assert_eq!(pass.waiting_for(), "nothing_ready");
         let recorded = event(&a_run(), &pass).attributes();

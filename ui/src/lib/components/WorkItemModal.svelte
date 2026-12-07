@@ -1,11 +1,11 @@
 <script lang="ts">
   import { Alert, Badge, Button, Checkbox, Field, IconButton, Input, ModalBody, Select, Text, Textarea } from '@immich/ui';
-  import { mdiArrowDown, mdiArrowUp, mdiClose, mdiFileTreeOutline, mdiPencilOutline, mdiPlayCircleOutline, mdiPlus } from '@mdi/js';
+  import { mdiArrowDown, mdiArrowUp, mdiCalendarClock, mdiClose, mdiFileTreeOutline, mdiPencilOutline, mdiPlayCircleOutline, mdiPlus } from '@mdi/js';
   import { untrack } from 'svelte';
   import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import { boardHref } from '#lib/repos.ts';
-  import { ancestors, describeEvent, itemRepositories, linkHref, linkKinds, linkLabel, siblings, stateColor } from '#lib/work.ts';
+  import { ancestors, delayLabel, describeEvent, itemRepositories, linkHref, linkKinds, linkLabel, settled, siblings, stateColor } from '#lib/work.ts';
   import AimedRunOffer from './AimedRunOffer.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
@@ -41,6 +41,10 @@
   let addingLink = $state(false);
   let addingBlocker = $state(false);
   let blocker = $state<string>();
+  /** Days the item waits after the blocker being added is done; empty for none. */
+  let blockerDays = $state('');
+  let addingDate = $state(false);
+  let until = $state('');
   let linkKind = $state<WorkLinkKind>('issue');
   let linkTarget = $state('');
   let linkRole = $state<'completes' | 'related'>('completes');
@@ -60,7 +64,7 @@
   $effect(() => {
     void itemId;
     untrack(() => {
-      editing = addingLink = addingBlocker = false;
+      editing = addingLink = addingBlocker = addingDate = false;
       error = null;
       history = [];
       void loadHistory();
@@ -125,10 +129,26 @@
 
   async function addBlocker() {
     const chosen = blocker;
-    if (chosen && (await act(() => api.addWorkBlock(chosen, itemId)))) {
+    const days = Number(blockerDays);
+    const delay = blockerDays.trim() && days > 0 ? Math.round(days * 86_400) : null;
+    if (chosen && (await act(() => api.addWorkBlock(chosen, itemId, delay)))) {
       blocker = undefined;
+      blockerDays = '';
       addingBlocker = false;
     }
+  }
+
+  async function waitUntil() {
+    if (until && (await act(() => api.blockWorkItemUntil(itemId, new Date(until).toISOString())))) {
+      until = '';
+      addingDate = false;
+    }
+  }
+
+  /** When a delayed blocker that's done lets the item go, if it's done. */
+  function heldUntil(id: string, delay: number): string | null {
+    const settledAt = byId.get(id)?.state === 'done' ? byId.get(id)?.settled_at : null;
+    return settledAt ? new Date(Date.parse(settledAt) + delay * 1000).toISOString() : null;
   }
 
   const undone = $derived(new Set(history.map((e) => e.undoes).filter(Boolean)));
@@ -320,8 +340,15 @@
         <section class="flex flex-col gap-2" data-testid="work-blockers">
           {@render heading('Blocked by', addingBlocker ? undefined : { label: 'Add a blocker', icon: mdiPlus, onclick: () => (addingBlocker = true) })}
           {#each item.blocked_by as id (id)}
-            <div class="flex items-center gap-2 text-sm">
+            {@const delay = item.delays[id]}
+            {@const releases = delay ? heldUntil(id, delay) : null}
+            <div class="flex flex-wrap items-center gap-2 text-sm">
               {@render itemButton(id)}
+              {#if delay}
+                <span class="text-muted text-xs" data-testid="work-blocker-delay">
+                  and {delayLabel(delay)} after it's done{#if releases}, until {clockTime(releases)}{/if}
+                </span>
+              {/if}
               <IconButton
                 icon={mdiClose}
                 aria-label="Unblock from {titleOf(id)}"
@@ -334,8 +361,28 @@
               />
             </div>
           {:else}
-            {#if !addingBlocker}<Text size="small" color="muted">Nothing.</Text>{/if}
+            {#if !addingBlocker && !item.blocked_until}<Text size="small" color="muted">Nothing.</Text>{/if}
           {/each}
+          {#if item.blocked_until}
+            <div class="flex items-center gap-2 text-sm" data-testid="work-blocked-until">
+              <span>The date: {clockTime(item.blocked_until)}</span>
+              <IconButton
+                icon={mdiClose}
+                aria-label="Stop waiting for the date"
+                size="tiny"
+                variant="ghost"
+                shape="round"
+                color="danger"
+                disabled={busy}
+                onclick={() => void act(() => api.blockWorkItemUntil(itemId, null))}
+              />
+            </div>
+          {/if}
+          {#if item.waits_until && item.state === 'open'}
+            <Text size="small" color="muted" data-testid="work-item-waits-until">
+              Time blockers keep it off the ready list until {clockTime(item.waits_until)}.
+            </Text>
+          {/if}
           {#if addingBlocker}
             <div class="flex flex-wrap items-end gap-2 rounded-lg bg-light-50 p-2">
               <div class="min-w-56 grow">
@@ -347,8 +394,36 @@
                   />
                 </Field>
               </div>
+              <div class="w-36">
+                <Field label="Then wait (days)">
+                  <Input size="small" type="number" min="0" step="any" bind:value={blockerDays} placeholder="0" data-testid="work-blocker-days" />
+                </Field>
+              </div>
               <Button size="small" shape="round" disabled={busy || !blocker} onclick={addBlocker}>Block</Button>
               <Button size="small" shape="round" variant="ghost" onclick={() => (addingBlocker = false)}>Cancel</Button>
+            </div>
+          {/if}
+          {#if addingDate}
+            <form
+              class="flex flex-wrap items-end gap-2 rounded-lg bg-light-50 p-2"
+              onsubmit={(event) => {
+                event.preventDefault();
+                void waitUntil();
+              }}
+            >
+              <div class="min-w-56 grow">
+                <Field label="Wait until">
+                  <Input size="small" type="datetime-local" bind:value={until} data-testid="work-until" />
+                </Field>
+              </div>
+              <Button type="submit" size="small" shape="round" disabled={busy || !until}>Wait</Button>
+              <Button size="small" shape="round" variant="ghost" onclick={() => (addingDate = false)}>Cancel</Button>
+            </form>
+          {:else if !item.blocked_until && !settled(item)}
+            <div>
+              <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiCalendarClock} disabled={busy} onclick={() => (addingDate = true)}>
+                Wait until a date
+              </Button>
             </div>
           {/if}
           {#if item.blocks.length > 0}

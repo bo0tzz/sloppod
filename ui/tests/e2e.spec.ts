@@ -6335,6 +6335,48 @@ test('a work graph shows what is up next first, then all items as a tree, withou
   await expect(page.getByTestId('work-tree').getByTestId('work-item')).toHaveText([/Ship/, /Tests/]);
 });
 
+test('an item waits for a date, or for a while after its blocker is done, off the ready list until then', async ({ page }) => {
+  await workGraph(page, ['Deploy', 'Report', 'Later']);
+  const ready = page.getByTestId('work-ready');
+
+  // Report waits a week after Deploy is done.
+  const report = await openWorkItem(page, 'Report');
+  await report.getByRole('button', { name: 'Add a blocker' }).click();
+  await report.getByRole('combobox', { name: 'Blocker' }).click();
+  await page.getByRole('option', { name: 'Deploy' }).click();
+  await report.getByTestId('work-blocker-days').fill('7');
+  await report.getByRole('button', { name: 'Block' }).click();
+  await expect(report.getByTestId('work-blocker-delay')).toHaveText("and 7 days after it's done");
+  await page.keyboard.press('Escape');
+
+  // Later waits for a date.
+  const later = await openWorkItem(page, 'Later');
+  await later.getByRole('button', { name: 'Wait until a date' }).click();
+  await later.getByTestId('work-until').fill('2099-12-20T09:00');
+  await later.getByRole('button', { name: 'Wait', exact: true }).click();
+  await expect(later.getByTestId('work-blocked-until')).toContainText('The date:');
+  await expect(later.getByTestId('work-history')).toContainText('blocked it until');
+  await page.keyboard.press('Escape');
+  await expect(ready.getByTestId('work-item')).toHaveText([/Deploy/]);
+  await expect(workItemIn(page, 'work-tree', 'Later').getByTestId('work-waits-until')).toContainText('Waits until');
+
+  // Deploy done, Report still waits: a week's time blocker holds it, not work.
+  const deploy = await openWorkItem(page, 'Deploy');
+  await deploy.getByRole('combobox', { name: 'State' }).click();
+  await page.getByRole('option', { name: 'done' }).click();
+  await page.keyboard.press('Escape');
+  await expect(ready.getByTestId('work-item')).toHaveCount(0);
+  await expect(workItemIn(page, 'work-tree', 'Report').getByTestId('blocked-by')).toHaveCount(0);
+  await expect(workItemIn(page, 'work-tree', 'Report').getByTestId('work-waits-until')).toBeVisible();
+
+  // Clearing the date lets Later go at once.
+  const again = await openWorkItem(page, 'Later');
+  await again.getByRole('button', { name: 'Stop waiting for the date' }).click();
+  await expect(again.getByTestId('work-blocked-until')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(ready.getByTestId('work-item')).toHaveText([/Later/]);
+});
+
 test('an item marked to run unattended says so in the ready list, and editing can clear it', async ({ page }) => {
   await workGraph(page, ['Bump deps', 'Pick an API']);
   const row = (title: string) => workItemIn(page, 'work-ready', title);

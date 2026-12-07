@@ -450,7 +450,7 @@ async fn a_session_on_an_item_next_to_an_active_one_is_told(db: PgPool) {
     let blocked = crate::work::create_item(&db, actor, graph.id, &item("after", None))
         .await
         .unwrap();
-    crate::work::add_block(&db, actor, first.id, blocked.id)
+    crate::work::add_block(&db, actor, first.id, blocked.id, None)
         .await
         .unwrap();
     let after = session(&db, "after", std::slice::from_ref(&grant)).await;
@@ -975,7 +975,7 @@ async fn a_plan_reaches_sessions_on_neighbouring_items_with_the_graphs_grant(db:
     let blocked = crate::work::create_item(&db, actor, graph.id, &item("after", None))
         .await
         .unwrap();
-    crate::work::add_block(&db, actor, blocked.id, steps[0].id)
+    crate::work::add_block(&db, actor, blocked.id, steps[0].id, None)
         .await
         .unwrap();
     let blocker = on("blocker", blocked.id, std::slice::from_ref(&work)).await;

@@ -119,7 +119,9 @@ async fn a_run_picks_the_first_ready_unattended_item_it_has_not_started(db: PgPo
     assert_eq!(started_item(pick(&db, &run).await.unwrap()), Some(first));
 
     // One something blocks isn't ready.
-    work::add_block(&db, DEV, attended, first).await.unwrap();
+    work::add_block(&db, DEV, attended, first, None)
+        .await
+        .unwrap();
     assert_eq!(started_item(pick(&db, &run).await.unwrap()), Some(second));
     work::remove_block(&db, DEV, attended, first).await.unwrap();
 
@@ -355,6 +357,8 @@ fn the_first_message_says_nobody_is_there() {
         rank: 1.0,
         unattended: true,
         wrapped_up: None,
+        blocked_until: None,
+        settled_at: None,
         created_at: now,
         updated_at: now,
         links: vec![work::Link {
@@ -368,6 +372,8 @@ fn the_first_message_says_nobody_is_there() {
         }],
         blocks: vec![],
         blocked_by: vec![],
+        delays: Default::default(),
+        waits_until: None,
     };
     let text = first_message(&item, "sloppod", &default_excluded_paths());
     assert!(text.starts_with("Work on \"Fix the thing\".\n\nDone means: the thing works."));
@@ -633,11 +639,15 @@ fn a_wrapped_up_item_tells_the_next_session_where_to_carry_on() {
             run_id: None,
             at: now,
         })),
+        blocked_until: None,
+        settled_at: None,
         created_at: now,
         updated_at: now,
         links: vec![],
         blocks: vec![],
         blocked_by: vec![],
+        delays: Default::default(),
+        waits_until: None,
     };
     let text = first_message(&item, "sloppod", &[]);
     assert!(text.contains(&format!("An earlier session ({earlier})")));
@@ -734,8 +744,12 @@ async fn a_run_aimed_at_an_item_starts_and_wakes_only_what_it_needs(db: PgPool) 
     let unmarked = item(&db, graph, "unmarked", false).await;
     let blocker = item(&db, graph, "blocker", true).await;
     let target = item(&db, graph, "target", true).await;
-    work::add_block(&db, DEV, blocker, target).await.unwrap();
-    work::add_block(&db, DEV, unmarked, blocker).await.unwrap();
+    work::add_block(&db, DEV, blocker, target, None)
+        .await
+        .unwrap();
+    work::add_block(&db, DEV, unmarked, blocker, None)
+        .await
+        .unwrap();
     let needs: Vec<Uuid> = work::needs(&db, "dev", graph, target)
         .await
         .unwrap()
@@ -796,11 +810,15 @@ fn a_groomer_gets_the_open_needed_items_that_are_not_marked() {
         rank: 1.0,
         unattended,
         wrapped_up: None,
+        blocked_until: None,
+        settled_at: None,
         created_at: now,
         updated_at: now,
         links: vec![],
         blocks: vec![],
         blocked_by: vec![],
+        delays: Default::default(),
+        waits_until: None,
     };
     let needs = [
         item("unmarked", "open", false),
@@ -1297,8 +1315,12 @@ async fn a_run_with_nothing_ready_says_what_it_waits_on(db: PgPool) {
     )
     .await
     .unwrap();
-    work::add_block(&db, DEV, unmarked, part).await.unwrap();
-    work::add_block(&db, DEV, claimed, target).await.unwrap();
+    work::add_block(&db, DEV, unmarked, part, None)
+        .await
+        .unwrap();
+    work::add_block(&db, DEV, claimed, target, None)
+        .await
+        .unwrap();
     let elsewhere = session(&db, "working").await;
     work::claim(&db, DEV, claimed, elsewhere).await.unwrap();
 
@@ -1342,13 +1364,51 @@ async fn a_run_with_nothing_ready_says_what_it_waits_on(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_aimed_run_says_its_target_waits_on_a_date_and_isnt_stuck_before_it(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let target = item(&db, graph, "target", true).await;
+    let in_two_days = Utc::now() + Duration::days(2);
+    work::block_until(&db, DEV, target, Some(in_two_days))
+        .await
+        .unwrap();
+    let run = aimed_run(&db, graph, target).await;
+    assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Nothing));
+    let (waiting, _) = nothing_ready(&db, &run, Utc::now()).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (waiting[0].on.as_str(), waiting[0].item_id),
+        ("time", target)
+    );
+    assert!(waiting[0].until.is_some());
+    // The date comes before the run ends, so time moves it: never stuck.
+    assert!(
+        !nothing_ready(&db, &run, Utc::now() + Duration::hours(13))
+            .await
+            .unwrap()
+            .1
+    );
+    assert!(reread(&db, &run).await.stuck_since.is_none());
+
+    // Waiting past the run's end, it is stuck.
+    work::block_until(&db, DEV, target, Some(Utc::now() + Duration::days(30)))
+        .await
+        .unwrap();
+    assert!(!nothing_ready(&db, &run, Utc::now()).await.unwrap().1);
+    assert!(reread(&db, &run).await.stuck_since.is_some());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn an_aimed_run_stuck_on_the_owner_ends_after_a_while(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     let unmarked = item(&db, graph, "unmarked", false).await;
     let other = item(&db, graph, "other", false).await;
     let target = item(&db, graph, "target", true).await;
-    work::add_block(&db, DEV, unmarked, target).await.unwrap();
-    work::add_block(&db, DEV, other, target).await.unwrap();
+    work::add_block(&db, DEV, unmarked, target, None)
+        .await
+        .unwrap();
+    work::add_block(&db, DEV, other, target, None)
+        .await
+        .unwrap();
     let run = aimed_run(&db, graph, target).await;
     let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
     let at = |hours: i64| now + Duration::hours(hours);
@@ -1437,7 +1497,9 @@ async fn a_session_holding_a_slot_restarts_the_stuck_clock_before_anything_else_
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
     let unmarked = item(&db, graph, "unmarked", false).await;
     let target = item(&db, graph, "target", true).await;
-    work::add_block(&db, DEV, unmarked, target).await.unwrap();
+    work::add_block(&db, DEV, unmarked, target, None)
+        .await
+        .unwrap();
     let run = aimed_run(&db, graph, target).await;
     nothing_ready(&db, &run, Utc::now() - Duration::hours(11))
         .await

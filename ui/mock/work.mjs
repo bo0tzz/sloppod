@@ -8,7 +8,7 @@ const settled = (state) => state === 'done' || state === 'dropped';
 /** The user's work graphs. The first is the one stage 2's grants tests pick. */
 export const workGraphs = [{ id: '0192f000-0000-7000-8000-000000000001', name: 'sloppod', created_at: '2026-10-29T10:00:00Z' }];
 const items = new Map();
-/** `blocks` edges: [blocker, blocked]. */
+/** `blocks` edges: [blocker, blocked, delay in seconds or null]. */
 let edges = [];
 const links = new Map();
 const events = [];
@@ -102,6 +102,7 @@ function setMark(graph, id, actor, to) {
 
 function setState(id, state, byRules) {
   const item = items.get(id);
+  if (item.state !== state) item.settled_at = settled(state) ? now() : null;
   item.state = state;
   item.by_rules = byRules;
   item.updated_at = now();
@@ -157,7 +158,23 @@ function view(item) {
     links: itemLinks(item.id),
     blocks: edges.filter(([blocker]) => blocker === item.id).map(([, blocked]) => blocked),
     blocked_by: edges.filter(([, blocked]) => blocked === item.id).map(([blocker]) => blocker),
+    delays: Object.fromEntries(edges.filter(([, blocked, delay]) => blocked === item.id && delay).map(([blocker, , delay]) => [blocker, delay])),
+    waits_until: waitsUntil(item.id),
   };
+}
+
+/** When an item's own time blockers let it go: its date, and each done delayed blocker's done time plus the delay. */
+function timeBlockedUntil(id) {
+  const times = [items.get(id)?.blocked_until, ...edges
+    .filter(([b, x, delay]) => x === id && delay && items.get(b)?.state === 'done' && items.get(b)?.settled_at)
+    .map(([b, , delay]) => new Date(Date.parse(items.get(b).settled_at) + delay * 1000).toISOString())];
+  return times.filter(Boolean).sort().at(-1) ?? null;
+}
+
+/** When the time blockers holding an item now, its own or its ancestors', let it go (`rules::Graph::waits_until`). */
+function waitsUntil(id) {
+  const latest = [id, ...ancestors(id)].map(timeBlockedUntil).filter(Boolean).sort().at(-1);
+  return latest && Date.parse(latest) > Date.now() ? latest : null;
 }
 
 function rankPath(id) {
@@ -188,7 +205,8 @@ function needs(graph, target) {
 }
 
 function frontier(graph) {
-  const blocked = (id) => [id, ...ancestors(id)].some((at) => edges.some(([b, x]) => x === at && !settled(items.get(b)?.state)));
+  const blocked = (id) =>
+    waitsUntil(id) !== null || [id, ...ancestors(id)].some((at) => edges.some(([b, x]) => x === at && !settled(items.get(b)?.state)));
   return graphItems(graph)
     .filter((item) => item.state === 'open')
     .filter((item) => children(item.id).every((child) => settled(child.state)))
@@ -301,6 +319,8 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
           rank: place(id, parent, null, 'after' in body ? body.after : undefined),
           unattended: false,
           wrapped_up: null,
+          blocked_until: null,
+          settled_at: null,
           by_rules: false,
           created_at: now(),
           updated_at: now(),
@@ -364,21 +384,37 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         return [200, view(item)];
       }
       if (sub === 'blocks' && method === 'POST' && !other) {
-        const blocked = (await readBody(req)).item;
+        const body = await readBody(req);
+        const blocked = body.item;
+        const delay = body.delay ?? null;
+        if (delay !== null && (delay < 60 || delay > 366 * 86_400)) throw [400, 'a delay is at least a minute and at most a year'];
         if (items.get(blocked)?.graph_id !== graph) throw [400, "the item to block isn't in this graph"];
         if (blocked === id) throw [409, "an item can't block itself"];
-        if (!edges.some(([b, x]) => b === id && x === blocked)) {
+        const edge = edges.find(([b, x]) => b === id && x === blocked);
+        if (!edge) {
           if (deadlocked([...edges, [id, blocked]])) throw [409, 'that would close a cycle: the blocker already waits on the item it would block, or on what blocks it'];
-          edges.push([id, blocked]);
-          record(graph, blocked, actor, 'block', null, { blocker: id, blocked });
+          edges.push([id, blocked, delay]);
+          record(graph, blocked, actor, 'block', null, { blocker: id, blocked, delay });
+        } else if ((edge[2] ?? null) !== delay) {
+          record(graph, blocked, actor, 'block', { blocker: id, blocked, delay: edge[2] ?? null }, { blocker: id, blocked, delay });
+          edge[2] = delay;
         }
         return [200, view(item)];
       }
       if (sub === 'blocks' && method === 'DELETE' && other) {
-        const before = edges.length;
-        edges = edges.filter(([b, x]) => !(b === id && x === other));
-        if (edges.length === before) return;
-        record(graph, other, actor, 'unblock', { blocker: id, blocked: other }, null);
+        const edge = edges.find(([b, x]) => b === id && x === other);
+        if (!edge) return;
+        edges = edges.filter((e) => e !== edge);
+        record(graph, other, actor, 'unblock', { blocker: id, blocked: other, delay: edge[2] ?? null }, null);
+        return [200, view(item)];
+      }
+      if (sub === 'until' && method === 'POST') {
+        const until = (await readBody(req)).until ?? null;
+        if (until !== null && Date.parse(until) <= Date.now()) throw [400, 'that time has passed already'];
+        if (until !== item.blocked_until) {
+          record(graph, id, actor, 'until', { blocked_until: item.blocked_until }, { blocked_until: until });
+          Object.assign(item, { blocked_until: until, updated_at: now() });
+        }
         return [200, view(item)];
       }
       if (sub === 'links' && method === 'POST') {
@@ -542,15 +578,24 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         touched.push(item.id, ...(item.parent_id ? [item.parent_id] : []));
         Object.assign(item, after);
         break;
-      case 'block':
-        if (!edges.some(([b, x]) => b === before.blocker && x === before.blocked)) throw changed();
-        edges = edges.filter(([b, x]) => !(b === before.blocker && x === before.blocked));
-        kind = 'unblock';
+      case 'block': {
+        const edge = edges.find(([b, x]) => b === before.blocker && x === before.blocked);
+        if (!edge || (edge[2] ?? null) !== (before.delay ?? null)) throw changed();
+        if (after) edge[2] = after.delay ?? null;
+        else {
+          edges = edges.filter((e) => e !== edge);
+          kind = 'unblock';
+        }
+        break;
+      }
+      case 'until':
+        if ((item.blocked_until ?? null) !== (before.blocked_until ?? null)) throw changed();
+        item.blocked_until = after.blocked_until ?? null;
         break;
       case 'unblock':
         if (edges.some(([b, x]) => b === after.blocker && x === after.blocked)) throw changed();
         if (deadlocked([...edges, [after.blocker, after.blocked]])) throw [409, 'that would close a cycle'];
-        edges.push([after.blocker, after.blocked]);
+        edges.push([after.blocker, after.blocked, after.delay ?? null]);
         kind = 'block';
         break;
       case 'link':
