@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotSet, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -2281,8 +2281,11 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'dashboard' && parts.length === 1 && method === 'GET') {
     const since = url.searchParams.get('since');
+    const runId = url.searchParams.get('run');
     if (since && Number.isNaN(Date.parse(since))) return json(res, 400, { error: "since isn't an RFC 3339 time" });
-    return json(res, 200, dashboard(since ?? undefined));
+    if (since && runId) return json(res, 400, { error: 'give since or run, not both' });
+    if (runId && !autopilotRun(runId)) return json(res, 404, { error: 'not found' });
+    return json(res, 200, dashboard(since ?? undefined, runId ?? undefined));
   }
 
   // A link to a .png is a 1×1 image; one with "missing" in it fails; anything else isn't an image (#282).
@@ -2804,10 +2807,16 @@ const VISIT_GAP_MS = 30 * 60_000;
 const failures = [];
 
 /** The home page's dashboard (`GET /api/v1/dashboard`), as the runtime gathers it. */
-function dashboard(sinceParam) {
-  const since = sinceParam ?? visit.last_visit ?? new Date(Date.now() - 24 * 3600_000).toISOString();
+function dashboard(sinceParam, runId) {
+  const anchored = runId ? autopilotRun(runId) : undefined;
+  // A run's view counts from its start, and keeps to its sessions and the items it started them for.
+  const scope = anchored && {
+    sessions: [...new Set([...anchored.run.sessions.map((s) => s.session_id), anchored.run.groomer, anchored.run.digest_session].filter(Boolean))],
+    items: anchored.run.sessions.map((s) => s.item_id).filter(Boolean),
+  };
+  const since = anchored?.run.started_at ?? sinceParam ?? visit.last_visit ?? new Date(Date.now() - 24 * 3600_000).toISOString();
   const after = (at) => Boolean(at) && Date.parse(at) > Date.parse(since);
-  const work = (id) => sessions.get(id)?.data.kind === 'work' && !sessions.get(id)?.data.deleted_at;
+  const work = (id) => sessions.get(id)?.data.kind === 'work' && !sessions.get(id)?.data.deleted_at && (!scope || scope.sessions.includes(id));
   const all = [...proposals.values()].filter((p) => work(p.session_id)).sort((a, b) => a.created_at.localeCompare(b.created_at));
   const weekAgo = Date.now() - 7 * 24 * 3600_000;
   const shown = all.filter(
@@ -2846,13 +2855,14 @@ function dashboard(sinceParam) {
     .filter(({ key }) => pullStates.get(key)?.state === 'merged' && after(pullSeenAt.get(key)))
     .map(({ p, number, url, title, key }) => ({ session_id: p.session_id, repo: p.payload.repo.toLowerCase(), number, title, url, at: pullSeenAt.get(key) }))
     .sort((a, b) => b.at.localeCompare(a.at));
-  const { unfinished, done_items } = dashboardItems(since);
+  const { unfinished, done_items } = dashboardItems(since, scope);
   const named = new Set([
     ...shown.map((p) => p.session_id),
     ...questions.map((q) => q.session_id),
     ...failed.keys(),
     ...merged.map((m) => m.session_id),
     ...unfinished.map((u) => u.session_id).filter(Boolean),
+    ...(scope?.sessions ?? []),
   ]);
   const summaries = {};
   for (const id of named) {
@@ -2873,9 +2883,58 @@ function dashboard(sinceParam) {
     unfinished,
     done_items,
     summaries,
+    runs: autopilotStopped(since),
+    ...(anchored ? { run: runView(anchored, scope) } : {}),
   };
 }
 
+
+const WINDOW_MS = 5 * 3600_000;
+
+/** The run a dashboard is anchored on, as the runtime shows it: its windows, its week and its digest (#137). */
+function runView({ run, digestOn, graph }, scope) {
+  const stopped = run.stopped_at ?? now();
+  const first = run.quota_at_start?.five_hour;
+  let windows;
+  if (first) {
+    let to = first.resets_at && Date.parse(first.resets_at) > Date.parse(run.started_at) ? Date.parse(first.resets_at) : Date.parse(run.started_at) + WINDOW_MS;
+    windows = [];
+    for (;;) {
+      windows.push({ from: new Date(to - WINDOW_MS).toISOString(), to: new Date(to).toISOString() });
+      if (to >= Date.parse(stopped) || windows.length >= 34) break;
+      to += WINDOW_MS;
+    }
+  }
+  const start = run.quota_at_start?.seven_day;
+  const stop = run.quota_at_stop?.seven_day;
+  let week;
+  if (start?.utilization != null && stop?.utilization != null) {
+    const reset_during =
+      start.resets_at && stop.resets_at ? Math.abs(Date.parse(stop.resets_at) - Date.parse(start.resets_at)) > 3600_000 : stop.utilization < start.utilization;
+    week = { at_start: start.utilization, at_stop: stop.utilization, reset_during, ...(reset_during ? {} : { spent: Math.max(0, stop.utilization - start.utilization) }) };
+  }
+  const digest = { on: digestOn };
+  for (const [key, field] of [['session_id', 'digest_session'], ['text', 'digest'], ['at', 'digest_at'], ['error', 'digest_error']]) {
+    if (run[field]) digest[key] = run[field];
+  }
+  const account = credentials.find((c) => c.id === run.account);
+  return {
+    id: run.id,
+    graph_id: run.graph_id,
+    graph,
+    account: run.account,
+    ...(account ? { account_name: account.name } : {}),
+    started_at: run.started_at,
+    ends_at: run.ends_at,
+    ...(run.stopped_at ? { stopped_at: run.stopped_at } : {}),
+    ...(run.stop_reason ? { stop_reason: run.stop_reason } : {}),
+    ...(run.target ? { target: run.target } : {}),
+    sessions: scope.sessions,
+    ...(windows ? { windows } : {}),
+    ...(week ? { week } : {}),
+    digest,
+  };
+}
 /** Approves a proposal; like the runtime, it answers right away and the outcome follows as a proposal update. */
 function approve(proposal, body, decidedBy) {
   const session = sessions.get(proposal.session_id);
@@ -3467,6 +3526,10 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(e)) return json(res, e[0], { error: e[1] });
         throw e;
       }
+    }
+    if (url.pathname === '/_mock/autopilot-past' && req.method === 'POST') {
+      // A run that has stopped, with what it started and kept (#137): see `autopilotPast`.
+      return json(res, 200, autopilotPast(await readBody(req)));
     }
     if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
       groomersDone();

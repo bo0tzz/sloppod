@@ -15,6 +15,8 @@ const events = [];
 /** Autopilot settings by graph, and every run (ADR 32). */
 const autopilotSettings = new Map();
 const autopilotRuns = [];
+/** A run before its digest (#137) and the quota it kept: none of it. */
+const NO_DIGEST = { quota_at_start: null, quota_at_stop: null, digest_session: null, digest: null, digest_at: null, digest_error: null };
 
 const graphItems = (graph) => [...items.values()].filter((item) => item.graph_id === graph);
 const children = (id) => [...items.values()].filter((item) => item.parent_id === id);
@@ -479,7 +481,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
 
   /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */
   async function autopilotRoute(graph, rest, item) {
-    const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'] };
+    const settings = autopilotSettings.get(graph) ?? { graph_id: graph, account: null, slots: 2, model: null, grants: [], excluded_paths: ['docs/adr/'], digest: true };
     for (const run of autopilotRuns) {
       if (!run.stopped_at && Date.parse(run.ends_at) <= Date.now()) Object.assign(run, { stopped_at: run.ends_at, stop_reason: run.stop_reason ?? 'ended' });
     }
@@ -498,6 +500,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         model: body.model ?? null,
         grants: body.grants ?? [],
         excluded_paths: body.excluded_paths ?? ['docs/adr/'],
+        digest: body.digest ?? true,
       };
       autopilotSettings.set(graph, saved);
       return [200, saved];
@@ -530,6 +533,7 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
         waiting_on: null,
         stuck_since: null,
         ends_stuck_at: null,
+        ...NO_DIGEST,
       };
       autopilotRuns.push(run);
       return [201, run];
@@ -727,14 +731,18 @@ export function autopilotSet(graph, { sessions, pace }) {
   return run;
 }
 
-/** The dashboard's work items (#137): those handed back unfinished since `since` and still open, and those done since. */
-export function dashboardItems(since) {
+/**
+ * The dashboard's work items (#137): those handed back unfinished since `since` and still open, and those done since;
+ * with `scope`, those of a run's sessions and items.
+ */
+export function dashboardItems(since, scope) {
   const after = (at) => at && Date.parse(at) > Date.parse(since);
   const graphName = (id) => workGraphs.find((g) => g.id === id)?.name ?? '';
   const all = [...items.values()];
   return {
     unfinished: all
       .filter((item) => item.wrapped_up && (item.state === 'open' || item.state === 'active') && after(item.wrapped_up.at))
+      .filter((item) => !scope || scope.sessions.includes(item.wrapped_up.session_id))
       .sort((a, b) => b.wrapped_up.at.localeCompare(a.wrapped_up.at))
       .map((item) => ({
         id: item.id,
@@ -748,8 +756,70 @@ export function dashboardItems(since) {
         at: item.wrapped_up.at,
       })),
     done_items: all
-      .filter((item) => item.state === 'done' && after(item.settled_at))
+      .filter((item) => item.state === 'done' && after(item.settled_at) && (!scope || scope.items.includes(item.id)))
       .sort((a, b) => b.settled_at.localeCompare(a.settled_at))
       .map((item) => ({ id: item.id, graph_id: item.graph_id, graph: graphName(item.graph_id), title: item.title, at: item.settled_at })),
   };
 }
+
+/**
+ * A run that has stopped, as a test needs it (#137): `{graph, account, started_at, stopped_at, stop_reason?, sessions?,
+ * quota_at_start?, quota_at_stop?, digest_session?, digest?, digest_at?, digest_error?}`, its `sessions` as `autopilotSet`
+ * takes them.
+ */
+export function autopilotPast({ graph, account, sessions = [], ...fields }) {
+  const run = {
+    id: randomUUID(),
+    graph_id: graph,
+    account,
+    ends_at: fields.stopped_at,
+    target: null,
+    groomer: null,
+    grooming: false,
+    stop_reason: 'ended',
+    released: false,
+    stop_requested_at: null,
+    waiting_on: null,
+    stuck_since: null,
+    ...NO_DIGEST,
+    ...fields,
+    sessions: sessions.map((s) => ({
+      title: 'A session',
+      phase: 'parked',
+      deleted: false,
+      item_id: null,
+      woken: false,
+      added_at: fields.started_at,
+      current: true,
+      told_to_wrap_up_at: null,
+      wrapped_up_at: null,
+      slot_seconds: 0,
+      ...s,
+      item_title: s.item_title ?? (s.item_id ? (items.get(s.item_id)?.title ?? null) : null),
+    })),
+  };
+  autopilotRuns.push(run);
+  return run;
+}
+
+/** A run by its id, with its graph's name and whether its settings have the digest on. */
+export function autopilotRun(id) {
+  const run = autopilotRuns.find((r) => r.id === id);
+  if (!run) return undefined;
+  return { run, digestOn: autopilotSettings.get(run.graph_id)?.digest ?? true, graph: workGraphs.find((g) => g.id === run.graph_id)?.name ?? '' };
+}
+
+/** The runs that stopped since `since`, newest first, for the dashboard. */
+export const autopilotStopped = (since) =>
+  autopilotRuns
+    .filter((r) => r.stopped_at && Date.parse(r.stopped_at) > Date.parse(since))
+    .sort((a, b) => b.stopped_at.localeCompare(a.stopped_at))
+    .map((r) => ({
+      id: r.id,
+      graph_id: r.graph_id,
+      graph: workGraphs.find((g) => g.id === r.graph_id)?.name ?? '',
+      started_at: r.started_at,
+      stopped_at: r.stopped_at,
+      stop_reason: r.stop_reason,
+      digest: Boolean(r.digest),
+    }));

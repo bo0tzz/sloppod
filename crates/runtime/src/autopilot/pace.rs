@@ -1898,6 +1898,12 @@ pub(crate) mod tests {
             groomer: None,
             waiting_on: None,
             stuck_since: None,
+            quota_at_start: None,
+            quota_at_stop: None,
+            digest_session: None,
+            digest: None,
+            digest_at: None,
+            digest_error: None,
         }
     }
 

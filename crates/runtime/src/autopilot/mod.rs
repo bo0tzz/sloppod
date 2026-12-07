@@ -8,9 +8,13 @@
 //! their items back with a note and their branch for the next run to carry on from.
 //!
 //! On an account with usage limits, a run starts sessions only as fast as its five-hour windows have room for, measured
-//! from the quota gauges ([`pace`]); on an endpoint it fills its slots.
+//! from the quota gauges ([`pace`]); on an endpoint it fills its slots. A run can end with a session that writes its
+//! digest ([`digest`]).
 
 pub mod api;
+pub mod digest;
+#[cfg(test)]
+mod digest_tests;
 pub mod pace;
 pub mod suggest;
 #[cfg(test)]
@@ -72,6 +76,8 @@ pub struct Settings {
     pub grants: Value,
     /// Paths a pull request may not touch and still be approved without the owner.
     pub excluded_paths: Vec<String>,
+    /// Whether a run ends with a session that writes its digest ([`digest`]).
+    pub digest: bool,
 }
 
 impl Settings {
@@ -83,6 +89,7 @@ impl Settings {
             model: None,
             grants: json!([]),
             excluded_paths: default_excluded_paths(),
+            digest: true,
         }
     }
 
@@ -102,6 +109,12 @@ pub struct SettingsChange {
     pub grants: Vec<StartingGrant>,
     #[serde(default = "default_excluded_paths")]
     pub excluded_paths: Vec<String>,
+    #[serde(default = "digest_by_default")]
+    pub digest: bool,
+}
+
+fn digest_by_default() -> bool {
+    true
 }
 
 /// A run: the owner's start, until the time they want the account back, or until the item it's aimed at is done.
@@ -132,6 +145,14 @@ pub struct Run {
     pub waiting_on: Option<sqlx::types::Json<Vec<Waiting>>>,
     /// Since when an aimed run has been stuck: nothing it may start, and nothing of its own to move it ([`moving`]).
     pub stuck_since: Option<DateTime<Utc>>,
+    /// The account's windows as it started and as it stopped ([`quota_snapshot`]), for the dashboard's view of it.
+    pub quota_at_start: Option<Value>,
+    pub quota_at_stop: Option<Value>,
+    /// The session that writes its digest, what it wrote and when, or why it couldn't start ([`digest`]).
+    pub digest_session: Option<Uuid>,
+    pub digest: Option<String>,
+    pub digest_at: Option<DateTime<Utc>>,
+    pub digest_error: Option<String>,
 }
 
 impl Run {
@@ -141,8 +162,31 @@ impl Run {
     }
 }
 
+/// An account's five-hour and weekly windows at `now`, as a run keeps them at its start and stop: `{five_hour,
+/// seven_day}`, each `{utilization, resets_at}`. `None` without a quota report, as for an endpoint.
+pub async fn quota_snapshot(
+    db: &PgPool,
+    account: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<Value>> {
+    let Some(quota) = crate::quota::for_credential(db, account, now).await? else {
+        return Ok(None);
+    };
+    let mut snapshot = serde_json::Map::new();
+    for name in ["five_hour", "seven_day"] {
+        if let Some(window) = quota.windows.iter().find(|w| w.window == name) {
+            snapshot.insert(
+                name.into(),
+                json!({"utilization": window.utilization, "resets_at": window.resets_at}),
+            );
+        }
+    }
+    Ok((!snapshot.is_empty()).then_some(Value::Object(snapshot)))
+}
+
 const RUN_COLUMNS: &str = "id, graph_id, owner, account, started_at, ends_at, stopped_at, stop_reason, released, \
-                           stop_requested_at, target, groomer, waiting_on, stuck_since";
+                           stop_requested_at, target, groomer, waiting_on, stuck_since, quota_at_start, quota_at_stop, \
+                           digest_session, digest, digest_at, digest_error";
 
 /// A session a run started or woke.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -178,7 +222,8 @@ pub async fn settings(db: &PgPool, owner: &str, graph: Uuid) -> sqlx::Result<Opt
         return Ok(None);
     }
     let saved: Option<Settings> = sqlx::query_as(
-        "select graph_id, account, slots, model, grants, excluded_paths from autopilot_settings where graph_id = $1",
+        "select graph_id, account, slots, model, grants, excluded_paths, digest from autopilot_settings \
+         where graph_id = $1",
     )
     .bind(graph)
     .fetch_optional(db)
@@ -217,11 +262,11 @@ pub async fn save_settings(
         return Ok(Err(why));
     }
     let settings: Settings = sqlx::query_as(
-        "insert into autopilot_settings (graph_id, account, slots, model, grants, excluded_paths) \
-         values ($1, $2, $3, $4, $5, $6) \
+        "insert into autopilot_settings (graph_id, account, slots, model, grants, excluded_paths, digest) \
+         values ($1, $2, $3, $4, $5, $6, $7) \
          on conflict (graph_id) do update set account = $2, slots = $3, model = $4, grants = $5, \
-           excluded_paths = $6, updated_at = now() \
-         returning graph_id, account, slots, model, grants, excluded_paths",
+           excluded_paths = $6, digest = $7, updated_at = now() \
+         returning graph_id, account, slots, model, grants, excluded_paths, digest",
     )
     .bind(graph)
     .bind(change.account)
@@ -229,6 +274,7 @@ pub async fn save_settings(
     .bind(&model)
     .bind(serde_json::to_value(&change.grants)?)
     .bind(&excluded)
+    .bind(change.digest)
     .fetch_one(&state.db)
     .await?;
     Ok(Ok(settings))
@@ -425,8 +471,8 @@ pub async fn start(
         return Err(StartError::Invalid("a run goes for at most a week".into()));
     }
     let inserted = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target) values ($1, $2, $3, $4, $5, $6) \
-         returning {RUN_COLUMNS}"
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at, target, quota_at_start) \
+         values ($1, $2, $3, $4, $5, $6, $7) returning {RUN_COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(graph)
@@ -434,6 +480,7 @@ pub async fn start(
     .bind(account)
     .bind(ends_at)
     .bind(target)
+    .bind(quota_snapshot(&state.db, account, now).await?)
     .fetch_one(&state.db)
     .await;
     match inserted {
@@ -473,12 +520,14 @@ async fn stop_locked(
     release: bool,
 ) -> anyhow::Result<bool> {
     let stopped: Option<Run> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "update autopilot_runs set stopped_at = now(), stop_reason = coalesce(stop_reason, $2), released = $3 \
+        "update autopilot_runs set stopped_at = now(), stop_reason = coalesce(stop_reason, $2), released = $3, \
+           quota_at_stop = $4 \
          where id = $1 and stopped_at is null returning {RUN_COLUMNS}"
     )))
     .bind(run.id)
     .bind(reason)
     .bind(release)
+    .bind(quota_snapshot(&state.db, run.account, Utc::now()).await?)
     .fetch_optional(&state.db)
     .await?;
     let Some(stopped) = stopped else {
@@ -1021,7 +1070,7 @@ async fn start_for(
         run,
         settings,
         Launch {
-            about: item,
+            repos: Repos::Of(item),
             prompt: &prompt,
             title: &item.title,
             level: "track",
@@ -1115,7 +1164,7 @@ pub async fn groom(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> 
         run,
         &settings,
         Launch {
-            about: target,
+            repos: Repos::Of(target),
             prompt: &prompt,
             title: &format!("Groom what {} needs", target.title),
             level: "plan",
@@ -1134,8 +1183,8 @@ pub async fn groom(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> 
 
 /// A session [`launch`] starts on a run's account.
 struct Launch<'a> {
-    /// The item whose repository it starts with.
-    about: &'a crate::work::Item,
+    /// The repositories it starts with.
+    repos: Repos<'a>,
     prompt: &'a str,
     title: &'a str,
     /// Its `work` grant's level on the graph.
@@ -1144,6 +1193,14 @@ struct Launch<'a> {
     work_item: Option<Uuid>,
     /// The run it's held to, with the run's standing approval.
     run: Option<RunStart>,
+}
+
+/// The repositories a session [`launch`] starts on a run's account starts with: its writable checkout is the first.
+enum Repos<'a> {
+    /// The first of an item's repositories that's accessible, as clicking it would start with.
+    Of(&'a crate::work::Item),
+    /// Those of these that are accessible.
+    These(&'a [String]),
 }
 
 /// Starts a session on `run`'s account and the settings' model, with the repository of the item it's about, the
@@ -1163,15 +1220,25 @@ async fn launch(
     let (_, model) = checked_account(state, owner, run.account, settings.model.as_deref())
         .await?
         .map_err(anyhow::Error::msg)?;
-    let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
-        .await?
-        .unwrap_or_default();
     let accessible = crate::api::accessible_repos(state, owner).await;
-    let repo = crate::starting::item_repos(new.about, &graph_items)
-        .into_iter()
-        .find_map(|wanted| find_repo(&accessible, wanted).cloned());
+    let repos: Vec<String> = match new.repos {
+        Repos::Of(item) => {
+            let graph_items = crate::work::graph_items(&state.db, owner, run.graph_id)
+                .await?
+                .unwrap_or_default();
+            crate::starting::item_repos(item, &graph_items)
+                .into_iter()
+                .find_map(|wanted| find_repo(&accessible, wanted).cloned())
+                .into_iter()
+                .collect()
+        }
+        Repos::These(wanted) => wanted
+            .iter()
+            .filter_map(|wanted| find_repo(&accessible, wanted).cloned())
+            .collect(),
+    };
     let wanted = starting_set(
-        repo.as_deref(),
+        &repos,
         &crate::starting::on_by_default(&crate::starting::offered(state, owner).await?),
         &settings.starting_grants(),
         run.graph_id,
@@ -1227,17 +1294,17 @@ async fn launch(
     Ok(id)
 }
 
-/// A run's session's starting set: the item's repository, the built-ins on by default, the settings' grants (less any
+/// A run's session's starting set: its repositories, the built-ins on by default, the settings' grants (less any
 /// for the same repository or this graph), and `work` on the graph at `level`.
 fn starting_set(
-    repo: Option<&str>,
+    repos: &[String],
     built_ins: &[&str],
     extra: &[StartingGrant],
     graph: Uuid,
     level: &str,
 ) -> Vec<StartingGrant> {
     let mut wanted: Vec<StartingGrant> = Vec::new();
-    if let Some(repo) = repo {
+    for repo in repos {
         wanted.push(StartingGrant {
             capability: capability::REPO.into(),
             params: json!({"repo": repo}),
@@ -1255,9 +1322,9 @@ fn starting_set(
             .iter()
             .filter(|g| {
                 let same_repo = g.capability == capability::REPO
-                    && repo
-                        .zip(g.params["repo"].as_str())
-                        .is_some_and(|(a, b)| sloppod_contracts::same_repo(a, b));
+                    && g.params["repo"]
+                        .as_str()
+                        .is_some_and(|b| repos.iter().any(|a| sloppod_contracts::same_repo(a, b)));
                 let same_graph =
                     g.capability == capability::WORK && g.params["graph"].as_str() == Some(&graph);
                 !same_repo && !same_graph
@@ -1621,7 +1688,7 @@ async fn aim_reached(state: &AppState, run: &Run, target: Uuid) -> anyhow::Resul
 static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// One pass of the controller: ends the runs whose time has come, parks idle sessions, tells those of a draining run to
-/// wrap up, fills free slots, and settles and parks what earlier runs left.
+/// wrap up, fills free slots, settles and parks what earlier runs left, and starts the runs' digests that are due.
 pub async fn pass(state: &AppState) {
     let _one_at_a_time = PASS.lock().await;
     settle_landed(state).await;
@@ -1659,6 +1726,7 @@ pub async fn pass(state: &AppState) {
         }
     }
     park_held(state).await;
+    digest::start_due(state).await;
 }
 
 /// Runs the controller every [`EVERY`].
