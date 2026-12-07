@@ -79,6 +79,30 @@
     }
   }
 
+  let webhookFor = $state<string | null>(null);
+  let webhookSecret = $state('');
+  let webhookError = $state<string | null>(null);
+  const webhookUrl = `${location.origin}/webhooks/github`;
+
+  function closeWebhook() {
+    webhookFor = null;
+    webhookSecret = '';
+    webhookError = null;
+  }
+
+  async function setWebhook(credential: Credential, secret: string | null) {
+    if (secret !== null && secret.trim() === '') return;
+    webhookError = null;
+    try {
+      await api.setWebhookSecret(credential.id, secret === null ? null : secret.trim());
+      toastManager.success(secret === null ? 'Webhook secret cleared' : 'Webhook secret set');
+      closeWebhook();
+      await onChanged();
+    } catch (e) {
+      webhookError = errorMessage(e);
+    }
+  }
+
   async function remove(credential: Credential) {
     const confirmed = await modalManager.showDialog({
       title: `Delete ${credential.name}?`,
@@ -127,6 +151,11 @@
                 Reaches {token.repositories.length}{token.more_repositories ? '+' : ''}
                 {token.repositories.length === 1 ? 'repository' : 'repositories'}
               </span>
+            {:else if spec.kind === 'github-app'}
+              <span class="text-muted truncate text-xs">{fieldLabel('app_id')}: <span class="font-mono">{credential.config.app_id}</span></span>
+              <span class="text-muted truncate text-xs" data-testid="webhook-status">
+                {credential.config.webhook ? 'Webhook secret set' : 'No webhook: GitHub is polled'}
+              </span>
             {:else}
               {#each Object.entries(credential.config) as [key, value] (key)}
                 <span class="text-muted truncate text-xs">{fieldLabel(key)}: <span class="font-mono">{value}</span></span>
@@ -134,6 +163,11 @@
             {/if}
           </div>
           <div class="flex items-center gap-1">
+            {#if spec.kind === 'github-app'}
+              <Button size="small" shape="round" variant="ghost" color="secondary" onclick={() => (webhookFor = credential.id)}>
+                {credential.config.webhook ? 'Change webhook secret' : 'Set webhook secret'}
+              </Button>
+            {/if}
             {#if !credential.default}
               <Button size="small" shape="round" variant="outline" color="secondary" onclick={() => makeDefault(credential)}>
                 Make default
@@ -149,6 +183,35 @@
               onclick={() => remove(credential)}
             />
           </div>
+          {#if webhookFor === credential.id}
+            <form
+              class="border-light-200 bg-light-50 flex w-full flex-col gap-3 rounded-2xl border p-4"
+              data-testid="webhook-form"
+              onsubmit={(event) => {
+                event.preventDefault();
+                setWebhook(credential, webhookSecret);
+              }}
+            >
+              <Field
+                label="Webhook secret"
+                description="The secret set on the app's webhook, whose URL is {webhookUrl}. GitHub's deliveries then tell sloppod when its pull requests change, and polling slows to a backstop."
+              >
+                <PasswordInput bind:value={webhookSecret} autocomplete="off" />
+              </Field>
+              {#if webhookError}
+                <Alert color="danger" size="small">{webhookError}</Alert>
+              {/if}
+              <div class="flex justify-end gap-2">
+                {#if credential.config.webhook}
+                  <Button variant="ghost" color="danger" shape="round" onclick={() => setWebhook(credential, null)}>
+                    Clear
+                  </Button>
+                {/if}
+                <Button variant="ghost" color="secondary" shape="round" onclick={closeWebhook}>Cancel</Button>
+                <Button type="submit" shape="round" disabled={webhookSecret.trim() === ''}>Save</Button>
+              </div>
+            </form>
+          {/if}
         </li>
       {/each}
     </ul>

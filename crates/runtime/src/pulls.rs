@@ -2,11 +2,12 @@
 //! passing again, conflicts with the base, reviews, and the pull request being merged or closed. Agents read the
 //! details themselves; the runtime only tells them when to look, which they otherwise had to poll for.
 //!
-//! One task polls, one pull request at a time, and is the only writer of what was last seen, kept in the database so
-//! a restart neither repeats nor misses a change.
+//! One task checks, one pull request at a time, and is the only writer of what was last seen, kept in the database so
+//! a restart neither repeats nor misses a change. It checks a pull request at GitHub's delivery about it (#204), and
+//! polls it every minute, or every five once its repository's deliveries arrive.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use serde_json::Value;
 use tracing::Instrument;
 
 pub use crate::github::names::{TELL_THE_USER, pull_ref, pull_url};
+use crate::webhooks::Hints;
 use crate::{AppState, db};
 
 pub const POLL: Duration = Duration::from_secs(60);
@@ -212,10 +214,16 @@ fn last_part(waiting: &crate::work::follow::WaitingOnIssues) -> Change {
 
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(POLL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut deliveries = state.github_events.listen();
     let mut failures = Failures::default();
+    let mut checked = HashMap::new();
     loop {
-        every.tick().await;
-        poll(&state, &mut failures).await;
+        let hints = tokio::select! {
+            _ = every.tick() => None,
+            first = deliveries.first() => Some(deliveries.gather(first).await),
+        };
+        poll(&state, &mut failures, &mut checked, hints.as_ref()).await;
     }
 }
 
@@ -245,7 +253,12 @@ impl Failures {
     }
 }
 
-async fn poll(state: &AppState, failures: &mut Failures) {
+async fn poll(
+    state: &AppState,
+    failures: &mut Failures,
+    checked: &mut HashMap<(String, i64), Instant>,
+    hints: Option<&Hints>,
+) {
     let watched = match db::watched_pulls(&state.db).await {
         Ok(watched) => watched,
         Err(e) => {
@@ -253,7 +266,23 @@ async fn poll(state: &AppState, failures: &mut Failures) {
             return;
         }
     };
+    checked.retain(|(repo, number), _| {
+        watched
+            .iter()
+            .any(|pull| pull.repo == *repo && pull.number == *number)
+    });
     for pull in watched {
+        let key = (pull.repo.clone(), pull.number);
+        if !state.github_events.due(
+            hints,
+            &pull.repo,
+            Some(pull.number as u64),
+            checked.get(&key).copied(),
+            POLL,
+        ) {
+            continue;
+        }
+        checked.insert(key, Instant::now());
         let span = crate::github::acting_span(&pull.session_id.to_string(), None);
         match check(state, &pull).instrument(span).await {
             Ok(()) => {

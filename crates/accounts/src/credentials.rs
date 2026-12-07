@@ -106,15 +106,21 @@ pub struct CredentialRow {
     pub secret: Vec<u8>,
     pub is_default: bool,
     pub created_at: DateTime<Utc>,
+    /// A GitHub App's webhook secret (#204), sealed like `secret`.
+    pub webhook_secret: Option<Vec<u8>>,
 }
 
 impl CredentialRow {
     pub fn to_api(&self) -> Credential {
+        let mut config = self.config.clone();
+        if self.kind == GITHUB_APP {
+            config["webhook"] = Value::Bool(self.webhook_secret.is_some());
+        }
         Credential {
             id: self.id,
             kind: self.kind.clone(),
             name: self.name.clone(),
-            config: self.config.clone(),
+            config,
             default: self.is_default,
             created_at: self.created_at.to_rfc3339(),
         }
@@ -143,7 +149,8 @@ pub enum Account {
 #[error("{0}")]
 pub struct Invalid(pub String);
 
-const COLUMNS: &str = "id, owner, kind, name, config, secret, is_default, created_at";
+const COLUMNS: &str =
+    "id, owner, kind, name, config, secret, is_default, created_at, webhook_secret";
 
 pub struct Credentials {
     db: PgPool,
@@ -531,6 +538,55 @@ impl Credentials {
         }
         self.github.lock().await.remove(&id);
         Ok(true)
+    }
+
+    /// Sets or, with `None`, clears the webhook secret of one of the owner's GitHub Apps (#204). `None` for a
+    /// credential that isn't one of their GitHub Apps.
+    pub async fn set_webhook_secret(
+        &self,
+        owner: &str,
+        id: Uuid,
+        secret: Option<&str>,
+    ) -> anyhow::Result<Result<Option<CredentialRow>, Invalid>> {
+        let sealed = match secret.map(str::trim) {
+            Some("") => {
+                return Ok(Err(Invalid(
+                    "a webhook secret can't be empty; send null to clear it".into(),
+                )));
+            }
+            Some(secret) => Some(self.vault.encrypt(secret.as_bytes())?),
+            None => None,
+        };
+        let Some(row) = self.owned(owner, GITHUB_APP, &id.to_string()).await? else {
+            return Ok(Ok(None));
+        };
+        sqlx::query("update credentials set webhook_secret = $1 where id = $2 and owner = $3")
+            .bind(&sealed)
+            .bind(id)
+            .bind(owner)
+            .execute(&self.db)
+            .await?;
+        Ok(Ok(Some(CredentialRow {
+            webhook_secret: sealed,
+            ..row
+        })))
+    }
+
+    /// Every GitHub App's webhook secret, of every owner, unsealed: those of the App `app_id` names, or all of them
+    /// when it isn't known. Several owners can add the same App.
+    pub async fn webhook_secrets(&self, app_id: Option<&str>) -> anyhow::Result<Vec<Vec<u8>>> {
+        let sealed: Vec<(Vec<u8>,)> = sqlx::query_as(
+            "select webhook_secret from credentials where kind = $1 and webhook_secret is not null \
+             and ($2::text is null or config->>'app_id' = $2)",
+        )
+        .bind(GITHUB_APP)
+        .bind(app_id)
+        .fetch_all(&self.db)
+        .await?;
+        sealed
+            .iter()
+            .map(|(sealed,)| self.vault.decrypt(sealed))
+            .collect()
     }
 
     /// Whether the owner has a credential of a kind, without decrypting it.

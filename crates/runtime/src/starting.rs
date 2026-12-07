@@ -458,6 +458,7 @@ mod tests {
             secret: Vec::new(),
             is_default: false,
             created_at: chrono::Utc::now(),
+            webhook_secret: None,
         }
     }
 

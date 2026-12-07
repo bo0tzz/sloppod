@@ -711,7 +711,7 @@ export type Credential = {
   id: string;
   kind: CredentialKind;
   name: string;
-  /** Strings, except a `github-user`'s, which is a {@link GitHubUserConfig}. */
+  /** Strings, except a `github-user`'s, which is a {@link GitHubUserConfig}, and a `github-app`'s `webhook`, whether its webhook secret is set. */
   config: Record<string, unknown>;
   default: boolean;
   created_at: string;
@@ -1034,6 +1034,8 @@ export const api = {
   createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
+  setWebhookSecret: (id: string, secret: string | null) =>
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
   setRead: (session: string, seq: number) =>
     call<{ seq: number }>('PUT', `/sessions/${encodeURIComponent(session)}/read`, { seq }),
   listWorkDone: (session: string) => call<WorkDone[]>('GET', `/sessions/${encodeURIComponent(session)}/work-done`),
