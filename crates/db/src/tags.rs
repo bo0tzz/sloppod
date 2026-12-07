@@ -62,6 +62,19 @@ fn check_name(name: &str) -> TagResult<&str> {
     Ok(name)
 }
 
+/// The most tags a new session is started with, besides those its rules apply.
+const MAX_STARTING: usize = 20;
+
+/// Checks the tags a new session is to start with, by name, before it's made, so tagging it can't fail on them.
+pub fn check_starting(names: &[String]) -> TagResult<()> {
+    if names.len() > MAX_STARTING {
+        return Err(TagError::Invalid(format!(
+            "a session starts with at most {MAX_STARTING} tags"
+        )));
+    }
+    names.iter().try_for_each(|name| check_name(name).map(drop))
+}
+
 /// Whether `rule` is a repository pattern: `owner/name` in the characters GitHub allows, where `*` stands for any run
 /// of characters, e.g. `immich-app/*`.
 fn is_rule(rule: &str) -> bool {

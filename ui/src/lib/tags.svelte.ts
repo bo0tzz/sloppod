@@ -1,4 +1,4 @@
-import type { Session, SessionTag } from './api.ts';
+import type { Session, SessionTag, Tag } from './api.ts';
 import { readStored, writeStored } from './storage.ts';
 
 /** What the session list is narrowed to (ADR 31): tags by id, and `UNTAGGED` for the sessions without any. */
@@ -63,4 +63,24 @@ export function tagsInUse(sessions: Session[]): (SessionTag & { count: number })
     }
   }
   return [...counts.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+/** Whether a tag's rule, `owner/name` with `*` for any run of characters, matches a repository, whatever the case. */
+const ruleMatches = (rule: string, repo: string) =>
+  new RegExp(`^${rule.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 'i').test(repo);
+
+/**
+ * The tags a new session gets for its repositories by the rules, as the runtime applies them: for each repository, the
+ * user's tags whose rule matches it, or, when none does, one named after it (theirs if they have it, else made then).
+ */
+export function ruleTags(tags: Tag[], repos: string[]): string[] {
+  const names: string[] = [];
+  for (const repo of repos) {
+    const matching = tags.filter((tag) => tag.rules.some((rule) => ruleMatches(rule, repo))).map((tag) => tag.name);
+    const named = tags.find((tag) => tag.name.toLowerCase() === repo.toLowerCase())?.name ?? repo;
+    for (const name of matching.length > 0 ? matching : [named]) {
+      if (!names.some((known) => known.toLowerCase() === name.toLowerCase())) names.push(name);
+    }
+  }
+  return names;
 }

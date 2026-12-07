@@ -10,7 +10,7 @@
 </script>
 
 <script lang="ts">
-  import { Button, Checkbox, Field, IconButton, Input, LoadingSpinner, Select, Text } from '@immich/ui';
+  import { Button, Checkbox, Field, Icon, IconButton, Input, LoadingSpinner, Select, Text } from '@immich/ui';
   import { mdiClose, mdiPlus } from '@mdi/js';
   import RepoPicker, { type RepoOption } from './RepoPicker.svelte';
   import { offeredRepositories } from '#lib/repos.ts';
@@ -36,6 +36,11 @@
     onIdentity,
     onCapability,
     onOwn,
+    ruleTags = [],
+    tags = [],
+    knownTags = [],
+    onAddTag = () => {},
+    onRemoveTag = () => {},
     onGraph = () => {},
   }: {
     title: string;
@@ -63,6 +68,14 @@
     onCapability: (capability: string, on: boolean) => void;
     onOwn: (name: string, on: boolean) => void;
     onGraph?: (id: string, on: boolean) => void;
+    /** The tags the repositories' rules give the session (ADR 31), shown beside those chosen. */
+    ruleTags?: string[];
+    /** The tags chosen for it: those the message names, as the user edited them. */
+    tags?: string[];
+    /** The user's tag names, offered while typing one. */
+    knownTags?: string[];
+    onAddTag?: (name: string) => void;
+    onRemoveTag?: (name: string) => void;
   } = $props();
 
   const APP = 'app';
@@ -82,6 +95,19 @@
     );
   }
   const listed = (row: RepoRow) => (tokenOf(row)?.repositories ?? repos).includes(row.repo);
+
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  /** Chosen tags the rules give anyway are shown once, as the rules'. */
+  const chosenTags = $derived(tags.filter((tag) => !ruleTags.some((rule) => same(rule, tag))));
+  const tagOptions = $derived(knownTags.filter((known) => ![...ruleTags, ...tags].some((tag) => same(tag, known))));
+  let tagName = $state('');
+  function addTag(event: SubmitEvent) {
+    event.preventDefault();
+    const wanted = tagName.trim();
+    if (!wanted) return;
+    onAddTag(wanted);
+    tagName = '';
+  }
 </script>
 
 <div class="bg-subtle flex w-full flex-col gap-3 rounded-2xl p-4 text-left" data-testid="starting-card">
@@ -152,6 +178,49 @@
     <div>
       <Button size="tiny" shape="round" variant="ghost" leadingIcon={mdiPlus} onclick={onAddRepo}>Add repository</Button>
     </div>
+  </div>
+
+  <div class="flex flex-col gap-1" data-testid="starting-tags">
+    <Text size="small" class="font-medium">Tags</Text>
+    <ul class="flex flex-wrap items-center gap-1.5">
+      {#each ruleTags as tag (tag)}
+        <li class="bg-light-200 rounded-full px-2 py-0.5 text-xs" title="From the rules for its repositories" data-testid="starting-rule-tag">
+          {tag}
+        </li>
+      {/each}
+      {#each chosenTags as tag (tag)}
+        <li class="bg-light-200 flex items-center gap-0.5 rounded-full ps-2 pe-0.5 text-xs" data-testid="starting-tag">
+          <span>{tag}</span>
+          <button
+            type="button"
+            class="hover:bg-light-300 rounded-full p-0.5"
+            aria-label="Remove the tag {tag}"
+            title="Remove"
+            onclick={() => onRemoveTag(tag)}
+          >
+            <Icon icon={mdiClose} size="1em" aria-hidden />
+          </button>
+        </li>
+      {/each}
+      <li>
+        <form class="flex" onsubmit={addTag}>
+          <input
+            bind:value={tagName}
+            list="starting-tag-names"
+            maxlength={140}
+            autocomplete="off"
+            placeholder="Add a tag…"
+            aria-label="Add a tag"
+            class="border-light-300 bg-light w-32 rounded-full border px-3 py-0.5 text-xs"
+          />
+          <datalist id="starting-tag-names">
+            {#each tagOptions as option (option)}
+              <option value={option}></option>
+            {/each}
+          </datalist>
+        </form>
+      </li>
+    </ul>
   </div>
 
   {#if offered.length > 0 || own.length > 0 || graphs.length > 0}

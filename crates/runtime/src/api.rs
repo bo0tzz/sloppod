@@ -849,6 +849,7 @@ async fn create_session(
         return Err(bad_request("a session starts from a message"));
     }
     let images = image_blocks(&new.images).map_err(bad_request)?;
+    crate::tags::check_starting(&new.tags)?;
     let agent = new.agent.as_deref().unwrap_or("claude-code");
     let Some(adapter) = state.agents.get(agent) else {
         return Err(bad_request(format!("there's no agent called {agent}")));
@@ -992,6 +993,18 @@ async fn create_session(
         Ok(failed) => crate::work::api::work_error(failed.0),
         Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     })?;
+    // Beside those its repositories' rules gave it as it was made.
+    let row = if new.tags.is_empty() {
+        row
+    } else {
+        for name in &new.tags {
+            crate::tags::add_to_session(&state.db, &user, id, name).await?;
+        }
+        state.hub.broadcast_session(id).await;
+        db::get_session(&state.db, id)
+            .await?
+            .ok_or_else(not_found)?
+    };
     Ok((StatusCode::CREATED, Json(state.hub.session_api(&row).await)))
 }
 
@@ -1027,7 +1040,7 @@ struct Draft {
     work_item: Option<Uuid>,
 }
 
-/// The starting set suggested for a first message as it's written (#232): `{repo, repo_from, capabilities, offered}`.
+/// The starting set suggested for a first message as it's written (#232): `{repo, repo_from, capabilities, offered, tags}`.
 async fn suggest_session(
     State(state): State<AppState>,
     User(user): User,

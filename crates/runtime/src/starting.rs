@@ -73,11 +73,12 @@ pub fn grants(
     Ok(grants)
 }
 
-/// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered}`. It starts from
+/// The starting set suggested for a first message (#232): `{repo, repo_from, capabilities, offered, tags}`. It starts from
 /// what's on by default and only ever adds to it: a repository the message names, or failing that the work item it's
 /// for (`item`, as [`with_item`] describes it), which the user's GitHub App reaches; `repo_from` says which. No model judges it, so it never leaves out what the user wants on almost every session: a
 /// missing grant stalls a session partway, while an extra one costs little in a pod whose outward actions are
-/// proposals. `offered` is everything the user can choose from.
+/// proposals. `offered` is everything the user can choose from. `tags` are the owner's tags the message names (ADR
+/// 31), none for a session for a work item, as picking one isn't judged (#546); those the rules apply come anyway.
 pub async fn suggest(
     state: &AppState,
     owner: &str,
@@ -85,10 +86,27 @@ pub async fn suggest(
     item: Option<&str>,
 ) -> anyhow::Result<Value> {
     let repos = api::accessible_repos(state, owner).await;
-    Ok(matched(prompt, item, &repos, &offered(state, owner).await?))
+    let tags: Vec<String> = crate::tags::list(&state.db, owner)
+        .await?
+        .into_iter()
+        .map(|tag| tag.name)
+        .collect();
+    Ok(matched(
+        prompt,
+        item,
+        &repos,
+        &offered(state, owner).await?,
+        &tags,
+    ))
 }
 
-fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'static str]) -> Value {
+fn matched(
+    prompt: &str,
+    item: Option<&str>,
+    repos: &[String],
+    offered: &[&'static str],
+    tags: &[String],
+) -> Value {
     let (repo, from) = match api::derive_repo(prompt, repos) {
         Some(repo) => (Some(repo), Some("message")),
         None => match item.and_then(|item| api::derive_repo(item, repos)) {
@@ -101,7 +119,26 @@ fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'stat
         "repo_from": from,
         "capabilities": on_by_default(offered),
         "offered": offered,
+        "tags": if item.is_some() { Vec::new() } else { named_tags(prompt, tags) },
     })
+}
+
+/// Those of `tags` that `prompt` names as words of their own, whatever the case: `ui` in "fix the UI's colours", not in
+/// "rebuild".
+fn named_tags<'a>(prompt: &str, tags: &'a [String]) -> Vec<&'a str> {
+    let text = prompt.to_lowercase();
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    tags.iter()
+        .map(String::as_str)
+        .filter(|tag| {
+            let tag = tag.to_lowercase();
+            !tag.is_empty()
+                && text.match_indices(&tag).any(|(at, _)| {
+                    !text[..at].chars().next_back().is_some_and(in_word)
+                        && !text[at + tag.len()..].chars().next().is_some_and(in_word)
+                })
+        })
+        .collect()
 }
 
 /// What a starting set's repository is matched from for a session started for a work item (ADR 30), when the draft
@@ -391,11 +428,11 @@ mod tests {
             "The work item: Tidy the parser\nAll of it.\nRepository: bo0tzz/sloppod\n"
         );
         let draft = "Work on \"Tidy the parser\".";
-        let suggested = matched(draft, Some(&text), &repos(), OFFERED);
+        let suggested = matched(draft, Some(&text), &repos(), OFFERED, &[]);
         assert_eq!(suggested["repo"], "bo0tzz/sloppod");
         assert_eq!(suggested["repo_from"], "work_item");
         // One the draft names comes first, and says so.
-        let named = matched("Do it in dotfiles", Some(&text), &repos(), OFFERED);
+        let named = matched("Do it in dotfiles", Some(&text), &repos(), OFFERED, &[]);
         assert_eq!(named["repo"], "bo0tzz/dotfiles");
         assert_eq!(named["repo_from"], "message");
 
@@ -405,7 +442,7 @@ mod tests {
         let bare = item(4, Some(2), vec![]);
         let graph = [linked.clone(), parent.clone(), grandparent, bare.clone()];
         let text = with_item(&bare, &graph);
-        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        let suggested = matched("Go.", Some(&text), &repos(), OFFERED, &[]);
         assert_eq!(suggested["repo"], "bo0tzz/dotfiles");
         assert_eq!(suggested["repo_from"], "work_item");
 
@@ -413,11 +450,11 @@ mod tests {
         let unparented = item(5, None, vec![]);
         let one = [linked.clone(), parent.clone(), unparented.clone()];
         let text = with_item(&unparented, &one);
-        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        let suggested = matched("Go.", Some(&text), &repos(), OFFERED, &[]);
         assert_eq!(suggested["repo"], "bo0tzz/sloppod");
         assert_eq!(suggested["repo_from"], "work_item");
         let text = with_item(&unparented, &graph);
-        let suggested = matched("Go.", Some(&text), &repos(), OFFERED);
+        let suggested = matched("Go.", Some(&text), &repos(), OFFERED, &[]);
         assert_eq!(suggested["repo"], Value::Null);
         assert_eq!(suggested["repo_from"], Value::Null);
     }
@@ -425,7 +462,7 @@ mod tests {
     #[test]
     fn a_suggestion_starts_from_the_defaults_and_only_adds() {
         // Nothing named: everything on by default, never fewer (codex is chosen, never suggested).
-        let plain = matched("What's a monad?", None, &repos(), OFFERED);
+        let plain = matched("What's a monad?", None, &repos(), OFFERED, &[]);
         assert_eq!(plain["repo"], Value::Null);
         assert_eq!(plain["capabilities"], json!(["github", "packages"]));
         assert_eq!(plain["offered"], json!(OFFERED));
@@ -436,6 +473,7 @@ mod tests {
             None,
             &repos(),
             OFFERED,
+            &[],
         );
         assert_eq!(named["repo"], "bo0tzz/sloppod");
         assert_eq!(named["repo_from"], "message");
@@ -443,8 +481,40 @@ mod tests {
 
         // One the GitHub App doesn't reach isn't.
         assert_eq!(
-            matched("tidy up evil/repo", None, &repos(), OFFERED)["repo"],
+            matched("tidy up evil/repo", None, &repos(), OFFERED, &[])["repo"],
             Value::Null
+        );
+    }
+
+    #[test]
+    fn a_suggestion_tags_with_the_owners_tags_the_message_names() {
+        let tags: Vec<String> = ["ui", "Homelab", "bo0tzz/sloppod", "home-assistant"]
+            .map(String::from)
+            .into();
+        let suggest = |prompt: &str, item: Option<&str>| {
+            matched(prompt, item, &repos(), OFFERED, &tags)["tags"].clone()
+        };
+        // Named as words of their own, whatever the case, and as the owner spells them.
+        assert_eq!(
+            suggest("Fix the UI's colours for the homelab", None),
+            json!(["ui", "Homelab"])
+        );
+        assert_eq!(
+            suggest("a flaky test in bo0tzz/sloppod", None),
+            json!(["bo0tzz/sloppod"])
+        );
+        // Not inside another word, nor one only part of a tag's name.
+        assert_eq!(suggest("rebuild the guide for home", None), json!([]));
+        assert_eq!(
+            suggest("ui-kit and home-assistant", None),
+            json!(["home-assistant"])
+        );
+        // Never a tag the owner doesn't have, whatever the message says.
+        assert_eq!(suggest("tag it backend, ux and ops", None), json!([]));
+        // Picking a work item suggests none: its line isn't the owner's choice of words.
+        assert_eq!(
+            suggest("Work on \"The UI's colours\".", Some("item")),
+            json!([])
         );
     }
 

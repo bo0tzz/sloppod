@@ -16,7 +16,7 @@ import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
-import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
+import { addSessionTag, handleSessionTags, handleTags, namedTags, tagSessionRepo } from './tags.mjs';
 import { autopilotGoing, autopilotNothingReady, autopilotSet, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
@@ -1777,7 +1777,7 @@ const startingCapabilities = () => ['github', 'packages', 'history', ...(credent
 /** Those a session has unless the user leaves them out: codex only when chosen. */
 const onByDefault = () => startingCapabilities().filter((capability) => capability !== 'codex');
 /** A suggestion, as `starting::suggestion` makes it. */
-const suggestion = (repo, from = repo ? 'message' : null) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities() });
+const suggestion = (repo, from = repo ? 'message' : null, tags = []) => ({ repo, repo_from: from, capabilities: onByDefault(), offered: startingCapabilities(), tags });
 
 /** How long a suggestion takes, so a test can see the pending hint and a later suggestion overtaking an edit. */
 const suggestDelay = 60;
@@ -2374,8 +2374,10 @@ async function handleApi(req, res, url) {
       }
       await sleep(suggestDelay);
       const named = deriveRepo(prompt);
-      if (named) return json(res, 200, suggestion(named, 'message'));
-      return json(res, 200, suggestion(fromItem, fromItem ? 'work_item' : null));
+      // Picking a work item suggests no tags, as the runtime does.
+      const tags = body.work_item ? [] : namedTags(prompt);
+      if (named) return json(res, 200, suggestion(named, 'message', tags));
+      return json(res, 200, suggestion(fromItem, fromItem ? 'work_item' : null, tags));
     }
     if (parts.length === 1 && method === 'POST') {
       const body = await readBody(req);
@@ -2411,7 +2413,11 @@ async function handleApi(req, res, url) {
       }
       const unknown = (body.capabilities ?? []).find((c) => !startingCapabilities().includes(c));
       if (unknown) return json(res, 400, { error: `a new session can start with ${startingCapabilities().join(', ')}, not ${unknown}` });
+      if (body.tags !== undefined && (!Array.isArray(body.tags) || body.tags.length > 20 || body.tags.some((name) => typeof name !== 'string' || !name.trim() || name.trim().length > 140))) {
+        return json(res, 400, { error: "a session starts with at most 20 tags, each 1 to 140 characters" });
+      }
       const session = createSession({ ...body, starting });
+      for (const name of body.tags ?? []) addSessionTag(session, name);
       if (item) linkNewSession(item.id, session.data.id, req.headers['x-forwarded-user'] ?? 'bo0tzz');
       if (typeof body.model === 'string' && body.model) session.data.model = body.model;
       startAgent(session, startupDelay(body.prompt));

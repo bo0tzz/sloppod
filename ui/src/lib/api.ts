@@ -213,6 +213,8 @@ export type NewSession = {
   work_item?: string;
   /** Images sent with the first message; with any, `prompt` may be empty. */
   images?: Attachment[];
+  /** Tags it carries from the start, by name, beside those its repositories' rules apply; a new name makes the tag. */
+  tags?: string[];
 };
 
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
@@ -234,6 +236,8 @@ export type StartingSet = {
   capabilities: string[];
   /** The built-ins the user can choose from, those suggested among them. */
   offered: string[];
+  /** The user's tags the message names (ADR 31), none for a work item's; beside those its repositories' rules apply. */
+  tags: string[];
 };
 
 export type Grant = {

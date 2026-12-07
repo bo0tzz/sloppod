@@ -5,7 +5,7 @@
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount, tick } from 'svelte';
-  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type Tag, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
@@ -17,6 +17,7 @@
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import { ruleTags } from '#lib/tags.svelte.ts';
   import { linkedRepositories } from '#lib/work.ts';
 
   /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
@@ -70,7 +71,21 @@
   let itemRepo: string | null = null;
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
-  const touched = { repos: false, capabilities: false };
+  const touched = { repos: false, capabilities: false, tags: false };
+  /** The user's tags (ADR 31): those its repositories' rules give the session show beside the ones chosen, which a
+   * suggestion fills in with those the message names until the user changes them. */
+  let knownTags = $state<Tag[]>([]);
+  let chosenTags = $state<string[]>([]);
+  const byRules = $derived(ruleTags(knownTags, rows.map((row) => row.repo).filter(Boolean)));
+  const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  function addTag(name: string) {
+    touched.tags = true;
+    if (!chosenTags.some((tag) => sameTag(tag, name))) chosenTags = [...chosenTags, knownTags.find((tag) => sameTag(tag.name, name))?.name ?? name];
+  }
+  function removeTag(name: string) {
+    touched.tags = true;
+    chosenTags = chosenTags.filter((tag) => !sameTag(tag, name));
+  }
   const suggestedRows = (repo: string | null): RepoRow[] => (repo ? [{ id: nextRow++, repo, credential: null }] : []);
   /** Fills the card's repository in from the suggestion, unless the user changed it. Until the one for the draft as it
    * is now arrives, the item's stands in; the suggestion has the last word, since a repository the message names comes
@@ -119,6 +134,7 @@
           shown = set;
           suggestRepo(set);
           if (!touched.capabilities) capabilities = set.capabilities;
+          if (!touched.tags) chosenTags = set.tags;
         }
         return set;
       },
@@ -169,6 +185,10 @@
               more: config.more_repositories,
             };
           })),
+      () => {},
+    );
+    api.listTags().then(
+      (list) => (knownTags = list),
       () => {},
     );
     api.listWorkGraphs().then(
@@ -287,12 +307,14 @@
       const anything = set || touched.repos || touched.capabilities || ownChosen.length > 0 || graphsChosen.length > 0;
       const repoRows = touched.repos || !set ? rows : suggestedRows(set.repo);
       const builtIns = touched.capabilities || !set ? capabilities : set.capabilities;
+      const tags = touched.tags || !set ? chosenTags : set.tags;
       const session = await api.createSession({
         // A link sent as its image is sent as only that; the suggestion above was still for it.
         prompt: embedded.length ? '' : prompt,
         title: title.trim() || undefined,
         grants: anything ? startingGrants(repoRows, builtIns) : undefined,
         work_item: item?.id,
+        ...(tags.length ? { tags } : {}),
         ...(images.length ? { images } : {}),
       });
       sessions.upsert(session);
@@ -388,6 +410,11 @@
             onCapability={toggle}
             onOwn={toggleOwn}
             onGraph={toggleGraph}
+            ruleTags={byRules}
+            tags={chosenTags}
+            knownTags={knownTags.map((tag) => tag.name)}
+            onAddTag={addTag}
+            onRemoveTag={removeTag}
           />
         </div>
       {/if}

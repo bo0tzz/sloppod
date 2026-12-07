@@ -2678,6 +2678,36 @@ test('the new-session page suggests a starting set, and sends the one the user e
   await expect(grants.getByTestId('grant-packages')).toHaveCount(0);
 });
 
+test('the new-session card suggests the tags the message names, beside the rules’, and sends them as edited (ADR 31)', async ({ page }) => {
+  const suffix = Date.now();
+  for (const name of [`chores-${suffix}`, `ops-${suffix}`]) await page.request.post('/api/v1/tags', { data: { name } });
+  await openNewSession(page);
+  const card = page.getByTestId('starting-card');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill(`Tidy the Chores-${suffix} list in bo0tzz/sloppod, not the ops-${suffix}x one`);
+  // Named as a word of its own, as the user spells it; the repository's rules tag it too.
+  await expect(card.getByTestId('starting-tag')).toHaveText([`chores-${suffix}`]);
+  await expect(card.getByTestId('starting-rule-tag')).toContainText(['bo0tzz/sloppod']);
+
+  // The user's edits stay, whatever a later suggestion says; a new name makes a tag.
+  await card.getByRole('button', { name: `Remove the tag chores-${suffix}` }).click();
+  const field = card.getByRole('combobox', { name: 'Add a tag' });
+  for (const name of [`OPS-${suffix}`, `fresh-${suffix}`]) {
+    await field.fill(name);
+    await field.press('Enter');
+  }
+  await expect(card.getByTestId('starting-tag')).toHaveText([`ops-${suffix}`, `fresh-${suffix}`]);
+  await box.fill(`Tidy the chores-${suffix} list in bo0tzz/sloppod`);
+  await expect(card.getByTestId('starting-source')).toHaveText('Added bo0tzz/sloppod, named in your message');
+  await expect(card.getByTestId('starting-tag')).toHaveText([`ops-${suffix}`, `fresh-${suffix}`]);
+
+  await box.press('Enter');
+  await expect(page).toHaveURL(/\/sessions\/[0-9a-f-]+$/);
+  const id = page.url().split('/').pop();
+  const session = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag: { name: string }) => tag.name).sort()).toEqual(['bo0tzz/sloppod', `fresh-${suffix}`, `ops-${suffix}`].sort());
+});
+
 test("a session starts acting as one of the user's GitHub tokens on its repository", async ({ page }) => {
   await page.request.post('/api/v1/credentials', {
     data: { kind: 'github-user', name: 'mine', secret: 'github_pat_x', config: {} },

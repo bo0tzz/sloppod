@@ -147,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
                 grants: None,
                 work_item: None,
                 images: Vec::new(),
+                tags: Vec::new(),
             };
             let session: Session = serde_json::from_value(
                 check(

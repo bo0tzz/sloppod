@@ -39,6 +39,10 @@ pub mod api {
         /// Images sent with the first message; with any, `prompt` may be empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub images: Vec<PromptImage>,
+        /// Tags it carries from the start (ADR 31), by name, beside those its repositories' rules apply; a name the user
+        /// has no tag by makes one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub tags: Vec<String>,
     }
 
     /// An image in a prompt, as an ACP `image` block carries it: base64 `data`, and the link it came from as `uri`.

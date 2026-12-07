@@ -143,3 +143,25 @@ export async function handleSessionTags(req, res, parts, session, { json, readBo
   }
   return json(res, 404, { error: 'not found' });
 }
+
+/** The user's tags `prompt` names as words of their own, whatever the case, as the runtime's `named_tags`. */
+export function namedTags(prompt) {
+  const text = prompt.toLowerCase();
+  const inWord = (c) => c !== undefined && /[\p{L}\p{N}_-]/u.test(c);
+  return tags
+    .map((tag) => tag.name)
+    .filter((name) => {
+      const wanted = name.toLowerCase();
+      for (let at = text.indexOf(wanted); at >= 0; at = text.indexOf(wanted, at + 1)) {
+        if (!inWord(text[at - 1]) && !inWord(text[at + wanted.length])) return true;
+      }
+      return false;
+    });
+}
+
+/** Puts the tag called `name` on a session, making it if the user has none by that name. */
+export function addSessionTag(session, name) {
+  let tag = byName(name.trim());
+  if (!tag) tags.push((tag = { id: randomUUID(), name: name.trim(), rules: [], created_at: new Date().toISOString() }));
+  if (!session.data.tags.some((on) => on.id === tag.id)) session.data.tags.push({ id: tag.id, name: tag.name });
+}
