@@ -409,18 +409,10 @@ fn wait_for(context: &AgentContext) -> Vec<Endpoint> {
     endpoints
 }
 
-/// The agent's view of its session. With `local_proxy`, its supervisor serves the runtime's endpoints on localhost
-/// and attaches the pod's identity; an older supervisor's agent calls the runtime directly.
-pub async fn agent_context(
-    state: &AppState,
-    session: &db::SessionRow,
-    local_proxy: bool,
-) -> AgentContext {
-    let endpoints = if local_proxy {
-        format!("http://{}", sloppod_protocol::link::LOCAL_PROXY)
-    } else {
-        state.config.runtime_url()
-    };
+/// The agent's view of its session. Its supervisor serves the runtime's endpoints on localhost and attaches the pod's
+/// identity, which is how the runtime knows the calling session (#196).
+pub async fn agent_context(state: &AppState, session: &db::SessionRow) -> AgentContext {
+    let endpoints = format!("http://{}", sloppod_protocol::link::LOCAL_PROXY);
     let inference = match session
         .model
         .as_deref()
@@ -526,6 +518,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         writer.abort();
         return;
     };
+    // Its agent would call the runtime directly, with nothing to say which session it is (#196). Supervisors since
+    // 2026-10-28 serve the endpoints, and exit if they can't.
+    if !local_proxy {
+        tracing::error!(session = %session_id, %version, "supervisor doesn't serve the runtime's endpoints locally");
+        writer.abort();
+        return;
+    }
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
     // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
     // can't say (ADR 25). Here as well as on placing, for a pod the cluster replaced by itself.
@@ -570,7 +569,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             if let Some(notice) = restart_notice {
                 state.hub.notify(session_id, notice).await;
             }
-            let context = agent_context(&state, &session, local_proxy).await;
+            let context = agent_context(&state, &session).await;
             match launch_for(
                 &state,
                 &session,

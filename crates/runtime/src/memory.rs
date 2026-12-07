@@ -23,7 +23,7 @@ pub async fn proxy(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response {
-    match forward(&state, peer, request).await {
+    match forward(&state, request).await {
         Ok(response) => response,
         Err(e) => {
             tracing::warn!(%peer, error = %format!("{e:#}"), "proxying to memini");
@@ -36,9 +36,8 @@ pub async fn proxy(
     }
 }
 
-async fn forward(state: &AppState, peer: SocketAddr, request: Request) -> anyhow::Result<Response> {
-    let Some(session) = crate::identity::calling_session(state, request.headers(), peer.ip()).await
-    else {
+async fn forward(state: &AppState, request: Request) -> anyhow::Result<Response> {
+    let Some(session) = crate::identity::calling_session(state, request.headers()).await else {
         return Ok((
             StatusCode::FORBIDDEN,
             "sloppod: memory is only for session pods\n",
