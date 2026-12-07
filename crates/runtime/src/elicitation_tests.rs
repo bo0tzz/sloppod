@@ -89,7 +89,7 @@ async fn call(reach: &Reach, url: &str, body: Value) -> Value {
             body: Bytes::from(serde_json::to_vec(&body).unwrap()),
             set: Vec::new(),
             remove: vec!["authorization".into(), "cookie".into()],
-            user_header: "x-sloppod-user",
+            identity: &[],
         })
         .await
         .unwrap();

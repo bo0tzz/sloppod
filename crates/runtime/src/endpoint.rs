@@ -518,7 +518,7 @@ async fn forward(
             policy: state.endpoint.as_ref(),
             providers: &state.providers,
             reach: &state.inference_reach,
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         },
         &session.context(),
         parts.method,
@@ -547,7 +547,7 @@ pub struct Target<'a> {
     pub policy: &'a dyn RequestPolicy,
     pub providers: &'a Providers,
     pub reach: &'a crate::proxy::Reach,
-    pub user_header: &'a str,
+    pub identity: &'a [String],
 }
 
 /// Sends a session's request (its path still under [`PREFIX`]) to its endpoint, if the endpoint policy allows it,
@@ -624,7 +624,7 @@ pub async fn send(
             body,
             set,
             remove,
-            user_header: target.user_header,
+            identity: target.identity,
         })
         .await
 }
@@ -1100,7 +1100,7 @@ mod tests {
                 policy: &policy,
                 providers: &providers,
                 reach,
-                user_header: "x-sloppod-user",
+                identity: &[],
             },
             session,
             method,

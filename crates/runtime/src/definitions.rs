@@ -534,7 +534,7 @@ async fn forward(state: &AppState, name: &str, request: Request) -> anyhow::Resu
             body,
             set,
             remove: vec!["authorization".into(), "cookie".into()],
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         })
         .await
 }
