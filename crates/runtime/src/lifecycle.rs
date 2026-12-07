@@ -106,6 +106,8 @@ pub struct NewSession<'a> {
     pub started_from: Option<String>,
     /// Images sent with the first message, as ACP image blocks.
     pub images: &'a [Value],
+    /// When it was asked for, if before it's started: the user's request, for the trace of its start.
+    pub requested_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A session started for a work item that it couldn't claim: the item isn't the owner's, or isn't open any more.
@@ -123,6 +125,23 @@ impl std::error::Error for ClaimFailed {}
 /// Starts a work session: records it and its first message, and places its pod. A session whose pod can't be
 /// placed is stopped, and the error says why.
 pub async fn start_session(
+    state: &AppState,
+    id: Uuid,
+    new: NewSession<'_>,
+) -> anyhow::Result<db::SessionRow> {
+    state.traces.start_requested(
+        id,
+        "started",
+        new.requested_at.unwrap_or_else(chrono::Utc::now),
+    );
+    let started = record_and_place(state, id, new).await;
+    if started.is_err() {
+        state.traces.start_ended(id, "failed");
+    }
+    started
+}
+
+async fn record_and_place(
     state: &AppState,
     id: Uuid,
     new: NewSession<'_>,
@@ -1014,6 +1033,7 @@ async fn wake_as(
     why: &str,
     news: bool,
 ) -> anyhow::Result<()> {
+    let requested = chrono::Utc::now();
     // Once its autopilot run has ended, only the owner or the next run wakes it (ADR 32); the news waits for then.
     if news && crate::autopilot::held(&state.db, session.id).await? {
         tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
@@ -1032,6 +1052,7 @@ async fn wake_as(
         .hub
         .wake_if(session.id, may, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
+            state.traces.start_requested(session.id, why, requested);
             // Under the session's transition lock, which deleting parks it under too.
             let current = db::get_session(&state.db, session.id)
                 .await?
@@ -1067,6 +1088,7 @@ async fn wake_as(
             Ok(())
         })
         .await
+        .inspect_err(|_| state.traces.start_ended(session.id, "failed"))
 }
 
 /// Wakes a parked session for what's queued for its agent, as the hub asks. For news, a deleted session stays as it

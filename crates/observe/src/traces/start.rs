@@ -1,5 +1,5 @@
-//! Where a session's start or wake spends its time: from placing its pod to its first turn running, a stage at a
-//! time, written as a `sloppod.session.start` span once it's over, with a `sloppod.start.stage` child for each stage
+//! Where a session's start or wake spends its time: from it being asked for (the user's request, a wake) to its first
+//! turn being sent, a stage at a time, written as a `sloppod.session.start` span once it's over, with a `sloppod.start.stage` child for each stage
 //! and for each part of preparing the pod its supervisor reports. Each stage runs from where the one before it
 //! ended, so one whose end wasn't seen (a cluster without the `PodReadyToStartContainers` condition, say) is
 //! counted in the next.
@@ -15,6 +15,9 @@ use super::{Traces, Written, traceparent_of};
 /// What a start waits for, in the order it comes; each names the stage that ends with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Stage {
+    /// The runtime has got to placing its pod: its rows written and its work item claimed for a new session, what
+    /// archiving left removed for one resumed from the archive.
+    Placing,
     /// The runtime has applied the pod's placement: its key, its egress policy, its Sandbox.
     Placed,
     /// The pod exists.
@@ -40,6 +43,7 @@ pub enum Stage {
 impl Stage {
     pub fn name(self) -> &'static str {
         match self {
+            Stage::Placing => "placing",
             Stage::Placed => "placed",
             Stage::PodCreated => "pod_created",
             Stage::Scheduled => "scheduled",
@@ -67,21 +71,40 @@ pub(super) struct Pending {
 }
 
 impl Traces {
-    /// That `session`'s pod is being placed, to start it or wake it (`why`, as the active stretch has it): what
-    /// follows is timed until its first turn. A start still under way is written as it stands.
-    pub fn placing(&self, session: Uuid, why: &str) {
+    /// That `session` was asked at `at` to start or wake (`why`, as the active stretch has it): what follows is timed
+    /// until its first turn. A start still under way is written as it stands.
+    pub fn start_requested(&self, session: Uuid, why: &str, at: DateTime<Utc>) {
         let Some(inner) = &self.0 else {
             return;
         };
         let pending = Pending {
             why: why.to_owned(),
-            began: Utc::now(),
+            began: at,
             reached: HashMap::new(),
             prepared: Vec::new(),
         };
         let earlier = inner.starts.lock().unwrap().insert(session, pending);
         if let Some(earlier) = earlier {
             self.write_start(session, earlier, "placed_again", Utc::now());
+        }
+    }
+
+    /// That `session`'s pod is being placed: a stage of the start asked for, or a start of its own when none was
+    /// (after a restart of the runtime, say).
+    pub fn placing(&self, session: Uuid, why: &str) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let asked = inner
+            .starts
+            .lock()
+            .unwrap()
+            .get(&session)
+            .is_some_and(|pending| pending.reached.is_empty());
+        if asked {
+            self.reached(session, Stage::Placing);
+        } else {
+            self.start_requested(session, why, Utc::now());
         }
     }
 
@@ -117,7 +140,7 @@ impl Traces {
     }
 
     /// Ends `session`'s start, if one is under way, as `how`: `ready` for an agent with nothing to run, or how its
-    /// pod went before it was (`parked`, `stopped`).
+    /// pod went before it was (`parked`, `stopped`), or `failed` when starting or waking it failed.
     pub fn start_ended(&self, session: Uuid, how: &'static str) {
         let Some(inner) = &self.0 else {
             return;
@@ -272,6 +295,9 @@ mod tests {
     async fn a_start_is_written_with_its_stages_once_its_first_turn_is_sent() {
         let (traces, exporter) = Traces::in_memory();
         let session = Uuid::now_v7();
+        // Asked for before its pod is placed: the start runs from then.
+        let requested = Utc::now() - chrono::Duration::seconds(2);
+        traces.start_requested(session, "started", requested);
         traces.placing(session, "started");
         traces.reached(session, Stage::Placed);
         // Reached again as the link comes back: counted once, and in order whatever order they're heard in.
@@ -320,6 +346,7 @@ mod tests {
         assert_eq!(
             stages,
             [
+                pair("placing", "runtime"),
                 pair("placed", "runtime"),
                 pair("scheduled", "runtime"),
                 pair("supervisor_linked", "runtime"),
