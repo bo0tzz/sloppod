@@ -9,13 +9,12 @@
     Text,
     modalManager,
     toastManager,
+    type ActionItem,
   } from '@immich/ui';
   import {
     mdiArrowDown,
     mdiChevronDown,
-    mdiCheckDecagramOutline,
     mdiCogOutline,
-    mdiMagnifyScan,
     mdiPageLayoutSidebarRight,
     mdiShieldKeyOutline,
     mdiSourcePull,
@@ -24,6 +23,7 @@
   } from '@mdi/js';
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
+  import type { PlanItem } from '#lib/acp/transcript.svelte.ts';
   import { api, type Proposal } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, timeAgo, tokens } from '#lib/format.ts';
   import { finishing, toolTitle } from '#lib/presentation.ts';
@@ -727,6 +727,28 @@
       });
     }
   }
+
+  /** The lifecycle actions (ADR 25): in the session's menu, and in the sidebar with the rest of what can be done to it. */
+  const lifecycleActions = $derived(
+    session ? sessionActions(session, { changed: (updated) => view.setSession(updated), deleted: () => void goto('/') }) : [],
+  );
+  const sidebarActions = $derived<ActionItem[]>([
+    {
+      title: 'Add repository…',
+      icon: mdiSourceRepository,
+      $if: () => Boolean(session) && session?.phase !== 'stopped',
+      onAction: () => (showAddRepo = true),
+    },
+    {
+      title: 'Let other sessions read this one',
+      icon: mdiShieldKeyOutline,
+      $if: () => session?.history_unverified === true,
+      onAction: verifyHistory,
+    },
+    ...lifecycleActions,
+  ]);
+  /** The agent's latest plan in what's loaded of the transcript. */
+  const latestPlan = $derived(view.transcript.items.findLast((item): item is PlanItem => item.type === 'plan'));
 </script>
 
 <svelte:head>
@@ -866,38 +888,8 @@
         <MenuButton
           aria-label="Session actions"
           items={[
-            {
-              title: 'Grants',
-              icon: mdiShieldKeyOutline,
-              $if: () => Boolean(session),
-              onAction: () => (showGrants = true),
-            },
-            {
-              title: 'Let other sessions read this one',
-              icon: mdiShieldKeyOutline,
-              $if: () => session?.history_unverified === true,
-              onAction: verifyHistory,
-            },
-            {
-              title: 'Add repository…',
-              icon: mdiSourceRepository,
-              $if: () => Boolean(session) && session?.phase !== 'stopped',
-              onAction: () => (showAddRepo = true),
-            },
-            {
-              title: session?.review === 'required' ? 'Stop requiring review' : 'Require review by Codex',
-              icon: mdiMagnifyScan,
-              $if: () => session?.kind === 'work',
-              onAction: toggleReview,
-            },
-            {
-              title: autoApprovals.length > 0 ? 'Stop approving its pull requests' : 'Approve its pull requests automatically',
-              icon: mdiCheckDecagramOutline,
-              $if: () => session?.kind === 'work',
-              onAction: () => setAutoApproval(autoApprovals.length === 0),
-            },
             { title: 'Settings', icon: mdiCogOutline, href: '/settings' },
-            ...(session ? sessionActions(session, { changed: (updated) => view.setSession(updated), deleted: () => void goto('/') }) : []),
+            ...lifecycleActions,
           ]}
         />
       {/snippet}
@@ -1080,6 +1072,14 @@
           workDone={view.workDone}
           session={session ?? null}
           onSessionChange={(updated) => view.setSession(updated)}
+          plan={latestPlan}
+          running={view.turnRunning}
+          queue={view.queue}
+          autoApproval={autoApprovals.length > 0}
+          onManageGrants={() => (showGrants = true)}
+          onToggleReview={toggleReview}
+          onSetAutoApproval={setAutoApproval}
+          actions={sidebarActions}
           {docked}
           onClose={() => (sessionSidebar.choice = false)}
         />
