@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { Heading, Text } from '@immich/ui';
+  import { Badge, Heading, Text } from '@immich/ui';
   import { onMount } from 'svelte';
   import { api, type AutopilotRun, type WorkGraph } from '#lib/api.ts';
-  import { draining, holdsSlot } from '#lib/autopilot.ts';
+  import { holdsSlot, runState } from '#lib/autopilot.ts';
   import { clockTime } from '#lib/format.ts';
   import AutopilotPace from './AutopilotPace.svelte';
 
@@ -51,13 +51,17 @@
     {#each going as { graph, run, target, slots } (run.id)}
       {@const sessions = current(run)}
       {@const onYou = (run.waiting_on ?? []).filter((w) => w.on === 'owner').length}
+      {@const state = runState(run)}
       <a
         href="/work/{graph.id}?view=autopilot"
         class="flex flex-col gap-1 rounded-lg border border-primary/40 bg-primary/5 px-3 py-2 hover:bg-primary/10"
         data-testid="autopilot-overview-run"
         data-graph={graph.name}
       >
-        <span class="text-sm font-semibold">{graph.name}</span>
+        <span class="flex flex-wrap items-center gap-2">
+          <span class="text-sm font-semibold">{graph.name}</span>
+          <Badge size="tiny" shape="round" color={state.color} data-testid="autopilot-overview-state" data-state={state.state}>{state.label}</Badge>
+        </span>
         <Text size="small">
           {#if target}
             Aimed at {target}, on {accounts.get(run.account) ?? 'a deleted account'} since {clockTime(run.started_at)},
@@ -65,7 +69,6 @@
             On {accounts.get(run.account) ?? 'a deleted account'} until {clockTime(run.ends_at)},
           {/if}
           with {sessions === 1 ? '1 session' : `${sessions} sessions`}.
-          {#if draining(run)}Its sessions are wrapping up.{/if}
         </Text>
         {#if run.pace}
           <div data-testid="autopilot-overview-pace"><AutopilotPace pace={run.pace} taken={run.sessions.filter(holdsSlot).length} {slots} compact /></div>

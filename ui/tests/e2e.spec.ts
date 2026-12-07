@@ -7769,6 +7769,9 @@ test('the run going shows its window, pace and sessions as figures and a table',
     const overview = page.locator(`[data-testid="autopilot-overview-run"][data-graph="${name}"]`);
     await expect(overview.getByTestId('autopilot-pace-rate')).toHaveText('6.1%/h (by spend)');
     await expect(overview.getByTestId('autopilot-pace-taken')).toHaveText('1');
+    // With nothing waiting on you, the runtime's reason still shows.
+    await expect(overview.getByTestId('autopilot-overview-state')).toHaveText('waiting: every slot it may fill is taken');
+    await expect(overview.getByTestId('autopilot-overview-waiting')).toHaveCount(0);
   } finally {
     await page.request.post('/_mock/quotas', { data: [] });
     const run = (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).run;
