@@ -827,6 +827,7 @@ pub async fn pick(db: &PgPool, run: &Run) -> sqlx::Result<Pick> {
         "select s.id, r.account from sessions s join autopilot_runs r on r.id = s.autopilot_run \
          where r.graph_id = $1 and r.stopped_at is not null and s.phase = 'parked' and s.deleted_at is null \
            and s.settled_at is null \
+           and not exists (select 1 from autopilot_runs d where d.digest_session = s.id) \
            and not (exists (select 1 from autopilot_run_sessions x where x.run_id = r.id and x.session_id = s.id \
              and x.wrapped_up_at is not null) \
              and not exists (select 1 from work_links l where l.kind = 'session' and l.target = s.id::text \
@@ -1070,6 +1071,7 @@ async fn start_for(
         run,
         settings,
         Launch {
+            id: Uuid::new_v4(),
             repos: Repos::Of(item),
             prompt: &prompt,
             title: &item.title,
@@ -1164,6 +1166,7 @@ pub async fn groom(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> 
         run,
         &settings,
         Launch {
+            id: Uuid::new_v4(),
             repos: Repos::Of(target),
             prompt: &prompt,
             title: &format!("Groom what {} needs", target.title),
@@ -1193,6 +1196,8 @@ struct Launch<'a> {
     work_item: Option<Uuid>,
     /// The run it's held to, with the run's standing approval.
     run: Option<RunStart>,
+    /// Its id, chosen ahead so what it is can be recorded before its pod connects.
+    id: Uuid,
 }
 
 /// The repositories a session [`launch`] starts on a run's account starts with: its writable checkout is the first.
@@ -1244,7 +1249,7 @@ async fn launch(
         run.graph_id,
         new.level,
     );
-    let id = Uuid::new_v4();
+    let id = new.id;
     let crate::starting::Starting {
         mut grants,
         repo,
@@ -1725,6 +1730,7 @@ pub async fn pass(state: &AppState) {
             tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
         }
     }
+    digest::hold_due(state).await;
     park_held(state).await;
     digest::start_due(state).await;
 }

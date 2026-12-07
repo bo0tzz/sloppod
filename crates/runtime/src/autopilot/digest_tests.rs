@@ -311,3 +311,71 @@ fn the_digest_session_is_told_what_the_run_did_and_what_to_write() {
 fn the_digest_tool_is_offered_by_its_name() {
     assert_eq!(digest::tool()["name"], digest::WRITE);
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_digest_session_is_held_once_its_run_is_past_its_end(db: PgPool) {
+    let run = run_ending_in(&db, Duration::minutes(5)).await;
+    adopt_session(&db, &run, "parked").await;
+    let writer = session(&db, "working").await;
+    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
+        .bind(run.id)
+        .bind(writer)
+        .execute(&db)
+        .await
+        .unwrap();
+    let held_to = |db: PgPool| async move {
+        sqlx::query_scalar::<_, Option<Uuid>>("select autopilot_run from sessions where id = $1")
+            .bind(writer)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+
+    // Before the end, it's left to write.
+    assert!(digest::hold_past_end(&db).await.unwrap().is_empty());
+    // A run that stopped early, before its end, too.
+    sqlx::query(
+        "update autopilot_runs set stopped_at = now(), stop_reason = 'spent' where id = $1",
+    )
+    .bind(run.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(digest::hold_past_end(&db).await.unwrap().is_empty());
+
+    // Past the end, it's held to the run, as its sessions are: parked by the controller and woken only by the owner.
+    sqlx::query("update autopilot_runs set ends_at = now() - interval '1 minute' where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(digest::hold_past_end(&db).await.unwrap(), [writer]);
+    assert_eq!(held_to(db.clone()).await, Some(run.id));
+    assert!(held(&db, writer).await.unwrap());
+
+    // Parked, the next run on the graph doesn't take it over.
+    set_phase(&db, writer, "parked").await;
+    let next = new_run_after(&db, &run).await;
+    assert!(
+        !matches!(pick(&db, &next).await.unwrap(), Pick::Wake { session, .. } if session == writer)
+    );
+
+    // The owner woke it: let go, it isn't held again.
+    release_held(&db, writer).await.unwrap();
+    assert!(digest::hold_past_end(&db).await.unwrap().is_empty());
+    assert_eq!(held_to(db.clone()).await, None);
+}
+
+/// A run going on the same graph and account after `run`.
+async fn new_run_after(db: &PgPool, run: &Run) -> Run {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into autopilot_runs (id, graph_id, owner, account, ends_at) \
+         values ($1, $2, 'dev', $3, now() + interval '5 hours') returning {RUN_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(run.graph_id)
+    .bind(run.account)
+    .fetch_one(db)
+    .await
+    .unwrap()
+}

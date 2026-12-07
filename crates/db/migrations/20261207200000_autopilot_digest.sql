@@ -12,3 +12,7 @@ alter table autopilot_runs
     add column digest_at timestamptz,
     add column digest_error text;
 create index autopilot_runs_by_digest_session on autopilot_runs (digest_session) where digest_session is not null;
+
+-- When the digest session was held to its run at the run's end, as the run's own sessions are, so it's held once and
+-- one the owner wakes after isn't held again.
+alter table autopilot_runs add column digest_held_at timestamptz;

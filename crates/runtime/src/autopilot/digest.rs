@@ -3,7 +3,8 @@
 //! patterns across sessions, an order for the morning, and the graph changes it proposes. The list stays the source of
 //! truth; the digest sits at the top of the run's view and links into it.
 //!
-//! Like a run's groomer it isn't one of the run's sessions: it holds no slot, isn't held, and has no standing approval.
+//! Like a run's groomer it isn't one of the run's sessions: it holds no slot and has no standing approval. Past the
+//! run's end it's held to the run as they are ([`hold_past_end`]), so it spends nothing after the time picked.
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -290,11 +291,20 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Uuid> {
     .bind(run.id)
     .fetch_all(&state.db)
     .await?;
-    let id = launch(
+    // Recorded before its pod is placed, so it has its tool from its first connection, and a restart in between
+    // doesn't start another.
+    let id = Uuid::new_v4();
+    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
+        .bind(run.id)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    let launched = launch(
         state,
         run,
         &settings,
         Launch {
+            id,
             repos: Repos::These(&repos),
             prompt: &prompt(&report),
             title: &format!("Digest of the autopilot run on {}", report.graph),
@@ -303,12 +313,14 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Uuid> {
             run: None,
         },
     )
-    .await?;
-    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
-        .bind(run.id)
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    .await;
+    if let Err(e) = launched {
+        sqlx::query("update autopilot_runs set digest_session = null where id = $1")
+            .bind(run.id)
+            .execute(&state.db)
+            .await?;
+        return Err(e);
+    }
     Ok(id)
 }
 
@@ -358,4 +370,36 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
         return Err("this session doesn't write a run's digest".into());
     }
     Ok("Kept: it shows at the top of the run's view. Call `finish_session` once what you propose is proposed.".into())
+}
+
+/// Holds the digest sessions of runs whose end has passed to their run, once each, as the run's own sessions are
+/// held (ADR 32): parked, woken by nothing but the owner, and with no usage limit's reset carrying them on, so nothing
+/// the run started spends the account after the time picked. Gives the sessions it held. One the owner wakes after is
+/// let go as any held session is, and isn't held again.
+pub async fn hold_past_end(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "with due as ( \
+           update autopilot_runs set digest_held_at = now() \
+           where digest_session is not null and digest_held_at is null and stopped_at is not null \
+             and ends_at <= now() \
+           returning id, digest_session) \
+         update sessions s set autopilot_run = due.id from due \
+         where s.id = due.digest_session and s.deleted_at is null and s.settled_at is null \
+         returning s.id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// [`hold_past_end`], dropping any wait for a usage limit's reset; the controller's [`super::park_held`] parks them.
+pub async fn hold_due(state: &AppState) {
+    match hold_past_end(&state.db).await {
+        Ok(held) => {
+            for id in held {
+                state.hub.drop_limit(id).await;
+                tracing::info!(session = %id, "held an autopilot run's digest session at the run's end");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "holding digest sessions at their run's end"),
+    }
 }
