@@ -7737,7 +7737,7 @@ test('the usage meter suggests an autopilot run before the weekly reset, started
   const caps = suggested.getByTestId('autopilot-suggestion-cap');
   await expect(caps.first()).toBeHidden();
   await suggested.getByText('Why').click();
-  await expect(caps).toHaveText(['26%', '40%', 'Binds2.6%']);
+  await expect(caps).toHaveText(['26%', '40%', /^\s*Binds\s*2\.6%$/]);
   await expect(suggested.locator('[data-binding="true"]')).toHaveAttribute('data-cap', 'work');
   await expect(suggested.getByTestId('autopilot-suggestion-input')).toHaveText(['3', '2', '1.0%/h', '0.4%/h', '1.3%']);
   await suggested.getByTestId('autopilot-suggestion-start').click();
