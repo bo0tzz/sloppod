@@ -6915,6 +6915,7 @@ test('an idle session with a proposal or a question waiting shows it is waiting 
 
   // Decided, it's idle.
   await page.getByTestId('session-row').filter({ hasText: 'Propose a PR for sloppod, the one to wait on' }).first().click();
+  await expect(page).toHaveURL(/\/sessions\//);
   await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
   await page.getByRole('button', { name: 'Reject…' }).click();
   await page.getByRole('button', { name: 'Reject', exact: true }).click();
