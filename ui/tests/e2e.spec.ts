@@ -1162,6 +1162,29 @@ test("the sidebar's details: repository and branch, grants, model and account, a
   await expect(info.getByTestId('info-review')).toContainText('Codex reviews its pull requests first');
 });
 
+test("the sidebar's details name the endpoint a session's model runs on", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  const endpoint = await page.request.post('/api/v1/credentials', {
+    data: { kind: 'endpoint', name: 'Home lab', secret: 'key', config: { url: 'http://lab:4000', models: 'qwen3-coder' } },
+  });
+  const { id: credential } = (await endpoint.json()) as { id: string };
+  try {
+    const id = await createSession(page, 'Fix the build in bo0tzz/sloppod');
+    await finishTurn(page);
+    const info = page.getByTestId('side-panel').getByTestId('session-info');
+    // One of the user's endpoints: the account is the endpoint, not their default Claude account.
+    await page.request.post(`/_mock/endpoint-model?session=${id}&model=endpoint:${credential}:qwen3-coder`);
+    await expect(info.getByTestId('info-model')).toContainText('qwen3-coder');
+    await expect(info.getByTestId('info-account')).toHaveText('Home lab');
+    // The operator's LiteLLM proxy, which its grant names by location and no credential of the user's.
+    await page.request.post(`/_mock/endpoint-model?session=${id}&model=endpoint:litellm/ai/main:glm-5.2`);
+    await expect(info.getByTestId('info-model')).toContainText('glm-5.2');
+    await expect(info.getByTestId('info-account')).toHaveText('The proxy at litellm/ai/main');
+  } finally {
+    await page.request.delete(`/api/v1/credentials/${credential}`);
+  }
+});
+
 test("the sidebar's actions park and wake the session, and add a repository", async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   await createSession(page, 'Add backoff to the reconnect logic in sloppod');

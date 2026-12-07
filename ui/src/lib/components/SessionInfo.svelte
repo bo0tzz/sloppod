@@ -38,15 +38,23 @@
 
   const accountsOf = (grant: Grant | undefined) =>
     Array.isArray(grant?.params.credentials) ? (grant.params.credentials as string[]) : [];
+  const credentialName = (id: string) =>
+    credentials.find((credential) => credential.id === id)?.name ?? (credentials.length ? 'A deleted account' : '');
   /**
-   * The account its model runs on: an endpoint's model is the endpoint's (#461); otherwise the first account its agent's
-   * grant names, or the user's default of that kind.
+   * The account its model runs on. An endpoint's model (#461) is the endpoint's: one of the user's, which its grant
+   * names, or the operator's LiteLLM proxy at its grant's location, which no account of theirs pays for. Otherwise it's
+   * the first account its agent's grant names, or the user's default of that kind.
    */
   const account = $derived.by(() => {
     const endpoint = session.grants.find((grant) => grant.capability === 'endpoint');
+    if (endpoint) {
+      const named = accountsOf(endpoint)[0];
+      if (named) return credentialName(named);
+      return typeof endpoint.params.location === 'string' ? `The proxy at ${endpoint.params.location}` : 'An endpoint';
+    }
     const [kind, capability] = session.agent === 'codex' ? ['chatgpt', 'codex'] : ['claude', 'model'];
-    const named = accountsOf(endpoint ?? session.grants.find((grant) => grant.capability === capability))[0];
-    if (named) return credentials.find((credential) => credential.id === named)?.name ?? (credentials.length ? 'A deleted account' : '');
+    const named = accountsOf(session.grants.find((grant) => grant.capability === capability))[0];
+    if (named) return credentialName(named);
     const fallback = credentials.find((credential) => credential.kind === kind && credential.default);
     return fallback ? `${fallback.name} (your default)` : 'Your default account';
   });
