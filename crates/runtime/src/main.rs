@@ -8,6 +8,7 @@ mod checkouts;
 #[cfg(test)]
 mod credentials_tests;
 mod csp;
+mod dashboard;
 #[cfg(test)]
 mod db_tests;
 mod debug_bundle;

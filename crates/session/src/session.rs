@@ -3307,6 +3307,11 @@ impl Hub {
             TurnEnd::Ended | TurnEnd::Limited => None,
         };
         if let Some((severity, title, description)) = marker {
+            if let TurnEnd::Failed(error) = &end
+                && let Err(e) = self.store.record_failure(id, title, Some(error)).await
+            {
+                tracing::warn!(session = %id, error = %e, "keeping the session's failure");
+            }
             self.record(
                 id,
                 json!({

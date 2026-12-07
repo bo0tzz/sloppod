@@ -9,14 +9,14 @@
   import AppIcon from '#lib/components/AppIcon.svelte';
   import QuotaMeters from '#lib/components/QuotaMeters.svelte';
   import SessionList from '#lib/components/SessionList.svelte';
+  import { presence } from '#lib/presence.svelte.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import { sidebar } from '#lib/sidebar.svelte.ts';
   import { adoptBrowserTimezone } from '#lib/timezone.ts';
 
   let { children }: { children: Snippet } = $props();
 
-  // The home page is the full session list, so the sidebar would only repeat it.
-  const showSidebar = $derived(sidebar.available && page.route.id !== '/');
+  const showSidebar = $derived(sidebar.available);
 
   /**
    * Scrolling the session list with nowhere left to scroll goes on to the chat (#48), as if the wheel were over it. The
@@ -42,7 +42,12 @@
   onMount(() => {
     account.load();
     void adoptBrowserTimezone();
-    return sessions.subscribe();
+    const stopPresence = presence.start();
+    const unsubscribe = sessions.subscribe();
+    return () => {
+      stopPresence();
+      unsubscribe();
+    };
   });
 </script>
 

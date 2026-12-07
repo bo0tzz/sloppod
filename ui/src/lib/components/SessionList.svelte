@@ -26,10 +26,21 @@
     activeId,
     compact = false,
     unknown = false,
-  }: { sessions: Session[]; activeId?: string; compact?: boolean; unknown?: boolean } = $props();
+    only,
+    testid = 'session-list',
+  }: {
+    sessions: Session[];
+    activeId?: string;
+    compact?: boolean;
+    unknown?: boolean;
+    /** Only this group of running sessions, as cards, with no tag filter and nothing put aside: a dashboard's section. */
+    only?: 'waiting' | 'working';
+    testid?: string;
+  } = $props();
 
-  // Narrowed to the tags chosen (ADR 31), parked sessions included: finding one again later is what tags are for.
-  const sessions = $derived(tagFilter.apply(all));
+  // Narrowed to the tags chosen (ADR 31), parked sessions included: finding one again later is what tags are for. A
+  // section of the dashboard shows everything in it.
+  const sessions = $derived(only ? all : tagFilter.apply(all));
   // The repository's tag says what the line under the title already does.
   const shownTags = (session: Session) => session.tags.filter((tag) => tag.name.toLowerCase() !== session.repo?.toLowerCase());
   // Sub-sessions are listed under their parent, and a tree counts as running while any of it is.
@@ -72,7 +83,7 @@
       { key: 'working', title: 'Working', sessions: running.filter((s) => rank(s) === 1) },
       { key: 'rest', title: 'Other', sessions: running.filter((s) => rank(s) === 2 && !isFinished(s)) },
       { key: 'finished', title: 'Finished', sessions: running.filter((s) => rank(s) === 2 && isFinished(s)) },
-    ].filter((group) => group.sessions.length > 0),
+    ].filter((group) => group.sessions.length > 0 && (!only || group.key === only)),
   );
   // Only told apart by a heading when there's more than one group; a long working group can be folded away.
   const FOLDABLE = 5;
@@ -288,8 +299,10 @@
 <!-- The rows are links, focusable as they are; the handler only adds the arrow keys. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div bind:this={container} {onkeydown} class="contents">
-<TagFilter sessions={all} {compact} />
-<ul class="flex flex-col {compact ? 'gap-0.5 p-2' : 'gap-2'}" data-testid="session-list">
+{#if !only}
+  <TagFilter sessions={all} {compact} />
+{/if}
+<ul class="flex flex-col {compact ? 'gap-0.5 p-2' : 'gap-2'}" data-testid={testid}>
   {#each groups as group (group.key)}
     {@const foldable = group.key === 'working' && group.sessions.length > FOLDABLE}
     <!-- The heading, and with it the control that unfolds, stays while a working group can be folded, other groups or not. -->
@@ -309,12 +322,14 @@
       {/each}
     {/if}
   {:else}
-    <li>
-      <Text color="muted" size="small" class="px-3 py-6 text-center">{stopped.length ? 'No running sessions.' : 'No sessions yet.'}</Text>
-    </li>
+    {#if !only}
+      <li>
+        <Text color="muted" size="small" class="px-3 py-6 text-center">{stopped.length ? 'No running sessions.' : 'No sessions yet.'}</Text>
+      </li>
+    {/if}
   {/each}
 </ul>
-{#if parked.length > 0}
+{#if parked.length > 0 && !only}
   <section class="flex flex-col {compact ? 'px-2 pb-2' : 'mt-6 gap-2'}" data-testid="parked-sessions">
     <Text size="tiny" color="muted" fontWeight="semi-bold" class={compact ? 'px-3 py-1' : ''}>Parked</Text>
     <ul class="flex flex-col {compact ? 'gap-0.5' : 'gap-2'}">
@@ -324,7 +339,7 @@
     </ul>
   </section>
 {/if}
-{#if done.length > 0}
+{#if done.length > 0 && !only}
   <section class="flex flex-col {compact ? 'px-2 pb-2' : 'mt-6 gap-2'}" data-testid="done-sessions">
     <Text size="tiny" color="muted" fontWeight="semi-bold" class={compact ? 'px-3 py-1' : ''}>Done</Text>
     <ul class="flex flex-col {compact ? 'gap-0.5' : 'gap-2'}">
@@ -334,7 +349,7 @@
     </ul>
   </section>
 {/if}
-{#if archived.length > 0}
+{#if archived.length > 0 && !only}
   <section class="flex flex-col {compact ? 'px-2 pb-2' : 'mt-6 gap-2'}" data-testid="archived-sessions">
     <div class="flex items-center justify-between {compact ? 'px-3 py-1' : ''}">
       <Text size="tiny" color="muted" fontWeight="semi-bold">Archived ({archived.length})</Text>

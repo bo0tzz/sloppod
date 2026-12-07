@@ -556,6 +556,36 @@ export type Proposal = {
   summary?: string;
 };
 
+/** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
+export type DashboardProposal = Proposal & { review?: { round: number; verdict?: 'pass' | 'changes'; summary?: string } };
+
+/** What a session's agent last said of its work: its finish summary, else its report to its parent, else its status. */
+export type SessionSummary = { text: string; source: 'finish' | 'report' | 'status'; at?: string };
+
+/** The home page's dashboard (#137), past what sessions themselves say; see docs/api.md. */
+export type Dashboard = {
+  /** What "since you were last here" counts from. */
+  since: string;
+  last_visit: string | null;
+  proposals: DashboardProposal[];
+  questions: { id: string; session_id: string; questions: string[]; asked_at: string }[];
+  failures: { session_id: string; title: string; description?: string; at: string; count: number }[];
+  merged: { session_id: string; repo: string; number: number; title?: string; url: string; at: string }[];
+  unfinished: {
+    id: string;
+    graph_id: string;
+    graph: string;
+    title: string;
+    note: string;
+    session_id: string | null;
+    repo?: string;
+    branch?: string;
+    at: string | null;
+  }[];
+  done_items: { id: string; graph_id: string; graph: string; title: string; at: string | null }[];
+  summaries: Record<string, SessionSummary>;
+};
+
 /** A change a `sloppod.work.plan` proposal makes to a work graph (ADR 30). */
 export type WorkPlanChange = {
   item: string;
@@ -824,6 +854,9 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   imageLink,
   listSessions: () => call<Session[]>('GET', '/sessions'),
+  /** The user is here now; says when their visit before this one ended. */
+  seen: () => call<{ last_visit: string | null }>('POST', '/me/seen', {}),
+  getDashboard: (since?: string) => call<Dashboard>('GET', `/dashboard${since ? `?since=${encodeURIComponent(since)}` : ''}`),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
   /** With `workItem`, what's suggested follows that item too. */

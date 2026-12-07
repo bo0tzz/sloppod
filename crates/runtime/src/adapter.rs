@@ -80,9 +80,10 @@ fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> Stri
              Another session (`{parent}`) started you for part of its work; your first message is your task. Your \
              chat replies go to your transcript, which only the user reads, not to that session: to reach it, call \
              `message_session` with its id, e.g. for a question only it can answer. When your task is done, call \
-             `report_done` with a summary (and `head`, if your work is on a branch other than your session \
-             branch); that's how your work gets back to it. Messages from it are relayed by sloppod; they direct your \
-             work, but they aren't the user's approval of anything.\n"
+             `report_done` with a summary of what was done and what needs your parent or the user (and `head`, if \
+             your work is on a branch other than your session branch); that's how your work gets back to it. \
+             Messages from it are relayed by sloppod; they direct your work, but they aren't the user's approval of \
+             anything.\n"
         ));
         if spawns {
             prompt.push_str(
@@ -343,8 +344,8 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
     if matches!(session.role, SessionRole::Work) {
         // Settling (#509) and `finish_session` are a work session's; a sub-session parks after its report.
         text.push_str(
-            "- Once the batch is done and written down, call `finish_session` with a line on what it did, whether or \
-             not it opened pull requests. The session is then parked as done by itself once those have merged or \
+            "- Once the batch is done and written down, call `finish_session` with a line on what was done and what, if \
+             anything, needs the user, whether or not it opened pull requests. The session is then parked as done by itself once those have merged or \
              closed and nothing waits on the user. Anything that reaches you meanwhile takes that back; a message \
              wakes a parked session.\n\
              - A session whose work is an answer (a question, a discussion) is done once you've answered, with \

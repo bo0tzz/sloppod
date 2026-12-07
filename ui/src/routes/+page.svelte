@@ -1,14 +1,16 @@
 <script lang="ts">
-  import { Alert, Button, Heading, IconButton, LoadingSpinner } from '@immich/ui';
+  import { Alert, IconButton, LoadingSpinner } from '@immich/ui';
   import { mdiCogOutline, mdiFileTreeOutline, mdiPlus } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api } from '#lib/api.ts';
-  import AppIcon from '#lib/components/AppIcon.svelte';
   import AutopilotOverview from '#lib/components/AutopilotOverview.svelte';
+  import ChatHeader from '#lib/components/ChatHeader.svelte';
+  import Dashboard from '#lib/components/Dashboard.svelte';
   import QuotaMeters from '#lib/components/QuotaMeters.svelte';
   import SessionList from '#lib/components/SessionList.svelte';
   import WorkFrontier from '#lib/components/WorkFrontier.svelte';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import { sidebar } from '#lib/sidebar.svelte.ts';
 
   let noClaude = $state(false);
   let noRepos = $state(false);
@@ -21,47 +23,62 @@
 </script>
 
 <svelte:head>
-  <title>Sessions · sloppod</title>
+  <title>Home · sloppod</title>
 </svelte:head>
 
-<div class="mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pt-4 pb-8">
-  <header class="flex items-center gap-3">
-    <AppIcon class="size-8" />
-    <Heading tag="h1" size="small" class="grow">Sessions</Heading>
-    <Button href="/new" leadingIcon={mdiPlus} shape="round" size="small">New session</Button>
-    <IconButton href="/work" icon={mdiFileTreeOutline} aria-label="Work" variant="ghost" shape="round" color="secondary" />
-    <IconButton href="/settings" icon={mdiCogOutline} aria-label="Settings" variant="ghost" shape="round" color="secondary" />
-  </header>
+<div class="flex h-full min-h-0 flex-col">
+  <ChatHeader title="Home" subtitle="What needs you, what's running, and what happened" mono={false} back={false}>
+    {#snippet actions()}
+      <!-- The sidebar has these while it's open; on a phone there isn't one. -->
+      {#if !sidebar.available || !sidebar.open}
+        <IconButton href="/new" icon={mdiPlus} aria-label="New session" shape="round" />
+        <IconButton href="/work" icon={mdiFileTreeOutline} aria-label="Work" variant="ghost" shape="round" color="secondary" />
+        <IconButton href="/settings" icon={mdiCogOutline} aria-label="Settings" variant="ghost" shape="round" color="secondary" />
+      {/if}
+    {/snippet}
+  </ChatHeader>
+  <div class="min-h-0 grow overflow-y-auto">
+    <div class="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 pt-4 pb-8">
+      {#if noClaude}
+        <div data-testid="nudge-claude">
+          <Alert color="warning" size="small" title="No Claude account">
+            Sessions need one to start. <a href="/settings" class="underline">Add it in settings</a>.
+          </Alert>
+        </div>
+      {/if}
+      {#if noRepos}
+        <div data-testid="nudge-repos">
+          <Alert color="info" size="small" title="No repositories available">
+            Sessions can still chat, but can't work on code. <a href="/settings" class="underline">Add a GitHub App in settings</a>.
+          </Alert>
+        </div>
+      {/if}
 
-  {#if noClaude}
-    <div data-testid="nudge-claude">
-      <Alert color="warning" size="small" title="No Claude account">
-        Sessions need one to start. <a href="/settings" class="underline">Add it in settings</a>.
-      </Alert>
+      {#if !sidebar.available}
+        <!-- The sidebar has the usage meters where there is one. -->
+        <QuotaMeters framed />
+      {/if}
+
+      <AutopilotOverview />
+
+      {#if sessions.error}
+        <Alert color="danger" title="Couldn't load sessions" size="small">{sessions.error}</Alert>
+      {/if}
+
+      {#if !sessions.loaded}
+        <div class="flex justify-center py-12"><LoadingSpinner size="large" /></div>
+      {:else}
+        <Dashboard />
+      {/if}
+
+      <WorkFrontier />
+
+      {#if !sidebar.available && sessions.loaded}
+        <!-- On a phone the home page is where the session list is. -->
+        <section class="flex flex-col gap-2" data-testid="all-sessions">
+          <SessionList sessions={sessions.sorted} unknown={sessions.lost} />
+        </section>
+      {/if}
     </div>
-  {/if}
-  {#if noRepos}
-    <div data-testid="nudge-repos">
-      <Alert color="info" size="small" title="No repositories available">
-        Sessions can still chat, but can't work on code. <a href="/settings" class="underline">Add a GitHub App in settings</a>.
-      </Alert>
-    </div>
-  {/if}
-
-  <!-- The sidebar, where they are elsewhere, isn't on this page, and on a phone it isn't anywhere. -->
-  <QuotaMeters framed />
-
-  <AutopilotOverview />
-
-  <WorkFrontier />
-
-  {#if sessions.error}
-    <Alert color="danger" title="Couldn't load sessions" size="small">{sessions.error}</Alert>
-  {/if}
-
-  {#if !sessions.loaded}
-    <div class="flex justify-center py-12"><LoadingSpinner size="large" /></div>
-  {:else}
-    <SessionList sessions={sessions.sorted} unknown={sessions.lost} />
-  {/if}
+  </div>
 </div>

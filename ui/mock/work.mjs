@@ -726,3 +726,30 @@ export function autopilotSet(graph, { sessions, pace }) {
   if (pace && run.pace) run.pace = { ...run.pace, ...pace };
   return run;
 }
+
+/** The dashboard's work items (#137): those handed back unfinished since `since` and still open, and those done since. */
+export function dashboardItems(since) {
+  const after = (at) => at && Date.parse(at) > Date.parse(since);
+  const graphName = (id) => workGraphs.find((g) => g.id === id)?.name ?? '';
+  const all = [...items.values()];
+  return {
+    unfinished: all
+      .filter((item) => item.wrapped_up && (item.state === 'open' || item.state === 'active') && after(item.wrapped_up.at))
+      .sort((a, b) => b.wrapped_up.at.localeCompare(a.wrapped_up.at))
+      .map((item) => ({
+        id: item.id,
+        graph_id: item.graph_id,
+        graph: graphName(item.graph_id),
+        title: item.title,
+        note: item.wrapped_up.note,
+        session_id: item.wrapped_up.session_id,
+        repo: item.wrapped_up.repo ?? undefined,
+        branch: item.wrapped_up.branch ?? undefined,
+        at: item.wrapped_up.at,
+      })),
+    done_items: all
+      .filter((item) => item.state === 'done' && after(item.settled_at))
+      .sort((a, b) => b.settled_at.localeCompare(a.settled_at))
+      .map((item) => ({ id: item.id, graph_id: item.graph_id, graph: graphName(item.graph_id), title: item.title, at: item.settled_at })),
+  };
+}

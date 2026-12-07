@@ -4219,8 +4219,8 @@ test('a folded working group can always be unfolded, even once no other group is
     // They finish their turns and sit idle (the background commands they started don't ask the user for anything).
     for (const id of ids) await expect.poll(async () => (await phases()).find((s) => s.id === id)?.phase).toBe('idle');
     for (const id of ids.slice(0, 6)) await setPhase(id, 'working');
-    // The home page's own list.
-    const nav = page.getByTestId('session-list');
+    // The sidebar's list.
+    const nav = page.getByTestId('sidebar').getByTestId('session-list');
     await expect(nav.getByTestId('session-group').filter({ hasText: 'Working (6)' })).toBeVisible();
     await nav.getByRole('button', { name: 'Fold' }).click();
     await expect(nav.getByTestId('session-row').filter({ hasText: 'in a long list' })).toHaveCount(1);
@@ -4254,8 +4254,9 @@ test('lists sub-sessions under their parent', async ({ page }) => {
   await expect(list.getByTestId('session-row').filter({ hasText: 'Fix the docs' })).toHaveCount(1);
 });
 
+/** A session's card on the home page's dashboard, where it's waiting on the user or working. */
 const sessionCard = (page: Page, id: string) =>
-  page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  page.getByTestId('dashboard').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
 
 test("a running session's card on the list page follows what it does, what waits on the user, and its turn ending", async ({ page, context }) => {
   const id = await createSession(page, 'Follow me from the list page');
@@ -4283,11 +4284,12 @@ test("a running session's card on the list page follows what it does, what waits
   await expect(card.getByTestId('session-doing')).toHaveAttribute('data-kind', 'message');
   await expect(doing).toHaveText('Half way there.');
 
-  // The turn ends: the card goes idle, with what the agent said last, and nothing waits on the user any more.
+  // The turn ends: nothing waits on the user any more and it isn't working, so its card leaves the dashboard, and the
+  // sidebar has it idle.
   await finishTurn(page);
-  await expect(card.getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
-  await expect(doing).toContainText(FINAL);
-  await expect(card.getByTestId('session-waiting')).toHaveCount(0);
+  await expect(card).toHaveCount(0);
+  const row = list.getByTestId('sidebar').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  await expect(row.getByTestId('phase')).toHaveAttribute('data-phase', 'idle');
 });
 
 test("a session's card says how many messages wait behind its turn, and the work item it's for", async ({ page }) => {
@@ -4378,7 +4380,7 @@ test('the list page folds sub-sessions under their parent into a line saying how
   const child = await (await page.request.post(`/_mock/spawn?parent=${parent}&task=Fix%20the%20card%20docs`)).json();
 
   await page.goto('/');
-  const toggle = page.getByTestId('session-list').locator('li').filter({ has: page.locator(`[data-testid="session-row"][href="/sessions/${parent}"]`) }).getByTestId('sub-sessions-toggle');
+  const toggle = page.getByTestId('dashboard').locator('li').filter({ has: page.locator(`[data-testid="session-row"][href="/sessions/${parent}"]`) }).getByTestId('sub-sessions-toggle');
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await expect(sessionCard(page, child.id)).toHaveCount(0);
   await expect(toggle).toContainText(/^\s*1 sub-session\b/);
@@ -4387,7 +4389,204 @@ test('the list page folds sub-sessions under their parent into a line saying how
   await expect(toggle).toContainText('1 waiting on you');
   await toggle.click();
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await expect(page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${child.id}"]`)).toBeVisible();
+  await expect(sessionCard(page, child.id)).toBeVisible();
+});
+
+/** A session for the dashboard's tests that's quiet once started: its turn starts commands in the background and ends. */
+async function quietSession(page: Page, name: string): Promise<string> {
+  const session = await (await page.request.post('/api/v1/sessions', { data: { prompt: `Start the tests in the background: ${name}` } })).json();
+  await expect.poll(async () => (await (await page.request.get(`/api/v1/sessions/${session.id}`)).json()).phase).toBe('idle');
+  return session.id;
+}
+
+const mockProposal = async (page: Page, data: object): Promise<Proposal> => (await page.request.post('/_mock/proposal', { data })).json();
+
+/** The user's last visit ended this long ago. */
+const lastVisit = (page: Page, ago: number) => page.request.post('/_mock/visit', { data: { last_visit: new Date(Date.now() - ago).toISOString() } });
+
+test('the home page has the sidebar and a dashboard that counts from the last visit', async ({ page }) => {
+  await lastVisit(page, 3 * 3600_000);
+  await page.goto('/');
+  await expect(page.getByTestId('sidebar')).toBeVisible();
+  await expect(page.getByTestId('session-title')).toHaveText('Home');
+  const since = page.getByTestId('dashboard-since');
+  await expect(since.getByRole('heading')).toHaveText('Since you were last here');
+  await expect(since.locator('time').first()).toHaveText('3 hours ago');
+  // Coming back within the visit counts from the same time.
+  await page.reload();
+  await expect(since.locator('time').first()).toHaveText('3 hours ago');
+  const seen = await (await page.request.post('/api/v1/me/seen', { data: {} })).json();
+  expect(Date.parse(seen.last_visit)).toBeLessThan(Date.now() - 2 * 3600_000);
+});
+
+test.describe('the dashboard on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test('has the session list after it, and no sidebar', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByTestId('dashboard')).toBeVisible();
+    await expect(page.getByTestId('sidebar')).toHaveCount(0);
+    await expect(page.getByTestId('all-sessions').getByTestId('session-list')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'New session' })).toBeVisible();
+    const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+    expect(fits).toBe(true);
+  });
+});
+
+test("the dashboard lists what's to review in review order, with the review's verdict and the session's own words", async ({ page }) => {
+  await lastVisit(page, 3600_000);
+  const id = await quietSession(page, 'review order');
+  await page.request.post(`/_mock/status?session=${id}&text=${encodeURIComponent('Three changes up; the top builds on the bottom')}`);
+  const pr = (title: string, head: string, base: string) => ({
+    session: id,
+    kind: 'github.pr.create',
+    status: 'pending',
+    payload: { repo: 'bo0tzz/sloppod', head, base, title, body: '', draft: false },
+  });
+  // The top is proposed first, onto the bottom's branch.
+  const top = await mockProposal(page, pr('Dash: the top', 'dash-top', 'dash-bottom'));
+  const bottom = await mockProposal(page, { ...pr('Dash: the bottom', 'dash-bottom', 'main'), review: { verdict: 'pass', summary: 'The bottom is sound.' } });
+  const layer = (title: string, head: string, base: string) => ({ head, base, head_sha: 'a1', title, body: '', draft: false });
+  const stack = await mockProposal(page, {
+    session: id,
+    kind: 'github.stack.create',
+    status: 'pending',
+    payload: { repo: 'bo0tzz/sloppod', base: 'main', pull_requests: [layer('Dash: stack one', 'dash-s1', 'main'), layer('Dash: stack two', 'dash-s2', 'dash-s1')] },
+  });
+
+  await page.goto('/');
+  const mine = page.getByTestId('dashboard-to-review').getByTestId('dashboard-proposal').filter({ has: page.locator(`[href="/sessions/${id}"]`) });
+  await expect(mine).toHaveCount(3);
+  await expect(mine.nth(0)).toHaveAttribute('data-id', bottom.id);
+  await expect(mine.nth(1)).toHaveAttribute('data-id', top.id);
+  await expect(mine.nth(2)).toHaveAttribute('data-id', stack.id);
+  await expect(mine.nth(0).getByTestId('dashboard-verdict')).toHaveText('Review passed');
+  await expect(mine.nth(0).getByTestId('dashboard-review-summary')).toHaveText('The bottom is sound.');
+  await expect(mine.nth(1).getByTestId('dashboard-verdict')).toHaveCount(0);
+  // A stack's pull requests, bottom up.
+  await expect(mine.nth(2).getByTestId('dashboard-stack').locator('li')).toHaveText(['Dash: stack one', 'Dash: stack two']);
+  await expect(mine.nth(0).getByTestId('dashboard-summary')).toHaveText('Three changes up; the top builds on the bottom');
+  await expect(mine.nth(0)).toHaveAttribute('data-new', 'true');
+  await expect(page.getByTestId('dashboard-since-review')).toContainText('new to review');
+  // The session waits on the user for them.
+  await expect(sessionCard(page, id).getByTestId('session-waiting')).toHaveText('Waiting on you: 3 proposals');
+
+  // The review opens in place, and deciding one moves on to the next in order.
+  await mine.nth(0).getByRole('button', { name: 'Review' }).click();
+  await expect(page.getByRole('dialog')).toContainText('Dash: the bottom');
+  await page.getByRole('button', { name: 'Reject…' }).click();
+  await page.getByRole('button', { name: 'Reject', exact: true }).click();
+  await expect(page.getByRole('dialog')).toContainText('Dash: the top');
+  await page.keyboard.press('Escape');
+  await expect(mine).toHaveCount(2);
+});
+
+test('the dashboard has the questions to answer, the failed proposals, and the sessions that failed since the last visit', async ({ page }) => {
+  await lastVisit(page, 3600_000);
+  const id = await quietSession(page, 'questions and failures');
+  await page.request.post(`/_mock/status?session=${id}&text=${encodeURIComponent('Stuck on the token')}`);
+  await page.request.post(`/_mock/ask?session=${id}`);
+  await mockProposal(page, {
+    session: id,
+    kind: 'github.issue.create',
+    status: 'failed',
+    error: 'Dash: the token expired',
+    payload: { repo: 'bo0tzz/sloppod', issues: [{ title: 'Dash: an issue', body: '', labels: [] }] },
+  });
+  for (let i = 0; i < 2; i++) await page.request.post(`/_mock/failure?session=${id}&title=${encodeURIComponent('The turn failed')}&description=overloaded`);
+
+  await page.goto('/');
+  const ofSession = { has: page.locator(`[href="/sessions/${id}"]`) };
+  const question = page.getByTestId('dashboard-question').filter(ofSession);
+  await expect(question).toContainText('Which backoff strategy should reconnects use?');
+  await expect(question).toHaveAttribute('data-new', 'true');
+  await expect(question.getByTestId('dashboard-summary')).toHaveText('Stuck on the token');
+  await expect(page.getByTestId('dashboard-since-answer')).toContainText('new to answer');
+  await expect(sessionCard(page, id).getByTestId('session-waiting')).toHaveText('Waiting on you: 1 question');
+
+  const failed = page.getByTestId('dashboard-failed-proposals').getByTestId('dashboard-proposal').filter(ofSession);
+  await expect(failed.getByTestId('proposal-error')).toHaveText('Dash: the token expired');
+
+  const failure = page.getByTestId('dashboard-failures').getByTestId('dashboard-failure').filter(ofSession);
+  await expect(failure.getByTestId('dashboard-failure-text')).toHaveText('The turn failed: overloaded (2 times)');
+  await expect(failure.getByTestId('dashboard-summary')).toHaveText('Stuck on the token');
+
+  // Another failure counts too, and the latest is the one shown.
+  await page.request.post(`/_mock/failure?session=${id}`);
+  await page.reload();
+  await expect(page.getByTestId('dashboard-failures').getByTestId('dashboard-failure').filter(ofSession).getByTestId('dashboard-failure-text')).toHaveText(
+    'The turn failed (3 times)',
+  );
+});
+
+test("the dashboard's running section has the working sessions and the proposals in review", async ({ page }) => {
+  const id = await quietSession(page, 'running');
+  await mockProposal(page, {
+    session: id,
+    kind: 'github.pr.create',
+    status: 'in_review',
+    payload: { repo: 'bo0tzz/sloppod', head: 'dash-review', base: 'main', title: 'Dash: in review', body: '', draft: false },
+    review: { round: 1 },
+  });
+  await page.request.post(`/_mock/phase?session=${id}&phase=working`);
+  try {
+    await page.goto('/');
+    const running = page.getByTestId('dashboard-running-section');
+    await expect(running.getByTestId('dashboard-running').locator(`[data-testid="session-row"][href="/sessions/${id}"]`)).toBeVisible();
+    const review = running.getByTestId('dashboard-in-review').getByTestId('dashboard-proposal').filter({ hasText: 'Dash: in review' });
+    await expect(review).toContainText('in review, round 1');
+
+    // Idle, it isn't running any more.
+    await page.request.post(`/_mock/phase?session=${id}&phase=idle`);
+    await expect(running.getByTestId('dashboard-running').locator(`[href="/sessions/${id}"]`)).toHaveCount(0);
+  } finally {
+    await page.request.post(`/_mock/phase?session=${id}&phase=idle`);
+  }
+});
+
+test('since the last visit, the dashboard has the items handed back unfinished, and what was done', async ({ page }) => {
+  await lastVisit(page, 3600_000);
+  const name = await workGraph(page, ['Dash: carry on', 'Dash: finished item']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const items: { id: string; title: string }[] = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items;
+  const item = (title: string) => items.find((i) => i.title === title)!.id;
+  const session = await (
+    await page.request.post('/api/v1/sessions', { data: { prompt: 'Start the tests in the background: dash unfinished', work_item: item('Dash: carry on'), grants: [] } })
+  ).json();
+  await expect.poll(async () => (await (await page.request.get(`/api/v1/sessions/${session.id}`)).json()).phase).toBe('idle');
+  await page.request.post(`/_mock/finish?session=${session.id}&summary=${encodeURIComponent('The API is in; the UI waits on you')}`);
+  await page.request.post('/_mock/wrap-up', { data: { item: item('Dash: carry on'), session: session.id, note: 'Dash: the API is done; the UI is left' } });
+  await page.request.post(`/api/v1/work/items/${item('Dash: finished item')}/state`, { data: { state: 'done' } });
+  const id = await quietSession(page, 'done');
+  await mockProposal(page, {
+    session: id,
+    kind: 'github.pr.create',
+    status: 'executed',
+    payload: { repo: 'bo0tzz/sloppod', head: 'dash-merged', base: 'main', title: 'Dash: merged change', body: '', draft: false },
+    result: { url: 'https://github.com/bo0tzz/sloppod/pull/4242', number: 4242 },
+  });
+  await page.request.post('/_mock/pull?repo=bo0tzz/sloppod&number=4242&state=merged');
+
+  await page.goto('/');
+  const unfinished = page.getByTestId('dashboard-unfinished-item').filter({ hasText: 'Dash: carry on' });
+  await expect(unfinished.getByTestId('dashboard-unfinished-note')).toHaveText('Dash: the API is done; the UI is left');
+  await expect(unfinished.getByTestId('dashboard-summary')).toHaveText('The API is in; the UI waits on you');
+  await expect(unfinished.getByRole('link', { name: 'Dash: carry on' })).toHaveAttribute('href', `/work/${graph}?item=${encodeURIComponent(item('Dash: carry on'))}`);
+
+  const done = page.getByTestId('dashboard-done');
+  await expect(done.locator('[data-kind="merged"]').filter({ hasText: 'Dash: merged change' })).toContainText('bo0tzz/sloppod#4242');
+  await expect(done.locator('[data-kind="proposal"]').filter({ hasText: 'Dash: merged change' })).toBeVisible();
+  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Dash: finished item' })).toBeVisible();
+  // The session that declared itself done, with what it said.
+  await expect(done.locator('[data-kind="session"]').filter({ has: page.locator(`[href="/sessions/${session.id}"]`) }).getByTestId('dashboard-summary')).toHaveText(
+    'The API is in; the UI waits on you',
+  );
+
+  // Counted from a later visit, none of it is new.
+  await lastVisit(page, 0);
+  await page.reload();
+  await expect(page.getByTestId('dashboard-unfinished-item').filter({ hasText: 'Dash: carry on' })).toHaveCount(0);
+  await expect(done.locator('[data-kind="merged"]').filter({ hasText: 'Dash: merged change' })).toHaveCount(0);
 });
 
 test('deleting a session deletes its sub-sessions, also below one already deleted', async ({ page }) => {
@@ -4592,8 +4791,10 @@ test('a session that declared itself done but has not settled is marked finished
   await expect(row.getByTestId('phase')).toHaveText('Finished');
   await expect(page.getByTestId('done-sessions')).toHaveCount(0);
 
+  // The home page has it under Done, with its summary.
   await page.goto('/');
-  await expect(row.getByTestId('session-finish-summary')).toHaveText('Answered how finishing works');
+  const done = page.getByTestId('dashboard-done').getByTestId('dashboard-done-item').filter({ has: page.locator(`[href="/sessions/${id}"]`) });
+  await expect(done.getByTestId('dashboard-summary')).toHaveText('Answered how finishing works');
 
   await row.click();
   const box = page.getByRole('textbox', { name: 'Prompt' });
@@ -4648,7 +4849,7 @@ test('marking a session read from a menu opened before more came to wait in it k
   await page.goto('/');
   await page.request.post(`/_mock/say?session=${id}&text=${encodeURIComponent('Merged, all done.')}`);
   await page.request.post(`/_mock/highlight?session=${id}`);
-  const listed = page.getByTestId('session-list').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
+  const listed = page.getByTestId('dashboard').locator(`[data-testid="session-row"][href="/sessions/${id}"]`);
   await expect(listed.getByTestId('session-unread')).toBeVisible();
   await expect(listed.getByTestId('session-waiting')).toHaveText('Waiting on you: 1 highlight');
 
@@ -6799,6 +7000,7 @@ test('an idle session with a proposal or a question waiting shows it is waiting 
 
   // Decided, it's idle.
   await page.getByTestId('session-row').filter({ hasText: 'Propose a PR for sloppod, the one to wait on' }).first().click();
+  await expect(page).toHaveURL(/\/sessions\//);
   await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
   await page.getByRole('button', { name: 'Reject…' }).click();
   await page.getByRole('button', { name: 'Reject', exact: true }).click();
@@ -7195,8 +7397,10 @@ test('sessions are tagged with their repository, and the list narrows to tags (A
   const session = await (await page.request.get(`/api/v1/sessions/${tagged}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
 
+  // The home page has the whole list, filter and all, where there's no sidebar for it.
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
-  const list = page.getByTestId('session-list');
+  const list = page.getByTestId('all-sessions').getByTestId('session-list');
   const row = (id: string) => list.locator(`a[href="/sessions/${id}"]`);
   await expect(row(tagged)).toBeVisible();
   await expect(row(untagged)).toBeVisible();
