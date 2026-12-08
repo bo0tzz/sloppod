@@ -2296,7 +2296,6 @@ pub async fn proposals_with_status(
     .await
 }
 
-
 /// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
 pub async fn pull_fingerprint(
     db: &PgPool,

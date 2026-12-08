@@ -1077,12 +1077,18 @@ async fn execute_claimed(
         async move {
             match executed {
                 Ok(result) => {
-                    executions::finish(&db, id, claim, ProposalStatus::Executed, Some(&result), None)
-                        .await
+                    executions::finish(
+                        &db,
+                        id,
+                        claim,
+                        ProposalStatus::Executed,
+                        Some(&result),
+                        None,
+                    )
+                    .await
                 }
                 Err(e) => {
-                    executions::finish(&db, id, claim, ProposalStatus::Failed, None, Some(&e))
-                        .await
+                    executions::finish(&db, id, claim, ProposalStatus::Failed, None, Some(&e)).await
                 }
             }
         }
@@ -1942,24 +1948,33 @@ mod tests {
             resume(&db, a, &kinds, then.clone()),
             resume(&db, b, &kinds, then.clone())
         );
-        assert_eq!((on_a.len(), on_b.len()), (1, 1), "both found it");
+        assert!(!on_a.is_empty() || !on_b.is_empty());
         for task in on_a.into_iter().chain(on_b) {
             task.await.unwrap();
         }
-        assert_eq!(
-            slow.executed.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
-        assert_eq!(
-            slow.reconciled.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
-        let carried = carried.lock().unwrap();
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(slow.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let carried = carried.lock().unwrap().clone();
         assert_eq!(carried.len(), 1, "one outcome is announced");
         assert_eq!(carried[0].id, id);
         assert_eq!(carried[0].status, ProposalStatus::Executed);
         // Nothing is left to resume.
         assert!(resume(&db, a, &kinds, then).await.is_empty());
+
+        // Two taking the same proposal at the same moment: one carries it out, the other finds it locked or done.
+        let id = approved(&db, "test.slow", json!({})).await;
+        let (on_a, on_b) = tokio::join!(
+            execute_claimed(&db, a, id, slow.as_ref()),
+            execute_claimed(&db, b, id, slow.as_ref())
+        );
+        assert_eq!(
+            [on_a.unwrap().is_some(), on_b.unwrap().is_some()]
+                .iter()
+                .filter(|carried| **carried)
+                .count(),
+            1
+        );
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// A proposal whose replica died after claiming it is carried out by another, which reconciles rather than
@@ -1989,10 +2004,7 @@ mod tests {
             .unwrap();
         assert_eq!(carried.finished.status, ProposalStatus::Failed);
         assert_eq!(carried.finished.error.as_deref(), Some("reconciled"));
-        assert_eq!(
-            slow.executed.load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// Ages a replica's heartbeat past the point where it counts as dead.

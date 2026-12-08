@@ -196,7 +196,10 @@ pub async fn comment_and_label(
             Attempt::AfterUncertain => {
                 let comments = app.issue_comments(repo, number).await?;
                 if !comments.iter().any(|c| c.contains(marker)) {
-                    anyhow::bail!("{}", super::may_have_been("its comment may have been posted"));
+                    anyhow::bail!(
+                        "{}",
+                        super::may_have_been("its comment may have been posted")
+                    );
                 }
             }
         }

@@ -263,6 +263,7 @@ async fn file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sloppod_protocol::api::ProposalStatus;
 
     #[test]
     fn checks_issue_lists() {
@@ -427,10 +428,20 @@ mod tests {
         assert_eq!(fake.issues.lock().unwrap().len(), 2);
 
         let none = issue_list(&json!([{"title": "Three"}])).unwrap();
-        let failed = file(&app, "o/r", proposal_at(then), &none, Attempt::AfterUncertain)
-            .await
-            .unwrap_err();
-        assert!(failed.0.contains("may have been filed already"), "{}", failed.0);
+        let failed = file(
+            &app,
+            "o/r",
+            proposal_at(then),
+            &none,
+            Attempt::AfterUncertain,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            failed.0.contains("may have been filed already"),
+            "{}",
+            failed.0
+        );
         assert_eq!(fake.issues.lock().unwrap().len(), 2);
     }
 
@@ -455,7 +466,8 @@ mod tests {
             .add_github_client("dev", GITHUB_APP, json!({}), app)
             .await;
         let issues = Issues::new(Arc::new(credentials));
-        let payload = json!({"repo": "o/r", "issues": issue_list(&json!([{"title": "One"}])).unwrap()});
+        let payload =
+            json!({"repo": "o/r", "issues": issue_list(&json!([{"title": "One"}])).unwrap()});
         let id = approved(&db, "github.issue.create", payload).await;
 
         let (dead, alive) = (replica(&db).await, replica(&db).await);

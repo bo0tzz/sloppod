@@ -144,12 +144,11 @@ impl Drop for Held {
 
 /// Unlocks proposal `id`'s lock and gives the connection back; one that can't is closed, which lets the lock go too.
 async fn unlock(mut conn: PoolConnection<Postgres>, id: Uuid) {
-    let unlocked = sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!(
-        "select pg_advisory_unlock({LOCK})"
-    )))
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await;
+    let unlocked =
+        sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!("select pg_advisory_unlock({LOCK})")))
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await;
     if !matches!(unlocked, Ok(true)) {
         drop(conn.detach());
     }
@@ -196,7 +195,9 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-    async fn a_proposal_is_held_by_one_replica_until_its_claim_lapses_and_its_lock_goes(db: PgPool) {
+    async fn a_proposal_is_held_by_one_replica_until_its_claim_lapses_and_its_lock_goes(
+        db: PgPool,
+    ) {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
         replicas::register(&db, a, None).await.unwrap();
         replicas::register(&db, b, None).await.unwrap();
@@ -205,13 +206,22 @@ mod tests {
 
         let first = take(&db, id, a).await.unwrap().unwrap();
         assert_eq!((first.claim, first.uncertain), (1, false));
-        assert!(take(&db, id, b).await.unwrap().is_none(), "its lock is held");
-        assert!(claimable(&db).await.unwrap().is_empty(), "its claim is live");
+        assert!(
+            take(&db, id, b).await.unwrap().is_none(),
+            "its lock is held"
+        );
+        assert!(
+            claimable(&db).await.unwrap().is_empty(),
+            "its claim is live"
+        );
 
         // Paused past its claim: the claim lapses, but the lock it holds keeps the proposal its.
         lapse(&db, a).await;
         assert_eq!(claimable(&db).await.unwrap().len(), 1);
-        assert!(take(&db, id, b).await.unwrap().is_none(), "its lock is held");
+        assert!(
+            take(&db, id, b).await.unwrap().is_none(),
+            "its lock is held"
+        );
 
         // Gone: its connection closes and the lock with it. The next claim doesn't know what the first did.
         drop(first);
