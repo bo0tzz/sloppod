@@ -252,6 +252,9 @@ struct Settling {
     agent: Arc<AgentConn>,
     request: i64,
     since: tokio::time::Instant,
+    /// Whether the cancel went on `agent`: one sent on a link that went is sent again on the next only once that
+    /// link shows the prompt still silent with nothing in flight.
+    sent: bool,
 }
 
 impl Settling {
@@ -1492,28 +1495,16 @@ impl Hub {
                     state.turn_running = true;
                     state.prompt_request = Some(request);
                     // The hub's cancel of this prompt (#633), sent on the link that went, stays the hub's on this
-                    // one, whose answer may be to it, whatever the agent said since; and since it may never have
-                    // reached the agent, it goes again here.
-                    let cancelled = state
+                    // one, whose answer may be to it, whatever the agent said since. It may never have reached the
+                    // agent, so the watcher sends it again if this link shows the prompt still silent with nothing
+                    // in flight.
+                    if let Some(settling) = state
                         .force_settled
-                        .as_ref()
+                        .as_mut()
                         .filter(|s| s.request == request)
-                        .map(|s| s.since);
-                    if let Some(since) = cancelled {
-                        agent.notify(
-                            "session/cancel",
-                            json!({"sessionId": state.agent_session_id}),
-                        );
-                        state.force_settled = Some(Settling {
-                            agent: agent.clone(),
-                            request,
-                            since,
-                        });
-                        let hub = self.clone();
-                        let agent = agent.clone();
-                        tokio::spawn(async move {
-                            hub.report_if_unanswered(id, agent, request, since).await
-                        });
+                    {
+                        settling.agent = agent.clone();
+                        settling.sent = false;
                     }
                     // Its silence goes on from where the last link left it. One the runtime didn't see begin (it
                     // restarted since), or that its work in flight can't be told across the link, waits for the
@@ -1522,9 +1513,7 @@ impl Hub {
                         && silent == request
                     {
                         state.silent_since = Some(since);
-                        if cancelled.is_none()
-                            && let Some(after) = *self.settle_silent_after.lock().unwrap()
-                        {
+                        if let Some(after) = *self.settle_silent_after.lock().unwrap() {
                             tokio::spawn(self.clone().settle_if_silent(id, since, after));
                         }
                     }
@@ -3366,7 +3355,7 @@ impl Hub {
         after: std::time::Duration,
     ) {
         let mut next = since + after;
-        let (agent, request) = loop {
+        let (agent, request, since) = loop {
             tokio::time::sleep_until(next).await;
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -3378,7 +3367,7 @@ impl Hub {
                 || state
                     .force_settled
                     .as_ref()
-                    .is_some_and(|s| Some(s.request) == state.prompt_request)
+                    .is_some_and(|s| s.sent && Some(s.request) == state.prompt_request)
                 || state
                     .stopped_prompt
                     .as_ref()
@@ -3394,8 +3383,14 @@ impl Hub {
                 next = now + COMMANDS_EVERY.min(after);
                 continue;
             }
+            // A cancel sent on a link that went goes again once this one shows nothing in flight.
+            let retry = state
+                .force_settled
+                .as_ref()
+                .filter(|s| Some(s.request) == state.prompt_request)
+                .map(|s| s.since);
             let quiet_from = state.busy_at.map_or(since, |busy| busy.max(since));
-            if now < quiet_from + after {
+            if retry.is_none() && now < quiet_from + after {
                 next = quiet_from + after;
                 continue;
             }
@@ -3411,19 +3406,21 @@ impl Hub {
             }
             tracing::warn!(session = %id, silent_secs = since.elapsed().as_secs(), "cancelling a turn that went silent after its last model call");
             agent.notify("session/cancel", json!({"sessionId": session}));
+            let since = retry.unwrap_or(since);
             state.force_settled = Some(Settling {
                 agent: agent.clone(),
                 request,
                 since,
+                sent: true,
             });
-            break (agent, request);
+            break (agent, request, since);
         };
         self.report_if_unanswered(id, agent, request, since).await;
     }
 
     /// Reports the hub's cancel of the silent prompt `request` on `agent` as unanswered if it still is after
-    /// [`CANCEL_ANSWERED_WITHIN`]: answered, the turn has ended; its link gone, a reconnect that still has the prompt
-    /// sends the cancel again, and reports on its own.
+    /// [`CANCEL_ANSWERED_WITHIN`]: answered, the turn has ended; its link gone, the watcher on the next link that still has
+    /// the prompt silent sends the cancel again, and reports on its own.
     async fn report_if_unanswered(
         &self,
         id: Uuid,

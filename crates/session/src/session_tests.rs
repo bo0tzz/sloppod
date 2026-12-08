@@ -5537,6 +5537,42 @@ async fn a_cancel_lost_with_its_link_goes_again_on_the_next() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn work_begun_after_the_hubs_cancel_isnt_cancelled_again_on_the_next_link() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(cancels(&mut h.to_agent), 1);
+
+    // The agent goes on with a tool instead, and the link drops while it runs.
+    let call = agent_update(json!({
+        "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Bash", "status": "pending",
+    }));
+    from_agent(&h.hub, h.id, &h.agent, call).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (new, mut to_new) = reconnect(&h, &request).await;
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert_eq!(
+        cancels(&mut to_new),
+        0,
+        "the working prompt isn't cancelled again"
+    );
+
+    // An answer to the first cancel is still the hub's.
+    let answer =
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "cancelled"}});
+    from_agent(&h.hub, h.id, &new, answer).await;
+    until_ended(&h).await;
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    let reported: Vec<_> = settled.lock().unwrap().iter().map(|s| s.2).collect();
+    assert_eq!(reported, ["answered"]);
+    drop(turn);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_answer_to_the_hubs_cancel_on_the_next_link_is_still_the_hubs() {
     let mut h = Harness::ready().await;
     let settled = settling(&h);
