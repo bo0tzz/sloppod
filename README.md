@@ -27,6 +27,7 @@ Concepts:
 - [30. Work is tracked in sloppod as a graph of items](docs/adr/0030-work-items.md)
 - [31. Sessions are organised by tags](docs/adr/0031-tags.md)
 - [32. Autopilot fills an account's windows with work from the graph](docs/adr/0032-graph-autopilot.md)
+- [37. A work item's cost is estimated from its finished neighbours in the graph](docs/adr/0037-cost-estimates.md)
 - [6. The runtime is self-referential](docs/adr/0006-self-reference.md)
 - [7. Extension points have plugin-shaped boundaries](docs/adr/0007-extension-points.md)
 - [23. Users and ownership](docs/adr/0023-users-and-ownership.md)
