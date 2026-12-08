@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::*;
-use crate::credentials::{Access, Credentials, Issued};
+use crate::credentials::{Access, Credentials, Issued, Refusal};
 use crate::proxy::Reach;
 
 /// What the mock does, and what it saw.
@@ -37,6 +37,8 @@ struct Mock {
     no_s256: bool,
     /// How the token endpoint answers refreshes: `None` well, else with this error (`"503"` for a server error).
     refresh_error: Option<&'static str>,
+    /// The `expires_in` of refreshed tokens, if not an hour's.
+    refresh_expires_in: Option<i64>,
     /// The server answers `403 insufficient_scope` to every request.
     insufficient: bool,
     /// The server refuses every token.
@@ -204,7 +206,10 @@ async fn handle(
                             )
                                 .into_response();
                         }
-                        let answer = mock.issue();
+                        let mut answer = mock.issue();
+                        if let Some(expires_in) = mock.refresh_expires_in {
+                            answer["expires_in"] = json!(expires_in);
+                        }
                         json_of(answer)
                     }
                 }
@@ -578,32 +583,37 @@ async fn a_token_about_to_expire_is_refreshed_once_across_requests(db: PgPool) {
         credentials.access(&reach, "dev", id, &url, None),
         credentials.access(&reach, "dev", id, &url, None)
     );
-    assert_eq!(a.unwrap(), Access::Token("access-2".into()));
-    assert_eq!(b.unwrap(), Access::Token("access-2".into()));
+    assert_eq!(a.unwrap().token(), Some("access-2".to_owned()));
+    assert_eq!(b.unwrap().token(), Some("access-2".to_owned()));
     assert_eq!(mock.lock().unwrap().refreshes, 1);
     // The new one is stored, with the rotated refresh token.
-    assert_eq!(
-        credentials
-            .access(&reach, "dev", id, &mcp(&mock), None)
-            .await
-            .unwrap(),
-        Access::Token("access-2".into())
-    );
+    let Access::Token(stored) = credentials
+        .access(&reach, "dev", id, &url, None)
+        .await
+        .unwrap()
+    else {
+        panic!("no token");
+    };
+    assert_eq!(stored.token, "access-2");
     assert!(mock.lock().unwrap().good_refresh.contains("refresh-2"));
     // A token a server refused is refreshed whatever its expiry says, once.
+    let refused = Some(stored.generation);
+    let Access::Token(refreshed) = credentials
+        .access(&reach, "dev", id, &url, refused)
+        .await
+        .unwrap()
+    else {
+        panic!("no token");
+    };
+    assert_eq!(refreshed.token, "access-3");
+    assert_ne!(refreshed.generation, stored.generation);
     assert_eq!(
         credentials
-            .access(&reach, "dev", id, &mcp(&mock), Some("access-2"))
+            .access(&reach, "dev", id, &url, refused)
             .await
-            .unwrap(),
-        Access::Token("access-3".into())
-    );
-    assert_eq!(
-        credentials
-            .access(&reach, "dev", id, &mcp(&mock), Some("access-2"))
-            .await
-            .unwrap(),
-        Access::Token("access-3".into())
+            .unwrap()
+            .token(),
+        Some("access-3".to_owned())
     );
     assert_eq!(mock.lock().unwrap().refreshes, 2);
 }
@@ -665,8 +675,9 @@ async fn a_refresh_that_fails_for_now_leaves_the_credential_as_it_was(db: PgPool
         credentials
             .access(&reach, "dev", id, &mcp(&mock), None)
             .await
-            .unwrap(),
-        Access::Token("access-2".into())
+            .unwrap()
+            .token(),
+        Some("access-2".to_owned())
     );
 }
 
@@ -868,8 +879,9 @@ async fn signing_in_again_replaces_the_same_credential(db: PgPool) {
         credentials
             .access(&reach, "dev", id, &mcp(&mock), None)
             .await
-            .unwrap(),
-        Access::Token("access-2".into())
+            .unwrap()
+            .token(),
+        Some("access-2".to_owned())
     );
     // `POST /credentials` can't make one.
     let refused = credentials
@@ -944,21 +956,113 @@ async fn a_401_to_a_replaced_token_doesn_t_sign_the_new_one_out(db: PgPool) {
     let credentials = credentials(db.clone()).await;
     let mock = serve(Mock::default()).await;
     let (_, id) = signed_in_to(&db, &credentials, &mock, 3600).await;
+    let reach = reach();
+    let Access::Token(old) = credentials
+        .access(&reach, "dev", id, &mcp(&mock), None)
+        .await
+        .unwrap()
+    else {
+        panic!("no token");
+    };
+    // Signed in again, and the new authorization server happens to issue the same string.
+    let row = credentials.oauth("dev", id).await.unwrap().unwrap();
+    let flow = crate::credentials::oauth_flow(&row).unwrap();
+    let issued: Issued = serde_json::from_value(
+        json!({"access_token": old.token, "token_type": "Bearer", "expires_in": 3600}),
+    )
+    .unwrap();
+    credentials
+        .signed_in("dev", "files", &flow, issued, None)
+        .await
+        .unwrap();
     let why = "the server refused a token just refreshed";
-    assert!(
-        !credentials
-            .sign_out_refused(id, "an-older-token", why)
+    assert_eq!(
+        credentials
+            .sign_out_refused(id, old.generation, why)
             .await
-            .unwrap()
+            .unwrap(),
+        Refusal::Replaced
     );
     let row = credentials.oauth("dev", id).await.unwrap().unwrap();
     assert!(crate::credentials::signed_out(&row).is_none());
-    assert!(
+    let Access::Token(new) = credentials
+        .access(&reach, "dev", id, &mcp(&mock), None)
+        .await
+        .unwrap()
+    else {
+        panic!("no token");
+    };
+    assert_eq!(new.token, old.token);
+    assert_eq!(
         credentials
-            .sign_out_refused(id, "access-1", why)
+            .sign_out_refused(id, new.generation, why)
             .await
-            .unwrap()
+            .unwrap(),
+        Refusal::Lapsed
     );
     let row = credentials.oauth("dev", id).await.unwrap().unwrap();
     assert!(crate::credentials::signed_out(&row).is_some());
+    // Lapsed already, it stays so.
+    assert_eq!(
+        credentials
+            .sign_out_refused(id, old.generation, why)
+            .await
+            .unwrap(),
+        Refusal::Lapsed
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_refreshed_token_that_has_expired_already_is_never_attached(db: PgPool) {
+    let credentials = credentials(db.clone()).await;
+    let mock = serve(Mock {
+        refresh_expires_in: Some(0),
+        ..Default::default()
+    })
+    .await;
+    let (_, id) = signed_in_to(&db, &credentials, &mock, 30).await;
+    let reach = reach();
+    let url = mcp(&mock);
+    assert!(matches!(
+        credentials
+            .access(&reach, "dev", id, &url, None)
+            .await
+            .unwrap(),
+        Access::Transient(_)
+    ));
+    // The rotated refresh token was kept: the next refresh spends it, and that one's expired too.
+    assert!(mock.lock().unwrap().good_refresh.contains("refresh-2"));
+    assert!(matches!(
+        credentials
+            .access(&reach, "dev", id, &url, None)
+            .await
+            .unwrap(),
+        Access::Transient(_)
+    ));
+    assert_eq!(mock.lock().unwrap().refreshes, 2);
+    assert!(mock.lock().unwrap().good_refresh.contains("refresh-3"));
+    // Nor after a refusal: the stored token has expired, so it's refreshed rather than sent.
+    let refused = Some(uuid::Uuid::now_v7());
+    assert!(matches!(
+        credentials
+            .access(&reach, "dev", id, &url, refused)
+            .await
+            .unwrap(),
+        Access::Transient(_)
+    ));
+    assert_eq!(mock.lock().unwrap().refreshes, 3);
+}
+
+/// The access token an `Access` gives, if it gives one.
+trait TokenOf {
+    fn token(self) -> Option<String>;
+}
+
+impl TokenOf for Access {
+    fn token(self) -> Option<String> {
+        match self {
+            Access::Token(bearer) => Some(bearer.token),
+            _ => None,
+        }
+    }
 }

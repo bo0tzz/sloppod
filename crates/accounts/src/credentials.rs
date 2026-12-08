@@ -22,10 +22,10 @@ pub use sloppod_base::credential_kinds::{
 mod oauth;
 
 pub use oauth::{
-    Access, Flow, Issued, MAX_ANSWER as OAUTH_MAX_ANSWER, Registration, TokenAuth, TokenError,
-    bearer_params, canonical as canonical_resource, challenged, challenges, flow as oauth_flow,
-    insufficient_scope, param as challenge_param, same_resource, signed_out, split_scopes,
-    token_request,
+    Access, Bearer, Flow, Issued, MAX_ANSWER as OAUTH_MAX_ANSWER, Refusal, Registration, TokenAuth,
+    TokenError, bearer_params, canonical as canonical_resource, challenged, challenges,
+    flow as oauth_flow, insufficient_scope, param as challenge_param, same_resource, signed_out,
+    split_scopes, token_request,
 };
 
 const KINDS: &[&str] = &[

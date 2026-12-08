@@ -74,17 +74,47 @@ struct Tokens {
     refresh_token: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
+    /// New with every sign-in and refresh: which tokens a server's answer was to, where the access token's string,
+    /// which another authorization server may happen to issue too, can't say.
+    #[serde(default)]
+    generation: Uuid,
 }
 
 impl Tokens {
-    /// Whether this access token can be attached: it isn't the one a server just refused, and, when that isn't what
-    /// asks, it doesn't expire within the margin. One that doesn't say when it expires is used until a `401`.
-    fn usable(&self, refused: Option<&str>, now: DateTime<Utc>) -> bool {
+    /// Whether this access token can be attached: it isn't one from the generation a server just refused, and it
+    /// hasn't expired; when no refusal asks, it doesn't expire within the margin either. One that doesn't say when it
+    /// expires is used until a `401`.
+    fn usable(&self, refused: Option<Uuid>, now: DateTime<Utc>) -> bool {
         match refused {
-            Some(refused) => self.access_token != refused,
+            Some(refused) => {
+                self.generation != refused && self.expires_at.is_none_or(|at| at > now)
+            }
             None => self.expires_at.is_none_or(|at| at - now > MARGIN),
         }
     }
+
+    fn bearer(&self) -> Bearer {
+        Bearer {
+            token: self.access_token.clone(),
+            generation: self.generation,
+        }
+    }
+}
+
+/// An access token to attach, and the generation of the sign-in's tokens it's from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bearer {
+    pub token: String,
+    pub generation: Uuid,
+}
+
+/// What came of a server refusing a token just refreshed (`Credentials::sign_out_refused`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The sign-in is signed out: by this refusal, or before it.
+    Lapsed,
+    /// Its tokens were replaced since, by a refresh or a new sign-in, so the refusal says nothing of them.
+    Replaced,
 }
 
 /// A token endpoint's answer to a good request.
@@ -222,8 +252,8 @@ pub async fn token_request(
 /// What a request to a signed-in server gets to attach.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Access {
-    /// A fresh access token.
-    Token(String),
+    /// A fresh access token, and its generation.
+    Token(Bearer),
     /// The sign-in has lapsed, and why: only the owner signing in again mends it.
     Lapsed(String),
     /// A refresh failed for a reason that may pass; the credential is as it was.
@@ -291,6 +321,7 @@ impl Credentials {
             access_token: issued.access_token,
             refresh_token: issued.refresh_token.filter(|t| !t.is_empty()),
             client_secret: client_secret.map(str::to_owned),
+            generation: Uuid::now_v7(),
         };
         let sealed = self
             .vault
@@ -357,13 +388,23 @@ impl Credentials {
         owner: &str,
         definition: Uuid,
     ) -> sqlx::Result<Option<CredentialRow>> {
+        self.oauth_of_in(&self.db, owner, definition).await
+    }
+
+    /// `oauth_of`, on a connection or transaction of the caller's.
+    pub async fn oauth_of_in(
+        &self,
+        db: impl sqlx::PgExecutor<'_>,
+        owner: &str,
+        definition: Uuid,
+    ) -> sqlx::Result<Option<CredentialRow>> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from credentials where owner = $1 and kind = $2 and config->>'definition' = $3"
         )))
         .bind(owner)
         .bind(OAUTH)
         .bind(definition.to_string())
-        .fetch_optional(&self.db)
+        .fetch_optional(db)
         .await
     }
 
@@ -386,7 +427,7 @@ impl Credentials {
     }
 
     /// An access token for a request to `resource` with an `oauth` credential: the stored one while it's good, else a
-    /// refreshed one, and none if the credential was signed in to another server. `refused` is a token the server just answered `401` to, which is refreshed whatever
+    /// refreshed one, and none if the credential was signed in to another server. `refused` is the generation of a token the server just answered `401` to, which is refreshed whatever
     /// its expiry says. Only one refresh runs per credential at a time, across replicas: it holds the credential's
     /// row while it calls the token endpoint, and one that waited for it uses what the other got.
     pub async fn access(
@@ -395,7 +436,7 @@ impl Credentials {
         owner: &str,
         id: Uuid,
         resource: &str,
-        refused: Option<&str>,
+        refused: Option<Uuid>,
     ) -> anyhow::Result<Access> {
         let Some(row) = self.oauth(owner, id).await? else {
             return Ok(Access::Gone);
@@ -408,7 +449,7 @@ impl Credentials {
         }
         let tokens: Tokens = serde_json::from_str(&self.reveal(&row)?)?;
         if tokens.usable(refused, Utc::now()) {
-            return Ok(Access::Token(tokens.access_token));
+            return Ok(Access::Token(tokens.bearer()));
         }
 
         let mut tx = self.db.begin().await?;
@@ -443,7 +484,7 @@ impl Credentials {
         let tokens: Tokens = serde_json::from_str(&self.reveal(&row)?)?;
         // Refreshed by another request while this one waited for the row.
         if tokens.usable(refused, Utc::now()) {
-            return Ok(Access::Token(tokens.access_token));
+            return Ok(Access::Token(tokens.bearer()));
         }
         let flow = flow(&row).ok_or_else(|| anyhow::anyhow!("credential {id} has no sign-in"))?;
         let Some(refresh) = tokens.refresh_token.clone() else {
@@ -494,6 +535,7 @@ impl Credentials {
                 .filter(|t| !t.is_empty())
                 .or(Some(refresh)),
             client_secret: tokens.client_secret,
+            generation: Uuid::now_v7(),
         };
         let stored = async {
             let sealed = self
@@ -515,13 +557,24 @@ impl Credentials {
             mark_signed_out(&self.db, id, &why).await?;
             return Ok(Access::Lapsed(why));
         }
-        Ok(Access::Token(refreshed.access_token))
+        // Kept all the same, for the refresh token it may have rotated.
+        if refreshed.expires_at.is_some_and(|at| at <= Utc::now()) {
+            return Ok(Access::Transient(
+                "the authorization server gave an access token that has expired already".into(),
+            ));
+        }
+        Ok(Access::Token(refreshed.bearer()))
     }
 
-    /// Marks an `oauth` credential's sign-in as lapsed because its server refused `token`, a token just refreshed, if
-    /// that is still the one it holds: a refresh or a new sign-in since replaced it, and the answer to an older token
-    /// says nothing of the new one. Whether it did.
-    pub async fn sign_out_refused(&self, id: Uuid, token: &str, why: &str) -> anyhow::Result<bool> {
+    /// Marks an `oauth` credential's sign-in as lapsed because its server refused a token of `generation`, just
+    /// refreshed, if its tokens are still that generation: a refresh or a new sign-in since replaced them, and the
+    /// answer to an older token says nothing of the new one.
+    pub async fn sign_out_refused(
+        &self,
+        id: Uuid,
+        generation: Uuid,
+        why: &str,
+    ) -> anyhow::Result<Refusal> {
         let mut tx = self.db.begin().await?;
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from credentials where id = $1 and kind = $2 for update"
@@ -530,14 +583,19 @@ impl Credentials {
         .bind(OAUTH)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(row) = row else { return Ok(false) };
+        let Some(row) = row else {
+            return Ok(Refusal::Replaced);
+        };
+        if signed_out(&row).is_some() {
+            return Ok(Refusal::Lapsed);
+        }
         let tokens: Tokens = serde_json::from_str(&self.reveal(&row)?)?;
-        if tokens.access_token != token {
-            return Ok(false);
+        if tokens.generation != generation {
+            return Ok(Refusal::Replaced);
         }
         mark_signed_out(&mut *tx, id, why).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Refusal::Lapsed)
     }
 
     /// Records scopes a server asked for with `insufficient_scope`, so the next sign-in offers them.
@@ -776,6 +834,7 @@ mod tests {
             expires_at: expiry(Some(0), now).unwrap(),
             refresh_token: None,
             client_secret: None,
+            generation: Uuid::nil(),
         };
         assert!(!tokens.usable(None, now));
     }

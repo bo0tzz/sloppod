@@ -421,16 +421,19 @@ pub async fn update(
 }
 
 /// Holds one of the owner's definitions until the transaction ends, so a sign-in finishing and its deletion take turns;
-/// whether it's there.
-pub async fn lock(tx: &mut sqlx::PgConnection, owner: &str, id: Uuid) -> sqlx::Result<bool> {
-    Ok(sqlx::query_scalar::<_, Uuid>(
-        "select id from capability_definitions where id = $1 and owner = $2 for update",
-    )
+/// it, if it's there.
+pub async fn lock(
+    tx: &mut sqlx::PgConnection,
+    owner: &str,
+    id: Uuid,
+) -> sqlx::Result<Option<Definition>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from capability_definitions where id = $1 and owner = $2 for update"
+    )))
     .bind(id)
     .bind(owner)
     .fetch_optional(tx)
-    .await?
-    .is_some())
+    .await
 }
 
 /// Deletes one of the owner's definitions. Grants of it stay, and stop working: the server isn't served any more.
@@ -641,14 +644,14 @@ pub(crate) async fn signed_in(
     use crate::credentials::Access;
     let (reach, credentials) = (request.reach, request.credentials);
     let owner = &credential.owner;
-    let mut refused: Option<String> = None;
+    let mut refused: Option<Uuid> = None;
     // A token replaced while a request with it was out gets the request sent again, at most this often.
     let mut replaced = 0;
     loop {
         // A token goes only to the server it was issued for, which `access` checks on the row it takes it from: a
         // moved URL is another server.
         let token = match credentials
-            .access(reach, owner, credential.id, server_url, refused.as_deref())
+            .access(reach, owner, credential.id, server_url, refused)
             .await?
         {
             Access::Token(token) => token,
@@ -657,24 +660,34 @@ pub(crate) async fn signed_in(
             Access::Gone => anyhow::bail!("the server's credential is gone"),
         };
         let mut response = request
-            .send(vec![("authorization".into(), format!("Bearer {token}"))])
+            .send(vec![(
+                "authorization".into(),
+                format!("Bearer {}", token.token),
+            )])
             .await?;
         match response.status() {
             StatusCode::UNAUTHORIZED if refused.is_none() => {
-                refused = Some(token);
+                refused = Some(token.generation);
                 continue;
             }
             StatusCode::UNAUTHORIZED => {
                 let why = "the server refused a token just refreshed";
-                if !credentials
-                    .sign_out_refused(credential.id, &token, why)
+                match credentials
+                    .sign_out_refused(credential.id, token.generation, why)
                     .await?
-                    && replaced < 2
                 {
+                    crate::credentials::Refusal::Lapsed => {}
                     // Another request refreshed it, or the owner signed in again, while this one was out.
-                    replaced += 1;
-                    refused = None;
-                    continue;
+                    crate::credentials::Refusal::Replaced if replaced < 2 => {
+                        replaced += 1;
+                        refused = None;
+                        continue;
+                    }
+                    // Nothing refused the tokens it has now, so its sign-in stands.
+                    crate::credentials::Refusal::Replaced => {
+                        let why = "its sign-in kept changing while the request was out";
+                        return Ok(unreachable(name, &anyhow::anyhow!(why)));
+                    }
                 }
                 tracing::info!(%owner, credential = %credential.id, server = %name, "an OAuth sign-in lapsed: {why}");
                 return lapsed(name, why);

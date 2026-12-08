@@ -905,16 +905,13 @@ async fn finish(
     // The definition may have been deleted or moved while the owner signed in. It's held while the sign-in is kept
     // and attached, so it can't be deleted in between, leaving the sign-in behind it.
     let mut tx = state.db.begin().await.map_err(|e| internal(e.into()))?;
-    if !crate::definitions::lock(&mut tx, user, flow.definition)
+    let definition = crate::definitions::lock(&mut tx, user, flow.definition)
         .await
         .map_err(|e| internal(e.into()))?
-    {
-        return Err("the capability is gone".to_owned());
-    }
-    let (definition, url) = self::definition(state, user, flow.definition)
+        .ok_or("the capability is gone")?;
+    let url = crate::definitions::current_url(&state.sources, &definition)
         .await
-        .map_err(|_| "the capability is gone".to_owned())?;
-    let url = url.map_err(|why| format!("the server {why}"))?;
+        .map_err(|why| format!("the server {why}"))?;
     if !same_resource(&flow.resource, &url) {
         return Err(format!(
             "the server moved to {url} while you signed in to {}: sign in again",

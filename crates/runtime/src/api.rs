@@ -1545,10 +1545,13 @@ async fn delete_definition(
     // Held first, so a sign-in finishing now has either kept its credential already, read here, or waits and finds the
     // definition gone.
     let mut tx = state.db.begin().await?;
-    if !crate::definitions::lock(&mut tx, &user, id).await? {
+    if crate::definitions::lock(&mut tx, &user, id)
+        .await?
+        .is_none()
+    {
         return Err(not_found());
     }
-    let sign_in = state.credentials.oauth_of(&user, id).await?;
+    let sign_in = state.credentials.oauth_of_in(&mut *tx, &user, id).await?;
     let deleted = crate::definitions::delete(&mut *tx, &user, id).await?;
     tx.commit().await?;
     if deleted {
