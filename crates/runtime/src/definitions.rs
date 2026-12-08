@@ -141,6 +141,44 @@ pub async fn named(db: &PgPool, owner: &str, name: &str) -> sqlx::Result<Option<
     .await
 }
 
+/// One of the owner's definitions, by id.
+pub async fn get(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<Option<Definition>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from capability_definitions where id = $1 and owner = $2"
+    )))
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(db)
+    .await
+}
+
+/// Where a definition's server is now: its own URL, or where its source says, or why it can't be reached.
+pub async fn current_url(sources: &Sources, definition: &Definition) -> Result<String, String> {
+    match &definition.source {
+        None => Ok(definition.mcp_url.clone()),
+        Some(Jsonb(source)) => follow(sources, source).await,
+    }
+}
+
+/// Points one of the owner's definitions at a credential, or at none.
+pub async fn set_credential(
+    db: impl sqlx::PgExecutor<'_>,
+    owner: &str,
+    id: Uuid,
+    credential: Option<Uuid>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update capability_definitions set credential_id = $3 where id = $1 and owner = $2",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(credential)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 /// Makes a definition; none if the owner has one by that name already.
 pub async fn create(
     db: &PgPool,
@@ -382,8 +420,24 @@ pub async fn update(
     })
 }
 
+/// Holds one of the owner's definitions until the transaction ends, so a sign-in finishing and its deletion take turns;
+/// it, if it's there.
+pub async fn lock(
+    tx: &mut sqlx::PgConnection,
+    owner: &str,
+    id: Uuid,
+) -> sqlx::Result<Option<Definition>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {COLUMNS} from capability_definitions where id = $1 and owner = $2 for update"
+    )))
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(tx)
+    .await
+}
+
 /// Deletes one of the owner's definitions. Grants of it stay, and stop working: the server isn't served any more.
-pub async fn delete(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<bool> {
+pub async fn delete(db: impl sqlx::PgExecutor<'_>, owner: &str, id: Uuid) -> sqlx::Result<bool> {
     Ok(
         sqlx::query("delete from capability_definitions where id = $1 and owner = $2")
             .bind(id)
@@ -515,24 +569,153 @@ async fn forward(state: &AppState, name: &str, request: Request) -> anyhow::Resu
     let body = axum::body::to_bytes(body, MAX_BODY)
         .await
         .context("reading the request body")?;
-    // Whatever the agent sent as credentials isn't passed on: the definition's is the only one.
-    let mut set = Vec::new();
-    if let Some(credential) = upstream.credential_id {
-        set.push(token_header(state, &session.owner, credential).await?);
-    }
     tracing::info!(session = %session.id, server = %name, method = %parts.method, "request to an MCP server");
-    state
-        .reach
-        .forward(crate::proxy::Forward {
-            method: parts.method,
-            headers: &parts.headers,
-            url: &url,
-            body,
-            set,
-            remove: vec!["authorization".into(), "cookie".into()],
-            identity: &state.config.identity_headers(),
-        })
-        .await
+    let identity = state.config.identity_headers();
+    let request = Outgoing {
+        reach: &state.reach,
+        credentials: &state.credentials,
+        identity: &identity,
+        parts: &parts,
+        url: &url,
+        body: &body,
+    };
+    let Some(credential) = upstream.credential_id else {
+        return request.send(Vec::new()).await;
+    };
+    let row = state
+        .credentials
+        .get(&session.owner, credential)
+        .await?
+        .context("the server's credential is gone")?;
+    if row.kind == crate::credentials::OAUTH {
+        return signed_in(request, name, &row, &upstream.mcp_url).await;
+    }
+    let secret = state.credentials.reveal(&row)?;
+    request.send(vec![token_header(&row, secret)]).await
+}
+
+/// A session's request on its way to a server, which may be sent twice: again with a refreshed token after a `401`.
+pub(crate) struct Outgoing<'a> {
+    pub reach: &'a crate::proxy::Reach,
+    pub credentials: &'a crate::credentials::Credentials,
+    /// The deployment's headers that say who a request is from, never passed on.
+    pub identity: &'a [String],
+    pub parts: &'a axum::http::request::Parts,
+    pub url: &'a str,
+    pub body: &'a axum::body::Bytes,
+}
+
+impl Outgoing<'_> {
+    /// Sends it with `set` attached. Whatever the agent sent as credentials isn't passed on: the definition's is the
+    /// only one.
+    async fn send(&self, set: Vec<(String, String)>) -> anyhow::Result<Response> {
+        self.reach
+            .forward(crate::proxy::Forward {
+                method: self.parts.method.clone(),
+                headers: &self.parts.headers,
+                url: self.url,
+                body: self.body.clone(),
+                set,
+                remove: vec!["authorization".into(), "cookie".into()],
+                identity: self.identity,
+            })
+            .await
+    }
+}
+/// What a session gets when the sign-in its server's definition uses has lapsed (ADR 21, 2026-12-08): unavailable, not
+/// a `401`, which the agent's MCP client would take as its cue to sign in itself, from a pod that can't.
+fn lapsed(name: &str, why: &str) -> anyhow::Result<Response> {
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!(
+            "sloppod: the {name} server's sign-in has lapsed ({why}); ask the owner to sign in to it again in Settings\n"
+        ),
+    )
+}
+
+/// Sends a request to a server the owner signed in to, with a fresh access token: refreshed first when it's about to
+/// expire, and once more if the server answers `401` to it. The server's own challenges never reach the agent.
+pub(crate) async fn signed_in(
+    request: Outgoing<'_>,
+    name: &str,
+    credential: &crate::credentials::CredentialRow,
+    server_url: &str,
+) -> anyhow::Result<Response> {
+    use crate::credentials::Access;
+    let (reach, credentials) = (request.reach, request.credentials);
+    let owner = &credential.owner;
+    let mut refused: Option<Uuid> = None;
+    // A token replaced while a request with it was out gets the request sent again, at most this often.
+    let mut replaced = 0;
+    loop {
+        // A token goes only to the server it was issued for, which `access` checks on the row it takes it from: a
+        // moved URL is another server.
+        let token = match credentials
+            .access(reach, owner, credential.id, server_url, refused)
+            .await?
+        {
+            Access::Token(token) => token,
+            Access::Lapsed(why) => return lapsed(name, &why),
+            Access::Transient(why) => return Ok(unreachable(name, &anyhow::anyhow!(why))),
+            Access::Gone => anyhow::bail!("the server's credential is gone"),
+        };
+        let mut response = request
+            .send(vec![(
+                "authorization".into(),
+                format!("Bearer {}", token.token),
+            )])
+            .await?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED if refused.is_none() => {
+                refused = Some(token.generation);
+                continue;
+            }
+            StatusCode::UNAUTHORIZED => {
+                let why = "the server refused a token just refreshed";
+                match credentials
+                    .sign_out_refused(credential.id, token.generation, why)
+                    .await?
+                {
+                    crate::credentials::Refusal::Lapsed => {}
+                    // Another request refreshed it, or the owner signed in again, while this one was out.
+                    crate::credentials::Refusal::Replaced if replaced < 2 => {
+                        replaced += 1;
+                        refused = None;
+                        continue;
+                    }
+                    // Nothing refused the tokens it has now, so its sign-in stands.
+                    crate::credentials::Refusal::Replaced => {
+                        let why = "its sign-in kept changing while the request was out";
+                        return Ok(unreachable(name, &anyhow::anyhow!(why)));
+                    }
+                }
+                tracing::info!(%owner, credential = %credential.id, server = %name, "an OAuth sign-in lapsed: {why}");
+                return lapsed(name, why);
+            }
+            StatusCode::FORBIDDEN => {
+                if let Some(scopes) = crate::credentials::insufficient_scope(response.headers()) {
+                    credentials.challenge(credential.id, &scopes).await?;
+                    let scopes = if scopes.is_empty() {
+                        "it didn't say which".to_owned()
+                    } else {
+                        scopes.join(" ")
+                    };
+                    return refuse(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!(
+                            "sloppod: the {name} server needs scopes its sign-in didn't give ({scopes}); ask the owner to \
+                             sign in to it again in Settings, which will offer them\n"
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+        response
+            .headers_mut()
+            .remove(axum::http::header::WWW_AUTHENTICATE);
+        return Ok(response);
+    }
 }
 
 /// The server a session's request for `name` goes to.
@@ -668,20 +851,11 @@ fn upstream_url(mcp_url: &str, below: &str, query: Option<&str>) -> anyhow::Resu
 }
 
 /// The header a `token` credential is sent as: `Authorization: Bearer <token>`, or its own header if it names one.
-async fn token_header(
-    state: &AppState,
-    owner: &str,
-    credential: Uuid,
-) -> anyhow::Result<(String, String)> {
-    let (row, secret) = state
-        .credentials
-        .token(owner, credential)
-        .await?
-        .context("the server's credential is gone")?;
-    Ok(match row.config("header") {
+fn token_header(row: &crate::credentials::CredentialRow, secret: String) -> (String, String) {
+    match row.config("header") {
         Some(header) => (header.to_owned(), secret),
         None => ("authorization".to_owned(), format!("Bearer {secret}")),
-    })
+    }
 }
 
 #[cfg(test)]

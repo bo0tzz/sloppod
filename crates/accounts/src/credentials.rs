@@ -16,7 +16,16 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub use sloppod_base::credential_kinds::{
-    CHATGPT, CLAUDE, ENDPOINT, GITHUB_APP, GITHUB_USER, MEMINI, TOKEN,
+    CHATGPT, CLAUDE, ENDPOINT, GITHUB_APP, GITHUB_USER, MEMINI, OAUTH, TOKEN,
+};
+
+mod oauth;
+
+pub use oauth::{
+    Access, Bearer, Flow, Issued, MAX_ANSWER as OAUTH_MAX_ANSWER, Refusal, Registration, TokenAuth,
+    TokenError, bearer_params, canonical as canonical_resource, challenged, challenges,
+    flow as oauth_flow, insufficient_scope, param as challenge_param, same_resource, signed_out,
+    split_scopes, token_request,
 };
 
 const KINDS: &[&str] = &[
@@ -335,6 +344,11 @@ impl Credentials {
                 .map(str::trim)
                 .unwrap_or_default()
         };
+        if new.kind == OAUTH {
+            return Ok(Err(Invalid(
+                "an oauth credential is made by signing in to its server, from its capability in Settings".into(),
+            )));
+        }
         if !KINDS.contains(&new.kind.as_str()) {
             return Ok(Err(Invalid(format!(
                 "unknown kind {}; expected one of {}",
@@ -920,6 +934,17 @@ impl Credentials {
         )?);
         cache.insert(row.id, client.clone());
         Ok(client)
+    }
+
+    /// One of the owner's credentials of any kind, by id, still sealed.
+    pub async fn get(&self, owner: &str, id: Uuid) -> sqlx::Result<Option<CredentialRow>> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from credentials where id = $1 and owner = $2"
+        )))
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&self.db)
+        .await
     }
 
     /// One of the owner's `token` credentials, by id, with its secret.
