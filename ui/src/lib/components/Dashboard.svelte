@@ -119,13 +119,15 @@
   });
 </script>
 
-{#snippet sessionLine(id: string | null | undefined)}
+<!-- `brief` where the session's card, which says the same, is in the same section: on a phone, repeating it under
+  every proposal and question to answer made the section screens long. -->
+{#snippet sessionLine(id: string | null | undefined, brief = false)}
   {#if id}
     {@const summary = summaryOf(id)}
     <div class="flex min-w-0 flex-col text-xs">
       <a class="text-muted truncate hover:underline" href="/sessions/{id}" data-testid="dashboard-session">{sessionTitle(id)}</a>
       {#if summary}
-        <p class="line-clamp-2" title={summary} data-testid="dashboard-summary">{summary}</p>
+        <p class="line-clamp-2 {brief ? 'max-sm:hidden' : ''}" title={summary} data-testid="dashboard-summary">{summary}</p>
       {/if}
     </div>
   {/if}
@@ -140,25 +142,28 @@
 {#snippet reviewItem(proposal: DashboardProposal)}
   <li class="flex flex-col gap-1" data-testid="dashboard-proposal" data-id={proposal.id} data-new={isNew(proposal.created_at, since)}>
     <ProposalCard {proposal} onOpen={() => (openId = proposal.id)} onChange={upsert} />
-    <div class="flex min-w-0 items-start gap-2 px-3">
-      {@render newMark(proposal.created_at)}
-      {#if proposal.review?.verdict}
-        {@const verdict = verdicts[proposal.review.verdict]}
-        <Badge size="tiny" shape="round" color={verdict.color} class="shrink-0" data-testid="dashboard-verdict">{verdict.label}</Badge>
+    <!-- The marks above what they mark rather than beside it, which on a phone left the text a narrow column. -->
+    <div class="flex min-w-0 flex-col gap-1 px-3">
+      {#if isNew(proposal.created_at, since) || proposal.review?.verdict}
+        <div class="flex flex-wrap items-center gap-2">
+          {@render newMark(proposal.created_at)}
+          {#if proposal.review?.verdict}
+            {@const verdict = verdicts[proposal.review.verdict]}
+            <Badge size="tiny" shape="round" color={verdict.color} class="shrink-0" data-testid="dashboard-verdict">{verdict.label}</Badge>
+          {/if}
+        </div>
       {/if}
-      <div class="flex min-w-0 grow flex-col gap-1">
-        {#if proposal.review?.summary}
-          <p class="text-muted line-clamp-2 text-xs" data-testid="dashboard-review-summary">{proposal.review.summary}</p>
-        {/if}
-        {#if stackTitles(proposal).length}
-          <ol class="text-muted list-inside list-decimal text-xs" data-testid="dashboard-stack">
-            {#each stackTitles(proposal) as title, i (i)}
-              <li class="truncate">{title}</li>
-            {/each}
-          </ol>
-        {/if}
-        {@render sessionLine(proposal.session_id)}
-      </div>
+      {#if proposal.review?.summary}
+        <p class="text-muted line-clamp-2 text-xs" data-testid="dashboard-review-summary">{proposal.review.summary}</p>
+      {/if}
+      {#if stackTitles(proposal).length}
+        <ol class="text-muted list-inside list-decimal text-xs" data-testid="dashboard-stack">
+          {#each stackTitles(proposal) as title, i (i)}
+            <li class="truncate">{title}</li>
+          {/each}
+        </ol>
+      {/if}
+      {@render sessionLine(proposal.session_id, true)}
     </div>
   </li>
 {/snippet}
@@ -195,7 +200,7 @@
                 {#each question.questions as text, i (i)}
                   <a class="text-sm font-medium hover:underline" href="/sessions/{question.session_id}">{text}</a>
                 {/each}
-                {@render sessionLine(question.session_id)}
+                {@render sessionLine(question.session_id, true)}
               </div>
               {@render newMark(question.asked_at)}
             </li>

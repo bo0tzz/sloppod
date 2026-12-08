@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, IconButton, LoadingSpinner } from '@immich/ui';
+  import { Alert, Heading, IconButton, LoadingSpinner } from '@immich/ui';
   import { mdiCogOutline, mdiFileTreeOutline, mdiPlus } from '@mdi/js';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
@@ -86,9 +86,10 @@
       {/if}
 
       {#if !sidebar.available && sessions.loaded}
-        <!-- On a phone the home page is where the session list is. -->
+        <!-- On a phone the home page is where the session list is, less the sessions the dashboard has as cards above. -->
         <section class="flex flex-col gap-2" data-testid="all-sessions">
-          <SessionList sessions={sessions.sorted} unknown={sessions.lost} />
+          <Heading tag="h2" size="tiny">{run ? 'Sessions' : 'Other sessions'}</Heading>
+          <SessionList sessions={sessions.sorted} unknown={sessions.lost} skip={run ? [] : ['waiting', 'working']} />
         </section>
       {/if}
     </div>
