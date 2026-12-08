@@ -951,9 +951,10 @@ impl Hub {
     }
 
     /// Drops the entries of sessions nothing has needed for `quiet` (ADR 38): no link to their agent, no UI
-    /// subscribed, nothing queued, held or asked, no usage limit or restart notice pending, and nothing holding the
-    /// entry. What else they kept is what a runtime restart loses too (what the agent did last, the count of its
-    /// turns), and the next call that needs the session makes its entry afresh. Says how many went.
+    /// subscribed, nothing queued, held or asked, no usage limit or restart notice pending, no container end told
+    /// within [`CONTAINER_END_NEWS_FOR`], and nothing holding the entry. What else they kept is what a runtime
+    /// restart loses too (what the agent did last, the count of its turns), and the next call that needs the session
+    /// makes its entry afresh. Says how many went.
     pub fn drop_quiet(&self, quiet: std::time::Duration) -> usize {
         let now = tokio::time::Instant::now();
         let mut sessions = self.sessions.lock().expect("hub lock");

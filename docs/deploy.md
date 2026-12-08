@@ -305,7 +305,7 @@ They come from the same usage reports the usage meters show (Claude Code's in it
 
 Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) also has, with `sloppod.runtime.replica`, the id it registered under in `runtime_replicas` (new each time a process starts), what it holds:
 
-- `sloppod.runtime.hub_sessions`: how many sessions its hub keeps live state for. A session's entry is dropped once, for 5 minutes, it has no supervisor link and no UI following it and nothing queued or held for it, so this follows the sessions in use rather than growing until a restart;
+- `sloppod.runtime.hub_sessions`: how many sessions its hub keeps live state for. A session's entry is dropped once, for 5 minutes, it has no supervisor link and no UI following it and nothing queued or held for it (and, if its agent was told its container ended, once that end is more than 10 minutes old, so it isn't told twice), so this follows the sessions in use rather than growing until a restart;
 - `sloppod.runtime.links`: how many supervisor links are open to it;
 - `sloppod.runtime.acp_connections`: how many UI connections (`/acp`) are open to it;
 - `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it.
