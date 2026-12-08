@@ -76,17 +76,41 @@ fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod
                     .as_ref()
                     .and_then(time)
             };
-            let container_started = status
+            let container = status
                 .and_then(|s| s.container_statuses.as_ref())
-                .and_then(|statuses| statuses.iter().find(|c| c.name == "session"))
+                .and_then(|statuses| statuses.iter().find(|c| c.name == "session"));
+            let container_started = container
                 .and_then(|c| c.state.as_ref()?.running.as_ref()?.started_at.as_ref())
                 .and_then(time);
+            // Its current state, while the watch hasn't seen it start again yet.
+            let container_ended = container
+                .and_then(|c| {
+                    c.state
+                        .as_ref()
+                        .and_then(|s| s.terminated.as_ref())
+                        .or(c.last_state.as_ref()?.terminated.as_ref())
+                })
+                .map(|ended| ContainerEnd {
+                    reason: ended.reason.clone(),
+                    exit_code: ended.exit_code,
+                    at: ended.finished_at.as_ref().and_then(time),
+                });
+            let memory_limit = pod
+                .spec
+                .as_ref()?
+                .containers
+                .iter()
+                .find(|c| c.name == "session")
+                .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("memory"))
+                .map(|quantity| quantity.0.clone());
             Some(SessionPod {
                 image,
                 made,
                 scheduled: condition("PodScheduled"),
                 ready_to_start: condition("PodReadyToStartContainers"),
                 container_started,
+                container_ended,
+                memory_limit,
             })
         })
 }
@@ -108,6 +132,20 @@ pub struct SessionPod {
     pub ready_to_start: Option<chrono::DateTime<chrono::Utc>>,
     /// When its container last started.
     pub container_started: Option<chrono::DateTime<chrono::Utc>>,
+    /// How its container last ended, if it has in this pod: the kubelet starts it again, and everything that ran in
+    /// it is gone.
+    pub container_ended: Option<ContainerEnd>,
+    /// Its container's memory limit, as the pod spec has it (`4Gi`).
+    pub memory_limit: Option<String>,
+}
+
+/// How a pod's container ended, as the kubelet says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerEnd {
+    /// `OOMKilled`, `Error`, `Completed`.
+    pub reason: Option<String>,
+    pub exit_code: i32,
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn is_live(pod: &Pod) -> bool {
@@ -304,6 +342,61 @@ mod tests {
                 .map(|t| t.timestamp()),
             Some(1_800_000_000)
         );
+    }
+
+    #[test]
+    fn a_session_pod_says_how_its_container_last_ended_and_its_memory_limit() {
+        use k8s_openapi::api::core::v1::{
+            ContainerState, ContainerStateRunning, ContainerStateTerminated, ContainerStatus,
+            ResourceRequirements,
+        };
+        use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+        let a = Uuid::now_v7();
+        let at = |second| Some(Time(k8s_openapi::jiff::Timestamp::from_second(second).unwrap()));
+        let oom = ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                reason: Some("OOMKilled".into()),
+                exit_code: 137,
+                finished_at: at(1_800_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let running = ContainerState {
+            running: Some(ContainerStateRunning {
+                started_at: at(1_800_000_010),
+            }),
+            ..Default::default()
+        };
+        let with = |state: ContainerState, last: Option<ContainerState>| {
+            let mut pod = (*with_image(pod(a, "Running", IP), "session:new")).clone();
+            pod.spec.as_mut().unwrap().containers[0].resources = Some(ResourceRequirements {
+                limits: Some(BTreeMap::from([("memory".into(), Quantity("4Gi".into()))])),
+                ..Default::default()
+            });
+            pod.status.as_mut().unwrap().container_statuses = Some(vec![ContainerStatus {
+                name: "session".into(),
+                state: Some(state),
+                last_state: last,
+                ..Default::default()
+            }]);
+            session_pod(&[Arc::new(pod)], a).unwrap()
+        };
+        let ended = Some(ContainerEnd {
+            reason: Some("OOMKilled".into()),
+            exit_code: 137,
+            at: chrono::DateTime::from_timestamp(1_800_000_000, 0),
+        });
+
+        // Started again after it was killed.
+        let again = with(running.clone(), Some(oom.clone()));
+        assert_eq!(again.container_ended, ended);
+        assert_eq!(again.memory_limit.as_deref(), Some("4Gi"));
+        // Killed, and not seen to start again yet.
+        assert_eq!(with(oom, None).container_ended, ended);
+        // Never ended.
+        assert_eq!(with(running, None).container_ended, None);
     }
 
     fn deleting(pod: Arc<Pod>) -> Arc<Pod> {

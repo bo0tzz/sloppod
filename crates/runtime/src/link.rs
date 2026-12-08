@@ -661,6 +661,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::AgentStarted { missing, stages } => {
                 trace_pod_start(&state, session_id);
+                tell_of_container_end(&state, session_id).await;
                 state.traces.reached(session_id, StartStage::AgentStarted);
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
@@ -952,6 +953,60 @@ fn trace_pod_start(state: &AppState, session: Uuid) {
             state.traces.reached_at(session, stage, at);
         }
     }
+}
+
+/// How long after its pod's container ended an agent starting is told of it; one starting later was started for
+/// another reason.
+const CONTAINER_END_NEWS_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
+/// Tells an agent starting in a pod whose container just ended what happened: the end took the agent and every command
+/// it ran with it, which an agent otherwise puts down to whatever it last heard of, such as a restart for new tools.
+/// Out of memory, the kubelet kills the whole container, not just the process that went over.
+async fn tell_of_container_end(state: &AppState, session: Uuid) {
+    let Some(pod) = state.pods.session_pod(session) else {
+        return;
+    };
+    let Some((at, notice)) = container_end_notice(&pod, chrono::Utc::now()) else {
+        return;
+    };
+    if state.hub.first_told_of_container_end(session, at) {
+        tracing::info!(%session, reason = ?pod.container_ended.and_then(|e| e.reason), "telling the agent its container ended");
+        state.hub.notify(session, notice).await;
+    }
+}
+
+/// What an agent starting in `pod` is told of its container's end, and when that was; nothing when it didn't end
+/// lately.
+fn container_end_notice(
+    pod: &crate::pods::SessionPod,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    let ended = pod.container_ended.as_ref()?;
+    let at = ended.at?;
+    if now - at > CONTAINER_END_NEWS_FOR {
+        return None;
+    }
+    let why = match (ended.reason.as_deref(), &pod.memory_limit) {
+        (Some("OOMKilled"), Some(limit)) => format!(" because it ran out of memory (its limit is {limit})"),
+        (Some("OOMKilled"), None) => " because it ran out of memory".to_owned(),
+        (Some(reason), _) => format!(" ({reason}, exit code {})", ended.exit_code),
+        (None, _) => format!(" (exit code {})", ended.exit_code),
+    };
+    let memory = if ended.reason.as_deref() == Some("OOMKilled") {
+        " Running out of memory ends everything in the container, not just the largest process, so run less at once: \
+         fewer parallel jobs, one large build at a time, less debug info."
+    } else {
+        ""
+    };
+    Some((
+        at,
+        format!(
+            "sloppod: your session's container ended{why} and was started again. That ended your agent and every \
+             command it had running, background ones too: a command whose output stops partway was killed, not \
+             finished. Your working tree and files are intact. Check what had finished, then run again what you \
+             still need.{memory}"
+        ),
+    ))
 }
 
 async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
@@ -1388,5 +1443,50 @@ mod git_identity_tests {
                 }],
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pods::{ContainerEnd, SessionPod};
+
+    fn pod(reason: Option<&str>, at: chrono::DateTime<chrono::Utc>) -> SessionPod {
+        SessionPod {
+            image: "session".into(),
+            made: None,
+            scheduled: None,
+            ready_to_start: None,
+            container_started: None,
+            container_ended: Some(ContainerEnd {
+                reason: reason.map(Into::into),
+                exit_code: 137,
+                at: Some(at),
+            }),
+            memory_limit: Some("4Gi".into()),
+        }
+    }
+
+    #[test]
+    fn an_agent_starting_after_its_container_ended_is_told_why() {
+        let now = chrono::Utc::now();
+        let ended = now - chrono::TimeDelta::minutes(2);
+
+        let (at, oom) = container_end_notice(&pod(Some("OOMKilled"), ended), now).unwrap();
+        assert_eq!(at, ended);
+        assert!(oom.contains("ran out of memory (its limit is 4Gi)"), "{oom}");
+        assert!(oom.contains("background ones too"), "{oom}");
+        assert!(oom.contains("run less at once"), "{oom}");
+
+        let (_, error) = container_end_notice(&pod(Some("Error"), ended), now).unwrap();
+        assert!(error.contains("ended (Error, exit code 137)"), "{error}");
+        assert!(!error.contains("memory"), "{error}");
+
+        // One that ended long ago isn't news to an agent starting now, nor is a container that never ended.
+        let long_ago = now - chrono::TimeDelta::hours(1);
+        assert_eq!(container_end_notice(&pod(Some("OOMKilled"), long_ago), now), None);
+        let mut running = pod(None, ended);
+        running.container_ended = None;
+        assert_eq!(container_end_notice(&running, now), None);
     }
 }
