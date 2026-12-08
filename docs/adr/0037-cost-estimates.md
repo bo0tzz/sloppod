@@ -1,6 +1,6 @@
-# 37. A work item's cost is estimated from its finished neighbours in the graph
+# 37. A work item's cost is estimated from similar finished work, by the graph and by a model
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-08
 
 ## Context and Problem Statement
@@ -10,7 +10,7 @@ Since [#487](https://github.com/bo0tzz/sloppod/issues/487), every session's agen
 The data is read back through the query API autopilot already uses (`telemetry.metricsQuery`, `crates/runtime/src/autopilot/pace.rs`). This ADR decides:
 
 - what an item's cost is, and how items linked mid-session are counted;
-- what counts as "similar", tested against the finished items;
+- what counts as "similar", and how the estimate is made from it, tested against the finished items;
 - how an estimate is shown, and when there's too little data for one;
 - where estimates are used first;
 - the query, what it costs VictoriaMetrics, and what is cached.
@@ -35,9 +35,14 @@ These are the numbers from the deployment's VictoriaMetrics on 2026-12-08, joine
 - **Only Claude Code's spend has a dollar figure.** A Codex work session exports tokens only (`codex.turn.token_usage`). An item worked on by one gets no cost, and isn't a neighbour to others (below). If ChatGPT accounts come to do a real share of the work, their tokens can be priced the way LiteLLM prices endpoint models.
 - **Final once the item is done and its sessions have settled.** That's when no more spend can come. An item counts only if every one of its sessions has its whole life in the store. One that started before the telemetry, or before the store's retention, gets no cost, and isn't used as a neighbour.
 
-### What counts as similar
+### How an item's cost is estimated
 
-**Its nearest ancestor in the graph.** The neighbours are the costed items under the nearest ancestor (parent, grandparent, and so on) that has at least 3 of them. Without one, the neighbours are all the graph's costed items. The estimate is their median.
+**Two estimates, averaged** (bo0tzz, 2026-12-08, from the comparison below). The estimate is the geometric mean of these two:
+
+- **The graph's:** the median cost of the costed items under the item's nearest ancestor (parent, grandparent, and so on) that has at least 3 of them. Without one, it's the median of all the graph's costed items.
+- **A model's:** a model reads the item and finished items with their costs, and estimates it. The anchors are up to 10 costed items under the same ancestor, the ones whose text is closest to the item's first, then 8 others spread across the range of costs, for scale. Each anchor is its title, where it sits in the graph, the start of its description and its cost. The model gives a figure in dollars. That figure is multiplied by the median ratio of actual cost to the model's estimate over the costed items, because the model overestimates consistently: on the data the factor was 0.66.
+
+Without a model, or when its call fails, the graph's estimate stands alone.
 
 Each candidate was tried on the 93 finished items, leaving each one out and estimating it from the rest. Columns:
 
@@ -51,35 +56,47 @@ Each candidate was tried on the 93 finished items, leaving each one out and esti
 | All finished items (global median) | 100% | 2.18× | 47% | 2.18× |
 | Flat mean, as autopilot's need is today | 100% | 2.53× | 38% | 2.18× |
 | Same parent | 61% | 1.72× | 61% | 2.11× |
-| **Nearest ancestor with ≥3, else global** | 100% | **1.69×** | **59%** | 2.18× |
-| Nearest ancestor with ≥3, else global, their mean (for sums, below) | 100% | 1.72× | 53% | 2.18× |
+| Nearest ancestor with ≥3, else global (the graph's estimate) | 100% | 1.69× | 59% | 2.18× |
+| The same, their mean (for sums, below) | 100% | 1.72× | 53% | 2.18× |
 | Marked unattended or not | 100% | 2.09× | 45% | 2.18× |
 | Design or build (title says ADR, spike, research, measure…) | 100% | 2.14× | 47% | 2.18× |
 | Labels of the linked issue | 17% | 2.83× | 25% | 2.75× |
 | Description size (10 nearest by length) | 100% | 2.54× | 37% | 2.18× |
 | Text similarity (top 5 by TF-IDF over title and description, cosine > 0.15) | 42% | 1.65× | 67% | 1.84× |
 | Diff size of the merged PR (known only afterwards) | 92% | 1.67× | 63% | 2.10× |
+| Sonnet 5.5, anchored as above, as it answers | 100% | 1.75× | 58% | 2.18× |
+| Sonnet 5.5, 16 anchors for scale only | 100% | 1.86× | 56% | 2.18× |
+| Haiku 4.5, anchored as above, as it answers | 100% | 1.67× | 61% | 2.18× |
+| Sonnet 5.5, anchored, corrected by the factor | 100% | 1.55× | 70% | 2.18× |
+| Sonnet 5.5, 16 anchors for scale only, corrected | 100% | 1.53× | 67% | 2.18× |
+| Haiku 4.5, anchored, corrected | 100% | 1.59× | 66% | 2.18× |
+| **Corrected Sonnet and the graph's, averaged (chosen)** | 100% | **1.46×** | **68%** | 2.18× |
 
-76 of the 93 items get their estimate from an ancestor and 17 from the whole graph. With 3–4 neighbours, the estimate was off by 1.24× (16 items). With 5–9 it was off by 1.70× (38), with 10 or more by 1.63× (22), and from the whole graph by 2.37× (17).
+How the chosen estimate compares:
+
+- **It ranks items better than the graph alone.** The rank correlation with the actual cost is 0.69 for the chosen estimate and 0.73 for Sonnet's, against 0.40 for the graph's. The model tells the bigger items under an ancestor from the smaller ones, which a median of the ancestor's items can't.
+- **The model needs the correction.** As it answers, Sonnet's estimate is no closer than the graph's (1.75×): the typical item cost 0.66 of it. Corrected by the factor learned from the other items, it's off by 1.55×.
+- **Averaging hedges.** Over the older half of the items (by when they were made), the factor was 0.71. Applied to the newer half, the average was off by 1.39× there, while the graph's estimate alone was off by 1.22×. Neither estimate is ahead on every slice of so little data. The average doesn't depend on which of them turns out better.
+- **Sonnet, not Haiku.** Averaged the same way, Haiku's estimate is off by 1.55× against Sonnet's 1.46×. An estimate is made once per item and kept (below), so the bigger model costs little more.
+
+76 of the 93 items get the graph's estimate from an ancestor and 17 from the whole graph. With 3–4 neighbours, the graph's estimate was off by 1.24× (16 items). With 5–9 it was off by 1.70× (38), with 10 or more by 1.63× (22), and from the whole graph by 2.37× (17).
 
 Why not the others:
 
-- **Text similarity mostly finds siblings.** For 36 of the 39 items where it found neighbours, they included one under the same parent. On those 39 items, the ancestor did better (1.42× against 1.65×). Used where the ancestor finds nothing, it changes nothing (1.69× either way). It would also need an embeddings endpoint or a text index for items. The TF-IDF here stands in for the embeddings sessions_search uses, which cover session histories, not items.
+- **Text similarity by word overlap mostly finds siblings.** For 36 of the 39 items where TF-IDF found neighbours, they included one under the same parent, and on those 39 items the ancestor did better (1.42× against 1.65×). A model reading the text does what word overlap couldn't: given only anchors for scale, with nothing from the item's part of the graph, corrected Sonnet was off by 1.53×.
 - **Description size predicts nothing.** Its rank correlation with cost is 0.15, and its estimate is worse than the global median. How long an item's description is depends on who groomed it, not on how big the work is.
 - **Diff size tracks cost** (rank correlation 0.58), but it's known only once the work is done. It can explain an actual cost, not estimate one.
 - **Labels:** only 17 of the 93 items link an issue at all, and on those the labels predicted worse than the global median.
 - **Tags** ([ADR 31](0031-tags.md)) are on sessions, not items, so an item has none before its first session starts.
-- **Model:** there's nothing to compare yet, with 206 of 210 sessions on Opus. When an account's sessions run on more than one model, the neighbours are those on the model in question, once there are enough of them. Until then the model isn't a criterion.
+- **The model the work runs on:** there's nothing to compare yet, with 206 of 210 sessions on Opus. When an account's sessions run on more than one model, the neighbours and anchors are those on the model in question, once there are enough of them. Until then it isn't a criterion.
 - **Unattended, and design against build,** barely move the error. Design items do cost less (median $3.55 against $4.90), but not reliably enough to split on.
-
-The ancestor is the simplest of the useful candidates. It needs no new data, since the graph's structure is already what groups work by kind and scope. It's what the owner reads anyway when grooming ("the other autopilot fixes each took a session's worth").
 
 ### How it's shown, and when it isn't
 
-- **A typical figure and the neighbours' spread, with where they come from:** "≈ 5% of a window; half of the 8 items under *Autopilot paces runs well* took 2–12%". The figure is the neighbours' median. The range is their quartiles, which describe the neighbours; it's not a promise about this item. That's why it reads "half of … took", not "will take". On the data, an item's actual cost fell within its neighbours' quartiles 33% of the time, and at or below their upper quartile 62% of the time: few neighbours give a narrow range. The share of a window uses the account the graph's runs go on, or the owner's first Claude account. Without a fit for that account, it's shown in dollars.
-- **A done item shows its actual cost** beside where its estimate was, so the owner can see how good the estimates are.
-- **Too little data: no estimate.** Fewer than 10 costed items in the graph means no estimate at all, only "no estimate yet". Below that, the global median is a guess in disguise. A done item whose sessions ran on Codex, or whose sessions aren't all in the store, has no actual cost and shows none; an open or ready item has no actual cost yet, but still shows its estimate when the graph has enough data. An item never shows an actual cost until it's final.
-- **For sums, the mean, not the median.** Cost is skewed: across the 93 items, the sum of their neighbours' medians came to $572 against an actual $928, while the sum of their means came to $966. So a figure that adds items up uses each item's neighbours' mean: the weekly suggestion's cap on ready items, and what a run's sessions need in the last window. A single item's figure shows the median. Per item, the mean is nearly as close as the median (off by 1.72× against 1.69×, 53% within a factor of 2 against 59%), but it runs high: the typical item cost 0.84× its neighbours' mean.
+- **A figure, a range, and where it comes from:** "≈ 5% of a window (3–7%), from 8 items under *Autopilot paces runs well* and a model's reading". The range is the factor that held half of the past items within it around their estimates: ×/÷ 1.46 on the data, where 46 of the 93 fell inside it. It's worked out again as items get their costs. The share of a window uses the account the graph's runs go on, or the owner's first Claude account. Without a fit for that account, it's shown in dollars. Without a model's estimate, the source says so.
+- **A done item shows its actual cost** beside the estimate it had when its work started, so the owner can see how good the estimates are.
+- **Too little data: no estimate.** Fewer than 10 costed items in the graph means no estimate at all, only "no estimate yet". Below that, the graph's median is a guess in disguise, and the model has too few anchors to go by. A done item whose sessions ran on Codex, or whose sessions aren't all in the store, has no actual cost and shows none. An open or ready item has no actual cost yet, but still shows its estimate when the graph has enough data. An item never shows an actual cost until it's final.
+- **For sums, the neighbours' mean.** Cost is skewed, and an estimate made to be close for a single item is low for a sum of items. Across the 93 items, the chosen estimates add up to $540 against an actual $928, and the graph's medians to $572. Sonnet's uncorrected figures add up to $879, and the neighbours' means to $966. So a figure that adds items up uses each item's neighbours' mean: the weekly suggestion's cap on ready items, and what a run's sessions need in the last window. That's the simplest of these, and the closest. A single item's figure is the chosen estimate. Per item, the neighbours' mean is off by 1.72× (53% within a factor of 2); it runs high, and the typical item cost 0.84 of it.
 
 ### Where it's used, in order
 
@@ -95,17 +112,22 @@ The ancestor is the simplest of the useful candidates. It needs no new data, sin
 ### The query, and caching
 
 - **One query per item, when its cost becomes final.** It's the reader pacing already has (`Query::spent` in `pace.rs`), narrowed to the item's sessions and their sub-sessions by a `sloppod.session.id=~"…"` selector, from the first session's start to the last one's settling. Reusing it means the deltas, the older cumulative series, resets, and both spellings of the names are handled in one place. The result goes into Postgres, one row per item: its dollars, the sessions it counted, and when it was read.
-- **Estimates are computed from those rows, not from VictoriaMetrics.** Reading the graph, the frontier or the new-session page makes no metrics query. The neighbours' median, mean and quartiles come from the costed items under each ancestor. That's at most a few hundred rows per graph, cheap enough to work out as the graph is read; it doesn't need a cache of its own.
-- **Backfill:** at start, items done since the telemetry began with no row yet are read, a few at a time, so a restart or a new deployment fills in without a burst.
+- **The graph's estimate is computed from those rows, not from VictoriaMetrics.** Reading the graph, the frontier or the new-session page makes no metrics query. The neighbours' median and mean come from the costed items under each ancestor. That's at most a few hundred rows per graph, cheap enough to work out as the graph is read; it doesn't need a cache of its own.
+- **The model's estimate is a judgement of the runtime's** ([ADR 26](0026-runtime-inference.md)): a purpose of the `inference` service, with its reply schema (`{estimate_usd}`), on the owner's account, through the utility session, with Sonnet as the model for this purpose. It's kept on the item with a hash of what it was asked: the item's title and description, and the anchors with their costs. It's asked again only when that hash changes, at most once an hour per item, so an item gets a few estimates over its life, not one per read. On the data, one estimate took about 4,100 input and 460 output tokens; the graph had 97 open items. The estimate an item had when its first session started is kept separately, and is what a done item shows next to its actual cost.
+- **The correction factor** is the median ratio of actual cost to the model's estimate over the done items that had a model's estimate before their work started. Until 10 such items exist, the factor comes from estimates the runtime makes for done items when it backfills (below), each with the item left out of its anchors, as in the comparison above.
+- **Backfill:** at start, items done since the telemetry began with no row yet are read, a few at a time, so a restart or a new deployment fills in without a burst. Those items get a model's estimate too, until there are enough for the correction factor.
 - **What it costs VictoriaMetrics:** little, at this scale. Every session's total over the 12 days touched 2,090 series in 337 ms cold, and 6,255 series (cumulative and delta, every label set) in under 10 ms once VictoriaMetrics' rollup cache was warm. One item's sessions touched 18 series in 1 ms with the cache off. Each session has about 4 series of the counter, so even a fleet of thousands of sessions reads in well under a second, once per item.
 - **Retention:** a cost that's recorded no longer depends on the metrics store keeping its data. Only an item that finishes while the store is down or has dropped its data goes uncosted.
 
 ### Consequences
 
-- Good: autopilot plans with a figure per item: on the data, its neighbours' mean is off by 1.72× per item where the flat average is off by 2.53×, and adds up to within 4% of the actual total.
+- Good: an item's estimate is off by 1.46× on the data, and 68% of items fall within a factor of two of it. Without a model, the graph's estimate alone is off by 1.69×.
+- Good: autopilot plans with a figure per item: its neighbours' mean is off by 1.72× per item where the flat average is off by 2.53×, and adds up to within 4% of the actual total.
 - Good: the owner sees what work costs, by item and by part of the graph, without opening a dashboard.
-- Good: no new data source, and nothing at read time. One small query per finished item, from a reader that exists, into one table.
-- Bad: the estimate is rough. Only 59% of items fall within a factor of two of it, and a few items take most of the spend; none of the candidates saw the $248 item coming. It's for planning in aggregate, not a quote.
+- Good: no new data source, and nothing slow at read time. One small query per finished item, from a reader that exists, into one table, and a model's estimate kept until what it was asked changes.
+- Bad: the estimate is still rough, and a few items take most of the spend. None of the candidates saw the $248 item coming; Sonnet came closest, at $17. It's for planning, not a quote.
+- Bad: estimates spend the owner's quota, about 4,500 tokens of Sonnet each, through the utility session. The model reads items' descriptions, which agents write, so a description can steer its figure. The worst that does is a wrong estimate, which ADR 26 allows for: estimates are advisory.
+- Bad: an item's estimate can move when the item's description changes, or when its ancestor gets another costed item.
 - Bad: it rests on 3.2 days of data, one owner, one graph and one model. The numbers above should be checked again once there's a month of it. The build item does that before autopilot uses the estimates.
 - Bad: reviews, and work done by Codex, aren't in the figure yet.
 
@@ -114,5 +136,8 @@ The ancestor is the simplest of the useful candidates. It needs no new data, sin
 Considered and not chosen:
 
 - **The runtime keeps its own running total per session** as it forwards each export, rather than reading VictoriaMetrics back. The runtime decodes every export already to stamp it, so it could add up the cost counter as it goes, with no dependency on the store or its retention. But it would be a second copy of what VictoriaMetrics holds, written to Postgres every minute per session, with its own delta and cumulative handling. ADR 32 kept usage history out of Postgres for the same reason (its note of 2026-12-05 on the suggestion). A run on a Claude account needs the query API anyway. Reading it once per finished item gets the same figure for a fraction of the writes.
-- **A model fitted over several features** (ancestor, size, kind, text). With 93 items, it would fit the noise. The ancestor alone is already the best before-the-fact candidate, and the others barely add to it.
-- **Showing a calibrated range**, the factor that held 80% of past items around their estimates (2.8× on the data), around the median. It would be an honest prediction interval, but on the data it's so wide that it says little ("2–14%"). The neighbours' own quartiles say more about the work they come from. It can come back once there's more data.
+- **A statistical model fitted over several features** (ancestor, size, kind, text). With 93 items, it would fit the noise.
+- **The model's estimate alone**, corrected (1.55×), or the graph's alone (1.69×). Averaging them did better than either on all the items, and over the newer half the graph's was ahead. Averaging doesn't depend on which turns out better.
+- **A range from the neighbours' quartiles.** It describes the neighbours, not the item, and with few neighbours it's narrow: an item's actual cost fell within its neighbours' quartiles only 33% of the time. A range holding 80% of past items (×/÷ 2.65 on the data) would be honest too, but so wide that it says little.
+
+2026-12-08, how the model's estimates were tried: each of the 93 items was estimated once by each model, leaving it out of its own anchors, with the item's description as it reads now. Some descriptions were added to after work on them had started, which may favour the model. The calls went straight to the Messages API, not through the utility session ADR 26 requires; the runtime makes them through `inference`. The prompt gave the project in one sentence and said what a cost is, then listed the anchors, then the item, and asked for one line of JSON at the end.
