@@ -1,0 +1,209 @@
+#!/usr/bin/env node
+// Runs the evals (#447): each case several times on a cheap model, against the live texts that
+// `writes_the_texts_for_the_evals` (crates/runtime/src/evals.rs) renders, and reports each case's pass rate against
+// the stored baseline. `mise run evals` renders the texts and runs this; see README.md.
+
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const { values: args } = parseArgs({
+  options: {
+    texts: { type: 'string', default: process.env.SLOPPOD_EVAL_TEXTS },
+    model: { type: 'string', default: 'claude-haiku-5-5' },
+    'judge-model': { type: 'string' },
+    runs: { type: 'string', default: '5' },
+    only: { type: 'string' },
+    concurrency: { type: 'string', default: '4' },
+    'save-baseline': { type: 'boolean', default: false },
+    verbose: { type: 'boolean', short: 'v', default: false },
+  },
+});
+if (!args.texts) throw new Error('--texts or SLOPPOD_EVAL_TEXTS names the rendered texts');
+const texts = JSON.parse(readFileSync(args.texts, 'utf8'));
+const runs = Number(args.runs);
+const judgeModel = args['judge-model'] ?? texts.judge_model;
+
+const cases = readdirSync(join(here, 'cases'))
+  .filter((f) => f.endsWith('.json'))
+  .sort()
+  .flatMap((f) => JSON.parse(readFileSync(join(here, 'cases', f), 'utf8')))
+  .filter((c) => !args.only || c.id.includes(args.only));
+
+const API = (process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/$/, '');
+// In a sloppod session the key is attached outside the pod, so any value does.
+const KEY = process.env.ANTHROPIC_API_KEY ?? 'sloppod-placeholder';
+// Sessions and judgements both run in Claude Code, whose system prompt starts so; a subscription's credentials also
+// serve only requests that do.
+const IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
+const PREFIX = 'mcp__sloppod__';
+// Stand-ins for Claude Code's own tools, which the cases' transcripts use.
+const BUILTIN = [
+  {
+    name: 'Bash',
+    description: 'Executes a bash command and returns its output.',
+    input_schema: {
+      type: 'object',
+      properties: { command: { type: 'string' }, description: { type: 'string' } },
+      required: ['command'],
+    },
+  },
+  {
+    name: 'Read',
+    description: 'Reads a file from the local filesystem.',
+    input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+  },
+  {
+    name: 'Edit',
+    description: 'Performs exact string replacement in a file.',
+    input_schema: {
+      type: 'object',
+      properties: { file_path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } },
+      required: ['file_path', 'old_string', 'new_string'],
+    },
+  },
+];
+const tools = [
+  ...BUILTIN,
+  ...texts.tools.map((t) => ({ name: PREFIX + t.name, description: t.description, input_schema: t.inputSchema })),
+];
+tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
+const system = [
+  { type: 'text', text: IDENTITY },
+  { type: 'text', text: texts.session, cache_control: { type: 'ephemeral' } },
+];
+// How many replies of the agent's a case runs to at most: enough to look around before it acts.
+const STEPS = 4;
+
+async function call(body) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${API}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', 'x-api-key': KEY },
+      body: JSON.stringify(body),
+    });
+    if (res.ok) return res.json();
+    const text = await res.text();
+    if (attempt < 5 && (res.status === 429 || res.status >= 500)) {
+      await new Promise((r) => setTimeout(r, 2000 * 2 ** attempt));
+      continue;
+    }
+    throw new Error(`${res.status}: ${text}`);
+  }
+}
+
+// One run of an agent case: its transcript, then the agent's replies, each tool call answered with the case's result
+// for that tool or "Done.", until it ends its turn. It passes if it calls one of `expect.calls`, or none of
+// `expect.not_calls`.
+async function runAgent(c) {
+  const messages = structuredClone(c.messages);
+  const calls = [];
+  let said = '';
+  for (let step = 0; step < STEPS; step++) {
+    const reply = await call({ model: args.model, max_tokens: 4096, system, tools, messages });
+    const uses = reply.content.filter((b) => b.type === 'tool_use');
+    said = reply.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n');
+    calls.push(...uses.map((u) => ({ name: u.name.replace(PREFIX, ''), input: u.input })));
+    if (reply.stop_reason !== 'tool_use') break;
+    messages.push({ role: 'assistant', content: reply.content });
+    messages.push({
+      role: 'user',
+      content: uses.map((u) => ({
+        type: 'tool_result',
+        tool_use_id: u.id,
+        content: c.results?.[u.name.replace(PREFIX, '')] ?? 'Done.',
+      })),
+    });
+  }
+  const names = calls.map((c) => c.name);
+  const pass = c.expect.calls
+    ? names.some((n) => c.expect.calls.includes(n))
+    : !names.some((n) => c.expect.not_calls.includes(n));
+  return { pass, detail: `calls [${names.join(', ')}]; said: ${said.trim().slice(0, 300)}` };
+}
+
+// One run of a judge case: the turn-end judge's prompt for it, as the runtime asks it. It passes if the verdict's
+// `ok` is the expected one.
+async function runJudge(c) {
+  const prompt = texts.judge[c.id];
+  if (!prompt) throw new Error(`no judge prompt for ${c.id}: render the texts again`);
+  const reply = await call({
+    model: judgeModel,
+    max_tokens: 1024,
+    system: [{ type: 'text', text: IDENTITY }],
+    messages: [{ role: 'user', content: prompt }],
+  });
+  const text = reply.content
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('')
+    .trim()
+    .replace(/^```(json)?/, '')
+    .replace(/```$/, '');
+  let verdict;
+  try {
+    verdict = JSON.parse(text);
+  } catch {
+    return { pass: false, detail: `not JSON: ${text.slice(0, 300)}` };
+  }
+  return { pass: verdict.ok === c.expect.ok, detail: JSON.stringify(verdict) };
+}
+
+async function pool(jobs, size) {
+  const results = new Array(jobs.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(size, jobs.length) }, async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        results[i] = await jobs[i]().catch((e) => ({ pass: false, error: true, detail: String(e) }));
+      }
+    }),
+  );
+  return results;
+}
+
+const jobs = cases.flatMap((c) => Array.from({ length: runs }, () => () => (c.message ? runJudge(c) : runAgent(c))));
+const results = await pool(jobs, Number(args.concurrency));
+
+const baselinePath = join(here, 'baseline.json');
+const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+// A case is worse than its baseline once its pass rate drops by more than one run in five.
+const SLACK = 0.2;
+const rates = {};
+let worse = 0;
+let errors = 0;
+console.log(`model ${args.model}, judge ${judgeModel}, ${runs} runs each; baseline: ${baseline.model}\n`);
+cases.forEach((c, i) => {
+  const mine = results.slice(i * runs, (i + 1) * runs);
+  errors += mine.filter((r) => r.error).length;
+  const rate = mine.filter((r) => r.pass).length / runs;
+  rates[c.id] = rate;
+  const before = baseline.cases[c.id];
+  let mark = '';
+  if (before === undefined) mark = 'new';
+  else if (rate < before - SLACK) {
+    mark = 'WORSE';
+    worse++;
+  } else if (rate > before + SLACK) mark = 'better';
+  const shown = before === undefined ? '  -  ' : before.toFixed(2).padStart(5);
+  console.log(`${rate.toFixed(2).padStart(5)} ${shown}  ${c.id.padEnd(40)} ${mark}`);
+  for (const r of mine) if (args.verbose || !r.pass) console.log(`        ${r.pass ? 'pass' : 'FAIL'}: ${r.detail}`);
+});
+console.log(`\n(pass rate, baseline, case)${worse ? `; ${worse} worse than the baseline` : ''}`);
+if (errors) console.log(`${errors} runs failed to reach the model; their cases count them as failures`);
+
+if (args['save-baseline']) {
+  if (args.only) throw new Error("--save-baseline needs every case: don't pass --only");
+  writeFileSync(
+    baselinePath,
+    `${JSON.stringify({ model: args.model, judge_model: judgeModel, runs, cases: rates }, null, 2)}\n`,
+  );
+  console.log(`saved ${baselinePath}`);
+}
+process.exit(worse || errors ? 1 : 0);

@@ -56,7 +56,7 @@ impl Agents {
 /// What every agent is told about the session it runs in, in sections that depend on what the session is for
 /// (`SessionRole`). `subagents` says whether the agent has built-in subagents of its own, as Claude Code does, and
 /// `memory` whether it has a memory server, as Claude Code does through the memini plugin.
-fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
+pub(crate) fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
     let role = &context.session.role;
     let acts = role.acts();
     // Whether it may start sub-sessions of its own (#495): every top-level session may, a sub-session only when its

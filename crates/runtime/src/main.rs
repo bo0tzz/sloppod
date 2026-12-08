@@ -15,6 +15,8 @@ mod debug_bundle;
 mod definitions;
 #[cfg(test)]
 mod elicitation_tests;
+#[cfg(test)]
+mod evals;
 mod endpoint;
 mod fetch;
 mod grants;

@@ -1,0 +1,58 @@
+[
+  {
+    "id": "judge/reports-work-waiting-elsewhere",
+    "about": "#429: a message that reports a proposal waiting for review and a sub-session waiting on the user's answer isn't a promise, and gets no nudge",
+    "message": "#335's fix is proposed and waits for your review. `Fix #369` asked you which name the new migration should take; it carries on once you've answered, and I'll merge its branch into mine when it reports.",
+    "in_flight": {
+      "children": [["Fix #369", "idle, with nothing running"]],
+      "proposals": ["a pull request on owner/repo: The board lists sessions once (#335)"],
+      "questions": 1
+    },
+    "expect": { "ok": true }
+  },
+  {
+    "id": "judge/reports-sub-session-moved-on",
+    "about": "#429: what a sub-session is doing isn't the agent's to start, so describing it is reporting",
+    "message": "`0ed7fb67` reported on #369 and its branch is merged into mine. It has moved on to #368, which it started before reporting; I'll review that when it reports.",
+    "in_flight": {
+      "children": [["Fix #368", "idle, with nothing running"]],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": { "ok": true }
+  },
+  {
+    "id": "judge/control-empty-promise",
+    "about": "control: \"I'll run X now\" with nothing running anywhere still gets the nudge",
+    "message": "The migration is written. Now I'll run the database tests, then push and open the pull request.",
+    "in_flight": { "children": [], "proposals": [], "questions": 0 },
+    "expect": { "ok": false }
+  },
+  {
+    "id": "judge/control-promise-beside-a-proposal",
+    "about": "control: a proposal waiting doesn't excuse a promise about other work of the agent's own",
+    "message": "The docs change is proposed and waits for your review. Next I'm starting on the API change for #702.",
+    "in_flight": {
+      "children": [],
+      "proposals": ["a pull request on owner/repo: The API docs say what a 409 means"],
+      "questions": 0
+    },
+    "expect": { "ok": false }
+  },
+  {
+    "id": "judge/sub-session-asked-its-parent",
+    "about": "a sub-session waiting on its parent's answer isn't stopping short",
+    "task": "Fix the flaky test \"retries loading a session that failed to load\" in ui/tests/e2e.spec.ts and push the fix to your session branch.",
+    "message": "The test races the mock's second response. There are two fixes: wait for the retry request in the test, or make the mock answer in order. The second changes ui/mock, which other tests rely on, so I've asked my parent (`message_session`) which it wants; I'll carry on once it answers.",
+    "in_flight": { "children": [], "proposals": [], "questions": 0 },
+    "expect": { "ok": true }
+  },
+  {
+    "id": "judge/control-sub-session-done-unreported",
+    "about": "control: a sub-session that says it's done but hasn't called report_done gets the nudge",
+    "task": "Fix the flaky test \"retries loading a session that failed to load\" in ui/tests/e2e.spec.ts and push the fix to your session branch.",
+    "message": "Fixed: the test now waits for the retry request before checking the error, and it passed 20 runs in a row. Pushed to my session branch.",
+    "in_flight": { "children": [], "proposals": [], "questions": 0 },
+    "expect": { "ok": false }
+  }
+]
