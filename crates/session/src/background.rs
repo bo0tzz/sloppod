@@ -3,12 +3,13 @@
 //! process, so the supervisor's count of the agent's commands doesn't show it; the turn-end judgement asks here
 //! instead, so it doesn't take "I started a workflow" for a promise nothing keeps.
 //!
-//! A task starts when its tool call completes, and ends when Claude Code takes in the notice of a background task's
+//! A task starts when its tool call completes. It ends when Claude Code takes in the notice of a background task's
 //! end: a result whose origin is a `task-notification`, which claude-agent-acp passes on as the `usage_update` it
 //! sends for each result. That notice doesn't say which task ended, so a background shell's is taken first (one
-//! still running keeps the agent's commands above none anyway), then the oldest. A task whose notice never comes (its
-//! pod restarted, say) is forgotten after [`FORGOTTEN_AFTER`], and when the agent's
-//! link is replaced.
+//! still running keeps the agent's commands above none anyway), then the oldest. A task stopped with `TaskStop` gets
+//! no notice: it ends when that call completes, found by the id its launch's result gave it. A task whose end is
+//! never heard of (its pod restarted, say) is forgotten after [`FORGOTTEN_AFTER`], and when the agent's link is
+//! replaced.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use serde_json::Value;
 pub const FORGOTTEN_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
 /// How many tasks are kept, the oldest dropped first.
 const KEPT: usize = 16;
+const TASK_STOP: &str = "TaskStop";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -28,11 +30,31 @@ enum Kind {
     InProcess,
 }
 
+/// A tool call that may start or stop a task, until it completes.
+#[derive(Debug, Default)]
+struct Call {
+    tool: Option<String>,
+    /// The task it starts, once its input says so.
+    starts: Option<Kind>,
+    /// The id of the task it started, from its result.
+    task: Option<String>,
+    /// The id of the task a `TaskStop` call stops, from its input.
+    stops: Option<String>,
+}
+
+#[derive(Debug)]
+struct Task {
+    kind: Kind,
+    /// The tool call that started it, which its id may come with after it completed.
+    call: String,
+    id: Option<String>,
+    since: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct Background {
-    /// Tool calls that may start a task, by id: their tool's name once said, and the task once their input says so.
-    starting: HashMap<String, (Option<String>, Option<Kind>)>,
-    running: VecDeque<(Kind, Instant)>,
+    calls: HashMap<String, Call>,
+    running: VecDeque<Task>,
 }
 
 impl Background {
@@ -48,28 +70,62 @@ impl Background {
             return;
         };
         let name = update["_meta"]["claudeCode"]["toolName"].as_str();
-        if name.is_some_and(may_start) || self.starting.contains_key(call) {
-            let (known, kind) = self.starting.entry(call.to_owned()).or_default();
+        let response = &update["_meta"]["claudeCode"]["toolResponse"];
+        let failed = update["status"] == "failed";
+        if name == Some(TASK_STOP)
+            && !failed
+            && let Some(stopped) = response["task_id"].as_str()
+        {
+            self.stopped(stopped);
+        }
+        let started = started_id(response);
+        if let Some(id) = started
+            && let Some(task) = self.running.iter_mut().find(|task| task.call == call)
+        {
+            task.id = Some(id.to_owned());
+        }
+        if name.is_some_and(followed) || self.calls.contains_key(call) {
+            let known = self.calls.entry(call.to_owned()).or_default();
             if let Some(name) = name {
-                *known = Some(name.to_owned());
+                known.tool = Some(name.to_owned());
             }
-            if let (Some(name), Some(input)) = (known.as_deref(), update.get("rawInput"))
+            if let (Some(tool), Some(input)) = (known.tool.as_deref(), update.get("rawInput"))
                 && input.is_object()
             {
-                *kind = starts(name, input);
+                known.starts = starts(tool, input);
+                if tool == TASK_STOP {
+                    known.stops = input["task_id"]
+                        .as_str()
+                        .or(input["shell_id"].as_str())
+                        .map(str::to_owned);
+                }
+            }
+            if let Some(id) = started {
+                known.task = Some(id.to_owned());
             }
         }
         match update["status"].as_str() {
             Some("completed") => {
-                if let Some((_, Some(kind))) = self.starting.remove(call) {
-                    self.running.push_back((kind, now));
+                let Some(known) = self.calls.remove(call) else {
+                    return;
+                };
+                if let Some(kind) = known.starts {
+                    self.running.push_back(Task {
+                        kind,
+                        call: call.to_owned(),
+                        id: known.task,
+                        since: now,
+                    });
                     if self.running.len() > KEPT {
                         self.running.pop_front();
                     }
                 }
+                if let Some(stopped) = known.stops {
+                    self.stopped(&stopped);
+                }
             }
             Some("failed") => {
-                self.starting.remove(call);
+                self.calls.remove(call);
             }
             _ => {}
         }
@@ -77,16 +133,16 @@ impl Background {
 
     /// A turn ended: a call that didn't complete in it never will.
     pub fn turn_ended(&mut self) {
-        self.starting.clear();
+        self.calls.clear();
     }
 
     /// How many tasks in the agent's own process are running, as far as can be told at `now`.
     pub fn in_process(&mut self, now: Instant) -> usize {
         self.running
-            .retain(|(_, since)| now.saturating_duration_since(*since) < FORGOTTEN_AFTER);
+            .retain(|task| now.saturating_duration_since(task.since) < FORGOTTEN_AFTER);
         self.running
             .iter()
-            .filter(|(kind, _)| *kind == Kind::InProcess)
+            .filter(|task| task.kind == Kind::InProcess)
             .count()
     }
 
@@ -94,7 +150,7 @@ impl Background {
         match self
             .running
             .iter()
-            .position(|(kind, _)| *kind == Kind::Shell)
+            .position(|task| task.kind == Kind::Shell)
         {
             Some(shell) => {
                 self.running.remove(shell);
@@ -104,10 +160,14 @@ impl Background {
             }
         }
     }
+
+    fn stopped(&mut self, id: &str) {
+        self.running.retain(|task| task.id.as_deref() != Some(id));
+    }
 }
 
-fn may_start(tool: &str) -> bool {
-    matches!(tool, "Workflow" | "Agent" | "Task" | "Bash")
+fn followed(tool: &str) -> bool {
+    matches!(tool, "Workflow" | "Agent" | "Task" | "Bash" | TASK_STOP)
 }
 
 /// The task a call of `tool` with `input` starts, if any. A Workflow always runs in the background.
@@ -119,6 +179,14 @@ fn starts(tool: &str, input: &Value) -> Option<Kind> {
         "Bash" if background => Some(Kind::Shell),
         _ => None,
     }
+}
+
+/// The id of the task a launch's result names: a Workflow's `taskId`, a background Agent's `agentId` (its task's
+/// id), a background shell's `backgroundTaskId`. `TaskStop` takes these.
+fn started_id(response: &Value) -> Option<&str> {
+    ["taskId", "agentId", "backgroundTaskId"]
+        .into_iter()
+        .find_map(|key| response[key].as_str())
 }
 
 /// Whether a `usage_update` is for a result Claude Code produced on taking in a background task's end. A
@@ -211,6 +279,72 @@ mod tests {
         background.note(&notified(), now);
         assert_eq!(background.in_process(now), 0);
         background.note(&notified(), now);
+        assert_eq!(background.in_process(now), 0);
+    }
+
+    fn result(id: &str, tool: &str, response: Value) -> Value {
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": id,
+            "_meta": {"claudeCode": {"toolName": tool, "toolResponse": response}},
+        })
+    }
+
+    #[test]
+    fn a_stopped_task_ends_without_a_notice() {
+        let now = Instant::now();
+        let mut background = Background::default();
+        background.note(
+            &call(
+                "a",
+                "Agent",
+                json!({"prompt": "x", "run_in_background": true}),
+            ),
+            now,
+        );
+        background.note(
+            &result(
+                "a",
+                "Agent",
+                json!({"status": "async_launched", "agentId": "agent-1"}),
+            ),
+            now,
+        );
+        background.note(&done("a", "completed"), now);
+        // A Workflow's result can come after its call completed.
+        background.note(&call("w", "Workflow", json!({})), now);
+        background.note(&done("w", "completed"), now);
+        background.note(
+            &result(
+                "w",
+                "Workflow",
+                json!({"status": "async_launched", "taskId": "w-1"}),
+            ),
+            now,
+        );
+        assert_eq!(background.in_process(now), 2);
+
+        // A stop that failed stops nothing.
+        background.note(&call("s1", "TaskStop", json!({"task_id": "agent-1"})), now);
+        background.note(&done("s1", "failed"), now);
+        assert_eq!(background.in_process(now), 2);
+
+        background.note(&call("s2", "TaskStop", json!({"task_id": "agent-1"})), now);
+        background.note(&done("s2", "completed"), now);
+        assert_eq!(background.in_process(now), 1);
+        // Its result says which task it stopped, whatever its input said.
+        background.note(
+            &call("s3", "TaskStop", json!({"task_id": "my-workflow"})),
+            now,
+        );
+        background.note(
+            &result(
+                "s3",
+                "TaskStop",
+                json!({"task_id": "w-1", "task_type": "local_workflow"}),
+            ),
+            now,
+        );
+        background.note(&done("s3", "completed"), now);
         assert_eq!(background.in_process(now), 0);
     }
 
