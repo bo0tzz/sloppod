@@ -15,7 +15,8 @@ use crate::policies::SESSION_KEY;
 use crate::session::{ParkError, WakeFor};
 use uuid::Uuid;
 
-use crate::{AppState, db};
+use crate::{AppState, db, replicas};
+use sloppod_db::claims::kinds;
 
 /// Whether a session without a memini key gets one. A sub-session's memory is what its parent gave it (ADR 27), so
 /// it gets a key only for a memory grant it has.
@@ -561,27 +562,31 @@ async fn storage_size(
 /// How long a deleted session can be restored before it's purged for good.
 pub const RESTORABLE_FOR: chrono::Duration = chrono::Duration::days(7);
 
-/// Purges sessions deleted longer ago than [`RESTORABLE_FOR`]: their pod, volume, egress policy and keys go.
+/// Purges sessions deleted longer ago than [`RESTORABLE_FOR`]: their pod, volume, egress policy and keys go. Each is
+/// claimed first, so another replica purging at the same time purges others (ADR 38).
 pub async fn purge_deleted(state: &AppState) {
-    let sessions = match db::claim_purges(&state.db, RESTORABLE_FOR).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::error!(error = %e, "listing deleted sessions to purge");
-            return;
-        }
-    };
-    for session in sessions {
-        // Left claimed when cleanup fails, so the next sweep tries again.
-        let purged = match remove_session(state, &session).await {
-            Ok(()) => db::finish_purge(&state.db, session.id)
-                .await
-                .map_err(Into::into),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = purged {
-            tracing::warn!(session = %session.id, error = %e, "purging a deleted session");
-        }
-    }
+    let list = || async { Ok(db::claim_purges(&state.db, RESTORABLE_FOR).await?) };
+    let key = |session: &db::SessionRow| session.id.to_string();
+    replicas::each_claimed(
+        &state.db,
+        state.replica,
+        kinds::PURGE,
+        list,
+        key,
+        |session| async move {
+            // Left begun when cleanup fails, so the next sweep tries again.
+            let purged = match remove_session(state, &session).await {
+                Ok(()) => db::finish_purge(&state.db, session.id)
+                    .await
+                    .map_err(Into::into),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = purged {
+                tracing::warn!(session = %session.id, error = %e, "purging a deleted session");
+            }
+        },
+    )
+    .await;
 }
 
 /// Parks a session (ADR 5): its pod ends, and its volume, transcript, branch, grants and keys stay. `why` is recorded
@@ -836,17 +841,14 @@ where
 /// never starts. Each step is retried until it lands, so a removal or a placement that fails doesn't leave a session
 /// with no objects and nothing looking for it.
 pub async fn sweep_copied_workspaces(state: &AppState) {
-    let copied = match db::copied_workspaces(&state.db).await {
-        Ok(copied) => copied,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing sessions whose workspace is a copy");
-            return;
-        }
-    };
+    // Each claimed first (ADR 38): a replica that read a session's stage before another moved it on would remove what
+    // the other had just placed.
+    let list = || async { Ok(db::copied_workspaces(&state.db).await?) };
+    let key = |(id, _): &(Uuid, Uuid)| id.to_string();
     let now = chrono::Utc::now();
-    for (id, _) in copied {
+    replicas::each_claimed(&state.db, state.replica, kinds::COPIED_WORKSPACE, list, key, |(id, _)| async move {
         let Ok(Some(session)) = db::get_session(&state.db, id).await else {
-            continue;
+            return;
         };
         if drop_copy(&*state.placement, &state.db, &session, now)
             .await
@@ -854,25 +856,21 @@ pub async fn sweep_copied_workspaces(state: &AppState) {
         {
             tracing::info!(session = %id, "gave up on a copied workspace that never provisioned");
         }
-    }
-    // Read after the pass above, so a copy dropped just now is placed in this same sweep.
-    let waiting = match db::copies_awaiting_fresh(&state.db).await {
-        Ok(waiting) => waiting,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing sessions waiting to be placed fresh");
-            return;
-        }
-    };
-    for (id, _) in waiting {
+    })
+    .await;
+    // Listed after the pass above, so a copy dropped just now is placed in this same sweep.
+    let list = || async { Ok(db::copies_awaiting_fresh(&state.db).await?) };
+    let key = |(id, _): &(Uuid, String)| id.to_string();
+    replicas::each_claimed(&state.db, state.replica, kinds::COPIED_WORKSPACE, list, key, |(id, _)| async move {
         let Ok(Some(session)) = db::get_session(&state.db, id).await else {
-            continue;
+            return;
         };
         if !advance_dropped_copy(&*state.placement, &state.db, &session, || {
             place(state, &session, "started")
         })
         .await
         {
-            continue;
+            return;
         }
         tracing::info!(session = %id, "placed a session fresh: its copied workspace never provisioned");
         state
@@ -885,7 +883,8 @@ pub async fn sweep_copied_workspaces(state: &AppState) {
                     .to_owned(),
             )
             .await;
-    }
+    })
+    .await;
 }
 
 /// Gives idle sessions whose pods run an older session image a new pod (#28). The pod is deleted and the Sandbox's
@@ -1265,23 +1264,38 @@ async fn park_all_idle(state: &AppState, sessions: Vec<db::SessionRow>, why: &'s
 /// report ([`check_for_archive`]).
 pub async fn archive_parked(state: &AppState) {
     let quiet_since = archive_quiet_since(state);
-    let sessions = match db::due_for_archive(&state.db, quiet_since).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing parked sessions to archive");
-            return;
-        }
-    };
-    for session in sessions {
-        match archive(state, session.id, quiet_since).await {
-            Ok(true) => tracing::info!(session = %session.id, "archived a parked session"),
-            // Its pod is still going, it isn't due any more, or it woke meanwhile; the next sweep looks again.
-            Ok(false) => {}
-            Err(e) => tracing::warn!(session = %session.id, error = %e, "archiving a session"),
-        }
-    }
+    // Each claimed first, so another replica archiving at the same time archives others (ADR 38).
+    let list = || async { Ok(db::due_for_archive(&state.db, quiet_since).await?) };
+    let key = |session: &db::SessionRow| session.id.to_string();
+    replicas::each_claimed(
+        &state.db,
+        state.replica,
+        kinds::ARCHIVE,
+        list,
+        key,
+        |session| async move {
+            match archive(state, session.id, quiet_since).await {
+                Ok(true) => tracing::info!(session = %session.id, "archived a parked session"),
+                // Its pod is still going, it isn't due any more, or it woke meanwhile; the next sweep looks again.
+                Ok(false) => {}
+                Err(e) => tracing::warn!(session = %session.id, error = %e, "archiving a session"),
+            }
+        },
+    )
+    .await;
     if let Some(quiet_since) = quiet_since {
-        check_for_archive(state, quiet_since).await;
+        // By one replica at a time, as one session at a time is checked.
+        let list = || async { Ok(vec![quiet_since]) };
+        let key = |_: &chrono::DateTime<chrono::Utc>| String::new();
+        replicas::each_claimed(
+            &state.db,
+            state.replica,
+            kinds::ARCHIVE_CHECK,
+            list,
+            key,
+            |quiet_since| check_for_archive(state, quiet_since),
+        )
+        .await;
     }
 }
 
@@ -2354,5 +2368,39 @@ mod tests {
             .removed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(super::await_removed(&placement, id, wait).await.is_ok());
+    }
+
+    /// Purging, archiving and dropping copied workspaces each act on a session once, however many replicas sweep at
+    /// the same time (ADR 38).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn two_replicas_sweeping_act_on_a_session_once(db: sqlx::PgPool) {
+        use crate::replicas::test_util::two_runners;
+        use sloppod_db::claims::kinds;
+        let key = |session: &crate::db::SessionRow| session.id.to_string();
+        let once = |acted: std::collections::HashMap<String, usize>, id: uuid::Uuid| {
+            assert_eq!(acted, [(id.to_string(), 1)].into(), "acted on once");
+        };
+
+        let deleted = parked_session(&db).await;
+        sqlx::query("update sessions set deleted_at = now() - interval '8 days' where id = $1")
+            .bind(deleted)
+            .execute(&db)
+            .await
+            .unwrap();
+        let list = || async { Ok(crate::db::claim_purges(&db, super::RESTORABLE_FOR).await?) };
+        once(two_runners(&db, kinds::PURGE, list, key).await, deleted);
+
+        let archived = parked_session(&db).await;
+        crate::db::request_archive(&db, archived).await.unwrap();
+        let list = || async { Ok(crate::db::due_for_archive(&db, None).await?) };
+        once(two_runners(&db, kinds::ARCHIVE, list, key).await, archived);
+
+        let copied = copied_session(&db, uuid::Uuid::now_v7(), uuid::Uuid::new_v4()).await;
+        let list = || async { Ok(crate::db::copied_workspaces(&db).await?) };
+        let key = |(id, _): &(uuid::Uuid, uuid::Uuid)| id.to_string();
+        once(
+            two_runners(&db, kinds::COPIED_WORKSPACE, list, key).await,
+            copied.id,
+        );
     }
 }

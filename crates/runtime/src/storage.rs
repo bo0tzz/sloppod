@@ -25,7 +25,8 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::events::Events;
 use crate::session::Hub;
-use crate::{AppState, db, lifecycle};
+use crate::{AppState, db, lifecycle, replicas};
+use sloppod_db::claims::kinds;
 
 /// The least one growth adds, so a small volume still gets room to work in (#479).
 pub const LEAST_GROWTH: u64 = 5 << 30;
@@ -313,19 +314,15 @@ fn size_in_words(bytes: u64) -> String {
 /// stopped one's pod, policy and keys. Each is recorded (`released_at`), so it's done once; placing the session again
 /// clears it.
 pub async fn release_unused(state: &AppState) {
-    let sessions = match db::unreleased(&state.db).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing sessions to release");
-            return;
-        }
-    };
-    for session in sessions {
+    // Each claimed first, so another replica releasing at the same time releases others (ADR 38).
+    let list = || async { Ok(db::unreleased(&state.db).await?) };
+    let key = |session: &db::SessionRow| session.id.to_string();
+    replicas::each_claimed(&state.db, state.replica, kinds::RELEASE, list, key, |session| async move {
         let id = session.id;
         let released = match session.phase() {
             Phase::Parked => release_parked(state, id).await,
             Phase::Stopped => release_stopped(state, &session).await,
-            _ => continue,
+            _ => return,
         };
         match released {
             Ok(true) => {
@@ -337,7 +334,8 @@ pub async fn release_unused(state: &AppState) {
                 tracing::warn!(session = %id, error = %e, "releasing a session's pod-side objects")
             }
         }
-    }
+    })
+    .await;
 }
 
 /// Whether the session's pod is gone, as the cluster says now.
@@ -391,29 +389,36 @@ async fn release_stopped(state: &AppState, session: &db::SessionRow) -> anyhow::
 /// volumes the user doesn't keep. Their transcripts, proposals and branches stay: those live in the database and on
 /// GitHub.
 pub async fn purge_stopped(state: &AppState) {
-    let sessions = match db::claim_stopped_purges(&state.db, lifecycle::RESTORABLE_FOR).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing stopped sessions to purge");
-            return;
-        }
-    };
-    for session in sessions {
-        // A failure leaves it claimed, so the next sweep tries again at once.
-        let purged = async {
-            lifecycle::remove_session(state, &session).await?;
-            // Its disk use goes with it, in the same update: nothing of it counts towards what sessions use.
-            db::finish_volume_removal(&state.db, session.id).await?;
-            anyhow::Ok(())
-        }
-        .await;
-        match purged {
-            Ok(()) => tracing::info!(session = %session.id, "removed a stopped session's volume"),
-            Err(e) => {
-                tracing::warn!(session = %session.id, error = %e, "purging a stopped session")
+    // Each claimed first, so another replica purging at the same time purges others (ADR 38).
+    let list =
+        || async { Ok(db::claim_stopped_purges(&state.db, lifecycle::RESTORABLE_FOR).await?) };
+    let key = |session: &db::SessionRow| session.id.to_string();
+    replicas::each_claimed(
+        &state.db,
+        state.replica,
+        kinds::PURGE,
+        list,
+        key,
+        |session| async move {
+            // A failure leaves it begun, so the next sweep tries again at once.
+            let purged = async {
+                lifecycle::remove_session(state, &session).await?;
+                // Its disk use goes with it, in the same update: nothing of it counts towards what sessions use.
+                db::finish_volume_removal(&state.db, session.id).await?;
+                anyhow::Ok(())
             }
-        }
-    }
+            .await;
+            match purged {
+                Ok(()) => {
+                    tracing::info!(session = %session.id, "removed a stopped session's volume")
+                }
+                Err(e) => {
+                    tracing::warn!(session = %session.id, error = %e, "purging a stopped session")
+                }
+            }
+        },
+    )
+    .await;
 }
 
 /// What the held objects' sessions are, as the database knows them: to remove, of sessions it knows and has purged;
@@ -1168,5 +1173,28 @@ mod tests {
             .await,
             (0, true)
         );
+    }
+
+    /// Releasing and purging a stopped session's volume each act on a session once, however many replicas sweep at
+    /// the same time (ADR 38).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn two_replicas_sweeping_act_on_a_session_once(db: PgPool) {
+        use crate::replicas::test_util::two_runners;
+        let key = |session: &db::SessionRow| session.id.to_string();
+        let stopped = sloppod_db::test_util::session(&db, "dev").await;
+        db::set_phase(&db, stopped, Phase::Stopped).await.unwrap();
+
+        let list = || async { Ok(db::unreleased(&db).await?) };
+        let acted = two_runners(&db, kinds::RELEASE, list, key).await;
+        assert_eq!(acted, [(stopped.to_string(), 1)].into());
+
+        sqlx::query("update sessions set stopped_at = now() - interval '8 days' where id = $1")
+            .bind(stopped)
+            .execute(&db)
+            .await
+            .unwrap();
+        let list = || async { Ok(db::claim_stopped_purges(&db, lifecycle::RESTORABLE_FOR).await?) };
+        let acted = two_runners(&db, kinds::PURGE, list, key).await;
+        assert_eq!(acted, [(stopped.to_string(), 1)].into());
     }
 }
