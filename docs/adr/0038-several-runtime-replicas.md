@@ -5,7 +5,7 @@
 
 ## Context and Problem Statement
 
-The runtime runs as one pod, and its Deployment is `Recreate` ([#139](https://github.com/bo0tzz/sloppod/issues/139)). Every deploy takes everything down for a short while: supervisor links drop, UIs reconnect, model answers streaming through the runtime are cut off after 60 s, and the authorizer ([ADR 11](0011-enforcement-at-the-pod-boundary.md)) refuses all authenticated egress until the new pod is up. sloppod deploys many times a day, so this happens many times a day. There is also no room to grow beyond one pod.
+The runtime runs as one pod, and its Deployment is `Recreate` ([#139](https://github.com/bo0tzz/sloppod/issues/139)). Every deploy takes everything down for a short while: supervisor links drop, UIs reconnect, model answers streaming through the runtime are cut off after 60 s, and the authorizer ([ADR 11](0011-enforcement-at-the-pod-boundary.md)) refuses all authenticated egress until the new pod is up. sloppod deploys about ten times a day (below), so this happens about ten times a day. There is also no room to grow beyond one pod.
 
 Several parts of the runtime assume it is alone:
 
@@ -38,9 +38,14 @@ Measured on 2026-12-08 at `349f8a3`:
   - one connection per preview stream.
 
   Each browser tab holds one `/acp` connection, for every session it shows. The database pool has 16 connections.
-- **Load is low.** 455 session pods ran in the two weeks to 2026-12-06 (from the session-pod CPU study, session `b80f8b47`). The runtime exports no gauge of how many links, `/acp` connections or hub entries it holds, so how many run at once isn't measured. A grant to read the cluster's metrics was asked for and not answered while this ADR was written. Adding those gauges is the first step below.
+- **Load is low.** From the cluster's metrics (cAdvisor and kube-state-metrics), over the 14 days to 2026-12-08:
+  - **Session pods running at once:** 2.5 on average, 5 at the 95th percentile, and 10 at most. The supervisor links and `/mcp` streams number the same.
+  - **The runtime container:** 130 MB of memory on average and 390 MB at most. Its CPU is 0.002 cores on average, and 0.06 cores at most in any 5 minutes.
+  - **Deploys:** 144 runtime pods in 14 days, about 10 a day. Each is a `Recreate`, so each interrupts every running session.
 
-So **one replica handles today's load easily**. The reasons for several replicas are deploys without downtime and room to grow. The design should therefore not make each session's traffic cross between replicas when it doesn't have to. It should also cost nothing extra with one replica, which stays a supported setup.
+  The runtime exports no gauge of its own for links, `/acp` connections or hub entries, so those figures come from pod counts. Adding the gauges is the first step below.
+
+So **one replica handles today's load with a wide margin**: CPU is negligible, and a good part of its memory is likely the hub entries of sessions it no longer needs (about 90 MB of entries, by the figure above). The reasons for several replicas are deploys without downtime, about ten a day, and room to grow. The design should therefore not make each session's traffic cross between replicas when it doesn't have to. It should also cost nothing extra with one replica, which stays a supported setup.
 
 ## Considered Options
 
@@ -263,7 +268,7 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
    - Drop a session's `Live` once it has no link, no subscriber and nothing queued or held for a few minutes.
    - Write `runtime_replicas` with its heartbeat.
 
-   This is worth shipping alone for the memory it frees and for the numbers this ADR couldn't get.
+   This is worth shipping alone for the memory it frees and for the numbers this ADR could only estimate from pod counts.
 2. **Make background work safe to run twice.**
    - Claims with claim numbers for proposals, waits, highlights and the other class 2 loops, checked where each records its outcome; stable ids for notices, deduplicated in the queue; and `tell_untold` reordered.
    - Autopilot's per-run claim, `count_slots` and the digest guard.
