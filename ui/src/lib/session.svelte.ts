@@ -185,6 +185,8 @@ export class SessionView {
   promptsInFlight = $state(0);
   /** Messages waiting for the running turn to end. */
   queue = $state<QueuedMessage[]>([]);
+  /** The user's steers the agent hasn't taken yet: sent, but not in the chat until it does (`_sloppod/queue`). */
+  steering = $state<QueuedMessage[]>([]);
 
   turnRunning = $derived(
     this.promptsInFlight > 0 || this.session?.phase === 'working' || this.session?.phase === 'waiting',
@@ -450,8 +452,15 @@ export class SessionView {
         break;
       }
       case '_sloppod/queue': {
-        const { sessionId, messages } = params as { sessionId: string; messages: QueuedMessage[] };
-        if (sessionId === this.id) this.queue = messages;
+        const { sessionId, messages, steering } = params as {
+          sessionId: string;
+          messages: QueuedMessage[];
+          steering?: QueuedMessage[];
+        };
+        if (sessionId === this.id) {
+          this.queue = messages;
+          this.steering = steering ?? [];
+        }
         break;
       }
       case '_sloppod/proposal': {
@@ -712,11 +721,12 @@ export class SessionView {
     );
   }
 
-  /** Whether the runtime has a message: recorded in the transcript, or waiting in the queue. */
+  /** Whether the runtime has a message: recorded in the transcript, waiting in the queue, or on its way to the agent. */
   received(id: string): boolean {
     return (
       this.transcript.items.some((item) => item.type === 'user' && item.messageId === id) ||
-      this.queue.some((message) => message.id === id)
+      this.queue.some((message) => message.id === id) ||
+      this.steering.some((message) => message.id === id)
     );
   }
 

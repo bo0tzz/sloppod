@@ -201,6 +201,9 @@ struct Held {
     restored: bool,
     /// Sent as a turn, rather than a steer, whose answer its observer waits for.
     turn: bool,
+    /// A steer of the user's: logged only once the agent takes it, so until then UIs are shown it in
+    /// `_sloppod/queue` as steered in and waiting for the agent, rather than not at all.
+    steer: bool,
     stored: Vec<Value>,
 }
 
@@ -1311,6 +1314,7 @@ impl Hub {
             let mut state = live.state.lock().await;
             self.settle_restored(id, &mut state, &open).await;
         }
+        self.broadcast_queue(id).await;
         let mut turn = None;
         for request in &running.open {
             if let Some(request_id) = request["id"].as_i64() {
@@ -1455,6 +1459,25 @@ impl Hub {
                         .await;
                 }
             }
+            // A steer the agent wanted as a turn of its own is in the log now, so UIs stop showing it as steered in.
+            let was_steer = {
+                let live = self.live(id);
+                let mut state = live.state.lock().await;
+                let steer = state
+                    .in_flight
+                    .iter_mut()
+                    .find(|h| held == Some(h.key) && h.steer);
+                let was = steer
+                    .map(|h| std::mem::replace(&mut h.steer, false))
+                    .is_some();
+                if was {
+                    self.save_queue(id, &state).await;
+                }
+                was
+            };
+            if was_steer {
+                self.broadcast_queue(id).await;
+            }
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
             // the user's message, which is what the prompt's guidance about them tells the agent to expect.
             let mut blocks: Vec<Value> = queued
@@ -1579,7 +1602,8 @@ impl Hub {
             .flat_map(|held| {
                 held.stored.iter().map(|q| {
                     let mut q = q.clone();
-                    q["held"] = json!({"batch": held.key, "request": held.request});
+                    q["held"] =
+                        json!({"batch": held.key, "request": held.request, "steer": held.steer});
                     q
                 })
             })
@@ -1599,6 +1623,16 @@ impl Hub {
         self.hold_kept(id, state, batch).await.0
     }
 
+    /// Like `hold`, for a steer of the user's, which UIs are shown until the agent takes it.
+    async fn hold_steer(&self, id: Uuid, state: &mut LiveState, steer: &Queued) -> Option<Uuid> {
+        let key = self.hold(id, state, std::slice::from_ref(steer)).await?;
+        if let Some(held) = state.in_flight.iter_mut().find(|h| h.key == key) {
+            held.steer = true;
+        }
+        self.save_queue(id, state).await;
+        Some(key)
+    }
+
     /// Like `hold`, and says whether the stored queue was kept.
     async fn hold_kept(
         &self,
@@ -1615,6 +1649,7 @@ impl Hub {
             request: None,
             restored: false,
             turn: false,
+            steer: false,
             stored: batch.iter().map(stored).collect(),
         });
         let kept = self.save_queue(id, state).await;
@@ -1756,9 +1791,12 @@ impl Hub {
                     self.record_user_message(id, &json!(q.blocks), true, q.id)
                         .await;
                 }
-                let live = self.live(id);
-                let mut state = live.state.lock().await;
-                self.release(id, &mut state, Some(key)).await;
+                {
+                    let live = self.live(id);
+                    let mut state = live.state.lock().await;
+                    self.release(id, &mut state, Some(key)).await;
+                }
+                self.broadcast_queue(id).await;
             }
             _ => {
                 self.requeue_held(id, key, |queue, back| queue.extend(back))
@@ -1794,6 +1832,7 @@ impl Hub {
                             request: q["held"]["request"].as_i64(),
                             restored: true,
                             turn: false,
+                            steer: q["held"]["steer"] == true,
                             stored: vec![entry],
                         }),
                     }
@@ -1850,15 +1889,25 @@ impl Hub {
         Ok(())
     }
 
-    /// The `_sloppod/queue` notification for the messages waiting behind the running turn.
-    fn queue_notification(id: Uuid, queue: &[Queued]) -> Value {
-        let messages: Vec<Value> = queue
+    /// The `_sloppod/queue` notification for the messages waiting behind the running turn, and the user's steers
+    /// the agent hasn't taken yet.
+    fn queue_notification(id: Uuid, state: &LiveState) -> Value {
+        let messages: Vec<Value> = state
+            .queue
             .iter()
             .filter_map(|q| q.id.map(|qid| json!({"id": qid, "prompt": q.blocks})))
             .collect();
+        let steering: Vec<Value> = state
+            .in_flight
+            .iter()
+            .filter(|h| h.steer)
+            .flat_map(|h| h.stored.iter())
+            .filter(|q| q["id"].is_string())
+            .map(|q| json!({"id": q["id"], "prompt": q["blocks"]}))
+            .collect();
         notification(
             "_sloppod/queue",
-            json!({"sessionId": id, "messages": messages}),
+            json!({"sessionId": id, "messages": messages, "steering": steering}),
         )
     }
 
@@ -1866,7 +1915,7 @@ impl Hub {
         let (message, changed) = {
             let live = self.live(id);
             let state = live.state.lock().await;
-            let message = Self::queue_notification(id, &state.queue);
+            let message = Self::queue_notification(id, &state);
             let queued = waiting_behind(&state.queue);
             let changed =
                 std::mem::replace(&mut *live.queued.lock().expect("hub lock"), queued) != queued;
@@ -2585,10 +2634,7 @@ impl Hub {
                     self.save_queue(id, &state).await;
                     None
                 }
-                Take::Steer => {
-                    self.hold(id, &mut state, std::slice::from_ref(&queued))
-                        .await
-                }
+                Take::Steer => self.hold_steer(id, &mut state, &queued).await,
             };
             (queued, held)
         };
@@ -2949,9 +2995,12 @@ impl Hub {
                     self.record_user_message(id, &json!(blocks), true, message)
                         .await;
                 }
-                let live = self.live(id);
-                let mut state = live.state.lock().await;
-                self.release(id, &mut state, held).await;
+                {
+                    let live = self.live(id);
+                    let mut state = live.state.lock().await;
+                    self.release(id, &mut state, held).await;
+                }
+                self.broadcast_queue(id).await;
                 return Ok(result);
             }
             let start = {
@@ -3043,14 +3092,17 @@ impl Hub {
                 reply: None,
                 seq: 0,
             };
-            self.hold(id, &mut state, std::slice::from_ref(&steer))
-                .await
+            self.hold_steer(id, &mut state, &steer).await
         };
+        self.broadcast_queue(id).await;
         let result = self.steer_in(id, blocks, false, held, message).await;
         if result.is_err() {
-            let live = self.live(id);
-            let mut state = live.state.lock().await;
-            self.release(id, &mut state, held).await;
+            {
+                let live = self.live(id);
+                let mut state = live.state.lock().await;
+                self.release(id, &mut state, held).await;
+            }
+            self.broadcast_queue(id).await;
         }
         result
     }
@@ -3165,7 +3217,7 @@ impl Hub {
         Ok(Replay {
             agent_state,
             permissions,
-            queue: Self::queue_notification(id, &state.queue),
+            queue: Self::queue_notification(id, &state),
         })
     }
 
