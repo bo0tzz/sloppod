@@ -73,6 +73,43 @@ mod tests {
         assert!(review.contains("round 2 of"));
     }
 
+    /// What a fully granted work session is given in every turn, in characters (#447): its session prompt, and its
+    /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
+    /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
+    const PROMPT_BUDGET: usize = 15_925;
+    const TOOLS_BUDGET: usize = 29_263;
+
+    #[test]
+    fn what_every_session_is_given_stays_within_its_budget() {
+        let prompt = crate::adapter::full_prompt().chars().count();
+        let tools: usize = crate::mcp::full_tools(&ProposalKinds::default())
+            .iter()
+            .map(|t| t.to_string().chars().count())
+            .sum();
+        let mut off = Vec::new();
+        for (text, size, budget, name) in [
+            ("The session prompt", prompt, PROMPT_BUDGET, "PROMPT_BUDGET"),
+            ("The tools", tools, TOOLS_BUDGET, "TOOLS_BUDGET"),
+        ] {
+            // Roughly four characters to a token.
+            let tokens = size / 4;
+            if size > budget {
+                off.push(format!(
+                    "{text}: {size} characters (about {tokens} tokens), over its budget of {budget}: make it \
+                     shorter, or raise {name} in {} to {size} if the growth is worth it",
+                    file!()
+                ));
+            } else if size < budget * 98 / 100 {
+                off.push(format!(
+                    "{text}: {size} characters (about {tokens} tokens), well under its budget of {budget}: \
+                     lower {name} in {} to {size}",
+                    file!()
+                ));
+            }
+        }
+        assert!(off.is_empty(), "{}", off.join("\n"));
+    }
+
     #[test]
     fn each_text_has_its_own_hash() {
         let texts = registry(&ProposalKinds::default(), Some("0.1.2".into()));

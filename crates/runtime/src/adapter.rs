@@ -881,6 +881,16 @@ pub(crate) fn prompt_texts() -> Vec<String> {
     texts
 }
 
+/// The longest session prompt of the samples: a work session's with every grant, about its repository, with built-in
+/// subagents and memory. Its size is budgeted (#447).
+#[cfg(test)]
+pub(crate) fn full_prompt() -> String {
+    prompt_texts()
+        .into_iter()
+        .max_by_key(String::len)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use sloppod_contracts::SessionContext;
