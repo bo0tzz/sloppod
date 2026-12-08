@@ -4445,6 +4445,38 @@ test.describe('the dashboard on a phone', () => {
     const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     expect(fits).toBe(true);
   });
+
+  test("doesn't list the sessions the dashboard has as cards again", async ({ page }) => {
+    await page.goto('/');
+    const waiting = page.getByTestId('dashboard-waiting').getByTestId('session-row');
+    await expect(waiting.first()).toBeVisible();
+    const href = await waiting.first().getAttribute('href');
+    await expect(page.getByTestId('all-sessions').getByTestId('session-row').first()).toBeVisible();
+    await expect(page.getByTestId('all-sessions').locator(`[data-testid="session-row"][href="${href}"]`)).toHaveCount(0);
+  });
+
+  test('puts what marks a proposal above its text, and leaves its session to its card', async ({ page }) => {
+    await lastVisit(page, 3600_000);
+    const id = await quietSession(page, 'marks on a phone');
+    await page.request.post(`/_mock/status?session=${id}&text=${encodeURIComponent('Up for review')}`);
+    await page.request.post('/_mock/proposal', {
+      data: {
+        session: id,
+        kind: 'github.pull_request.create',
+        status: 'pending',
+        payload: { repo: 'bo0tzz/sloppod', title: 'Marks', head: 'sloppod/marks', base: 'main', body: '' },
+        review: { verdict: 'pass', summary: 'Sound, with a note about naming that runs on long enough to wrap.' },
+      },
+    });
+    await page.goto('/');
+    const item = page.getByTestId('dashboard-to-review').getByTestId('dashboard-proposal').filter({ hasText: 'Sound, with a note' });
+    const verdict = await item.getByTestId('dashboard-verdict').boundingBox();
+    const summary = await item.getByTestId('dashboard-review-summary').boundingBox();
+    expect(summary!.y).toBeGreaterThan(verdict!.y + verdict!.height - 1);
+    expect(summary!.width).toBeGreaterThan(250);
+    await expect(item.getByTestId('dashboard-session')).toBeVisible();
+    await expect(item.getByTestId('dashboard-summary')).toBeHidden();
+  });
 });
 
 test("the dashboard lists what's to review in review order, with the review's verdict and the session's own words", async ({ page }) => {
@@ -7406,8 +7438,9 @@ test('a diagram in a message still streaming in shows as its source until the me
 });
 test('sessions are tagged with their repository, and the list narrows to tags (ADR 31)', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
-  const tagged = await createSession(page, 'Tag me with the repository of sloppod');
-  const untagged = await createSession(page, 'Leave me without any tag at all');
+  // Through their turns with nothing waiting on the user: on a phone the dashboard has those as cards, not the list.
+  const tagged = await quietSession(page, 'tag me with the repository of sloppod');
+  const untagged = await quietSession(page, 'leave me without any tag at all');
   const session = await (await page.request.get(`/api/v1/sessions/${tagged}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
 

@@ -27,6 +27,7 @@
     compact = false,
     unknown = false,
     only,
+    skip = [],
     testid = 'session-list',
   }: {
     sessions: Session[];
@@ -35,6 +36,8 @@
     unknown?: boolean;
     /** Only this group of running sessions, as cards, with no tag filter and nothing put aside: a dashboard's section. */
     only?: 'waiting' | 'working';
+    /** Groups of running sessions the page shows already, as the dashboard on a phone does. */
+    skip?: ('waiting' | 'working')[];
     testid?: string;
   } = $props();
 
@@ -83,7 +86,7 @@
       { key: 'working', title: 'Working', sessions: running.filter((s) => rank(s) === 1) },
       { key: 'rest', title: 'Other', sessions: running.filter((s) => rank(s) === 2 && !isFinished(s)) },
       { key: 'finished', title: 'Finished', sessions: running.filter((s) => rank(s) === 2 && isFinished(s)) },
-    ].filter((group) => group.sessions.length > 0 && (!only || group.key === only)),
+    ].filter((group) => group.sessions.length > 0 && (!only || group.key === only) && !skip.includes(group.key as 'waiting' | 'working')),
   );
   // Only told apart by a heading when there's more than one group; a long working group can be folded away.
   const FOLDABLE = 5;
@@ -322,7 +325,7 @@
       {/each}
     {/if}
   {:else}
-    {#if !only}
+    {#if !only && !running.length}
       <li>
         <Text color="muted" size="small" class="px-3 py-6 text-center">{stopped.length ? 'No running sessions.' : 'No sessions yet.'}</Text>
       </li>
