@@ -247,39 +247,7 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
-    let mut proposals = ProposalKinds::default();
-    proposals.register(Arc::new(proposals::PullRequest::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::Stack::new(
-        credentials.clone(),
-        pushes.clone(),
-    )));
-    proposals.register(Arc::new(proposals::Issues::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::IssueUpdates::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::PullRequestUpdates::new(
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::CodeReview::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::Report::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::RepoAccess::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::ActAsOwner::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::GrantRequest::new(db.clone())));
-    proposals.register(Arc::new(proposals::SessionTag::adding(db.clone())));
-    proposals.register(Arc::new(proposals::SessionTag::removing(db.clone())));
-    proposals.register(Arc::new(proposals::NewTag::new(db.clone())));
-    proposals.register(Arc::new(proposals::ProposeSkill::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(work::agent::WorkPlan::new(db.clone())));
+    let proposals = proposals::builtin(&db, &credentials, &pushes);
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));

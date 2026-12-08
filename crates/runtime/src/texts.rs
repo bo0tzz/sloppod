@@ -73,6 +73,61 @@ mod tests {
         assert!(review.contains("round 2 of"));
     }
 
+    /// What a fully granted work session is given in every turn, in characters (#447): its session prompt, and its
+    /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
+    /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
+    const PROMPT_BUDGET: usize = 15_925;
+    const TOOLS_BUDGET: usize = 43_775;
+
+    #[tokio::test]
+    async fn what_every_session_is_given_stays_within_its_budget() {
+        use base64::Engine;
+
+        // The proposal kinds only list their tools here: they're never asked to reach the database or GitHub.
+        let db = sqlx::PgPool::connect_lazy("postgres://unused").unwrap();
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let credentials = std::sync::Arc::new(
+            crate::credentials::Credentials::new(
+                db.clone(),
+                crate::vault::Vault::from_base64(&key).unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let proposals = crate::proposals::builtin(&db, &credentials, &std::sync::Arc::default());
+        let prompt = crate::adapter::full_prompt().chars().count();
+        let tools = crate::mcp::full_tools(&proposals);
+        for name in ["propose_pull_request", "propose_stack", "propose_work_plan"] {
+            assert!(
+                tools.iter().any(|t| t["name"] == name),
+                "the budgeted tools lack {name}"
+            );
+        }
+        let tools: usize = tools.iter().map(|t| t.to_string().chars().count()).sum();
+        let mut off = Vec::new();
+        for (text, size, budget, name) in [
+            ("The session prompt", prompt, PROMPT_BUDGET, "PROMPT_BUDGET"),
+            ("The tools", tools, TOOLS_BUDGET, "TOOLS_BUDGET"),
+        ] {
+            // Roughly four characters to a token.
+            let tokens = size / 4;
+            if size > budget {
+                off.push(format!(
+                    "{text}: {size} characters (about {tokens} tokens), over its budget of {budget}: make it \
+                     shorter, or raise {name} in {} to {size} if the growth is worth it",
+                    file!()
+                ));
+            } else if size < budget * 98 / 100 {
+                off.push(format!(
+                    "{text}: {size} characters (about {tokens} tokens), well under its budget of {budget}: \
+                     lower {name} in {} to {size}",
+                    file!()
+                ));
+            }
+        }
+        assert!(off.is_empty(), "{}", off.join("\n"));
+    }
+
     #[test]
     fn each_text_has_its_own_hash() {
         let texts = registry(&ProposalKinds::default(), Some("0.1.2".into()));

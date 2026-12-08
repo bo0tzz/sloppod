@@ -792,6 +792,24 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
     tools
 }
 
+/// Every tool a work session with every grant gets at most: with an endpoint model, search that matches related
+/// wording, the secret tools and an autopilot run's digest. Its size is budgeted (#447).
+#[cfg(test)]
+pub(crate) fn full_tools(proposals: &ProposalKinds) -> Vec<Value> {
+    let (kind, context) = crate::texts::sample_sessions().swap_remove(0);
+    let mut tools = listed(
+        proposals,
+        kind,
+        &context,
+        false,
+        &["model (endpoint)".to_owned()],
+        true,
+    );
+    tools.extend(crate::secrets::tools(&crate::secrets::Sealers::builtin()));
+    tools.push(crate::autopilot::digest::tool());
+    tools
+}
+
 /// What the agent may highlight at most, in characters: a highlight is read in a list, not as a document.
 const HIGHLIGHT_LIMIT: usize = 2000;
 
