@@ -208,7 +208,7 @@ async fn main() -> anyhow::Result<()> {
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     let replica = uuid::Uuid::now_v7();
     replicas::register(&db, replica, config.pod_ip).await;
-    tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
+    let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -487,6 +487,9 @@ async fn main() -> anyhow::Result<()> {
         result = authz => result??,
         () = stopping(&state) => {}
     }
+    // The heartbeat stops first, or it would write the row again after it was deleted.
+    heartbeat.abort();
+    let _ = heartbeat.await;
     replicas::deregister(&state.db, state.replica).await;
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
@@ -511,7 +514,8 @@ async fn stopping(state: &AppState) {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    replicas::drain(&state.db, state.replica).await;
+    // Alongside, so a slow database doesn't eat into the time model answers have to finish.
+    tokio::spawn(replicas::drain(state.db.clone(), state.replica));
     let open = state.inference_streams.open();
     tracing::info!(open, "stopping; letting model answers in flight finish");
     let left = state.inference_streams.drain(endpoint::DRAIN).await;

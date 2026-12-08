@@ -367,10 +367,22 @@ impl Live {
     }
 }
 
+/// How long after its pod's container ended an agent starting is told of it; one starting later was started for
+/// another reason. The hub keeps a session's entry this long after the end it told, so the end is told once.
+pub const CONTAINER_END_NEWS_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
 /// Whether nothing needs the session's entry, read under the lock of the hub's entries: with the map's the only
 /// reference, nothing can take another until that's released, nor holds any of the entry's locks.
 fn unneeded(live: &Arc<Live>) -> bool {
     if Arc::strong_count(live) > 1 {
+        return false;
+    }
+    if live
+        .container_end_told
+        .lock()
+        .expect("hub lock")
+        .is_some_and(|at| Utc::now() - at <= CONTAINER_END_NEWS_FOR)
+    {
         return false;
     }
     {
@@ -391,6 +403,14 @@ fn unneeded(live: &Arc<Live>) -> bool {
         && state.permissions.is_empty()
         && state.limited_until.is_none()
         && state.restart_notice.is_none()
+}
+
+impl Live {
+    /// Notes that something uses the session now, such as a UI following it or its agent linking, which starts its
+    /// quiet period over even if it's gone again by the next sweep.
+    fn used(&self) {
+        *self.quiet_since.lock().expect("hub lock") = None;
+    }
 }
 
 pub struct Live {
@@ -916,8 +936,9 @@ impl Hub {
     }
 
     pub fn subscribe(&self, id: Uuid) -> broadcast::Receiver<UiEvent> {
-        self.live(id)
-            .events
+        let live = self.live(id);
+        live.used();
+        live.events
             .lock()
             .expect("hub lock")
             .get_or_insert_with(|| broadcast::channel(4096).0)
@@ -1181,6 +1202,7 @@ impl Hub {
     pub async fn attach_agent(&self, id: Uuid, agent: Arc<AgentConn>) {
         let resolved = {
             let live = self.live(id);
+            live.used();
             let mut state = live.state.lock().await;
             if let Some(old) = state.agent.replace(agent) {
                 old.close();

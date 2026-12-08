@@ -36,8 +36,14 @@ pub async fn heartbeat(db: PgPool, id: Uuid, address: Option<IpAddr>) {
 
 /// Deletes the replica's row as it stops, so what it held is free at once.
 pub async fn deregister(db: &PgPool, id: Uuid) {
-    if let Err(e) = replicas::deregister(db, id).await {
-        tracing::warn!(replica = %id, error = %e, "deregistering the runtime replica; it lapses with its heartbeat");
+    match tokio::time::timeout(STOPPING_WAIT, replicas::deregister(db, id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(replica = %id, error = %e, "deregistering the runtime replica; it lapses with its heartbeat");
+        }
+        Err(_) => {
+            tracing::warn!(replica = %id, "deregistering the runtime replica timed out; it lapses with its heartbeat");
+        }
     }
 }
 
@@ -49,8 +55,18 @@ pub async fn forget_dead(db: &PgPool) {
 }
 
 /// Marks the replica as draining, as it starts to stop.
-pub async fn drain(db: &PgPool, id: Uuid) {
-    if let Err(e) = replicas::drain(db, id).await {
-        tracing::warn!(replica = %id, error = %e, "marking the runtime replica as draining");
+pub async fn drain(db: PgPool, id: Uuid) {
+    match tokio::time::timeout(STOPPING_WAIT, replicas::drain(&db, id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(replica = %id, error = %e, "marking the runtime replica as draining");
+        }
+        Err(_) => {
+            tracing::warn!(replica = %id, "marking the runtime replica as draining timed out")
+        }
     }
 }
+
+/// How long a stopping replica waits for the database to take its row's changes: the pod's grace period is for model
+/// answers to finish and traces to go out.
+const STOPPING_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
