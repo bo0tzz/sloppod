@@ -25,8 +25,8 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::events::Events;
 use crate::session::Hub;
-use crate::{AppState, db, lifecycle, replicas};
-use sloppod_db::claims::kinds;
+use crate::{AppState, db, lifecycle};
+use sloppod_db::claims::{self, kinds};
 
 /// The least one growth adds, so a small volume still gets room to work in (#479).
 pub const LEAST_GROWTH: u64 = 5 << 30;
@@ -317,7 +317,8 @@ pub async fn release_unused(state: &AppState) {
     // Each claimed first, so another replica releasing at the same time releases others (ADR 38).
     let list = || async { Ok(db::unreleased(&state.db).await?) };
     let key = |session: &db::SessionRow| session.id.to_string();
-    replicas::each_claimed(&state.db, state.replica, kinds::RELEASE, list, key, |session| async move {
+    let (db, replica) = (&state.db, state.replica);
+    claims::each_claimed(db, replica, kinds::RELEASE, list, key, |session, _| async move {
         let id = session.id;
         let released = match session.phase() {
             Phase::Parked => release_parked(state, id).await,
@@ -393,13 +394,13 @@ pub async fn purge_stopped(state: &AppState) {
     let list =
         || async { Ok(db::claim_stopped_purges(&state.db, lifecycle::RESTORABLE_FOR).await?) };
     let key = |session: &db::SessionRow| session.id.to_string();
-    replicas::each_claimed(
+    claims::each_claimed(
         &state.db,
         state.replica,
         kinds::PURGE,
         list,
         key,
-        |session| async move {
+        |session, _| async move {
             // A failure leaves it begun, so the next sweep tries again at once.
             let purged = async {
                 lifecycle::remove_session(state, &session).await?;
@@ -1179,7 +1180,7 @@ mod tests {
     /// the same time (ADR 38).
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn two_replicas_sweeping_act_on_a_session_once(db: PgPool) {
-        use crate::replicas::test_util::two_runners;
+        use sloppod_db::claims::test_util::two_runners;
         let key = |session: &db::SessionRow| session.id.to_string();
         let stopped = sloppod_db::test_util::session(&db, "dev").await;
         db::set_phase(&db, stopped, Phase::Stopped).await.unwrap();

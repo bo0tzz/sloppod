@@ -98,9 +98,115 @@ pub async fn forget_lapsed(db: &PgPool) -> sqlx::Result<u64> {
     Ok(deleted.rows_affected())
 }
 
+/// Acts, one at a time, on each row `list` gives that this replica claims under `kind` (ADR 38, class 2), and lets each
+/// claim go once it's done: another replica running the same loop acts on the others. `key` names a row as its claim
+/// does. The rows are listed again once claimed, and only those still listed are acted on: one another replica finished
+/// between the first listing and the claim isn't acted on again. A claim left by an error letting it go lapses with the
+/// replica, or is taken again by its next pass. `act` gets the claim's number, for an outcome it records under it
+/// ([`holds`]).
+pub async fn each_claimed<T, L, LFut, K, F, Fut>(
+    db: &PgPool,
+    replica: Uuid,
+    kind: &str,
+    list: L,
+    key: K,
+    mut act: F,
+) where
+    L: Fn() -> LFut,
+    LFut: std::future::Future<Output = anyhow::Result<Vec<T>>>,
+    K: Fn(&T) -> String,
+    F: FnMut(T, i64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let listed = match list().await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(kind, error = %e, "listing rows to act on");
+            return;
+        }
+    };
+    if listed.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = listed.iter().map(&key).collect();
+    let mut claimed = match take(db, kind, &keys, replica).await {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            tracing::warn!(kind, error = %e, "claiming rows to act on; the next pass tries again");
+            return;
+        }
+    };
+    if !claimed.is_empty() {
+        match list().await {
+            Ok(rows) => {
+                for row in rows {
+                    let key = key(&row);
+                    let Some(claim) = claimed.remove(&key) else {
+                        continue;
+                    };
+                    act(row, claim).await;
+                    let_go(db, kind, &key, claim).await;
+                }
+            }
+            Err(e) => tracing::warn!(kind, error = %e, "listing claimed rows to act on"),
+        }
+    }
+    // Claimed, and no longer listed.
+    for (key, claim) in claimed {
+        let_go(db, kind, &key, claim).await;
+    }
+}
+
+async fn let_go(db: &PgPool, kind: &str, key: &str, claim: i64) {
+    if let Err(e) = release(db, kind, key, claim).await {
+        tracing::warn!(kind, key, error = %e, "letting go of a claim on a row");
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    /// Runs one pass of a loop on two replicas at once, over what `list` gives under `kind` as the loop does, acting
+    /// slowly enough that the passes overlap; says how many times each row was acted on, by its key.
+    pub async fn two_runners<T, L, LFut, K>(
+        db: &PgPool,
+        kind: &str,
+        list: L,
+        key: K,
+    ) -> HashMap<String, usize>
+    where
+        L: Fn() -> LFut,
+        LFut: std::future::Future<Output = anyhow::Result<Vec<T>>>,
+        K: Fn(&T) -> String + Copy,
+    {
+        let acted = Mutex::new(HashMap::<String, usize>::new());
+        let pass = |replica: Uuid| {
+            let (acted, list) = (&acted, &list);
+            async move {
+                crate::replicas::register(db, replica, None).await.unwrap();
+                super::each_claimed(db, replica, kind, list, key, |row, _| async move {
+                    *acted.lock().unwrap().entry(key(&row)).or_default() += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                })
+                .await;
+            }
+        };
+        tokio::join!(pass(Uuid::now_v7()), pass(Uuid::now_v7()));
+        acted.into_inner().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::replicas;
 
     async fn replica(db: &PgPool) -> Uuid {
@@ -181,5 +287,52 @@ mod tests {
         assert_eq!(forget_lapsed(&db).await.unwrap(), 0);
         replicas::deregister(&db, a).await.unwrap();
         assert_eq!(forget_lapsed(&db).await.unwrap(), 1);
+    }
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn two_replicas_act_on_each_row_once(db: PgPool) {
+        let rows: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+        let list = || async { Ok(rows.clone()) };
+        let acted = test_util::two_runners(&db, "k", list, |row: &String| row.clone()).await;
+        assert_eq!(acted.len(), rows.len());
+        assert!(acted.values().all(|n| *n == 1), "{acted:?}");
+        let left: i64 = sqlx::query_scalar("select count(*) from row_claims")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "every claim let go");
+    }
+
+    /// A row another replica finished after this one listed it, and before it claimed it, isn't acted on again.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_row_finished_before_it_was_claimed_is_left(db: PgPool) {
+        let replica = Uuid::now_v7();
+        replicas::register(&db, replica, None).await.unwrap();
+        let listed = AtomicUsize::new(0);
+        // Listed first with the row, then, once claimed, without it: the other replica finished it in between.
+        let list = || async {
+            Ok(match listed.fetch_add(1, Ordering::Relaxed) {
+                0 => vec!["done", "open"],
+                _ => vec!["open"],
+            })
+        };
+        let acted = Mutex::new(Vec::new());
+        each_claimed(
+            &db,
+            replica,
+            "k",
+            list,
+            |row: &&str| (*row).to_owned(),
+            |row, _| {
+                acted.lock().unwrap().push(row);
+                async {}
+            },
+        )
+        .await;
+        assert_eq!(*acted.lock().unwrap(), ["open"]);
+        let left: i64 = sqlx::query_scalar("select count(*) from row_claims")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the claim on the row no longer listed let go too");
     }
 }
