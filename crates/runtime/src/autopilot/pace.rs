@@ -1400,19 +1400,34 @@ pub async fn last_added(db: &PgPool, run: Uuid) -> sqlx::Result<Option<DateTime<
         .await
 }
 
-/// Counts a controller's tick, `every`, towards the slot time of each session holding a slot of a run going now:
-/// sampled as the slots taken gauge is, a minute at a time.
-pub async fn count_slots(db: &PgPool, every: std::time::Duration) -> sqlx::Result<()> {
-    sqlx::query(
-        "update autopilot_run_sessions r set slot_seconds = r.slot_seconds + $1 \
-         from sessions s join autopilot_runs a on a.id = s.autopilot_run \
-         where s.id = r.session_id and r.run_id = s.autopilot_run and a.stopped_at is null \
-           and s.phase not in ('parked', 'stopped') and s.deleted_at is null",
+/// Counts a controller's tick, `every`, towards the slot time of each session holding a slot of `run`, if it's going:
+/// sampled as the slots taken gauge is, a minute at a time. Several replicas' passes count each tick once (ADR 38): a
+/// run counted less than most of `every` ago isn't counted again. Says whether it counted.
+pub async fn count_slots(db: &PgPool, run: Uuid, every: std::time::Duration) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    let due = sqlx::query(
+        "update autopilot_runs set slots_counted_at = now() where id = $1 and stopped_at is null \
+           and (slots_counted_at is null or slots_counted_at <= now() - make_interval(secs => $2))",
     )
-    .bind(every.as_secs() as i32)
-    .execute(db)
-    .await?;
-    Ok(())
+    .bind(run)
+    .bind(every.as_secs_f64() * 0.9)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if due {
+        sqlx::query(
+            "update autopilot_run_sessions r set slot_seconds = r.slot_seconds + $2 from sessions s \
+             where r.run_id = $1 and s.id = r.session_id and s.autopilot_run = r.run_id \
+               and s.phase not in ('parked', 'stopped') and s.deleted_at is null",
+        )
+        .bind(run)
+        .bind(every.as_secs() as i32)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(due)
 }
 
 #[cfg(test)]

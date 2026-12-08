@@ -3,6 +3,7 @@
 pub mod api_error;
 pub mod capabilities;
 pub mod credential_kinds;
+pub mod locks;
 pub mod memini;
 pub mod paging;
 pub mod placement;

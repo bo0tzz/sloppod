@@ -613,7 +613,7 @@ async fn a_run_starts_nothing_once_it_drains(db: PgPool) {
         false,
     )
     .await;
-    assert!(wind_down(&db, other.id).await.unwrap());
+    assert!(wind_down(&db, other.id, Uuid::now_v7()).await.unwrap());
     let wound: Run = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {RUN_COLUMNS} from autopilot_runs where id = $1"
     )))
@@ -710,7 +710,14 @@ async fn a_runs_pace_counts_its_sessions_slot_time_and_goes_by_the_finished_ones
     assert!(pace::last_added(&db, run.id).await.unwrap().is_some());
     // Every session holding a slot, in a turn or not, on a run going, is counted.
     for _ in 0..10 {
-        pace::count_slots(&db, std::time::Duration::from_secs(60))
+        assert!(
+            pace::count_slots(&db, run.id, std::time::Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+        // A minute on.
+        sqlx::query("update autopilot_runs set slots_counted_at = slots_counted_at - interval '1 minute'")
+            .execute(&db)
             .await
             .unwrap();
     }
@@ -1576,4 +1583,75 @@ async fn a_session_holding_a_slot_restarts_the_stuck_clock_before_anything_else_
         .await
         .unwrap();
     assert!(!nothing_ready(&db, &run, Utc::now()).await.unwrap().1);
+}
+
+/// Two replicas' passes (ADR 38): one at a time goes over a run, and the minute both of them see is counted once.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn passes_on_two_replicas_go_over_a_run_one_at_a_time_and_count_a_minute_once(db: PgPool) {
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    for replica in [a, b] {
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+    }
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    let working = session(&db, "working").await;
+    adopt(&db, "dev", working, &start(&run), None)
+        .await
+        .unwrap();
+
+    let (by_a, by_b) = tokio::join!(claim(&db, run.id, a), claim(&db, run.id, b));
+    let (by_a, by_b) = (by_a.unwrap(), by_b.unwrap());
+    assert!(
+        by_a.is_some() ^ by_b.is_some(),
+        "exactly one replica claims it"
+    );
+    let (holder, (_, held)) = match (by_a, by_b) {
+        (Some(c), None) => (a, c),
+        (None, Some(c)) => (b, c),
+        _ => unreachable!(),
+    };
+    let other = if holder == a { b } else { a };
+    assert!(claim(&db, run.id, other).await.unwrap().is_none());
+    release_claim(&db, run.id, held).await;
+    let (_, again) = claim(&db, run.id, other).await.unwrap().unwrap();
+    assert!(again > held);
+    // A dead replica's claim lapses.
+    sqlx::query("update runtime_replicas set heartbeat_at = now() - interval '1 minute' where id = $1")
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(claim(&db, run.id, holder).await.unwrap().is_some());
+
+    // Each replica's pass counts the tick, whichever got there first.
+    let every = std::time::Duration::from_secs(60);
+    let (one, two) = tokio::join!(
+        pace::count_slots(&db, run.id, every),
+        pace::count_slots(&db, run.id, every)
+    );
+    assert!(one.unwrap() ^ two.unwrap(), "exactly one pass counts it");
+    assert!(!pace::count_slots(&db, run.id, every).await.unwrap());
+    let seconds: i32 =
+        sqlx::query_scalar("select slot_seconds from autopilot_run_sessions where session_id = $1")
+            .bind(working)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(seconds, 60);
+}
+
+/// Two passes that both find a run's digest due start one digest session (ADR 38).
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn two_passes_start_one_digest(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, true).await;
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    let (took_a, took_b) = tokio::join!(digest::take(&db, run.id, a), digest::take(&db, run.id, b));
+    let (took_a, took_b) = (took_a.unwrap(), took_b.unwrap());
+    assert!(took_a ^ took_b, "exactly one of them takes it");
+    let recorded = reread(&db, &run).await.digest_session;
+    assert_eq!(recorded, Some(if took_a { a } else { b }));
+    assert!(!digest::take(&db, run.id, Uuid::now_v7()).await.unwrap());
 }

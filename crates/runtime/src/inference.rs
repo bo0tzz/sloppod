@@ -34,8 +34,10 @@ pub async fn judge(
     purpose: &str,
     prompt: &str,
 ) -> anyhow::Result<Value> {
-    let one_at_a_time = state.inference.lock(owner);
-    let _turn = one_at_a_time.lock().await;
+    // One judgement at a time per owner, across replicas.
+    let _turn = sloppod_base::locks::LOCKS
+        .lock(&state.db, &format!("sloppod.judgement:{owner}"))
+        .await?;
     let session = utility_session(state, owner).await?;
     state.inference.used(session);
     let agent = agent_up(state, session).await?;

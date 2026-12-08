@@ -1080,7 +1080,7 @@ async fn delete_session(
     // Its sub-sessions stop with it (ADR 27), at any depth, including any restored below one already deleted. Spawning
     // waits while the root is marked and the tree listed, and refuses below a deleted session after.
     let mut pending = {
-        let _spawning = subsessions::SPAWNING.lock().await;
+        let _tree = subsessions::lock_tree(&sloppod_base::locks::LOCKS, &state.db, id).await?;
         db::mark_deleted(&state.db, id).await?;
         db::descendants(&state.db, id).await?
     };

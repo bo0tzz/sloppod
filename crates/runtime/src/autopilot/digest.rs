@@ -97,9 +97,10 @@ pub async fn start_due(state: &AppState) {
     };
     for run in runs {
         match start(state, &run).await {
-            Ok(id) => {
+            Ok(Some(id)) => {
                 tracing::info!(run = %run.id, session = %id, "started an autopilot run's digest")
             }
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting an autopilot run's digest");
                 if let Err(e) =
@@ -280,7 +281,7 @@ async fn report(state: &AppState, run: &Run) -> anyhow::Result<Report> {
 
 /// Starts `run`'s digest session on its account, with the repositories its sessions worked in and `plan` on the graph
 /// to propose changes to it, and records it on the run.
-async fn start(state: &AppState, run: &Run) -> anyhow::Result<Uuid> {
+async fn start(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> {
     let settings = settings(&state.db, &run.owner, run.graph_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the graph is gone"))?;
@@ -292,14 +293,10 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Uuid> {
     .bind(run.id)
     .fetch_all(&state.db)
     .await?;
-    // Recorded before its pod is placed, so it has its tool from its first connection, and a restart in between
-    // doesn't start another.
     let id = Uuid::new_v4();
-    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
-        .bind(run.id)
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    if !take(&state.db, run.id, id).await? {
+        return Ok(None);
+    }
     let launched = launch(
         state,
         run,
@@ -316,13 +313,29 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Uuid> {
     )
     .await;
     if let Err(e) = launched {
-        sqlx::query("update autopilot_runs set digest_session = null where id = $1")
+        sqlx::query("update autopilot_runs set digest_session = null where id = $1 and digest_session = $2")
             .bind(run.id)
+            .bind(id)
             .execute(&state.db)
             .await?;
         return Err(e);
     }
-    Ok(id)
+    Ok(Some(id))
+}
+
+/// Records `session` as the digest session of `run` before its pod is placed, so it has its tool from its first
+/// connection and a restart in between doesn't start another. Says whether it did: not when the run has one already,
+/// which another pass started, on this replica or another (ADR 38).
+pub async fn take(db: &PgPool, run: Uuid, session: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update autopilot_runs set digest_session = $2 where id = $1 and digest_session is null",
+    )
+    .bind(run)
+    .bind(session)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 /// The run whose digest `session` writes, if it's a digest session.

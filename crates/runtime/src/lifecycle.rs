@@ -1110,7 +1110,7 @@ pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Re
     if session.parent_id.is_none() {
         return wake_for_news(state, &session, "news it has to act on").await;
     }
-    let woke = within_tree_limit(&state.db, id, || {
+    let woke = within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, id, || {
         wake_for_news(state, &session, "news it has to act on")
     })
     .await?;
@@ -1121,13 +1121,19 @@ pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Re
 }
 
 /// Runs `wake` for sub-session `id` if its tree runs fewer than ADR 27 allows, and says whether it did. Under the lock
-/// that spawning and messaging sub-sessions take, so two wakes can't both take the tree's last place.
-async fn within_tree_limit<F, Fut>(db: &sqlx::PgPool, id: Uuid, wake: F) -> anyhow::Result<bool>
+/// that spawning and messaging sub-sessions take, the tree's across replicas, so two wakes can't both take its last
+/// place.
+async fn within_tree_limit<F, Fut>(
+    locks: &sloppod_base::locks::Locks,
+    db: &sqlx::PgPool,
+    id: Uuid,
+    wake: F,
+) -> anyhow::Result<bool>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    let _spawning = crate::subsessions::SPAWNING.lock().await;
+    let _tree = crate::subsessions::lock_tree(locks, db, id).await?;
     if db::running_in_tree(db, id).await? >= crate::subsessions::MAX_RUNNING {
         return Ok(false);
     }
@@ -1333,7 +1339,7 @@ async fn check_for_archive(state: &AppState, quiet_since: chrono::DateTime<chron
         let woke = if session.parent_id.is_none() {
             wake_to_check(state, &session).await.map(|()| true)
         } else {
-            within_tree_limit(&state.db, session.id, || wake_to_check(state, &session)).await
+            within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, session.id, || wake_to_check(state, &session)).await
         };
         match woke {
             Ok(true) => return,
@@ -2155,7 +2161,7 @@ mod tests {
         assert_eq!(policies.hosts().len(), 4);
     }
 
-    /// Two news wakes for a tree with one place left (ADR 27) take turns, so only one of them wakes its child (#539).
+    /// Two news wakes for a tree with one place left (ADR 27), on two replicas (ADR 38), take turns, so only one of them wakes its child (#539).
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn news_wakes_take_a_trees_last_place_one_at_a_time(db: sqlx::PgPool) {
         use sloppod_protocol::api::Phase;
@@ -2201,7 +2207,8 @@ mod tests {
         let wake = |id: uuid::Uuid| {
             let db = db.clone();
             async move {
-                super::within_tree_limit(&db, id, || async {
+                let replica = sloppod_base::locks::Locks::default();
+                super::within_tree_limit(&replica, &db, id, || async {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     crate::db::set_phase(&db, id, Phase::Starting).await?;
                     Ok(())
