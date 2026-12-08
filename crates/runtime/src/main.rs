@@ -31,6 +31,7 @@ mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
+mod oauth;
 mod origin;
 mod proposals;
 mod quota;
@@ -440,6 +441,8 @@ async fn main() -> anyhow::Result<()> {
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))
         .route(webhooks::PATH, post(webhooks::receive))
+        .route(oauth::CLIENT_PATH, get(oauth::client_document))
+        .route(oauth::CALLBACK_PATH, get(oauth::callback))
         .route("/healthz", get(|| async { "ok" }))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(

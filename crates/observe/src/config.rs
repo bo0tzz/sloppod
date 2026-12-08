@@ -142,6 +142,22 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_GITHUB_API", hide = true)]
     pub github_api: Option<String>,
 
+    /// The runtime's address outside the cluster, `https` (ADR 21, 2026-12-08), e.g. `https://sloppod.example.com`.
+    /// Signing in to an MCP server that only takes OAuth needs it: the client ID metadata document is served at
+    /// `<public_url>/oauth/client` and the sign-in comes back to `<public_url>/oauth/callback`. It's never taken from a
+    /// request. Unset, signing in is off.
+    #[arg(long, env = "SLOPPOD_PUBLIC_URL", value_parser = public_url)]
+    pub public_url: Option<String>,
+
+    /// What an authorization server's consent screen calls sloppod: the client ID metadata document's `client_name`.
+    #[arg(long, env = "SLOPPOD_OAUTH_CLIENT_NAME", default_value = "sloppod")]
+    pub oauth_client_name: String,
+
+    /// Lets authorization servers' endpoints be plain `http`, for end-to-end tests: dev/e2e.sh's mock authorization
+    /// server (`dev/mock-oauth.js`) has no certificate. Never for a real deployment: the spec requires `https`.
+    #[arg(long, env = "SLOPPOD_OAUTH_INSECURE_HTTP", hide = true)]
+    pub oauth_insecure_http: bool,
+
     /// How soon a wait's timer may run out at the earliest (`wait_for`, #72), e.g. `10m`.
     #[arg(long, env = "SLOPPOD_WAIT_MIN", default_value = "10m", value_parser = span)]
     pub wait_min: chrono::Duration,
@@ -417,6 +433,18 @@ fn build_name(build: Option<String>) -> Option<String> {
 }
 
 /// A fraction of a volume, e.g. `0.85` for 85% full or `0.5` for half again (#479).
+/// The public URL as it's kept: `https`, with a host and at most a path, without a trailing slash.
+fn public_url(given: &str) -> Result<String, String> {
+    let url = url::Url::parse(given).map_err(|e| format!("not a URL: {e}"))?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("the public URL must be https, with a host".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() || !url.username().is_empty() {
+        return Err("the public URL is a scheme, a host and at most a path".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 fn fraction(given: &str) -> Result<f64, String> {
     match given.parse::<f64>() {
         Ok(fraction) if fraction > 0.0 => Ok(fraction),
@@ -518,6 +546,27 @@ mod tests {
         }
         for wrong in ["4", "h", "-1h", "4w", "1.5h", "4hé"] {
             assert!(period(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn the_public_url_is_https_with_nothing_after_its_path() {
+        use super::public_url;
+        assert_eq!(
+            public_url("https://Sloppod.example.com/").as_deref(),
+            Ok("https://sloppod.example.com")
+        );
+        assert_eq!(
+            public_url("https://example.com/sloppod/").as_deref(),
+            Ok("https://example.com/sloppod")
+        );
+        for refused in [
+            "http://sloppod.example.com",
+            "https://sloppod.example.com/?x=1",
+            "https://user@sloppod.example.com",
+            "sloppod.example.com",
+        ] {
+            assert!(public_url(refused).is_err(), "{refused}");
         }
     }
 

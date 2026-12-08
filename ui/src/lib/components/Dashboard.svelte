@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Badge, Heading, Icon, Text } from '@immich/ui';
-  import { mdiAlertCircleOutline, mdiCheckCircleOutline, mdiCommentQuestionOutline, mdiFileTreeOutline, mdiRobotOutline, mdiSourceMerge } from '@mdi/js';
+  import { mdiAlertCircleOutline, mdiCheckCircleOutline, mdiCommentQuestionOutline, mdiFileTreeOutline, mdiLoginVariant, mdiRobotOutline, mdiSourceMerge } from '@mdi/js';
   import { api, type Dashboard, type DashboardProposal, type Proposal } from '#lib/api.ts';
   import { isNew, reviewOrder } from '#lib/dashboard.ts';
   import { absoluteTime, clockTime, timeAgo } from '#lib/format.ts';
@@ -78,6 +78,7 @@
   const failedProposals = $derived(proposals.filter((p) => p.status === 'failed'));
   const carriedOut = $derived(proposals.filter((p) => p.status === 'executed').reverse());
   const questions = $derived(data?.questions ?? []);
+  const signIns = $derived(data?.sign_ins ?? []);
   const since = $derived(data?.since);
   const newToReview = $derived(toReview.filter((p) => isNew(p.created_at, since)).length);
   const newToAnswer = $derived(questions.filter((q) => isNew(q.asked_at, since)).length);
@@ -221,7 +222,25 @@
         </ul>
       </div>
     {/if}
-    {#if !waitingSessions && !toReview.length && !questions.length && !failedProposals.length}
+    {#if signIns.length}
+      <div class="flex flex-col gap-2">
+        <Text size="tiny" color="muted" fontWeight="semi-bold">To sign in again ({signIns.length})</Text>
+        <ul class="flex flex-col gap-2" data-testid="dashboard-sign-ins">
+          {#each signIns as signIn (signIn.credential)}
+            <li class="border-light-200 flex items-start gap-3 rounded-2xl border px-4 py-3" data-testid="dashboard-sign-in">
+              <Icon icon={mdiLoginVariant} size="1.3em" class="text-warning mt-0.5 shrink-0" aria-hidden />
+              <div class="flex min-w-0 grow flex-col gap-1">
+                <a class="text-sm font-medium hover:underline" href="/settings#capabilities">
+                  The <span class="font-mono">{signIn.name}</span> server's sign-in has lapsed
+                </a>
+                <span class="text-muted text-xs">{signIn.signed_out.reason}</span>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+    {#if !waitingSessions && !toReview.length && !questions.length && !failedProposals.length && !signIns.length}
       <Text size="small" color="muted" data-testid="dashboard-nothing-needs-you">Nothing needs you.</Text>
     {/if}
   </section>

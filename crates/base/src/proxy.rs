@@ -160,6 +160,26 @@ impl Reach {
             .await?)
     }
 
+    /// The runtime's own request to `url`, an address a server chose (an OAuth sign-in's discovery, its token
+    /// endpoint), under the same rule as sessions' requests: never the runtime itself or a local address, checked on
+    /// every connection. It follows no redirects and is given up on after 10 seconds; read its answer with [`bounded`].
+    pub fn own_request(
+        &self,
+        method: Method,
+        url: &str,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
+        if let Some(Ok(ip)) = host_ip(url)
+            && !self.local
+            && !reachable(&self.own, ip)
+        {
+            anyhow::bail!("{url} is the runtime itself or a local address");
+        }
+        Ok(self
+            .http
+            .request(method, url)
+            .timeout(Duration::from_secs(10)))
+    }
+
     /// Sends a session's request on to `url`, as [`forward`] does, unless `url` is somewhere it can't go.
     pub async fn forward(&self, request: Forward<'_>) -> anyhow::Result<Response> {
         // An address in the URL is connected to without the resolver.
@@ -171,6 +191,18 @@ impl Reach {
         }
         forward(&self.http, request).await
     }
+}
+
+/// An answer's body, refused once it's longer than `max` bytes, whatever its `Content-Length` says.
+pub async fn bounded(mut response: reqwest::Response, max: usize) -> anyhow::Result<Bytes> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            anyhow::bail!("its answer is longer than {} KiB", max >> 10);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
 }
 
 /// Headers that belong to one connection, not the request, and aren't forwarded.

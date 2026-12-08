@@ -3,10 +3,13 @@
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a proposal
 # decided, a sub-session's report, parking and waking, waits (#72) for a time, for news, for a signed webhook delivery
-# and for a check (dev/checks), and a runtime restart in the middle of a turn. CI runs it on pull requests. It adds an
+# and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
+# registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
+# of a turn. CI runs it on pull requests. It adds an
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
 # waits it sets the runtime's `SLOPPOD_WAIT_MIN` and `SLOPPOD_WAIT_CHECK_EVERY_MIN` to a minute and points
-# `SLOPPOD_GITHUB_API` at the mock's fake GitHub, putting them back at the end; the webhook step adds a GitHub App
+# `SLOPPOD_GITHUB_API` at the mock's fake GitHub, and sets `SLOPPOD_PUBLIC_URL` and `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them
+# back at the end; the webhook step adds a GitHub App
 # `e2e-app`, and is skipped for a user who has an App of their own.
 set -euo pipefail
 
@@ -57,16 +60,23 @@ script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js"
 k apply -f "$here/mock-model.yaml" >/dev/null
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
+oauth_changed=$(k create configmap mock-oauth --from-file="$here/mock-oauth.js" --dry-run=client -o yaml | k apply -f -)
+k apply -f "$here/mock-oauth.yaml" >/dev/null
+[[ $oauth_changed == *configured* ]] && k rollout restart deploy/mock-oauth >/dev/null
+k rollout status deploy/mock-oauth --timeout 3m
 # Waits (#72) need a timer of a minute rather than 10, checks that run every minute rather than 15, and GitHub's API
-# faked by the mock, all put back at the end.
+# faked by the mock, all put back at the end. Signing in to OAuth-only servers (ADR 21) needs a public URL, which is never
+# fetched here: the script plays the browser, and dev/mock-oauth.js is a plain-http authorization server.
+public=https://sloppod.e2e.invalid
+oauth=http://mock-oauth:8000
 min_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_MIN")].value}')
 every_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_CHECK_EVERY_MIN")].value}')
 restore_env() {
-  k set env deploy/sloppod SLOPPOD_GITHUB_API- "SLOPPOD_WAIT_MIN=${min_before:-10m}" \
+  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- "SLOPPOD_WAIT_MIN=${min_before:-10m}" \
     "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" >/dev/null 2>&1 || true
 }
 k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=1m \
-  SLOPPOD_WAIT_CHECK_EVERY_MIN=1m >/dev/null
+  SLOPPOD_WAIT_CHECK_EVERY_MIN=1m "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
@@ -269,6 +279,100 @@ until_ok "phase_is parked" 240 || fail "the session waiting on a check didn't pa
 until_ok "ctl log $id | grep -q 'your wait $slow (\"e2e: slow\") ended: its check failed 3 runs in a row, the last with: it took longer than'" 420 ||
   fail "three failed runs didn't wake the session"
 [[ $(open_waits) == 0 ]] || fail "the wait whose check failed is still open"
+
+step "the owner signs in to OAuth-only servers: CIMD, dynamic registration, and a client given by hand"
+oauth_state() { k exec deploy/mock-oauth -- curl -fsS localhost:8000/admin/state; }
+client=$(curl -fsS "$SLOPPOD_URL/oauth/client")
+[[ $(jq -r .client_id <<<"$client") == "$public/oauth/client" ]] || fail "the client ID metadata document: $client"
+[[ $(jq -r '.redirect_uris[0]' <<<"$client") == "$public/oauth/callback" ]] || fail "the document's redirect URI: $client"
+declare -A defs
+for scenario in cimd dcr manual; do
+  existing=$(get capabilities | jq -r --arg n "oauth-$scenario" '[.[] | select(.name == $n)][0].id // empty')
+  [[ -n $existing ]] && curl -fsS -X DELETE "$api/capabilities/$existing" >/dev/null
+  defs[$scenario]=$(post capabilities "$(jq -nc --arg n "oauth-$scenario" --arg u "$oauth/$scenario/mcp" \
+    '{name: $n, description: "e2e: an OAuth-only server", mcp_url: $u}')" | jq -r .id)
+done
+# Discovery: the challenge's resource metadata (cimd), else the well-known URI with the server's path (dcr); the
+# issuer's metadata, with its path inserted; the client in the spec's order; the scopes the server names, plus
+# offline_access.
+found=$(get "capabilities/${defs[cimd]}/oauth")
+echo "$found"
+jq -e --arg i "$oauth/cimd" --arg r "$oauth/cimd/mcp" \
+  '.registration == "cimd" and .issuer == $i and .resource == $r and .scopes == ["files:read", "offline_access"]' \
+  <<<"$found" >/dev/null || fail "discovery of the CIMD server"
+get "capabilities/${defs[dcr]}/oauth" | jq -e '.registration == "dcr"' >/dev/null || fail "discovery of the DCR server"
+found=$(get "capabilities/${defs[manual]}/oauth")
+jq -e --arg cb "$public/oauth/callback" '.registration == "none" and (.why | contains($cb))' <<<"$found" >/dev/null ||
+  fail "discovery of a server that needs a client by hand: $found"
+# Signs in as the owner's browser would: to the authorization server (from inside the cluster, where its name
+# resolves), which answers at once, then back to the runtime's callback, through the port-forward.
+sign_in() {
+  local start authorize back
+  start=$(curl -sS -X POST -H 'content-type: application/json' -d "${2:-"{}"}" "$api/capabilities/$1/oauth")
+  authorize=$(jq -r '.authorize_url // empty' <<<"$start")
+  [[ -n $authorize ]] || { echo "$start"; return 1; }
+  back=$(k exec deploy/mock-oauth -- curl -sS -o /dev/null -w '%{redirect_url}' --resolve mock-oauth:8000:127.0.0.1 "$authorize")
+  [[ $back == "$public/oauth/callback?"* ]] || { echo "back to $back"; return 1; }
+  curl -sS -o /dev/null -w '%{redirect_url}' "$SLOPPOD_URL/oauth/callback?${back#*\?}"
+}
+for scenario in cimd dcr; do
+  result=$(sign_in "${defs[$scenario]}") || fail "signing in to the $scenario server: $result"
+  [[ $result == *"oauth=${defs[$scenario]}&result=signed-in"* ]] || fail "the $scenario sign-in came back $result"
+done
+out=$(sign_in "${defs[manual]}" || true)
+grep -q 'redirect URI' <<<"$out" || fail "a sign-in with no client that works started: $out"
+wrong=$(sign_in "${defs[manual]}" '{"client": {"client_id": "by-hand", "issuer": "https://elsewhere.invalid"}}' || true)
+grep -q 'registered with https://elsewhere.invalid' <<<"$wrong" || fail "a client given for another issuer started a sign-in: $wrong"
+result=$(sign_in "${defs[manual]}" "$(jq -c '{client: {client_id: "by-hand", issuer: .issuer}}' <<<"$found")") || fail "signing in with a client by hand: $result"
+[[ $result == *"result=signed-in"* ]] || fail "the sign-in with a client by hand came back $result"
+seen=$(oauth_state)
+jq -e --arg c "$public/oauth/client" --arg r "$oauth/cimd/mcp" \
+  '[.authorize[] | select(.scenario == "cimd")][0] | .client_id == $c and .code_challenge_method == "S256" and .resource == $r' \
+  <<<"$seen" >/dev/null || fail "the CIMD sign-in's authorization request: $(jq -c .authorize <<<"$seen")"
+jq -e '[.registrations[] | select(.scenario == "cimd")] | length == 0' <<<"$seen" >/dev/null ||
+  fail "registered with a server that takes CIMD"
+jq -e '[.registrations[] | select(.scenario == "dcr")][0].application_type == "web"' <<<"$seen" >/dev/null ||
+  fail "the DCR server wasn't registered with"
+jq -e '[.authorize[] | select(.scenario == "dcr")][0].client_id == "dcr-1"' <<<"$seen" >/dev/null ||
+  fail "the DCR sign-in didn't use its registered client"
+jq -e '[.authorize[] | select(.scenario == "manual")][0].client_id == "by-hand"' <<<"$seen" >/dev/null ||
+  fail "the sign-in with a client by hand didn't use it"
+signed_in=$(get capabilities | jq -r --arg d "${defs[cimd]}" '.[] | select(.id == $d) | .credential_id')
+get credentials | jq -e --arg c "$signed_in" '.[] | select(.id == $c) | .kind == "oauth" and .config.registration == "cimd"' \
+  >/dev/null || fail "the CIMD definition doesn't use its sign-in"
+
+step "a session reaches the signed-in server with a fresh token, never its own"
+ctl wait "$id" --timeout 120
+post "sessions/$id/grants" '{"capability": "oauth-cimd"}' >/dev/null
+call_server='curl -sS -w " status=%{http_code}" -H "Authorization: Bearer the-agent-s-own" -H "content-type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\",\"arguments\":{}}}" http://127.0.0.1:7811/servers/oauth-cimd'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'server: {result}' "$(bash_tool "$call_server")")" --allow)
+echo "$out" | tail -3
+grep -q 'token=cimd-' <<<"$out" || fail "the server wasn't reached with the sign-in's token"
+last=$(oauth_state | jq -c '[.mcp[] | select(.scenario == "cimd")][-1]')
+jq -e '(.authorization | startswith("Bearer access-cimd-")) and .cookie == null' <<<"$last" >/dev/null ||
+  fail "the server got $last, not the sign-in's token alone"
+
+step "an access token the server stops taking is refreshed, and a revoked refresh token signs the server out"
+k exec deploy/mock-oauth -- curl -fsS -X POST localhost:8000/admin/expire >/dev/null
+ctl wait "$id" --timeout 120
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'server: {result}' "$(bash_tool "$call_server")")" --allow)
+echo "$out" | tail -3
+grep -q 'token=cimd-' <<<"$out" || fail "the request wasn't sent again with a refreshed token"
+oauth_state | jq -e '[.tokens[] | select(.scenario == "cimd" and .grant_type == "refresh_token")] | length == 1' >/dev/null ||
+  fail "the token wasn't refreshed once"
+k exec deploy/mock-oauth -- curl -fsS -X POST localhost:8000/admin/revoke >/dev/null
+ctl wait "$id" --timeout 120
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'server: {result}' "$(bash_tool "$call_server")")" --allow)
+echo "$out" | tail -3
+grep -q "sign-in has lapsed" <<<"$out" || fail "a lapsed sign-in wasn't said so"
+grep -q 'status=503' <<<"$out" || fail "a lapsed sign-in wasn't a 503"
+get credentials | jq -e --arg c "$signed_in" '.[] | select(.id == $c) | .config.signed_out.reason | contains("invalid_grant")' \
+  >/dev/null || fail "the credential isn't signed out"
+get dashboard | jq -e --arg d "${defs[cimd]}" '[.sign_ins[] | select(.definition == $d)] | length == 1' >/dev/null ||
+  fail "the dashboard doesn't list the lapsed sign-in"
+for scenario in cimd dcr manual; do
+  curl -fsS -X DELETE "$api/capabilities/${defs[$scenario]}" >/dev/null
+done
 
 step "the runtime restarts mid-turn"
 ctl wait "$id" --timeout 120

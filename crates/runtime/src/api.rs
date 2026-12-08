@@ -93,6 +93,10 @@ pub fn routes() -> Router<AppState> {
             "/capabilities/{id}",
             delete(delete_definition).patch(update_definition),
         )
+        .route(
+            "/capabilities/{id}/oauth",
+            get(crate::oauth::get_discovery).post(crate::oauth::start),
+        )
         .route("/credentials/{id}/default", post(default_credential))
         .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
         .route("/quotas", get(list_quotas))
@@ -1497,10 +1501,10 @@ async fn update_definition(
         return Err(bad_request(why));
     }
     if let Some(Some(credential)) = update.credential_id
-        && state.credentials.token(&user, credential).await?.is_none()
+        && !credential_fits(&state, &user, id, credential).await?
     {
         return Err(bad_request(
-            "credential_id isn't one of your token credentials",
+            "credential_id isn't one of your token credentials, or this capability's sign-in",
         ));
     }
     use crate::definitions::Updated;
@@ -1517,12 +1521,45 @@ async fn update_definition(
     }
 }
 
+/// Whether a definition may name `credential`: one of the owner's `token` credentials, or its own sign-in.
+async fn credential_fits(
+    state: &AppState,
+    user: &str,
+    definition: Uuid,
+    credential: Uuid,
+) -> ApiResult<bool> {
+    Ok(match state.credentials.get(user, credential).await? {
+        Some(row) if row.kind == crate::credentials::TOKEN => true,
+        Some(row) if row.kind == crate::credentials::OAUTH => {
+            crate::credentials::oauth_flow(&row).is_some_and(|flow| flow.definition == definition)
+        }
+        _ => false,
+    })
+}
+
 async fn delete_definition(
     State(state): State<AppState>,
     User(user): User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<impl IntoResponse> {
-    if crate::definitions::delete(&state.db, &user, id).await? {
+    // Held first, so a sign-in finishing now has either kept its credential already, read here, or waits and finds the
+    // definition gone.
+    let mut tx = state.db.begin().await?;
+    if crate::definitions::lock(&mut tx, &user, id)
+        .await?
+        .is_none()
+    {
+        return Err(not_found());
+    }
+    let sign_in = state.credentials.oauth_of_in(&mut *tx, &user, id).await?;
+    let deleted = crate::definitions::delete(&mut *tx, &user, id).await?;
+    tx.commit().await?;
+    if deleted {
+        // Its sign-in is for its server alone, so it goes with it.
+        if let Some(row) = sign_in {
+            state.credentials.revoke(&state.reach, &row).await;
+            state.credentials.delete(&user, row.id).await?;
+        }
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(not_found())
@@ -1674,6 +1711,10 @@ async fn delete_credential(
     User(user): User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<impl IntoResponse> {
+    // A sign-in is revoked where its authorization server says how, before it's forgotten (ADR 21, 2026-12-08).
+    if let Some(row) = state.credentials.oauth(&user, id).await? {
+        state.credentials.revoke(&state.reach, &row).await;
+    }
     if state.credentials.delete(&user, id).await? {
         // Its quota goes with it, from the meters too.
         state.quotas.send(&user, id, None);

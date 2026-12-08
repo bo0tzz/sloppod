@@ -100,7 +100,9 @@
           <Heading tag="h2" size="small" tabindex={-1} data-testid="settings-group-capabilities-heading">Capabilities</Heading>
           <CapabilitySection
             tokens={credentials.filter((credential) => credential.kind === 'token')}
+            signIns={credentials.filter((credential) => credential.kind === 'oauth')}
             version={credentialsVersion}
+            onSignedIn={refresh}
           />
         </section>
       {/if}

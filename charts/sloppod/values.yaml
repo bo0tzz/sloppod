@@ -94,6 +94,17 @@ auth:
   # Origins besides sloppod's own a browser may open /acp from, e.g. https://ui.example.com.
   allowedOrigins: []
 
+# sloppod's address outside the cluster, https, e.g. https://sloppod.example.com (ADR 21, 2026-12-08). Signing in to
+# MCP servers that only take OAuth needs it: authorization servers fetch sloppod's client ID metadata document at
+# <publicUrl>/oauth/client (route it past the authenticating proxy, see docs/deploy.md) and send the browser back to
+# <publicUrl>/oauth/callback. Changing it later makes sloppod another client to them, and every sign-in is done again.
+# Empty, signing in is off.
+publicUrl: ""
+
+oauth:
+  # What authorization servers' consent screens call sloppod.
+  clientName: sloppod
+
 memory:
   # Prepended to every memory namespace, e.g. `dev/` for a test install.
   namespacePrefix: ""
