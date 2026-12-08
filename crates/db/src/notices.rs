@@ -40,15 +40,26 @@ pub fn wait_notice(id: Uuid) -> String {
     format!("wait:{id}")
 }
 
+/// What became of a notice that must land once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    /// Queued, with its receipt.
+    Kept,
+    /// The session's queue took it before, under this claim or an earlier one: this copy is dropped.
+    Duplicate,
+    /// Its producer has a newer claim, or is finished: this copy is dropped.
+    Stale,
+}
+
 /// Keeps `queue` as session `session`'s queue if the notice `receipt` is for may still go: its producer still has the
-/// claim it was produced under and isn't finished, and the session's queue hasn't taken it under another. Says whether
-/// it was kept; `false` leaves everything as it was, and the notice is to be dropped.
+/// claim it was produced under and isn't finished, and the session's queue hasn't taken it under another. Anything
+/// but [`Saved::Kept`] leaves everything as it was, and the notice is to be dropped.
 pub async fn save_queue_once(
     db: &PgPool,
     session: Uuid,
     queue: &[Value],
     receipt: &Receipt,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Saved> {
     let mut tx = db.begin().await?;
     let current = match receipt.producer {
         Producer::Wait { id, claim } => sqlx::query_scalar::<_, i32>(
@@ -63,7 +74,7 @@ pub async fn save_queue_once(
         .is_some(),
     };
     if !current {
-        return Ok(false);
+        return Ok(Saved::Stale);
     }
     let taken = sqlx::query(
         "insert into notice_receipts (session_id, notice_id) values ($1, $2) on conflict do nothing",
@@ -75,9 +86,21 @@ pub async fn save_queue_once(
     .rows_affected()
         > 0;
     if !taken {
-        return Ok(false);
+        return Ok(Saved::Duplicate);
     }
     crate::db::save_queue(&mut *tx, session, queue).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Saved::Kept)
+}
+
+/// Whether session `session`'s log has the notice `notice_id`, as the hub records one that must land once.
+pub async fn logged(db: &PgPool, session: Uuid, notice_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from session_events where session_id = $1 \
+           and payload->'_meta'->'sloppod'->>'noticeId' = $2)",
+    )
+    .bind(session)
+    .bind(notice_id)
+    .fetch_one(db)
+    .await
 }

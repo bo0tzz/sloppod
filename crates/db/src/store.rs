@@ -84,7 +84,9 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         queue: &[Value],
         receipt: &crate::notices::Receipt,
-    ) -> sqlx::Result<bool>;
+    ) -> sqlx::Result<crate::notices::Saved>;
+    /// Whether the session's log has the notice `notice_id`, as the hub records one that must land once.
+    async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool>;
     /// Every session's kept queue, for after a restart.
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>>;
     /// Keeps questions the session's agent asked with `ask_user`, until they're answered.
@@ -236,8 +238,12 @@ impl SessionStore for PgStore {
         id: Uuid,
         queue: &[Value],
         receipt: &crate::notices::Receipt,
-    ) -> sqlx::Result<bool> {
+    ) -> sqlx::Result<crate::notices::Saved> {
         crate::notices::save_queue_once(&self.0, id, queue, receipt).await
+    }
+
+    async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
+        crate::notices::logged(&self.0, id, notice_id).await
     }
 
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
@@ -568,7 +574,7 @@ pub mod memory {
             id: Uuid,
             queue: &[Value],
             receipt: &crate::notices::Receipt,
-        ) -> sqlx::Result<bool> {
+        ) -> sqlx::Result<crate::notices::Saved> {
             if self
                 .fail_saving_queues
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -581,10 +587,21 @@ pub mod memory {
                 .unwrap()
                 .insert((id, receipt.notice_id()))
             {
-                return Ok(false);
+                return Ok(crate::notices::Saved::Duplicate);
             }
             self.save_queue(id, queue).await?;
-            Ok(true)
+            Ok(crate::notices::Saved::Kept)
+        }
+
+        async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
+            Ok(self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(session, _, payload)| {
+                    *session == id && payload["_meta"]["sloppod"]["noticeId"] == notice_id
+                }))
         }
 
         async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {

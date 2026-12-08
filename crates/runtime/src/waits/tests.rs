@@ -778,3 +778,35 @@ async fn a_stale_paused_worker_sends_nothing(db: PgPool) {
     assert!(!waits::told(&db, wait.id, stale.claim).await.unwrap());
     assert_eq!(copies(&db, s, &notice).await, (1, 1));
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_notice_kept_by_a_sender_that_stopped_before_logging_it_is_logged_once(db: PgPool) {
+    use sloppod_db::notices::{self, Saved};
+
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let wait = fired_wait(&db, s).await;
+    let notice = wait.notice.clone().unwrap();
+    let (a, b) = (replica(&db).await, replica(&db).await);
+    let first = waits::claim_notice(&db, wait.id, a).await.unwrap().unwrap();
+
+    // a's sender keeps the queue with the notice and its receipt, and stops before recording it in the log.
+    let queue = [json!({"blocks": [{"type": "text", "text": notice}], "notice": true})];
+    assert_eq!(
+        notices::save_queue_once(&db, s, &queue, &Receipt::wait(wait.id, first.claim))
+            .await
+            .unwrap(),
+        Saved::Kept
+    );
+    assert_eq!(copies(&db, s, &notice).await, (1, 0));
+
+    // b takes it over: the queue has it, so only the log gets it, once.
+    lapse(&db, a).await;
+    let second = waits::claim_notice(&db, wait.id, b).await.unwrap().unwrap();
+    let hub_b = hub(&db);
+    let receipt = Receipt::wait(wait.id, second.claim);
+    assert!(hub_b.notify_once(s, notice.clone(), &receipt).await);
+    assert_eq!(copies(&db, s, &notice).await, (1, 1));
+    assert!(hub_b.notify_once(s, notice.clone(), &receipt).await);
+    assert_eq!(copies(&db, s, &notice).await, (1, 1), "logged once");
+    assert!(waits::told(&db, wait.id, second.claim).await.unwrap());
+}

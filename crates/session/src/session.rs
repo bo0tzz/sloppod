@@ -20,7 +20,7 @@ use crate::db::SessionRow;
 use crate::limits;
 use crate::store::SessionStore;
 use sloppod_base::api_error::ErrorKind;
-use sloppod_db::notices::Receipt;
+use sloppod_db::notices::{Receipt, Saved};
 
 #[derive(Clone, Debug)]
 pub enum UiEvent {
@@ -2968,7 +2968,7 @@ impl Hub {
                 .await;
             (state.agent.clone(), held)
         };
-        self.record_notice(id, &notice.blocks[0], None).await;
+        self.record_notice(id, &notice.blocks[0], None, None).await;
         if let Some(agent) = agent {
             tokio::spawn(self.clone().run_queued(id, agent, None, vec![notice], held));
         }
@@ -3136,7 +3136,7 @@ impl Hub {
         // wouldn't settle.
         let finished = !act
             && matches!(self.store.get_session(id).await, Ok(Some(row)) if row.finished_at.is_some());
-        let (delivery, kept) = 'told: {
+        let (delivery, kept, recorded) = 'told: {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             let up = state.agent.is_some() && state.agent_session_id.is_some();
@@ -3161,14 +3161,20 @@ impl Hub {
             };
             let Some(receipt) = receipt else {
                 let kept = self.save_queue(id, &state).await;
-                break 'told (delivery, kept);
+                break 'told (delivery, kept, false);
             };
             match self
                 .store
                 .save_queue_once(id, &stored_queue(&state), receipt)
                 .await
             {
-                Ok(true) => (delivery, true),
+                // Recorded under the state lock, so a copy that comes meanwhile finds it in the log.
+                Ok(Saved::Kept) => {
+                    let notice_id = receipt.notice_id();
+                    self.record_notice(id, &blocks[0], summary.as_deref(), Some(&notice_id))
+                        .await;
+                    (delivery, true, true)
+                }
                 // Nothing was kept, so nothing goes: a copy is dropped, and a failure leaves it to the producer.
                 dropped => {
                     match delivery {
@@ -3182,8 +3188,11 @@ impl Hub {
                         }
                     }
                     return match dropped {
-                        Ok(_) => {
-                            tracing::info!(session = %id, notice = %receipt.notice_id(), "dropped a copy of a notice");
+                        Ok(saved) => {
+                            tracing::info!(session = %id, notice = %receipt.notice_id(), ?saved, "dropped a copy of a notice");
+                            if saved == Saved::Duplicate {
+                                self.log_missed_notice(id, &blocks[0], receipt).await;
+                            }
                             true
                         }
                         Err(e) => {
@@ -3194,19 +3203,35 @@ impl Hub {
                 }
             }
         };
-        self.deliver(id, delivery, blocks, summary, kept).await
+        if !recorded {
+            self.record_notice(id, &blocks[0], summary.as_deref(), None)
+                .await;
+        }
+        self.deliver(id, delivery, blocks, kept).await
     }
 
-    /// Records a notice that was queued or held for the agent, and sends it on its way.
+    /// Records a notice the session's queue took under an earlier copy whose sender stopped before recording it in the
+    /// log: the queue gets it to the agent, and this gets it to the transcript. Under the state lock, as the copy that
+    /// was kept records it.
+    async fn log_missed_notice(&self, id: Uuid, block: &Value, receipt: &Receipt) {
+        let notice_id = receipt.notice_id();
+        match self.store.notice_logged(id, &notice_id).await {
+            Ok(true) => {}
+            Ok(false) => self.record_notice(id, block, None, Some(&notice_id)).await,
+            Err(e) => {
+                tracing::warn!(session = %id, notice = %notice_id, error = %e, "reading whether a notice was logged")
+            }
+        }
+    }
+
+    /// Sends a notice that was queued or held for the agent, and recorded, on its way.
     async fn deliver(
         self: &Arc<Self>,
         id: Uuid,
         delivery: Delivery,
         blocks: Vec<Value>,
-        summary: Option<String>,
         kept: bool,
     ) -> bool {
-        self.record_notice(id, &blocks[0], summary.as_deref()).await;
         match delivery {
             Delivery::Queued(false) => {}
             // In the background, so whoever tells it doesn't wait for its pod. A no-op unless it's parked.
@@ -3232,11 +3257,21 @@ impl Hub {
         kept
     }
 
-    /// Shows a notice in the session's log as a message to the agent.
-    async fn record_notice(&self, id: Uuid, block: &Value, summary: Option<&str>) {
+    /// Shows a notice in the session's log as a message to the agent; `notice_id` for one that must land once, so a
+    /// later copy can tell whether it was logged.
+    async fn record_notice(
+        &self,
+        id: Uuid,
+        block: &Value,
+        summary: Option<&str>,
+        notice_id: Option<&str>,
+    ) {
         let mut sloppod = json!({"notice": true});
         if let Some(summary) = summary {
             sloppod["summary"] = json!(summary);
+        }
+        if let Some(notice_id) = notice_id {
+            sloppod["noticeId"] = json!(notice_id);
         }
         self.record(
             id,
@@ -4065,7 +4100,7 @@ impl Hub {
                 (start, !up, block)
             }
         };
-        self.record_notice(id, &block, None).await;
+        self.record_notice(id, &block, None, None).await;
         if let Some((agent, queued, held)) = start {
             self.broadcast_queue(id).await;
             tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
