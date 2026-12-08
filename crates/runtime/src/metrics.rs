@@ -5,7 +5,6 @@
 //! its per-session rate back from the quotas, rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -474,43 +473,6 @@ pub(crate) mod tests {
             running.in_turn[0].attributes
         );
     }
-}
-
-/// How many of a kind of connection are open now.
-#[derive(Debug, Default, Clone)]
-pub struct Counter(Arc<AtomicUsize>);
-
-impl Counter {
-    /// Counts one more open until what it returns is dropped.
-    pub fn open(&self) -> Opened {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Opened(self.0.clone())
-    }
-
-    pub fn get(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-/// One open connection, counted until it's dropped.
-#[derive(Debug)]
-pub struct Opened(Arc<AtomicUsize>);
-
-impl Drop for Opened {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-/// The connections a replica holds open (ADR 38), for its gauges.
-#[derive(Debug, Default)]
-pub struct Connections {
-    /// Supervisor links.
-    pub links: Counter,
-    /// UIs' `/acp` connections.
-    pub acp: Counter,
-    /// Sessions' `/mcp` streams of changes to their tools.
-    pub mcp_streams: Counter,
 }
 
 /// The gauges of what this replica holds (ADR 38): its hub's entries and its open connections, each with the

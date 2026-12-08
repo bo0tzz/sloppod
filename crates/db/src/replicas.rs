@@ -48,6 +48,15 @@ pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
     Ok(written.rows_affected() > 0)
 }
 
+/// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
+pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update runtime_replicas set draining = true where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Deletes the replica's row, as it stops: what it held is free at once rather than when its heartbeat ages.
 pub async fn deregister(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
     sqlx::query("delete from runtime_replicas where id = $1")
@@ -99,6 +108,11 @@ mod tests {
         assert_eq!(ids(alive(&db).await.unwrap()), [a]);
         assert!(heartbeat(&db, b).await.unwrap());
         assert_eq!(ids(alive(&db).await.unwrap()), [a, b]);
+
+        drain(&db, a).await.unwrap();
+        let rows = alive(&db).await.unwrap();
+        assert!(rows.iter().find(|r| r.id == a).unwrap().draining, "a draining replica is still alive");
+        assert!(!rows.iter().find(|r| r.id == b).unwrap().draining);
 
         deregister(&db, a).await.unwrap();
         assert!(!heartbeat(&db, a).await.unwrap(), "its row is gone");

@@ -8,7 +8,7 @@ use anyhow::Context;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use sloppod_contracts::{Decision, HttpRequest, RequestPolicy};
+use sloppod_contracts::{Decision, HttpRequest};
 
 use crate::credentials::MEMINI;
 use crate::{AppState, db};

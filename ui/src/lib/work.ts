@@ -1,4 +1,4 @@
-import type { WorkEvent, WorkItem, WorkLink, WorkState } from '#lib/api.ts';
+import type { WorkCost, WorkCosts, WorkEvent, WorkItem, WorkLink, WorkState } from '#lib/api.ts';
 import { clockTime } from '#lib/format.ts';
 
 /** Done or dropped: nothing more happens to it. */
@@ -211,4 +211,39 @@ export function itemRepositories(item: WorkItem, items: WorkItem[]): string[] {
     if (named.length > 0) return [...new Set(named)];
   }
   return [];
+}
+
+/**
+ * A cost (ADR 37) as a share of the account's five-hour window when the graph's costs say what a dollar takes of it,
+ * or else in dollars.
+ */
+export function costLabel(usd: number, costs: Pick<WorkCosts, 'window_per_dollar'>): string {
+  if (costs.window_per_dollar) {
+    const share = usd * costs.window_per_dollar * 100;
+    return `${share < 10 ? share.toFixed(1).replace(/\.0$/, '') : Math.round(share)}%`;
+  }
+  return `$${usd < 10 ? usd.toFixed(2) : Math.round(usd)}`;
+}
+
+/** What an item's cost says in a few characters: what it cost once done, or ≈ its estimate. */
+export function costShort(cost: WorkCost, costs: WorkCosts): string | null {
+  if (cost.actual !== null) return costLabel(cost.actual, costs);
+  if (cost.estimate) return `≈ ${costLabel(cost.estimate.usd, costs)}`;
+  return null;
+}
+
+/** What an item's cost says in full: what it cost and the estimate it started with, or its estimate and where that comes from. */
+export function costSentence(cost: WorkCost, costs: WorkCosts, items: Pick<WorkItem, 'id' | 'title'>[]): string | null {
+  const unit = costs.window_per_dollar ? ' of a window' : '';
+  if (cost.actual !== null) {
+    const started = cost.started === null ? '' : `; estimated at ≈ ${costLabel(cost.started, costs)} when its work started`;
+    return `Cost ${costLabel(cost.actual, costs)}${unit}${started}`;
+  }
+  const estimate = cost.estimate;
+  if (!estimate) return null;
+  const range = estimate.low < estimate.high ? ` (${costLabel(estimate.low, costs)}–${costLabel(estimate.high, costs)})` : '';
+  const under = estimate.ancestor ? items.find((i) => i.id === estimate.ancestor)?.title : null;
+  const from = under ? `${estimate.neighbours} items under ${under}` : `all ${estimate.neighbours} costed items`;
+  const model = estimate.model ? " and a model's reading" : "; no model's estimate yet";
+  return `≈ ${costLabel(estimate.usd, costs)}${unit}${range}, from ${from}${model}`;
 }

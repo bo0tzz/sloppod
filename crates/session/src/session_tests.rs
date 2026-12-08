@@ -153,6 +153,38 @@ impl Harness {
             .map(|m| m["id"].as_str().unwrap_or_default().to_owned())
             .collect()
     }
+
+    /// The ids of the user's steers on their way to the agent, as UIs are shown them.
+    async fn steering(&self) -> Vec<String> {
+        steering_of(&self.hub, self.id).await
+    }
+}
+
+/// The ids of the user's steers `hub` holds for the agent, as `_sloppod/queue` shows them.
+async fn steering_of(hub: &Hub, id: Uuid) -> Vec<String> {
+    queue_ids(&hub.replay(id).await.unwrap().queue, "steering")
+}
+
+/// The ids in one of a `_sloppod/queue` notification's lists.
+fn queue_ids(queue: &Value, list: &str) -> Vec<String> {
+    queue["params"][list]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| m["id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The steers each `_sloppod/queue` notification sent so far showed, in order.
+fn steering_sent(events: &mut tokio::sync::broadcast::Receiver<UiEvent>) -> Vec<Vec<String>> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            UiEvent::Notification { message, .. } if message["method"] == "_sloppod/queue" => {
+                Some(queue_ids(&message, "steering"))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The text of what a request sent the agent, without the line telling it the time.
@@ -327,9 +359,11 @@ async fn a_steered_message_is_kept_until_the_agent_takes_it() {
     let steering = h.next().await;
     assert_eq!(steering["method"], "_session/steering");
 
-    // Sent, but only in the runtime's hands until the agent answers: kept, and not in the log yet.
+    // Sent, but only in the runtime's hands until the agent answers: kept, and not in the log yet, but shown as steered
+    // in rather than not at all.
     assert_eq!(kept_texts(&h).await, ["First", "Steered"]);
     assert_eq!(h.user_messages(), [("First".to_owned(), false)]);
+    assert_eq!(h.steering().await, [queued[0].clone()]);
     // A UI that lost its connection meanwhile sends it again: it's had, and isn't queued twice.
     let resent = h
         .hub
@@ -347,6 +381,7 @@ async fn a_steered_message_is_kept_until_the_agent_takes_it() {
     steer.await.unwrap().unwrap();
     second.await.unwrap().unwrap();
     assert_eq!(kept_texts(&h).await, ["First"], "only the running turn's");
+    assert!(h.steering().await.is_empty(), "it's in the log now");
     assert_eq!(
         h.user_messages(),
         [("First".to_owned(), false), ("Steered".to_owned(), true)]
@@ -378,6 +413,7 @@ async fn a_steered_message_the_agent_never_got_goes_back_to_its_place_in_the_que
 
     // Back where it was, waiting, and not shown as received.
     assert_eq!(h.queued().await, queued);
+    assert!(h.steering().await.is_empty());
     assert_eq!(kept_texts(&h).await, ["First", "A", "B", "C"]);
     assert_eq!(h.user_messages(), [("First".to_owned(), false)]);
 
@@ -510,6 +546,33 @@ async fn steering_a_message_while_the_agent_is_down_leaves_it_queued() {
         h.user_messages(),
         [("First".to_owned(), false), ("Steered".to_owned(), false)]
     );
+}
+
+#[tokio::test]
+async fn the_uis_hear_the_queue_empty_when_an_agent_coming_up_runs_it() {
+    let mut h = Harness::ready().await;
+    let _first = h.prompt("First");
+    h.next().await;
+    let second = h.prompt("Queued");
+    wait_for_queue(&h, 1).await;
+    // Its agent restarts, for new MCP servers say, with the message still shown as queued.
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let mut events = h.hub.subscribe(h.id);
+
+    h.replace_agent().await;
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["First", "Queued"]);
+    let mut told = None;
+    while let Ok(event) = events.try_recv() {
+        if let UiEvent::Notification { message, .. } = event
+            && message["method"] == "_sloppod/queue"
+        {
+            told = Some(message["params"]["messages"].clone());
+        }
+    }
+    assert_eq!(told, Some(json!([])), "the UIs are told it ran");
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    second.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -747,6 +810,9 @@ async fn a_steer_the_agent_turns_into_a_prompt_still_carries_the_note() {
             "Also this".to_owned(),
         ]
     );
+    // A turn of its own, in the log like any other, rather than a steer still waiting.
+    assert!(h.steering().await.is_empty());
+    assert_eq!(h.user_messages(), [("Also this".to_owned(), false)]);
     h.respond(&turn, json!({"stopReason": "end_turn"})).await;
     steer.await.unwrap().unwrap();
 }
@@ -1034,14 +1100,19 @@ async fn a_direct_steer_is_logged_once_the_agent_takes_it_and_not_if_it_fails() 
         tokio::spawn(async move { hub.steer(id, params).await })
     };
 
-    // Kept while it's on its way, and logged once the agent has it.
+    // Kept while it's on its way, shown to UIs as steered in, and logged once the agent has it.
+    let mut events = h.hub.subscribe(h.id);
     let taken = steer("Taken");
     let steering = h.next().await;
     assert_eq!(kept_texts(&h).await, ["First", "Taken"]);
     assert_eq!(h.user_messages(), [("First".to_owned(), false)]);
+    let shown = h.steering().await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(steering_sent(&mut events), [shown]);
     h.respond(&steering, json!({"outcome": "injected"})).await;
     taken.await.unwrap().unwrap();
     assert_eq!(kept_texts(&h).await, ["First"], "only the running turn's");
+    assert_eq!(steering_sent(&mut events), [Vec::<String>::new()]);
 
     // One the agent never got errors, isn't logged, and isn't kept: the client has it to send again.
     let lost = steer("Lost");
@@ -1051,6 +1122,8 @@ async fn a_direct_steer_is_logged_once_the_agent_takes_it_and_not_if_it_fails() 
     assert!(lost.await.unwrap().is_err());
     assert_eq!(kept_texts(&h).await, ["First"], "only the running turn's");
     assert!(h.queued().await.is_empty());
+    assert!(h.steering().await.is_empty());
+    assert_eq!(steering_sent(&mut events).last(), Some(&Vec::new()));
     assert_eq!(
         h.user_messages(),
         [("First".to_owned(), false), ("Taken".to_owned(), true)]
@@ -3117,6 +3190,10 @@ async fn a_steered_message_a_restart_cut_off_goes_back_to_the_queue() {
         .await;
     assert_eq!(kept_texts(&h).await, ["Steered"]);
     assert_eq!(h.user_messages(), [("First".to_owned(), false)]);
+    assert!(
+        steering_of(&hub, h.id).await.is_empty(),
+        "it's queued again"
+    );
 
     let answer =
         json!({"jsonrpc": "2.0", "id": turn_request["id"], "result": {"stopReason": "end_turn"}});
@@ -3148,6 +3225,7 @@ async fn a_steered_message_a_restart_left_open_is_logged_once_the_agent_takes_it
     )
     .await;
     assert_eq!(kept_texts(&h).await, ["Steered"]);
+    assert_eq!(steering_of(&hub, h.id).await, queued, "still on its way");
 
     let answer = json!({"jsonrpc": "2.0", "id": steering["id"], "result": {"outcome": "injected"}});
     from_agent(&hub, h.id, &agent, answer).await;
@@ -3156,6 +3234,7 @@ async fn a_steered_message_a_restart_left_open_is_logged_once_the_agent_takes_it
         h.user_messages(),
         [("First".to_owned(), false), ("Steered".to_owned(), true)]
     );
+    assert!(steering_of(&hub, h.id).await.is_empty());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !std::iter::from_fn(|| to_agent.try_recv().ok())
@@ -4997,4 +5076,16 @@ async fn a_session_nothing_needs_has_its_entry_dropped_once_quiet() {
     let agent = Arc::new(AgentConn::new(mpsc::unbounded_channel().0));
     h.hub.attach_agent(h.id, agent).await;
     assert_eq!(h.hub.entries(), 1);
+}
+
+#[tokio::test]
+async fn a_container_end_is_news_once() {
+    let h = Harness::ready().await;
+    let at = START.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    assert!(h.hub.first_told_of_container_end(h.id, at));
+    assert!(!h.hub.first_told_of_container_end(h.id, at));
+    assert!(
+        h.hub
+            .first_told_of_container_end(h.id, at + chrono::TimeDelta::minutes(30))
+    );
 }

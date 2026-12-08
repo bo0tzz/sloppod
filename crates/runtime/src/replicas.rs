@@ -47,3 +47,10 @@ pub async fn forget_dead(db: &PgPool) {
         tracing::warn!(error = %e, "forgetting dead runtime replicas");
     }
 }
+
+/// Marks the replica as draining, as it starts to stop.
+pub async fn drain(db: &PgPool, id: Uuid) {
+    if let Err(e) = replicas::drain(db, id).await {
+        tracing::warn!(replica = %id, error = %e, "marking the runtime replica as draining");
+    }
+}

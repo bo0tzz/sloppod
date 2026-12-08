@@ -1,8 +1,5 @@
 //! The agents sessions run, each through its ACP adapter (ADR 9).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use sloppod_contracts::{
     AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, NeededCredential, RepoGrant,
@@ -12,8 +9,8 @@ use sloppod_protocol::link::RUNTIME_INFO;
 
 use crate::credentials::{CHATGPT, CLAUDE};
 
-/// Credentials in the pod are placeholders; the authorizer attaches the real ones (ADR 11).
-pub const PLACEHOLDER: &str = "sloppod-placeholder";
+pub use sloppod_state::adapter::{Agents, PLACEHOLDER};
+
 const OAUTH_PLACEHOLDER: &str = "sk-ant-oat01-sloppod-placeholder";
 const MEMINI_PLUGIN: &str = "/opt/sloppod/plugins/memini";
 /// Claude Code's hook for shell commands: the supervisor, which is on every session image, reading the call (#339).
@@ -32,26 +29,6 @@ const DISALLOWED_TOOLS: &[&str] = &[
     "ExitWorktree",
     "AskUserQuestion",
 ];
-
-/// The agents sessions can run, by name.
-#[derive(Default, Clone)]
-pub struct Agents {
-    by_name: HashMap<String, Arc<dyn AgentAdapter>>,
-}
-
-impl Agents {
-    pub fn register(&mut self, adapter: Arc<dyn AgentAdapter>) {
-        self.by_name.insert(adapter.agent(), adapter);
-    }
-
-    pub fn get(&self, agent: &str) -> Option<&Arc<dyn AgentAdapter>> {
-        self.by_name.get(agent)
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
-    }
-}
 
 /// What every agent is told about the session it runs in, in sections that depend on what the session is for
 /// (`SessionRole`). `subagents` says whether the agent has built-in subagents of its own, as Claude Code does, and
@@ -266,6 +243,9 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     The user isn't watching every turn; they read your messages when they come back, possibly hours later.\n\
     - Nothing you propose or ask blocks you: proposals are reviewed and questions answered in their own time. Carry \
     on with work that doesn't depend on them, and when you stop, say what you're waiting on.\n\
+    - Do a check, lookup or follow-up that's cheap, in the task and needs no decision of theirs before you reply, \
+    rather than offering it or reporting it unchecked: an offer costs them a round trip. Offer only what's \
+    expensive, out of scope, outward-facing, irreversible or theirs to decide, through `ask_user`.\n\
     - To ask the user something, call `ask_user`. It doesn't wait; the answer arrives later as a message. Use it for \
     decisions you can't make yourself, not to report progress or to ask leave for what the task already covers. Your \
     own recommendation isn't the user's decision until they've answered. A question that no longer applies (they \
@@ -897,6 +877,8 @@ pub(crate) fn full_prompt() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use sloppod_contracts::SessionContext;
 
     use super::*;

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -13,9 +13,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec};
-use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, PostParams};
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{AgentContext, InferenceContext, MemoryContext};
@@ -30,12 +27,12 @@ use uuid::Uuid;
 
 use crate::adapter::{self, PLACEHOLDER};
 use crate::placement::WORKDIR;
-use crate::pods::SESSION_LABEL;
 use crate::session::Hub;
 use crate::traces::StartStage;
 use crate::{AppState, db};
 
 pub use sloppod_session::agent::{AgentConn, RpcError, from_agent};
+pub(crate) use sloppod_state::identity::authenticate;
 
 pub const REPO_DIR: &str = "/workspace/repo";
 /// Where sessions without a repository work.
@@ -84,53 +81,6 @@ pub async fn handler(
     ws.max_message_size(256 << 20)
         .max_frame_size(256 << 20)
         .on_upgrade(move |socket| run(state, session, socket))
-}
-
-/// The session whose pod a ServiceAccount token was issued to, checked by the Kubernetes API.
-pub(crate) async fn authenticate(state: &AppState, token: &str) -> anyhow::Result<Uuid> {
-    let review = TokenReview {
-        spec: TokenReviewSpec {
-            token: Some(token.to_owned()),
-            audiences: Some(vec!["sloppod".into()]),
-        },
-        ..Default::default()
-    };
-    let review = Api::<TokenReview>::all(state.kube.clone())
-        .create(&PostParams::default(), &review)
-        .await?;
-    let status = review.status.context("token review without status")?;
-    if status.authenticated != Some(true) {
-        bail!(
-            "token not authenticated: {}",
-            status.error.unwrap_or_default()
-        );
-    }
-    let user = status.user.context("token review without user")?;
-    let expected = format!(
-        "system:serviceaccount:{}:{}",
-        state.config.namespace, state.config.session_service_account
-    );
-    if user.username.as_deref() != Some(expected.as_str()) {
-        bail!("unexpected identity {:?}", user.username);
-    }
-    let pod = user
-        .extra
-        .as_ref()
-        .and_then(|e| e.get("authentication.kubernetes.io/pod-name"))
-        .and_then(|v| v.first())
-        .context("token is not bound to a pod")?;
-    if let Some(session) = state.pods.session_for_pod(pod) {
-        return Ok(session);
-    }
-    let pod = Api::<Pod>::namespaced(state.kube.clone(), &state.config.namespace)
-        .get(pod)
-        .await?;
-    pod.metadata
-        .labels
-        .as_ref()
-        .and_then(|l| l.get(SESSION_LABEL))
-        .and_then(|s| s.parse().ok())
-        .context("pod is not a session pod")
 }
 
 /// How much of a transcript file the runtime reads at once while sending it.
@@ -662,6 +612,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::AgentStarted { missing, stages } => {
                 trace_pod_start(&state, session_id);
+                tell_of_container_end(&state, session_id);
                 state.traces.reached(session_id, StartStage::AgentStarted);
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
@@ -953,6 +904,91 @@ fn trace_pod_start(state: &AppState, session: Uuid) {
             state.traces.reached_at(session, stage, at);
         }
     }
+}
+
+/// How long after its pod's container ended an agent starting is told of it; one starting later was started for
+/// another reason.
+const CONTAINER_END_NEWS_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+
+/// How many times, and how often, the pod watch is looked at for the container's end when an agent starts: it runs
+/// apart from the link, so it may not have seen the end yet.
+const CONTAINER_END_LOOKS: u32 = 15;
+const CONTAINER_END_LOOK_EVERY: Duration = Duration::from_secs(2);
+
+/// Tells an agent starting in a pod whose container just ended what happened: the end took the agent and every command
+/// it ran with it, which an agent otherwise puts down to whatever it last heard of, such as a restart for new tools.
+/// Out of memory, the kubelet kills the whole container, not just the process that went over.
+fn tell_of_container_end(state: &AppState, session: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let pods = state.pods.clone();
+        let found = find_container_end(
+            || pods.session_pod(session),
+            CONTAINER_END_LOOKS,
+            CONTAINER_END_LOOK_EVERY,
+        )
+        .await;
+        if let Some((at, notice)) = found
+            && state.hub.first_told_of_container_end(session, at)
+        {
+            tracing::info!(%session, "telling the agent its container ended");
+            state.hub.notify(session, notice).await;
+        }
+    });
+}
+
+/// Looks at the session's pod up to `looks` times, `every` apart, for a recent end of its container, and says what
+/// to tell the agent of it once it finds one.
+async fn find_container_end(
+    pod: impl Fn() -> Option<crate::pods::SessionPod>,
+    looks: u32,
+    every: Duration,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    for look in 0..looks {
+        if look > 0 {
+            tokio::time::sleep(every).await;
+        }
+        if let Some(found) = pod().and_then(|pod| container_end_notice(&pod, chrono::Utc::now())) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// What an agent starting in `pod` is told of its container's end, and when that was; nothing when it didn't end
+/// lately.
+fn container_end_notice(
+    pod: &crate::pods::SessionPod,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    let ended = pod.container_ended.as_ref()?;
+    let at = ended.at?;
+    if now - at > CONTAINER_END_NEWS_FOR {
+        return None;
+    }
+    let why = match (ended.reason.as_deref(), &pod.memory_limit) {
+        (Some("OOMKilled"), Some(limit)) => {
+            format!(" because it ran out of memory (its limit is {limit})")
+        }
+        (Some("OOMKilled"), None) => " because it ran out of memory".to_owned(),
+        (Some(reason), _) => format!(" ({reason}, exit code {})", ended.exit_code),
+        (None, _) => format!(" (exit code {})", ended.exit_code),
+    };
+    let memory = if ended.reason.as_deref() == Some("OOMKilled") {
+        " Running out of memory ends everything in the container, not just the largest process, so run less at once: \
+         fewer parallel jobs, one large build at a time, less debug info."
+    } else {
+        ""
+    };
+    Some((
+        at,
+        format!(
+            "sloppod: your session's container ended{why} and was started again. That ended your agent and every \
+             command it had running, background ones too: a command whose output stops partway was killed, not \
+             finished. Your working tree and files are intact. Check what had finished, then run again what you \
+             still need.{memory}"
+        ),
+    ))
 }
 
 async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str) {
@@ -1389,5 +1425,85 @@ mod git_identity_tests {
                 }],
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pods::{ContainerEnd, SessionPod};
+
+    fn pod(reason: Option<&str>, at: chrono::DateTime<chrono::Utc>) -> SessionPod {
+        SessionPod {
+            image: "session".into(),
+            made: None,
+            scheduled: None,
+            ready_to_start: None,
+            container_started: None,
+            container_ended: Some(ContainerEnd {
+                reason: reason.map(Into::into),
+                exit_code: 137,
+                at: Some(at),
+            }),
+            memory_limit: Some("4Gi".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_container_end_is_found_once_the_pod_watch_catches_up() {
+        let ended = chrono::Utc::now() - chrono::TimeDelta::seconds(5);
+        let looked = std::sync::atomic::AtomicU32::new(0);
+        // The watch still has the container running for the first two looks.
+        let pod = || {
+            let mut pod = pod(Some("OOMKilled"), ended);
+            if looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                pod.container_ended = None;
+            }
+            Some(pod)
+        };
+        let found = find_container_end(pod, 5, Duration::from_millis(1)).await;
+        assert_eq!(found.map(|(at, _)| at), Some(ended));
+        assert_eq!(looked.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        // One that never shows is given up on.
+        let looked = std::sync::atomic::AtomicU32::new(0);
+        let never = || {
+            looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        };
+        assert_eq!(
+            find_container_end(never, 5, Duration::from_millis(1)).await,
+            None
+        );
+        assert_eq!(looked.load(std::sync::atomic::Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn an_agent_starting_after_its_container_ended_is_told_why() {
+        let now = chrono::Utc::now();
+        let ended = now - chrono::TimeDelta::minutes(2);
+
+        let (at, oom) = container_end_notice(&pod(Some("OOMKilled"), ended), now).unwrap();
+        assert_eq!(at, ended);
+        assert!(
+            oom.contains("ran out of memory (its limit is 4Gi)"),
+            "{oom}"
+        );
+        assert!(oom.contains("background ones too"), "{oom}");
+        assert!(oom.contains("run less at once"), "{oom}");
+
+        let (_, error) = container_end_notice(&pod(Some("Error"), ended), now).unwrap();
+        assert!(error.contains("ended (Error, exit code 137)"), "{error}");
+        assert!(!error.contains("memory"), "{error}");
+
+        // One that ended long ago isn't news to an agent starting now, nor is a container that never ended.
+        let long_ago = now - chrono::TimeDelta::hours(1);
+        assert_eq!(
+            container_end_notice(&pod(Some("OOMKilled"), long_ago), now),
+            None
+        );
+        let mut running = pod(None, ended);
+        running.container_ended = None;
+        assert_eq!(container_end_notice(&running, now), None);
     }
 }

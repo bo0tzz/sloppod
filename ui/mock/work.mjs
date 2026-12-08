@@ -15,6 +15,8 @@ const events = [];
 /** Autopilot settings by graph, and every run (ADR 32). */
 const autopilotSettings = new Map();
 const autopilotRuns = [];
+/** What each graph's items cost (ADR 37), as `/_mock/costs` sets them; a graph with none set has no query API. */
+const graphCosts = new Map();
 /** A run before its digest (#137) and the quota it kept: none of it. */
 const NO_DIGEST = { quota_at_start: null, quota_at_stop: null, digest_session: null, digest: null, digest_at: null, digest_error: null };
 
@@ -304,6 +306,10 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
       }
       if (sub === 'autopilot') return autopilotRoute(id, other, parts[5]);
       if (sub === 'frontier' && method === 'GET') return [200, frontier(id).map(view)];
+      if (sub === 'costs' && method === 'GET') {
+        const none = { available: false, costed: 0, enough: false, least: 10, spread: null, account: null, window_per_dollar: null, items: {} };
+        return [200, graphCosts.get(id) ?? none];
+      }
       if (sub === 'history' && method === 'GET') return [200, events.filter((e) => e.graph_id === id)];
       if (sub === 'items' && method === 'POST') {
         const body = await readBody(req);
@@ -649,6 +655,12 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
 }
 
 /** A graph's items, oldest first, for the mock agent's plan proposals. */
+/** Sets what a graph's items cost: `docs/api.md`'s `WorkCosts`, given in part. */
+export function setCosts(graph, costs) {
+  graphCosts.set(graph, { available: true, costed: 0, enough: false, least: 10, spread: null, account: null, window_per_dollar: null, items: {}, ...costs });
+  return graphCosts.get(graph);
+}
+
 export const itemsOf = (graph) => graphItems(graph).map(view);
 
 /** One of the user's items, as the API shows it, or undefined. */

@@ -3,8 +3,7 @@
 //! client, so the owner's subscription is used as it's meant to be. Judgements are advisory: they can make sloppod
 //! tell someone something, never authorize anything.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -16,6 +15,8 @@ use crate::link::AgentConn;
 use crate::{AppState, db, events, lifecycle};
 use sloppod_protocol::link::COMMANDS_EVERY;
 
+pub use sloppod_state::inference::Inference;
+
 pub(crate) const MODEL: &str = "claude-haiku-5-5";
 /// The session image links Claude Code here.
 const CLAUDE: &str = "/usr/local/bin/claude";
@@ -24,81 +25,41 @@ const CONFIG_DIR: &str = "/workspace/.judge";
 const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long to wait for a utility session's agent to be up, e.g. after waking it.
 const UP_TIMEOUT: Duration = Duration::from_secs(180);
-/// A utility session asked nothing for this long is parked.
-const PARK_AFTER: Duration = Duration::from_secs(600);
 
-#[derive(Default)]
-pub struct Inference {
-    /// One judgement at a time per owner.
-    owners: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// When each utility session was last asked something.
-    last_used: StdMutex<HashMap<Uuid, Instant>>,
-    /// Sessions sent a turn-end notice: the next turn that ends there is the answer to it, and isn't checked.
-    nudged: StdMutex<std::collections::HashSet<Uuid>>,
-}
-
-impl Inference {
-    /// Asks the owner's utility session for a judgement: `prompt` must ask for JSON only, and the reply is that JSON.
-    /// `purpose` is for logs.
-    pub async fn judge(
-        &self,
-        state: &AppState,
-        owner: &str,
-        purpose: &str,
-        prompt: &str,
-    ) -> anyhow::Result<Value> {
-        let one_at_a_time = self.lock(owner);
-        let _turn = one_at_a_time.lock().await;
-        let session = utility_session(state, owner).await?;
-        self.used(session);
-        let agent = agent_up(state, session).await?;
-        let command = [CLAUDE, "-p", "--model", MODEL, "--output-format", "json"]
-            .map(str::to_owned)
-            .to_vec();
-        let env = vec![
-            ("CLAUDE_CONFIG_DIR".to_owned(), CONFIG_DIR.to_owned()),
-            (
-                "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
-                "judgements".to_owned(),
-            ),
-        ];
-        let output = agent
-            .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
-            .await
-            .map_err(anyhow::Error::msg);
-        self.used(session);
-        let verdict = output.and_then(|output| reply(&output));
-        match &verdict {
-            Ok(_) => tracing::info!(%owner, purpose, "judgement"),
-            Err(e) => tracing::warn!(%owner, purpose, error = %e, "judgement failed"),
-        }
-        verdict
+/// Asks the owner's utility session for a judgement: `prompt` must ask for JSON only, and the reply is that JSON.
+/// `purpose` is for logs.
+pub async fn judge(
+    state: &AppState,
+    owner: &str,
+    purpose: &str,
+    prompt: &str,
+) -> anyhow::Result<Value> {
+    let one_at_a_time = state.inference.lock(owner);
+    let _turn = one_at_a_time.lock().await;
+    let session = utility_session(state, owner).await?;
+    state.inference.used(session);
+    let agent = agent_up(state, session).await?;
+    let command = [CLAUDE, "-p", "--model", MODEL, "--output-format", "json"]
+        .map(str::to_owned)
+        .to_vec();
+    let env = vec![
+        ("CLAUDE_CONFIG_DIR".to_owned(), CONFIG_DIR.to_owned()),
+        (
+            "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
+            "judgements".to_owned(),
+        ),
+    ];
+    let output = agent
+        .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
+        .await
+        .map_err(anyhow::Error::msg);
+    state.inference.used(session);
+    let verdict = output.and_then(|output| reply(&output));
+    match &verdict {
+        Ok(_) => tracing::info!(%owner, purpose, "judgement"),
+        Err(e) => tracing::warn!(%owner, purpose, error = %e, "judgement failed"),
     }
-
-    fn lock(&self, owner: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.owners
-            .lock()
-            .unwrap()
-            .entry(owner.to_owned())
-            .or_default()
-            .clone()
-    }
-
-    fn used(&self, session: Uuid) {
-        self.last_used
-            .lock()
-            .unwrap()
-            .insert(session, Instant::now());
-    }
-
-    /// Whether a utility session hasn't been asked anything for a while.
-    fn idle(&self, session: Uuid) -> bool {
-        self.last_used
-            .lock()
-            .unwrap()
-            .get(&session)
-            .is_none_or(|at| at.elapsed() >= PARK_AFTER)
-    }
+    verdict
 }
 
 /// The JSON a judgement answered with: Claude Code's JSON output carries the model's reply in `result`, which may
@@ -238,11 +199,7 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         None => turn_end_prompt(&message, &in_flight),
     };
     let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
-    let Ok(verdict) = state
-        .inference
-        .judge(state, &session.owner, "turn-end", &prompt)
-        .await
-    else {
+    let Ok(verdict) = judge(state, &session.owner, "turn-end", &prompt).await else {
         state.events.emit(id, judged(None, false));
         return;
     };

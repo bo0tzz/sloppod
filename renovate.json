@@ -317,7 +317,7 @@
       "automerge": true
     },
     {
-      "description": "Agent adapters and the memini plugin decide agent behaviour that dev/e2e.sh barely covers (the Codex adapter and memini not at all); weekly, one PR each, reviewed by hand",
+      "description": "Agent adapters and the memini plugin decide agent behaviour that dev/e2e.sh barely covers (the Codex adapter and memini not at all); weekly, one PR each, reviewed by hand. Outside the concurrent PR limit: with ten PRs open, it held the adapters back from 0.97 to 0.115",
       "matchPackageNames": [
         "@agentclientprotocol/claude-agent-acp",
         "@agentclientprotocol/codex-acp",
@@ -326,6 +326,7 @@
       "schedule": [
         "* 0-5 * * 1"
       ],
+      "prConcurrentLimit": 0,
       "automerge": false
     },
     {
