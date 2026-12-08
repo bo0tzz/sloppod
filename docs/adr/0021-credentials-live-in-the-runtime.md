@@ -102,7 +102,7 @@ The runtime follows what the metadata advertises. It doesn't try CIMD with an au
 **What it extends.**
 - `sloppod_base::credential_kinds` gets `OAUTH`.
 - `sloppod_accounts::credentials` gets minting an `oauth` credential's access token, with the refresh and its lock, beside the ChatGPT login's.
-- `crates/runtime/src/definitions.rs`: `token_header` takes an `oauth` credential as well as a `token` one. `forward` checks the resource, retries once after a `401`, and turns a server's `401`, and a `403` with `insufficient_scope`, into the refusals above. A definition's `credential_id` may name either kind.
+- `crates/provisions/src/definitions.rs`: `token_header` takes an `oauth` credential as well as a `token` one. `forward` checks the resource, retries once after a `401`, and turns a server's `401`, and a `403` with `insufficient_scope`, into the refusals above. A definition's `credential_id` may name either kind.
 - A new `crates/runtime/src/oauth.rs`: discovery, the registrations, starting a sign-in, the callback and the document. Its fetches go through `Reach` with the #349 checks.
 - A migration for pending sign-ins.
 - `crates/observe`'s config gets `public_url` and `oauth_client_name`.
