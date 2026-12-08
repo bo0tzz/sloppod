@@ -5535,3 +5535,27 @@ async fn a_cancel_lost_with_its_link_goes_again_on_the_next() {
     assert_eq!(reported, ["answered"]);
     drop(turn);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_the_hubs_cancel_on_the_next_link_is_still_the_hubs() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(cancels(&mut h.to_agent), 1);
+
+    // The old link delivered the cancel; the agent's answer comes on the new link as soon as it's up.
+    let (new, _to_new) = reconnect(&h, &request).await;
+    let answer =
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "cancelled"}});
+    from_agent(&h.hub, h.id, &new, answer).await;
+    until_ended(&h).await;
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let reported: Vec<_> = settled.lock().unwrap().iter().map(|s| s.2).collect();
+    assert_eq!(reported, ["answered"]);
+    drop(turn);
+}

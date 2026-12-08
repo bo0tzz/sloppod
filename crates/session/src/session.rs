@@ -1494,17 +1494,28 @@ impl Hub {
                         && silent == request
                     {
                         state.silent_since = Some(since);
-                        // A cancel sent on the link that went may never have reached the agent: it goes again on
-                        // this one.
-                        if state
+                        let cancelled = state
                             .force_settled
                             .as_ref()
-                            .is_some_and(|s| s.request == request)
-                        {
-                            state.force_settled = None;
-                        }
-                        let after = *self.settle_silent_after.lock().unwrap();
-                        if let Some(after) = after {
+                            .is_some_and(|s| s.request == request);
+                        if cancelled {
+                            // The hub's cancel stays the hub's on this link, whose answer may be to it; and since it
+                            // may never have reached the agent, it goes again here.
+                            agent.notify(
+                                "session/cancel",
+                                json!({"sessionId": state.agent_session_id}),
+                            );
+                            state.force_settled = Some(Settling {
+                                agent: agent.clone(),
+                                request,
+                                since,
+                            });
+                            let hub = self.clone();
+                            let agent = agent.clone();
+                            tokio::spawn(async move {
+                                hub.report_if_unanswered(id, agent, request, since).await
+                            });
+                        } else if let Some(after) = *self.settle_silent_after.lock().unwrap() {
                             tokio::spawn(self.clone().settle_if_silent(id, since, after));
                         }
                     }
@@ -3397,8 +3408,20 @@ impl Hub {
             });
             break (agent, request);
         };
+        self.report_if_unanswered(id, agent, request, since).await;
+    }
+
+    /// Reports the hub's cancel of the silent prompt `request` on `agent` as unanswered if it still is after
+    /// [`CANCEL_ANSWERED_WITHIN`]: answered, the turn has ended; its link gone, a reconnect that still has the prompt
+    /// sends the cancel again, and reports on its own.
+    async fn report_if_unanswered(
+        &self,
+        id: Uuid,
+        agent: Arc<AgentConn>,
+        request: i64,
+        since: tokio::time::Instant,
+    ) {
         tokio::time::sleep(CANCEL_ANSWERED_WITHIN).await;
-        // Answered, the turn has ended; its link gone, a reconnect that still has the prompt sends the cancel again.
         let unanswered = {
             let live = self.live(id);
             let state = live.state.lock().await;
