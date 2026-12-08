@@ -177,17 +177,6 @@ impl AgentConn {
         let _ = self.tx.send(ToSupervisor::AgentReady(ready));
     }
 
-    /// Whether the supervisor restarts the agent when asked.
-    pub fn can_restart(&self) -> bool {
-        self.restarts.load(Ordering::Relaxed)
-    }
-
-    /// Takes the reply of request `id` while it still waits for the agent's answer, so the agent's own answer can't
-    /// reach it any more; `None` once that answer came or the link went.
-    pub fn claim_reply(&self, id: i64) -> Option<oneshot::Sender<Result<Value, RpcError>>> {
-        self.pending.lock().expect("pending lock").remove(&id)
-    }
-
     pub fn allow_restart(&self) {
         self.restarts.store(true, Ordering::Relaxed);
     }

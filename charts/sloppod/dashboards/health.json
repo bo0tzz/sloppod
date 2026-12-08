@@ -358,7 +358,7 @@
     {
       "type": "timeseries",
       "title": "Turns settled for silence",
-      "description": "Turns the runtime cancelled because the agent went silent after the turn's last model call, with nothing in flight (#633): claude-agent-acp never answered them.",
+      "description": "Turns the runtime cancelled because the agent went silent after the turn's last model call, with nothing in flight (#633). answered: the turn ended with the cancel; unanswered: the agent ignored the cancel too, and the turn waits for a Stop.",
       "datasource": {
         "type": "prometheus",
         "uid": "${metrics}"
@@ -370,9 +370,9 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.turn.settled_by) (increase(sloppod.events{event.name=\"sloppod.turn.force_settled\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "expr": "sum by (sloppod.turn.cancel) (increase(sloppod.events{event.name=\"sloppod.turn.force_settled\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
           "refId": "A",
-          "legendFormat": "{{sloppod.turn.settled_by}}",
+          "legendFormat": "cancel {{sloppod.turn.cancel}}",
           "range": true,
           "instant": false,
           "format": "time_series"

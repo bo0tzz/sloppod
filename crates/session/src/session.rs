@@ -269,11 +269,13 @@ struct LiveState {
     /// When the agent was last seen busy in a way its updates don't show: commands running by its supervisor's count,
     /// or a permission request or question opening or closing. Silence counts from no earlier than this.
     busy_at: Option<tokio::time::Instant>,
-    /// The hub cancelled the running turn for its silence, which began then: the `cancelled` it ends with isn't
-    /// someone's Stop.
-    force_settled: Option<tokio::time::Instant>,
+    /// The hub cancelled the prompt with this request id for its silence, which began then: the `cancelled` it ends
+    /// with isn't someone's Stop.
+    force_settled: Option<(i64, tokio::time::Instant)>,
     /// The request id of the running turn's `session/prompt`, sent or adopted.
     prompt_request: Option<i64>,
+    /// A prompt's silence, kept when its link went, for the next link to go on with if it still has that prompt open.
+    silent_before_link_lost: Option<(i64, tokio::time::Instant)>,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
     /// saw, so no turn's end is missed between its looks.
     turns_ended: u64,
@@ -339,6 +341,7 @@ impl LiveState {
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
     /// as after a restart. (A steer's sender puts it back itself when its answer is dropped.)
     fn link_lost(&mut self) {
+        self.silent_before_link_lost = self.prompt_request.zip(self.silent_since);
         for held in self
             .in_flight
             .iter_mut()
@@ -353,13 +356,18 @@ impl Live {
     /// Records how many questions and permission requests `state` has open, for [`Hub::session_api`], after one opened
     /// or closed.
     fn sync_asks(&self, state: &mut LiveState) {
-        state.busy_at = Some(tokio::time::Instant::now());
         let questions = state
             .permissions
             .values()
             .filter(|p| p.method == "elicitation/create")
             .count();
-        *self.asks.lock().expect("hub lock") = (questions, state.permissions.len() - questions);
+        let now = (questions, state.permissions.len() - questions);
+        let mut asks = self.asks.lock().expect("hub lock");
+        // One opening or closing is work a silent turn may have waited on (#633).
+        if *asks != now {
+            state.busy_at = Some(tokio::time::Instant::now());
+        }
+        *asks = now;
     }
 
     /// How many of the agent's commands are running, if its supervisor says.
@@ -388,7 +396,7 @@ impl Live {
         state.tools.clear();
         state.background.turn_ended();
         state.silent_since = None;
-        state.force_settled = None;
+        // `force_settled` stays: it names its prompt, whose answer may come on the next link.
         state.prompt_request = None;
         self.boundary.notify_waiters();
     }
@@ -619,11 +627,11 @@ pub type UsageSeen =
 pub type LimitHit =
     Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = limits::Next> + Send>> + Send + Sync>;
 
-/// Called when a turn that went silent after its last model call has been settled by the hub (#633), with how long it
-/// was silent and how it was settled: `cancelled`, or `restarted` when the agent didn't answer the cancel either.
+/// Called when the hub's cancel of a turn that went silent after its last model call (#633) is `answered`, the turn
+/// having ended with it, or still `unanswered` after [`CANCEL_ANSWERED_WITHIN`]; with how long it was silent.
 pub type ForceSettled = Arc<dyn Fn(Uuid, std::time::Duration, &'static str) + Send + Sync>;
 
-/// How long the hub waits for an agent to answer the cancel of a silent turn before restarting it (#633).
+/// How long the hub waits for an agent to answer the cancel of a silent turn before reporting it unanswered (#633).
 pub const CANCEL_ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What an agent's update says of its turn going silent after its last model call (#633).
@@ -1464,6 +1472,17 @@ impl Hub {
                     state.loading = false;
                     state.turn_running = true;
                     state.prompt_request = Some(request);
+                    // The prompt's silence goes on from where the last link left it; after a runtime restart, which
+                    // doesn't know it, from now: an agent that's working says so with its next update.
+                    let since = match state.silent_before_link_lost.take() {
+                        Some((silent, since)) if silent == request => since,
+                        _ => tokio::time::Instant::now(),
+                    };
+                    state.silent_since = Some(since);
+                    let after = *self.settle_silent_after.lock().unwrap();
+                    if let Some(after) = after {
+                        tokio::spawn(self.clone().settle_if_silent(id, since, after));
+                    }
                     self.set_phase(id, Phase::Working).await;
                 }
                 let (hub, agent) = (self.clone(), agent.clone());
@@ -1475,7 +1494,7 @@ impl Hub {
                     if let Err(e) = &result {
                         tracing::warn!(session = %id, error = %e, "adopted turn failed");
                     }
-                    let (end, _) = hub.turn_end_of(id, &result).await;
+                    let (end, _) = hub.turn_end_of(id, request, &result).await;
                     hub.turn_finished(id, &agent, end).await;
                     hub.end_turn(id, &agent).await;
                 });
@@ -2578,18 +2597,18 @@ impl Hub {
                 state.force_settled = None;
                 state.prompt_request = Some(request);
                 self.note_sent(id, &mut state, held, request, true).await;
-                Some(answer)
+                Some((request, answer))
             } else {
                 None
             }
         };
-        let Some(answer) = answer else {
+        let Some((request, answer)) = answer else {
             trace.end("unsent", None);
             self.return_riding_notes(id, riding).await;
             return Err(self.unsent(id, held).await);
         };
         let result = answer.await;
-        let (end, forced) = self.turn_end_of(id, &result).await;
+        let (end, forced) = self.turn_end_of(id, request, &result).await;
         match &end {
             _ if matches!(&result, Err(e) if e.is_disconnected()) => {
                 trace.end("disconnected", None)
@@ -3232,6 +3251,8 @@ impl Hub {
     /// Cancels the running turn; `by` says who did, for the log.
     pub async fn cancel(self: &Arc<Self>, id: Uuid, by: &str) {
         tracing::info!(session = %id, by, "cancelling the turn");
+        // Someone's Stop: the turn ends stopped, even if the hub had cancelled it for its silence too.
+        self.live(id).state.lock().await.force_settled = None;
         if let Ok((agent, agent_session_id)) = self.agent_for(id).await {
             agent.notify("session/cancel", json!({"sessionId": agent_session_id}));
         }
@@ -3267,9 +3288,8 @@ impl Hub {
     /// (`busy_at`, or a look that found work).
     ///
     /// The cancel goes to the turn's own prompt, decided and sent under the state lock, so nothing the agent sends
-    /// meanwhile is overtaken by it. An agent that doesn't answer it within [`CANCEL_ANSWERED_WITHIN`], still silent
-    /// and with nothing in flight, is restarted, and its turn answered here as cancelled: the message it carried is
-    /// done with, not sent again, and what waits behind it runs on the new agent.
+    /// meanwhile is overtaken by it. A cancel the agent doesn't answer within [`CANCEL_ANSWERED_WITHIN`] is reported,
+    /// and the turn is left to the user's Stop, as before.
     async fn settle_if_silent(
         self: Arc<Self>,
         id: Uuid,
@@ -3277,11 +3297,17 @@ impl Hub {
         after: std::time::Duration,
     ) {
         let mut next = since + after;
-        let (agent, request) = loop {
+        let request = loop {
             tokio::time::sleep_until(next).await;
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            if state.silent_since != Some(since) || !state.turn_running {
+            // A reconnect leaves this silence's watcher from before it and the one adopting the prompt started.
+            if state.silent_since != Some(since)
+                || !state.turn_running
+                || state
+                    .force_settled
+                    .is_some_and(|(_, settled)| settled == since)
+            {
                 return;
             }
             let now = tokio::time::Instant::now();
@@ -3309,83 +3335,52 @@ impl Hub {
             }
             tracing::warn!(session = %id, silent_secs = since.elapsed().as_secs(), "cancelling a turn that went silent after its last model call");
             agent.notify("session/cancel", json!({"sessionId": session}));
-            state.force_settled = Some(since);
-            break (agent, request);
+            state.force_settled = Some((request, since));
+            break request;
         };
-        let cancelled = tokio::time::Instant::now();
-        let mut next = cancelled + CANCEL_ANSWERED_WITHIN;
-        let reply = loop {
-            tokio::time::sleep_until(next).await;
+        tokio::time::sleep(CANCEL_ANSWERED_WITHIN).await;
+        let unanswered = {
             let live = self.live(id);
-            let mut state = live.state.lock().await;
-            // Work that came back meanwhile (a steer, a tool call, an update) ended the silence, and its own end starts
-            // another; an answer ended the turn.
-            if state.force_settled != Some(since)
-                || state.silent_since != Some(since)
-                || state.prompt_request != Some(request)
-                || !state.ends_on(&agent)
-                || !agent.can_restart()
-            {
-                return;
-            }
-            // Work in flight that the agent's updates don't show (a command, a question) holds the restart off, until
-            // the agent has been quiet as long again since it was last seen.
-            let now = tokio::time::Instant::now();
-            if live.in_flight(&mut state) {
-                state.busy_at = Some(now);
-                next = now + COMMANDS_EVERY.min(CANCEL_ANSWERED_WITHIN);
-                continue;
-            }
-            let quiet_from = state.busy_at.map_or(cancelled, |busy| busy.max(cancelled));
-            if now < quiet_from + CANCEL_ANSWERED_WITHIN {
-                next = quiet_from + CANCEL_ANSWERED_WITHIN;
-                continue;
-            }
-            // The agent's own answer, had it come, has taken the reply, and the turn ends with it.
-            let Some(reply) = agent.claim_reply(request) else {
-                return;
-            };
-            tracing::warn!(session = %id, "the agent didn't answer the cancel of its silent turn; restarting it");
-            // One transition: the turn's message is done with, so the next link doesn't send it again; the turn has
-            // ended, counted here since its link is going; nothing more goes on that link; and the agent is restarted,
-            // which ends it.
-            let held = state
-                .in_flight
-                .iter()
-                .find(|h| h.request == Some(request))
-                .map(|h| h.key);
-            self.release(id, &mut state, held).await;
-            state.turns_ended += 1;
-            state.last_turn = Some(TurnEnd::Ended);
-            state.last_turn_at = Some(self.now());
-            state.turn_running = false;
-            agent.close();
-            agent.restart();
-            break reply;
+            let state = live.state.lock().await;
+            state.force_settled == Some((request, since)) && state.prompt_request == Some(request)
         };
-        let _ = reply.send(Ok(json!({
-            "stopReason": "cancelled", "_meta": {"sloppod": {"forceSettled": "restarted"}},
-        })));
-        let turn_ended = self.turn_ended.lock().unwrap().clone();
-        if let Some(turn_ended) = turn_ended {
-            tokio::spawn(turn_ended(id));
+        if unanswered {
+            tracing::warn!(session = %id, "the agent didn't answer the cancel of its silent turn");
+            let settled = self.force_settled.lock().unwrap().clone();
+            if let Some(settled) = settled {
+                settled(id, since.elapsed(), "unanswered");
+            }
         }
     }
 
-    /// How a turn ended, from the agent's answer to its prompt, and whether the hub settled it for its silence: then
-    /// its `cancelled` is the end it had already had, and the settling is reported, as `cancelled`, or `restarted`
-    /// when the agent didn't answer the cancel either.
-    async fn turn_end_of(&self, id: Uuid, result: &Result<Value, RpcError>) -> (TurnEnd, bool) {
-        let since = self.live(id).state.lock().await.force_settled.take();
+    /// How a turn ended, from the agent's answer to its prompt `request`, and whether the hub settled it for its
+    /// silence: then its `cancelled` is the end it had already had, and the settling is reported.
+    async fn turn_end_of(
+        &self,
+        id: Uuid,
+        request: i64,
+        result: &Result<Value, RpcError>,
+    ) -> (TurnEnd, bool) {
+        // Dropped with its link, the prompt hasn't ended: its answer comes on the next one.
+        if matches!(result, Err(e) if e.is_disconnected()) {
+            return (TurnEnd::of(result), false);
+        }
+        let since = {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            match state.force_settled {
+                Some((settled, since)) if settled == request => {
+                    state.force_settled = None;
+                    Some(since)
+                }
+                _ => None,
+            }
+        };
         match (TurnEnd::of(result), since) {
             (TurnEnd::Cancelled, Some(since)) => {
-                let how = match result {
-                    Ok(r) if r["_meta"]["sloppod"]["forceSettled"] == "restarted" => "restarted",
-                    _ => "cancelled",
-                };
                 let settled = self.force_settled.lock().unwrap().clone();
                 if let Some(settled) = settled {
-                    settled(id, since.elapsed(), how);
+                    settled(id, since.elapsed(), "answered");
                 }
                 (TurnEnd::Ended, true)
             }
