@@ -77,7 +77,13 @@ The first response to a slow clone is the cheapest one: a partial clone from Git
 **A mirror is a seed for the first clone, not the session's origin.**
 
 - The supervisor clones from the mirror. Then it points `origin` back at the real remote and fetches from it, with its session's token, through the authorizer, as now. Everything after that goes to GitHub, as today: fetches, lazy blob fetches of a partial clone, and pushes.
-- So a session never sees a stale mirror. The follow-up fetch brings the checkout up to date, and costs only what changed since the mirror's last refresh.
+- **The session's starting commit comes from GitHub, never from the mirror.** A fetch only moves remote-tracking refs. A clone's `HEAD` and working tree stay at whatever the mirror had. So the supervisor resolves where the session starts by fetching it from the real remote, and only then creates the session branch and checks out its tree:
+  - the session branch, if it exists on GitHub;
+  - otherwise the base branch the session names;
+  - otherwise GitHub's `HEAD` (`git fetch origin HEAD`), so a default branch that moved, or was renamed, since the mirror's last refresh is followed.
+
+  This is the path a copied workspace already takes (`check_out_session_branch` with `copied`): a seeded clone is treated as copied, and the mirror's `HEAD` is never used.
+- So a session never starts from a stale mirror. The follow-up fetch costs only what changed since the mirror's last refresh.
 - No `pushurl` split is needed, and nothing a session does later depends on the mirror being up.
 - ADR 19 made the mirror the origin. That would put every later fetch, and every blob of a partial clone, behind the mirror and its access check. It would also make staleness a question for every fetch.
 
@@ -126,7 +132,7 @@ ADR 19 put snapshots on the mirror, at `refs/sloppod/wip/<session>`. They don't 
 ### Built in steps, once a trigger fires
 
 1. **Partial clones from GitHub:** a per-repository setting for `--filter=blob:none`, with no mirror. Measure the `clone` stage again. If it's under the trigger, stop here.
-2. **The git cache and the endpoint:** the `git-cache` StatefulSet and the chart's values for it, the runtime's `/git` endpoint with the shared authorizer decision and GitHub's ref check, and the supervisor seeding from the cache with GitHub as the fallback. Tests check that a session without a grant of a private repository is refused, whoever filled the mirror.
+2. **The git cache and the endpoint:** the `git-cache` StatefulSet and the chart's values for it, the runtime's `/git` endpoint with the shared authorizer decision and GitHub's ref check, and the supervisor seeding from the cache with GitHub as the fallback, and taking its starting commit from GitHub as a copied workspace does. Tests check that a session without a grant of a private repository is refused, whoever filled the mirror, and that a session seeded from a stale mirror starts at GitHub's default branch.
 3. **Refreshing:** webhook refreshes, the hourly schedule, background mirroring of new repositories, and deleting unused mirrors.
 
 Snapshots are built on their own, after their measurement, and in either order with the above:
