@@ -268,4 +268,40 @@ mod tests {
         }
         panic!("the lock never went");
     }
+
+    /// A proposal the runtime before claims was carrying out when it stopped: the migration leaves it uncertain, so
+    /// what it may have posted isn't posted again.
+    #[sqlx::test(migrations = false)]
+    async fn a_proposal_approved_before_claims_is_uncertain_after_the_upgrade(db: PgPool) {
+        use sqlx::migrate::Migrate;
+        const CLAIMS: i64 = 20261208230000;
+        let mut conn = db.acquire().await.unwrap();
+        conn.ensure_migrations_table("_sqlx_migrations")
+            .await
+            .unwrap();
+        for migration in db::MIGRATOR
+            .iter()
+            .filter(|m| m.version < CLAIMS && m.migration_type.is_up_migration())
+        {
+            conn.apply("_sqlx_migrations", migration).await.unwrap();
+        }
+        drop(conn);
+        let session = test_util::session(&db, "dev").await;
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "insert into proposals (id, session_id, kind, status, payload) values ($1, $2, 'k', 'approved', '{}')",
+        )
+        .bind(id)
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        db::MIGRATOR.run(&db).await.unwrap();
+
+        let replica = Uuid::now_v7();
+        replicas::register(&db, replica, None).await.unwrap();
+        assert_eq!(claimable(&db).await.unwrap().len(), 1);
+        let execution = take(&db, id, replica).await.unwrap().unwrap();
+        assert_eq!((execution.claim, execution.uncertain), (2, true));
+    }
 }

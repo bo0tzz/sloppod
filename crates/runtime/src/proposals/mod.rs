@@ -1034,6 +1034,11 @@ async fn carry_out(state: &AppState, id: Uuid, kind: &dyn ProposalKind) -> anyho
     Ok(())
 }
 
+/// How many proposals a replica carries out at once. Each holds a pooled connection for its lock while it runs (of the
+/// 16 `db::connect` gives) and needs another now and then, so most stay free for everything else, the heartbeat too.
+const CARRIED_AT_ONCE: usize = 4;
+static CARRYING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CARRIED_AT_ONCE);
+
 /// Carries out approved proposal `id` on `replica`, once however many replicas try (ADR 38): under its lock and a claim
 /// on it, with its outcome recorded only under that claim. After an attempt whose outcome isn't known, the kind
 /// reconciles instead of executing. `None` if it wasn't this replica's to carry out, or a newer claim records it.
@@ -1043,6 +1048,15 @@ async fn execute_claimed(
     id: Uuid,
     kind: &dyn ProposalKind,
 ) -> anyhow::Result<Option<Carried>> {
+    let _slot = CARRYING.acquire().await?;
+    // Read before it's claimed: a claim this replica took and then gave up on, its heartbeat still going, would keep
+    // the proposal from everyone until it stopped.
+    let Some(row) = db::get_proposal(db, id).await? else {
+        return Ok(None);
+    };
+    let session = db::get_session(db, row.session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("session gone"))?;
     let Some(execution) = executions::take(db, id, replica).await? else {
         return Ok(None);
     };
@@ -1051,9 +1065,6 @@ async fn execute_claimed(
     if uncertain {
         tracing::info!(proposal = %id, kind = %proposal.kind, claim, "carrying out a proposal after an attempt that was cut off");
     }
-    let session = db::get_session(db, proposal.session_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("session gone"))?;
     let context = session.context();
     let payload = &proposal.payload;
     let target = kind.target(payload);
@@ -2005,6 +2016,59 @@ mod tests {
         assert_eq!(carried.finished.status, ProposalStatus::Failed);
         assert_eq!(carried.finished.error.as_deref(), Some("reconciled"));
         assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A database that fails before anything is done leaves the proposal for the next sweep, while the replica that
+    /// tried is still alive, and that sweep carries it out as a first attempt.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_failure_before_carrying_out_leaves_the_proposal_to_try_again(db: sqlx::PgPool) {
+        let a = replica(&db).await;
+        let id = approved(&db, "test.slow", json!({})).await;
+        let slow = Slow::default();
+        sqlx::query("alter table sessions rename to sessions_away")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(execute_claimed(&db, a, id, &slow).await.is_err());
+        sqlx::query("alter table sessions_away rename to sessions")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(executions::claimable(&db).await.unwrap().len(), 1);
+        let carried = execute_claimed(&db, a, id, &slow).await.unwrap().unwrap();
+        assert_eq!(carried.finished.status, ProposalStatus::Executed);
+        assert_eq!(slow.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// More approved proposals than the pool has connections: each holds one for its lock while it runs and needs
+    /// another to record what it did, so only a few run at once, and all are carried out.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_backlog_larger_than_the_pool_is_carried_out(db: sqlx::PgPool) {
+        let small = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(CARRIED_AT_ONCE as u32 + 2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(db.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let a = replica(&small).await;
+        for _ in 0..12 {
+            approved(&small, "test.slow", json!({})).await;
+        }
+        let slow = Arc::new(Slow::default());
+        let mut kinds = ProposalKinds::default();
+        kinds.register(slow.clone());
+        let tasks = resume(&small, a, &kinds, |_, _| async {}).await;
+        assert_eq!(tasks.len(), 12);
+        // Without a bound, every connection holds a lock and waits for another to record its outcome: it hangs.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        })
+        .await
+        .expect("carried out without running out of connections");
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 12);
+        assert!(executions::claimable(&small).await.unwrap().is_empty());
     }
 
     /// Ages a replica's heartbeat past the point where it counts as dead.
