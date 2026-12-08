@@ -5328,6 +5328,13 @@ async fn an_adopted_turn_settled_for_its_silence_ends_as_ended() {
 async fn an_agent_that_ignores_the_cancel_too_is_restarted() {
     let mut h = Harness::ready().await;
     h.agent.allow_restart();
+    let (tx, mut judged) = mpsc::unbounded_channel();
+    h.hub.set_turn_ended(Arc::new(move |id| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            let _ = tx.send(id);
+        })
+    }));
     let settled = settling(&h);
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
     let turn = h.prompt("You're done");
@@ -5346,6 +5353,11 @@ async fn an_agent_that_ignores_the_cancel_too_is_restarted() {
     let answer = turn.await.unwrap().unwrap();
     assert_eq!(answer["stopReason"], "cancelled");
     assert_eq!(settled.lock().unwrap()[0].2, "restarted");
+    // The turn counts as ended, once, and is handed on for the turn-end judgement.
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    tokio::task::yield_now().await;
+    assert_eq!(judged.try_recv().ok(), Some(h.id));
+    assert!(judged.try_recv().is_err());
     // Nothing more goes on the old link, and the message behind waits for the next one.
     tokio::task::yield_now().await;
     assert!(
@@ -5426,4 +5438,31 @@ async fn an_answer_to_the_cancel_just_in_time_holds_off_the_restart() {
     assert!(!restart_sent(&mut h));
     turn.await.unwrap().unwrap();
     assert_eq!(settled.lock().unwrap()[0].2, "cancelled");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_running_at_the_restart_holds_it_off_until_it_ends() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    let _settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+
+    // A command runs across the restart's deadline, then ends, with no word from the agent.
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["cargo build".into()])
+        .await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(!restart_sent(&mut h));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(!restart_sent(&mut h), "quiet only since the command ended");
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert!(restart_sent(&mut h));
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "cancelled");
 }
