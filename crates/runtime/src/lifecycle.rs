@@ -277,7 +277,7 @@ pub fn egress_spec(
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     state
         .hub
-        .apply_egress(id, &*state.enforcer, |session, _| async move {
+        .apply_egress(id, &*state.enforcer, |session| async move {
             let linked = db::linked_hosts(&state.db, id).await?;
             Ok(egress_spec(
                 &session,
