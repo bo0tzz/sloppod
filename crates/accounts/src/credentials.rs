@@ -23,7 +23,7 @@ mod oauth;
 
 pub use oauth::{
     Access, Flow, Issued, MAX_ANSWER as OAUTH_MAX_ANSWER, Registration, TokenAuth, TokenError,
-    canonical as canonical_resource, challenge_params, challenged, flow as oauth_flow,
+    bearer_params, canonical as canonical_resource, challenged, challenges, flow as oauth_flow,
     insufficient_scope, param as challenge_param, same_resource, signed_out, split_scopes,
     token_request,
 };

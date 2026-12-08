@@ -878,7 +878,8 @@ export type OAuthDiscovery = {
   why?: string;
 };
 
-export type StartOAuth = { scopes?: string[]; client?: { client_id: string; client_secret?: string } };
+/** `client.issuer` is the authorization server Settings showed, which the client was registered with. */
+export type StartOAuth = { scopes?: string[]; client?: { client_id: string; client_secret?: string; issuer: string } };
 
 /** One of the user's own capabilities (ADR 2): an MCP server the runtime serves to the sessions granted it, by name. */
 export type Definition = {

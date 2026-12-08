@@ -23,9 +23,9 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::{ApiError, ApiResult, bad_request, not_found};
 use crate::credentials::{
-    CredentialRow, Flow, OAUTH_MAX_ANSWER, Registration, TokenAuth, TokenError,
-    canonical_resource as canonical, challenge_param as param, challenge_params, challenged,
-    oauth_flow, same_resource, split_scopes, token_request,
+    CredentialRow, Flow, OAUTH_MAX_ANSWER, Registration, TokenAuth, TokenError, bearer_params,
+    canonical_resource as canonical, challenge_param as param, challenged, oauth_flow,
+    same_resource, split_scopes, token_request,
 };
 use crate::definitions::Definition;
 use crate::users::User;
@@ -198,12 +198,7 @@ pub async fn discover(
         .await
         .map_err(|e| format!("the server can't be reached: {e}"))?;
     let params = if response.status() == StatusCode::UNAUTHORIZED {
-        response
-            .headers()
-            .get(header::WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .map(challenge_params)
-            .unwrap_or_default()
+        bearer_params(response.headers())
     } else {
         Vec::new()
     };
@@ -360,6 +355,8 @@ pub struct GivenClient {
     pub client_id: String,
     #[serde(default)]
     pub client_secret: Option<String>,
+    /// The authorization server the owner registered it with, as Settings showed it: a secret goes to no other.
+    pub issuer: String,
 }
 
 /// The client a sign-in would use.
@@ -642,6 +639,16 @@ pub async fn start(
     )
     .await
     .map_err(bad_request)?;
+    // A client given by hand was registered with the authorization server Settings showed, which may not be the one
+    // the server names now: its secret goes to no other.
+    if let Some(given) = &body.client
+        && given.issuer != found.issuer
+    {
+        return Err(bad_request(format!(
+            "the client was registered with {}, and the server signs in at {} now: check the client and sign in again",
+            given.issuer, found.issuer
+        )));
+    }
     let secret = match &previous {
         Some(row) => state.credentials.oauth_client_secret(row)?,
         None => None,
@@ -895,7 +902,15 @@ async fn finish(
         TokenError::Refused { .. } => format!("{} refused the sign-in: {e}", flow.issuer),
         TokenError::Transient(why) => why,
     })?;
-    // The definition may have been deleted or moved while the owner signed in.
+    // The definition may have been deleted or moved while the owner signed in. It's held while the sign-in is kept
+    // and attached, so it can't be deleted in between, leaving the sign-in behind it.
+    let mut tx = state.db.begin().await.map_err(|e| internal(e.into()))?;
+    if !crate::definitions::lock(&mut tx, user, flow.definition)
+        .await
+        .map_err(|e| internal(e.into()))?
+    {
+        return Err("the capability is gone".to_owned());
+    }
     let (definition, url) = self::definition(state, user, flow.definition)
         .await
         .map_err(|_| "the capability is gone".to_owned())?;
@@ -908,7 +923,8 @@ async fn finish(
     }
     let row = state
         .credentials
-        .signed_in(
+        .signed_in_within(
+            &mut tx,
             user,
             &definition.name,
             &flow,
@@ -917,9 +933,10 @@ async fn finish(
         )
         .await
         .map_err(internal)?;
-    crate::definitions::set_credential(&state.db, user, definition.id, Some(row.id))
+    crate::definitions::set_credential(&mut *tx, user, definition.id, Some(row.id))
         .await
         .map_err(|e| internal(e.into()))?;
+    tx.commit().await.map_err(|e| internal(e.into()))?;
     tracing::info!(owner = %user, definition = %definition.id, credential = %row.id, issuer = %flow.issuer, "signed in to an MCP server");
     Ok(())
 }

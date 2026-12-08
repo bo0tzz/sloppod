@@ -97,6 +97,26 @@ pub struct Issued {
     expires_in: Option<i64>,
     #[serde(default)]
     pub refresh_token: Option<String>,
+    /// When the access token expires, from `expires_in` as `token_request` checked it.
+    #[serde(skip)]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// When a token issued at `now` with `expires_in` expires: never said for none, at once for `0`, and an error for one
+/// that's negative or past what a timestamp holds.
+fn expiry(expires_in: Option<i64>, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(seconds) = expires_in else {
+        return Ok(None);
+    };
+    if seconds < 0 {
+        return Err(format!(
+            "the token endpoint gave a negative expires_in ({seconds})"
+        ));
+    }
+    Duration::try_seconds(seconds)
+        .and_then(|d| now.checked_add_signed(d))
+        .map(Some)
+        .ok_or_else(|| format!("the token endpoint gave an expires_in out of range ({seconds})"))
 }
 
 impl std::fmt::Debug for Issued {
@@ -181,7 +201,7 @@ pub async fn token_request(
             None => TokenError::Transient(format!("the token endpoint answered {status}")),
         });
     }
-    let issued: Issued = json
+    let mut issued: Issued = json
         .and_then(|j| serde_json::from_value(j).ok())
         .ok_or_else(|| {
             TokenError::Transient("the token endpoint's answer has no access_token".into())
@@ -198,6 +218,7 @@ pub async fn token_request(
             "the token endpoint gave a {kind} token, not a bearer one"
         )));
     }
+    issued.expires_at = expiry(issued.expires_in, Utc::now()).map_err(TokenError::Transient)?;
     Ok(issued)
 }
 
@@ -250,11 +271,26 @@ impl Credentials {
         issued: Issued,
         client_secret: Option<&str>,
     ) -> anyhow::Result<CredentialRow> {
+        let mut tx = self.db.begin().await?;
+        let row = self
+            .signed_in_within(&mut tx, owner, name, flow, issued, client_secret)
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// `signed_in`, in a transaction of the caller's, for the caller to commit.
+    pub async fn signed_in_within(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        owner: &str,
+        name: &str,
+        flow: &Flow,
+        issued: Issued,
+        client_secret: Option<&str>,
+    ) -> anyhow::Result<CredentialRow> {
         let tokens = Tokens {
-            expires_at: issued
-                .expires_in
-                .filter(|s| *s > 0)
-                .map(|s| Utc::now() + Duration::seconds(s)),
+            expires_at: issued.expires_at,
             access_token: issued.access_token,
             refresh_token: issued.refresh_token.filter(|t| !t.is_empty()),
             client_secret: client_secret.map(str::to_owned),
@@ -264,8 +300,7 @@ impl Credentials {
             .encrypt(serde_json::to_string(&tokens)?.as_bytes())?;
         let mut config = serde_json::to_value(flow)?;
         config["signed_in_at"] = json!(Utc::now());
-        let mut tx = self.db.begin().await?;
-        super::lock_kind(&mut tx, owner, OAUTH).await?;
+        super::lock_kind(&mut *tx, owner, OAUTH).await?;
         let existing: Option<Uuid> = sqlx::query_scalar(
             "select id from credentials where owner = $1 and kind = $2 and config->>'definition' = $3",
         )
@@ -304,7 +339,6 @@ impl Credentials {
                 .await?
             }
         };
-        tx.commit().await?;
         Ok(row)
     }
 
@@ -354,8 +388,8 @@ impl Credentials {
         Ok(tokens.client_secret)
     }
 
-    /// An access token for a request to the server an `oauth` credential signed in to: the stored one while it's
-    /// good, else a refreshed one. `refused` is a token the server just answered `401` to, which is refreshed whatever
+    /// An access token for a request to `resource` with an `oauth` credential: the stored one while it's good, else a
+    /// refreshed one, and none if the credential was signed in to another server. `refused` is a token the server just answered `401` to, which is refreshed whatever
     /// its expiry says. Only one refresh runs per credential at a time, across replicas: it holds the credential's
     /// row while it calls the token endpoint, and one that waited for it uses what the other got.
     pub async fn access(
@@ -363,12 +397,16 @@ impl Credentials {
         reach: &Reach,
         owner: &str,
         id: Uuid,
+        resource: &str,
         refused: Option<&str>,
     ) -> anyhow::Result<Access> {
         let Some(row) = self.oauth(owner, id).await? else {
             return Ok(Access::Gone);
         };
         if let Some((_, why)) = signed_out(&row) {
+            return Ok(Access::Lapsed(why));
+        }
+        if let Some(why) = elsewhere(&row, resource) {
             return Ok(Access::Lapsed(why));
         }
         let tokens: Tokens = serde_json::from_str(&self.reveal(&row)?)?;
@@ -400,6 +438,9 @@ impl Credentials {
             Err(e) => return Err(e.into()),
         };
         if let Some((_, why)) = signed_out(&row) {
+            return Ok(Access::Lapsed(why));
+        }
+        if let Some(why) = elsewhere(&row, resource) {
             return Ok(Access::Lapsed(why));
         }
         let tokens: Tokens = serde_json::from_str(&self.reveal(&row)?)?;
@@ -444,10 +485,7 @@ impl Credentials {
             }
         };
         let refreshed = Tokens {
-            expires_at: issued
-                .expires_in
-                .filter(|s| *s > 0)
-                .map(|s| Utc::now() + Duration::seconds(s)),
+            expires_at: issued.expires_at,
             access_token: issued.access_token,
             // An authorization server that doesn't rotate it keeps the one it has.
             refresh_token: issued
@@ -479,9 +517,26 @@ impl Credentials {
         Ok(Access::Token(refreshed.access_token))
     }
 
-    /// Marks an `oauth` credential's sign-in as lapsed, e.g. when its server refuses a token just refreshed.
-    pub async fn sign_out(&self, id: Uuid, why: &str) -> sqlx::Result<()> {
-        mark_signed_out(&self.db, id, why).await
+    /// Marks an `oauth` credential's sign-in as lapsed because its server refused `token`, a token just refreshed, if
+    /// that is still the one it holds: a refresh or a new sign-in since replaced it, and the answer to an older token
+    /// says nothing of the new one. Whether it did.
+    pub async fn sign_out_refused(&self, id: Uuid, token: &str, why: &str) -> anyhow::Result<bool> {
+        let mut tx = self.db.begin().await?;
+        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from credentials where id = $1 and kind = $2 for update"
+        )))
+        .bind(id)
+        .bind(OAUTH)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else { return Ok(false) };
+        let tokens: Tokens = serde_json::from_str(&self.reveal(&row)?)?;
+        if tokens.access_token != token {
+            return Ok(false);
+        }
+        mark_signed_out(&mut *tx, id, why).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Records scopes a server asked for with `insufficient_scope`, so the next sign-in offers them.
@@ -530,6 +585,15 @@ impl Credentials {
             tracing::warn!(owner = %row.owner, credential = %row.id, error = %format!("{e:#}"), "revoking an OAuth sign-in");
         }
     }
+}
+
+/// Why an `oauth` credential's token mustn't go to `resource`, if it mustn't: it was signed in to another server.
+/// Checked on the very row a token is taken from, since signing in again changes the resource in place.
+fn elsewhere(row: &CredentialRow, resource: &str) -> Option<String> {
+    let signed_in_to = row.config("resource").unwrap_or_default();
+    (!same_resource(signed_in_to, resource)).then(|| {
+        format!("it was signed in to at {signed_in_to}, and the server is at {resource} now")
+    })
 }
 
 async fn mark_signed_out(db: impl sqlx::PgExecutor<'_>, id: Uuid, why: &str) -> sqlx::Result<()> {
@@ -600,23 +664,28 @@ pub fn same_resource(resource: &str, url: &str) -> bool {
     canonical(resource).is_some_and(|r| Some(r) == canonical(url))
 }
 
-/// The parameters of a `WWW-Authenticate` header's challenges (RFC 9110 §11.6.1), lowercased names, as far as the
-/// sign-in needs them: `resource_metadata`, `scope` and `error`. Quoted values are unescaped.
-pub fn challenge_params(header: &str) -> Vec<(String, String)> {
-    let mut params = Vec::new();
+/// The challenges of a `WWW-Authenticate` field value (RFC 9110 §11.6.1), each its scheme lowercased and its
+/// parameters, names lowercased and quoted values unescaped. A `token68` is read as a parameter, which nothing asks for.
+pub fn challenges(header: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut challenges: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut rest = header;
-    while !rest.is_empty() {
+    loop {
         rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
-        let Some(eq) = rest.find('=') else { break };
-        let name_part = &rest[..eq];
-        // A scheme comes before the first parameter of its challenge: `Bearer realm="x"`.
-        let name = name_part
-            .rsplit(|c: char| c.is_whitespace() || c == ',')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        rest = rest[eq + 1..].trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest
+            .find(|c: char| c == ',' || c == '=' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        let after = rest[end..].trim_start();
+        let Some(value) = after.strip_prefix('=') else {
+            // A scheme starts the next challenge: `Bearer realm="x"`.
+            challenges.push((token.to_ascii_lowercase(), Vec::new()));
+            rest = &rest[end..];
+            continue;
+        };
+        rest = value.trim_start();
         let value;
         if let Some(quoted) = rest.strip_prefix('"') {
             let mut out = String::new();
@@ -645,11 +714,25 @@ pub fn challenge_params(header: &str) -> Vec<(String, String)> {
             value = rest[..end].to_owned();
             rest = &rest[end..];
         }
-        if !name.is_empty() {
-            params.push((name, value));
+        // A parameter before any scheme belongs to no challenge.
+        if let (false, Some((_, params))) = (token.is_empty(), challenges.last_mut()) {
+            params.push((token.to_ascii_lowercase(), value));
         }
     }
-    params
+    challenges
+}
+
+/// The parameters of the `Bearer` challenge among all of a response's `WWW-Authenticate` fields, as far as sloppod
+/// needs them (`resource_metadata`, `scope`, `error`); none if it has none.
+pub fn bearer_params(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(challenges)
+        .find(|(scheme, _)| scheme == "bearer")
+        .map(|(_, params)| params)
+        .unwrap_or_default()
 }
 
 pub fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -665,14 +748,72 @@ pub fn split_scopes(scope: &str) -> Vec<String> {
 
 /// The `scope` a `403`'s `insufficient_scope` challenge asks for, if that's what it is.
 pub fn insufficient_scope(headers: &reqwest::header::HeaderMap) -> Option<Vec<String>> {
-    let header = headers
-        .get(reqwest::header::WWW_AUTHENTICATE)?
-        .to_str()
-        .ok()?;
-    let params = challenge_params(header);
+    let params = bearer_params(headers);
     (param(&params, "error") == Some("insufficient_scope")).then(|| {
         param(&params, "scope")
             .map(split_scopes)
             .unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_is_checked() {
+        let now = Utc::now();
+        assert_eq!(expiry(None, now), Ok(None));
+        assert_eq!(expiry(Some(0), now), Ok(Some(now)));
+        assert_eq!(expiry(Some(60), now), Ok(Some(now + Duration::seconds(60))));
+        assert!(expiry(Some(-1), now).is_err());
+        assert!(expiry(Some(i64::MAX), now).is_err());
+        assert!(expiry(Some(i64::MAX / 1000), now).is_err());
+        // One that expires at once is refreshed before it's used.
+        let tokens = Tokens {
+            access_token: "a".into(),
+            expires_at: expiry(Some(0), now).unwrap(),
+            refresh_token: None,
+            client_secret: None,
+        };
+        assert!(!tokens.usable(None, now));
+    }
+
+    #[test]
+    fn challenges_keep_their_schemes_apart() {
+        let read = challenges(
+            r#"Basic realm="a\"b", scope="basic", Bearer error=invalid_token, scope="files:read files:write", resource_metadata="https://x/.well-known/oauth-protected-resource""#,
+        );
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].0, "basic");
+        assert_eq!(param(&read[0].1, "realm"), Some("a\"b"));
+        assert_eq!(read[1].0, "bearer");
+        assert_eq!(param(&read[1].1, "scope"), Some("files:read files:write"));
+        assert_eq!(param(&read[1].1, "error"), Some("invalid_token"));
+        assert_eq!(challenges("Bearer"), [("bearer".to_owned(), Vec::new())]);
+        assert_eq!(
+            challenges("Negotiate abc==, Bearer realm = \"x\"")[1].1,
+            [("realm".to_owned(), "x".to_owned())]
+        );
+
+        // Across fields, Basic first: the Bearer one is the one read.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.append(
+            reqwest::header::WWW_AUTHENTICATE,
+            "Basic realm=\"x\", scope=\"no\"".parse().unwrap(),
+        );
+        headers.append(
+            reqwest::header::WWW_AUTHENTICATE,
+            "Bearer error=\"insufficient_scope\", scope=\"write\""
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(insufficient_scope(&headers), Some(vec!["write".to_owned()]));
+        let mut basic = reqwest::header::HeaderMap::new();
+        basic.append(
+            reqwest::header::WWW_AUTHENTICATE,
+            "Basic error=\"insufficient_scope\"".parse().unwrap(),
+        );
+        assert_eq!(insufficient_scope(&basic), None);
+    }
 }

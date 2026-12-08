@@ -1542,8 +1542,16 @@ async fn delete_definition(
     User(user): User,
     Path(id): Path<Uuid>,
 ) -> ApiResult<impl IntoResponse> {
+    // Held first, so a sign-in finishing now has either kept its credential already, read here, or waits and finds the
+    // definition gone.
+    let mut tx = state.db.begin().await?;
+    if !crate::definitions::lock(&mut tx, &user, id).await? {
+        return Err(not_found());
+    }
     let sign_in = state.credentials.oauth_of(&user, id).await?;
-    if crate::definitions::delete(&state.db, &user, id).await? {
+    let deleted = crate::definitions::delete(&mut *tx, &user, id).await?;
+    tx.commit().await?;
+    if deleted {
         // Its sign-in is for its server alone, so it goes with it.
         if let Some(row) = sign_in {
             state.credentials.revoke(&state.reach, &row).await;

@@ -3386,6 +3386,11 @@ function handleCapabilities(req, res, parts) {
         const found = oauthDiscovery(definition, origin);
         if (!found.issuer) return json(res, 400, { error: found.why });
         if (found.registration === 'none' && !body.client?.client_id) return json(res, 400, { error: found.why });
+        if (body.client && body.client.issuer !== found.issuer) {
+          return json(res, 400, {
+            error: `the client was registered with ${body.client.issuer}, and the server signs in at ${found.issuer} now: check the client and sign in again`,
+          });
+        }
         const state = randomUUID();
         pendingSignIns.set(state, { definition: definition.id, scopes: body.scopes ?? found.scopes, client: body.client });
         return json(res, 200, { authorize_url: `/_mock/authorize?state=${state}` });

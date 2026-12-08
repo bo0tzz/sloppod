@@ -166,7 +166,11 @@
     error = null;
     const client =
       ownClient && clientId.trim()
-        ? { client_id: clientId.trim(), ...(clientSecret.trim() ? { client_secret: clientSecret.trim() } : {}) }
+        ? {
+            client_id: clientId.trim(),
+            ...(clientSecret.trim() ? { client_secret: clientSecret.trim() } : {}),
+            issuer: discovery?.issuer ?? '',
+          }
         : undefined;
     try {
       const { authorize_url } = await api.startOAuth(form.definition.id, {

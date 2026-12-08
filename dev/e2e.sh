@@ -321,7 +321,9 @@ for scenario in cimd dcr; do
 done
 out=$(sign_in "${defs[manual]}" || true)
 grep -q 'redirect URI' <<<"$out" || fail "a sign-in with no client that works started: $out"
-result=$(sign_in "${defs[manual]}" '{"client": {"client_id": "by-hand"}}') || fail "signing in with a client by hand: $result"
+wrong=$(sign_in "${defs[manual]}" '{"client": {"client_id": "by-hand", "issuer": "https://elsewhere.invalid"}}' || true)
+grep -q 'registered with https://elsewhere.invalid' <<<"$wrong" || fail "a client given for another issuer started a sign-in: $wrong"
+result=$(sign_in "${defs[manual]}" "$(jq -c '{client: {client_id: "by-hand", issuer: .issuer}}' <<<"$found")") || fail "signing in with a client by hand: $result"
 [[ $result == *"result=signed-in"* ]] || fail "the sign-in with a client by hand came back $result"
 seen=$(oauth_state)
 jq -e --arg c "$public/oauth/client" --arg r "$oauth/cimd/mcp" \

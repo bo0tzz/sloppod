@@ -162,7 +162,7 @@ pub async fn current_url(sources: &Sources, definition: &Definition) -> Result<S
 
 /// Points one of the owner's definitions at a credential, or at none.
 pub async fn set_credential(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     owner: &str,
     id: Uuid,
     credential: Option<Uuid>,
@@ -420,8 +420,21 @@ pub async fn update(
     })
 }
 
+/// Holds one of the owner's definitions until the transaction ends, so a sign-in finishing and its deletion take turns;
+/// whether it's there.
+pub async fn lock(tx: &mut sqlx::PgConnection, owner: &str, id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query_scalar::<_, Uuid>(
+        "select id from capability_definitions where id = $1 and owner = $2 for update",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(tx)
+    .await?
+    .is_some())
+}
+
 /// Deletes one of the owner's definitions. Grants of it stay, and stop working: the server isn't served any more.
-pub async fn delete(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<bool> {
+pub async fn delete(db: impl sqlx::PgExecutor<'_>, owner: &str, id: Uuid) -> sqlx::Result<bool> {
     Ok(
         sqlx::query("delete from capability_definitions where id = $1 and owner = $2")
             .bind(id)
@@ -626,20 +639,16 @@ pub(crate) async fn signed_in(
     server_url: &str,
 ) -> anyhow::Result<Response> {
     use crate::credentials::Access;
-    let resource = credential.config("resource").unwrap_or_default();
-    // A token goes only to the server it was issued for: a moved URL is another server.
-    if !crate::credentials::same_resource(resource, server_url) {
-        return lapsed(
-            name,
-            &format!("it was signed in to at {resource}, and the server is at {server_url} now"),
-        );
-    }
     let (reach, credentials) = (request.reach, request.credentials);
     let owner = &credential.owner;
     let mut refused: Option<String> = None;
+    // A token replaced while a request with it was out gets the request sent again, at most this often.
+    let mut replaced = 0;
     loop {
+        // A token goes only to the server it was issued for, which `access` checks on the row it takes it from: a
+        // moved URL is another server.
         let token = match credentials
-            .access(reach, owner, credential.id, refused.as_deref())
+            .access(reach, owner, credential.id, server_url, refused.as_deref())
             .await?
         {
             Access::Token(token) => token,
@@ -657,7 +666,16 @@ pub(crate) async fn signed_in(
             }
             StatusCode::UNAUTHORIZED => {
                 let why = "the server refused a token just refreshed";
-                credentials.sign_out(credential.id, why).await?;
+                if !credentials
+                    .sign_out_refused(credential.id, &token, why)
+                    .await?
+                    && replaced < 2
+                {
+                    // Another request refreshed it, or the owner signed in again, while this one was out.
+                    replaced += 1;
+                    refused = None;
+                    continue;
+                }
                 tracing::info!(%owner, credential = %credential.id, server = %name, "an OAuth sign-in lapsed: {why}");
                 return lapsed(name, why);
             }
