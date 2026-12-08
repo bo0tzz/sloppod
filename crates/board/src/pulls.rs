@@ -331,17 +331,22 @@ fn watch_key(pull: &db::WatchedPull) -> String {
     format!("{}#{}", pull.repo, pull.number)
 }
 
-/// The receipt of what changed on a watched pull request, from what was seen `before` to what's seen `now`, under
-/// `claim`: the same for that change however many workers tell it.
+/// The receipt of what changed on a watched pull request, from what was seen `before` (saved at `observed_at`) to
+/// what's seen `now`, under `claim`: the same for that change however many workers tell it from the same saved
+/// observation, and new once another is saved, so the same change coming round again later is told again.
 fn change_receipt(
     pull: &db::WatchedPull,
     claim: i64,
     before: Option<&Seen>,
     now: &Seen,
 ) -> anyhow::Result<Receipt> {
+    let since = pull
+        .observed_at
+        .map(|at| at.to_rfc3339())
+        .unwrap_or_default();
     let before = serde_json::to_string(&before)?;
     let now = serde_json::to_string(now)?;
-    let notice = fingerprint(&[&watch_key(pull), &before, &now]);
+    let notice = fingerprint(&[&watch_key(pull), &since, &before, &now]);
     Ok(Receipt::claimed(kinds::PULL_WATCH, claim, notice))
 }
 
@@ -358,7 +363,8 @@ async fn current(
     let Some(mut pull) = due.iter().find(|pull| watch_key(pull) == only).cloned() else {
         return Ok(Vec::new());
     };
-    pull.observed = db::pull_watch_observed(db, &pull.repo, pull.number).await?;
+    let observed = db::pull_watch_observed(db, &pull.repo, pull.number).await?;
+    (pull.observed, pull.observed_at) = observed.unzip();
     let open = pull
         .observed
         .as_ref()
@@ -855,5 +861,17 @@ mod tests {
         assert_eq!(save(stale).await.unwrap(), Saved::Stale);
         assert_eq!(save(current).await.unwrap(), Saved::Kept);
         assert_eq!(save(current).await.unwrap(), Saved::Duplicate);
+
+        // The same change coming round again, from an observation saved since, is told again.
+        let mut later = pull.clone();
+        later.observed_at = Some(chrono::Utc::now());
+        let again = change_receipt(&later, current, Some(&before), &merged).unwrap();
+        assert_ne!(again.notice_id(), receipt(current).notice_id());
+        assert_eq!(
+            save_queue_once(&db, pull.session_id, &queue, &again)
+                .await
+                .unwrap(),
+            Saved::Kept
+        );
     }
 }

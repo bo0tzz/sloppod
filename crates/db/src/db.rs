@@ -659,6 +659,8 @@ pub struct WatchedPull {
     /// When the proposal that opened it was made.
     pub proposed_at: DateTime<Utc>,
     pub observed: Option<Value>,
+    /// When what was seen was saved: a generation of the watch, which a change told from it is named under.
+    pub observed_at: Option<DateTime<Utc>>,
 }
 
 /// The pull requests the runtime opened, as `(session_id, repo, number, proposed_at)`: from executed pull request and
@@ -677,7 +679,8 @@ const OPENED_PULLS: &str = "\
 pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with opened as ({OPENED_PULLS}) \
-         select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed from opened o \
+         select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed, w.updated_at as observed_at \
+         from opened o \
          join sessions s on s.id = o.session_id \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
          where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
@@ -742,13 +745,13 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
 }
 
 /// Keeps what was last seen of a pull request.
-/// What was last seen of pull request `number` of `repo`, if anything was.
+/// What was last seen of pull request `number` of `repo`, if anything was, and when it was saved.
 pub async fn pull_watch_observed(
     db: &PgPool,
     repo: &str,
     number: i64,
-) -> sqlx::Result<Option<Value>> {
-    sqlx::query_scalar("select observed from pull_watches where repo = $1 and number = $2")
+) -> sqlx::Result<Option<(Value, DateTime<Utc>)>> {
+    sqlx::query_as("select observed, updated_at from pull_watches where repo = $1 and number = $2")
         .bind(repo)
         .bind(number)
         .fetch_optional(db)
