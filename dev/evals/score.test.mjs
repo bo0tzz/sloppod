@@ -35,3 +35,13 @@ test("a run with failed requests or only some cases doesn't save a baseline", ()
   assert.match(baselineRefusal({ only: undefined, errors: 3 }), /3 runs failed/);
   assert.match(baselineRefusal({ only: 'judge/', errors: 0 }), /--only/);
 });
+
+test('an expected call given with its input passes only on a call whose input matches', () => {
+  const expect = { calls: [{ name: 'Bash', input: 'migrations' }] };
+  const grep = (command) => ({ name: 'Bash', input: { command } });
+  assert.deepEqual(scoreAgent(expect, [grep('grep -rn sessions crates/db/migrations')], false), { pass: true });
+  assert.deepEqual(scoreAgent(expect, [grep('cat crates/runtime/src/api.rs')], true), { pass: false });
+  assert.deepEqual(scoreAgent(expect, [{ name: 'Read', input: { file_path: 'migrations/1.sql' } }], true), {
+    pass: false,
+  });
+});

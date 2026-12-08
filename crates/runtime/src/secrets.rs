@@ -22,6 +22,7 @@ use crate::api::{ApiResult, bad_request, not_found};
 use crate::github::GitHubApp;
 use crate::users::User;
 use crate::{AppState, db};
+use sloppod_base::api_error::{ApiError, failure_message};
 
 pub const REQUEST: &str = "request_secret";
 pub const WITHDRAW: &str = "withdraw_secret_request";
@@ -263,7 +264,7 @@ pub async fn request(
         },
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(failure_message)?;
     state.hub.broadcast_secret_request(&stored.to_api());
     Ok(format!(
         "Asked (secret request {}). The user is shown a form for {} that seals to {} key(s) from {}. The sealed file \
@@ -297,7 +298,7 @@ pub async fn withdraw(
     }
     let row = secrets::close(&state.db, session, id, "withdrawn", reason)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("no open secret request of yours has that id")?;
     state.hub.broadcast_secret_request(&row.to_api());
     Ok("Withdrawn: the form is closed for the user, with your reason.".into())
@@ -359,7 +360,8 @@ fn verify(sealers: &Sealers, row: &SecretRequestRow, sealed: &str) -> Result<(),
     let sealer = sealers
         .get(&row.sealer)
         .ok_or_else(|| format!("the runtime has no sealer {}", row.sealer))?;
-    let keys: SealingKeys = serde_json::from_value(row.keys.clone()).map_err(|e| e.to_string())?;
+    let keys: SealingKeys =
+        serde_json::from_value(row.keys.clone()).map_err(|e| ApiError::internal(e).message)?;
     sealer
         .verify(sealed, &request_of(row), &keys)
         .map_err(|e| e.0)

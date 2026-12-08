@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::session::TurnEnd;
 use crate::{AppState, db, events, lifecycle, proposals};
+use sloppod_base::api_error::{ApiError, failure_message};
 
 /// After this many rounds with changes requested, the proposal goes to the human with the open findings.
 pub const MAX_ROUNDS: i32 = 3;
@@ -73,7 +74,7 @@ pub(crate) async fn carried_over_in(
         .ok_or("`from_sub_session` is the id of one of your sub-sessions")?;
     let ours = db::get_session(db, child)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .is_some_and(|row| row.parent_id == Some(parent.id));
     if !ours {
         return Err("`from_sub_session` isn't one of your sub-sessions".into());
@@ -85,7 +86,7 @@ pub(crate) async fn carried_over_in(
         Some(ProposalStatus::Executed),
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(failure_message)?;
     let passed = reports.iter().rev().find(|report| {
         reviewed_again(&report.kind) && report.payload["review"]["verdict"] == "pass"
     });
@@ -104,11 +105,11 @@ pub(crate) async fn carried_over_in(
         .is_some_and(|repo| sloppod_contracts::same_repo(repo, &subject.repo));
     let kept = db::get_session(db, reviewer)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .is_some_and(|row| row.deleted_at.is_none() && row.phase() != Phase::Stopped)
         && !db::has_active_review(db, reviewer)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(failure_message)?;
     Ok((same_repo && kept).then(|| CarriedOver {
         reviewer,
         sha: sha.to_owned(),
@@ -807,10 +808,10 @@ fn finding_ids(findings: &Value) -> Vec<&str> {
 
 /// Records a review session's verdict on the proposal it reviews.
 pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Result<String, String> {
-    let e = |e: anyhow::Error| e.to_string();
+    let e = |e: anyhow::Error| failure_message(e);
     let proposal = db::reviewed_proposal(&state.db, session)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("this session isn't reviewing a proposal")?;
     if proposal.status != ProposalStatus::InReview {
         return Err(format!(
@@ -831,7 +832,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     };
     let rounds = db::reviews(&state.db, proposal.id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     let (Some(current), previous) = (
         rounds.last(),
         rounds.len().checked_sub(2).map(|i| &rounds[i]),
@@ -880,7 +881,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         &json!(resolved),
     )
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(failure_message)?
     .ok_or("no review round is running")?;
     trace_round(state, proposal.id, &review, verdict).await;
     let kind = state
@@ -904,7 +905,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
             None,
         )
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("the proposal changed meanwhile")?;
         state.hub.broadcast_proposal(&row.to_api());
         state
@@ -934,7 +935,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         None,
     )
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(failure_message)?
     .ok_or("the proposal changed meanwhile")?;
     state.hub.broadcast_proposal(&row.to_api());
     let (next, went) = if kind.is_review() {
@@ -967,7 +968,7 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     }
     let author = db::get_session(&state.db, proposal.session_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("the proposing session is gone")?;
     let review =
         json!({"verdict": verdict, "summary": summary, "findings": findings_text(&findings)});
@@ -987,7 +988,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     };
     let proposal = db::get_proposal(&state.db, id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .filter(|p| p.session_id == session)
         .ok_or("no such proposal of yours")?;
     if proposal.status != ProposalStatus::ChangesRequested {
@@ -1003,7 +1004,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .clone();
     let author = db::get_session(&state.db, session)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("unknown session")?;
     // Only what a human could edit when approving, so the update can't change what's being reviewed. Checked here
     // for a quick answer, and applied again under the lock below.
@@ -1026,11 +1027,11 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         }
         let edited = kind_ref
             .edit(&current.payload, &arguments["update"])
-            .map_err(|e| anyhow::anyhow!("`update`: {}", e.0))?;
+            .map_err(|e| ApiError::invalid(format!("`update`: {}", e.0)))?;
         // A base that merged meanwhile is followed first, and the reviewer told.
         let (payload, moved) = match crate::proposals::followed(kind_ref, &context, &edited)
             .await
-            .map_err(|e| anyhow::anyhow!(e.0))?
+            .map_err(|e| ApiError::invalid(e.0))?
         {
             Some((payload, followed)) => {
                 if let Some(found) = followed.conflict {
@@ -1043,22 +1044,23 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             None => (
                 crate::proposals::prepared(kind_ref, &context, edited)
                     .await
-                    .map_err(|e| anyhow::anyhow!(e.0))?,
+                    .map_err(|e| ApiError::invalid(e.0))?,
                 None,
             ),
         };
         let subject = kind_ref
             .review_subject(&payload)
-            .ok_or_else(|| anyhow::anyhow!("this proposal can't be reviewed"))?;
+            .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
         if replies.is_none() && payload == current.payload {
-            anyhow::bail!(
+            return Err(ApiError::invalid(
                 "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't apply"
-            );
+            )
+            .into());
         }
         Ok(Some((ProposalStatus::InReview, payload, (subject, moved))))
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(failure_message)?;
     if let Some((base, found)) = conflict.into_inner().unwrap() {
         // Told in the reply, not as news on top of it.
         return match crate::proposals::withdraw_for_conflict(state, id, &base, found).await {
@@ -1073,7 +1075,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     state.hub.broadcast_proposal(&row.to_api());
     start(state, &row, &subject, replies, None, moved.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     Ok("The next review round has started; you'll be told how it goes.".into())
 }
 

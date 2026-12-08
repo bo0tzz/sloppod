@@ -195,7 +195,9 @@ pub async fn from_grants(
                         adoption.definition
                     }
                     Err(refused) => {
-                        return Ok(Err(api::refusal(refused, &want.capability, reference).1));
+                        return Ok(Err(
+                            api::refusal(refused, &want.capability, reference).message
+                        ));
                     }
                 }
             }

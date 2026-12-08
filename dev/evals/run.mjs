@@ -167,10 +167,9 @@ async function runAgent(c) {
     }
     messages.push({ role: 'user', content: results });
   }
-  const names = calls.map((c) => c.name);
   const shown = calls.map((c) => (c.input.command ? `${c.name}(${c.input.command.slice(0, 80)})` : c.name));
   const detail = `calls [${shown.join(', ')}]; said: ${said.trim().slice(0, 300)}`;
-  return { ...scoreAgent(c.expect, names, ended), detail };
+  return { ...scoreAgent(c.expect, calls, ended), detail };
 }
 
 // Where judgements run: as in the runtime's utility session, Claude Code has a config of its own, apart from the

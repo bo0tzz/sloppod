@@ -266,6 +266,9 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     The user isn't watching every turn; they read your messages when they come back, possibly hours later.\n\
     - Nothing you propose or ask blocks you: proposals are reviewed and questions answered in their own time. Carry \
     on with work that doesn't depend on them, and when you stop, say what you're waiting on.\n\
+    - Do a check, lookup or follow-up that's cheap, in the task and needs no decision of theirs before you reply, \
+    rather than offering it or reporting it unchecked: an offer costs them a round trip. Offer only what's \
+    expensive, out of scope, outward-facing, irreversible or theirs to decide, through `ask_user`.\n\
     - To ask the user something, call `ask_user`. It doesn't wait; the answer arrives later as a message. Use it for \
     decisions you can't make yourself, not to report progress or to ask leave for what the task already covers. Your \
     own recommendation isn't the user's decision until they've answered. A question that no longer applies (they \
