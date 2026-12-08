@@ -549,6 +549,33 @@ async fn steering_a_message_while_the_agent_is_down_leaves_it_queued() {
 }
 
 #[tokio::test]
+async fn the_uis_hear_the_queue_empty_when_an_agent_coming_up_runs_it() {
+    let mut h = Harness::ready().await;
+    let _first = h.prompt("First");
+    h.next().await;
+    let second = h.prompt("Queued");
+    wait_for_queue(&h, 1).await;
+    // Its agent restarts, for new MCP servers say, with the message still shown as queued.
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let mut events = h.hub.subscribe(h.id);
+
+    h.replace_agent().await;
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["First", "Queued"]);
+    let mut told = None;
+    while let Ok(event) = events.try_recv() {
+        if let UiEvent::Notification { message, .. } = event
+            && message["method"] == "_sloppod/queue"
+        {
+            told = Some(message["params"]["messages"].clone());
+        }
+    }
+    assert_eq!(told, Some(json!([])), "the UIs are told it ran");
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    second.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_queued_message_can_be_taken_back() {
     let mut h = Harness::ready().await;
     let first = h.prompt("First");

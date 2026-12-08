@@ -1434,6 +1434,9 @@ impl Hub {
             self.traces().start_ended(id, "ready");
             return;
         }
+        if !queued.is_empty() {
+            self.broadcast_queue(id).await;
+        }
         tokio::spawn(
             self.clone()
                 .run_queued(id, agent.clone(), pending, queued, held),
@@ -1574,6 +1577,7 @@ impl Hub {
                     return;
                 }
                 Start::Requeued(next) => {
+                    self.broadcast_queue(id).await;
                     if let Some((agent, queued, held)) = next {
                         tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
                     }
@@ -3898,21 +3902,33 @@ impl Hub {
         agent: Option<Arc<AgentConn>>,
         agent_session_id: Option<String>,
     ) {
-        let live = self.live(id);
-        let mut state = live.state.lock().await;
-        let up = agent.is_some() && agent_session_id.is_some();
-        state.agent = agent.clone();
-        state.agent_session_id = agent_session_id;
-        match agent.filter(|_| up) {
-            Some(agent) if asks_for_agent(&state.queue) => {
-                let queued = std::mem::take(&mut state.queue);
-                let held = self.hold(id, &mut state, &queued).await;
-                state.turn_running = true;
-                self.set_phase(id, Phase::Working).await;
-                tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
+        let taken = {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            let up = agent.is_some() && agent_session_id.is_some();
+            state.agent = agent.clone();
+            state.agent_session_id = agent_session_id;
+            match agent.filter(|_| up) {
+                Some(agent) if asks_for_agent(&state.queue) => {
+                    let queued = std::mem::take(&mut state.queue);
+                    let held = self.hold(id, &mut state, &queued).await;
+                    state.turn_running = true;
+                    self.set_phase(id, Phase::Working).await;
+                    Some((agent, queued, held))
+                }
+                Some(_) => {
+                    self.set_phase(id, Phase::Idle).await;
+                    None
+                }
+                None => {
+                    self.set_phase(id, Phase::Disconnected).await;
+                    None
+                }
             }
-            Some(_) => self.set_phase(id, Phase::Idle).await,
-            None => self.set_phase(id, Phase::Disconnected).await,
+        };
+        if let Some((agent, queued, held)) = taken {
+            self.broadcast_queue(id).await;
+            tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
         }
     }
 
