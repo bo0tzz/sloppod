@@ -633,10 +633,7 @@ async fn copies(db: &PgPool, s: Uuid, notice: &str) -> (usize, usize) {
         .into_iter()
         .filter(|(id, _)| *id == s)
         .flat_map(|(_, messages)| messages)
-        .filter(|m| {
-            m.to_string()
-                .contains(&serde_json::to_string(notice).unwrap()[1..20])
-        })
+        .filter(|m| m["blocks"][0]["text"].as_str() == Some(notice))
         .count();
     let logged = db::events_before(db, s, i64::MAX, 100)
         .await
@@ -672,15 +669,22 @@ async fn a_notice_two_workers_send_at_once_lands_once(db: PgPool) {
     assert_eq!(claimed.claim, 1);
     let receipt = Receipt::wait(wait.id, claimed.claim);
 
-    // Two replicas' hubs, each with its own copy of the session's live state, sending under the same claim.
-    let (one, two) = (hub(&db), hub(&db));
+    // Two workers sending under the same claim at once, through the hub holding the session (until sessions have
+    // owners, ADR 38 step 4, the runtime is one replica), with news already queued for it.
+    let one = hub(&db);
+    assert!(one.notify(s, "sloppod: earlier news".into()).await);
     let (x, y) = tokio::join!(
         one.notify_once(s, notice.clone(), &receipt),
-        two.notify_once(s, notice.clone(), &receipt)
+        one.notify_once(s, notice.clone(), &receipt)
     );
     assert!(x && y, "a dropped copy counts as told");
     assert_eq!(copies(&db, s, &notice).await, (1, 1));
     assert_eq!(receipts(&db).await, 1);
+    assert_eq!(
+        copies(&db, s, "sloppod: earlier news").await,
+        (1, 1),
+        "what was queued stays"
+    );
 
     assert!(waits::told(&db, wait.id, claimed.claim).await.unwrap());
     assert_eq!(
