@@ -661,7 +661,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::AgentStarted { missing, stages } => {
                 trace_pod_start(&state, session_id);
-                tell_of_container_end(&state, session_id).await;
+                tell_of_container_end(&state, session_id);
                 state.traces.reached(session_id, StartStage::AgentStarted);
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
@@ -959,20 +959,49 @@ fn trace_pod_start(state: &AppState, session: Uuid) {
 /// another reason.
 const CONTAINER_END_NEWS_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
+/// How many times, and how often, the pod watch is looked at for the container's end when an agent starts: it runs
+/// apart from the link, so it may not have seen the end yet.
+const CONTAINER_END_LOOKS: u32 = 15;
+const CONTAINER_END_LOOK_EVERY: Duration = Duration::from_secs(2);
+
 /// Tells an agent starting in a pod whose container just ended what happened: the end took the agent and every command
 /// it ran with it, which an agent otherwise puts down to whatever it last heard of, such as a restart for new tools.
 /// Out of memory, the kubelet kills the whole container, not just the process that went over.
-async fn tell_of_container_end(state: &AppState, session: Uuid) {
-    let Some(pod) = state.pods.session_pod(session) else {
-        return;
-    };
-    let Some((at, notice)) = container_end_notice(&pod, chrono::Utc::now()) else {
-        return;
-    };
-    if state.hub.first_told_of_container_end(session, at) {
-        tracing::info!(%session, reason = ?pod.container_ended.and_then(|e| e.reason), "telling the agent its container ended");
-        state.hub.notify(session, notice).await;
+fn tell_of_container_end(state: &AppState, session: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let pods = state.pods.clone();
+        let found = find_container_end(
+            || pods.session_pod(session),
+            CONTAINER_END_LOOKS,
+            CONTAINER_END_LOOK_EVERY,
+        )
+        .await;
+        if let Some((at, notice)) = found
+            && state.hub.first_told_of_container_end(session, at)
+        {
+            tracing::info!(%session, "telling the agent its container ended");
+            state.hub.notify(session, notice).await;
+        }
+    });
+}
+
+/// Looks at the session's pod up to `looks` times, `every` apart, for a recent end of its container, and says what
+/// to tell the agent of it once it finds one.
+async fn find_container_end(
+    pod: impl Fn() -> Option<crate::pods::SessionPod>,
+    looks: u32,
+    every: Duration,
+) -> Option<(chrono::DateTime<chrono::Utc>, String)> {
+    for look in 0..looks {
+        if look > 0 {
+            tokio::time::sleep(every).await;
+        }
+        if let Some(found) = pod().and_then(|pod| container_end_notice(&pod, chrono::Utc::now())) {
+            return Some(found);
+        }
     }
+    None
 }
 
 /// What an agent starting in `pod` is told of its container's end, and when that was; nothing when it didn't end
@@ -1467,6 +1496,35 @@ mod tests {
             }),
             memory_limit: Some("4Gi".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn the_container_end_is_found_once_the_pod_watch_catches_up() {
+        let ended = chrono::Utc::now() - chrono::TimeDelta::seconds(5);
+        let looked = std::sync::atomic::AtomicU32::new(0);
+        // The watch still has the container running for the first two looks.
+        let pod = || {
+            let mut pod = pod(Some("OOMKilled"), ended);
+            if looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                pod.container_ended = None;
+            }
+            Some(pod)
+        };
+        let found = find_container_end(pod, 5, Duration::from_millis(1)).await;
+        assert_eq!(found.map(|(at, _)| at), Some(ended));
+        assert_eq!(looked.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        // One that never shows is given up on.
+        let looked = std::sync::atomic::AtomicU32::new(0);
+        let never = || {
+            looked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        };
+        assert_eq!(
+            find_container_end(never, 5, Duration::from_millis(1)).await,
+            None
+        );
+        assert_eq!(looked.load(std::sync::atomic::Ordering::Relaxed), 5);
     }
 
     #[test]
