@@ -270,7 +270,6 @@ pub struct Otlp {
     pub traces: Option<String>,
 }
 
-
 /// The S3-compatible bucket the runtime keeps blobs in (ADR 34), such as the copies of files sessions show: Garage,
 /// MinIO or SeaweedFS in the cluster, or a cloud provider's bucket. Required, like the database: the runtime checks at
 /// startup that it can write there, and doesn't start otherwise.
@@ -323,7 +322,10 @@ impl std::fmt::Debug for BlobsS3 {
             .field("region", &self.region)
             .field("path_style", &self.path_style)
             .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &self.secret_access_key.as_ref().map(|_| "…"))
+            .field(
+                "secret_access_key",
+                &self.secret_access_key.as_ref().map(|_| "…"),
+            )
             .finish()
     }
 }
@@ -614,6 +616,9 @@ mod tests {
         .unwrap()
         .blobs;
         assert!(blobs.path_style, "the chart sets it as true or false");
-        assert!(!format!("{blobs:?}").contains("hunter2"), "the secret isn't logged");
+        assert!(
+            !format!("{blobs:?}").contains("hunter2"),
+            "the secret isn't logged"
+        );
     }
 }

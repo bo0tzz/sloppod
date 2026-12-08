@@ -38,7 +38,11 @@ fn builder(config: &BlobsS3) -> anyhow::Result<AmazonS3Builder> {
         .with_virtual_hosted_style_request(!config.path_style);
     if let Some(endpoint) = config.endpoint.as_deref().filter(|e| !e.is_empty()) {
         builder = builder
-            .with_endpoint(bucket_endpoint(endpoint, &config.bucket, config.path_style)?)
+            .with_endpoint(bucket_endpoint(
+                endpoint,
+                &config.bucket,
+                config.path_style,
+            )?)
             .with_allow_http(endpoint.starts_with("http://"));
     }
     if let (Some(id), Some(secret)) = (&config.access_key_id, &config.secret_access_key) {
@@ -140,14 +144,23 @@ pub async fn check(store: &dyn BlobStore) -> anyhow::Result<()> {
         anyhow::ensure!(
             read.as_ref() == Some(&written),
             "a blob written to the store read back as {}",
-            if read.is_some() { "something else" } else { "missing" }
+            if read.is_some() {
+                "something else"
+            } else {
+                "missing"
+            }
         );
         Ok(())
     };
     tokio::time::timeout(CHECK_TIMEOUT, checked)
         .await
         .with_context(|| format!("no answer from the blob store in {CHECK_TIMEOUT:?}"))?
-        .with_context(|| format!("checking the blob store ({}) can be written to", store.manifest().name))
+        .with_context(|| {
+            format!(
+                "checking the blob store ({}) can be written to",
+                store.manifest().name
+            )
+        })
 }
 
 #[cfg(test)]
@@ -174,7 +187,10 @@ mod tests {
         sloppod_contracts::blob::conformance(&store).await;
         check(&store).await.unwrap();
         assert_eq!(
-            store.list(&BlobKey::parse("health").unwrap()).await.unwrap(),
+            store
+                .list(&BlobKey::parse("health").unwrap())
+                .await
+                .unwrap(),
             [],
             "the check cleans up after itself"
         );
@@ -237,8 +253,8 @@ mod tests {
 
     #[test]
     fn without_an_endpoint_it_is_aws() {
-        let builder = builder(&config(None, false)).unwrap();
-        assert_eq!(builder.get_config_value(&AmazonS3ConfigKey::Endpoint), None);
+        let aws = builder(&config(None, false)).unwrap();
+        assert_eq!(aws.get_config_value(&AmazonS3ConfigKey::Endpoint), None);
         assert!(S3::new(&config(None, false)).is_ok());
         let empty = builder(&config(Some(""), true)).unwrap();
         assert_eq!(
@@ -277,6 +293,9 @@ mod tests {
             }
         }
         let error = format!("{:#}", check(&ReadOnly).await.unwrap_err());
-        assert!(error.contains("read-only") && error.contains("AccessDenied"), "{error}");
+        assert!(
+            error.contains("read-only") && error.contains("AccessDenied"),
+            "{error}"
+        );
     }
 }

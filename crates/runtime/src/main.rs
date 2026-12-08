@@ -2,8 +2,8 @@ mod acp;
 mod adapter;
 mod api;
 mod authz;
-mod blobs;
 mod autopilot;
+mod blobs;
 mod board;
 mod checkouts;
 mod costs;
@@ -108,7 +108,8 @@ async fn main() -> anyhow::Result<()> {
     let db = db::connect(&config.database_url)
         .await
         .context("connecting to Postgres")?;
-    let blobs: Arc<dyn sloppod_contracts::blob::BlobStore> = Arc::new(blobs::S3::new(&config.blobs_s3)?);
+    let blobs: Arc<dyn sloppod_contracts::blob::BlobStore> =
+        Arc::new(blobs::S3::new(&config.blobs_s3)?);
     blobs::check(blobs.as_ref()).await?;
     let kube = kube::Client::try_default()
         .await

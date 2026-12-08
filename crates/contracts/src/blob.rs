@@ -146,11 +146,18 @@ pub async fn conformance(store: &dyn BlobStore) {
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let key = BlobKey::shown(session, a);
 
-    assert_eq!(store.get(&key).await.unwrap(), None, "missing reads as none");
+    assert_eq!(
+        store.get(&key).await.unwrap(),
+        None,
+        "missing reads as none"
+    );
     store.delete(&key).await.expect("deleting what's missing");
 
     store.put(&key, b"first".to_vec()).await.unwrap();
-    assert_eq!(store.get(&key).await.unwrap().as_deref(), Some(&b"first"[..]));
+    assert_eq!(
+        store.get(&key).await.unwrap().as_deref(),
+        Some(&b"first"[..])
+    );
     store.put(&key, b"second".to_vec()).await.unwrap();
     assert_eq!(
         store.get(&key).await.unwrap().as_deref(),
@@ -198,9 +205,16 @@ pub async fn conformance(store: &dyn BlobStore) {
     for entry in expected {
         store.delete(&entry.key).await.unwrap();
     }
-    assert_eq!(store.get(&key).await.unwrap(), None, "deleted reads as none");
+    assert_eq!(
+        store.get(&key).await.unwrap(),
+        None,
+        "deleted reads as none"
+    );
     assert_eq!(store.list(&BlobKey::shown_by(session)).await.unwrap(), []);
-    assert_eq!(store.list(&BlobKey::shown_by(other)).await.unwrap().len(), 1);
+    assert_eq!(
+        store.list(&BlobKey::shown_by(other)).await.unwrap().len(),
+        1
+    );
     store.delete(&BlobKey::shown(other, a)).await.unwrap();
 }
 
@@ -219,7 +233,8 @@ mod tests {
             assert_eq!(BlobKey::parse(good).unwrap().as_str(), good);
         }
         for bad in [
-            "", "/shown", "shown/", "shown//a", "shown/..", "./a", "a b", "a\\b", "ä", "a?b", "a%2f",
+            "", "/shown", "shown/", "shown//a", "shown/..", "./a", "a b", "a\\b", "ä", "a?b",
+            "a%2f",
         ] {
             assert!(BlobKey::parse(bad).is_err(), "{bad:?}");
         }
