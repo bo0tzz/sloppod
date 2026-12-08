@@ -22,6 +22,9 @@ pub struct WaitRow {
     pub ended_how: Option<String>,
     /// For one an event ended: which of its events fired, and what the delivery was about.
     pub fired: Option<Value>,
+    /// For one that fired: what its session is told, until its queue has taken it (`notified_at`).
+    pub notice: Option<String>,
+    pub notified_at: Option<DateTime<Utc>>,
 }
 
 impl WaitRow {
@@ -42,8 +45,7 @@ impl WaitRow {
     }
 }
 
-const COLUMNS: &str =
-    "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired";
+const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at";
 
 pub async fn insert(
     db: &PgPool,
@@ -76,23 +78,27 @@ pub async fn open(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<WaitRow>> {
     .await
 }
 
-/// Ends the session's open wait `id`, saying how, and what fired it for one an event ended. `None` when it isn't one
-/// of the session's open waits: another ending got there first, or there's no such wait.
+/// Ends the session's open wait `id`, saying how, and what fired it for one an event ended. One that fired keeps its
+/// `notice` with the ending, for [`told`] to mark once the session's queue has it, so a restart in between doesn't lose
+/// it ([`untold`]). `None` when it isn't one of the session's open waits: another ending got there first, or there's
+/// no such wait.
 pub async fn end(
     db: &PgPool,
     session: Uuid,
     id: Uuid,
     how: &str,
     fired: Option<&Value>,
+    notice: Option<&str>,
 ) -> sqlx::Result<Option<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update session_waits set ended_at = now(), ended_how = $3, fired = $4 \
+        "update session_waits set ended_at = now(), ended_how = $3, fired = $4, notice = $5 \
          where id = $1 and session_id = $2 and ended_at is null returning {COLUMNS}"
     )))
     .bind(id)
     .bind(session)
     .bind(how)
     .bind(fired)
+    .bind(notice)
     .fetch_optional(db)
     .await
 }
@@ -146,13 +152,30 @@ pub async fn listening(
     .await
 }
 
-/// Counts a wake a wait of the session's asked for.
-pub async fn count_wake(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
-    sqlx::query("update sessions set condition_wakes = condition_wakes + 1 where id = $1")
-        .bind(session)
-        .execute(db)
-        .await
-        .map(|_| ())
+/// Notes that the session's queue has taken the notice of wait `id`, which fired, and counts the wake it asked for;
+/// says whether this was the first to note it.
+pub async fn told(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let counted = sqlx::query(
+        "with told as (update session_waits set notified_at = now() \
+           where id = $1 and notice is not null and notified_at is null returning session_id) \
+         update sessions set condition_wakes = condition_wakes + 1 where id in (select session_id from told)",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(counted.rows_affected() > 0)
+}
+
+/// The waits that fired before `ended_before` whose notice their session's queue hasn't taken yet: a restart came in
+/// between, or keeping the queue failed.
+pub async fn untold(db: &PgPool, ended_before: DateTime<Utc>) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {COLUMNS} from session_waits where notice is not null and notified_at is null and ended_at <= $1 \
+         order by ended_at"
+    )))
+    .bind(ended_before)
+    .fetch_all(db)
+    .await
 }
 
 /// Notes whether the session parks once it's quiet while it has open waits.

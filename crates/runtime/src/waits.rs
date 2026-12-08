@@ -364,7 +364,7 @@ async fn stop_waiting(
         .as_str()
         .and_then(|s| s.parse::<Uuid>().ok())
         .ok_or("give the wait's `id`, as `wait_for` or `list_waits` gave it")?;
-    let ended = waits::end(&state.db, session, id, "stopped", None)
+    let ended = waits::end(&state.db, session, id, "stopped", None, None)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("no such open wait of yours; `list_waits` lists them")?;
@@ -424,17 +424,48 @@ fn trace(state: &AppState, wait: &WaitRow) {
     state.traces.finished_about(wait.session_id, span);
 }
 
-/// A wait fired: the session is told as news it has to act on, which wakes it if it's parked (as news does, so not a
-/// deleted session, a sub-session at its tree's limit, one waiting on a usage limit or one an autopilot run holds:
-/// the notice waits for its next wake), and the wake is counted.
-async fn fired(state: &AppState, wait: &WaitRow, notice: String) {
+/// A wait fired: its ending is noted, and its session told.
+async fn fired(state: &AppState, wait: &WaitRow) {
     trace(state, wait);
-    if let Err(e) = waits::count_wake(&state.db, wait.session_id).await {
-        tracing::warn!(session = %wait.session_id, error = %e, "counting a wait's wake");
-    }
     tracing::info!(session = %wait.session_id, wait = %wait.id, how = ?wait.ended_how, "a wait fired");
-    state.hub.notify(wait.session_id, notice).await;
-    state.hub.broadcast_session(wait.session_id).await;
+    tell(state, wait).await;
+}
+
+/// Tells a wait's session that it fired, as news it has to act on, which wakes it if it's parked (as news does, so not
+/// a deleted session, a sub-session at its tree's limit, one waiting on a usage limit or one an autopilot run holds:
+/// the notice waits for its next wake), and counts the wake once the session's queue has kept it. Until then the
+/// notice stays with the wait, for [`tell_untold`] to try again, through a restart too.
+async fn tell(state: &AppState, wait: &WaitRow) {
+    let Some(notice) = wait.notice.clone() else {
+        return;
+    };
+    if !state.hub.notify(wait.session_id, notice).await {
+        tracing::warn!(session = %wait.session_id, wait = %wait.id, "a wait's notice wasn't kept; trying again later");
+        return;
+    }
+    match waits::told(&state.db, wait.id).await {
+        Ok(_) => state.hub.broadcast_session(wait.session_id).await,
+        // Told again at the next try: a notice twice is better than none.
+        Err(e) => tracing::warn!(wait = %wait.id, error = %e, "noting a wait's notice was told"),
+    }
+}
+
+/// How long a fired wait's notice is left to the path that fired it before [`tell_untold`] tries it.
+const UNTOLD_AFTER: chrono::Duration = chrono::Duration::minutes(1);
+
+/// Tells the sessions of waits that fired but whose notice wasn't kept: the runtime stopped in between, or keeping
+/// the session's queue failed.
+async fn tell_untold(state: &AppState) {
+    let untold = match waits::untold(&state.db, Utc::now() - UNTOLD_AFTER).await {
+        Ok(untold) => untold,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing fired waits whose sessions weren't told");
+            return;
+        }
+    };
+    for wait in untold {
+        tell(state, &wait).await;
+    }
 }
 
 fn timer_notice(wait: &WaitRow) -> String {
@@ -541,23 +572,21 @@ fn trimmed(payload: &Value) -> String {
     }
 }
 
-/// Fires the waits whose timers have run out, every [`EVERY`] and at startup.
+/// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] and
+/// at startup.
 pub async fn run(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     loop {
         every.tick().await;
-        fire_due(&state).await;
-    }
-}
-
-async fn fire_due(state: &AppState) {
-    for (wait, notice) in end_due(&state.db, Utc::now()).await {
-        fired(state, &wait, notice).await;
+        tell_untold(&state).await;
+        for wait in end_due(&state.db, Utc::now()).await {
+            fired(&state, &wait).await;
+        }
     }
 }
 
 /// Ends the waits whose timer has run out by `now`, each with the notice its session gets.
-async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<(WaitRow, String)> {
+async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<WaitRow> {
     let due = match waits::due(db, now).await {
         Ok(due) => due,
         Err(e) => {
@@ -567,11 +596,9 @@ async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<(WaitRow, String)> {
     };
     let mut ended = Vec::new();
     for wait in due {
-        match waits::end(db, wait.session_id, wait.id, "time", None).await {
-            Ok(Some(wait)) => {
-                let notice = timer_notice(&wait);
-                ended.push((wait, notice));
-            }
+        let notice = timer_notice(&wait);
+        match waits::end(db, wait.session_id, wait.id, "time", None, Some(&notice)).await {
+            Ok(Some(wait)) => ended.push(wait),
             // An event or a stop got there first.
             Ok(None) => {}
             Err(e) => {
@@ -584,15 +611,15 @@ async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<(WaitRow, String)> {
 
 /// Ends the waits a delivery fires, and tells their sessions.
 pub async fn delivered(state: &AppState, delivery: &Delivery) {
-    for (wait, notice) in end_delivered(&state.db, delivery).await {
-        fired(state, &wait, notice).await;
+    for wait in end_delivered(&state.db, delivery).await {
+        fired(state, &wait).await;
     }
 }
 
 /// Ends the waits a delivery fires, each with the notice its session gets: those of sessions owned by whoever's
 /// GitHub App signed it, listening for its event on its repository with a filter that holds of it, whose session still
 /// holds a grant for the repository.
-async fn end_delivered(db: &PgPool, delivery: &Delivery) -> Vec<(WaitRow, String)> {
+async fn end_delivered(db: &PgPool, delivery: &Delivery) -> Vec<WaitRow> {
     let Some(repo) = delivery.payload["repository"]["full_name"].as_str() else {
         return Vec::new();
     };
@@ -638,11 +665,18 @@ async fn end_delivered(db: &PgPool, delivery: &Delivery) -> Vec<(WaitRow, String
             "action": delivery.payload["action"],
             "url": object_url(&delivery.kind, &delivery.payload),
         });
-        match waits::end(db, wait.session_id, wait.id, "event", Some(&what)).await {
-            Ok(Some(wait)) => {
-                let notice = event_notice(&wait, &event, &delivery.payload);
-                ended.push((wait, notice));
-            }
+        let notice = event_notice(&wait, &event, &delivery.payload);
+        match waits::end(
+            db,
+            wait.session_id,
+            wait.id,
+            "event",
+            Some(&what),
+            Some(&notice),
+        )
+        .await
+        {
+            Ok(Some(wait)) => ended.push(wait),
             Ok(None) => {}
             Err(e) => tracing::warn!(wait = %wait.id, error = %e, "ending a wait an event fired"),
         }
@@ -725,7 +759,7 @@ pub async fn end_api(
     db::owned_session(&state.db, id, &user)
         .await?
         .ok_or_else(not_found)?;
-    let ended = waits::end(&state.db, id, wait, "ended", None)
+    let ended = waits::end(&state.db, id, wait, "ended", None, None)
         .await?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such open wait".into()))?;
     ended_quietly(&state, &ended).await;

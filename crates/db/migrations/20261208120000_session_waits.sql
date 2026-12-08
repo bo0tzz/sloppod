@@ -13,10 +13,15 @@ create table session_waits (
     -- `time`, `event`, `stopped` (the agent), `ended` (the user) or `archived`.
     ended_how text,
     -- For `event`: which condition fired, the event's name and action, and its object's URL.
-    fired jsonb
+    fired jsonb,
+    -- For one that fired: the notice its session is told, kept with the ending so a restart before it's told doesn't lose
+    -- it, and when the session's queue took it.
+    notice text,
+    notified_at timestamptz
 );
 create index session_waits_session on session_waits (session_id);
 create index session_waits_open on session_waits (until) where ended_at is null;
+create index session_waits_untold on session_waits (ended_at) where notice is not null and notified_at is null;
 
 -- How many times a wait firing asked the session to act: shown in the UI, to see whether waits loop.
 alter table sessions add column condition_wakes integer not null default 0;

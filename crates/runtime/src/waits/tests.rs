@@ -256,7 +256,8 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
         1,
         "only the owner's App's delivery, and only the wait it matches"
     );
-    let (wait, notice) = &ended[0];
+    let wait = &ended[0];
+    let notice = wait.notice.as_deref().unwrap();
     assert_eq!(wait.id, merged.id);
     assert_eq!(wait.ended_how.as_deref(), Some("event"));
     assert_eq!(wait.fired.as_ref().unwrap()["action"], "closed");
@@ -299,7 +300,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
     );
     session_grant(&db, elsewhere, "o/r").await;
     let ended = end_delivered(&db, &delivery(&["someone-else"], "pull_request", payload)).await;
-    assert_eq!(ended[0].0.id, theirs.id);
+    assert_eq!(ended[0].id, theirs.id);
 }
 
 async fn session_grant(db: &PgPool, session: Uuid, repo: &str) {
@@ -330,13 +331,13 @@ async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
         .unwrap();
     assert!(end_due(&db, Utc::now()).await.is_empty(), "not yet");
     assert!(
-        waits::end(&db, s, stopped.id, "stopped", None)
+        waits::end(&db, s, stopped.id, "stopped", None, None)
             .await
             .unwrap()
             .is_some()
     );
     assert!(
-        waits::end(&db, Uuid::now_v7(), timer.id, "stopped", None)
+        waits::end(&db, Uuid::now_v7(), timer.id, "stopped", None, None)
             .await
             .unwrap()
             .is_none(),
@@ -346,7 +347,8 @@ async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
     let later = Utc::now() + Span::minutes(11);
     let ended = end_due(&db, later).await;
     assert_eq!(ended.len(), 1);
-    let (wait, notice) = &ended[0];
+    let wait = &ended[0];
+    let notice = wait.notice.as_deref().unwrap();
     assert_eq!(
         (wait.id, wait.ended_how.as_deref()),
         (timer.id, Some("time"))
@@ -357,6 +359,36 @@ async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
     );
     assert!(end_due(&db, later).await.is_empty());
     assert!(waits::open(&db, s).await.unwrap().is_empty());
+
+    // Its notice is kept with it until the session's queue has it, so a restart before that tells it then.
+    let untold = |db: PgPool| async move {
+        waits::untold(&db, Utc::now())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.id, w.notice))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        untold(db.clone()).await,
+        [(timer.id, Some(notice.to_owned()))]
+    );
+    assert!(
+        waits::untold(&db, Utc::now() - Span::minutes(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "left to the path that fired it for a while"
+    );
+    assert!(waits::told(&db, timer.id).await.unwrap());
+    assert!(!waits::told(&db, timer.id).await.unwrap(), "counted once");
+    assert!(untold(db.clone()).await.is_empty());
+    assert!(
+        !waits::told(&db, stopped.id).await.unwrap(),
+        "a stopped wait tells nothing"
+    );
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    assert_eq!(row.condition_wakes, 1);
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -418,7 +450,9 @@ async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db:
             .any(|row| row.id == s)
     };
     assert!(!archivable(db.clone()).await, "waiting");
-    waits::end(&db, s, wait.id, "stopped", None).await.unwrap();
+    waits::end(&db, s, wait.id, "stopped", None, None)
+        .await
+        .unwrap();
     assert!(archivable(db.clone()).await);
     assert!(
         !db::due_for_archive(&db, Some(Utc::now() - Span::seconds(30)))
