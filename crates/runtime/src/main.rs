@@ -2,7 +2,6 @@ mod acp;
 mod api;
 mod authz;
 mod autopilot;
-mod board;
 mod costs;
 #[cfg(test)]
 mod credentials_tests;
@@ -26,11 +25,9 @@ mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
 mod origin;
-mod policies;
 mod proposals;
-mod pulls;
-mod rebases;
 mod reconcile;
+mod replicas;
 mod reviews;
 mod room;
 mod secrets;
@@ -44,7 +41,6 @@ mod texts;
 mod waits;
 mod webhooks;
 mod work;
-mod work_done;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -59,6 +55,7 @@ use sloppod_accounts::credentials;
 use sloppod_base::{
     capabilities, memini, paging, placement, pods, proxy, toolhive, vault, watches,
 };
+use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
@@ -197,6 +194,9 @@ async fn main() -> anyhow::Result<()> {
     let texts = Arc::new(texts::registry(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
+    let replica = uuid::Uuid::now_v7();
+    replicas::register(&db, replica, config.pod_ip).await;
+    let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -232,6 +232,8 @@ async fn main() -> anyhow::Result<()> {
         semantic,
         github_events: webhooks::Events::default(),
         sealers: secrets::Sealers::builtin(),
+        replica,
+        connections: Default::default(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -318,6 +320,10 @@ async fn main() -> anyhow::Result<()> {
                 reviews::withdraw_archived(&state).await;
                 reviews::sweep_kept_reviewers(&state).await;
                 lifecycle::restart_out_of_date(&state).await;
+                let dropped = state.hub.drop_quiet(QUIET);
+                if dropped > 0 {
+                    tracing::debug!(dropped, "dropped the live state of sessions nothing needs");
+                }
             }
         });
     }
@@ -332,6 +338,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
+                replicas::forget_dead(&state.db).await;
             }
         });
     }
@@ -471,6 +478,10 @@ async fn main() -> anyhow::Result<()> {
         result = authz => result??,
         () = stopping(&state) => {}
     }
+    // The heartbeat stops first, or it would write the row again after it was deleted.
+    heartbeat.abort();
+    let _ = heartbeat.await;
+    replicas::deregister(&state.db, state.replica).await;
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
@@ -494,6 +505,8 @@ async fn stopping(state: &AppState) {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+    // Alongside, so a slow database doesn't eat into the time model answers have to finish.
+    tokio::spawn(replicas::drain(state.db.clone(), state.replica));
     let open = state.inference_streams.open();
     tracing::info!(open, "stopping; letting model answers in flight finish");
     let left = state.inference_streams.drain(endpoint::DRAIN).await;
@@ -504,6 +517,9 @@ async fn stopping(state: &AppState) {
         );
     }
 }
+
+/// How long nothing needs a session before the hub drops its live state (ADR 38).
+const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Brings session pods and policies back in line with the database after a restart.
 async fn reconcile(state: &AppState) {

@@ -3,6 +3,7 @@
 //! request needs of it (who a request is from, which session calls).
 
 pub mod adapter;
+pub mod connections;
 pub mod endpoint;
 pub mod identity;
 pub mod inference;
@@ -90,6 +91,10 @@ pub struct Inner {
     pub github_events: webhooks::Events,
     /// The sealers secrets a session asks for are sealed with (ADR 36).
     pub sealers: secrets::Sealers,
+    /// This process as one of the runtime's replicas (ADR 38), new each time it starts.
+    pub replica: uuid::Uuid,
+    /// The connections this replica holds open, for its gauges.
+    pub connections: connections::Connections,
 }
 
 #[derive(Clone)]

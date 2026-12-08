@@ -1,0 +1,42 @@
+[package]
+name = "sloppod-board"
+description = "The sloppod runtime's board, pull requests, rebases and egress policies"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sloppod-accounts.workspace = true
+sloppod-base.workspace = true
+sloppod-contracts.workspace = true
+sloppod-db.workspace = true
+sloppod-github.workspace = true
+sloppod-observe.workspace = true
+sloppod-protocol.workspace = true
+sloppod-session.workspace = true
+sloppod-state.workspace = true
+sloppod-work.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+graphql-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sloppod-accounts = { workspace = true, features = ["test-util"] }
+sloppod-db = { workspace = true, features = ["test-util"] }
+sloppod-github = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

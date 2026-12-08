@@ -119,6 +119,9 @@ clusterDomain: cluster.local
 serviceAccount:
   name: ""
 
+# The runtime's tracing filter (RUST_LOG syntax). A target is the module path in the crate the code lives in, e.g.
+# `sloppod_board::pulls` or `sloppod_session::session`, or `sloppod::…` for what stays in the runtime; `sloppod=debug`
+# covers every sloppod crate, since a target matches as a prefix.
 logLevel: info,sloppod=debug
 
 resources:

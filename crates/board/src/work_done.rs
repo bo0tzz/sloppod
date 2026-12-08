@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use serde_json::Value;
 use sloppod_protocol::api::{WorkDone, WorkState};
 
-use crate::db::ProposalRow;
 use crate::pulls::pull_url;
+use sloppod_db::db::ProposalRow;
 
 #[derive(Default)]
 struct Entry {

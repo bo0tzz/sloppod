@@ -20,7 +20,7 @@ use sqlx::PgPool;
 use crate::credentials::Credentials;
 use crate::{AppState, db};
 
-pub use sloppod_state::webhooks::{About, Event, Events, Hints};
+pub use sloppod_state::webhooks::{About, Event, Events};
 
 pub const PATH: &str = "/webhooks/github";
 
@@ -219,7 +219,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use sloppod_state::webhooks::BACKSTOP;
+    use sloppod_state::webhooks::{BACKSTOP, Hints};
 
     fn sign(secret: &[u8], body: &[u8]) -> String {
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
