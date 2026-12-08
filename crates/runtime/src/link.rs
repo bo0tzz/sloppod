@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::adapter::{self, PLACEHOLDER};
 use crate::placement::WORKDIR;
-use crate::session::Hub;
+use crate::session::{CONTAINER_END_NEWS_FOR, Hub};
 use crate::traces::StartStage;
 use crate::{AppState, db};
 
@@ -444,6 +444,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     ) {
         return;
     }
+    let _open = state.connections.links.open();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ToSupervisor>();
     let writer = tokio::spawn(async move {
@@ -904,10 +905,6 @@ fn trace_pod_start(state: &AppState, session: Uuid) {
         }
     }
 }
-
-/// How long after its pod's container ended an agent starting is told of it; one starting later was started for
-/// another reason.
-const CONTAINER_END_NEWS_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
 /// How many times, and how often, the pod watch is looked at for the container's end when an agent starts: it runs
 /// apart from the link, so it may not have seen the end yet.

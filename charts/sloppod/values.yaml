@@ -28,6 +28,10 @@ session:
   # go, and its transcript, grants and proposals stay. Pinned sessions, and ones whose last report shows work not
   # pushed, aren't archived by themselves. `off` never archives one for that.
   archiveAfter: 14d
+  # How long a turn may stay silent after its last model call, with nothing of the agent's in flight (no tool call,
+  # command, background task, or open request or question), before the runtime cancels it so the session stops showing
+  # it as working (#633): claude-agent-acp sometimes never answers a turn whose work is done. `off` never does.
+  settleSilentTurnAfter: 3m
   # Waits a session sets with `wait_for` (#72): how far off a wait's timer may be at the soonest and at the latest, and
   # when it runs out if the agent gives it none. Every wait has a timer, since webhooks get missed.
   waits:
@@ -136,6 +140,9 @@ clusterDomain: cluster.local
 serviceAccount:
   name: ""
 
+# The runtime's tracing filter (RUST_LOG syntax). A target is the module path in the crate the code lives in, e.g.
+# `sloppod_board::pulls` or `sloppod_session::session`, or `sloppod::…` for what stays in the runtime; `sloppod=debug`
+# covers every sloppod crate, since a target matches as a prefix.
 logLevel: info,sloppod=debug
 
 resources:

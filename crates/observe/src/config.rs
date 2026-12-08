@@ -127,6 +127,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_PARK_CLEAR_AFTER", default_value = "30m", value_parser = period)]
     pub session_park_clear_after: Period,
 
+    /// How long a turn may stay silent after its last model call, with nothing of the agent's in flight, before the
+    /// runtime cancels it so the session settles (#633); `off` never does.
+    #[arg(long, env = "SLOPPOD_TURN_SETTLE_SILENT_AFTER", default_value = "3m", value_parser = period)]
+    pub turn_settle_silent_after: Period,
+
     /// How long a session stays parked, and quiet, before it's archived (ADR 25), e.g. `14d`; `off` never archives one
     /// for that.
     #[arg(long, env = "SLOPPOD_SESSION_ARCHIVE_AFTER", default_value = "14d", value_parser = period)]

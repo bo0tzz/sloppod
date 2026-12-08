@@ -1,0 +1,143 @@
+//! The runtime's replicas (ADR 38): each process's row, its heartbeat, and who is alive.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+/// How often a replica writes its heartbeat.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
+
+/// How old a replica's heartbeat may be before it counts as dead, and what it held is free to take.
+pub const DEAD_AFTER: Duration = Duration::from_secs(20);
+
+/// How long a dead replica's row is kept, for seeing what ran when, before it's deleted. A clean shutdown deletes its
+/// own at once; this is for those that didn't get to.
+pub const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ReplicaRow {
+    pub id: Uuid,
+    pub address: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub heartbeat_at: DateTime<Utc>,
+    pub draining: bool,
+}
+
+/// Registers a replica that has just started; a row it had (written again after it was taken for dead) is replaced.
+pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into runtime_replicas (id, address) values ($1, $2)
+         on conflict (id) do update set address = excluded.address, heartbeat_at = now()",
+    )
+    .bind(id)
+    .bind(address.map(|a| a.to_string()))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Writes the replica's heartbeat; says whether its row was there to write it to (it's gone once it was forgotten).
+pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let written = sqlx::query("update runtime_replicas set heartbeat_at = now() where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(written.rows_affected() > 0)
+}
+
+/// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.
+pub async fn drain(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update runtime_replicas set draining = true where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Deletes the replica's row, as it stops: what it held is free at once rather than when its heartbeat ages.
+pub async fn deregister(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("delete from runtime_replicas where id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The replicas whose heartbeat is recent enough that they count as alive.
+pub async fn alive(db: &PgPool) -> sqlx::Result<Vec<ReplicaRow>> {
+    sqlx::query_as(
+        "select * from runtime_replicas where heartbeat_at > now() - make_interval(secs => $1)
+         order by started_at",
+    )
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_all(db)
+    .await
+}
+
+/// Deletes the rows of replicas dead for longer than [`FORGET_AFTER`]; says how many.
+pub async fn forget_dead(db: &PgPool) -> sqlx::Result<u64> {
+    let deleted = sqlx::query(
+        "delete from runtime_replicas where heartbeat_at < now() - make_interval(secs => $1)",
+    )
+    .bind(FORGET_AFTER.as_secs_f64())
+    .execute(db)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_replica_is_alive_while_its_heartbeat_is_recent(db: PgPool) {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        register(&db, a, Some("10.0.0.1".parse().unwrap()))
+            .await
+            .unwrap();
+        register(&db, b, None).await.unwrap();
+        let ids = |rows: Vec<ReplicaRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(alive(&db).await.unwrap()), [a, b]);
+
+        sqlx::query("update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1")
+            .bind(b)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(ids(alive(&db).await.unwrap()), [a]);
+        assert!(heartbeat(&db, b).await.unwrap());
+        assert_eq!(ids(alive(&db).await.unwrap()), [a, b]);
+
+        drain(&db, a).await.unwrap();
+        let rows = alive(&db).await.unwrap();
+        assert!(
+            rows.iter().find(|r| r.id == a).unwrap().draining,
+            "a draining replica is still alive"
+        );
+        assert!(!rows.iter().find(|r| r.id == b).unwrap().draining);
+
+        deregister(&db, a).await.unwrap();
+        assert!(!heartbeat(&db, a).await.unwrap(), "its row is gone");
+        assert_eq!(ids(alive(&db).await.unwrap()), [b]);
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_long_dead_replica_is_forgotten(db: PgPool) {
+        let (dead, alive_) = (Uuid::now_v7(), Uuid::now_v7());
+        register(&db, dead, None).await.unwrap();
+        register(&db, alive_, None).await.unwrap();
+        sqlx::query(
+            "update runtime_replicas set heartbeat_at = now() - interval '25 hours' where id = $1",
+        )
+        .bind(dead)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(forget_dead(&db).await.unwrap(), 1);
+        assert_eq!(forget_dead(&db).await.unwrap(), 0);
+        assert!(heartbeat(&db, alive_).await.unwrap());
+    }
+}

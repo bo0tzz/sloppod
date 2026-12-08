@@ -4184,6 +4184,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-board"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "graphql-parser",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-cli"
 version = "0.1.1"
 dependencies = [
@@ -4342,6 +4371,7 @@ dependencies = [
  "sha2 0.11.1",
  "sloppod-accounts",
  "sloppod-base",
+ "sloppod-board",
  "sloppod-contracts",
  "sloppod-db",
  "sloppod-enforcer",
