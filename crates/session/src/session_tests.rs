@@ -5724,3 +5724,40 @@ async fn a_reconnect_during_a_workflow_starts_no_silence() {
     tokio::time::sleep(Duration::from_secs(10 * 60)).await;
     assert_eq!(cancels(&mut to_new), 0);
 }
+
+#[tokio::test]
+async fn a_notice_that_must_land_once_is_retried_until_its_log_has_it() {
+    use sloppod_db::notices::Receipt;
+
+    let h = Harness::starting().await;
+    let receipt = Receipt::wait(Uuid::new_v4(), 1);
+    let text = "sloppod: your wait fired";
+    let copies = |store: Arc<MemoryStore>, id: Uuid| async move {
+        let queued = store.queues.lock().unwrap().get(&id).map_or(0, |q| {
+            q.iter().filter(|m| m["blocks"][0]["text"] == text).count()
+        });
+        let logged = store
+            .events_before(id, i64::MAX, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, _, p)| p["_meta"]["sloppod"]["noticeId"] == receipt.notice_id())
+            .count();
+        (queued, logged)
+    };
+
+    // The queue keeps it, but the log can't be read: the producer is told to try again.
+    h.store.fail_notice_lookups.store(true, Ordering::SeqCst);
+    assert!(!h.hub.notify_once(h.id, text.into(), &receipt).await);
+    assert_eq!(copies(h.store.clone(), h.id).await, (1, 0));
+    // Its retry fails the same way, and changes nothing.
+    assert!(!h.hub.notify_once(h.id, text.into(), &receipt).await);
+    assert_eq!(copies(h.store.clone(), h.id).await, (1, 0));
+
+    // Once it can, the next copy logs it, without queueing it again.
+    h.store.fail_notice_lookups.store(false, Ordering::SeqCst);
+    assert!(h.hub.notify_once(h.id, text.into(), &receipt).await);
+    assert_eq!(copies(h.store.clone(), h.id).await, (1, 1));
+    assert!(h.hub.notify_once(h.id, text.into(), &receipt).await);
+    assert_eq!(copies(h.store.clone(), h.id).await, (1, 1));
+}

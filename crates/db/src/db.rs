@@ -1317,7 +1317,11 @@ pub async fn set_agent_session(
 }
 
 /// Replaces a session's kept queue (#39); an empty one is removed.
-pub async fn save_queue(db: &PgPool, id: Uuid, queue: &[Value]) -> sqlx::Result<()> {
+pub async fn save_queue<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    id: Uuid,
+    queue: &[Value],
+) -> sqlx::Result<()> {
     if queue.is_empty() {
         sqlx::query("delete from session_queues where session_id = $1")
             .bind(id)
