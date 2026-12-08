@@ -13,6 +13,12 @@ use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
 use crate::github::{GitHubApp, Held, PushLog, StackMerge};
 
+/// A pull request's description, wherever a tool writes one. Agents wrote "Completes #64" (the work graph's word, #725), which
+/// GitHub doesn't close an issue on.
+pub(super) const BODY: &str = "Description (Markdown). To close an issue when it merges, write `Closes #N` (or `Fixes`, \
+                    `Resolves`; `owner/repo#N` for another repository): GitHub closes issues on those words only, not \
+                    on e.g. `Completes`, `Implements` or `Part of`";
+
 pub struct PullRequest {
     credentials: Arc<Credentials>,
 }
@@ -55,7 +61,7 @@ impl ProposalKind for PullRequest {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Pull request title"},
-                    "body": {"type": "string", "description": "Pull request description (Markdown)"},
+                    "body": {"type": "string", "description": BODY},
                     "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
                     "head": {"type": "string", "description": "Branch to open it from: the session branch (the default) or `<session branch>-<name>`"},
@@ -430,7 +436,7 @@ impl ProposalKind for Stack {
                             "properties": {
                                 "head": {"type": "string", "description": "Branch: the session branch or `<session branch>-<name>`"},
                                 "title": {"type": "string"},
-                                "body": {"type": "string", "description": "Description (Markdown)"},
+                                "body": {"type": "string", "description": BODY},
                                 "draft": {"type": "boolean", "default": false},
                             },
                             "required": ["head", "title", "body"],
