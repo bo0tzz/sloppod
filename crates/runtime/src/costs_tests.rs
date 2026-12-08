@@ -223,3 +223,97 @@ async fn an_items_estimate_is_kept_when_its_work_starts(db: PgPool) {
         .unwrap();
     assert_eq!(costs.items[&next].started, Some(3.0));
 }
+
+/// A query API that answers as a store does: each delta series' `sum_over_time(…[step])` evaluated every step from
+/// `start` through `end`, over its raw exports (when, in seconds, and dollars).
+async fn evaluating_api(exports: Vec<(Uuid, Vec<(i64, f64)>)>) -> String {
+    use axum::extract::Query as Params;
+    use std::collections::HashMap;
+    let app = axum::Router::new().route(
+        "/api/v1/query_range",
+        axum::routing::get(move |Params(params): Params<HashMap<String, String>>| {
+            let exports = exports.clone();
+            async move {
+                let number = |name: &str| params[name].parse::<i64>().unwrap();
+                let (start, end, step) = (number("start"), number("end"), number("step"));
+                let result: Vec<serde_json::Value> = if params["query"].starts_with("sum_over_time(") {
+                    exports
+                        .iter()
+                        .map(|(session, points)| {
+                            let values: Vec<serde_json::Value> = (0..)
+                                .map(|i| start + i * step)
+                                .take_while(|at| *at <= end)
+                                // A step with no exports in it has no reading, as in a store.
+                                .filter_map(|at| {
+                                    let within: Vec<f64> = points
+                                        .iter()
+                                        .filter(|(when, _)| *when > at - step && *when <= at)
+                                        .map(|(_, dollars)| *dollars)
+                                        .collect();
+                                    (!within.is_empty())
+                                        .then(|| json!([at, within.iter().sum::<f64>().to_string()]))
+                                })
+                                .collect();
+                            json!({
+                                "metric": {"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string()},
+                                "values": values,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                axum::Json(json!({"status": "success", "data": {"resultType": "matrix", "result": result}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    base
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_long_sessions_last_exports_are_read_though_its_span_is_no_whole_number_of_steps(
+    db: PgPool,
+) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let item = item(&db, graph, "long").await;
+    // Two weeks or so: readings come 1201 seconds apart, and the last one falls 999 seconds short of `now`.
+    let started = at(0);
+    let now = started + chrono::Duration::seconds(1201 * 1000 + 999);
+    let quiet = now - chrono::Duration::minutes(11);
+    let session = linked_session(&db, item, 0, 0).await;
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(session)
+        .bind(quiet)
+        .execute(&db)
+        .await
+        .unwrap();
+    let base = evaluating_api(vec![
+        // The store's data starts well before it.
+        (
+            Uuid::now_v7(),
+            vec![((started - chrono::Duration::hours(2)).timestamp(), 0.5)],
+        ),
+        (
+            session,
+            vec![
+                (started.timestamp() + 600, 1.0),
+                // Its last export, after the last reading a query to `now` gets.
+                ((quiet - chrono::Duration::minutes(1)).timestamp(), 2.0),
+            ],
+        ),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = Query {
+        http: &http,
+        base: &base,
+    };
+    pass(&db, &query, now, &mut Since::default()).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.0, true)));
+}

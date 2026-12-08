@@ -153,8 +153,11 @@ pub(crate) async fn pass(
                             chrono::Duration::zero()
                         }
                 });
+            // A range query evaluates every step from `from`, so its last reading can fall short of `now` by up to a step;
+            // asking two steps past it covers the last bucket, and nothing after `now` has been exported yet.
+            let past = chrono::Duration::seconds(pace::step(from, now) * 2);
             let dollars: f64 = query
-                .spent(from, now)
+                .spent(from, now + past)
                 .await?
                 .iter()
                 .filter(|series| series.session == Some(session))

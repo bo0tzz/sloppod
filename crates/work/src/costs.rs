@@ -187,8 +187,10 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
              select t.root, c.id from tree t join sessions c on c.parent_id = t.id \
              where not exists (select 1 from work_session_items w where w.session_id = c.id) \
          ), roots as ( \
-             select t.root, sum(coalesce(sp.dollars, 0)) as dollars, bool_and(coalesce(sp.whole, false)) as whole \
-             from tree t left join session_spend sp on sp.session_id = t.id group by t.root \
+             select t.root, sum(coalesce(sp.dollars, 0)) as dollars, bool_and(coalesce(sp.whole, false) \
+               and sp.read_to >= s.active_at and s.phase in ('parked', 'stopped')) as whole \
+             from tree t join sessions s on s.id = t.id left join session_spend sp on sp.session_id = t.id \
+             group by t.root \
          ) \
          select l.item_id, r.dollars / s.n, r.whole \
          from linked l join roots r on r.root = l.session_id join splits s on s.session_id = l.session_id",
@@ -296,6 +298,11 @@ mod tests {
     }
 
     async fn spent(db: &PgPool, session: Uuid, dollars: f64, whole: bool) {
+        sqlx::query("update sessions set phase = 'parked', active_at = now() - interval '1 hour' where id = $1")
+            .bind(session)
+            .execute(db)
+            .await
+            .unwrap();
         sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), $3)")
             .bind(session)
             .bind(dollars)
@@ -357,6 +364,31 @@ mod tests {
         // Not done yet.
         assert_eq!(costs.actual(open), None);
         assert_eq!(costs.costed(), 3);
+
+        // Woken, and spending again: its items aren't costed until it's quiet and read again.
+        sqlx::query("update sessions set phase = 'idle', active_at = now() + interval '1 minute' where id = $1")
+            .bind(sub)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(load(&db, graph).await.unwrap().actual(handed_back), None);
+        sqlx::query("update sessions set phase = 'parked' where id = $1")
+            .bind(sub)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(load(&db, graph).await.unwrap().actual(handed_back), None);
+        sqlx::query(
+            "update session_spend set read_to = now() + interval '2 minutes' where session_id = $1",
+        )
+        .bind(sub)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            load(&db, graph).await.unwrap().actual(handed_back),
+            Some(6.0)
+        );
     }
 
     fn ids(n: usize) -> Vec<Uuid> {
