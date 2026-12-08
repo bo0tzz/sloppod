@@ -156,12 +156,15 @@ pub(crate) async fn pass(
         sqlx::query(
             "insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, $3, $4) \
              on conflict (session_id) do update set dollars = session_spend.dollars + excluded.dollars, \
-               read_to = excluded.read_to, whole = excluded.whole",
+               read_to = excluded.read_to, whole = excluded.whole \
+             where session_spend.read_to = $5",
         )
         .bind(session)
         .bind(dollars)
         .bind(now)
         .bind(whole)
+        // Only on top of the read this one follows, so two passes reading a session at once count it once.
+        .bind(read_to)
         .execute(db)
         .await?;
     }
