@@ -546,6 +546,7 @@ mod tests {
 
     #[test]
     fn the_public_url_is_https_with_nothing_after_its_path() {
+        use super::public_url;
         assert_eq!(
             public_url("https://Sloppod.example.com/").as_deref(),
             Ok("https://sloppod.example.com")

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Alert, Badge, Button, Field, Heading, IconButton, Input, LoadingSpinner, Select, Text, modalManager, toastManager } from '@immich/ui';
   import { mdiLoginVariant, mdiPencilOutline, mdiPlus, mdiTrashCanOutline } from '@mdi/js';
-  import { afterNavigate, goto } from '$app/navigation';
+  import { replaceState } from '$app/navigation';
+  import { onMount, tick } from 'svelte';
   import { page } from '$app/state';
   import { api, type Credential, type Definition, type OAuthDiscovery, type OfferedServer } from '#lib/api.ts';
   import { opensForAdding } from '#lib/forms.ts';
@@ -108,8 +109,8 @@
   });
 
   /** A sign-in comes back to Settings saying how it went (`?oauth=<definition>&result=signed-in`, or `&error=`). Read
-   * once the router is ready, which it has to be to take the parameters off the URL again. */
-  afterNavigate(() => {
+   * when this mounts, which is once credentials have loaded, so the router is ready to take them off the URL. */
+  onMount(() => {
     const params = page.url.searchParams;
     if (!params.has('oauth')) return;
     const failure = params.get('error');
@@ -120,7 +121,8 @@
     } else if (failure) {
       signInFailure = failure;
     }
-    void goto('/settings', { replaceState: true });
+    // Off the URL, so a reload doesn't say it again; after this tick, once the navigation that brought it is done.
+    void tick().then(() => replaceState('/settings', {}));
   });
 
   function reset() {
