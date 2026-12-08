@@ -328,8 +328,7 @@ pub async fn index(
     }
     match piece(payload) {
         Some(piece) if piece.block.is_none() => {
-            insert_row(db, session, seq, seq, piece.role, None, &piece.text).await?;
-            Ok(true)
+            Ok(insert_row(db, session, seq, seq, piece.role, None, &piece.text).await? || wrote)
         }
         _ => Ok(wrote),
     }
@@ -413,7 +412,7 @@ async fn insert_row(
     role: &str,
     block: Option<&str>,
     body: &str,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     sqlx::query(
         "insert into session_text (session_id, seq, last_seq, role, block, body) values ($1, $2, $3, $4, $5, $6) \
          on conflict do nothing",
@@ -426,7 +425,7 @@ async fn insert_row(
     .bind(body)
     .execute(db)
     .await
-    .map(|_| ())
+    .map(|done| done.rows_affected() > 0)
 }
 
 // ---- Indexing the events from before ---------------------------------------------------------------------------
@@ -690,9 +689,9 @@ pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
         .bind(seq)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(payload) = payload
-            && !covered(&mut tx, session, seq).await?
-        {
+        // Indexed again whether or not a row covers the event itself: an event that ends a message indexes that
+        // message too, and it may be what failed. Indexing what's indexed already changes nothing.
+        if let Some(payload) = payload {
             let previous = previous_event(&mut *tx, session, seq).await?;
             let previous = previous.as_ref().map(|(seq, payload)| (*seq, payload));
             indexed += u64::from(index(&mut tx, session, seq, &payload, previous).await?);
@@ -3257,6 +3256,45 @@ mod db_tests {
         );
         assert_eq!(reconcile(&db).await.unwrap(), 0);
     }
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_message_whose_end_failed_to_index_it_is_indexed_again(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "alpha words"}}))
+            .await
+            .unwrap();
+        register(&db).await.unwrap();
+        // The user's message ends the agent's, while the index is unreachable: the gap is noted at the user's message.
+        sqlx::query("alter table session_text rename to session_text_away")
+            .execute(&db)
+            .await
+            .unwrap();
+        db::append_event(&db, me.id, &json!({"sessionUpdate": "user_message_chunk", "messageId": "m", "content": {"type": "text", "text": "beta words"}}))
+            .await
+            .unwrap();
+        sqlx::query("alter table session_text_away rename to session_text")
+            .execute(&db)
+            .await
+            .unwrap();
+        // The next event indexes the user's message, so a row covers the gap's own event; the agent's is still missing.
+        db::append_event(
+            &db,
+            me.id,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read it"}),
+        )
+        .await
+        .unwrap();
+        let search = |q: &'static str| {
+            let (db, me) = (db.clone(), me.clone());
+            async move { ask(&db, &me, SEARCH, json!({"query": q})).await.unwrap() }
+        };
+        assert!(search("beta").await.contains("**beta** words"));
+        assert!(!search("alpha").await.contains("**alpha**"));
+
+        assert_eq!(reconcile(&db).await.unwrap(), 1);
+        assert!(search("alpha").await.contains("**alpha** words"));
+        assert_eq!(reconcile(&db).await.unwrap(), 0);
+    }
+
     #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn a_search_says_when_sessions_are_not_indexed_yet(db: PgPool) {
         let me = make(&db, "alice", "me", None, vec![]).await;
