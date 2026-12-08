@@ -515,6 +515,7 @@ GET    /api/v1/work/graphs/{id}                -> WorkGraph & {items: WorkItem[]
 PATCH  /api/v1/work/graphs/{id}                -> WorkGraph        body: {name}
 DELETE /api/v1/work/graphs/{id}                -> 204              with its items and history
 GET    /api/v1/work/graphs/{id}/frontier       -> WorkItem[]       what's ready to start, in order (below)
+GET    /api/v1/work/graphs/{id}/costs          -> WorkCosts        what its items cost and are likely to cost (Costs, below)
 GET    /api/v1/work/graphs/{id}/history        -> WorkEvent[]      oldest first
 POST   /api/v1/work/graphs/{id}/items          -> WorkItem (201)   body: {title, description?, parent_id?, after?}
 GET    /api/v1/work/items/{id}                 -> WorkItem
@@ -593,6 +594,37 @@ type WorkEvent = {
   automatic: boolean;       // a state change the rules made, following links and parts
   undoes: string | null;    // the change this one undoes
   at: string;
+};
+```
+
+**Costs** ([ADR 37](adr/0037-cost-estimates.md), [#565](https://github.com/bo0tzz/sloppod/issues/565)). A done item costs what the sessions ever linked to it spent, by Claude Code's cost counter in dollars at API prices: links removed since (an item handed back) included, each session split evenly between the items it was ever linked to, and with the sub-sessions under it that aren't linked to items of their own. The runtime reads what each of those sessions spent from `telemetry.metricsQuery` once it has been parked or stopped for 10 minutes, and again after it's woken and goes quiet again, and keeps it; reading costs makes no query. A done item has a cost only while every one of its sessions is parked or stopped and has been read whole since it last acted (a session woken again holds it back until it has been read again): one that ran on Codex, or started before the metrics store's data does, leaves it without one. An open or active item's estimate is the median cost of the costed items under its nearest ancestor with at least 3 of them, or else of all the graph's, and its range the factor that held half of the costed items within it around their own estimates, each made from the others. A graph with fewer than 10 costed items has no estimates. An item keeps the estimate it had when its first session was linked, to show next to its cost once it's done. Without a query API, `available` is false and there's nothing else.
+
+```ts
+type WorkCosts = {
+  available: boolean;       // the runtime has a query API to read costs from
+  costed: number;           // how many done items have a cost
+  enough: boolean;          // costed >= least: estimates are made
+  least: number;            // 10
+  spread: number | null;    // the range's factor, once there are more than `least`
+  // the account whose five-hour window costs are a share of: the one the graph's autopilot runs go on, or the owner's
+  // first Claude account
+  account: string | null;
+  window_per_dollar: number | null;  // the share of its window a dollar takes, by autopilot's fit, when it has one
+  items: Record<string, WorkCost>;   // by item id; items with none of the three are left out
+};
+
+type WorkCost = {
+  actual: number | null;    // a done item's cost, in dollars
+  estimate: {               // an open or active item's
+    usd: number;            // the neighbours' median: the figure for the item
+    low: number;            // usd divided and multiplied by `spread`
+    high: number;
+    mean_usd: number;       // the neighbours' mean: the figure for adding items up
+    ancestor: string | null;  // the item whose costed items it goes by; null for the whole graph's
+    neighbours: number;
+    model: boolean;         // a model's reading went into it (not yet: always false)
+  } | null;
+  started: number | null;   // its estimate when its first session was linked
 };
 ```
 

@@ -403,6 +403,43 @@ export type WorkItem = {
   created_at: string;
   updated_at: string;
 };
+/** The graph's estimate of an item's cost (ADR 37), in dollars at API prices. */
+export type WorkCostEstimate = {
+  /** The figure for the item: its neighbours' median. */
+  usd: number;
+  /** The range half of the costed items fell within around their estimates. */
+  low: number;
+  high: number;
+  /** The figure for adding items up: its neighbours' mean. */
+  mean_usd: number;
+  /** The ancestor whose costed items it goes by; null for the whole graph's. */
+  ancestor: string | null;
+  neighbours: number;
+  /** Whether a model's reading of the item went into it. */
+  model: boolean;
+};
+export type WorkCost = {
+  /** What a done item cost, once all its sessions are read. */
+  actual: number | null;
+  /** An open or active item's estimate, once the graph has enough costed items. */
+  estimate: WorkCostEstimate | null;
+  /** Its estimate when its first session was linked. */
+  started: number | null;
+};
+/** A graph's costs (ADR 37, `docs/api.md` "Work", costs). */
+export type WorkCosts = {
+  /** Whether the runtime has a query API to read costs from; without one there are none. */
+  available: boolean;
+  costed: number;
+  enough: boolean;
+  /** How many costed items the graph needs before it estimates anything. */
+  least: number;
+  spread: number | null;
+  account: string | null;
+  /** The share of `account`'s five-hour window a dollar takes, when it's known. */
+  window_per_dollar: number | null;
+  items: Record<string, WorkCost>;
+};
 export type WorkEvent = {
   id: string;
   graph_id: string;
@@ -1049,6 +1086,7 @@ export const api = {
   createWorkGraph: (name: string) => call<WorkGraph>('POST', '/work/graphs', { name }),
   getWorkGraph: (id: string) => call<WorkGraph & { items: WorkItem[] }>('GET', `/work/graphs/${encodeURIComponent(id)}`),
   workFrontier: (id: string) => call<WorkItem[]>('GET', `/work/graphs/${encodeURIComponent(id)}/frontier`),
+  workCosts: (id: string) => call<WorkCosts>('GET', `/work/graphs/${encodeURIComponent(id)}/costs`),
   getWorkItem: (id: string) => call<WorkItem>('GET', `/work/items/${encodeURIComponent(id)}`),
   /** `after`: the sibling it goes right after; `null` for first, left out for last. */
   addWorkItem: (graph: string, item: { title: string; description?: string; parent_id?: string | null; after?: string | null }) =>

@@ -2,7 +2,7 @@
   import { Alert, Button, Checkbox, Field, Heading, Input, LoadingSpinner, Select, Text } from '@immich/ui';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { api, type AutopilotRun, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { api, type AutopilotRun, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import AutopilotSection from '#lib/components/AutopilotSection.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
@@ -16,6 +16,8 @@
   const view = $derived(page.url.searchParams.get('view') === 'autopilot' ? 'autopilot' : 'items');
   let graph = $state<(WorkGraph & { items: WorkItem[] }) | null>(null);
   let ready = $state<WorkItem[]>([]);
+  /** What items cost and are likely to cost (ADR 37); none when they can't be read. */
+  let costs = $state<WorkCosts | null>(null);
   let error = $state<string | null>(null);
   let opened = $state<string | null>(null);
   let title = $state('');
@@ -30,6 +32,7 @@
   async function load() {
     try {
       [graph, ready] = await Promise.all([api.getWorkGraph(graphId), api.workFrontier(graphId)]);
+      costs = await api.workCosts(graphId).catch(() => null);
       error = null;
     } catch (e) {
       // `/work/<item id>`, as messages link an item, opens the item in its graph.
@@ -174,7 +177,7 @@
             <Text size="tiny" color="muted">{ready.length} ready, by rank</Text>
           </div>
           {#each allReady ? ready : ready.slice(0, READY_SHOWN) as item (item.id)}
-            <WorkItemRow {item} {items} ready path onOpen={open} />
+            <WorkItemRow {item} {items} {costs} ready path onOpen={open} />
           {:else}
             <Text size="small" color="muted">Nothing is ready to start.</Text>
           {/each}
@@ -217,6 +220,7 @@
                   {item}
                   {items}
                   {depth}
+                  {costs}
                   {parts}
                   collapsed={collapsed.has(item.id) && !filter.trim()}
                   onToggle={toggle}
@@ -229,6 +233,11 @@
             {/each}
           </ol>
           <Text size="tiny" color="muted">Drag an item onto a sibling to rerank it, or open it to move it.</Text>
+          {#if costs?.available && !costs.enough}
+            <Text size="tiny" color="muted" data-testid="work-no-estimates">
+              No cost estimates yet: {costs.costed} of the {costs.least} finished items they need are costed.
+            </Text>
+          {/if}
           <form
             class="flex flex-wrap items-end gap-2 border-t border-light-200 pt-3"
             onsubmit={(event) => {
@@ -253,5 +262,5 @@
 </div>
 
 {#if opened && graph}
-  <WorkItemModal itemId={opened} {items} onChanged={load} onOpen={(id) => (opened = id)} onClose={() => (opened = null)} />
+  <WorkItemModal itemId={opened} {items} {costs} onChanged={load} onOpen={(id) => (opened = id)} onClose={() => (opened = null)} />
 {/if}
