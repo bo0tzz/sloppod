@@ -32,3 +32,6 @@ export function runState(run: AutopilotRun): RunState {
   if (run.pace?.last_window) return { state: 'last_window', label: 'last window', color: 'info' };
   return run.pace ? { state: 'pacing', label: 'pacing', color: 'success' } : { state: 'running', label: 'running', color: 'success' };
 }
+
+/** A share of the week, with a decimal below 10% so a small estimate doesn't read as none. */
+export const weekShare = (fraction: number) => `${(fraction * 100).toFixed(fraction < 0.1 ? 1 : 0)}%`;

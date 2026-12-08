@@ -455,6 +455,20 @@ export type AutopilotWindows = {
   weekly_reset: string | null;
   /** Whether the deployment has the metrics query API a run on this account needs. */
   metrics_query: boolean;
+  /** How much of the week a run ending at each boundary could use, as a suggestion's estimate; null when the account's past week doesn't say. */
+  projection?: AutopilotProjection | null;
+};
+/** A run's estimate at each boundary, with what its caps go by, as a suggestion carries them. */
+export type AutopilotProjection = {
+  /** How much of the week is left, 0 to 1. */
+  left: number;
+  /** One a boundary: null past the weekly reset, which spends the next week's. */
+  caps: (AutopilotSuggestionCaps | null)[];
+  slots: number;
+  ready: number;
+  rate_per_session: number;
+  other_use_per_hour: number;
+  need: number | null;
 };
 export type Autopilot = {
   settings: AutopilotSettings;

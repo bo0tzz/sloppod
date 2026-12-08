@@ -7,13 +7,16 @@
     type Autopilot,
     type AutopilotRun,
     type AutopilotRunSession,
+    type AutopilotSuggestionCaps,
+    type AutopilotWindows,
     type Credential,
     type Settings,
     type StartingGrant,
     type WorkItem,
   } from '#lib/api.ts';
-  import { holdsSlot, runState } from '#lib/autopilot.ts';
+  import { holdsSlot, runState, weekShare } from '#lib/autopilot.ts';
   import { clockTime, hoursMinutes } from '#lib/format.ts';
+  import AutopilotEstimateWhy from './AutopilotEstimateWhy.svelte';
   import AutopilotPace from './AutopilotPace.svelte';
   import AutopilotWindow from './AutopilotWindow.svelte';
   import ModelField from './ModelField.svelte';
@@ -166,12 +169,17 @@
     windowsPicked = Math.max(1, bounds.findLastIndex((b) => Date.parse(b) <= by) + 1);
   });
 
-  /** A boundary as offered: when, how many windows, and whether it spends the next week's. */
-  function boundaryLabel(at: string, index: number, weeklyReset: string | null): string {
-    const windows = index + 1 === 1 ? '1 window' : `${index + 1} windows`;
-    const after = weeklyReset && Date.parse(at) > Date.parse(weeklyReset) ? `, past the weekly reset at ${clockTime(weeklyReset)}` : '';
-    return `${clockTime(at)} (${windows}${after})`;
+  /** A boundary as offered: when, how many windows, whether it spends the next week's, and how much of the week it could use. */
+  function boundaryLabel(at: string, index: number, windows: AutopilotWindows): string {
+    const count = index + 1 === 1 ? '1 window' : `${index + 1} windows`;
+    const reset = windows.weekly_reset;
+    const after = reset && Date.parse(at) > Date.parse(reset) ? `, past the weekly reset at ${clockTime(reset)}` : '';
+    const caps = windows.projection?.caps[index];
+    return `${clockTime(at)} (${count}${after})${caps ? ` ~${weekShare(estimate(caps))} of the week` : ''}`;
   }
+
+  /** A projection's estimate: the cap that binds. */
+  const estimate = (caps: AutopilotSuggestionCaps) => caps[caps.binding] ?? caps.windows;
 
   async function act(what: string, change: () => Promise<unknown>) {
     busy = true;
@@ -406,13 +414,41 @@
                 <Select
                   options={windows.boundaries.map((at, index) => ({
                     value: String(index + 1),
-                    label: boundaryLabel(at, index, windows.weekly_reset),
+                    label: boundaryLabel(at, index, windows),
                   }))}
                   value={String(windowsPicked ?? 1)}
                   onChange={(value) => (windowsPicked = Number(value))}
                   />
               </Field>
             </div>
+            {#if windows.projection}
+              {@const projection = windows.projection}
+              {@const caps = projection.caps[(windowsPicked ?? 1) - 1] ?? null}
+              <div class="flex flex-col gap-1.5 text-sm" data-testid="autopilot-projection">
+                <dl class="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-0.5">
+                  <dt class="text-muted">Week left</dt>
+                  <dd class="flex items-center gap-2" data-testid="autopilot-projection-left">
+                    <div class="bg-light-200 h-1 grow overflow-hidden rounded-full">
+                      <div class="bg-primary h-full rounded-full" style:width="{Math.min(100, projection.left * 100)}%"></div>
+                    </div>
+                    <span>{weekShare(projection.left)}</span>
+                  </dd>
+                  <dt class="text-muted" title={caps ? 'Of the week, the least of its caps' : 'Past the weekly reset, it spends the next week’s'}>Estimate</dt>
+                  <dd class="text-end" data-testid="autopilot-projection-estimate">{caps ? `~${weekShare(estimate(caps))}` : '—'}</dd>
+                </dl>
+                {#if caps}
+                  <AutopilotEstimateWhy
+                    {caps}
+                    slots={projection.slots}
+                    ready={projection.ready}
+                    rate_per_session={projection.rate_per_session}
+                    other_use_per_hour={projection.other_use_per_hour}
+                    need={projection.need}
+                    testid="autopilot-projection"
+                  />
+                {/if}
+              </div>
+            {/if}
           {:else}
             <div>
               <Field label="Until">

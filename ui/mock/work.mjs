@@ -476,7 +476,24 @@ export async function handleWork(req, res, parts, { json, readBody, user, accoun
     const running = reset('five_hour') && Date.parse(reset('five_hour')) > Date.now() ? Date.parse(reset('five_hour')) : null;
     const first = running ?? Date.now() + 5 * 3600_000;
     const boundaries = Array.from({ length: 12 }, (_, k) => new Date(first + k * 5 * 3600_000).toISOString());
-    return { boundaries, weekly_reset: reset('seven_day'), metrics_query: true };
+    const weekly = reset('seven_day');
+    const left = 1 - (windows.find((w) => w.window === 'seven_day')?.utilization ?? 0);
+    return { boundaries, weekly_reset: weekly, metrics_query: true, projection: projectionOf(boundaries, weekly, left) };
+  }
+
+  /**
+   * What a run could use of the week by each boundary, as `pace::windows` projects it, with fixed rates: a session 1% of
+   * the week an hour, other use none, each window 5% of the week at most, and no need to go by.
+   */
+  function projectionOf(boundaries, weeklyReset, left) {
+    const slots = 2;
+    const caps = boundaries.map((at, index) => {
+      if (weeklyReset && Date.parse(at) > Date.parse(weeklyReset)) return null;
+      const windows = (index + 1) * 0.05;
+      const week = left;
+      return { windows, week, work: null, binding: week < windows ? 'week' : 'windows' };
+    });
+    return { left, caps, slots, ready: 1, rate_per_session: 0.01, other_use_per_hour: 0, need: null };
   }
 
   /** A graph's autopilot (ADR 32): its settings and runs. Runs start no sessions here. */

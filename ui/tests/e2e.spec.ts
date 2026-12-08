@@ -7886,7 +7886,14 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   // A Claude account has windows: the run ends at the end of one of them, picked by how many.
   await start.getByRole('combobox', { name: 'Until' }).click();
   await expect(page.getByRole('option', { name: '(1 window)' })).toBeVisible();
+  await expect(page.getByRole('option', { name: '(1 window) ~5.0% of the week' })).toBeVisible();
   await page.getByRole('option', { name: '(2 windows)' }).click();
+  // Each end comes with how much of the week the run could use, as a suggested run does.
+  const projection = start.getByTestId('autopilot-projection');
+  await expect(projection.getByTestId('autopilot-projection-left')).toHaveText('100%');
+  await expect(projection.getByTestId('autopilot-projection-estimate')).toHaveText('~10%');
+  await projection.getByTestId('autopilot-projection-why').locator('summary').click();
+  await expect(projection.locator('[data-testid="autopilot-projection-cap"][data-binding="true"]')).toHaveAttribute('data-cap', 'windows');
   await start.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
   await expect(run.getByTestId('autopilot-account')).toHaveText('Personal');
