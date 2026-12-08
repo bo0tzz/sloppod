@@ -93,6 +93,7 @@ fn judge_prompt(case: &Value) -> String {
             .map(|about| (about, false))
             .collect(),
         questions: in_flight["questions"].as_u64().unwrap_or(0) as usize,
+        background: 0,
     };
     let message = case["message"]
         .as_str()
