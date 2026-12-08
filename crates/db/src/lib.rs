@@ -1,5 +1,5 @@
 //! The runtime's database layer: its queries and migrations, the sessions' histories as tools and their semantic
-//! search, the session store and tags.
+//! search, the session store, tags and sessions' waits.
 
 pub mod dashboard;
 #[cfg(test)]
@@ -14,6 +14,7 @@ pub mod store;
 pub mod tags;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+pub mod waits;
 
 pub use db::MIGRATOR;
 

@@ -1077,6 +1077,10 @@ async fn wake_as(
                 crate::autopilot::release_held(&state.db, session.id).await?;
             }
             db::set_woken_for_news(&state.db, session.id, news).await?;
+            // Woken for news, it parks again for its open waits once it has dealt with it (#72).
+            if news {
+                sloppod_db::waits::set_parks(&state.db, session.id, true).await?;
+            }
             db::end_archive_quiet(&state.db, session.id).await?;
             // Woken, it has more to do, and declares itself done again once it has.
             db::set_finished(&state.db, session.id, None).await?;
@@ -1135,6 +1139,10 @@ where
 pub async fn user_spoke(state: &AppState, id: Uuid) {
     if let Err(e) = db::set_woken_for_news(&state.db, id, false).await {
         tracing::warn!(session = %id, error = %e, "noting the user wrote to a session");
+    }
+    // Nor does it park for its waits (#72).
+    if let Err(e) = sloppod_db::waits::set_parks(&state.db, id, false).await {
+        tracing::warn!(session = %id, error = %e, "noting the user wrote to a waiting session");
     }
 }
 

@@ -1,0 +1,202 @@
+//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time or a GitHub event ends it.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::{AssertSqlSafe, FromRow, PgPool};
+use uuid::Uuid;
+
+use sloppod_protocol::api;
+
+use crate::db::{SESSION_COLUMNS, SessionRow, WAITING};
+
+#[derive(Debug, Clone, FromRow)]
+pub struct WaitRow {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub reason: String,
+    pub until: DateTime<Utc>,
+    events: Value,
+    pub created_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    /// How it ended: `time`, `event`, `stopped`, `ended` or `archived`.
+    pub ended_how: Option<String>,
+    /// For one an event ended: which of its events fired, and what the delivery was about.
+    pub fired: Option<Value>,
+    /// For one that fired: what its session is told, until its queue has taken it (`notified_at`).
+    pub notice: Option<String>,
+    pub notified_at: Option<DateTime<Utc>>,
+}
+
+impl WaitRow {
+    pub fn events(&self) -> Vec<api::WaitEvent> {
+        serde_json::from_value(self.events.clone()).unwrap_or_default()
+    }
+
+    pub fn to_api(&self) -> api::Wait {
+        api::Wait {
+            id: self.id,
+            reason: self.reason.clone(),
+            until: self.until.to_rfc3339(),
+            events: self.events(),
+            created_at: self.created_at.to_rfc3339(),
+            ended_at: self.ended_at.map(|at| at.to_rfc3339()),
+            ended: self.ended_how.clone(),
+        }
+    }
+}
+
+const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at";
+
+pub async fn insert(
+    db: &PgPool,
+    session: Uuid,
+    reason: &str,
+    until: DateTime<Utc>,
+    events: &[api::WaitEvent],
+) -> sqlx::Result<WaitRow> {
+    let events = serde_json::to_value(events).expect("wait events serialize");
+    sqlx::query_as(AssertSqlSafe(format!(
+        "insert into session_waits (id, session_id, reason, until, events) values ($1, $2, $3, $4, $5) \
+         returning {COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(session)
+    .bind(reason)
+    .bind(until)
+    .bind(events)
+    .fetch_one(db)
+    .await
+}
+
+/// The session's open waits, the soonest timer first.
+pub async fn open(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {COLUMNS} from session_waits where session_id = $1 and ended_at is null order by until, created_at"
+    )))
+    .bind(session)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends the session's open wait `id`, saying how, and what fired it for one an event ended. One that fired keeps its
+/// `notice` with the ending, for [`told`] to mark once the session's queue has it, so a restart in between doesn't lose
+/// it ([`untold`]). `None` when it isn't one of the session's open waits: another ending got there first, or there's
+/// no such wait.
+pub async fn end(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+    how: &str,
+    fired: Option<&Value>,
+    notice: Option<&str>,
+) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set ended_at = now(), ended_how = $3, fired = $4, notice = $5 \
+         where id = $1 and session_id = $2 and ended_at is null returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(session)
+    .bind(how)
+    .bind(fired)
+    .bind(notice)
+    .fetch_optional(db)
+    .await
+}
+
+/// Ends all of the session's open waits, saying how; returns those it ended.
+pub async fn end_all(db: &PgPool, session: Uuid, how: &str) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set ended_at = now(), ended_how = $2 \
+         where session_id = $1 and ended_at is null returning {COLUMNS}"
+    )))
+    .bind(session)
+    .bind(how)
+    .fetch_all(db)
+    .await
+}
+
+/// The open waits whose timer has run out by `now`.
+pub async fn due(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {COLUMNS} from session_waits where ended_at is null and until <= $1 order by until"
+    )))
+    .bind(now)
+    .fetch_all(db)
+    .await
+}
+
+/// The open waits of sessions owned by one of `owners` that listen for `event` on `repo`, with their sessions'
+/// owners: what a delivery from those owners' GitHub Apps may end.
+pub async fn listening(
+    db: &PgPool,
+    owners: &[String],
+    event: &str,
+    repo: &str,
+) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {} from session_waits w join sessions s on s.id = w.session_id \
+         where w.ended_at is null and s.owner = any($1) \
+           and exists (select 1 from jsonb_array_elements(w.events) e \
+             where e->>'event' = $2 and lower(e->>'repo') = lower($3)) \
+         order by w.created_at",
+        COLUMNS
+            .split(", ")
+            .map(|c| format!("w.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+    .bind(owners)
+    .bind(event)
+    .bind(repo)
+    .fetch_all(db)
+    .await
+}
+
+/// Notes that the session's queue has taken the notice of wait `id`, which fired, and counts the wake it asked for;
+/// says whether this was the first to note it.
+pub async fn told(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
+    let counted = sqlx::query(
+        "with told as (update session_waits set notified_at = now() \
+           where id = $1 and notice is not null and notified_at is null returning session_id) \
+         update sessions set condition_wakes = condition_wakes + 1 where id in (select session_id from told)",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(counted.rows_affected() > 0)
+}
+
+/// The waits that fired before `ended_before` whose notice their session's queue hasn't taken yet: a restart came in
+/// between, or keeping the queue failed.
+pub async fn untold(db: &PgPool, ended_before: DateTime<Utc>) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {COLUMNS} from session_waits where notice is not null and notified_at is null and ended_at <= $1 \
+         order by ended_at"
+    )))
+    .bind(ended_before)
+    .fetch_all(db)
+    .await
+}
+
+/// Notes whether the session parks once it's quiet while it has open waits.
+pub async fn set_parks(db: &PgPool, session: Uuid, parks: bool) -> sqlx::Result<()> {
+    sqlx::query("update sessions set parks_for_waits = $2 where id = $1 and parks_for_waits <> $2")
+        .bind(session)
+        .bind(parks)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
+/// The work sessions, sub-sessions included, to park for their open waits: idle and quiet since `quiet_since`, not
+/// deleted, and not kept up by the user waking them or writing to them since. Whether something of the agent's keeps
+/// one up is the hub's to say as it parks it.
+pub async fn to_park(db: &PgPool, quiet_since: DateTime<Utc>) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {SESSION_COLUMNS} from sessions where parks_for_waits and kind = 'work' and phase = 'idle' \
+           and deleted_at is null and active_at <= $1 and {WAITING}"
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
+}

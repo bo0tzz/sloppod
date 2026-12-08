@@ -288,6 +288,10 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     (building, waiting on CI or review, blocked on the user) and before you go quiet, saying what you wait for. Call \
     it in the same message as another tool call, so it costs no round of its own. A plan of the work's steps (your \
     todo list) shows as its progress.\n\
+    - If you have `wait_for`, use it to wait for what nothing else will tell you of: a time, or a GitHub event such \
+    as another repository's pull request merging or a workflow finishing. The session parks once you're quiet, and \
+    the first of the wait's conditions wakes it. News about your own pull requests and proposals, and answers to \
+    your questions, wake it without one.\n\
     - If you have `add_tag` and `remove_tag`, the user's tags are labels they find sessions by: once you know what \
     the session is about, add the user's tag that fits, and take one off if the work turned out not to be about it. \
     If none of theirs fits, `add_tag` with a new name and a `reason` proposes creating it, which the user decides; \
