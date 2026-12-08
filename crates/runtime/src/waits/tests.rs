@@ -188,6 +188,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
             "o/r",
             Some("payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged"),
         )],
+        None
     )
     .await
     .unwrap();
@@ -201,6 +202,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
             "o/r",
             Some("payload.pull_request.number == 43"),
         )],
+        None,
     )
     .await
     .unwrap();
@@ -211,6 +213,7 @@ async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
         "theirs",
         week,
         &[event("pull_request", "o/r", None)],
+        None,
     )
     .await
     .unwrap();
@@ -323,10 +326,11 @@ async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
         "the deploy to settle",
         soon,
         &[event("release", "o/r", None)],
+        None,
     )
     .await
     .unwrap();
-    let stopped = waits::insert(&db, s, "something else", soon, &[])
+    let stopped = waits::insert(&db, s, "something else", soon, &[], None)
         .await
         .unwrap();
     assert!(end_due(&db, Utc::now()).await.is_empty(), "not yet");
@@ -417,7 +421,7 @@ async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db:
     };
     assert!(settles(db.clone()).await);
 
-    let wait = waits::insert(&db, s, "a release", Utc::now() + Span::days(1), &[])
+    let wait = waits::insert(&db, s, "a release", Utc::now() + Span::days(1), &[], None)
         .await
         .unwrap();
     assert!(to_park(db.clone()).await.is_empty(), "not set to park");
@@ -465,5 +469,102 @@ async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db:
     assert!(
         to_park(db.clone()).await.is_empty(),
         "parked, and no wait open"
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_checks_runs_are_taken_when_due_and_kept(db: PgPool) {
+    use sloppod_protocol::api::WaitCheckRun;
+    let s = session_on(&db, "dev", "o/r").await;
+    let run = |n: usize, error: Option<&str>| WaitCheckRun {
+        at: (Utc::now() + Span::seconds(n as i64)).to_rfc3339(),
+        wake: false,
+        note: Some(format!("run {n}")),
+        error: error.map(str::to_owned),
+    };
+    let config = json!({"repo": "o/r"});
+    let wait = waits::insert(
+        &db,
+        s,
+        "a release",
+        Utc::now() + Span::days(1),
+        &[],
+        Some(&waits::NewCheck {
+            module: b"\0asm module",
+            every_secs: 900,
+            config: &config,
+            next_at: Utc::now() - Span::minutes(1),
+            first_run: &run(0, Some("it took longer than 10s")),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait.check_failures, 1);
+    assert_eq!(
+        waits::module(&db, wait.id).await.unwrap().unwrap(),
+        b"\0asm module"
+    );
+    let api = wait.to_api().check.unwrap();
+    assert_eq!(
+        (api.every_secs, api.config, api.runs.len()),
+        (900, config, 1)
+    );
+
+    let now = Utc::now();
+    let taken = waits::take_due_checks(&db, now, 10).await.unwrap();
+    assert_eq!(taken.iter().map(|w| w.id).collect::<Vec<_>>(), [wait.id]);
+    let next = taken[0].check_next_at.unwrap();
+    assert!(
+        next >= now + Span::seconds(900) && next <= now + Span::seconds(990),
+        "{next}"
+    );
+    assert!(
+        waits::take_due_checks(&db, now, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "taken once"
+    );
+
+    let failed = waits::record_check(&db, wait.id, &run(1, Some("boom")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.check_failures, 2);
+    let fine = waits::record_check(&db, wait.id, &run(2, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fine.check_failures, 0,
+        "a run that doesn't fail resets the count"
+    );
+    let mut last = fine;
+    for n in 3..15 {
+        last = waits::record_check(&db, wait.id, &run(n, None))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let runs = last.check_runs();
+    assert_eq!(runs.len(), 10);
+    assert_eq!(runs[0].note.as_deref(), Some("run 14"), "the latest first");
+    assert_eq!(runs[9].note.as_deref(), Some("run 5"));
+
+    waits::end(&db, s, wait.id, "stopped", None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        waits::record_check(&db, wait.id, &run(15, None))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        waits::take_due_checks(&db, Utc::now() + Span::days(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

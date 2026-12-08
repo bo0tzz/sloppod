@@ -8,6 +8,7 @@ A runtime for coding-agent sessions. Sessions run in sandbox pods on Kubernetes,
 - [MVP: dogfooding](docs/mvp.md), the first milestone (done)
 - [Deploying](docs/deploy.md)
 - [Runtime API](docs/api.md)
+- [Wait checks](docs/wait-checks.md): building a module a session waits on
 
 ### Architecture decisions
 
