@@ -145,6 +145,10 @@ pub struct SessionRow {
     pub(crate) plan: Option<Value>,
     /// Its tags (ADR 31), as `{id, name}` objects in the order they were added.
     tags: Value,
+    /// How many times a wait of its fired and asked it to act (#72).
+    pub condition_wakes: i32,
+    /// How many of its waits are open (#72).
+    pub open_waits: i64,
 }
 
 impl SessionRow {
@@ -199,6 +203,8 @@ impl SessionRow {
             status_at: None,
             plan: None,
             tags: Value::Array(Vec::new()),
+            condition_wakes: 0,
+            open_waits: 0,
         }
     }
 
@@ -323,6 +329,8 @@ impl SessionRow {
                 .plan
                 .clone()
                 .and_then(|plan| serde_json::from_value(plan).ok()),
+            waits: self.open_waits.max(0) as usize,
+            condition_wakes: self.condition_wakes.max(0) as u32,
         }
     }
 
@@ -355,7 +363,8 @@ impl SessionRow {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, \
+pub(crate) const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, condition_wakes, \
+     (select count(*) from session_waits w where w.session_id = sessions.id and w.ended_at is null) as open_waits, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
      from session_grants g where g.session_id = sessions.id and (g.expires_at is null or g.expires_at > now())), \
@@ -830,7 +839,7 @@ pub async fn run_moving(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
 
 /// A work session, not a sub-session, whose work has landed (#509): it opened at least one pull request (`opened`, as
 /// [`OPENED_PULLS`] lists them) or declared itself done (`finished_at`), every one it opened was last seen merged or
-/// closed, nothing of its is on its way to becoming another, and nothing waits on the user.
+/// closed, nothing of its is on its way to becoming another, it has no wait open (#72), and nothing waits on the user.
 fn work_landed() -> String {
     format!(
         "kind = 'work' and parent_id is null and deleted_at is null \
@@ -841,8 +850,8 @@ fn work_landed() -> String {
 }
 
 /// Nothing of the session's is open or on its way: no pull request it opened (`opened`, as [`OPENED_PULLS`] lists
-/// them) last seen open, no proposal on its way to becoming one (in review, sent back or approved), and nothing waits
-/// on the user.
+/// them) last seen open, no proposal on its way to becoming one (in review, sent back or approved), no wait open
+/// (#72), and nothing waits on the user.
 fn nothing_at_stake() -> String {
     format!(
         "not exists (select 1 from opened o \
@@ -850,7 +859,7 @@ fn nothing_at_stake() -> String {
            where o.session_id = sessions.id and coalesce(w.observed->>'state', 'OPEN') = 'OPEN') \
          and not exists (select 1 from proposals p where p.session_id = sessions.id \
            and p.status in ('in_review', 'changes_requested', 'approved')) \
-         and {}",
+         and not {WAITING} and {}",
         nothing_for_the_user()
     )
 }
@@ -1077,14 +1086,22 @@ const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(chec
 /// and one quiet since then that isn't pinned and whose last checkout report read every checkout and shows no work
 /// unpushed. One whose supervisor never reported is left: it may have work no report has shown, until a check takes
 /// one ([`due_for_archive_check`]), whose wake doesn't count as it being active. Not deleted ones, nor archived already.
+/// Not one with an open wait either (#72): its quiet counts from when its last wait ended.
 fn archive_due() -> String {
     format!(
         "phase = 'parked' and archived_at is null and deleted_at is null and purged_at is null \
          and (archive_started_at is not null or archive_requested_at is not null \
-           or (not pinned and coalesce(archive_quiet_at, active_at) <= $1 and {FINAL_REPORT} \
-               and not {HAS_UNPUSHED_WORK}))"
+           or (not pinned and {QUIET_SINCE} <= $1 and {FINAL_REPORT} \
+               and not {HAS_UNPUSHED_WORK} and not {WAITING}))"
     )
 }
+
+/// Whether the session has a wait open (#72).
+pub(crate) const WAITING: &str = "exists (select 1 from session_waits w where w.session_id = sessions.id and w.ended_at is null)";
+
+/// When a parked session went quiet, for archiving: its last activity, or its last wait ending (#72), whichever is later.
+const QUIET_SINCE: &str = "greatest(coalesce(archive_quiet_at, active_at), \
+     (select max(w.ended_at) from session_waits w where w.session_id = sessions.id))";
 
 /// Whether the session's last checkout report read every checkout and was taken as its pod stopped.
 const FINAL_REPORT: &str = "checkouts is not null and checkouts_complete and checkouts_final";
@@ -1100,8 +1117,8 @@ pub async fn due_for_archive_check(
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where phase = 'parked' and archived_at is null \
            and archive_started_at is null and archive_requested_at is null and deleted_at is null \
-           and purged_at is null and not pinned and active_at <= $1 and archive_checked_at is null \
-           and not ({FINAL_REPORT}) and not {} order by active_at",
+           and purged_at is null and not pinned and {QUIET_SINCE} <= $1 and archive_checked_at is null \
+           and not ({FINAL_REPORT}) and not {WAITING} and not {} order by active_at",
         HELD
     )))
     .bind(quiet_since)

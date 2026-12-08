@@ -132,6 +132,23 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_ARCHIVE_AFTER", default_value = "14d", value_parser = period)]
     pub session_archive_after: Period,
 
+    /// GitHub's REST API as the runtime calls it, for end-to-end tests: dev/e2e.sh points it at a fake (`dev/mock-model.js`).
+    /// Unset, it's GitHub's own.
+    #[arg(long, env = "SLOPPOD_GITHUB_API", hide = true)]
+    pub github_api: Option<String>,
+
+    /// How soon a wait's timer may run out at the earliest (`wait_for`, #72), e.g. `10m`.
+    #[arg(long, env = "SLOPPOD_WAIT_MIN", default_value = "10m", value_parser = span)]
+    pub wait_min: chrono::Duration,
+
+    /// When a wait's timer runs out if the agent gives it none (#72): every wait has one, since webhooks get missed.
+    #[arg(long, env = "SLOPPOD_WAIT_DEFAULT", default_value = "7d", value_parser = span)]
+    pub wait_default: chrono::Duration,
+
+    /// How far off a wait's timer may be at the latest (#72).
+    #[arg(long, env = "SLOPPOD_WAIT_MAX", default_value = "30d", value_parser = span)]
+    pub wait_max: chrono::Duration,
+
     #[arg(long, env = "SLOPPOD_SESSION_CPU")]
     pub session_cpu: Option<String>,
 
@@ -414,6 +431,13 @@ fn period(given: &str) -> Result<Period, String> {
         _ => return Err(wrong()),
     };
     Ok(Period(Some(duration)))
+}
+
+/// A period like [`period`]'s that can't be off.
+fn span(given: &str) -> Result<chrono::Duration, String> {
+    period(given)?
+        .get()
+        .ok_or_else(|| format!("a period like 30m, 4h or 14d: {given}"))
 }
 
 fn litellm_namespaces(given: Option<&str>, own: &str) -> Vec<String> {

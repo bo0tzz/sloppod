@@ -59,6 +59,8 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/read", put(set_read))
         .route("/sessions/{id}/work-done", get(work_done))
         .route("/sessions/{id}/highlights", get(list_highlights))
+        .route("/sessions/{id}/waits", get(crate::waits::list_api))
+        .route("/sessions/{id}/waits/{wait}", delete(crate::waits::end_api))
         .route(
             "/sessions/{id}/highlights/{highlight}/seen",
             post(mark_highlight_seen),
@@ -1201,6 +1203,8 @@ async fn wake_session(
         ));
     }
     lifecycle::wake(&state, &session, "the user woke it").await?;
+    // Woken by hand, it stays up while it waits (#72).
+    sloppod_db::waits::set_parks(&state.db, id, false).await?;
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(not_found)?;
@@ -1228,6 +1232,7 @@ async fn archive_session(
             .await
             .map_err(park_error)?;
         db::request_archive(&state.db, id).await?;
+        crate::waits::end_all(&state, id, "archived", "the user archived the session").await;
     }
     let session = db::get_session(&state.db, id)
         .await?

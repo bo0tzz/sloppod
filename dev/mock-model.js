@@ -8,7 +8,8 @@
 // answers are held. A tool is
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
 // Anything else, such as Claude Code's own side requests, gets a short answer; its auto-mode classifier is told
-// that nothing is blocked.
+// that nothing is blocked. It also fakes the little of GitHub's REST API the runtime needs to wait on a webhook event
+// (`/github`, below).
 
 const http = require("node:http");
 
@@ -133,6 +134,27 @@ function stream(res, msg) {
   res.end();
 }
 
+
+// A fake of GitHub's REST API under `/github`, for the runtime's GitHub App calls when it's pointed here
+// (`SLOPPOD_GITHUB_API`): one installation, on the repository `e2e/repo`, whose App subscribes to a few webhook events.
+// Enough for a session to be granted the repository and wait on its events; nothing a session pod reads.
+const GITHUB_REPO = "e2e/repo";
+function github(method, path) {
+  const route = path.slice("/github".length);
+  const installation = { id: 1, permissions: { metadata: "read", contents: "write", pull_requests: "write", issues: "write" } };
+  if (method === "GET" && route === "/app") {
+    return { slug: "e2e", events: ["pull_request", "issues", "issue_comment", "release", "workflow_run"] };
+  }
+  if (method === "GET" && route === "/app/installations") return [installation];
+  if (method === "POST" && route === "/app/installations/1/access_tokens") {
+    return { token: "e2e-installation-token", expires_at: new Date(Date.now() + 3600_000).toISOString() };
+  }
+  if (method === "GET" && route === "/installation/repositories") {
+    return { total_count: 1, repositories: [{ full_name: GITHUB_REPO, private: true }] };
+  }
+  if (method === "GET" && route === `/repos/${GITHUB_REPO}/installation`) return installation;
+  return null;
+}
 http
   .createServer((req, res) => {
     const chunks = [];
@@ -146,6 +168,11 @@ http
         }
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({ held: held.length }));
+      }
+      if (path.startsWith("/github/")) {
+        const found = github(req.method, path);
+        res.writeHead(found ? 200 : 404, { "content-type": "application/json" });
+        return res.end(JSON.stringify(found ?? { message: "Not Found" }));
       }
       let body = {};
       try {

@@ -163,6 +163,8 @@ pub struct Credentials {
     /// turn is about, whichever account would be chosen now (#252). Lost on a restart, when the choice stands in.
     attached: std::sync::Mutex<HashMap<(String, String), Uuid>>,
     http: reqwest::Client,
+    /// GitHub's REST API, as the GitHub Apps and tokens call it: a fake one for end-to-end tests (`SLOPPOD_GITHUB_API`).
+    github_api: String,
 }
 
 fn has_userinfo(url: &str) -> bool {
@@ -294,11 +296,20 @@ impl Credentials {
             github: Mutex::default(),
             chatgpt_refresh: Mutex::default(),
             attached: Default::default(),
+            github_api: sloppod_github::API.to_owned(),
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()?,
         })
+    }
+
+    /// Calls GitHub's REST API at `api` rather than GitHub's own, e.g. a fake one in end-to-end tests.
+    pub fn with_github_api(mut self, api: Option<String>) -> Self {
+        if let Some(api) = api {
+            self.github_api = api;
+        }
+        self
     }
 
     pub async fn list(&self, owner: &str) -> sqlx::Result<Vec<CredentialRow>> {
@@ -572,11 +583,14 @@ impl Credentials {
         })))
     }
 
-    /// Every GitHub App's webhook secret, of every owner, unsealed: those of the App `app_id` names, or all of them
-    /// when it isn't known. Several owners can add the same App.
-    pub async fn webhook_secrets(&self, app_id: Option<&str>) -> anyhow::Result<Vec<Vec<u8>>> {
-        let sealed: Vec<(Vec<u8>,)> = sqlx::query_as(
-            "select webhook_secret from credentials where kind = $1 and webhook_secret is not null \
+    /// Every GitHub App's webhook secret, of every owner, unsealed, with the owner: those of the App `app_id` names,
+    /// or all of them when it isn't known. Several owners can add the same App.
+    pub async fn webhook_secrets(
+        &self,
+        app_id: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+        let sealed: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "select owner, webhook_secret from credentials where kind = $1 and webhook_secret is not null \
              and ($2::text is null or config->>'app_id' = $2)",
         )
         .bind(GITHUB_APP)
@@ -585,8 +599,16 @@ impl Credentials {
         .await?;
         sealed
             .iter()
-            .map(|(sealed,)| self.vault.decrypt(sealed))
+            .map(|(owner, sealed)| Ok((owner.clone(), self.vault.decrypt(sealed)?)))
             .collect()
+    }
+
+    /// Whether the owner's GitHub App has its webhook secret set, so its deliveries are taken (#204).
+    pub async fn has_webhook(&self, owner: &str) -> sqlx::Result<bool> {
+        Ok(self
+            .default_row(owner, GITHUB_APP)
+            .await?
+            .is_some_and(|row| row.webhook_secret.is_some()))
     }
 
     /// Whether the owner has a credential of a kind, without decrypting it.
@@ -861,7 +883,8 @@ impl Credentials {
             return Ok(app.clone());
         }
         let key = self.vault.decrypt(&row.secret)?;
-        let app = Arc::new(GitHubApp::new(
+        let app = Arc::new(GitHubApp::with_api(
+            &self.github_api,
             row.config("app_id").unwrap_or_default().to_owned(),
             &key,
         )?);
@@ -890,7 +913,8 @@ impl Credentials {
             return Ok(client.clone());
         }
         let token = self.vault.decrypt_string(&row.secret)?;
-        let client = Arc::new(GitHubApp::for_user(
+        let client = Arc::new(GitHubApp::for_user_with_api(
+            &self.github_api,
             token,
             row.config("login").unwrap_or_default().to_owned(),
         )?);

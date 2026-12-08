@@ -28,6 +28,12 @@ session:
   # go, and its transcript, grants and proposals stay. Pinned sessions, and ones whose last report shows work not
   # pushed, aren't archived by themselves. `off` never archives one for that.
   archiveAfter: 14d
+  # Waits a session sets with `wait_for` (#72): how far off a wait's timer may be at the soonest and at the latest, and
+  # when it runs out if the agent gives it none. Every wait has a timer, since webhooks get missed.
+  waits:
+    minimum: 10m
+    default: 7d
+    maximum: 30d
   cpu: ""
   # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi

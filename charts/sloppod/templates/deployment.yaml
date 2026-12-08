@@ -81,6 +81,12 @@ spec:
               value: {{ .Values.session.parkClearAfter | quote }}
             - name: SLOPPOD_SESSION_ARCHIVE_AFTER
               value: {{ .Values.session.archiveAfter | quote }}
+            - name: SLOPPOD_WAIT_MIN
+              value: {{ .Values.session.waits.minimum | quote }}
+            - name: SLOPPOD_WAIT_DEFAULT
+              value: {{ .Values.session.waits.default | quote }}
+            - name: SLOPPOD_WAIT_MAX
+              value: {{ .Values.session.waits.maximum | quote }}
             {{- with .Values.session.cpu }}
             - name: SLOPPOD_SESSION_CPU
               value: {{ . | quote }}
