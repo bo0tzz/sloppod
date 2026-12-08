@@ -20,6 +20,10 @@ session:
   # How long a session stays idle (no turn, nothing queued, no open question or request, none of its commands
   # running) before it's parked (ADR 25), like `30m`, `4h` or `2d`; `off` never parks one for that.
   parkAfter: 4h
+  # Sooner for a work session with nothing at stake: its last checkout report shows no work unpushed, it has no pull
+  # request open, nothing in review, pending or approved, and no open question or highlight. A backstop for one whose
+  # agent didn't declare it done. `off` leaves those to `parkAfter`.
+  parkClearAfter: 30m
   # How long a session stays parked and quiet before it's archived (ADR 25): its pod, volume, keys and egress policy
   # go, and its transcript, grants and proposals stay. Pinned sessions, and ones whose last report shows work not
   # pushed, aren't archived by themselves. `off` never archives one for that.
