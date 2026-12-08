@@ -75,7 +75,10 @@ const system = [
   { type: 'text', text: texts.session, cache_control: { type: 'ephemeral' } },
 ];
 // How many replies of the agent's a case runs to at most: enough to look around before it acts.
-const STEPS = 4;
+const STEPS = 6;
+// What a stand-in for Claude Code's tools answers when the case gives no result for it: the cases stop where the
+// agent has what it needs to decide, and a model that finds nothing new looking further gets on with it.
+const STUB = "(This is an eval: the tool didn't run. The transcript so far is all there is to see; carry on from it.)";
 
 async function call(body) {
   for (let attempt = 0; ; attempt++) {
@@ -95,7 +98,7 @@ async function call(body) {
 }
 
 // One run of an agent case: its transcript, then the agent's replies, each tool call answered with the case's result
-// for that tool or "Done.", until it ends its turn. It passes if it calls one of `expect.calls`, or none of
+// for that tool (`STUB` for Claude Code's, "Done." for sloppod's), until it ends its turn. It passes if it calls one of `expect.calls`, or none of
 // `expect.not_calls`.
 async function runAgent(c) {
   const messages = structuredClone(c.messages);
@@ -116,7 +119,7 @@ async function runAgent(c) {
       content: uses.map((u) => ({
         type: 'tool_result',
         tool_use_id: u.id,
-        content: c.results?.[u.name.replace(PREFIX, '')] ?? 'Done.',
+        content: c.results?.[u.name.replace(PREFIX, '')] ?? (u.name.startsWith(PREFIX) ? 'Done.' : STUB),
       })),
     });
   }
