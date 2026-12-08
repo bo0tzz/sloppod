@@ -293,8 +293,10 @@ async fn a_request_the_egress_refuses_fails_the_run() {
     )
     .await
     .unwrap_err();
+    // Sloppod's reason itself, not wrapped in the wasm backtrace.
     assert!(
-        refused.contains("refused (403): sloppod: no request policy for 127.0.0.1."),
+        refused.starts_with("GET http://127.0.0.1:")
+            && refused.ends_with("refused (403): sloppod: no request policy for 127.0.0.1."),
         "{refused}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);

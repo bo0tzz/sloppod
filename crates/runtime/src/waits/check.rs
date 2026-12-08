@@ -321,8 +321,10 @@ fn call(module: &[u8], input: &str, settings: Settings, http: Http) -> Result<Ve
         })
 }
 
+/// What went wrong, without the wasm backtrace wasmtime wraps it in: the module's own error, a trap, or a refusal of
+/// sloppod's.
 fn error_text(e: &extism::Error) -> String {
-    cut(&format!("{e:#}"), ERROR_LIMIT)
+    cut(e.root_cause().to_string().trim(), ERROR_LIMIT)
 }
 
 fn cut(text: &str, limit: usize) -> String {
@@ -764,7 +766,8 @@ impl Prepared {
                 note.as_ref().map(|n| format!(": {n}")).unwrap_or_default()
             ),
             Err(e) => format!(
-                "failed: {e}. Fix the module and set a new wait (`stop_waiting` this one), or it wakes you after {FAILURES} failed runs in a row"
+                "failed: {}. Fix the module and set a new wait (`stop_waiting` this one), or it wakes you after {FAILURES} failed runs in a row",
+                e.trim_end_matches('.')
             ),
         };
         format!(" Its check runs every {every}; its first run, just now, {first}.")
