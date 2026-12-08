@@ -589,12 +589,17 @@ pub async fn restore(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
 
 /// Claims the sessions deleted longer than `age` ago for purging, including ones an earlier purge didn't finish.
 /// A claimed session can no longer be restored.
-pub async fn claim_purges(db: &PgPool, age: chrono::Duration) -> sqlx::Result<Vec<SessionRow>> {
+pub async fn claim_purges(
+    db: &PgPool,
+    age: chrono::Duration,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set purge_started_at = coalesce(purge_started_at, now()) \
-         where deleted_at < $1 and purged_at is null returning {SESSION_COLUMNS}"
+         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1173,12 +1178,14 @@ pub async fn end_archive_quiet(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 pub async fn due_for_archive(
     db: &PgPool,
     quiet_since: Option<DateTime<Utc>>,
+    only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {SESSION_COLUMNS} from sessions where {}",
+        "select {SESSION_COLUMNS} from sessions where {} and ($2::uuid is null or id = $2)",
         archive_due()
     )))
     .bind(quiet_since)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1428,11 +1435,13 @@ pub async fn set_released(db: &PgPool, id: Uuid, released: bool) -> sqlx::Result
 /// Sessions whose pod-side objects (egress policy, keys) are still there though they have no use for them: parked
 /// ones, which only need them back when they wake, and stopped ones, which never start again. Not deleted ones,
 /// which the purge removes, nor any purged.
-pub async fn unreleased(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
+pub async fn unreleased(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where phase in ('parked', 'stopped') and released_at is null \
-         and deleted_at is null and purged_at is null and volume_removed_at is null"
+         and deleted_at is null and purged_at is null and volume_removed_at is null \
+         and ($1::uuid is null or id = $1)"
     )))
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1456,14 +1465,17 @@ pub async fn not_acting(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<(Uuid, bo
 pub async fn claim_stopped_purges(
     db: &PgPool,
     age: chrono::Duration,
+    only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set volume_removal_started_at = coalesce(volume_removal_started_at, now()) \
          where phase = 'stopped' and (stopped_at < $1 or volume_removal_started_at is not null) and not volume_kept \
          and volume_removed_at is null and deleted_at is null and purged_at is null \
+         and ($2::uuid is null or id = $2) \
          returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1539,11 +1551,15 @@ pub async fn finish_workspace_fresh(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 
 /// The sessions whose workspace copy was given up on and where that stands (#478), for a sweep to carry each on
 /// until the session is placed fresh.
-pub async fn copies_awaiting_fresh(db: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
+pub async fn copies_awaiting_fresh(
+    db: &PgPool,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<(Uuid, String)>> {
     sqlx::query_as(
         "select id, workspace_copy_stage from sessions where workspace_copy_stage is not null \
-         and deleted_at is null order by created_at",
+         and deleted_at is null and ($1::uuid is null or id = $1) order by created_at",
     )
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1560,11 +1576,12 @@ pub async fn clear_workspace_copied_from(db: &PgPool, id: Uuid) -> sqlx::Result<
 
 /// The sessions whose workspace was placed as a copy of another's, for a sweep to check that it provisioned: their
 /// id and the session each was copied from (#478).
-pub async fn copied_workspaces(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+pub async fn copied_workspaces(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select id, workspace_copied_from from sessions where workspace_copied_from is not null \
-         and deleted_at is null",
+         and deleted_at is null and ($1::uuid is null or id = $1)",
     )
+    .bind(only)
     .fetch_all(db)
     .await?;
     Ok(rows)

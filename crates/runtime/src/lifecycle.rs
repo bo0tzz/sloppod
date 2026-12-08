@@ -565,7 +565,9 @@ pub const RESTORABLE_FOR: chrono::Duration = chrono::Duration::days(7);
 /// Purges sessions deleted longer ago than [`RESTORABLE_FOR`]: their pod, volume, egress policy and keys go. Each is
 /// claimed first, so another replica purging at the same time purges others (ADR 38).
 pub async fn purge_deleted(state: &AppState) {
-    let list = || async { Ok(db::claim_purges(&state.db, RESTORABLE_FOR).await?) };
+    let list = |only| async move {
+        Ok(db::claim_purges(&state.db, RESTORABLE_FOR, claims::id(only)?).await?)
+    };
     let key = |session: &db::SessionRow| session.id.to_string();
     claims::each_claimed(
         &state.db,
@@ -849,7 +851,7 @@ where
 pub async fn sweep_copied_workspaces(state: &AppState) {
     // Each claimed first (ADR 38): a replica that read a session's stage before another moved it on would remove what
     // the other had just placed.
-    let list = || async { Ok(db::copied_workspaces(&state.db).await?) };
+    let list = |only| async move { Ok(db::copied_workspaces(&state.db, claims::id(only)?).await?) };
     let key = |(id, _): &(Uuid, Uuid)| id.to_string();
     let now = chrono::Utc::now();
     let (db, replica) = (&state.db, state.replica);
@@ -866,7 +868,8 @@ pub async fn sweep_copied_workspaces(state: &AppState) {
     })
     .await;
     // Listed after the pass above, so a copy dropped just now is placed in this same sweep.
-    let list = || async { Ok(db::copies_awaiting_fresh(&state.db).await?) };
+    let list =
+        |only| async move { Ok(db::copies_awaiting_fresh(&state.db, claims::id(only)?).await?) };
     let key = |(id, _): &(Uuid, String)| id.to_string();
     let (db, replica) = (&state.db, state.replica);
     claims::each_claimed(db, replica, kinds::COPIED_WORKSPACE, list, key, |(id, _), _| async move {
@@ -1273,7 +1276,9 @@ async fn park_all_idle(state: &AppState, sessions: Vec<db::SessionRow>, why: &'s
 pub async fn archive_parked(state: &AppState) {
     let quiet_since = archive_quiet_since(state);
     // Each claimed first, so another replica archiving at the same time archives others (ADR 38).
-    let list = || async { Ok(db::due_for_archive(&state.db, quiet_since).await?) };
+    let list = |only| async move {
+        Ok(db::due_for_archive(&state.db, quiet_since, claims::id(only)?).await?)
+    };
     let key = |session: &db::SessionRow| session.id.to_string();
     claims::each_claimed(
         &state.db,
@@ -1293,7 +1298,7 @@ pub async fn archive_parked(state: &AppState) {
     .await;
     if let Some(quiet_since) = quiet_since {
         // By one replica at a time, as one session at a time is checked.
-        let list = || async { Ok(vec![quiet_since]) };
+        let list = |_| async move { Ok(vec![quiet_since]) };
         let key = |_: &chrono::DateTime<chrono::Utc>| String::new();
         claims::each_claimed(
             &state.db,
@@ -2324,7 +2329,7 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let due: Vec<_> = crate::db::due_for_archive(&db, None)
+        let due: Vec<_> = crate::db::due_for_archive(&db, None, None)
             .await
             .unwrap()
             .into_iter()
@@ -2350,7 +2355,7 @@ mod tests {
             .unwrap();
         let quiet_since = Some(chrono::Utc::now() + chrono::Duration::minutes(1));
         assert_eq!(
-            crate::db::due_for_archive(&db, quiet_since)
+            crate::db::due_for_archive(&db, quiet_since, None)
                 .await
                 .unwrap()
                 .len(),
@@ -2395,16 +2400,34 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let list = || async { Ok(crate::db::claim_purges(&db, super::RESTORABLE_FOR).await?) };
+        let list = |only| {
+            let db = db.clone();
+            async move {
+                Ok(crate::db::claim_purges(
+                    &db,
+                    super::RESTORABLE_FOR,
+                    sloppod_db::claims::id(only)?,
+                )
+                .await?)
+            }
+        };
         once(two_runners(&db, kinds::PURGE, list, key).await, deleted);
 
         let archived = parked_session(&db).await;
         crate::db::request_archive(&db, archived).await.unwrap();
-        let list = || async { Ok(crate::db::due_for_archive(&db, None).await?) };
+        let list = |only| {
+            let db = db.clone();
+            async move {
+                Ok(crate::db::due_for_archive(&db, None, sloppod_db::claims::id(only)?).await?)
+            }
+        };
         once(two_runners(&db, kinds::ARCHIVE, list, key).await, archived);
 
         let copied = copied_session(&db, uuid::Uuid::now_v7(), uuid::Uuid::new_v4()).await;
-        let list = || async { Ok(crate::db::copied_workspaces(&db).await?) };
+        let list = |only| {
+            let db = db.clone();
+            async move { Ok(crate::db::copied_workspaces(&db, sloppod_db::claims::id(only)?).await?) }
+        };
         let key = |(id, _): &(uuid::Uuid, uuid::Uuid)| id.to_string();
         once(
             two_runners(&db, kinds::COPIED_WORKSPACE, list, key).await,

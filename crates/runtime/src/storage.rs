@@ -315,7 +315,7 @@ fn size_in_words(bytes: u64) -> String {
 /// clears it.
 pub async fn release_unused(state: &AppState) {
     // Each claimed first, so another replica releasing at the same time releases others (ADR 38).
-    let list = || async { Ok(db::unreleased(&state.db).await?) };
+    let list = |only| async move { Ok(db::unreleased(&state.db, claims::id(only)?).await?) };
     let key = |session: &db::SessionRow| session.id.to_string();
     let (db, replica) = (&state.db, state.replica);
     claims::each_claimed(db, replica, kinds::RELEASE, list, key, |session, _| async move {
@@ -391,8 +391,12 @@ async fn release_stopped(state: &AppState, session: &db::SessionRow) -> anyhow::
 /// GitHub.
 pub async fn purge_stopped(state: &AppState) {
     // Each claimed first, so another replica purging at the same time purges others (ADR 38).
-    let list =
-        || async { Ok(db::claim_stopped_purges(&state.db, lifecycle::RESTORABLE_FOR).await?) };
+    let list = |only| async move {
+        Ok(
+            db::claim_stopped_purges(&state.db, lifecycle::RESTORABLE_FOR, claims::id(only)?)
+                .await?,
+        )
+    };
     let key = |session: &db::SessionRow| session.id.to_string();
     claims::each_claimed(
         &state.db,
@@ -1185,7 +1189,10 @@ mod tests {
         let stopped = sloppod_db::test_util::session(&db, "dev").await;
         db::set_phase(&db, stopped, Phase::Stopped).await.unwrap();
 
-        let list = || async { Ok(db::unreleased(&db).await?) };
+        let list = |only| {
+            let db = db.clone();
+            async move { Ok(db::unreleased(&db, sloppod_db::claims::id(only)?).await?) }
+        };
         let acted = two_runners(&db, kinds::RELEASE, list, key).await;
         assert_eq!(acted, [(stopped.to_string(), 1)].into());
 
@@ -1194,7 +1201,17 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let list = || async { Ok(db::claim_stopped_purges(&db, lifecycle::RESTORABLE_FOR).await?) };
+        let list = |only| {
+            let db = db.clone();
+            async move {
+                Ok(db::claim_stopped_purges(
+                    &db,
+                    lifecycle::RESTORABLE_FOR,
+                    sloppod_db::claims::id(only)?,
+                )
+                .await?)
+            }
+        };
         let acted = two_runners(&db, kinds::PURGE, list, key).await;
         assert_eq!(acted, [(stopped.to_string(), 1)].into());
     }

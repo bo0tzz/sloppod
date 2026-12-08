@@ -9,7 +9,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
-use crate::replicas::{DEAD_AFTER, lapsed};
+use crate::replicas::{DEAD_AFTER, FORGET_AFTER, lapsed};
 
 /// The loops that claim rows here, each its own `kind`, so one row is claimed by each separately.
 pub mod kinds {
@@ -86,14 +86,16 @@ pub async fn holds(
     Ok(held.is_some())
 }
 
-/// Deletes the claims of replicas that are dead or gone, whose rows no loop listed again to take them over; says how
-/// many. Numbers are never given out twice, so a stale worker's number doesn't match a claim made after this.
+/// Deletes the claims of replicas that are dead or gone, whose rows no loop listed again to take them over, once they
+/// are older than [`FORGET_AFTER`]; says how many. Not sooner: a worker that paused past its claim may still hold the
+/// row's lock and record its outcome under it, and a claim deleted from under it would fail that, to be done again.
 pub async fn forget_lapsed(db: &PgPool) -> sqlx::Result<u64> {
     let deleted = sqlx::query(AssertSqlSafe(format!(
-        "delete from row_claims where {}",
+        "delete from row_claims where claimed_at < now() - make_interval(secs => $2) and {}",
         lapsed("claimed_by", "$1")
     )))
     .bind(DEAD_AFTER.as_secs_f64())
+    .bind(FORGET_AFTER.as_secs_f64())
     .execute(db)
     .await?;
     Ok(deleted.rows_affected())
@@ -107,8 +109,9 @@ pub async fn forget_lapsed(db: &PgPool) -> sqlx::Result<u64> {
 ///    paused past its claim, is acting on it. A pause can't lose this lock; it goes only with its connection.
 /// 2. under the lock, the row is claimed, or left to the live replica that holds it. A worker that holds the lock
 ///    therefore never has its claim replaced by one that couldn't take it.
-/// 3. under both, the rows are listed again, and the row is acted on only if it's still listed, as it is now: one
-///    another worker finished meanwhile isn't acted on again, nor from what it was before.
+/// 3. under both, the row alone is listed again (`list` gets its key; given none, it lists every row), and it's acted
+///    on only if it's still listed, as it is now: one another worker finished meanwhile isn't acted on again, nor
+///    from what it was before.
 ///
 /// `act` gets the claim's number, for an outcome it records under it ([`holds`]). A claim left by an error letting it
 /// go lapses with the replica, or is taken again by its next pass.
@@ -120,13 +123,13 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
     key: K,
     mut act: F,
 ) where
-    L: Fn() -> LFut,
+    L: Fn(Option<String>) -> LFut,
     LFut: std::future::Future<Output = anyhow::Result<Vec<T>>>,
     K: Fn(&T) -> String,
     F: FnMut(T, i64) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let listed = match list().await {
+    let listed = match list(None).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(kind, error = %e, "listing rows to act on");
@@ -156,7 +159,7 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
             }
         };
         if let Some(claim) = claim {
-            match list().await {
+            match list(Some(wanted.clone())).await {
                 Ok(rows) => {
                     if let Some(row) = rows.into_iter().find(|row| key(row) == wanted) {
                         act(row, claim).await;
@@ -168,6 +171,11 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
         }
         lock.release().await;
     }
+}
+
+/// The id a row's key names, for a `list` given one (see [`each_claimed`]).
+pub fn id(key: Option<String>) -> anyhow::Result<Option<Uuid>> {
+    Ok(key.map(|key| key.parse()).transpose()?)
 }
 
 async fn let_go(db: &PgPool, kind: &str, key: &str, claim: i64) {
@@ -238,15 +246,15 @@ pub mod test_util {
         key: K,
     ) -> HashMap<String, usize>
     where
-        L: Fn() -> LFut,
+        L: Fn(Option<String>) -> LFut,
         LFut: std::future::Future<Output = anyhow::Result<Vec<T>>>,
         K: Fn(&T) -> String + Copy,
     {
         let acted = Mutex::new(HashMap::<String, usize>::new());
         let pass = |replica: Uuid| {
             let (acted, list) = (&acted, &list);
-            let unfinished = move || async move {
-                let rows = list().await?;
+            let unfinished = move |only: Option<String>| async move {
+                let rows = list(only).await?;
                 let acted = acted.lock().unwrap();
                 Ok(rows
                     .into_iter()
@@ -352,12 +360,26 @@ mod tests {
         take(&db, "k", &keys(&["two"]), b).await.unwrap();
         assert_eq!(forget_lapsed(&db).await.unwrap(), 0);
         replicas::deregister(&db, a).await.unwrap();
-        assert_eq!(forget_lapsed(&db).await.unwrap(), 1);
+        assert_eq!(
+            forget_lapsed(&db).await.unwrap(),
+            0,
+            "not while its worker may still be finishing"
+        );
+        sqlx::query("update row_claims set claimed_at = now() - interval '2 days'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            forget_lapsed(&db).await.unwrap(),
+            1,
+            "only the dead replica's"
+        );
     }
+
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn two_replicas_act_on_each_row_once(db: PgPool) {
         let rows: Vec<String> = (0..20).map(|i| i.to_string()).collect();
-        let list = || async { Ok(rows.clone()) };
+        let list = |_| async { Ok(rows.clone()) };
         let acted = test_util::two_runners(&db, "k", list, |row: &String| row.clone()).await;
         assert_eq!(acted.len(), rows.len());
         assert!(acted.values().all(|n| *n == 1), "{acted:?}");
@@ -375,7 +397,7 @@ mod tests {
         replicas::register(&db, replica, None).await.unwrap();
         let listed = AtomicUsize::new(0);
         // Listed first with the row, then, once claimed, without it: the other replica finished it in between.
-        let list = || async {
+        let list = |_| async {
             Ok(match listed.fetch_add(1, Ordering::Relaxed) {
                 0 => vec!["done", "open"],
                 _ => vec!["open"],
@@ -416,7 +438,7 @@ mod tests {
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_row_a_paused_worker_still_acts_on_is_left(db: PgPool) {
         let (paused, other) = (replica(&db).await, replica(&db).await);
-        let one = || async { Ok(vec!["one"]) };
+        let one = |_| async { Ok(vec!["one"]) };
         let key = |row: &&str| (*row).to_owned();
         let held = Lock::take(&db, "k", "one").await.unwrap().unwrap();
         take(&db, "k", &keys(&["one"]), paused).await.unwrap();
