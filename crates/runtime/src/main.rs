@@ -39,6 +39,7 @@ mod proposals;
 mod pulls;
 mod quota;
 mod rebases;
+mod reconcile;
 mod reviews;
 mod room;
 mod secrets;
@@ -389,6 +390,19 @@ async fn main() -> anyhow::Result<()> {
         .context("installing the egress listener")?;
 
     reconcile(&state).await;
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            // From one interval after startup's reconcile on.
+            let start = tokio::time::Instant::now() + reconcile::EVERY;
+            let mut every = tokio::time::interval_at(start, reconcile::EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                reconcile::run(&state).await;
+            }
+        });
+    }
     {
         let state = state.clone();
         tokio::spawn(async move {

@@ -4,7 +4,7 @@
 
 pub mod tls;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
 use async_trait::async_trait;
@@ -213,6 +213,18 @@ fn session_config(namespace: &str, session_id: &str, own: Option<(String, String
     config
 }
 
+/// A session's listener owned by its policy (`uid`), so deleting the policy takes the listener with it (#71). Not the
+/// other way round, nor by the session's Sandbox: the policy is the pod's fence, which has to outlast the pod.
+fn owned_by_policy(mut config: Value, session_id: &str, uid: &str) -> Value {
+    config["metadata"]["ownerReferences"] = json!([{
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "name": policy_name(session_id),
+        "uid": uid,
+    }]);
+    config
+}
+
 /// A listener certificate, as (cert, key) PEM, served to listeners over SDS by the name [`CERT`].
 fn certificate_secret(cert: &str, key: &str) -> Value {
     json!({
@@ -320,12 +332,26 @@ fn gone_or_deleted<T>(result: kube::Result<T>) -> Result<()> {
 }
 
 impl Cilium {
-    async fn patch_policy(&self, session_id: &str, policy: Value) -> Result<()> {
-        self.policies
+    /// Applies the session's policy, and says its uid.
+    async fn patch_policy(&self, session_id: &str, policy: Value) -> Result<Option<String>> {
+        let applied = self
+            .policies
             .patch(
                 &policy_name(session_id),
                 &PatchParams::apply("sloppod").force(),
                 &Patch::Apply(&policy),
+            )
+            .await
+            .map_err(err)?;
+        Ok(applied.metadata.uid)
+    }
+
+    async fn patch_listener(&self, session_id: &str, config: &Value) -> Result<()> {
+        self.envoy_configs
+            .patch(
+                &listener_name(session_id),
+                &PatchParams::apply("sloppod").force(),
+                &Patch::Apply(config),
             )
             .await
             .map_err(err)?;
@@ -377,15 +403,21 @@ impl Enforcer for Cilium {
             let hosts = [egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat();
             Some(self.ca.issue(&hosts).map_err(err)?)
         };
-        // The listener first, so the policy that redirects to it never points at nothing.
-        self.envoy_configs
-            .patch(
-                &listener_name(&egress.session_id),
-                &PatchParams::apply("sloppod").force(),
-                &Patch::Apply(&session_config(&self.namespace, &egress.session_id, own)),
-            )
+        let id = &egress.session_id;
+        let config = session_config(&self.namespace, id, own);
+        // Every apply names the owner, or applying drops it again.
+        let owner = self
+            .policies
+            .get_opt(&policy_name(id))
             .await
-            .map_err(err)?;
+            .map_err(err)?
+            .and_then(|policy| policy.metadata.uid);
+        let listener = |owner: Option<&str>| match owner {
+            Some(uid) => owned_by_policy(config.clone(), id, uid),
+            None => config.clone(),
+        };
+        // The listener first, so the policy that redirects to it never points at nothing.
+        self.patch_listener(id, &listener(owner.as_deref())).await?;
         let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
         let runtime: serde_json::Map<String, Value> = self
             .runtime_labels
@@ -418,11 +450,15 @@ impl Enforcer for Cilium {
                 "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}, {"port": "80", "protocol": "TCP"}]}],
             }));
         }
-        self.patch_policy(
-            &egress.session_id,
-            session_policy(&egress.session_id, &egress.pod_labels, "egress", rules),
-        )
-        .await
+        let applied = self
+            .patch_policy(id, session_policy(id, &egress.pod_labels, "egress", rules))
+            .await?;
+        // A policy made just now, or made again, owns the listener from here on.
+        if applied.is_some() && applied != owner {
+            self.patch_listener(id, &listener(applied.as_deref()))
+                .await?;
+        }
+        Ok(())
     }
 
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()> {
@@ -452,6 +488,39 @@ impl Enforcer for Cilium {
                 .delete(&listener_name(session_id), &DeleteParams::default())
                 .await,
         )
+    }
+
+    async fn in_force(&self) -> Result<Option<Vec<String>>> {
+        let labelled = kube::api::ListParams::default().labels("sloppod.dev/session");
+        let policies = self.policies.list(&labelled).await.map_err(err)?;
+        let listeners: BTreeSet<String> = self
+            .envoy_configs
+            .list(&kube::api::ListParams::default())
+            .await
+            .map_err(err)?
+            .items
+            .iter()
+            .filter(|config| config.metadata.deletion_timestamp.is_none())
+            .filter_map(|config| {
+                listener_session(config.metadata.name.as_deref()?).map(str::to_owned)
+            })
+            .collect();
+        Ok(Some(
+            policies
+                .items
+                .iter()
+                .filter(|policy| enforces(policy))
+                .filter_map(|policy| {
+                    policy
+                        .metadata
+                        .labels
+                        .as_ref()?
+                        .get("sloppod.dev/session")
+                        .cloned()
+                })
+                .filter(|session| listeners.contains(session))
+                .collect(),
+        ))
     }
 
     async fn sessions(&self) -> Result<Vec<String>> {
@@ -484,6 +553,11 @@ impl Enforcer for Cilium {
         sessions.dedup();
         Ok(sessions)
     }
+}
+
+/// Whether a session's policy is the one `apply` makes, not a release's fence, and isn't being deleted.
+fn enforces(policy: &DynamicObject) -> bool {
+    policy.metadata.deletion_timestamp.is_none() && policy.data["spec"].get("egressDeny").is_none()
 }
 
 /// The session a CiliumEnvoyConfig is the listener of, by its name; not the shared one.
@@ -593,6 +667,39 @@ mod tests {
         // Nothing allowed, and no listener left to redirect to.
         assert!(spec.get("egress").is_none());
         assert!(!policy.to_string().contains("listener"));
+    }
+
+    #[test]
+    fn only_an_applied_policy_counts_as_in_force() {
+        let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), "s1".to_owned())]);
+        let object = |policy: Value| serde_json::from_value::<DynamicObject>(policy).unwrap();
+        let applied = session_policy("s1", &labels, "egress", vec![]);
+        let fence = session_policy(
+            "s1",
+            &labels,
+            "egressDeny",
+            vec![json!({"toEntities": ["all"]})],
+        );
+        assert!(enforces(&object(applied.clone())));
+        assert!(!enforces(&object(fence)));
+        let mut deleting = applied;
+        deleting["metadata"]["deletionTimestamp"] = json!("2026-12-08T16:00:00Z");
+        assert!(!enforces(&object(deleting)));
+    }
+
+    #[test]
+    fn a_session_listener_is_owned_by_its_policy() {
+        let config = owned_by_policy(session_config("slop", "s1", None), "s1", "uid-1");
+        assert_eq!(
+            config["metadata"]["ownerReferences"],
+            json!([{
+                "apiVersion": "cilium.io/v2",
+                "kind": "CiliumNetworkPolicy",
+                "name": policy_name("s1"),
+                "uid": "uid-1",
+            }])
+        );
+        assert_eq!(config["metadata"]["name"], listener_name("s1"));
     }
 
     #[test]
