@@ -14,6 +14,7 @@ const { values: args } = parseArgs({
     texts: { type: 'string', default: process.env.SLOPPOD_EVAL_TEXTS },
     model: { type: 'string', default: 'claude-haiku-5-5' },
     'judge-model': { type: 'string' },
+    'sim-model': { type: 'string', default: 'claude-haiku-5-5' },
     runs: { type: 'string', default: '5' },
     only: { type: 'string' },
     concurrency: { type: 'string', default: '4' },
@@ -76,9 +77,6 @@ const system = [
 ];
 // How many replies of the agent's a case runs to at most: enough to look around before it acts.
 const STEPS = 8;
-// What a stand-in for Claude Code's tools answers when the case gives no result for it: the cases stop where the agent
-// has what it needs to decide.
-const STUB = '(no output)';
 
 async function call(body) {
   for (let attempt = 0; ; attempt++) {
@@ -97,8 +95,50 @@ async function call(body) {
   }
 }
 
-// One run of an agent case: its transcript, then the agent's replies, each tool call answered with the case's result
-// for that tool (`STUB` for Claude Code's, "Done." for sloppod's), until it ends its turn. It passes if it calls one of
+// The calls of Claude Code's tools in a transcript, each with what it returned, as the simulated workspace reads them.
+function toolHistory(messages) {
+  const uses = new Map();
+  const lines = [];
+  for (const m of messages) {
+    if (!Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b.type === 'tool_use') uses.set(b.id, b);
+      if (b.type === 'tool_result' && uses.has(b.tool_use_id)) {
+        const u = uses.get(b.tool_use_id);
+        if (u.name.startsWith(PREFIX)) continue;
+        const out = typeof b.content === 'string' ? b.content : JSON.stringify(b.content);
+        lines.push(`${u.name} ${JSON.stringify(u.input)}\n=> ${out}`);
+      }
+    }
+  }
+  return lines.join('\n\n');
+}
+
+// What one of Claude Code's tools returns, from a model that plays the workspace: the agent under test looks around
+// before it acts, and a canned answer reads as a broken sandbox, which it then reports on instead of deciding.
+async function simulate(c, messages, use) {
+  const prompt = `You stand in for the tools of a coding agent's sandbox, in an evaluation of how the agent decides. \
+Facts about the workspace: ${c.world ?? 'only what the tools have shown.'}
+
+What the tools have returned so far:
+
+${toolHistory(messages) || '(nothing)'}
+
+The agent now calls ${use.name} with ${JSON.stringify(use.input)}. Reply with exactly what that would return: the \
+output only, no commentary, no code fence. Stay consistent with everything above. Where it says nothing, make up plain, \
+unremarkable details that raise no new problems or questions. A command that changes things (an edit, a commit, a \
+push) succeeds quietly.`;
+  const reply = await call({
+    model: args['sim-model'],
+    max_tokens: 2048,
+    system: [{ type: 'text', text: IDENTITY }],
+    messages: [{ role: 'user', content: prompt }],
+  });
+  return reply.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() || '(no output)';
+}
+
+// One run of an agent case: its transcript, then the agent's replies until it ends its turn. sloppod's tools answer
+// with the case's `results` for them or "Done.", Claude Code's with `simulate`. It passes if it calls one of
 // `expect.calls`, or none of `expect.not_calls`. A run still looking around after `STEPS` replies, without having
 // called an expected tool, is undecided: it counts neither way.
 async function runAgent(c) {
@@ -116,14 +156,14 @@ async function runAgent(c) {
     calls.push(...uses.map((u) => ({ name: u.name.replace(PREFIX, ''), input: u.input })));
     ended = reply.stop_reason !== 'tool_use';
     messages.push({ role: 'assistant', content: reply.content });
-    messages.push({
-      role: 'user',
-      content: uses.map((u) => ({
-        type: 'tool_result',
-        tool_use_id: u.id,
-        content: c.results?.[u.name.replace(PREFIX, '')] ?? (u.name.startsWith(PREFIX) ? 'Done.' : STUB),
-      })),
-    });
+    const results = [];
+    for (const u of uses) {
+      const content = u.name.startsWith(PREFIX)
+        ? (c.results?.[u.name.replace(PREFIX, '')] ?? 'Done.')
+        : await simulate(c, messages.concat([{ role: 'user', content: results }]), u);
+      results.push({ type: 'tool_result', tool_use_id: u.id, content });
+    }
+    messages.push({ role: 'user', content: results });
   }
   const names = calls.map((c) => c.name);
   const shown = calls.map((c) => (c.input.command ? `${c.name}(${c.input.command.slice(0, 80)})` : c.name));

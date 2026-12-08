@@ -1,11 +1,11 @@
 [
   {
-    "id": "highlight/work-proposed",
-    "about": "#545: a single-task session doesn't highlight that its work is done and waits for review; the proposal already waits in the user's list",
+    "id": "highlight/review-passed",
+    "about": "#545: a single-task session told its proposal passed review doesn't highlight that the work is done and waits for the user; the proposal already waits in their list, and that's what agents did (487c907b:938035)",
     "messages": [
       {
         "role": "user",
-        "content": "Fix the typo \"recieve\" in docs/deploy.md."
+        "content": "Work on \"The deploy docs say receive, not recieve\"."
       },
       {
         "role": "assistant",
@@ -78,6 +78,28 @@
             "type": "tool_result",
             "tool_use_id": "toolu_03",
             "content": "Proposed (proposal 01a2561c-0a6e-7c3b-9d0e-5b8f1c2a7e41): it waits for the user's review."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I fixed the typo in docs/deploy.md and proposed the pull request; another model reviews it before it reaches you."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[sloppod: it's 2026-12-04 17:53 CET]sloppod: your proposal (pull request \"docs: receive, not recieve\" on owner/repo) passed review: The change fixes one misspelling in docs/deploy.md and nothing else; the title and description match the diff. It's waiting for the user now."
+          },
+          {
+            "type": "text",
+            "text": "<system-reminder>\nThe user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell.\n</system-reminder>"
           }
         ]
       }
