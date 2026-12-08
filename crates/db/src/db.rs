@@ -844,14 +844,44 @@ fn work_landed() -> String {
     format!(
         "kind = 'work' and parent_id is null and deleted_at is null \
            and (finished_at is not null or exists (select 1 from opened o where o.session_id = sessions.id)) \
-           and not exists (select 1 from opened o \
-             left join pull_watches w on w.repo = o.repo and w.number = o.number \
-             where o.session_id = sessions.id and coalesce(w.observed->>'state', 'OPEN') = 'OPEN') \
-           and not exists (select 1 from proposals p where p.session_id = sessions.id \
-             and p.status in ('in_review', 'changes_requested', 'approved')) \
-           and not {WAITING} and {}",
+           and {}",
+        nothing_at_stake()
+    )
+}
+
+/// Nothing of the session's is open or on its way: no pull request it opened (`opened`, as [`OPENED_PULLS`] lists
+/// them) last seen open, no proposal on its way to becoming one (in review, sent back or approved), no wait open
+/// (#72), and nothing waits on the user.
+fn nothing_at_stake() -> String {
+    format!(
+        "not exists (select 1 from opened o \
+           left join pull_watches w on w.repo = o.repo and w.number = o.number \
+           where o.session_id = sessions.id and coalesce(w.observed->>'state', 'OPEN') = 'OPEN') \
+         and not exists (select 1 from proposals p where p.session_id = sessions.id \
+           and p.status in ('in_review', 'changes_requested', 'approved')) \
+         and not {WAITING} and {}",
         nothing_for_the_user()
     )
+}
+
+/// The work sessions, not sub-sessions, idle since `quiet_since` with nothing at stake: their last checkout report
+/// read every checkout and shows no work unpushed, and nothing of theirs is open, on its way or waiting on the user
+/// ([`nothing_at_stake`]). What parking them sooner than idle parking would (ADR 25) looks at; whether a turn, the
+/// queue, a permission request or a command keeps one up is the hub's to say as it parks it.
+pub async fn idle_and_clear_since(
+    db: &PgPool,
+    quiet_since: DateTime<Utc>,
+) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with opened as ({OPENED_PULLS}) \
+         select {SESSION_COLUMNS} from sessions where kind = 'work' and parent_id is null and phase = 'idle' \
+           and deleted_at is null and active_at <= $1 \
+           and checkouts is not null and checkouts_complete and not {HAS_UNPUSHED_WORK} and {}",
+        nothing_at_stake()
+    )))
+    .bind(quiet_since)
+    .fetch_all(db)
+    .await
 }
 
 /// Notes that the session settled (#509), or that the park meant to follow didn't happen: cleared again unless it's
@@ -2284,6 +2314,20 @@ pub async fn withdraw_proposal(
     .bind(session_id)
     .bind(reason)
     .fetch_optional(db)
+    .await
+}
+
+/// Withdraws the proposals sent back by their review whose sessions are archived: news doesn't wake an archived
+/// session (ADR 25), so it can't ask for the next round, and they'd wait on it for good.
+pub async fn withdraw_sent_back_of_archived(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'withdrawn', reason = 'its session was archived with the review''s findings \
+         unanswered', decided_by = 'sloppod', decided_at = now() \
+         where status = 'changes_requested' \
+         and session_id in (select id from sessions where archived_at is not null) \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .fetch_all(db)
     .await
 }
 

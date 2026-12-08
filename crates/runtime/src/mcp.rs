@@ -639,7 +639,7 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
 
 /// The tools a session of `kind` gets, given the endpoint models `spawn_session` names, and whether
 /// search matches related wording.
-fn listed(
+pub(crate) fn listed(
     proposals: &ProposalKinds,
     kind: SessionKind,
     context: &SessionContext,

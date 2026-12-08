@@ -16,6 +16,25 @@ pub fn registry(proposals: &ProposalKinds, version: Option<String>) -> Texts {
     )
 }
 
+/// The proposal kinds the runtime registers, for listing their tools: they're never asked to reach the database or
+/// GitHub.
+#[cfg(test)]
+pub(crate) async fn builtin_proposals() -> ProposalKinds {
+    use base64::Engine;
+
+    let db = sqlx::PgPool::connect_lazy("postgres://unused").unwrap();
+    let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let credentials = std::sync::Arc::new(
+        crate::credentials::Credentials::new(
+            db.clone(),
+            crate::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    crate::proposals::builtin(&db, &credentials, &std::sync::Arc::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,20 +100,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_every_session_is_given_stays_within_its_budget() {
-        use base64::Engine;
-
-        // The proposal kinds only list their tools here: they're never asked to reach the database or GitHub.
-        let db = sqlx::PgPool::connect_lazy("postgres://unused").unwrap();
-        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-        let credentials = std::sync::Arc::new(
-            crate::credentials::Credentials::new(
-                db.clone(),
-                crate::vault::Vault::from_base64(&key).unwrap(),
-            )
-            .await
-            .unwrap(),
-        );
-        let proposals = crate::proposals::builtin(&db, &credentials, &std::sync::Arc::default());
+        let proposals = builtin_proposals().await;
         let prompt = crate::adapter::full_prompt().chars().count();
         let tools = crate::mcp::full_tools(&proposals);
         for name in ["propose_pull_request", "propose_stack", "propose_work_plan"] {

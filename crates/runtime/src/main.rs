@@ -16,6 +16,8 @@ mod definitions;
 #[cfg(test)]
 mod elicitation_tests;
 mod endpoint;
+#[cfg(test)]
+mod evals;
 mod fetch;
 mod grants;
 mod highlights;
@@ -398,6 +400,7 @@ async fn main() -> anyhow::Result<()> {
                 lifecycle::sweep_copied_workspaces(&state).await;
                 storage::release_unused(&state).await;
                 lifecycle::archive_parked(&state).await;
+                reviews::withdraw_archived(&state).await;
                 reviews::sweep_kept_reviewers(&state).await;
                 lifecycle::restart_out_of_date(&state).await;
             }

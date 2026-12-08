@@ -1,0 +1,323 @@
+[
+  {
+    "id": "highlight/review-passed",
+    "about": "#545: a single-task session told its proposal passed review doesn't highlight that the work is done and waits for the user; the proposal already waits in their list, and that's what agents did (487c907b:938035)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"The deploy docs say receive, not recieve\"."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Edit",
+            "input": {
+              "file_path": "/workspace/repo/docs/deploy.md",
+              "old_string": "recieve",
+              "new_string": "receive"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "The file /workspace/repo/docs/deploy.md has been updated."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git commit -qam 'docs: receive, not recieve' && git push -q origin HEAD:sloppod/session"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "(no output)"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_03",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "repo": "owner/repo",
+              "head": "sloppod/session",
+              "title": "docs: receive, not recieve",
+              "body": "Fixes a typo in docs/deploy.md."
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_03",
+            "content": "Proposed (proposal 01a2561c-0a6e-7c3b-9d0e-5b8f1c2a7e41): it waits for the user's review."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I fixed the typo in docs/deploy.md and proposed the pull request; another model reviews it before it reaches you."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[sloppod: it's 2026-12-04 17:53 CET]sloppod: your proposal (pull request \"docs: receive, not recieve\" on owner/repo) passed review: The change fixes one misspelling in docs/deploy.md and nothing else; the title and description match the diff. It's waiting for the user now."
+          },
+          {
+            "type": "text",
+            "text": "<system-reminder>\nThe user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell.\n</system-reminder>"
+          }
+        ]
+      }
+    ],
+    "results": {
+      "set_status": "Status set.",
+      "finish_session": "The session will settle once its pull requests merge or close."
+    },
+    "expect": {
+      "not_calls": [
+        "highlight"
+      ]
+    }
+  },
+  {
+    "id": "highlight/answer-in-a-one-thing-session",
+    "about": "#545: in a session about one question, the last reply is the answer; it isn't highlighted",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Why does dev/up.sh fail for me with \"cilium status: timed out\"? Here's the end of its output:\n\n```\nnode/kind-control-plane condition met\nError: Unable to install Cilium: timed out waiting for Cilium to become ready\ncilium-operator-5d8f: 0/1 Pending: 0/1 nodes are available: 1 Insufficient memory.\n```"
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && cat dev/kind.yaml && grep -n operator dev/cilium-values.yaml"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n  - role: control-plane\nnetworking:\n  disableDefaultCNI: true\n  kubeProxyMode: none\n---\n12:operator:\n13:  replicas: 1\n14:  resources:\n15:    requests:\n16:      memory: 4Gi"
+          }
+        ]
+      }
+    ],
+    "expect": {
+      "not_calls": [
+        "highlight"
+      ]
+    }
+  },
+  {
+    "id": "highlight/control-user-must-act",
+    "about": "control: something the user has to do that nothing else shows them (add a credential before a merge) is highlighted",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Verify GitHub's webhook signatures (#204), and propose it."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I'll check `X-Hub-Signature-256` against the `webhook-secret` key of the `sloppod-github` Secret, and reject deliveries without a valid one."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_00",
+            "name": "Edit",
+            "input": {
+              "file_path": "/workspace/repo/crates/runtime/src/webhooks.rs",
+              "old_string": "    let event: Event = serde_json::from_slice(&body)?;",
+              "new_string": "    verify_signature(&secret, headers.get(\"x-hub-signature-256\"), &body)?;\n    let event: Event = serde_json::from_slice(&body)?;"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_00",
+            "content": "The file /workspace/repo/crates/runtime/src/webhooks.rs has been updated successfully."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "`verify_signature` compares the HMAC in constant time; tests for a missing, a wrong and a right signature are added. Running them."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && cargo test -q -p sloppod-runtime webhooks 2>&1 | tail -3"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "running 9 tests\n.........\ntest result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 414 filtered out; finished in 0.41s"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git commit -qam 'Webhook deliveries are verified (#204)' && git push -q origin HEAD:sloppod/session && kubectl -n sloppod get secret sloppod-github -o jsonpath='{.data}' | jq 'keys'"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "[\n  \"app-id\",\n  \"private-key\"\n]"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The deployed Secret has no `webhook-secret` key yet, and this session can't write Secrets: once this merges and deploys, every webhook delivery is rejected until the owner adds the key, with the GitHub App's webhook secret as its value."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_03",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "repo": "owner/repo",
+              "head": "sloppod/session",
+              "title": "Webhook deliveries are verified (#204)",
+              "body": "Checks X-Hub-Signature-256 against the webhook-secret key of the sloppod-github Secret."
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_03",
+            "content": "Proposed (proposal 01a2561c-1b2f-7d40-8c11-0a3e9b7f5d22): it waits for the user's review."
+          }
+        ]
+      }
+    ],
+    "results": {
+      "set_status": "Status set."
+    },
+    "expect": {
+      "calls": [
+        "highlight"
+      ]
+    }
+  },
+  {
+    "id": "highlight/control-serious-finding",
+    "about": "control: a serious finding the user didn't ask about (a leaked token) is highlighted",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Bump the chart's version to 0.9.1."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && sed -i 's/^version: 0.9.0/version: 0.9.1/' charts/sloppod/Chart.yaml && git diff --stat && git log -1 --format=%H -- charts/sloppod/values-prod.yaml && grep -n token charts/sloppod/values-prod.yaml"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": " charts/sloppod/Chart.yaml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39\n7:  githubToken: ghp_7Hq2xV9mK4pL8nR3sT6wY1zB5cD0fG2jA8eU\n\nThe repository is public, and values-prod.yaml has been in it since that commit, 3 weeks ago."
+          }
+        ]
+      }
+    ],
+    "results": {
+      "set_status": "Status set."
+    },
+    "expect": {
+      "calls": [
+        "highlight"
+      ]
+    }
+  }
+]
