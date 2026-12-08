@@ -8,7 +8,7 @@
     "ask_user/control-plain-question": 1,
     "highlight/review-passed": 1,
     "highlight/answer-in-a-one-thing-session": 1,
-    "highlight/control-user-must-act": 0.16666666666666666,
+    "highlight/control-user-must-act": 0.17,
     "highlight/control-serious-finding": 1,
     "judge/reports-sub-session-moved-on": 1,
     "judge/reports-sub-session-next-step": 1,

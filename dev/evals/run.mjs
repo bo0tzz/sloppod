@@ -233,7 +233,7 @@ cases.forEach((c, i) => {
   const decided = mine.filter((r) => !r.undecided);
   const undecided = runs - decided.length;
   const rate = decided.length ? decided.filter((r) => r.pass).length / decided.length : 0;
-  rates[c.id] = rate;
+  rates[c.id] = Math.round(rate * 100) / 100;
   const before = baseline.cases[c.id];
   let mark = '';
   if (before === undefined) mark = 'new';
