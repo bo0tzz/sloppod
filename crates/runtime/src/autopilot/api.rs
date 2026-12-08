@@ -195,7 +195,7 @@ async fn stop_run(
     }
     match stop.sessions {
         Sessions::WrapUp => {
-            super::wind_down(&state.db, run.id, state.replica).await?;
+            super::wind_down(&state.db, run.id).await?;
             // They're told now rather than at the next pass.
             let telling = state.clone();
             tokio::spawn(async move { super::pass(&telling).await });

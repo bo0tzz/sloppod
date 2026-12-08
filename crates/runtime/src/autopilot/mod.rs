@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::credentials::{CredentialRow, ENDPOINT};
 use crate::db::HELD;
 use crate::{AppState, db, lifecycle};
+use sloppod_base::locks::{Held, LOCKS, Locks};
 
 /// The agent autopilot's sessions run.
 const AGENT: &str = "claude-code";
@@ -508,13 +509,11 @@ pub async fn stop(
     reason: &str,
     release: bool,
 ) -> anyhow::Result<bool> {
-    let claim = wait_for_claim(&state.db, run.id, state.replica).await?;
-    let stopped = stop_locked(state, run, reason, release).await;
-    release_claim(&state.db, run.id, claim).await;
-    stopped
+    let _run = lock_run(&LOCKS, &state.db, run.id).await?;
+    stop_locked(state, run, reason, release).await
 }
 
-/// [`stop`], under the run's claim.
+/// [`stop`], under the run's lock.
 async fn stop_locked(
     state: &AppState,
     run: &Run,
@@ -625,14 +624,12 @@ pub(crate) fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Wri
 /// Stops a run that's going by wrapping its sessions up (ADR 32): it starts nothing more, its sessions are told to wrap
 /// up now, and it ends [`DRAIN`] from now (or at its own end, if that's sooner), parking and holding them as at its
 /// end. Says whether it was going.
-pub async fn wind_down(db: &PgPool, run: Uuid, replica: Uuid) -> sqlx::Result<bool> {
-    let claim = wait_for_claim(db, run, replica).await?;
-    let wound = wind_down_locked(db, run, "stopped").await;
-    release_claim(db, run, claim).await;
-    wound
+pub async fn wind_down(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
+    let _run = lock_run(&LOCKS, db, run).await?;
+    wind_down_locked(db, run, "stopped").await
 }
 
-/// [`wind_down`], under the run's claim, ending with `reason`.
+/// [`wind_down`], under the run's lock, ending with `reason`.
 async fn wind_down_locked(db: &PgPool, run: Uuid, reason: &str) -> sqlx::Result<bool> {
     Ok(sqlx::query(
         "update autopilot_runs set stop_requested_at = coalesce(stop_requested_at, now()), \
@@ -1690,65 +1687,19 @@ async fn aim_reached(state: &AppState, run: &Run, target: Uuid) -> anyhow::Resul
     }
 }
 
-/// Takes a run's claim for `replica` (ADR 38), so one pass at a time goes over it, across replicas: two can't fill the
-/// same free slot. The run as it is now and the claim's number, or `None` while another's claim on it is live.
-pub async fn claim(db: &PgPool, run: Uuid, replica: Uuid) -> sqlx::Result<Option<(Run, i64)>> {
-    #[derive(sqlx::FromRow)]
-    struct Claimed {
-        #[sqlx(flatten)]
-        run: Run,
-        claim: i64,
-    }
-    let claimed: Option<Claimed> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "update autopilot_runs set claimed_by = $2, claim = claim + 1 where id = $1 and {} \
-         returning {RUN_COLUMNS}, claim",
-        sloppod_db::replicas::lapsed("claimed_by", "$3")
-    )))
-    .bind(run)
-    .bind(replica)
-    .bind(sloppod_db::replicas::DEAD_AFTER.as_secs_f64())
-    .fetch_optional(db)
-    .await?;
-    Ok(claimed.map(|c| (c.run, c.claim)))
-}
-
-/// Lets a run's claim go, if `claim` is still its claim.
-pub async fn release_claim(db: &PgPool, run: Uuid, claim: i64) {
-    if let Err(e) =
-        sqlx::query("update autopilot_runs set claimed_by = null where id = $1 and claim = $2")
-            .bind(run)
-            .bind(claim)
-            .execute(db)
-            .await
-    {
-        tracing::warn!(%run, error = %e, "letting an autopilot run's claim go; it lapses with the replica");
-    }
-}
-
-/// How long the owner's stop waits for a pass over the run to finish before going ahead anyway.
-const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Waits for a pass over the run to finish, so a session it starts or wakes is the run's when the owner's change lands,
-/// and takes its claim. After [`CLAIM_WAIT`] it goes ahead unclaimed (`0`, which no claim has), since what it changes is
-/// checked where it's written.
-async fn wait_for_claim(db: &PgPool, run: Uuid, replica: Uuid) -> sqlx::Result<i64> {
-    let deadline = tokio::time::Instant::now() + CLAIM_WAIT;
-    loop {
-        if let Some((_, claim)) = claim(db, run, replica).await? {
-            return Ok(claim);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(%run, "a pass over an autopilot run is taking long; stopping it regardless");
-            return Ok(0);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
+/// Waits for the lock of run `run` and holds it (ADR 38): one pass at a time goes over a run, across replicas, so two
+/// can't fill the same free slot, and the owner's stop waits for a pass that's starting or waking sessions. It's held on
+/// a connection of its own, so a pass that pauses keeps it, and nobody passes over the run meanwhile.
+pub async fn lock_run(locks: &Locks, db: &PgPool, run: Uuid) -> sqlx::Result<Held> {
+    locks
+        .lock(db, &format!("sloppod.autopilot_run:{run}"))
+        .await
 }
 
 /// One pass of the controller: ends the runs whose time has come, counts their sessions' slot time, parks idle
 /// sessions, tells those of a draining run to wrap up, fills free slots, settles and parks what earlier runs left, and
-/// starts the runs' digests that are due. Each run is passed over under its claim; one another replica is passing over
-/// is left to it.
+/// starts the runs' digests that are due. Each run is passed over under its lock, as it is once any pass over it on
+/// another replica is done.
 pub async fn pass(state: &AppState) {
     settle_landed(state).await;
     let runs = match going(&state.db).await {
@@ -1759,25 +1710,35 @@ pub async fn pass(state: &AppState) {
         }
     };
     for run in runs {
-        let (run, claim) = match claim(&state.db, run.id, state.replica).await {
-            Ok(Some(claimed)) => claimed,
-            Ok(None) => continue,
+        let _run = match lock_run(&LOCKS, &state.db, run.id).await {
+            Ok(held) => held,
             Err(e) => {
-                tracing::warn!(run = %run.id, error = %e, "claiming an autopilot run");
+                tracing::warn!(run = %run.id, error = %e, "locking an autopilot run");
                 continue;
             }
         };
-        if run.stopped_at.is_none() {
-            pass_over(state, &run).await;
+        match going_run(&state.db, run.id).await {
+            Ok(Some(run)) => pass_over(state, &run).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(run = %run.id, error = %e, "reading an autopilot run"),
         }
-        release_claim(&state.db, run.id, claim).await;
     }
     digest::hold_due(state).await;
     park_held(state).await;
     digest::start_due(state).await;
 }
 
-/// [`pass`] over one run going, under its claim.
+/// Run `run` as it is now, if it's going.
+async fn going_run(db: &PgPool, run: Uuid) -> sqlx::Result<Option<Run>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where id = $1 and stopped_at is null"
+    )))
+    .bind(run)
+    .fetch_optional(db)
+    .await
+}
+
+/// [`pass`] over one run going, under its lock.
 async fn pass_over(state: &AppState, run: &Run) {
     if let Err(e) = pace::count_slots(&state.db, run.id, EVERY).await {
         tracing::warn!(run = %run.id, error = %e, "counting autopilot sessions' slot time");

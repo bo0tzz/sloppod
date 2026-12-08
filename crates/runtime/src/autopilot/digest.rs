@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::{DRAIN, Launch, RUN_COLUMNS, Repos, Run, launch, run_sessions, settings};
 use crate::AppState;
 use sloppod_base::api_error::failure_message;
+use sloppod_base::locks::LOCKS;
 
 /// How long before its end a draining run starts its digest session at the latest, when its sessions haven't all given
 /// up their slots by then.
@@ -66,7 +67,7 @@ pub async fn scope(db: &PgPool, run: &Run) -> sqlx::Result<Scope> {
 /// yet, and time left before the run's end. A run going is due once it drains and its sessions have given up their
 /// slots, or [`LEAD`] before its end; one that stopped early (its last window spent, stuck, or its target done) right
 /// away. A run the owner stopped has none: they're there.
-pub async fn due(db: &PgPool) -> sqlx::Result<Vec<Run>> {
+pub async fn due(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<Run>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select {RUN_COLUMNS} from autopilot_runs where id in ( \
            select r.id from autopilot_runs r join autopilot_settings s on s.graph_id = r.graph_id \
@@ -77,18 +78,21 @@ pub async fn due(db: &PgPool) -> sqlx::Result<Vec<Run>> {
                or (r.stopped_at is null and r.ends_at - $1 <= now() \
                  and (r.ends_at - $2 <= now() or not exists (select 1 from sessions x where x.autopilot_run = r.id \
                    and x.deleted_at is null and x.phase not in ('parked', 'stopped')))))) \
+           and ($4::uuid is null or id = $4) \
          order by started_at"
     )))
     .bind(DRAIN)
     .bind(LEAD)
     .bind(LATE)
+    .bind(only)
     .fetch_all(db)
     .await
 }
 
-/// Starts the digest sessions that are due. One that fails to start is recorded on its run and not tried again.
+/// Starts the digest sessions that are due, each under its run's lock, so the owner's stop and other passes wait for it
+/// and it sees what they did. One that fails to start is recorded on its run and not tried again.
 pub async fn start_due(state: &AppState) {
-    let runs = match due(&state.db).await {
+    let runs = match due(&state.db, None).await {
         Ok(runs) => runs,
         Err(e) => {
             tracing::warn!(error = %e, "listing autopilot runs whose digest is due");
@@ -96,25 +100,50 @@ pub async fn start_due(state: &AppState) {
         }
     };
     for run in runs {
-        match start(state, &run).await {
-            Ok(Some(id)) => {
+        let _run = match super::lock_run(&LOCKS, &state.db, run.id).await {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "locking an autopilot run");
+                continue;
+            }
+        };
+        let run = match due(&state.db, Some(run.id)).await {
+            Ok(mut still) if !still.is_empty() => still.remove(0),
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "checking an autopilot run's digest is still due");
+                continue;
+            }
+        };
+        let id = Uuid::new_v4();
+        match start(state, &run, id).await {
+            Ok(true) => {
                 tracing::info!(run = %run.id, session = %id, "started an autopilot run's digest")
             }
-            Ok(None) => {}
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting an autopilot run's digest");
-                if let Err(e) =
-                    sqlx::query("update autopilot_runs set digest_error = $2 where id = $1")
-                        .bind(run.id)
-                        .bind(format!("{e:#}"))
-                        .execute(&state.db)
-                        .await
-                {
+                if let Err(e) = failed(&state.db, run.id, id, &format!("{e:#}")).await {
                     tracing::warn!(run = %run.id, error = %e, "recording that a run's digest didn't start");
                 }
             }
         }
     }
+}
+
+/// Records that the digest of `run` didn't start, and lets go of `session` if it was recorded as its digest session,
+/// in one: nothing can take the digest in between.
+pub async fn failed(db: &PgPool, run: Uuid, session: Uuid, error: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "update autopilot_runs set digest_error = $3, digest_session = null \
+         where id = $1 and (digest_session is null or digest_session = $2)",
+    )
+    .bind(run)
+    .bind(session)
+    .bind(error)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// A session of the run, as its digest session is told of it.
@@ -281,7 +310,7 @@ async fn report(state: &AppState, run: &Run) -> anyhow::Result<Report> {
 
 /// Starts `run`'s digest session on its account, with the repositories its sessions worked in and `plan` on the graph
 /// to propose changes to it, and records it on the run.
-async fn start(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> {
+async fn start(state: &AppState, run: &Run, id: Uuid) -> anyhow::Result<bool> {
     let settings = settings(&state.db, &run.owner, run.graph_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("the graph is gone"))?;
@@ -293,11 +322,10 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> {
     .bind(run.id)
     .fetch_all(&state.db)
     .await?;
-    let id = Uuid::new_v4();
     if !take(&state.db, run.id, id).await? {
-        return Ok(None);
+        return Ok(false);
     }
-    let launched = launch(
+    launch(
         state,
         run,
         &settings,
@@ -311,26 +339,16 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> {
             run: None,
         },
     )
-    .await;
-    if let Err(e) = launched {
-        sqlx::query(
-            "update autopilot_runs set digest_session = null where id = $1 and digest_session = $2",
-        )
-        .bind(run.id)
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-        return Err(e);
-    }
-    Ok(Some(id))
+    .await?;
+    Ok(true)
 }
 
 /// Records `session` as the digest session of `run` before its pod is placed, so it has its tool from its first
 /// connection and a restart in between doesn't start another. Says whether it did: not when the run has one already,
-/// which another pass started, on this replica or another (ADR 38).
+/// which another pass started, on this replica or another (ADR 38), or one was tried and failed.
 pub async fn take(db: &PgPool, run: Uuid, session: Uuid) -> sqlx::Result<bool> {
     Ok(sqlx::query(
-        "update autopilot_runs set digest_session = $2 where id = $1 and digest_session is null",
+        "update autopilot_runs set digest_session = $2 where id = $1 and digest_session is null and digest_error is null",
     )
     .bind(run)
     .bind(session)

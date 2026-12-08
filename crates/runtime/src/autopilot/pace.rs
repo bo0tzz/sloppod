@@ -1401,16 +1401,15 @@ pub async fn last_added(db: &PgPool, run: Uuid) -> sqlx::Result<Option<DateTime<
 }
 
 /// Counts a controller's tick, `every`, towards the slot time of each session holding a slot of `run`, if it's going:
-/// sampled as the slots taken gauge is, a minute at a time. Several replicas' passes count each tick once (ADR 38): a
-/// run counted less than most of `every` ago isn't counted again. Says whether it counted.
+/// sampled as the slots taken gauge is, a minute at a time. Passes on several replicas count each minute once (ADR 38):
+/// a run counted in this minute of the clock isn't counted again in it. Says whether it counted.
 pub async fn count_slots(db: &PgPool, run: Uuid, every: std::time::Duration) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
     let due = sqlx::query(
-        "update autopilot_runs set slots_counted_at = now() where id = $1 and stopped_at is null \
-           and (slots_counted_at is null or slots_counted_at <= now() - make_interval(secs => $2))",
+        "update autopilot_runs set slots_counted_at = date_trunc('minute', now()) where id = $1 and stopped_at is null \
+           and (slots_counted_at is null or slots_counted_at < date_trunc('minute', now()))",
     )
     .bind(run)
-    .bind(every.as_secs_f64() * 0.9)
     .execute(&mut *tx)
     .await?
     .rows_affected()
