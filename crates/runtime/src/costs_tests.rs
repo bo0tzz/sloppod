@@ -1,0 +1,408 @@
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::*;
+use crate::autopilot::pace::tests::{at, query_api, series};
+use crate::work::rules::{LinkKind, Role};
+use crate::work::{Actor, NewItem, NewLink};
+
+const DEV: Actor = Actor {
+    user: "dev",
+    session: None,
+};
+
+async fn item(db: &PgPool, graph: Uuid, title: &str) -> Uuid {
+    let new = NewItem {
+        title: title.into(),
+        description: String::new(),
+        parent_id: None,
+        after: None,
+    };
+    crate::work::create_item(db, DEV, graph, &new)
+        .await
+        .unwrap()
+        .id
+}
+
+/// A session linked to `item` that started at `started` and went quiet at `quiet` (minutes, as [`at`] has them).
+async fn linked_session(db: &PgPool, item: Uuid, started: i64, quiet: i64) -> Uuid {
+    let session = sloppod_db::test_util::session(db, "dev").await;
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Related,
+    };
+    crate::work::add_link(db, DEV, item, &new).await.unwrap();
+    sqlx::query(
+        "update sessions set phase = 'parked', created_at = $2, active_at = $3 where id = $1",
+    )
+    .bind(session)
+    .bind(at(started))
+    .bind(at(quiet))
+    .execute(db)
+    .await
+    .unwrap();
+    session
+}
+
+async fn done(db: &PgPool, items: &[Uuid]) {
+    sqlx::query("update work_items set state = 'done' where id = any($1)")
+        .bind(items)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// What a session spent, as Claude Code exports it: a delta series of its cost counter.
+fn cost(session: Uuid, readings: &[(i64, f64)]) -> serde_json::Value {
+    series(
+        json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string()}),
+        readings,
+    )
+}
+
+async fn spend(db: &PgPool, session: Uuid) -> Option<(f64, bool)> {
+    sqlx::query_as("select dollars, whole from session_spend where session_id = $1")
+        .bind(session)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+}
+
+/// Passes until every quiet session is read, at `now`.
+async fn read_all(db: &PgPool, base: &str, now: i64) {
+    let http = reqwest::Client::new();
+    let query = Query { http: &http, base };
+    let mut since = Since::default();
+    for _ in 0..5 {
+        pass(db, &query, at(now), &mut since).await.unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_quiet_sessions_spend_is_read_and_read_again_once_it_has_been_woken(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let first = item(&db, graph, "first").await;
+    let session = linked_session(&db, first, 60, 120).await;
+    // One that started before the store's data did.
+    let older = linked_session(&db, item(&db, graph, "older").await, -10, 30).await;
+    let other = Uuid::now_v7();
+    let base = query_api(vec![
+        cost(older, &[(0, 1.0), (30, 1.0)]),
+        cost(session, &[(70, 2.0), (110, 1.5), (300, 4.0)]),
+        cost(other, &[(80, 9.0)]),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = Query {
+        http: &http,
+        base: &base,
+    };
+    let mut since = Since::default();
+
+    // Not quiet for long enough yet.
+    pass(&db, &query, at(125), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, None);
+    pass(&db, &query, at(200), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.5, true)));
+    assert_eq!(spend(&db, older).await, Some((2.0, false)));
+
+    // Read again only once it has been woken and gone quiet again, from where the last read stopped.
+    pass(&db, &query, at(250), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.5, true)));
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(session)
+        .bind(at(310))
+        .execute(&db)
+        .await
+        .unwrap();
+    pass(&db, &query, at(330), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((7.5, true)));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn items_are_estimated_from_the_costs_of_finished_ones_once_there_are_enough(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let mut finished = Vec::new();
+    // The store's data starts well before the sessions.
+    let mut series = vec![cost(Uuid::now_v7(), &[(0, 0.5)])];
+    for (i, dollars) in [1.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 8.0, 8.0, 16.0]
+        .into_iter()
+        .enumerate()
+    {
+        let id = item(&db, graph, &format!("finished {i}")).await;
+        let start = 60 + 10 * i as i64;
+        let session = linked_session(&db, id, start, start + 5).await;
+        series.push(cost(session, &[(start + 1, dollars)]));
+        finished.push(id);
+    }
+    // The first two held back: with nine costed items the graph has too few to estimate anything.
+    let base = query_api(series).await;
+    let next = item(&db, graph, "next").await;
+    done(&db, &finished[2..]).await;
+    read_all(&db, &base, 400).await;
+    let items = crate::work::graph_items(&db, "dev", graph)
+        .await
+        .unwrap()
+        .unwrap();
+    let costs = graph_costs(&db, graph, &items, true, at(400))
+        .await
+        .unwrap();
+    assert_eq!((costs.costed, costs.enough, costs.least), (9, false, 10));
+    assert!(!costs.items.contains_key(&next));
+    assert_eq!(costs.items[&finished[10]].actual, Some(16.0));
+
+    // With eleven, the next item is estimated at their median, within the factor that held half of them.
+    done(&db, &finished[..2]).await;
+    let items = crate::work::graph_items(&db, "dev", graph)
+        .await
+        .unwrap()
+        .unwrap();
+    let costs = graph_costs(&db, graph, &items, true, at(400))
+        .await
+        .unwrap();
+    assert!(costs.enough);
+    assert_eq!(costs.spread, Some(2.0));
+    let estimate = costs.items[&next].estimate.as_ref().unwrap();
+    assert_eq!((estimate.usd, estimate.low, estimate.high), (4.0, 2.0, 8.0));
+    assert_eq!((estimate.ancestor, estimate.neighbours), (None, 11));
+    assert_eq!(costs.items[&finished[0]].actual, Some(1.0));
+    // Done items show their cost, not an estimate.
+    assert!(costs.items[&finished[0]].estimate.is_none());
+
+    // Without a query API, there are none.
+    let costs = graph_costs(&db, graph, &items, false, at(400))
+        .await
+        .unwrap();
+    assert!(!costs.available && costs.items.is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_items_estimate_is_kept_when_its_work_starts(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    // The store's data starts well before the sessions.
+    let mut series = vec![cost(Uuid::now_v7(), &[(0, 0.5)])];
+    let mut finished = Vec::new();
+    for i in 0..10 {
+        let id = item(&db, graph, &format!("finished {i}")).await;
+        let session = linked_session(&db, id, 60, 70).await;
+        series.push(cost(session, &[(61, 3.0)]));
+        finished.push(id);
+    }
+    done(&db, &finished).await;
+    let base = query_api(series).await;
+    read_all(&db, &base, 400).await;
+    // Its work starts now: the estimate it had is kept, and stays once it's done.
+    let next = item(&db, graph, "next").await;
+    let working = sloppod_db::test_util::session(&db, "dev").await;
+    let link = NewLink {
+        kind: LinkKind::Session,
+        target: working.to_string(),
+        role: Role::Related,
+    };
+    crate::work::add_link(&db, DEV, next, &link).await.unwrap();
+    crate::work::costs::note_started(&db, Utc::now() - STARTED_WITHIN)
+        .await
+        .unwrap();
+    let items = crate::work::graph_items(&db, "dev", graph)
+        .await
+        .unwrap()
+        .unwrap();
+    let costs = graph_costs(&db, graph, &items, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(costs.items[&next].started, Some(3.0));
+}
+
+/// A query API that answers as a store does: each delta series' `sum_over_time(…[step])` evaluated every step from
+/// `start` through `end`, over its raw exports (when, in seconds, and dollars).
+async fn evaluating_api(exports: Vec<(Uuid, Vec<(i64, f64)>)>) -> String {
+    use axum::extract::Query as Params;
+    use std::collections::HashMap;
+    let app = axum::Router::new().route(
+        "/api/v1/query_range",
+        axum::routing::get(move |Params(params): Params<HashMap<String, String>>| {
+            let exports = exports.clone();
+            async move {
+                let number = |name: &str| params[name].parse::<i64>().unwrap();
+                let (start, end, step) = (number("start"), number("end"), number("step"));
+                let result: Vec<serde_json::Value> = if params["query"].starts_with("sum_over_time(") {
+                    exports
+                        .iter()
+                        .map(|(session, points)| {
+                            let values: Vec<serde_json::Value> = (0..)
+                                .map(|i| start + i * step)
+                                .take_while(|at| *at <= end)
+                                // A step with no exports in it has no reading, as in a store.
+                                .filter_map(|at| {
+                                    let within: Vec<f64> = points
+                                        .iter()
+                                        .filter(|(when, _)| *when > at - step && *when <= at)
+                                        .map(|(_, dollars)| *dollars)
+                                        .collect();
+                                    (!within.is_empty())
+                                        .then(|| json!([at, within.iter().sum::<f64>().to_string()]))
+                                })
+                                .collect();
+                            json!({
+                                "metric": {"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string()},
+                                "values": values,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                axum::Json(json!({"status": "success", "data": {"resultType": "matrix", "result": result}}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    base
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_long_sessions_last_exports_are_read_though_its_span_is_no_whole_number_of_steps(
+    db: PgPool,
+) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let item = item(&db, graph, "long").await;
+    // Two weeks or so: readings come 1201 seconds apart, and the last one falls short of `now`. The times aren't whole
+    // seconds, as the database's and the clock's aren't.
+    let started = at(0) + chrono::Duration::milliseconds(900);
+    let now = started
+        + chrono::Duration::seconds(1201 * 1000 + 999)
+        + chrono::Duration::milliseconds(200);
+    let quiet = now - chrono::Duration::minutes(11);
+    let session = linked_session(&db, item, 0, 0).await;
+    sqlx::query("update sessions set created_at = $2, active_at = $3 where id = $1")
+        .bind(session)
+        .bind(started)
+        .bind(quiet)
+        .execute(&db)
+        .await
+        .unwrap();
+    let base = evaluating_api(vec![
+        // The store's data starts well before it.
+        (
+            Uuid::now_v7(),
+            vec![((started - chrono::Duration::hours(2)).timestamp(), 0.5)],
+        ),
+        (
+            session,
+            vec![
+                (started.timestamp() + 600, 1.0),
+                // Its last export, after the last reading a query to `now` gets.
+                ((quiet - chrono::Duration::minutes(1)).timestamp(), 2.0),
+            ],
+        ),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = Query {
+        http: &http,
+        base: &base,
+    };
+    let mut since = Since::default();
+    // The first read stops at its last reading, before the last export; the next pass reads on from there.
+    pass(&db, &query, now, &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((1.0, true)));
+    pass(&db, &query, now + chrono::Duration::minutes(1), &mut since)
+        .await
+        .unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.0, true)));
+    // Read to past its last activity, it isn't read again, and nothing is counted twice.
+    pass(&db, &query, now + chrono::Duration::minutes(20), &mut since)
+        .await
+        .unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.0, true)));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn what_a_session_exports_while_a_pass_reads_it_is_counted_once(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let item = item(&db, graph, "woken").await;
+    let session = linked_session(&db, item, 60, 100).await;
+    let now = at(200);
+    let base = evaluating_api(vec![
+        (Uuid::now_v7(), vec![(at(0).timestamp(), 0.5)]),
+        (
+            session,
+            vec![
+                (at(70).timestamp(), 1.0),
+                // Woken as the pass reads it, it exports just after the pass's time.
+                ((now + chrono::Duration::seconds(10)).timestamp(), 2.0),
+            ],
+        ),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = Query {
+        http: &http,
+        base: &base,
+    };
+    let mut since = Since::default();
+    pass(&db, &query, now, &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((1.0, true)));
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(session)
+        .bind(now + chrono::Duration::seconds(10))
+        .execute(&db)
+        .await
+        .unwrap();
+    for minutes in [20, 21, 40] {
+        pass(
+            &db,
+            &query,
+            now + chrono::Duration::minutes(minutes),
+            &mut since,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(spend(&db, session).await, Some((3.0, true)));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_exported_cumulatively_is_read_from_nothing(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let cumulative = |session: Uuid, readings: &[(i64, f64)]| {
+        series(
+            json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": session.to_string()}),
+            readings,
+        )
+    };
+    let twice = linked_session(&db, item(&db, graph, "twice").await, 60, 100).await;
+    let once = linked_session(&db, item(&db, graph, "once").await, 60, 100).await;
+    let base = query_api(vec![
+        cost(Uuid::now_v7(), &[(0, 0.5)]),
+        // Its counter's first reading is all it had spent by then.
+        cumulative(twice, &[(70, 2.0), (80, 5.0)]),
+        cumulative(once, &[(70, 4.0)]),
+    ])
+    .await;
+    read_all(&db, &base, 200).await;
+    assert_eq!(spend(&db, twice).await, Some((5.0, true)));
+    assert_eq!(spend(&db, once).await, Some((4.0, true)));
+}

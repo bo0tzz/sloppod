@@ -5,6 +5,7 @@ mod authz;
 mod autopilot;
 mod board;
 mod checkouts;
+mod costs;
 #[cfg(test)]
 mod credentials_tests;
 mod csp;
@@ -466,6 +467,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(waits::check::run_due(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::poll::run(state.clone()));
+    tokio::spawn(costs::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
     if let Some(semantic) = state.semantic.clone() {
