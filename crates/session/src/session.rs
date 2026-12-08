@@ -370,6 +370,9 @@ pub struct Live {
     /// Held while a model the user picked is recorded or applied (#461), so a pick and its application never overlap and
     /// one pick isn't applied twice.
     switching: Mutex<()>,
+    /// Held while an update is stored and sent, so its UIs get updates in the order of their places in the log (#64);
+    /// holds whether the last was a chunk of the agent's reply.
+    recording: Mutex<bool>,
     /// The session's workspace-volume reports, one at a time and in the order they came in (#479).
     reports: Mutex<Reports>,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
@@ -849,6 +852,7 @@ impl Hub {
                     transition: Mutex::default(),
                     egress: Mutex::default(),
                     switching: Mutex::default(),
+                    recording: Mutex::default(),
                     reports: Mutex::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
@@ -1076,12 +1080,17 @@ impl Hub {
                 Err(e) => tracing::warn!(session = %id, error = %e, "keeping the session's plan"),
             }
         }
+        let live = self.live(id);
+        let mut replying = live.recording.lock().await;
         match self.store.append_event(id, &update).await {
             Ok((seq, at)) => {
-                // The session's `reply_seq` moved, which the owner's lists go by for what's unread.
-                if update["sessionUpdate"] == "agent_message_chunk" {
+                // A reply that starts or ends moves the session's `reply_seq`, which the owner's lists go by for what's
+                // unread.
+                let reply = update["sessionUpdate"] == "agent_message_chunk";
+                if reply != *replying {
                     self.push_soon(id);
                 }
+                *replying = reply;
                 self.broadcast(
                     id,
                     UiEvent::Notification {
@@ -2424,6 +2433,10 @@ impl Hub {
     /// Syncs the transcript after a turn and runs the messages queued behind it as the next one. A turn that ran
     /// on an agent since replaced leaves the session to the new one.
     pub async fn end_turn(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>) {
+        // The turn's last message is followed by nothing that ends it in the log, so it's ended here.
+        if let Err(e) = self.store.close_message(id).await {
+            tracing::warn!(session = %id, error = %e, "ending the turn's last message");
+        }
         let next = {
             let live = self.live(id);
             let mut state = live.state.lock().await;

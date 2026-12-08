@@ -87,6 +87,18 @@ spec:
               value: {{ .Values.session.waits.default | quote }}
             - name: SLOPPOD_WAIT_MAX
               value: {{ .Values.session.waits.maximum | quote }}
+            - name: SLOPPOD_WAIT_CHECK_EVERY_MIN
+              value: {{ .Values.session.waits.checks.everyMin | quote }}
+            - name: SLOPPOD_WAIT_CHECK_TIMEOUT
+              value: {{ .Values.session.waits.checks.timeout | quote }}
+            - name: SLOPPOD_WAIT_CHECK_MEMORY_MIB
+              value: {{ .Values.session.waits.checks.memoryMiB | quote }}
+            - name: SLOPPOD_WAIT_CHECK_REQUESTS
+              value: {{ .Values.session.waits.checks.requests | quote }}
+            - name: SLOPPOD_WAIT_CHECK_RESPONSE_KIB
+              value: {{ .Values.session.waits.checks.responseKiB | quote }}
+            - name: SLOPPOD_WAIT_CHECK_CONCURRENCY
+              value: {{ .Values.session.waits.checks.concurrency | quote }}
             {{- with .Values.session.cpu }}
             - name: SLOPPOD_SESSION_CPU
               value: {{ . | quote }}

@@ -331,9 +331,43 @@ pub mod api {
         /// When it ended, for one that has.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended_at: Option<String>,
-        /// How it ended: `time`, `event`, `stopped` (by the agent), `ended` (by the user) or `archived`.
+        /// How it ended: `time`, `event`, `check` (a run said to wake), `check_failed` (three runs failed in a row),
+        /// `stopped` (by the agent), `ended` (by the user) or `archived`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ended: Option<String>,
+        /// The check that also ends it, for one that has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub check: Option<WaitCheck>,
+    }
+
+    /// A wait's check: a wasm module of the session's that the runtime runs every `every_secs` seconds, given
+    /// `config`, until a run says to wake the session.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    pub struct WaitCheck {
+        pub every_secs: u32,
+        #[serde(default)]
+        pub config: Value,
+        /// When it runs next, for an open wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub next_at: Option<String>,
+        /// How many runs in a row have failed; three end the wait.
+        #[serde(default)]
+        pub failures: u32,
+        /// The latest runs, the latest first.
+        #[serde(default)]
+        pub runs: Vec<WaitCheckRun>,
+    }
+
+    /// A run of a wait's check: what it said, or why it failed.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WaitCheckRun {
+        pub at: String,
+        #[serde(default)]
+        pub wake: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
     }
 
     /// A webhook event a wait listens for: `event` on `repo`, where the CEL expression `filter`, if any, holds of

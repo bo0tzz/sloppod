@@ -249,7 +249,8 @@ pub fn woken(why: &str, news: bool) -> Event {
         .label("sloppod.wake.news", news)
 }
 
-/// A session's wait (#72): `set`, or how it ended (`time`, `event`, `stopped`, `ended`, `archived`).
+/// A session's wait (#72): `set`, how it ended (`time`, `event`, `check`, `check_failed`, `stopped`, `ended`, `archived`), or a
+/// run of its check (`check_ran`, `check_failed_run`).
 pub fn wait(what: &str) -> Event {
     Event::new("sloppod.session.wait").label("sloppod.wait.what", what.to_owned())
 }

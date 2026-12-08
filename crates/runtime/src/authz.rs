@@ -129,64 +129,17 @@ impl Authorizer {
         };
         let request = HttpRequest {
             method: http.method.clone(),
-            host: host.clone(),
+            host,
             path: http.path.clone(),
             headers,
             body,
             body_truncated,
         };
-        let context = session.context();
-        // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
-        let held = self.state.policies.hosts_for(&context).contains(&host);
-        let links = if held {
-            Ok(Vec::new())
-        } else {
-            db::live_links(&self.state.db, session_id, &host).await
-        };
-        let links = match links {
-            Ok(targets) => targets
-                .into_iter()
-                .map(|target| sent_links::Link {
-                    host: host.clone(),
-                    target,
-                })
-                .collect::<Vec<_>>(),
-            Err(e) => {
-                tracing::error!(session = %session_id, %host, error = %e, "loading the links the user sent");
-                return deny_with(
-                    503,
-                    "sloppod: couldn't load the session's links; try again.\n",
-                    None,
-                );
-            }
-        };
-        let decision = if let Some(decision) =
-            sent_links::decide(&links, &request, destination(&check))
-        {
-            decision
-        } else if let Some(policy) = self.state.policies.for_host(&host) {
-            match policy.decide(&context, &request).await {
-                Ok(decision) => decision,
-                Err(e) => {
-                    tracing::error!(session = %session_id, %host, error = %e, "request policy failed");
-                    return deny_with(
-                        503,
-                        &format!("sloppod: the {host} policy failed: {e}\n"),
-                        None,
-                    );
-                }
-            }
-        } else if !links.is_empty() {
-            sent_links::refusal(&request)
-        } else {
-            return deny(&format!("sloppod: no request policy for {host}.\n"));
-        };
-        match decision {
+        match decide(&self.state, &session, &request, destination(&check)).await {
             Decision::Allow {
                 set_headers,
                 remove_headers,
             } => {
-                tracing::info!(session = %session_id, method = %request.method, %host, path = %request.path_only(), "allow");
                 let (set_headers, remove_headers) = header_ops(set_headers, remove_headers);
                 allow(set_headers, remove_headers)
             }
@@ -194,11 +147,80 @@ impl Authorizer {
                 status,
                 message,
                 content_type,
-            } => {
-                tracing::info!(session = %session_id, method = %request.method, %host, path = %request.path_only(), status, "deny");
-                deny_with(status, &message, content_type.as_deref())
+            } => deny_with(status, &message, content_type.as_deref()),
+        }
+    }
+}
+
+/// What a session's request to `request.host` gets, wherever it comes from: its pod's egress, or one of its waits'
+/// checks (#72), which go out through the same decision so they reach what the pod could, with the same credentials.
+/// `destination` is the address the request is on its way to. A host the session reaches neither through a policy
+/// behind one of its grants nor as a link the user sent it is refused; its pod's egress doesn't send it here, but
+/// this doesn't rely on that.
+pub async fn decide(
+    state: &AppState,
+    session: &db::SessionRow,
+    request: &HttpRequest,
+    destination: Option<IpAddr>,
+) -> Decision {
+    let host = &request.host;
+    let context = session.context();
+    // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
+    let held = state.policies.hosts_for(&context).contains(host);
+    let links = if held {
+        Ok(Vec::new())
+    } else {
+        db::live_links(&state.db, session.id, host).await
+    };
+    let links = match links {
+        Ok(targets) => targets
+            .into_iter()
+            .map(|target| sent_links::Link {
+                host: host.clone(),
+                target,
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => {
+            tracing::error!(session = %session.id, %host, error = %e, "loading the links the user sent");
+            return unavailable("sloppod: couldn't load the session's links; try again.\n");
+        }
+    };
+    let decision = if let Some(decision) = sent_links::decide(&links, request, destination) {
+        decision
+    } else if let Some(policy) = state.policies.for_host(host).filter(|_| held) {
+        match policy.decide(&context, request).await {
+            Ok(decision) => decision,
+            Err(e) => {
+                tracing::error!(session = %session.id, %host, error = %e, "request policy failed");
+                return unavailable(format!("sloppod: the {host} policy failed: {e}\n"));
             }
         }
+    } else if !links.is_empty() {
+        sent_links::refusal(request)
+    } else if state.policies.for_host(host).is_some() {
+        Decision::deny(format!(
+            "sloppod: this session holds no grant that reaches {host}.\n"
+        ))
+    } else {
+        Decision::deny(format!("sloppod: no request policy for {host}.\n"))
+    };
+    match &decision {
+        Decision::Allow { .. } => {
+            tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow")
+        }
+        Decision::Deny { status, .. } => {
+            tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, "deny")
+        }
+    }
+    decision
+}
+
+/// A refusal that's ours, not the request's: the agent should try again rather than give up.
+fn unavailable(message: impl Into<String>) -> Decision {
+    Decision::Deny {
+        status: 503,
+        message: message.into(),
+        content_type: None,
     }
 }
 
