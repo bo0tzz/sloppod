@@ -1,10 +1,13 @@
 //! Items follow what's linked to them (ADR 30): the runtime moves a link's status as the pull request, issue,
 //! session or report it points at moves, and the rules move the item. Every change is recorded with the runtime as its
-//! author. Pull requests are followed from the PR watcher (`pulls.rs`), issues and pull requests no watcher covers by
-//! polling here until webhooks (#204), sessions from their phase and their reports, proposals from their status, and a
-//! proposal that opens a pull request links it to the items its session is linked to.
+//! author. Pull requests are followed from the PR watcher (`pulls.rs`), issues and pull requests no watcher covers as
+//! GitHub's webhooks tell of them (#204) and by polling (the runtime's `work::poll`), sessions as the database tells of
+//! them moving ([`SESSION_MOVED`]) and from their reports, proposals as their status changes, and a proposal that opens
+//! a pull request links it to the items its session is linked to. A slow pass over all of them ([`reconcile`]) makes up
+//! what was missed.
 
 use serde_json::json;
+use sqlx::postgres::PgListener;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -23,8 +26,9 @@ const BY_RUNTIME: Actor = Actor {
     session: None,
 };
 
-/// How often linked issues and pull requests are polled.
-pub const POLL: std::time::Duration = std::time::Duration::from_secs(60);
+/// The channel the database tells of a session moving in a way its links follow: its phase, settling, deletion or the
+/// autopilot run holding it. The payload is its id.
+pub const SESSION_MOVED: &str = "work_session_moved";
 
 /// Moves every one of the owner's links to `kind` `target` to `status`, as the runtime, and the items with them.
 /// Returns how many links changed. Targets compare without case, as GitHub's names do.
@@ -309,8 +313,13 @@ pub async fn proposal_moved(db: &PgPool, proposal: Uuid) {
     }
 }
 
-/// Polls the issues and pull requests open links point at, as the owner's GitHub App, and follows them.
-pub async fn issues(db: &PgPool, credentials: &Credentials) -> WorkResult<usize> {
+/// Polls the issues and pull requests open links point at that are `due` (given the owner, the repository and the
+/// number), as the owner's GitHub App, and follows them.
+pub async fn issues(
+    db: &PgPool,
+    credentials: &Credentials,
+    mut due: impl FnMut(&str, &str, u64) -> bool,
+) -> WorkResult<usize> {
     let linked: Vec<(String, String, String)> = sqlx::query_as(
         "select distinct g.owner, l.kind, l.target from work_links l \
          join work_items i on i.id = l.item_id join work_graphs g on g.id = i.graph_id \
@@ -326,6 +335,9 @@ pub async fn issues(db: &PgPool, credentials: &Credentials) -> WorkResult<usize>
         else {
             continue;
         };
+        if !due(&owner, repo, number) {
+            continue;
+        }
         let read = async {
             let app = credentials.github(&owner).await?;
             app.issue_state(repo, number).await
@@ -347,23 +359,49 @@ pub async fn issues(db: &PgPool, credentials: &Credentials) -> WorkResult<usize>
     Ok(changed)
 }
 
-/// Follows linked sessions, proposals and issues every [`POLL`].
-pub async fn run(db: PgPool, credentials: std::sync::Arc<Credentials>) {
-    let mut every = tokio::time::interval(POLL);
+/// Starts listening for sessions moving ([`SESSION_MOVED`]).
+pub async fn listen(db: &PgPool) -> sqlx::Result<PgListener> {
+    let mut listener = PgListener::connect_with(db).await?;
+    listener.listen(SESSION_MOVED).await?;
+    Ok(listener)
+}
+
+/// Follows each session's links as the session moves, from when `listener` began listening: all of them first, for what
+/// moved before, and again once its connection was lost, as what moved meanwhile went untold.
+pub async fn sessions_moving(db: PgPool, mut listener: PgListener) {
+    if let Err(e) = sessions(&db, None).await {
+        tracing::warn!(error = ?e, "following linked sessions");
+    }
     loop {
-        every.tick().await;
-        if let Err(e) = sessions(&db, None).await {
-            tracing::warn!(error = ?e, "following linked sessions");
+        let only = match listener.try_recv().await {
+            Ok(Some(notice)) => match notice.payload().parse::<Uuid>() {
+                Ok(session) => Some(session),
+                Err(_) => continue,
+            },
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(error = ?e, "listening for sessions moving");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        if let Err(e) = sessions(&db, only).await {
+            tracing::warn!(session = ?only, error = ?e, "following a session's links");
         }
-        if let Err(e) = proposals(&db, None).await {
-            tracing::warn!(error = ?e, "following linked proposals");
-        }
-        if let Err(e) = issues(&db, &credentials).await {
-            tracing::warn!(error = ?e, "following linked issues");
-        }
-        if let Err(e) = unfollowed(&db).await {
-            tracing::warn!(error = ?e, "linking pull requests proposals opened");
-        }
+    }
+}
+
+/// Follows every link to a session or a proposal, and links what proposals opened where that was missed: what the
+/// events make up for, as after a restart or a failure.
+pub async fn reconcile(db: &PgPool) {
+    if let Err(e) = sessions(db, None).await {
+        tracing::warn!(error = ?e, "following linked sessions");
+    }
+    if let Err(e) = proposals(db, None).await {
+        tracing::warn!(error = ?e, "following linked proposals");
+    }
+    if let Err(e) = unfollowed(db).await {
+        tracing::warn!(error = ?e, "linking pull requests proposals opened");
     }
 }
 
@@ -903,6 +941,122 @@ mod tests {
         assert_eq!(state(&db, fix).await, "active");
     }
 
+    /// Without a pass over every session: a session's links follow it as it moves, whatever writes the move.
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn session_links_follow_the_session_as_it_moves(db: PgPool) {
+        use sloppod_protocol::api::Phase;
+
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let (settling, parking, early) =
+            (session(&db).await, session(&db).await, session(&db).await);
+        let (fix, other, before) = (
+            new_item(&db, graph, "fix").await,
+            new_item(&db, graph, "other").await,
+            new_item(&db, graph, "before").await,
+        );
+        for (item, session) in [(fix, settling), (other, parking), (before, early)] {
+            link(
+                &db,
+                item,
+                LinkKind::Session,
+                &session.to_string(),
+                Role::Completes,
+            )
+            .await;
+        }
+        // Before anything listens: no one hears of it.
+        sqlx::query("update sessions set phase = 'stopped' where id = $1")
+            .bind(early)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(state(&db, before).await, "active");
+        let listener = listen(&db).await.unwrap();
+        let following = tokio::spawn(sessions_moving(db.clone(), listener));
+        let becomes = async |item: Uuid, want: &str| {
+            for _ in 0..100 {
+                if state(&db, item).await == want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("{item} isn't {want}: {}", state(&db, item).await);
+        };
+        // Followed once it listens.
+        becomes(before, "open").await;
+
+        sloppod_db::db::set_settled(&db, settling, true)
+            .await
+            .unwrap();
+        sloppod_db::db::set_phase(&db, settling, Phase::Parked)
+            .await
+            .unwrap();
+        becomes(fix, "done").await;
+        assert_eq!(stored_status(&db, fix).await, "finished");
+        sloppod_db::db::set_phase(&db, settling, Phase::Starting)
+            .await
+            .unwrap();
+        becomes(fix, "active").await;
+
+        // Settled once parked already, as autopilot does.
+        sqlx::query("update sessions set phase = 'parked' where id = $1")
+            .bind(parking)
+            .execute(&db)
+            .await
+            .unwrap();
+        becomes(other, "open").await;
+        sqlx::query("update sessions set settled_at = now() where id = $1")
+            .bind(parking)
+            .execute(&db)
+            .await
+            .unwrap();
+        becomes(other, "done").await;
+        following.abort();
+    }
+
+    /// A link to a session or proposal that has moved on already starts where it stands, with nothing to tell of it.
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_new_link_follows_what_it_points_at(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let settled = session(&db).await;
+        sqlx::query("update sessions set phase = 'parked', settled_at = now() where id = $1")
+            .bind(settled)
+            .execute(&db)
+            .await
+            .unwrap();
+        let proposal = sloppod_db::db::insert_proposal(
+            &db,
+            settled,
+            "github.issue.create",
+            sloppod_protocol::api::ProposalStatus::Rejected,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let (fix, filed) = (
+            new_item(&db, graph, "fix").await,
+            new_item(&db, graph, "filed").await,
+        );
+        let new = NewLink {
+            kind: LinkKind::Session,
+            target: settled.to_string(),
+            role: Role::Completes,
+        };
+        let made = crate::add_link(&db, DEV, fix, &new).await.unwrap();
+        assert_eq!(made.status, "finished");
+        assert_eq!(state(&db, fix).await, "done");
+        link(
+            &db,
+            filed,
+            LinkKind::Proposal,
+            &proposal.id.to_string(),
+            Role::Completes,
+        )
+        .await;
+        assert_eq!(stored_status(&db, filed).await, "abandoned");
+        assert_eq!(state(&db, filed).await, "open");
+    }
+
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn older_links_name_their_ids_canonically_once_each(db: PgPool) {
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
@@ -1114,7 +1268,13 @@ mod tests {
             link(&db, id, kind, &format!("o/r#{n}"), Role::Completes).await;
             items.push(id);
         }
-        assert_eq!(issues(&db, &credentials).await.unwrap(), 4);
+        // Only what's due is asked about.
+        assert_eq!(
+            issues(&db, &credentials, |_, _, n| n != 3).await.unwrap(),
+            3
+        );
+        assert_eq!(state(&db, items[1]).await, "open");
+        assert_eq!(issues(&db, &credentials, |_, _, _| true).await.unwrap(), 1);
         let mut states = Vec::new();
         for id in &items {
             states.push(state(&db, *id).await);
@@ -1122,6 +1282,6 @@ mod tests {
         // Open; closed as completed; as not planned (it stops counting); merged; closed unmerged.
         assert_eq!(states, ["open", "done", "open", "done", "open"]);
         // What's no longer open isn't asked about again.
-        assert_eq!(issues(&db, &credentials).await.unwrap(), 0);
+        assert_eq!(issues(&db, &credentials, |_, _, _| true).await.unwrap(), 0);
     }
 }

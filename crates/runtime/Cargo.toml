@@ -32,6 +32,8 @@ chrono.workspace = true
 chrono-tz.workspace = true
 cel.workspace = true
 diffy.workspace = true
+extism.workspace = true
+wasmparser.workspace = true
 clap.workspace = true
 flate2.workspace = true
 futures.workspace = true
@@ -77,3 +79,4 @@ sloppod-github = { workspace = true, features = ["test-util"] }
 sloppod-observe = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+wat.workspace = true

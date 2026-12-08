@@ -96,7 +96,7 @@ mod tests {
     /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
     /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
     const PROMPT_BUDGET: usize = 16_294;
-    const TOOLS_BUDGET: usize = 47_921;
+    const TOOLS_BUDGET: usize = 49_927;
 
     #[tokio::test]
     async fn what_every_session_is_given_stays_within_its_budget() {

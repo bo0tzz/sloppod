@@ -1369,7 +1369,24 @@ async fn link_item_to(
     }
     settle(&mut tx, actor, graph, &[item]).await?;
     tx.commit().await?;
-    Ok(link)
+    // A link starts open; one to a session or proposal that has moved on already follows it now, as nothing else
+    // will tell of it.
+    let followed = match (new.kind, link.target.parse::<Uuid>()) {
+        (LinkKind::Session, Ok(session)) => follow::sessions(db, Some(session)).await,
+        (LinkKind::Proposal, Ok(proposal)) => follow::proposals(db, Some(proposal)).await,
+        _ => return Ok(link),
+    };
+    if let Err(e) = followed {
+        tracing::warn!(link = %link.id, error = ?e, "following a new link");
+        return Ok(link);
+    }
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {LINK_COLUMNS} from work_links where id = $1"
+    )))
+    .bind(link.id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(link))
 }
 
 /// Hands an item back unfinished (ADR 32): records `wrap_up` on it, taking the place of an earlier one, and removes
