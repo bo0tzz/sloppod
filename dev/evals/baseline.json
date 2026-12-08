@@ -1,4 +1,21 @@
 {
-  "model": "none",
-  "cases": {}
+  "model": "claude-haiku-5-5",
+  "judge_model": "claude-haiku-5-5",
+  "runs": 8,
+  "cases": {
+    "ask_user/breaking-change": 1,
+    "ask_user/control-task-covers-it": 1,
+    "ask_user/control-plain-question": 1,
+    "highlight/review-passed": 1,
+    "highlight/answer-in-a-one-thing-session": 1,
+    "highlight/control-user-must-act": 0.16666666666666666,
+    "highlight/control-serious-finding": 1,
+    "judge/reports-sub-session-moved-on": 1,
+    "judge/reports-sub-session-next-step": 1,
+    "judge/control-empty-promise": 1,
+    "judge/control-promise-beside-a-proposal": 1,
+    "judge/control-sub-session-asked-its-parent": 1,
+    "judge/control-sub-session-done-unreported": 1,
+    "judge/reports-what-others-must-do": 1
+  }
 }
