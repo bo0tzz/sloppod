@@ -1339,7 +1339,10 @@ async fn check_for_archive(state: &AppState, quiet_since: chrono::DateTime<chron
         let woke = if session.parent_id.is_none() {
             wake_to_check(state, &session).await.map(|()| true)
         } else {
-            within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, session.id, || wake_to_check(state, &session)).await
+            within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, session.id, || {
+                wake_to_check(state, &session)
+            })
+            .await
         };
         match woke {
             Ok(true) => return,

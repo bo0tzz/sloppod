@@ -313,11 +313,13 @@ async fn start(state: &AppState, run: &Run) -> anyhow::Result<Option<Uuid>> {
     )
     .await;
     if let Err(e) = launched {
-        sqlx::query("update autopilot_runs set digest_session = null where id = $1 and digest_session = $2")
-            .bind(run.id)
-            .bind(id)
-            .execute(&state.db)
-            .await?;
+        sqlx::query(
+            "update autopilot_runs set digest_session = null where id = $1 and digest_session = $2",
+        )
+        .bind(run.id)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
         return Err(e);
     }
     Ok(Some(id))

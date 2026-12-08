@@ -4,9 +4,9 @@
 use opentelemetry::KeyValue;
 use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
+use sloppod_base::locks::{Held, LOCKS, Locks};
 use sloppod_contracts::{Grant, READ_WRITE, capability, operation, same_repo};
 use sloppod_protocol::api::{Phase, ProposalStatus, Session, SessionKind};
-use sloppod_base::locks::{Held, LOCKS, Locks};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -22,7 +22,9 @@ pub const MAX_RUNNING: i64 = 5;
 /// session and lists the sessions below it, so a spawn either lands in that list or sees the deletion.
 pub async fn lock_tree(locks: &Locks, db: &PgPool, session: Uuid) -> sqlx::Result<Held> {
     let root = db::root_of(db, session).await?;
-    locks.lock(db, &format!("sloppod.session_tree:{root}")).await
+    locks
+        .lock(db, &format!("sloppod.session_tree:{root}"))
+        .await
 }
 
 /// A child's name in its branch: its id's first eight characters, like a session branch's.

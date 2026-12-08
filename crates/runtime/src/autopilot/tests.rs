@@ -716,10 +716,12 @@ async fn a_runs_pace_counts_its_sessions_slot_time_and_goes_by_the_finished_ones
                 .unwrap()
         );
         // A minute on.
-        sqlx::query("update autopilot_runs set slots_counted_at = slots_counted_at - interval '1 minute'")
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "update autopilot_runs set slots_counted_at = slots_counted_at - interval '1 minute'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
     }
     let seconds = async |id: Uuid| -> i32 {
         sqlx::query_scalar("select slot_seconds from autopilot_run_sessions where session_id = $1")
@@ -1618,11 +1620,13 @@ async fn passes_on_two_replicas_go_over_a_run_one_at_a_time_and_count_a_minute_o
     let (_, again) = claim(&db, run.id, other).await.unwrap().unwrap();
     assert!(again > held);
     // A dead replica's claim lapses.
-    sqlx::query("update runtime_replicas set heartbeat_at = now() - interval '1 minute' where id = $1")
-        .bind(other)
-        .execute(&db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update runtime_replicas set heartbeat_at = now() - interval '1 minute' where id = $1",
+    )
+    .bind(other)
+    .execute(&db)
+    .await
+    .unwrap();
     assert!(claim(&db, run.id, holder).await.unwrap().is_some());
 
     // Each replica's pass counts the tick, whichever got there first.
