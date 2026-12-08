@@ -1,6 +1,6 @@
 # 19. Repositories come from runtime-managed mirrors
 
-- Status: Accepted
+- Status: Accepted; its mirrors and work-in-progress snapshots are replaced by [ADR 39](0039-mirrors-wait-until-clones-cost.md)
 - Date: 2026-10-26
 
 ## Context and Problem Statement
@@ -35,3 +35,5 @@ Chosen option: **mirrors served by the runtime**.
 The shared-volume option was rejected because a pod's mounts are fixed at start, so grant changes wouldn't apply mid-session. Alternates also tie checkouts to the mirror's objects, so the mirror couldn't be garbage-collected safely.
 
 2026-12-04: mirrors aren't built yet ([#73](https://github.com/bo0tzz/sloppod/issues/73)). The supervisor makes a full clone of each granted repository from GitHub, through the authorizer, into the session's workspace volume, which is the part of this that is built. Work-in-progress snapshots aren't built either; the volume is what keeps uncommitted work.
+
+2026-12-08: [ADR 39](0039-mirrors-wait-until-clones-cost.md) replaces the mirrors and the work-in-progress snapshots, after measuring what mirrors would buy. A clone of bo0tzz/sloppod from GitHub takes 1.6 s, and a mirror would save about 1 s of it. So mirrors aren't built until a measured trigger fires. When they are, a mirror only seeds the first clone, and `origin` stays the real remote. Snapshots don't go on a shared mirror, where other sessions could read them. They are kept per session by the runtime, and built once a measurement shows they're needed. The rest of this ADR stands as built.
