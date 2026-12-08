@@ -442,7 +442,11 @@ pub(crate) fn turn_end_prompt(message: &str, in_flight: &InFlight) -> String {
     )
 }
 
-pub(crate) fn sub_session_turn_end_prompt(task: &str, message: &str, in_flight: &InFlight) -> String {
+pub(crate) fn sub_session_turn_end_prompt(
+    task: &str,
+    message: &str,
+    in_flight: &InFlight,
+) -> String {
     format!(
         "You check a sub-session's message at the end of its turn. A sub-session is a coding agent doing a task \
          another agent, its parent, gave it; once the task is done it has to call its `report_done` tool, and it \
