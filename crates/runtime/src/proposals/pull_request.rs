@@ -15,9 +15,8 @@ use crate::github::{GitHubApp, Held, PushLog, StackMerge};
 
 /// A pull request's description, wherever a tool writes one. Agents wrote "Completes #64" (the work graph's word, #725), which
 /// GitHub doesn't close an issue on.
-pub(super) const BODY: &str = "Description (Markdown). To close an issue when it merges, write `Closes #N` (or `Fixes`, \
-                    `Resolves`; `owner/repo#N` for another repository): GitHub closes issues on those words only, not \
-                    on e.g. `Completes`, `Implements` or `Part of`";
+pub(super) const BODY: &str = "Description (Markdown). To close an issue on merge, write `Closes #N` (or `Fixes`, \
+                               `Resolves`); GitHub ignores other words, such as `Completes`";
 
 pub struct PullRequest {
     credentials: Arc<Credentials>,
