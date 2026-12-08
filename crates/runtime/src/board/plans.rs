@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::{code_list, granted_graphs};
 use crate::db::{self, BoardPost, SessionRow};
 use crate::session::Hub;
+use sloppod_base::api_error::failure_message;
 
 pub const POST: &str = "post_plan";
 pub const WITHDRAW: &str = "withdraw_plan";
@@ -77,7 +78,7 @@ pub async fn call(
     name: &str,
     arguments: &Value,
 ) -> Result<String, String> {
-    let failed = |e: sqlx::Error| format!("couldn't reach the board: {e}");
+    let failed = |e: sqlx::Error| format!("couldn't reach the board: {}", failure_message(e));
     match name {
         POST => post(db, hub, session, arguments).await,
         WITHDRAW => {
@@ -149,7 +150,7 @@ async fn post(
     session: &SessionRow,
     arguments: &Value,
 ) -> Result<String, String> {
-    let failed = |e: sqlx::Error| format!("couldn't reach the board: {e}");
+    let failed = |e: sqlx::Error| format!("couldn't reach the board: {}", failure_message(e));
     let what = arguments["what"].as_str().map(str::trim);
     if let Some(what) = what
         && (what.is_empty() || what.chars().count() > TEXT_LIMIT)
@@ -207,7 +208,13 @@ async fn post(
     let edited = arguments["id"].is_string();
     let reached = deliver(db, hub, session.id, Some(plan.id), None)
         .await
-        .map_err(|e| format!("posted plan {}, but couldn't deliver it: {e}", plan.id))?;
+        .map_err(|e| {
+            format!(
+                "posted plan {}, but couldn't deliver it: {}",
+                plan.id,
+                failure_message(e)
+            )
+        })?;
     // A change that takes the plan off a session's work is news to it too, as a withdrawal would be.
     if edited {
         dropped(db, hub, session, &plan).await.map_err(failed)?;
@@ -333,7 +340,7 @@ fn delivered(
 }
 
 async fn search(db: &PgPool, session: &SessionRow, arguments: &Value) -> Result<String, String> {
-    let failed = |e: sqlx::Error| format!("couldn't read the board: {e}");
+    let failed = |e: sqlx::Error| format!("couldn't read the board: {}", failure_message(e));
     let repo = repo(session, arguments).ok_or("name the repository (`repo`)")?;
     let context = session.context();
     let readable = session.repo.as_deref().is_some_and(|r| same_repo(r, repo))

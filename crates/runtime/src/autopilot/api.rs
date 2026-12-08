@@ -141,8 +141,8 @@ async fn start_run(
         .await
         .map_err(|e| match e {
             StartError::Invalid(why) => bad_request(why),
-            StartError::Conflict(why) => ApiError(StatusCode::CONFLICT, why),
-            StartError::Failed(e) => ApiError::from(format!("{e:#}")),
+            StartError::Conflict(why) => ApiError::conflict(why),
+            StartError::Failed(e) => ApiError::internal(e),
         })?;
     // Its first sessions start now rather than at the next pass.
     let starting = state.clone();
@@ -191,10 +191,7 @@ async fn stop_run(
         .await?
         .ok_or_else(not_found)?;
     if run.stopped_at.is_some() {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "the run has stopped already".into(),
-        ));
+        return Err(ApiError::conflict("the run has stopped already"));
     }
     match stop.sessions {
         Sessions::WrapUp => {

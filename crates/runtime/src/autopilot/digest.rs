@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use super::{DRAIN, Launch, RUN_COLUMNS, Repos, Run, launch, run_sessions, settings};
 use crate::AppState;
+use sloppod_base::api_error::failure_message;
 
 /// How long before its end a draining run starts its digest session at the latest, when its sessions haven't all given
 /// up their slots by then.
@@ -365,7 +366,7 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
     .bind(text)
     .execute(db)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(failure_message)?;
     if kept.rows_affected() == 0 {
         return Err("this session doesn't write a run's digest".into());
     }

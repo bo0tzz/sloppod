@@ -4,10 +4,9 @@
 //! migration 0049), from the trigger that records each repository a session is granted, so no way of granting one can
 //! miss it. Their REST API is the runtime's.
 
-use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sloppod_base::api_error::{ApiError, bad_request, not_found};
+use sloppod_base::api_error::{ApiError, bad_request, failure_message, not_found};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -42,7 +41,7 @@ impl From<TagError> for ApiError {
         match e {
             TagError::NotFound => not_found(),
             TagError::Invalid(message) => bad_request(message),
-            TagError::Conflict(message) => ApiError(StatusCode::CONFLICT, message),
+            TagError::Conflict(message) => ApiError::conflict(message),
             TagError::Db(e) => e.into(),
         }
     }
@@ -170,7 +169,7 @@ async fn named(
 pub async fn choices(db: &PgPool, owner: &str) -> String {
     let tags: Vec<String> = match list(db, owner).await {
         Ok(tags) => tags.into_iter().map(|t| t.name).collect(),
-        Err(e) => return e.to_string(),
+        Err(e) => return failure_message(e),
     };
     if tags.is_empty() {
         "the owner has no tags".to_owned()
@@ -237,11 +236,11 @@ async fn agent_tag(
     on: bool,
 ) -> Result<AgentTagging, String> {
     // Under the owner's lock, like every change that races a merge or delete of the tag.
-    let mut tx = db.begin().await.map_err(|e| e.to_string())?;
-    lock(&mut tx, owner).await.map_err(|e| e.to_string())?;
+    let mut tx = db.begin().await.map_err(failure_message)?;
+    lock(&mut tx, owner).await.map_err(failure_message)?;
     let Some(tag) = named(&mut *tx, owner, name)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     else {
         drop(tx);
         if on {
@@ -251,7 +250,7 @@ async fn agent_tag(
     };
     let has = carries(&mut *tx, session, tag.id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     match (on, has) {
         (true, true) => {
             return Ok(AgentTagging::Done(format!(
@@ -265,8 +264,8 @@ async fn agent_tag(
     }
     set(&mut tx, session, tag.id, on)
         .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
+    tx.commit().await.map_err(failure_message)?;
     Ok(AgentTagging::Done(tagged_message(&tag.name, on)))
 }
 
@@ -321,7 +320,7 @@ pub async fn set_on_session(
     on: bool,
     proposal: Uuid,
 ) -> Result<String, String> {
-    let fail = |e: sqlx::Error| e.to_string();
+    let fail = |e: sqlx::Error| failure_message(e);
     let mut tx = db.begin().await.map_err(fail)?;
     lock(&mut tx, owner).await.map_err(fail)?;
     let done: Option<String> =
@@ -364,7 +363,7 @@ pub async fn create_on_session(
     name: &str,
     proposal: Uuid,
 ) -> Result<String, String> {
-    let fail = |e: sqlx::Error| e.to_string();
+    let fail = |e: sqlx::Error| failure_message(e);
     let name = agent_new_name(name)?;
     let mut tx = db.begin().await.map_err(fail)?;
     lock(&mut tx, owner).await.map_err(fail)?;
@@ -424,7 +423,7 @@ pub async fn create_on_session(
 
 /// The owner's tag called `name`, for an agent naming it: what the tag tools refuse an unknown name with otherwise.
 pub async fn agent_named(db: &PgPool, owner: &str, name: &str) -> Result<Tag, String> {
-    match named(db, owner, name).await.map_err(|e| e.to_string())? {
+    match named(db, owner, name).await.map_err(failure_message)? {
         Some(tag) => Ok(tag),
         None => Err(unknown(db, owner, name).await),
     }

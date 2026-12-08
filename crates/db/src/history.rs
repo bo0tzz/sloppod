@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::capabilities::{self, Part};
 use crate::db::{self, SessionRow};
 use crate::semantic::Semantic;
+use sloppod_base::api_error::failure_message;
 
 pub const LIST: &str = "sessions_list";
 pub const SEARCH: &str = "sessions_search";
@@ -1116,7 +1117,7 @@ pub async fn call(
     name: &str,
     arguments: &Value,
 ) -> Result<String, String> {
-    let failed = |e: sqlx::Error| format!("couldn't read the histories: {e}");
+    let failed = |e: sqlx::Error| format!("couldn't read the histories: {}", failure_message(e));
     match name {
         LIST => list(db, reader, arguments).await.map_err(failed)?,
         SEARCH => search(db, semantic, reader, arguments)
@@ -1810,8 +1811,8 @@ async fn related(
     let vector = semantic
         .embed_query(&about)
         .await
-        .map_err(|e| format!("{e:#}"))?;
-    let failed = |e: sqlx::Error| e.to_string();
+        .map_err(failure_message)?;
+    let failed = |e: sqlx::Error| failure_message(e);
     let mut tx = db.begin().await.map_err(failed)?;
     semantic.tune(&mut tx).await.map_err(failed)?;
     // The query's own terms are checked as the index is scanned, before the limit, so they can't leave it short.

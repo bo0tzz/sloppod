@@ -5,14 +5,13 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
-use serde_json::json;
+use axum::http::{HeaderMap, header};
 use sqlx::PgPool;
 
 use crate::AppState;
+use crate::api::ApiError;
 use crate::config::Config;
 use crate::oidc::{Refusal, Settings, Verifier};
 
@@ -164,11 +163,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.trim())
 }
 
-type Rejection = (StatusCode, Json<serde_json::Value>);
-
-fn reject(status: StatusCode, error: String) -> Rejection {
-    (status, Json(json!({ "error": error })))
-}
+type Rejection = ApiError;
 
 impl FromRequestParts<AppState> for User {
     type Rejection = Rejection;
@@ -181,10 +176,7 @@ impl FromRequestParts<AppState> for User {
         if let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>()
             && state.pods.is_session_ip(&peer.ip().to_string())
         {
-            return Err(reject(
-                StatusCode::FORBIDDEN,
-                "session pods can't use the API".to_owned(),
-            ));
+            return Err(ApiError::forbidden("session pods can't use the API"));
         }
         state.auth.user(&parts.headers, &state.db).await.map(User)
     }
@@ -201,10 +193,10 @@ impl Auth {
                 .filter(|v| !v.is_empty());
             return match from_header.or(self.default_user.as_deref()) {
                 Some(user) => Ok(user.to_owned()),
-                None => Err(reject(
-                    StatusCode::UNAUTHORIZED,
-                    format!("no user: the request has no {} header", self.user_header),
-                )),
+                None => Err(ApiError::unauthenticated(format!(
+                    "no user: the request has no {} header",
+                    self.user_header
+                ))),
             };
         };
         let refusal = match oidc.token(headers) {
@@ -227,12 +219,9 @@ impl Auth {
                     claim = settings.user_claim,
                     "refused a request's token"
                 );
-                reject(StatusCode::UNAUTHORIZED, format!("not signed in: {reason}"))
+                ApiError::unauthenticated(format!("not signed in: {reason}"))
             }
-            Refusal::Unavailable => reject(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "can't reach the identity provider".to_owned(),
-            ),
+            Refusal::Unavailable => ApiError::unavailable("can't reach the identity provider"),
         })
     }
 }
@@ -241,6 +230,7 @@ impl Auth {
 mod tests {
     use super::*;
     use crate::oidc::tests::{Provider, Signer, claims, verifier};
+    use sloppod_base::api_error::ErrorKind;
 
     fn oidc(verifier: Verifier, token_header: &str, token_cookie: Option<&str>) -> Oidc {
         Oidc {
@@ -302,9 +292,9 @@ mod tests {
 
         let mut forged = HeaderMap::new();
         forged.insert("x-forwarded-user", "admin".parse().unwrap());
-        let (status, body) = auth.user(&forged, &db).await.unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(body.0["error"], "not signed in: no token");
+        let error = auth.user(&forged, &db).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unauthenticated);
+        assert_eq!(error.message, "not signed in: no token");
 
         let mut signed = forged.clone();
         signed.insert(
@@ -332,7 +322,7 @@ mod tests {
                 .unwrap(),
             "dev"
         );
-        let (status, _) = auth(None).user(&HeaderMap::new(), &db).await.unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let error = auth(None).user(&HeaderMap::new(), &db).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unauthenticated);
     }
 }

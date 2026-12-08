@@ -2329,7 +2329,13 @@ function handleCall(conn, message) {
 
 // --- REST -----------------------------------------------------------------------------------
 
+// Errors as the runtime answers them (docs/api.md): the handlers give `{error: message}`, and the code follows from the status.
+const ERROR_CODES = { 400: 'invalid', 401: 'unauthenticated', 403: 'forbidden', 404: 'not_found', 409: 'conflict', 502: 'upstream', 503: 'unavailable' };
+
 function json(res, status, body) {
+  if (status >= 400 && typeof body?.error === 'string') {
+    body = { error: { code: ERROR_CODES[status] ?? (status >= 500 ? 'internal' : 'invalid'), message: body.error } };
+  }
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(body === undefined ? '' : JSON.stringify(body));
 }
@@ -2374,8 +2380,8 @@ async function handleApi(req, res, url) {
   // A link to a .png is a 1×1 image; one with "missing" in it fails; anything else isn't an image (#282).
   if (parts[0] === 'image-link' && parts.length === 1 && method === 'POST') {
     const { url: link } = await readBody(req);
-    if (link.includes('missing')) return json(res, 422, { error: 'the server answered 404 Not Found' });
-    if (!link.endsWith('.png')) return json(res, 415, { error: "it's text/html, not an image" });
+    if (link.includes('missing')) return json(res, 502, { error: 'the server answered 404 Not Found' });
+    if (!link.endsWith('.png')) return json(res, 400, { error: "it's text/html, not an image" });
     res.writeHead(200, { 'content-type': 'image/png' });
     return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64'));
   }

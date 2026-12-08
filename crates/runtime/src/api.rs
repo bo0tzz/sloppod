@@ -15,7 +15,7 @@ use sloppod_protocol::api::{
 };
 use uuid::Uuid;
 
-pub use sloppod_base::api_error::{ApiError, ApiResult, bad_request, not_found};
+pub use sloppod_base::api_error::{ApiError, ApiResult, ErrorKind, bad_request, not_found};
 
 use crate::proposals::{self, DecideError, Verdict};
 use crate::session::ParkError;
@@ -113,13 +113,16 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::board::routes())
         .merge(crate::tags::routes())
         .merge(crate::skills::routes())
+        .layer(axum::middleware::map_response(
+            sloppod_base::api_error::typed_rejections,
+        ))
 }
 
 /// Edits that don't apply are the request's fault, a decided proposal is a conflict, and the rest is ours.
 fn decide_error(e: DecideError) -> ApiError {
     match e {
         DecideError::Invalid(message) => bad_request(message),
-        DecideError::Decided => ApiError(StatusCode::CONFLICT, e.to_string()),
+        DecideError::Decided => ApiError::conflict(e.to_string()),
         DecideError::Failed(e) => e.into(),
     }
 }
@@ -127,7 +130,7 @@ fn decide_error(e: DecideError) -> ApiError {
 /// A session that's in a turn or deleted can't be parked: a conflict, not a failure.
 fn park_error(e: ParkError) -> ApiError {
     match e {
-        ParkError::InTurn | ParkError::Stopped => ApiError(StatusCode::CONFLICT, e.to_string()),
+        ParkError::InTurn | ParkError::Stopped => ApiError::conflict(e.to_string()),
         ParkError::Failed(e) => e.into(),
     }
 }
@@ -142,7 +145,8 @@ struct ImageLinkBody {
 }
 
 /// The image at a link the user put in a prompt (#282), fetched by the runtime since the browser can't read it across
-/// origins; the UI scales it as it does a pasted image. Not an image is 415, a link that's refused or fails 422.
+/// origins; the UI scales it as it does a pasted image. Not an image is invalid, a link the runtime won't fetch from
+/// forbidden, and one whose server fails upstream.
 async fn image_link(User(_): User, Json(body): Json<ImageLinkBody>) -> ApiResult<Response> {
     use axum::http::header;
     match crate::fetch::PUBLIC.image(&body.url).await {
@@ -156,10 +160,9 @@ async fn image_link(User(_): User, Json(body): Json<ImageLinkBody>) -> ApiResult
             image.bytes,
         )
             .into_response()),
-        Err(e @ crate::fetch::FetchError::NotImage(_)) => {
-            Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, e.to_string()))
-        }
-        Err(e) => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+        Err(e @ crate::fetch::FetchError::NotImage(_)) => Err(ApiError::invalid(e.to_string())),
+        Err(e @ crate::fetch::FetchError::Refused(_)) => Err(ApiError::forbidden(e.to_string())),
+        Err(e @ crate::fetch::FetchError::Failed(_)) => Err(ApiError::upstream(e.to_string())),
     }
 }
 
@@ -471,9 +474,8 @@ async fn set_volume(
         .await?
         .ok_or_else(not_found)?;
     if !db::set_volume_kept(&state.db, id, body.kept).await? {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "the volume is being removed, or already is".into(),
+        return Err(ApiError::conflict(
+            "the volume is being removed, or already is",
         ));
     }
     state.hub.broadcast_session(id).await;
@@ -591,15 +593,15 @@ async fn add_grant(
     {
         Ok(giving) if !giving.raises => giving.grant,
         Ok(giving) => {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                format!("the session already has {}", giving.grant.capability),
-            ));
+            return Err(ApiError::conflict(format!(
+                "the session already has {}",
+                giving.grant.capability
+            )));
         }
         Err(crate::grants::Refusal::NotGrantable(why) | crate::grants::Refusal::Invalid(why)) => {
             return Err(bad_request(why));
         }
-        Err(crate::grants::Refusal::Held(why)) => return Err(ApiError(StatusCode::CONFLICT, why)),
+        Err(crate::grants::Refusal::Held(why)) => return Err(ApiError::conflict(why)),
     };
     if body.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
         return Err(bad_request("expires_at is in the past"));
@@ -607,7 +609,7 @@ async fn add_grant(
     if let Some(adoption) = &adoption {
         crate::definitions::add_adopted(&state.db, &user, std::slice::from_ref(adoption))
             .await?
-            .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+            .map_err(ApiError::conflict)?;
     }
     db::grant(&state.db, id, &grant, body.expires_at).await?;
     let what = format!(
@@ -897,10 +899,9 @@ async fn create_session(
     let needed = adapter.credential();
     let (kind, account) = (needed.kind.as_str(), needed.name.as_str());
     if !on_endpoint && !state.credentials.has_default(&user, kind).await? {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            format!("add {account} in settings before starting a session"),
-        ));
+        return Err(ApiError::conflict(format!(
+            "add {account} in settings before starting a session"
+        )));
     }
     let id = Uuid::new_v4();
     let item = match new.work_item {
@@ -976,7 +977,7 @@ async fn create_session(
     // Added for good: a session whose pod fails to start is kept, stopped, with grants of them.
     crate::definitions::add_adopted(&state.db, &user, &adoptions)
         .await?
-        .map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+        .map_err(ApiError::conflict)?;
     let row = lifecycle::start_session(
         &state,
         id,
@@ -1003,7 +1004,7 @@ async fn create_session(
     .await
     .map_err(|e| match e.downcast::<lifecycle::ClaimFailed>() {
         Ok(failed) => crate::work::api::work_error(failed.0),
-        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(e) => ApiError::internal(e),
     })?;
     Ok((StatusCode::CREATED, Json(state.hub.session_api(&row).await)))
 }
@@ -1024,10 +1025,10 @@ async fn free_item(
         .await?
         .ok_or_else(|| bad_request("that isn't one of your work items"))?;
     if item.state != "open" {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            format!("that item is {}, not open", item.state),
-        ));
+        return Err(ApiError::conflict(format!(
+            "that item is {}, not open",
+            item.state
+        )));
     }
     Ok(item)
 }
@@ -1116,9 +1117,8 @@ async fn verify_history(
         .await?
         .ok_or_else(not_found)?;
     if !crate::history::verify(&state.db, id).await? {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "its history isn't waiting to be verified".into(),
+        return Err(ApiError::conflict(
+            "its history isn't waiting to be verified",
         ));
     }
     state.hub.broadcast_session(id).await;
@@ -1138,10 +1138,7 @@ async fn restore_session(
         .await?
         .ok_or_else(not_found)?;
     if !db::restore(&state.db, session.id).await? {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "it isn't deleted, or it's being purged".into(),
-        ));
+        return Err(ApiError::conflict("it isn't deleted, or it's being purged"));
     }
     state.hub.broadcast_session(id).await;
     let session = db::get_session(&state.db, id)
@@ -1165,9 +1162,8 @@ async fn park_ending_turn(state: &AppState, session: &db::SessionRow) -> ApiResu
             Err(e) => return Err(park_error(e)),
         }
     }
-    Err(ApiError(
-        StatusCode::CONFLICT,
-        "the session's turn didn't stop; try again".into(),
+    Err(ApiError::conflict(
+        "the session's turn didn't stop; try again",
     ))
 }
 
@@ -1197,9 +1193,8 @@ async fn wake_session(
         .await?
         .ok_or_else(not_found)?;
     if session.deleted_at.is_some() {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "the session is deleted; restore it first".into(),
+        return Err(ApiError::conflict(
+            "the session is deleted; restore it first",
         ));
     }
     lifecycle::wake(&state, &session, "the user woke it").await?;
@@ -1222,9 +1217,8 @@ async fn archive_session(
         .await?
         .ok_or_else(not_found)?;
     if session.deleted_at.is_some() {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "the session is deleted; restore it first".into(),
+        return Err(ApiError::conflict(
+            "the session is deleted; restore it first",
         ));
     }
     if session.archived_at.is_none() {
@@ -1417,10 +1411,7 @@ async fn create_definition(
     let definition = crate::definitions::create(&state.db, &user, &new)
         .await?
         .ok_or_else(|| {
-            ApiError(
-                StatusCode::CONFLICT,
-                format!("you have a capability called {} already", new.name),
-            )
+            ApiError::conflict(format!("you have a capability called {} already", new.name))
         })?;
     Ok((StatusCode::CREATED, Json(definition)))
 }
@@ -1485,14 +1476,10 @@ fn added(
 pub(crate) fn refusal(refused: crate::definitions::Added, name: &str, reference: &str) -> ApiError {
     use crate::definitions::Added;
     match refused {
-        Added::NotOffered => ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no source offers {reference}"),
-        ),
-        Added::Taken | Added::Done(_) => ApiError(
-            StatusCode::CONFLICT,
-            format!("you have a capability called {name} already"),
-        ),
+        Added::NotOffered => ApiError::not_found(format!("no source offers {reference}")),
+        Added::Taken | Added::Done(_) => {
+            ApiError::conflict(format!("you have a capability called {name} already"))
+        }
         Added::Invalid(why) => bad_request(why),
     }
 }
@@ -1522,9 +1509,8 @@ async fn update_definition(
             Ok(Json(shown.into_iter().next()))
         }
         Updated::Missing => Err(not_found()),
-        Updated::Sourced => Err(ApiError(
-            StatusCode::CONFLICT,
-            "its URL is its source's: it's served wherever that says".into(),
+        Updated::Sourced => Err(ApiError::conflict(
+            "its URL is its source's: it's served wherever that says",
         )),
         Updated::Invalid(why) => Err(bad_request(why)),
     }
@@ -1831,24 +1817,24 @@ mod tests {
 
     #[test]
     fn parking_conflicts_are_409s() {
-        assert_eq!(park_error(ParkError::InTurn).0, StatusCode::CONFLICT);
-        assert_eq!(park_error(ParkError::Stopped).0, StatusCode::CONFLICT);
+        assert_eq!(park_error(ParkError::InTurn).kind, ErrorKind::Conflict);
+        assert_eq!(park_error(ParkError::Stopped).kind, ErrorKind::Conflict);
         assert_eq!(
-            park_error(ParkError::Failed(anyhow::anyhow!("no"))).0,
-            StatusCode::INTERNAL_SERVER_ERROR
+            park_error(ParkError::Failed(anyhow::anyhow!("no"))).kind,
+            ErrorKind::Internal
         );
     }
 
     #[test]
     fn decisions_fail_by_whose_fault_it_is() {
         assert_eq!(
-            decide_error(DecideError::Invalid("bad edit".into())).0,
-            StatusCode::BAD_REQUEST
+            decide_error(DecideError::Invalid("bad edit".into())).kind,
+            ErrorKind::Invalid
         );
-        assert_eq!(decide_error(DecideError::Decided).0, StatusCode::CONFLICT);
+        assert_eq!(decide_error(DecideError::Decided).kind, ErrorKind::Conflict);
         assert_eq!(
-            decide_error(DecideError::Failed(anyhow::anyhow!("db down"))).0,
-            StatusCode::INTERNAL_SERVER_ERROR
+            decide_error(DecideError::Failed(anyhow::anyhow!("db down"))).kind,
+            ErrorKind::Internal
         );
     }
 

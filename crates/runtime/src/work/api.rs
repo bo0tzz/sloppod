@@ -43,8 +43,8 @@ pub fn routes() -> Router<AppState> {
 pub(crate) fn work_error(e: WorkError) -> ApiError {
     match e {
         WorkError::NotFound => not_found(),
-        WorkError::Invalid(message) => ApiError(StatusCode::BAD_REQUEST, message),
-        WorkError::Conflict(message) => ApiError(StatusCode::CONFLICT, message),
+        WorkError::Invalid(message) => ApiError::invalid(message),
+        WorkError::Conflict(message) => ApiError::conflict(message),
         WorkError::Db(e) => e.into(),
     }
 }
@@ -225,10 +225,7 @@ async fn add_block(
 ) -> ApiResult<impl IntoResponse> {
     let delay = match blocks.delay.map(chrono::Duration::try_seconds) {
         Some(None) => {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "that delay is too long".into(),
-            ));
+            return Err(ApiError::invalid("that delay is too long"));
         }
         delay => delay.flatten(),
     };

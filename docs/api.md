@@ -2,11 +2,28 @@
 
 The runtime serves everything on one HTTP port (default 8080): the REST API under `/api/v1`, ACP over WebSocket at `/acp`, GitHub's webhook at `/webhooks/github` (below), and the UI's static files at `/`.
 
-Deploy it behind an authenticating proxy that forwards the user's OIDC ID token (`Authorization: Bearer`, or a configured header or cookie); with an issuer configured, the runtime checks the token and takes the user from a configured claim (ADR 23). A request without a valid token is `401` with `{"error": "not signed in: <the check that failed>"}`, and `503` when the identity provider's keys can't be fetched. Without an issuer (dev clusters), requests act as the user in a header (default `X-Forwarded-User`), or as the configured default user, or are refused if there is none. Every request acts as that user, and users only see their own sessions, proposals and credentials.
+Deploy it behind an authenticating proxy that forwards the user's OIDC ID token (`Authorization: Bearer`, or a configured header or cookie); with an issuer configured, the runtime checks the token and takes the user from a configured claim (ADR 23). A request without a valid token is `401` (`unauthenticated`, below) with the message `not signed in: <the check that failed>`, and `503` (`unavailable`) when the identity provider's keys can't be fetched. Without an issuer (dev clusters), requests act as the user in a header (default `X-Forwarded-User`), or as the configured default user, or are refused if there is none. Every request acts as that user, and users only see their own sessions, proposals and credentials.
 
 ## REST
 
-All bodies are JSON. Errors are `{"error": "<message>"}` with a 4xx/5xx status.
+All bodies are JSON.
+
+### Errors
+
+The runtime's errors come in a few kinds ([#67](https://github.com/bo0tzz/sloppod/issues/67)), the same on each surface. The REST API answers `{"error": {"code": "<kind>", "message": "<message>"}}` with the kind's status; ACP and sloppod's MCP server answer a JSON-RPC error with the kind's code and `data: {code: "<kind>"}`; and a tool call that fails is an MCP tool result with `isError: true` and a short message.
+
+| Kind | Status | JSON-RPC code | Meaning |
+|---|---|---|---|
+| `invalid` | 400 | -32602 | the request is malformed or asks for something that doesn't apply |
+| `unauthenticated` | 401 | -32000 | the caller isn't signed in |
+| `forbidden` | 403 | -32003 | the caller may not do this |
+| `not_found` | 404 | -32002 | what the request names doesn't exist, or isn't the caller's |
+| `conflict` | 409 | -32004 | the request clashes with the state it acts on, e.g. a proposal already decided |
+| `unavailable` | 503 | -32006 | what it acts on can't take it now, e.g. a session whose agent isn't running yet, or the identity provider can't be reached; it may later |
+| `upstream` | 502 | -32005 | something the runtime depends on (GitHub, a server it fetches from) failed or refused |
+| `internal` | 500 | -32603 | the runtime failed |
+
+An internal error's detail (a database, Kubernetes or GitHub failure) is logged, not sent: its message only says it was an internal error. A request the API can't take as it is (a body that isn't the JSON the route reads, a path parameter that isn't a UUID) is `invalid` with the reason, like any other. The codes for `unauthenticated` and `not_found` are ACP's own; JSON-RPC's protocol errors (parse error, method not found) keep their codes. An answer that doesn't come from the runtime (a proxy in front of it, say) may not have this shape, so a client falls back to the status.
 
 ### Sessions
 
@@ -44,7 +61,7 @@ POST   /api/v1/sessions/{id}/secret-requests/{request}/decline -> SecretRequest 
 GET    /api/v1/repos                -> string[]    repositories sessions can be granted, e.g. ["bo0tzz/sloppod"]
 GET    /api/v1/me                   -> {user: string, version: string | null, build: string | null}   version: the release, e.g. 0.1.2-main.153 (SLOPPOD_VERSION, the chart's version); build: the commit or tag it was built from (SLOPPOD_BUILD, which the image it runs was built with)
 GET    /api/v1/settings             -> Settings
-POST   /api/v1/image-link           -> the image's bytes, with its `Content-Type`   body: {url: string}; the runtime fetches an image at a link the user is sending as a prompt (#282), since the browser can't read one across origins: http(s), public addresses only (checked on every redirect, at most 3), no proxy, an `image/*` answer up to 20 MB within 15 seconds. 415 when what's there isn't an image, 422 with the reason when it's refused or fails
+POST   /api/v1/image-link           -> the image's bytes, with its `Content-Type`   body: {url: string}; the runtime fetches an image at a link the user is sending as a prompt (#282), since the browser can't read one across origins: http(s), public addresses only (checked on every redirect, at most 3), no proxy, an `image/*` answer up to 20 MB within 15 seconds. `invalid` when what's there isn't an image, `forbidden` with the reason when the link is one the runtime won't fetch, `upstream` when the fetch fails
 PUT    /api/v1/settings             -> Settings    body: {model?: string | null, sub_session_model?: string | null, review?: "off" | "required", timezone?: string, instructions?: string | null, session_budget?: number | null, autopilot_suggest_hours?: number}; fields left out stay as they are; 400 for a timezone that isn't one, instructions over 32 KiB, a session_budget that isn't a number of dollars above 0 or autopilot_suggest_hours outside 0 to 168
 ```
 
