@@ -565,6 +565,8 @@ async fn wrapped_up_items_come_first_but_not_in_the_run_that_wrapped_them(db: Pg
     let id = session(&db, "parked").await;
     work::claim(&db, DEV, second, id).await.unwrap();
     adopt(&db, "dev", id, &start(&earlier), None).await.unwrap();
+    // Claimed parked, before it was held; the database tells the runtime of the hold.
+    crate::work::follow::sessions(&db, Some(id)).await.unwrap();
     assert!(matches!(pick(&db, &run).await.unwrap(), Pick::Wake { session, .. } if session == id));
     hold(&db, run.id, id, None, true).await.unwrap();
     wrap(&db, second, id, Some(run.id)).await;
@@ -798,6 +800,9 @@ async fn a_run_aimed_at_an_item_starts_and_wakes_only_what_it_needs(db: PgPool) 
     let on_aim = session(&db, "parked").await;
     work::claim(&db, DEV, blocker, on_aim).await.unwrap();
     adopt(&db, "dev", on_aim, &start(&earlier), Some(blocker))
+        .await
+        .unwrap();
+    crate::work::follow::sessions(&db, Some(on_aim))
         .await
         .unwrap();
     assert!(

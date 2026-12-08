@@ -451,10 +451,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(waits::run(state.clone()));
     tokio::spawn(waits::check::run_due(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
-    tokio::spawn(work::follow::run(
-        state.db.clone(),
-        state.credentials.clone(),
-    ));
+    tokio::spawn(work::poll::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
     if let Some(semantic) = state.semantic.clone() {
