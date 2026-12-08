@@ -853,8 +853,23 @@ export type OfferedServer = {
   /** Where it's reached now; empty while it has no address. */
   url: string;
   available: boolean;
-  /** Headers it takes from Secrets the runtime doesn't read: adding it takes a token credential naming one. */
+  /** Headers whose value the runtime doesn't have (from Secrets it doesn't read, or that a registry server takes):
+   * adding it takes a token credential naming one. */
   headers: string[];
+  /** What it's for, as its source describes it (a registry's servers). */
+  description?: string;
+  /** Why it can't be added as it is, e.g. a URL that takes variables. */
+  unsupported?: string;
+};
+
+/** A page of what searching the MCP registries the deployment lists found (#580). */
+export type CatalogSearch = {
+  servers: OfferedServer[];
+  /** The cursor for the next page; absent after the last. */
+  next_cursor?: string;
+  /** The registries searched, and those of them that didn't answer. */
+  catalogs: string[];
+  failing: string[];
 };
 
 export type AddOfferedServer = { reference: string; name: string; description: string; credential_id?: string };
@@ -1020,6 +1035,8 @@ export const api = {
   deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),
   listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
   addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
+  searchCatalog: (search: string, cursor?: string) =>
+    call<CatalogSearch>('GET', `/capabilities/catalog?${new URLSearchParams({ search, ...(cursor ? { cursor } : {}) })}`),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */
   updateSession: (id: string, change: { title?: string; pinned?: boolean }) =>
     call<Session>('PATCH', `/sessions/${encodeURIComponent(id)}`, change),

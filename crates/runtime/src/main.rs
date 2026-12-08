@@ -71,7 +71,7 @@ use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
 use sloppod_accounts::credentials;
 use sloppod_base::{
-    capabilities, memini, paging, placement, pods, proxy, toolhive, vault, watches,
+    capabilities, memini, paging, placement, pods, proxy, registry, toolhive, vault, watches,
 };
 use sloppod_contracts::{Enforcer, PlacementBackend};
 use sloppod_db::{db, history, semantic, store};
@@ -231,6 +231,11 @@ async fn main() -> anyhow::Result<()> {
             &kube,
             &toolhive_namespaces,
         ))));
+    }
+    for url in config.mcp_registries() {
+        let registry = registry::Registry::new(&url)
+            .with_context(|| format!("SLOPPOD_MCP_REGISTRIES: {url}"))?;
+        sources.register(Arc::new(registry));
     }
     let sources = Arc::new(sources);
     let mut policies = Policies::default();

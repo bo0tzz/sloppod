@@ -651,9 +651,28 @@ pub mod api {
         /// Where it's reached now; empty while it has no address yet.
         pub url: String,
         pub available: bool,
-        /// Headers it takes from Secrets the runtime doesn't read: adding it takes a `token` credential naming one.
+        /// Headers whose value the runtime doesn't have (from Secrets it doesn't read, or that a registry server takes):
+        /// adding it takes a `token` credential naming one.
         #[serde(default)]
         pub headers: Vec<String>,
+        /// What it's for, as its source describes it; empty where it doesn't.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub description: String,
+        /// Why it can't be added as it is; absent when it can.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unsupported: Option<String>,
+    }
+
+    /// A page of what searching the catalogs (MCP registries, #580) found.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CatalogSearch {
+        pub servers: Vec<OfferedServer>,
+        /// The `cursor` for the next page; absent after the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub next_cursor: Option<String>,
+        /// The catalogs searched, and those of them that didn't answer.
+        pub catalogs: Vec<String>,
+        pub failing: Vec<String>,
     }
 
     /// Adds an offered server as the caller's own definition.

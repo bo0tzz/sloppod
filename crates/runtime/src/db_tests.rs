@@ -1091,6 +1091,7 @@ async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
     );
     let mut sources = Sources::default();
     sources.register(fake.clone());
+    let reach = sloppod_base::proxy::Reach::local(std::time::Duration::from_secs(5));
 
     // Every source's servers are offered, and found by reference.
     let mut offered: Vec<_> = sources
@@ -1115,7 +1116,7 @@ async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
         other => panic!("{other:?}"),
     };
     let fetch = added(
-        definitions::add_offered(&db, &sources, "dev", &add("fake/fetch", "fetch"), None)
+        definitions::add_offered(&db, &sources, &reach, "dev", &add("fake/fetch", "fetch"), None)
             .await
             .unwrap(),
     );
@@ -1130,19 +1131,19 @@ async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
         ("fake/fetch", "MCPServer", "tools/fetch")
     );
     assert!(matches!(
-        definitions::add_offered(&db, &sources, "dev", &add("fake/fetch", "fetch"), None)
+        definitions::add_offered(&db, &sources, &reach, "dev", &add("fake/fetch", "fetch"), None)
             .await
             .unwrap(),
         Added::Taken
     ));
     assert!(matches!(
-        definitions::add_offered(&db, &sources, "dev", &add("fake/gone", "gone"), None)
+        definitions::add_offered(&db, &sources, &reach, "dev", &add("fake/gone", "gone"), None)
             .await
             .unwrap(),
         Added::NotOffered
     ));
     assert!(matches!(
-        definitions::add_offered(&db, &sources, "dev", &add("fake/fetch", "Fetch!"), None)
+        definitions::add_offered(&db, &sources, &reach, "dev", &add("fake/fetch", "Fetch!"), None)
             .await
             .unwrap(),
         Added::Invalid(_)
@@ -1155,6 +1156,7 @@ async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
                 definitions::add_offered(
                     &db,
                     &sources,
+                    &reach,
                     "dev",
                     &add("fake/search", "search"),
                     credential
@@ -1170,6 +1172,7 @@ async fn an_owner_adds_an_offered_server_which_follows_its_source(db: PgPool) {
         definitions::add_offered(
             &db,
             &sources,
+            &reach,
             "dev",
             &add("fake/search", "search"),
             Some(Some("x-api-key")),
@@ -1277,9 +1280,11 @@ async fn a_sourced_server_is_reached_where_its_source_says_while_it_s_available(
     fake.set("fetch", Some("http://fetch.tools.svc:8080/mcp"), true, &[]);
     let mut sources = Sources::default();
     sources.register(fake.clone());
+    let reach = sloppod_base::proxy::Reach::local(std::time::Duration::from_secs(5));
     let Added::Done(defined) = definitions::add_offered(
         &db,
         &sources,
+        &reach,
         "dev",
         &AddOfferedServer {
             reference: "fake/fetch".into(),
@@ -1532,10 +1537,11 @@ async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(d
     );
     let mut sources = Sources::default();
     sources.register(fake.clone());
+    let reach = sloppod_base::proxy::Reach::local(std::time::Duration::from_secs(5));
     let adopt = |name: &'static str, reference: &'static str| {
-        let (db, sources) = (db.clone(), &sources);
+        let (db, sources, reach) = (db.clone(), &sources, &reach);
         async move {
-            definitions::adopt(&db, sources, "dev", name, reference)
+            definitions::adopt(&db, sources, reach, "dev", name, reference)
                 .await
                 .unwrap()
         }

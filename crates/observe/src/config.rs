@@ -202,6 +202,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOLHIVE_NAMESPACES", value_delimiter = ',')]
     pub toolhive_namespaces: Vec<String>,
 
+    /// MCP Registry API catalogs (`GET /v0.1/servers`) owners search for hosted servers to add as definitions (#580), by
+    /// base URL, separated by commas: unset or empty, none. The chart lists the official registry by default.
+    #[arg(long, env = "SLOPPOD_MCP_REGISTRIES", value_delimiter = ',')]
+    pub mcp_registries: Vec<String>,
+
     /// User for requests without the header, for dev clusters: it can't be set with an OIDC issuer (ADR 23). Unset,
     /// such requests are refused.
     #[arg(long, env = "SLOPPOD_DEFAULT_USER")]
@@ -394,6 +399,15 @@ impl Config {
             headers.push("cookie".to_owned());
         }
         headers
+    }
+
+    /// The MCP registries searched, without blanks.
+    pub fn mcp_registries(&self) -> Vec<String> {
+        self.mcp_registries
+            .iter()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+            .collect()
     }
 
     /// The namespaces ToolHive operator resources are watched in, without blanks.

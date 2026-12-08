@@ -89,6 +89,7 @@ pub fn routes() -> Router<AppState> {
             get(list_definitions).post(create_definition),
         )
         .route("/capabilities/offered", get(list_offered).post(add_offered))
+        .route("/capabilities/catalog", get(search_catalog))
         .route(
             "/capabilities/{id}",
             delete(delete_definition).patch(update_definition),
@@ -574,7 +575,14 @@ async fn add_grant(
     // Nothing is added until the request is found good.
     let adoption = match body.params.get("offered").and_then(|r| r.as_str()) {
         Some(reference) => Some(
-            crate::definitions::adopt(&state.db, &state.sources, &user, capability, reference)
+            crate::definitions::adopt(
+                &state.db,
+                &state.sources,
+                &state.reach,
+                &user,
+                capability,
+                reference,
+            )
                 .await?
                 .map_err(|refused| refusal(refused, capability, reference))?,
         ),
@@ -1431,6 +1439,41 @@ async fn list_offered(
     Ok(Json(offered))
 }
 
+#[derive(Debug, Deserialize)]
+struct CatalogQuery {
+    #[serde(default)]
+    search: String,
+    cursor: Option<String>,
+}
+
+/// Searches the catalogs (MCP registries, #580) for servers to add, a page at a time.
+async fn search_catalog(
+    State(state): State<AppState>,
+    User(_): User,
+    Query(query): Query<CatalogQuery>,
+) -> ApiResult<impl IntoResponse> {
+    // The registry API's own limit (shorter searches are refused there), so every catalog is searched alike.
+    let search = query.search.trim();
+    if (1..3).contains(&search.chars().count()) {
+        return Err(bad_request("search for at least three characters"));
+    }
+    let found = state
+        .sources
+        .search(search, query.cursor.as_deref())
+        .await
+        .ok_or_else(|| bad_request("cursor isn't one a search gave"))?;
+    Ok(Json(sloppod_protocol::api::CatalogSearch {
+        servers: found
+            .servers
+            .into_iter()
+            .map(crate::sources::shown)
+            .collect(),
+        next_cursor: found.next,
+        catalogs: found.catalogs,
+        failing: found.failing,
+    }))
+}
+
 /// Adds an offered server as the caller's own definition, following its source.
 async fn add_offered(
     State(state): State<AppState>,
@@ -1451,6 +1494,7 @@ async fn add_offered(
     let result = crate::definitions::add_offered(
         &state.db,
         &state.sources,
+        &state.reach,
         &user,
         &add,
         credential.as_ref().map(Option::as_deref),

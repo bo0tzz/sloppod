@@ -554,6 +554,19 @@ pub struct OfferedServer {
     /// Names of the headers a credential for it will carry, e.g. one an operator's server takes from a Secret.
     #[serde(default)]
     pub headers: Vec<String>,
+    /// What it's for, as its source describes it; empty where it doesn't.
+    #[serde(default)]
+    pub description: String,
+    /// Why it can't be added as it is (a URL that takes variables, say); `None` when it can.
+    #[serde(default)]
+    pub unsupported: Option<String>,
+}
+
+/// A page of what a catalog's search found, and where the next page starts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerPage {
+    pub servers: Vec<OfferedServer>,
+    pub next: Option<String>,
 }
 
 /// A source's current word on a server a definition follows.
@@ -570,8 +583,25 @@ pub trait DefinitionSource: Send + Sync {
     fn manifest(&self) -> Manifest;
     /// Whether a server reference is one of this source's.
     fn owns(&self, reference: &str) -> bool;
-    /// The servers it offers, the same for every user.
+    /// The servers it offers, the same for every user. A catalog lists none here: it's searched instead.
     async fn servers(&self) -> Result<Vec<OfferedServer>>;
+    /// For a catalog too big to list (an MCP registry), the name it's searched under; `None` for a source that lists.
+    fn catalog(&self) -> Option<String> {
+        None
+    }
+    /// A catalog's servers matching `query` (all of them when it's empty), a page at a time from `cursor`, which a
+    /// page before gave as `next`.
+    async fn search(&self, _query: &str, _cursor: Option<&str>) -> Result<ServerPage> {
+        Ok(ServerPage::default())
+    }
+    /// The server a reference names, if it's offered now, listed or in a catalog.
+    async fn find(&self, reference: &str) -> Result<Option<OfferedServer>> {
+        Ok(self
+            .servers()
+            .await?
+            .into_iter()
+            .find(|s| s.reference == reference))
+    }
     /// Where a server is now and whether it's available, by reference; `None` when it's gone.
     async fn resolve(&self, reference: &str) -> Result<Option<ServerState>>;
 }

@@ -13,14 +13,15 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sloppod_contracts::{Grant, ServerState};
+use sloppod_base::proxy::Reach;
+use sloppod_contracts::{Grant, OfferedServer, ServerState};
 use sloppod_protocol::api::{AddOfferedServer, DefinitionSource, DefinitionUpdate};
 use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
 use uuid::Uuid;
 
 use crate::api::{ApiError, ErrorKind};
-use crate::sources::Sources;
+use crate::sources::{Resolved, Sources};
 use crate::{AppState, db};
 
 /// Where sessions reach their definitions' servers, on the sessions port.
@@ -181,12 +182,35 @@ pub enum Added {
     Invalid(String),
 }
 
+/// Why an offered server can't be added, before its credential is looked at: its source says it can't be as it is, or
+/// it takes no headers and asks for a credential anyway, which means OAuth sign-in (#580). A registry doesn't say
+/// whether a server takes OAuth, so the server is asked, with an `initialize` carrying nothing; `with_credential`
+/// skips that, for an owner who gives a token for a server that takes one undeclared.
+async fn refused(reach: &Reach, offered: &OfferedServer, with_credential: bool) -> Option<String> {
+    if let Some(why) = &offered.unsupported {
+        return Some(format!("{} can't be added: {why}", offered.name));
+    }
+    let probed = offered.headers.is_empty()
+        && !with_credential
+        && offered.available
+        && invalid_url(&offered.url).is_none();
+    (probed && reach.asks_for_credential(&offered.url).await).then(|| {
+        format!(
+            "{} takes only OAuth sign-in, which needs sloppod's OAuth client, not built yet (#579); if it also \
+             takes a token, add it with a token credential",
+            offered.name
+        )
+    })
+}
+
 /// Adds a server a source offers as the owner's definition, following it (ADR 2, 2026-12-05). `credential` is the
 /// chosen `token` credential's header (`Some(None)` for one sent as `Authorization`), if one was chosen: a server that
-/// takes headers from Secrets needs one naming such a header, since the runtime doesn't read those Secrets.
+/// takes headers the runtime has no value for (from Secrets it doesn't read, or a registry server's) needs one naming
+/// such a header.
 pub async fn add_offered(
     db: &PgPool,
     sources: &Sources,
+    reach: &Reach,
     owner: &str,
     add: &AddOfferedServer,
     credential: Option<Option<&str>>,
@@ -197,8 +221,12 @@ pub async fn add_offered(
     let Some(offered) = sources.find(&add.reference).await else {
         return Ok(Added::NotOffered);
     };
+    if let Some(why) = refused(reach, &offered, add.credential_id.is_some()).await {
+        return Ok(Added::Invalid(why));
+    }
     if !offered.headers.is_empty() {
-        let fits = credential.flatten().is_some_and(|header| {
+        // A token without a header of its own is sent as `Authorization`.
+        let fits = credential.map(|h| h.unwrap_or("authorization")).is_some_and(|header| {
             offered
                 .headers
                 .iter()
@@ -245,6 +273,7 @@ pub struct Adoption {
 pub async fn adopt(
     db: &PgPool,
     sources: &Sources,
+    reach: &Reach,
     owner: &str,
     name: &str,
     reference: &str,
@@ -262,6 +291,9 @@ pub async fn adopt(
     let Some(offered) = sources.find(reference).await else {
         return Ok(Err(Added::NotOffered));
     };
+    if let Some(why) = refused(reach, &offered, false).await {
+        return Ok(Err(Added::Invalid(why)));
+    }
     if !offered.headers.is_empty() {
         return Ok(Err(Added::Invalid(format!(
             "{} takes {}: add it in Settings with a token credential for it first",
@@ -587,7 +619,7 @@ pub async fn upstream(
     }
     let mcp_url = match &definition.source {
         None => definition.mcp_url,
-        Some(Jsonb(source)) => match follow(sources, source).await {
+        Some(Jsonb(source)) => match follow(sources, source, &definition.mcp_url).await {
             Ok(url) => url,
             Err(why) => {
                 return Ok(Err((
@@ -604,8 +636,22 @@ pub async fn upstream(
 }
 
 /// Where a sourced definition's server is now, or why it can't be reached there.
-async fn follow(sources: &Sources, source: &DefinitionSource) -> Result<String, String> {
-    reachable_at(source, sources.resolve(&source.reference).await)
+async fn follow(sources: &Sources, source: &DefinitionSource, stored: &str) -> Result<String, String> {
+    reachable_at(source, state_of(sources, source, stored).await)
+}
+
+/// What a sourced definition's source says of its object now. When the source can't say (a registry that's down), it's
+/// taken to be where the definition last had it, which for a registry's server version doesn't change: a catalog that's
+/// down doesn't take its servers down with it.
+async fn state_of(sources: &Sources, source: &DefinitionSource, stored: &str) -> Option<ServerState> {
+    match sources.resolve(&source.reference).await {
+        Resolved::At(state) => Some(state),
+        Resolved::Gone => None,
+        Resolved::Unknown => Some(ServerState {
+            url: stored.to_owned(),
+            available: true,
+        }),
+    }
 }
 
 /// Whether a source's word on a sourced definition's object lets it be served, and where: shared by the proxy and
@@ -633,7 +679,7 @@ pub async fn shown(sources: &Sources, mut definitions: Vec<Definition>) -> Vec<D
         let Some(Jsonb(source)) = &definition.source else {
             continue;
         };
-        let state = sources.resolve(&source.reference).await;
+        let state = state_of(sources, source, &definition.mcp_url).await;
         if let Some(state) = &state
             && !state.url.is_empty()
         {

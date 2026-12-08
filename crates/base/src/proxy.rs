@@ -160,6 +160,35 @@ impl Reach {
             .await?)
     }
 
+    /// Whether an MCP server at `url` asks for a credential (`401`) when sent an `initialize` with none, under the same
+    /// rule as sessions' requests; `false` too when it can't be reached or doesn't answer within 10 seconds.
+    pub async fn asks_for_credential(&self, url: &str) -> bool {
+        if let Some(Ok(ip)) = host_ip(url)
+            && !self.local
+            && !reachable(&self.own, ip)
+        {
+            return false;
+        }
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "sloppod", "version": env!("CARGO_PKG_VERSION")},
+            },
+        });
+        self.http
+            .post(url)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .json(&initialize)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED)
+    }
+
     /// Sends a session's request on to `url`, as [`forward`] does, unless `url` is somewhere it can't go.
     pub async fn forward(&self, request: Forward<'_>) -> anyhow::Result<Response> {
         // An address in the URL is connected to without the resolver.

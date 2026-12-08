@@ -184,6 +184,7 @@ pub async fn from_grants(
                 let adopted = crate::definitions::adopt(
                     &state.db,
                     &state.sources,
+                    &state.reach,
                     owner,
                     &want.capability,
                     reference,

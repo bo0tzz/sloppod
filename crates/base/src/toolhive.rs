@@ -119,6 +119,8 @@ impl Kind {
             url,
             available,
             headers: self.headers(object),
+            description: String::new(),
+            unsupported: None,
         }
     }
 }
@@ -276,6 +278,8 @@ mod tests {
                 url: "http://github.tools.svc:8080/mcp".into(),
                 available: true,
                 headers: Vec::new(),
+                description: String::new(),
+                unsupported: None,
             }
         );
         assert!(!by_name("slow").available);

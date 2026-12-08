@@ -164,6 +164,8 @@ spec:
             - name: SLOPPOD_TOOLHIVE_NAMESPACES
               value: {{ join "," . | quote }}
             {{- end }}
+            - name: SLOPPOD_MCP_REGISTRIES
+              value: {{ join "," .Values.mcpRegistries | quote }}
             {{- with .Values.memory.namespacePrefix }}
             - name: SLOPPOD_MEMINI_NAMESPACE_PREFIX
               value: {{ . | quote }}

@@ -4096,6 +4096,7 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
+ "percent-encoding",
  "regex",
  "reqwest",
  "serde",

@@ -9,6 +9,7 @@ pub mod placement;
 pub mod pods;
 pub mod proxy;
 pub mod questions;
+pub mod registry;
 pub mod sealers;
 pub mod toolhive;
 pub mod vault;
