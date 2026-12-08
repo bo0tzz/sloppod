@@ -192,7 +192,7 @@ pub async fn delivered(
     )))
     .bind(session)
     .bind(id)
-    .bind(Some(replaced).filter(|_| error.is_none()))
+    .bind(error.is_none().then_some(replaced))
     .bind(error)
     .fetch_optional(db)
     .await

@@ -343,12 +343,13 @@ pub async fn seal(
         .await?
         .ok_or_else(|| bad_request("the request isn't open any more"))?;
     state.hub.broadcast_secret_request(&row.to_api());
-    if !deliver(&state, id).await && session.phase() == sloppod_protocol::api::Phase::Parked {
-        if let Err(e) =
+    // A parked session has no pod to write it: woken, its pod gets the file once its agent is up.
+    if !deliver(&state, id).await
+        && session.phase() == sloppod_protocol::api::Phase::Parked
+        && let Err(e) =
             crate::lifecycle::wake(&state, &session, "a secret it asked for was sealed").await
-        {
-            tracing::warn!(session = %id, error = %e, "waking a session for its sealed secret");
-        }
+    {
+        tracing::warn!(session = %id, error = %e, "waking a session for its sealed secret");
     }
     Ok(Json(row.to_api()))
 }
