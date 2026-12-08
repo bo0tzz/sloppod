@@ -1,0 +1,422 @@
+//! What work items cost, and what an item is likely to cost before work on it starts (ADR 37). An item's cost is what
+//! the sessions ever linked to it spent (`work_session_items`), each split evenly between the items it was ever linked
+//! to, with the sub-sessions under it that aren't linked to items of their own. What a session spent is read from the
+//! metrics store as it goes quiet (`session_spend`, the runtime's `costs`); everything here is worked out from those
+//! rows as it's read, with no query of the store.
+//!
+//! The graph's estimate of an item is the median cost of the costed items under its nearest ancestor that has at
+//! least [`NEIGHBOURS`] of them, or else of all the graph's. With fewer than [`ENOUGH`] costed items there is none.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// The fewest costed items a graph needs before it estimates anything.
+pub const ENOUGH: usize = 10;
+/// The fewest costed items under an ancestor for it to be the one an estimate goes by.
+pub const NEIGHBOURS: usize = 3;
+/// The least a cost counts as, in dollars, so a session that spent nothing doesn't make a ratio infinite.
+const LEAST: f64 = 0.01;
+
+/// The graph's estimate of an item.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Estimate {
+    /// The neighbours' median, in dollars: the figure for one item.
+    pub usd: f64,
+    /// The neighbours' mean, in dollars: the figure for adding items up, since cost is skewed.
+    pub mean_usd: f64,
+    /// The ancestor whose items it goes by; `None` for the whole graph's.
+    pub ancestor: Option<Uuid>,
+    /// How many costed items it goes by.
+    pub neighbours: usize,
+}
+
+/// A graph's items as far as costs go: where each sits, and what each done one cost.
+#[derive(Debug, Clone, Default)]
+pub struct Costs {
+    /// Each item's parent.
+    parents: HashMap<Uuid, Option<Uuid>>,
+    children: HashMap<Uuid, Vec<Uuid>>,
+    /// What each costed item cost, in dollars: done, with sessions, every one of them read whole.
+    actual: HashMap<Uuid, f64>,
+}
+
+impl Costs {
+    /// From each item with its parent, and what the costed ones cost.
+    pub fn new(
+        items: impl IntoIterator<Item = (Uuid, Option<Uuid>)>,
+        actual: HashMap<Uuid, f64>,
+    ) -> Self {
+        let parents: HashMap<Uuid, Option<Uuid>> = items.into_iter().collect();
+        let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for (id, parent) in &parents {
+            if let Some(parent) = parent {
+                children.entry(*parent).or_default().push(*id);
+            }
+        }
+        Self {
+            parents,
+            children,
+            actual,
+        }
+    }
+
+    /// What a done item cost, once it's costed.
+    pub fn actual(&self, item: Uuid) -> Option<f64> {
+        self.actual.get(&item).copied()
+    }
+
+    /// How many of the graph's items are costed.
+    pub fn costed(&self) -> usize {
+        self.actual.len()
+    }
+
+    /// Whether the graph has enough costed items to estimate anything.
+    pub fn enough(&self) -> bool {
+        self.costed() >= ENOUGH
+    }
+
+    /// The graph's estimate of an item, leaving the item's own cost out; `None` until the graph has [`ENOUGH`].
+    pub fn estimate(&self, item: Uuid) -> Option<Estimate> {
+        if !self.enough() {
+            return None;
+        }
+        self.by_neighbours(item)
+    }
+
+    fn by_neighbours(&self, item: Uuid) -> Option<Estimate> {
+        let mut ancestor = self.parents.get(&item).copied().flatten();
+        while let Some(id) = ancestor {
+            let costs = self.costs_under(id, item);
+            if costs.len() >= NEIGHBOURS {
+                return Some(estimate(costs, Some(id)));
+            }
+            ancestor = self.parents.get(&id).copied().flatten();
+        }
+        let costs: Vec<f64> = self
+            .actual
+            .iter()
+            .filter(|(id, _)| **id != item)
+            .map(|(_, cost)| *cost)
+            .collect();
+        (!costs.is_empty()).then(|| estimate(costs, None))
+    }
+
+    /// The costs of the costed items under `ancestor`, at any depth, but `except`.
+    fn costs_under(&self, ancestor: Uuid, except: Uuid) -> Vec<f64> {
+        let mut costs = Vec::new();
+        let mut next = vec![ancestor];
+        while let Some(id) = next.pop() {
+            for child in self.children.get(&id).into_iter().flatten() {
+                if *child != except
+                    && let Some(cost) = self.actual.get(child)
+                {
+                    costs.push(*cost);
+                }
+                next.push(*child);
+            }
+        }
+        costs
+    }
+
+    /// The factor that held half of the costed items within it around their estimates, each estimated from the others:
+    /// an estimate's range is it divided and multiplied by this. `None` until the graph has more than [`ENOUGH`].
+    pub fn spread(&self) -> Option<f64> {
+        if self.costed() <= ENOUGH {
+            return None;
+        }
+        let factors = self
+            .actual
+            .iter()
+            .filter_map(|(id, cost)| {
+                let estimate = self.by_neighbours(*id)?.usd.max(LEAST);
+                let cost = cost.max(LEAST);
+                Some((cost / estimate).max(estimate / cost))
+            })
+            .collect();
+        median(factors)
+    }
+}
+
+fn estimate(costs: Vec<f64>, ancestor: Option<Uuid>) -> Estimate {
+    let neighbours = costs.len();
+    let mean_usd = costs.iter().sum::<f64>() / neighbours as f64;
+    Estimate {
+        usd: median(costs).unwrap_or(0.0),
+        mean_usd,
+        ancestor,
+        neighbours,
+    }
+}
+
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    Some(if values.len().is_multiple_of(2) {
+        (values[middle - 1] + values[middle]) / 2.0
+    } else {
+        values[middle]
+    })
+}
+
+/// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
+pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
+    let items: Vec<(Uuid, Option<Uuid>, String)> =
+        sqlx::query_as("select id, parent_id, state from work_items where graph_id = $1")
+            .bind(graph)
+            .fetch_all(db)
+            .await?;
+    // Each linked session's share of an item: what it and the sub-sessions under it that aren't linked to items of
+    // their own spent, split between the items it was ever linked to, and whether all of that was read whole.
+    let shares: Vec<(Uuid, f64, bool)> = sqlx::query_as(
+        "with recursive linked as ( \
+             select w.item_id, w.session_id from work_session_items w join work_items i on i.id = w.item_id \
+             where i.graph_id = $1 \
+         ), splits as ( \
+             select session_id, count(*)::float8 as n from work_session_items \
+             where session_id in (select session_id from linked) group by session_id \
+         ), tree (root, id) as ( \
+             select distinct session_id, session_id from linked \
+             union \
+             select t.root, c.id from tree t join sessions c on c.parent_id = t.id \
+             where not exists (select 1 from work_session_items w where w.session_id = c.id) \
+         ), roots as ( \
+             select t.root, sum(coalesce(sp.dollars, 0)) as dollars, bool_and(coalesce(sp.whole, false)) as whole \
+             from tree t left join session_spend sp on sp.session_id = t.id group by t.root \
+         ) \
+         select l.item_id, r.dollars / s.n, r.whole \
+         from linked l join roots r on r.root = l.session_id join splits s on s.session_id = l.session_id",
+    )
+    .bind(graph)
+    .fetch_all(db)
+    .await?;
+    let mut spent: HashMap<Uuid, (f64, bool)> = HashMap::new();
+    for (item, dollars, whole) in shares {
+        let entry = spent.entry(item).or_insert((0.0, true));
+        entry.0 += dollars;
+        entry.1 &= whole;
+    }
+    let actual = items
+        .iter()
+        .filter(|(_, _, state)| state == "done")
+        .filter_map(|(id, _, _)| match spent.get(id) {
+            Some((dollars, true)) => Some((*id, *dollars)),
+            _ => None,
+        })
+        .collect();
+    Ok(Costs::new(
+        items.into_iter().map(|(id, parent, _)| (id, parent)),
+        actual,
+    ))
+}
+
+/// The estimate each of a graph's items had when its first session was linked, in dollars, for those that had one.
+pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64>> {
+    let rows: Vec<(Uuid, f64)> = sqlx::query_as(
+        "select c.item_id, c.started_usd from work_item_costs c join work_items i on i.id = c.item_id \
+         where i.graph_id = $1 and c.started_usd is not null",
+    )
+    .bind(graph)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Keeps the estimate of each item whose work has started since `since` (its first session linked), for it to show
+/// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
+/// is noted with none, so it isn't looked at again.
+pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
+    let starting: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "select i.graph_id, i.id, min(w.linked_at) >= $1 from work_items i \
+         join work_session_items w on w.item_id = i.id \
+         where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
+         group by i.graph_id, i.id",
+    )
+    .bind(since)
+    .fetch_all(db)
+    .await?;
+    let mut graphs: HashMap<Uuid, Costs> = HashMap::new();
+    for (graph, item, recent) in starting {
+        let usd = if recent {
+            let costs = match graphs.entry(graph) {
+                std::collections::hash_map::Entry::Occupied(costs) => costs.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(load(db, graph).await?)
+                }
+            };
+            costs.estimate(item).map(|e| e.usd)
+        } else {
+            None
+        };
+        sqlx::query(
+            "insert into work_item_costs (item_id, started_usd) values ($1, $2) on conflict do nothing",
+        )
+        .bind(item)
+        .bind(usd)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{LinkKind, Role};
+    use crate::{Actor, NewItem, NewLink};
+
+    const DEV: Actor = Actor {
+        user: "dev",
+        session: None,
+    };
+
+    async fn item(db: &PgPool, graph: Uuid, title: &str) -> Uuid {
+        let new = NewItem {
+            title: title.into(),
+            description: String::new(),
+            parent_id: None,
+            after: None,
+        };
+        crate::create_item(db, DEV, graph, &new).await.unwrap().id
+    }
+
+    async fn link(db: &PgPool, item: Uuid, session: Uuid) -> Uuid {
+        let new = NewLink {
+            kind: LinkKind::Session,
+            target: session.to_string(),
+            role: Role::Related,
+        };
+        crate::add_link(db, DEV, item, &new).await.unwrap().id
+    }
+
+    async fn spent(db: &PgPool, session: Uuid, dollars: f64, whole: bool) {
+        sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), $3)")
+            .bind(session)
+            .bind(dollars)
+            .bind(whole)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn an_item_costs_what_its_sessions_ever_linked_spent(db: PgPool) {
+        let graph = crate::create_graph(&db, "dev", "costs").await.unwrap().id;
+        let [handed_back, shared, other, unread, open] = [
+            item(&db, graph, "a").await,
+            item(&db, graph, "b").await,
+            item(&db, graph, "c").await,
+            item(&db, graph, "d").await,
+            item(&db, graph, "e").await,
+        ];
+        // A session that handed its item back, and the one that finished it with a sub-session.
+        let first = sloppod_db::test_util::session(&db, "dev").await;
+        let second = sloppod_db::test_util::session(&db, "dev").await;
+        let sub = sloppod_db::test_util::session(&db, "dev").await;
+        sqlx::query("update sessions set parent_id = $2 where id = $1")
+            .bind(sub)
+            .bind(second)
+            .execute(&db)
+            .await
+            .unwrap();
+        let unlinked = link(&db, handed_back, first).await;
+        crate::remove_link(&db, DEV, unlinked).await.unwrap();
+        link(&db, handed_back, second).await;
+        spent(&db, first, 2.0, true).await;
+        spent(&db, second, 3.0, true).await;
+        spent(&db, sub, 1.0, true).await;
+        // A session linked to two items counts half towards each.
+        let both = sloppod_db::test_util::session(&db, "dev").await;
+        link(&db, shared, both).await;
+        link(&db, other, both).await;
+        spent(&db, both, 8.0, true).await;
+        // One whose spend the store didn't have all of.
+        let partly = sloppod_db::test_util::session(&db, "dev").await;
+        link(&db, unread, partly).await;
+        spent(&db, partly, 5.0, false).await;
+        let working = sloppod_db::test_util::session(&db, "dev").await;
+        link(&db, open, working).await;
+        spent(&db, working, 5.0, true).await;
+        sqlx::query("update work_items set state = 'done' where id = any($1)")
+            .bind(vec![handed_back, shared, other, unread])
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let costs = load(&db, graph).await.unwrap();
+        assert_eq!(costs.actual(handed_back), Some(6.0));
+        assert_eq!(costs.actual(shared), Some(4.0));
+        assert_eq!(costs.actual(other), Some(4.0));
+        assert_eq!(costs.actual(unread), None);
+        // Not done yet.
+        assert_eq!(costs.actual(open), None);
+        assert_eq!(costs.costed(), 3);
+    }
+
+    fn ids(n: usize) -> Vec<Uuid> {
+        (0..n).map(|_| Uuid::now_v7()).collect()
+    }
+
+    #[test]
+    fn too_few_costed_items_estimate_nothing() {
+        let items = ids(10);
+        let actual = items[..9].iter().map(|id| (*id, 4.0)).collect();
+        let costs = Costs::new(items.iter().map(|id| (*id, None)), actual);
+        assert!(!costs.enough());
+        assert_eq!(costs.estimate(items[9]), None);
+        assert_eq!(costs.spread(), None);
+    }
+
+    #[test]
+    fn an_estimate_goes_by_the_nearest_ancestor_with_enough_costed_items() {
+        // A top item with a part that has two costed parts of its own, and three more costed parts besides; and ten
+        // items elsewhere that cost much more.
+        let [top, part, item] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+        let close = ids(2);
+        let further = ids(3);
+        let elsewhere = ids(10);
+        let mut items = vec![(top, None), (part, Some(top)), (item, Some(part))];
+        items.extend(close.iter().map(|id| (*id, Some(part))));
+        items.extend(further.iter().map(|id| (*id, Some(top))));
+        items.extend(elsewhere.iter().map(|id| (*id, None)));
+        let mut actual: HashMap<Uuid, f64> = HashMap::new();
+        actual.extend(close.iter().map(|id| (*id, 1.0)));
+        actual.extend(further.iter().zip([2.0, 3.0, 10.0]).map(|(id, c)| (*id, c)));
+        actual.extend(elsewhere.iter().map(|id| (*id, 50.0)));
+        let costs = Costs::new(items, actual);
+
+        // Two under its parent aren't enough; the five under the top item are: 1, 1, 2, 3, 10.
+        let estimate = costs.estimate(item).unwrap();
+        assert_eq!(estimate.ancestor, Some(top));
+        assert_eq!(estimate.neighbours, 5);
+        assert_eq!(estimate.usd, 2.0);
+        assert_eq!(estimate.mean_usd, 17.0 / 5.0);
+
+        // A top-level item has no ancestor: the whole graph's median.
+        let alone = costs.estimate(elsewhere[0]).unwrap();
+        assert_eq!(
+            (alone.ancestor, alone.neighbours, alone.usd),
+            (None, 14, 50.0)
+        );
+    }
+
+    #[test]
+    fn the_spread_holds_half_the_items_around_their_estimates() {
+        let items = ids(11);
+        let actual = items
+            .iter()
+            .zip([1.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 8.0, 8.0, 16.0])
+            .map(|(id, c)| (*id, c))
+            .collect();
+        let costs = Costs::new(items.iter().map(|id| (*id, None)), actual);
+        // Each is estimated at 4 from the others; the factors are 4, 2, 2, 1 ×5, 2, 2, 4.
+        assert_eq!(costs.spread(), Some(2.0));
+        assert_eq!(costs.estimate(items[0]).unwrap().usd, 4.0);
+    }
+}

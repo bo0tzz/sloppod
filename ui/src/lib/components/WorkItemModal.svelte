@@ -2,10 +2,10 @@
   import { Alert, Badge, Button, Checkbox, Field, IconButton, Input, ModalBody, Select, Text, Textarea } from '@immich/ui';
   import { mdiArrowDown, mdiArrowUp, mdiCalendarClock, mdiClose, mdiFileTreeOutline, mdiPencilOutline, mdiPlayCircleOutline, mdiPlus } from '@mdi/js';
   import { untrack } from 'svelte';
-  import { api, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
+  import { api, type WorkCosts, type WorkEvent, type WorkItem, type WorkLink, type WorkLinkKind, type WorkState } from '#lib/api.ts';
   import { clockTime } from '#lib/format.ts';
   import { boardHref } from '#lib/repos.ts';
-  import { ancestors, delayLabel, describeEvent, itemRepositories, linkHref, linkKinds, linkLabel, settled, siblings, stateColor } from '#lib/work.ts';
+  import { ancestors, costSentence, delayLabel, describeEvent, itemRepositories, linkHref, linkKinds, linkLabel, settled, siblings, stateColor } from '#lib/work.ts';
   import AimedRunOffer from './AimedRunOffer.svelte';
   import Dialog from './Dialog.svelte';
   import Markdown from './Markdown.svelte';
@@ -17,10 +17,19 @@
   let {
     itemId,
     items,
+    costs = null,
     onChanged,
     onOpen,
     onClose,
-  }: { itemId: string; items: WorkItem[]; onChanged: () => Promise<void>; onOpen: (id: string) => void; onClose: () => void } = $props();
+  }: {
+    itemId: string;
+    items: WorkItem[];
+    /** What the graph's items cost and are likely to cost (ADR 37). */
+    costs?: WorkCosts | null;
+    onChanged: () => Promise<void>;
+    onOpen: (id: string) => void;
+    onClose: () => void;
+  } = $props();
 
   const item = $derived(items.find((i) => i.id === itemId));
   const byId = $derived(new Map(items.map((i) => [i.id, i])));
@@ -263,6 +272,16 @@
             </Text>
             <Text size="small" class="whitespace-pre-wrap">{wrap.note}</Text>
           </section>
+        {/if}
+
+        {#if costs?.available}
+          {@const cost = costs.items[item.id]}
+          {@const said = cost ? costSentence(cost, costs, items) : null}
+          {#if said}
+            <Text size="small" data-testid="work-item-cost">{said}.</Text>
+          {:else if !costs.enough && (item.state === 'open' || item.state === 'active')}
+            <Text size="small" color="muted" data-testid="work-item-cost">No estimate yet.</Text>
+          {/if}
         {/if}
 
         {#if repos.length > 0}

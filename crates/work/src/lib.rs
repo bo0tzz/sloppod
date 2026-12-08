@@ -3,6 +3,7 @@
 //! the rules to every change, under a lock on the graph so changes to one graph happen one at a time.
 
 pub mod agent;
+pub mod costs;
 pub mod rules;
 mod text;
 

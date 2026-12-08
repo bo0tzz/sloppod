@@ -17,7 +17,7 @@ import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -3666,6 +3666,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/autopilot-past' && req.method === 'POST') {
       // A run that has stopped, with what it started and kept (#137): see `autopilotPast`.
       return json(res, 200, autopilotPast(await readBody(req)));
+    }
+    if (url.pathname === '/_mock/costs' && req.method === 'POST') {
+      // What a graph's items cost, as the runtime reads them: { graph, ...WorkCosts }.
+      const { graph, ...costs } = await readBody(req);
+      return json(res, 200, setCosts(graph, costs));
     }
     if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
       groomersDone();

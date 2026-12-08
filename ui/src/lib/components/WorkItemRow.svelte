@@ -1,14 +1,14 @@
 <script lang="ts">
   import { Badge, Icon, IconButton } from '@immich/ui';
   import { mdiChevronDown, mdiChevronRight, mdiPlayCircleOutline, mdiPlus } from '@mdi/js';
-  import type { WorkItem } from '#lib/api.ts';
+  import type { WorkCosts, WorkItem } from '#lib/api.ts';
   import { absoluteTime, clockTime } from '#lib/format.ts';
-  import { ancestors, linkHref, linkLabel, linkShort, progress, settled, stateColor, waitingOn } from '#lib/work.ts';
+  import { ancestors, costSentence, costShort, linkHref, linkLabel, linkShort, progress, settled, stateColor, waitingOn } from '#lib/work.ts';
 
   /**
    * One item in a list, on a line: its state, its title (which opens it), what it's part of when it's listed out of its
    * tree (`path`), how far along its parts are, what it links to and waits on, whether it may run unattended or was
-   * wrapped up, and while it's open, a way to start a session for it. In the ready list (`ready`), an item not marked to
+   * wrapped up, what it cost or is likely to cost (`costs`, ADR 37), and while it's open, a way to start a session for it. In the ready list (`ready`), an item not marked to
    * run unattended is one to look at first. In the tree, an item with parts folds them away (`onToggle`) and takes a
    * new one (`onAddPart`).
    */
@@ -20,6 +20,7 @@
     path = false,
     parts = 0,
     collapsed = false,
+    costs = null,
     onToggle,
     onAddPart,
     onOpen,
@@ -31,6 +32,7 @@
     path?: boolean;
     parts?: number;
     collapsed?: boolean;
+    costs?: WorkCosts | null;
     onToggle?: (item: WorkItem) => void;
     onAddPart?: (item: WorkItem) => void;
     onOpen: (item: WorkItem) => void;
@@ -41,6 +43,8 @@
   );
   const above = $derived(path ? ancestors(item, items) : []);
   const done = $derived(parts > 0 ? progress(item, items) : null);
+  const cost = $derived(costs?.items[item.id]);
+  const costText = $derived(cost && costs ? costShort(cost, costs) : null);
   const dots: Record<WorkItem['state'], string> = {
     open: 'border-2 border-current text-primary/60',
     active: 'bg-primary',
@@ -105,6 +109,9 @@
       {#if item.wrapped_up.branch}
         <span class="text-muted max-w-full truncate text-xs">on <code>{item.wrapped_up.branch}</code></span>
       {/if}
+    {/if}
+    {#if costText && cost && costs}
+      <span class="text-muted shrink-0 text-xs tabular-nums" title={costSentence(cost, costs, items)} data-testid="work-cost">{costText}</span>
     {/if}
     {#if waiting.length > 0}
       <span class="text-muted max-w-full truncate text-xs" title="Blocked by {waiting.join(', ')}" data-testid="blocked-by">

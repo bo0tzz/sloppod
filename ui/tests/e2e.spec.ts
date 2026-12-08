@@ -8010,6 +8010,60 @@ test('a wrapped-up item shows where its work is, until a session takes it up aga
   await expect(page.getByTestId('work-tree').locator('[data-testid="work-item"][data-title="Half done"]').getByTestId('work-wrapped-up')).toHaveCount(0);
 });
 
+test('a work graph shows what its items cost and are likely to cost, once it has enough to go by', async ({ page }) => {
+  const name = await workGraph(page, ['Next up', 'Finished']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const items = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items as { id: string; title: string }[];
+  const id = (title: string) => items.find((i) => i.title === title)!.id;
+  await page.request.post(`/api/v1/work/items/${id('Finished')}/state`, { data: { state: 'done' } });
+
+  // Too few costed items: no estimates, and the graph says so.
+  await page.request.post('/_mock/costs', { data: { graph, costed: 3 } });
+  await page.reload();
+  await expect(page.getByTestId('work-no-estimates')).toContainText('3 of the 10');
+  await expect(page.getByTestId('work-cost')).toHaveCount(0);
+  let detail = await openWorkItem(page, 'Next up');
+  await expect(detail.getByTestId('work-item-cost')).toHaveText('No estimate yet.');
+  await page.keyboard.press('Escape');
+
+  // Enough, in dollars while the account's window isn't fitted.
+  const estimate = { usd: 4.8, low: 3.3, high: 7, mean_usd: 6, ancestor: null, neighbours: 12, model: false };
+  await page.request.post('/_mock/costs', {
+    data: {
+      graph,
+      costed: 12,
+      enough: true,
+      spread: 1.46,
+      items: {
+        [id('Next up')]: { actual: null, estimate, started: null },
+        [id('Finished')]: { actual: 6.2, estimate: null, started: 4.1 },
+      },
+    },
+  });
+  await page.reload();
+  await expect(page.getByTestId('work-no-estimates')).toHaveCount(0);
+  await expect(workItemIn(page, 'work-ready', 'Next up').getByTestId('work-cost')).toHaveText('≈ $4.80');
+  detail = await openWorkItem(page, 'Next up');
+  await expect(detail.getByTestId('work-item-cost')).toHaveText("≈ $4.80 ($3.30–$7.00), from all 12 costed items; no model's estimate yet.");
+  await page.keyboard.press('Escape');
+
+  // As a share of the window, once a dollar's share is known; a done item shows its cost and what it was estimated at.
+  await page.request.post('/_mock/costs', {
+    data: {
+      graph,
+      costed: 12,
+      enough: true,
+      window_per_dollar: 0.01,
+      items: { [id('Finished')]: { actual: 6.2, estimate: null, started: 4.1 } },
+    },
+  });
+  await page.reload();
+  await page.getByLabel('Show done and dropped items').check();
+  await expect(page.getByTestId('work-tree').locator('[data-testid="work-item"][data-title="Finished"]').getByTestId('work-cost')).toHaveText('6.2%');
+  detail = await openWorkItem(page, 'Finished');
+  await expect(detail.getByTestId('work-item-cost')).toHaveText('Cost 6.2% of a window; estimated at ≈ 4.1% when its work started.');
+});
+
 test('a run stopped to wrap up starts nothing more and ends 20 minutes on', async ({ page }) => {
   const name = await workGraph(page, ['Overnight']);
   const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;

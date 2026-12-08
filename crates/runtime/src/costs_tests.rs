@@ -1,0 +1,225 @@
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::*;
+use crate::autopilot::pace::tests::{at, query_api, series};
+use crate::work::rules::{LinkKind, Role};
+use crate::work::{Actor, NewItem, NewLink};
+
+const DEV: Actor = Actor {
+    user: "dev",
+    session: None,
+};
+
+async fn item(db: &PgPool, graph: Uuid, title: &str) -> Uuid {
+    let new = NewItem {
+        title: title.into(),
+        description: String::new(),
+        parent_id: None,
+        after: None,
+    };
+    crate::work::create_item(db, DEV, graph, &new)
+        .await
+        .unwrap()
+        .id
+}
+
+/// A session linked to `item` that started at `started` and went quiet at `quiet` (minutes, as [`at`] has them).
+async fn linked_session(db: &PgPool, item: Uuid, started: i64, quiet: i64) -> Uuid {
+    let session = sloppod_db::test_util::session(db, "dev").await;
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Related,
+    };
+    crate::work::add_link(db, DEV, item, &new).await.unwrap();
+    sqlx::query(
+        "update sessions set phase = 'parked', created_at = $2, active_at = $3 where id = $1",
+    )
+    .bind(session)
+    .bind(at(started))
+    .bind(at(quiet))
+    .execute(db)
+    .await
+    .unwrap();
+    session
+}
+
+async fn done(db: &PgPool, items: &[Uuid]) {
+    sqlx::query("update work_items set state = 'done' where id = any($1)")
+        .bind(items)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// What a session spent, as Claude Code exports it: a delta series of its cost counter.
+fn cost(session: Uuid, readings: &[(i64, f64)]) -> serde_json::Value {
+    series(
+        json!({"__name__": "claude_code.cost.usage", "sloppod.temporality": "delta", "sloppod.session.id": session.to_string()}),
+        readings,
+    )
+}
+
+async fn spend(db: &PgPool, session: Uuid) -> Option<(f64, bool)> {
+    sqlx::query_as("select dollars, whole from session_spend where session_id = $1")
+        .bind(session)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+}
+
+/// Passes until every quiet session is read, at `now`.
+async fn read_all(db: &PgPool, base: &str, now: i64) {
+    let http = reqwest::Client::new();
+    let query = Query { http: &http, base };
+    let mut since = Since::default();
+    for _ in 0..5 {
+        pass(db, &query, at(now), &mut since).await.unwrap();
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_quiet_sessions_spend_is_read_and_read_again_once_it_has_been_woken(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let first = item(&db, graph, "first").await;
+    let session = linked_session(&db, first, 60, 120).await;
+    // One that started before the store's data did.
+    let older = linked_session(&db, item(&db, graph, "older").await, -10, 30).await;
+    let other = Uuid::now_v7();
+    let base = query_api(vec![
+        cost(older, &[(0, 1.0), (30, 1.0)]),
+        cost(session, &[(70, 2.0), (110, 1.5), (300, 4.0)]),
+        cost(other, &[(80, 9.0)]),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = Query {
+        http: &http,
+        base: &base,
+    };
+    let mut since = Since::default();
+
+    // Not quiet for long enough yet.
+    pass(&db, &query, at(125), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, None);
+    pass(&db, &query, at(200), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.5, true)));
+    assert_eq!(spend(&db, older).await, Some((2.0, false)));
+
+    // Read again only once it has been woken and gone quiet again, from where the last read stopped.
+    pass(&db, &query, at(250), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.5, true)));
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(session)
+        .bind(at(310))
+        .execute(&db)
+        .await
+        .unwrap();
+    pass(&db, &query, at(330), &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((7.5, true)));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn items_are_estimated_from_the_costs_of_finished_ones_once_there_are_enough(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let mut finished = Vec::new();
+    // The store's data starts well before the sessions.
+    let mut series = vec![cost(Uuid::now_v7(), &[(0, 0.5)])];
+    for (i, dollars) in [1.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 8.0, 8.0, 16.0]
+        .into_iter()
+        .enumerate()
+    {
+        let id = item(&db, graph, &format!("finished {i}")).await;
+        let start = 60 + 10 * i as i64;
+        let session = linked_session(&db, id, start, start + 5).await;
+        series.push(cost(session, &[(start + 1, dollars)]));
+        finished.push(id);
+    }
+    // The first two held back: with nine costed items the graph has too few to estimate anything.
+    let base = query_api(series).await;
+    let next = item(&db, graph, "next").await;
+    done(&db, &finished[2..]).await;
+    read_all(&db, &base, 400).await;
+    let items = crate::work::graph_items(&db, "dev", graph)
+        .await
+        .unwrap()
+        .unwrap();
+    let costs = graph_costs(&db, graph, &items, true, at(400))
+        .await
+        .unwrap();
+    assert_eq!((costs.costed, costs.enough, costs.least), (9, false, 10));
+    assert!(costs.items.get(&next).is_none());
+    assert_eq!(costs.items[&finished[10]].actual, Some(16.0));
+
+    // With eleven, the next item is estimated at their median, within the factor that held half of them.
+    done(&db, &finished[..2]).await;
+    let items = crate::work::graph_items(&db, "dev", graph)
+        .await
+        .unwrap()
+        .unwrap();
+    let costs = graph_costs(&db, graph, &items, true, at(400))
+        .await
+        .unwrap();
+    assert!(costs.enough);
+    assert_eq!(costs.spread, Some(2.0));
+    let estimate = costs.items[&next].estimate.as_ref().unwrap();
+    assert_eq!((estimate.usd, estimate.low, estimate.high), (4.0, 2.0, 8.0));
+    assert_eq!((estimate.ancestor, estimate.neighbours), (None, 11));
+    assert_eq!(costs.items[&finished[0]].actual, Some(1.0));
+    // Done items show their cost, not an estimate.
+    assert!(costs.items[&finished[0]].estimate.is_none());
+
+    // Without a query API, there are none.
+    let costs = graph_costs(&db, graph, &items, false, at(400))
+        .await
+        .unwrap();
+    assert!(!costs.available && costs.items.is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_items_estimate_is_kept_when_its_work_starts(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    // The store's data starts well before the sessions.
+    let mut series = vec![cost(Uuid::now_v7(), &[(0, 0.5)])];
+    let mut finished = Vec::new();
+    for i in 0..10 {
+        let id = item(&db, graph, &format!("finished {i}")).await;
+        let session = linked_session(&db, id, 60, 70).await;
+        series.push(cost(session, &[(61, 3.0)]));
+        finished.push(id);
+    }
+    done(&db, &finished).await;
+    let base = query_api(series).await;
+    read_all(&db, &base, 400).await;
+    // Its work starts now: the estimate it had is kept, and stays once it's done.
+    let next = item(&db, graph, "next").await;
+    let working = sloppod_db::test_util::session(&db, "dev").await;
+    let link = NewLink {
+        kind: LinkKind::Session,
+        target: working.to_string(),
+        role: Role::Related,
+    };
+    crate::work::add_link(&db, DEV, next, &link).await.unwrap();
+    crate::work::costs::note_started(&db, Utc::now() - STARTED_WITHIN)
+        .await
+        .unwrap();
+    let items = crate::work::graph_items(&db, "dev", graph)
+        .await
+        .unwrap()
+        .unwrap();
+    let costs = graph_costs(&db, graph, &items, true, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(costs.items[&next].started, Some(3.0));
+}

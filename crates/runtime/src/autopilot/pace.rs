@@ -836,7 +836,7 @@ const MOST_READINGS: i64 = 1000;
 
 /// How far apart a range query from `start` to `end` asks for readings, in seconds: further apart over a long span, so
 /// it stays within what a store answers for one series.
-pub(super) fn step(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
+pub(crate) fn step(start: DateTime<Utc>, end: DateTime<Utc>) -> i64 {
     ((end - start).num_seconds() / MOST_READINGS).max(60)
 }
 
@@ -846,7 +846,7 @@ pub struct Query<'a> {
     pub base: &'a str,
 }
 
-pub(super) static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub(crate) static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         // Under a store's own idle timeout (VictoriaMetrics' is a minute), so a pass doesn't reuse a connection the
@@ -877,7 +877,7 @@ pub struct Spent {
 }
 
 impl Spent {
-    pub(super) fn total(&self) -> f64 {
+    pub(crate) fn total(&self) -> f64 {
         self.steps.iter().map(|(_, dollars)| dollars).sum()
     }
 }
@@ -997,7 +997,9 @@ impl Query<'_> {
                 // The first reading sums what came before `start`.
                 steps: readings
                     .into_iter()
-                    .filter(|(at, _)| *at > start.timestamp() as f64)
+                    .filter(|(at, _)| {
+                        *at > start.timestamp() as f64 && *at <= end.timestamp() as f64
+                    })
                     .collect(),
             });
         let cumulative = self
@@ -1207,7 +1209,21 @@ type FittedAt = (DateTime<Utc>, Fitted);
 /// every [`FIT_KEPT`] rather than every pass.
 static FITTED: LazyLock<Mutex<HashMap<Uuid, FittedAt>>> = LazyLock::new(Default::default);
 
-async fn fitted(query: &Query<'_>, account: Uuid, now: DateTime<Utc>) -> anyhow::Result<FittedAt> {
+/// An account's [`Fit`] as last read, if it was read since `since`, with no query.
+pub(crate) fn fit_read_since(account: Uuid, since: DateTime<Utc>) -> Option<Fit> {
+    FITTED
+        .lock()
+        .unwrap()
+        .get(&account)
+        .filter(|(at, _)| *at >= since)
+        .and_then(|(_, fitted)| fitted.fit)
+}
+
+pub(crate) async fn fitted(
+    query: &Query<'_>,
+    account: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<FittedAt> {
     if let Some((at, fitted)) = FITTED.lock().unwrap().get(&account)
         && now < *at + FIT_KEPT
     {
