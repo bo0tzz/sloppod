@@ -1166,6 +1166,21 @@ pub async fn abandon(state: &AppState, session: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Withdraws the proposals sent back to sessions that were archived since, which would otherwise wait on them for good.
+pub async fn withdraw_archived(state: &AppState) {
+    match db::withdraw_sent_back_of_archived(&state.db).await {
+        Ok(rows) => {
+            for row in rows {
+                tracing::info!(proposal = %row.id, session = %row.session_id, "withdrew a proposal sent back to an archived session");
+                crate::proposals::withdrawn(state, &row).await;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "withdrawing proposals sent back to archived sessions")
+        }
+    }
+}
+
 /// Parks a review session whose proposal's review may carry over to a later one (#247), after its current turn ends.
 /// It's deleted by [`sweep_kept_reviewers`] once no proposal has used it for a while; a proposal that carries its review
 /// over keeps it again when it ends ([`finish`]).
