@@ -584,3 +584,95 @@ impl Credentials {
         self.vault.decrypt_string(sealed)
     }
 }
+/// A resource's URL in the form RFC 9728 §3.3 compares: scheme and host lowercased, a default port and a fragment
+/// dropped, the path kept as it is, a trailing slash included. `None` for one that isn't an http(s) URL.
+pub fn canonical(url: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+/// Whether a token issued for `resource` may go to a server at `url`.
+pub fn same_resource(resource: &str, url: &str) -> bool {
+    canonical(resource).is_some_and(|r| Some(r) == canonical(url))
+}
+
+/// The parameters of a `WWW-Authenticate` header's challenges (RFC 9110 §11.6.1), lowercased names, as far as the
+/// sign-in needs them: `resource_metadata`, `scope` and `error`. Quoted values are unescaped.
+pub fn challenge_params(header: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let mut rest = header;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        let Some(eq) = rest.find('=') else { break };
+        let name_part = &rest[..eq];
+        // A scheme comes before the first parameter of its challenge: `Bearer realm="x"`.
+        let name = name_part
+            .rsplit(|c: char| c.is_whitespace() || c == ',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        rest = rest[eq + 1..].trim_start();
+        let value;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = quoted.char_indices();
+            let mut end = quoted.len();
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some((_, escaped)) = chars.next() {
+                            out.push(escaped);
+                        }
+                    }
+                    '"' => {
+                        end = i + 1;
+                        break;
+                    }
+                    c => out.push(c),
+                }
+            }
+            value = out;
+            rest = &quoted[end.min(quoted.len())..];
+        } else {
+            let end = rest
+                .find(|c: char| c == ',' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            value = rest[..end].to_owned();
+            rest = &rest[end..];
+        }
+        if !name.is_empty() {
+            params.push((name, value));
+        }
+    }
+    params
+}
+
+pub fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+pub fn split_scopes(scope: &str) -> Vec<String> {
+    scope.split_whitespace().map(str::to_owned).collect()
+}
+
+/// The `scope` a `403`'s `insufficient_scope` challenge asks for, if that's what it is.
+pub fn insufficient_scope(headers: &reqwest::header::HeaderMap) -> Option<Vec<String>> {
+    let header = headers
+        .get(reqwest::header::WWW_AUTHENTICATE)?
+        .to_str()
+        .ok()?;
+    let params = challenge_params(header);
+    (param(&params, "error") == Some("insufficient_scope")).then(|| {
+        param(&params, "scope")
+            .map(split_scopes)
+            .unwrap_or_default()
+    })
+}

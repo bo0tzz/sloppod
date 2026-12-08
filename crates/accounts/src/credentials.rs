@@ -23,7 +23,9 @@ mod oauth;
 
 pub use oauth::{
     Access, Flow, Issued, MAX_ANSWER as OAUTH_MAX_ANSWER, Registration, TokenAuth, TokenError,
-    challenged, flow as oauth_flow, signed_out, token_request,
+    canonical as canonical_resource, challenge_params, challenged, flow as oauth_flow,
+    insufficient_scope, param as challenge_param, same_resource, signed_out, split_scopes,
+    token_request,
 };
 
 const KINDS: &[&str] = &[

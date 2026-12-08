@@ -628,7 +628,7 @@ pub(crate) async fn signed_in(
     use crate::credentials::Access;
     let resource = credential.config("resource").unwrap_or_default();
     // A token goes only to the server it was issued for: a moved URL is another server.
-    if !crate::oauth::same_resource(resource, server_url) {
+    if !crate::credentials::same_resource(resource, server_url) {
         return lapsed(
             name,
             &format!("it was signed in to at {resource}, and the server is at {server_url} now"),
@@ -662,7 +662,7 @@ pub(crate) async fn signed_in(
                 return lapsed(name, why);
             }
             StatusCode::FORBIDDEN => {
-                if let Some(scopes) = crate::oauth::insufficient_scope(response.headers()) {
+                if let Some(scopes) = crate::credentials::insufficient_scope(response.headers()) {
                     credentials.challenge(credential.id, &scopes).await?;
                     let scopes = if scopes.is_empty() {
                         "it didn't say which".to_owned()
