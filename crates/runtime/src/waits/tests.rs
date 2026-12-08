@@ -1,0 +1,435 @@
+use chrono::{Duration as Span, TimeZone};
+use sloppod_contracts::Grant;
+use sloppod_protocol::api::Phase;
+
+use super::*;
+
+fn at(rfc3339: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+#[test]
+fn reads_until_as_a_time_or_a_duration() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+    assert_eq!(parse_until("30m", now).unwrap(), now + Span::minutes(30));
+    assert_eq!(parse_until("2h", now).unwrap(), now + Span::hours(2));
+    assert_eq!(parse_until("3d", now).unwrap(), now + Span::days(3));
+    assert_eq!(parse_until("1w", now).unwrap(), now + Span::weeks(1));
+    assert_eq!(parse_until("4 hours", now).unwrap(), now + Span::hours(4));
+    assert_eq!(
+        parse_until("2026-12-09T09:00:00+01:00", now).unwrap(),
+        at("2026-12-09T08:00:00Z")
+    );
+    for wrong in ["soon", "2", "h", "2y", "-2h", "99999999999999d"] {
+        assert!(parse_until(wrong, now).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn a_timer_is_between_the_deployments_limits() {
+    let limits = Limits {
+        min: Span::minutes(10),
+        default: Span::days(7),
+        max: Span::days(30),
+    };
+    let now = Utc::now();
+    assert!(limits.check(now + Span::minutes(9), now).is_err());
+    assert!(limits.check(now + Span::minutes(10), now).is_ok());
+    assert!(limits.check(now + Span::days(30), now).is_ok());
+    let far = limits.check(now + Span::days(31), now).unwrap_err();
+    assert!(far.contains("30 days"), "{far}");
+    assert_eq!(period(Span::minutes(10)), "10 minutes");
+    assert_eq!(period(Span::hours(1)), "1 hour");
+}
+
+#[test]
+fn events_need_a_filter_that_compiles() {
+    let events = parse_events(&json!([
+        {"event": "pull_request", "repo": " o/r ", "filter": " payload.action == 'closed' "},
+        {"event": "release", "repo": "o/lib", "filter": ""},
+    ]))
+    .unwrap();
+    assert_eq!(events[0].repo, "o/r");
+    assert_eq!(
+        events[0].filter.as_deref(),
+        Some("payload.action == 'closed'")
+    );
+    assert_eq!(events[1].filter, None);
+    let wrong = parse_events(
+        &json!([{"event": "pull_request", "repo": "o/r", "filter": "payload.action =="}]),
+    )
+    .unwrap_err();
+    assert!(wrong.contains("isn't CEL that compiles"), "{wrong}");
+    assert!(parse_events(&json!([{"event": "pull_request"}])).is_err());
+    assert!(parse_events(&json!("pull_request")).is_err());
+    assert!(parse_events(&Value::Null).unwrap().is_empty());
+    let many: Vec<Value> = (0..=EVENTS_LIMIT)
+        .map(|_| json!({"event": "push", "repo": "o/r"}))
+        .collect();
+    assert!(parse_events(&Value::Array(many)).is_err());
+}
+
+#[test]
+fn filters_read_the_payload() {
+    let payload = cel::to_value(json!({
+        "action": "closed",
+        "pull_request": {"number": 42, "merged": true, "labels": [{"name": "deps"}]},
+        "sender": {"login": "renovate[bot]"},
+    }))
+    .unwrap();
+    let holds = |filter: &str| holds(filter, "pull_request", &payload);
+    assert!(holds(
+        "payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged"
+    ));
+    assert!(holds("payload.sender.login == 'renovate[bot]'"));
+    assert!(holds(
+        "payload.pull_request.labels.exists(l, l.name == 'deps')"
+    ));
+    assert!(holds("event == 'pull_request'"));
+    assert!(!holds("payload.action == 'opened'"));
+    assert!(
+        !holds("payload.workflow_run.name == 'deploy'"),
+        "a field it lacks"
+    );
+    assert!(holds("!has(payload.workflow_run)"));
+    assert!(!holds("payload.action"), "not a boolean");
+    assert!(!holds("payload.action =="), "doesn't compile");
+}
+
+#[test]
+fn a_payload_is_trimmed_to_what_says_something() {
+    let payload = json!({
+        "action": "published",
+        "release": {
+            "tag_name": "v1.2.0",
+            "html_url": "https://github.com/o/lib/releases/tag/v1.2.0",
+            "assets_url": "https://api.github.com/repos/o/lib/releases/1/assets",
+            "node_id": "RE_1",
+            "author": {"login": "ada", "id": 7, "node_id": "U_1", "avatar_url": "https://avatars"},
+            "body": "x".repeat(10_000),
+        },
+        "repository": {"full_name": "o/lib", "html_url": "https://github.com/o/lib", "private": false},
+        "sender": {"login": "ada", "id": 7, "node_id": "U_1"},
+        "installation": {"id": 1},
+    });
+    let text = trimmed(&payload);
+    assert!(text.contains("\"tag_name\": \"v1.2.0\""), "{text}");
+    assert!(text.contains("\"author\": \"ada\""), "{text}");
+    assert!(text.contains("\"repository\": \"o/lib\""), "{text}");
+    assert!(
+        !text.contains("assets_url") && !text.contains("node_id") && !text.contains("installation")
+    );
+    assert!(
+        text.contains(&format!("\"{}…\"", "x".repeat(TEXT_LIMIT))),
+        "a long text is cut"
+    );
+    assert!(!text.ends_with("… (trimmed)"));
+    let many: Vec<Value> = (0..300)
+        .map(|n| json!({"name": format!("label {n}")}))
+        .collect();
+    let long = trimmed(&json!({"labels": many}));
+    assert!(long.ends_with("… (trimmed)"));
+    assert!(long.chars().count() < PAYLOAD_LIMIT + 20);
+    assert_eq!(
+        object_url("release", &payload),
+        Some("https://github.com/o/lib/releases/tag/v1.2.0")
+    );
+    let comment = json!({
+        "issue": {"html_url": "https://github.com/o/r/issues/7"},
+        "comment": {"html_url": "https://github.com/o/r/issues/7#issuecomment-1"},
+    });
+    assert_eq!(
+        object_url("issue_comment", &comment),
+        Some("https://github.com/o/r/issues/7#issuecomment-1")
+    );
+}
+
+async fn session_on(db: &PgPool, owner: &str, repo: &str) -> Uuid {
+    let id = sloppod_db::test_util::session(db, owner).await;
+    db::add_grant(
+        db,
+        id,
+        &Grant::new("repo", json!({"repo": repo, "access": "ro"})),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+fn event(event: &str, repo: &str, filter: Option<&str>) -> WaitEvent {
+    WaitEvent {
+        event: event.into(),
+        repo: repo.into(),
+        filter: filter.map(str::to_owned),
+    }
+}
+
+fn delivery(owners: &[&str], kind: &str, payload: Value) -> Delivery {
+    Delivery {
+        owners: owners.iter().map(|o| (*o).to_owned()).collect(),
+        kind: kind.into(),
+        payload,
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_delivery_ends_the_waits_it_matches(db: PgPool) {
+    let s = session_on(&db, "dev", "o/r").await;
+    let week = Utc::now() + Span::days(7);
+    let merged = waits::insert(
+        &db,
+        s,
+        "PR 42 to merge",
+        week,
+        &[event(
+            "pull_request",
+            "o/r",
+            Some("payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged"),
+        )],
+    )
+    .await
+    .unwrap();
+    let other = waits::insert(
+        &db,
+        s,
+        "PR 43 to merge",
+        week,
+        &[event(
+            "pull_request",
+            "o/r",
+            Some("payload.pull_request.number == 43"),
+        )],
+    )
+    .await
+    .unwrap();
+    let elsewhere = session_on(&db, "someone-else", "o/r").await;
+    let theirs = waits::insert(
+        &db,
+        elsewhere,
+        "theirs",
+        week,
+        &[event("pull_request", "o/r", None)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::get_session(&db, s)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_api()
+            .waits,
+        2
+    );
+
+    let payload = json!({
+        "action": "closed",
+        "repository": {"full_name": "O/R"},
+        "pull_request": {"number": 42, "merged": true, "html_url": "https://github.com/o/r/pull/42"},
+    });
+    // Another event, another repository, or a filter that doesn't hold end nothing.
+    assert!(
+        end_delivered(&db, &delivery(&["dev"], "issues", payload.clone()))
+            .await
+            .is_empty()
+    );
+    let mut on_other = payload.clone();
+    on_other["repository"]["full_name"] = json!("o/other");
+    assert!(
+        end_delivered(&db, &delivery(&["dev"], "pull_request", on_other))
+            .await
+            .is_empty()
+    );
+    let mut opened = payload.clone();
+    opened["action"] = json!("opened");
+    assert!(
+        end_delivered(&db, &delivery(&["dev"], "pull_request", opened))
+            .await
+            .is_empty()
+    );
+
+    let ended = end_delivered(&db, &delivery(&["dev"], "pull_request", payload.clone())).await;
+    assert_eq!(
+        ended.len(),
+        1,
+        "only the owner's App's delivery, and only the wait it matches"
+    );
+    let (wait, notice) = &ended[0];
+    assert_eq!(wait.id, merged.id);
+    assert_eq!(wait.ended_how.as_deref(), Some("event"));
+    assert_eq!(wait.fired.as_ref().unwrap()["action"], "closed");
+    assert!(
+        notice.contains(&merged.id.to_string()) && notice.contains("PR 42 to merge"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains("https://github.com/o/r/pull/42"),
+        "{notice}"
+    );
+    assert!(notice.contains("action `closed`"), "{notice}");
+    // Once only.
+    assert!(
+        end_delivered(&db, &delivery(&["dev"], "pull_request", payload.clone()))
+            .await
+            .is_empty()
+    );
+    let open: Vec<Uuid> = waits::open(&db, s)
+        .await
+        .unwrap()
+        .iter()
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(open, [other.id]);
+
+    // The other owner's wait ends at their App's delivery, while their session holds a grant for the repository.
+    sqlx::query("delete from session_grants where session_id = $1")
+        .bind(elsewhere)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(
+        end_delivered(
+            &db,
+            &delivery(&["someone-else"], "pull_request", payload.clone())
+        )
+        .await
+        .is_empty()
+    );
+    session_grant(&db, elsewhere, "o/r").await;
+    let ended = end_delivered(&db, &delivery(&["someone-else"], "pull_request", payload)).await;
+    assert_eq!(ended[0].0.id, theirs.id);
+}
+
+async fn session_grant(db: &PgPool, session: Uuid, repo: &str) {
+    db::add_grant(
+        db,
+        session,
+        &Grant::new("repo", json!({"repo": repo, "access": "ro"})),
+    )
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let soon = Utc::now() + Span::minutes(10);
+    let timer = waits::insert(
+        &db,
+        s,
+        "the deploy to settle",
+        soon,
+        &[event("release", "o/r", None)],
+    )
+    .await
+    .unwrap();
+    let stopped = waits::insert(&db, s, "something else", soon, &[])
+        .await
+        .unwrap();
+    assert!(end_due(&db, Utc::now()).await.is_empty(), "not yet");
+    assert!(
+        waits::end(&db, s, stopped.id, "stopped", None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        waits::end(&db, Uuid::now_v7(), timer.id, "stopped", None)
+            .await
+            .unwrap()
+            .is_none(),
+        "only its own session's"
+    );
+
+    let later = Utc::now() + Span::minutes(11);
+    let ended = end_due(&db, later).await;
+    assert_eq!(ended.len(), 1);
+    let (wait, notice) = &ended[0];
+    assert_eq!(
+        (wait.id, wait.ended_how.as_deref()),
+        (timer.id, Some("time"))
+    );
+    assert!(
+        notice.contains("its timer ran out") && notice.contains("before `release` on o/r"),
+        "{notice}"
+    );
+    assert!(end_due(&db, later).await.is_empty());
+    assert!(waits::open(&db, s).await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db: PgPool) {
+    let to_park = |db: PgPool| async move {
+        waits::to_park(&db, Utc::now() + Span::minutes(1))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    db::set_finished(&db, s, Some("done")).await.unwrap();
+    let settles = |db: PgPool| async move {
+        db::settled_after_pulls(
+            &db,
+            Utc::now() + Span::minutes(1),
+            Utc::now() + Span::minutes(1),
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|row| row.id == s)
+    };
+    assert!(settles(db.clone()).await);
+
+    let wait = waits::insert(&db, s, "a release", Utc::now() + Span::days(1), &[])
+        .await
+        .unwrap();
+    assert!(to_park(db.clone()).await.is_empty(), "not set to park");
+    waits::set_parks(&db, s, true).await.unwrap();
+    assert_eq!(to_park(db.clone()).await, [s]);
+    assert!(
+        waits::to_park(&db, Utc::now() - Span::minutes(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "not quiet for long enough"
+    );
+    assert!(!settles(db.clone()).await, "a session waiting isn't done");
+
+    // A question for the user doesn't keep it up, but the user writing to it does.
+    waits::set_parks(&db, s, false).await.unwrap();
+    assert!(to_park(db.clone()).await.is_empty());
+    waits::set_parks(&db, s, true).await.unwrap();
+
+    // Parked, it isn't archived while it waits, and its quiet counts from when its last wait ended.
+    db::set_phase(&db, s, Phase::Parked).await.unwrap();
+    db::set_checkouts(&db, s, &[], true, true, Utc::now())
+        .await
+        .unwrap();
+    let archivable = |db: PgPool| async move {
+        db::due_for_archive(&db, Some(Utc::now() + Span::minutes(1)))
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.id == s)
+    };
+    assert!(!archivable(db.clone()).await, "waiting");
+    waits::end(&db, s, wait.id, "stopped", None).await.unwrap();
+    assert!(archivable(db.clone()).await);
+    assert!(
+        !db::due_for_archive(&db, Some(Utc::now() - Span::seconds(30)))
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.id == s),
+        "quiet only since its wait ended"
+    );
+    assert!(
+        to_park(db.clone()).await.is_empty(),
+        "parked, and no wait open"
+    );
+}

@@ -56,6 +56,8 @@ const sessions = new Map();
 const proposals = new Map();
 /** What agents highlighted for the user (#439), by id. */
 const highlights = new Map();
+/** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
+const waits = new Map();
 /** Review rounds by proposal id (ADR 24). */
 const reviews = new Map();
 const connections = new Set();
@@ -155,6 +157,8 @@ class MockSession {
     // Like `waiting`, kept live by the runtime and read when the session is sent.
     Object.defineProperty(data, 'queued', { enumerable: true, get: () => (this.waiting ?? []).length });
     Object.defineProperty(data, 'work_item', { enumerable: true, get: () => sessionWorkItem(data.id) });
+    Object.defineProperty(data, 'waits', { enumerable: true, get: () => [...waits.values()].filter((w) => w.session_id === data.id).length });
+    data.condition_wakes ??= 0;
     /** Every `session/update` params object, replayed by `session/load`. */
     this.log = [];
     /** @type {Set<Connection>} */
@@ -2504,6 +2508,16 @@ async function handleApi(req, res, url) {
       return json(res, 200, session.data);
     }
     if (parts.length === 3 && parts[2] === 'work-done' && method === 'GET') return json(res, 200, workDone(session.data.id));
+    if (parts.length === 3 && parts[2] === 'waits' && method === 'GET') {
+      return json(res, 200, [...waits.values()].filter((w) => w.session_id === session.data.id).sort((a, b) => a.until.localeCompare(b.until)));
+    }
+    if (parts.length === 4 && parts[2] === 'waits' && method === 'DELETE') {
+      const wait = waits.get(parts[3]);
+      if (!wait || wait.session_id !== session.data.id) return json(res, 404, { error: 'no such open wait' });
+      waits.delete(wait.id);
+      session.broadcast();
+      return json(res, 200, { ...wait, ended_at: now(), ended: 'ended' });
+    }
     if (parts.length === 3 && parts[2] === 'highlights' && method === 'GET') {
       return json(res, 200, [...highlights.values()].filter((h) => h.session_id === session.data.id));
     }
@@ -3628,6 +3642,19 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/drop-next-prompt' && req.method === 'POST') {
       dropNextPrompt = url.searchParams.get('when') === 'after' ? 'after' : 'before';
       return json(res, 200, { dropNextPrompt });
+    }
+    if (url.pathname === '/_mock/wait' && req.method === 'POST') {
+      // The agent sets a wait (`wait_for`, #72); `wakes` sets how many times waits woke the session.
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'no such session' });
+      const body = await readBody(req);
+      if (body.wakes !== undefined) session.data.condition_wakes = body.wakes;
+      if (body.reason) {
+        const wait = { id: randomUUID(), session_id: session.data.id, reason: body.reason, until: body.until, events: body.events ?? [], created_at: now() };
+        waits.set(wait.id, wait);
+      }
+      session.broadcast();
+      return json(res, 200, {});
     }
     if (url.pathname === '/_mock/unverify-history' && req.method === 'POST') {
       // A session from before its repositories were tracked (#506).

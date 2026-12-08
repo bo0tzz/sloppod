@@ -8,6 +8,7 @@
   import SessionActivity from './SessionActivity.svelte';
   import SessionInfo from './SessionInfo.svelte';
   import SessionTags from './SessionTags.svelte';
+  import SessionWaits from './SessionWaits.svelte';
   import WorkDoneList from './WorkDoneList.svelte';
 
   let {
@@ -98,6 +99,7 @@
     </section>
   {/if}
   {#if session}
+    <SessionWaits {session} />
     <SessionActivity {session} {plan} {running} {queue} />
   {/if}
   <section class="flex flex-col gap-2 border-t pt-3" aria-label="Work done">

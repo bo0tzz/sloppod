@@ -756,6 +756,7 @@ fn listed(
     ));
     tools.extend(crate::board::tools(context));
     tools.extend(work::agent::tools(context));
+    tools.extend(crate::waits::tools(&context.role));
     tools
 }
 
@@ -887,6 +888,17 @@ async fn finish_session(
     arguments: &Value,
 ) -> Result<String, String> {
     let summary = finish_summary(arguments)?;
+    // A session waiting on something isn't done, and wouldn't settle (#72).
+    let open = sloppod_db::waits::open(&state.db, session)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !open.is_empty() {
+        let ids: Vec<String> = open.iter().map(|w| w.id.to_string()).collect();
+        return Err(format!(
+            "this session has open waits ({}), and doesn't settle while it waits: `stop_waiting` the ones you no longer need, or leave them and don't finish yet",
+            ids.join(", ")
+        ));
+    }
     db::set_finished(&state.db, session, Some(summary))
         .await
         .map_err(|e| e.to_string())?;
@@ -1001,6 +1013,9 @@ async fn call(
                 tracing::warn!(%session, error = ?e, "posting a session's item on the board");
             }
             result
+        }
+        crate::waits::WAIT_FOR | crate::waits::STOP_WAITING | crate::waits::LIST_WAITS => {
+            crate::waits::call(state, &row, name, &arguments).await
         }
         crate::board::POST_PLAN | crate::board::WITHDRAW_PLAN | crate::board::SEARCH_BOARD => {
             crate::board::call(&state.db, &state.hub, &row, name, &arguments).await

@@ -1,8 +1,9 @@
 //! GitHub's webhooks (#204). A delivery is only a hint that something changed on a repository: what watches it
 //! (pull requests' notices, undecided proposals following their base, stacks and pull requests waiting to merge)
 //! looks again at once, reading GitHub itself, rather than at its next poll. Nothing a delivery says is acted on as
-//! true. Polling stays as a backstop, slower for a repository whose deliveries arrive, since a delivery can be lost
-//! and GitHub sends none when a pull request comes to conflict with its base.
+//! true, but for sessions' waits (#72, `waits`): a delivery an owner's App signed ends their sessions' waits for it,
+//! and its payload is what the session is told. Polling stays as a backstop, slower for a repository whose deliveries
+//! arrive, since a delivery can be lost and GitHub sends none when a pull request comes to conflict with its base.
 //!
 //! A delivery is taken only signed with the webhook secret of a GitHub App some owner added (`X-Hub-Signature-256`),
 //! and only once by its id (`X-GitHub-Delivery`): one sent again is refused.
@@ -289,17 +290,31 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 /// `POST /webhooks/github`, which the authenticating proxy lets through without a user: the signature is what
-/// authenticates it.
+/// authenticates it. What it delivers may also end sessions' waits (#72), looked at once it's answered.
 pub async fn receive(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    take(
+    let (status, text, delivery) = take(
         &state.credentials,
         &state.db,
         &state.github_events,
         &headers,
         &body,
     )
-    .await
-    .into_response()
+    .await;
+    if let Some(delivery) = delivery {
+        let state = state.clone();
+        tokio::spawn(async move { crate::waits::delivered(&state, &delivery).await });
+    }
+    (status, text).into_response()
+}
+
+/// A delivery taken: what it is, and whose GitHub Apps' secrets it was signed with.
+#[derive(Debug)]
+pub struct Delivery {
+    /// The owners of the GitHub Apps whose webhook secret signed it.
+    pub owners: Vec<String>,
+    /// Its event, e.g. `pull_request`.
+    pub kind: String,
+    pub payload: Value,
 }
 
 async fn take(
@@ -308,9 +323,9 @@ async fn take(
     events: &Events,
     headers: &HeaderMap,
     body: &[u8],
-) -> (StatusCode, &'static str) {
+) -> (StatusCode, &'static str, Option<Delivery>) {
     let Some(signature) = header(headers, "x-hub-signature-256") else {
-        return (StatusCode::UNAUTHORIZED, "unsigned");
+        return (StatusCode::UNAUTHORIZED, "unsigned", None);
     };
     // An App's own webhook names it; a repository's doesn't, and is tried against every App's secret.
     let app_id = (header(headers, "x-github-hook-installation-target-type") == Some("integration"))
@@ -320,34 +335,46 @@ async fn take(
         Ok(secrets) => secrets,
         Err(e) => {
             tracing::warn!(error = ?e, "reading the GitHub Apps' webhook secrets");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "", None);
         }
     };
-    if !secrets.iter().any(|secret| signed(secret, body, signature)) {
+    let mut owners: Vec<String> = secrets
+        .into_iter()
+        .filter(|(_, secret)| signed(secret, body, signature))
+        .map(|(owner, _)| owner)
+        .collect();
+    owners.sort();
+    owners.dedup();
+    if owners.is_empty() {
         tracing::debug!(app = ?app_id, "refused a GitHub delivery whose signature doesn't match");
-        return (StatusCode::UNAUTHORIZED, "bad signature");
+        return (StatusCode::UNAUTHORIZED, "bad signature", None);
     }
     let Some(delivery) = header(headers, "x-github-delivery").filter(|d| !d.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, "no delivery id");
+        return (StatusCode::BAD_REQUEST, "no delivery id", None);
     };
     match db::take_delivery(db, delivery).await {
         Ok(true) => {}
-        Ok(false) => return (StatusCode::CONFLICT, "already delivered"),
+        Ok(false) => return (StatusCode::CONFLICT, "already delivered", None),
         Err(e) => {
             tracing::warn!(error = %e, "recording a GitHub delivery");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "", None);
         }
     }
     let kind = header(headers, "x-github-event").unwrap_or_default();
     let Ok(payload) = serde_json::from_slice::<Value>(body) else {
-        return (StatusCode::BAD_REQUEST, "not JSON");
+        return (StatusCode::BAD_REQUEST, "not JSON", None);
     };
     let about = self::events(kind, &payload);
     tracing::debug!(delivery, kind, events = ?about, "GitHub delivery");
     for event in about {
         events.send(event);
     }
-    (StatusCode::NO_CONTENT, "")
+    let delivery = Delivery {
+        owners,
+        kind: kind.to_owned(),
+        payload,
+    };
+    (StatusCode::NO_CONTENT, "", Some(delivery))
 }
 
 pub async fn purge(state: &AppState) {
@@ -648,6 +675,21 @@ mod tests {
             StatusCode::CONFLICT,
             "sent again"
         );
+        // What it delivers goes on to sessions' waits (#72), with whose App signed it.
+        let (_, _, taken) = super::take(
+            &credentials,
+            &db,
+            &events,
+            &delivery("c", "pull_request", Some(&signature)),
+            &body,
+        )
+        .await;
+        let taken = taken.unwrap();
+        assert_eq!(
+            (taken.owners, taken.kind.as_str()),
+            (vec!["dev".to_owned()], "pull_request")
+        );
+        assert_eq!(taken.payload["pull_request"]["number"], 7);
 
         credentials
             .set_webhook_secret("dev", app.id, None)

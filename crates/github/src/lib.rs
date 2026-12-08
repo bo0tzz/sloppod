@@ -318,7 +318,8 @@ impl GitHubApp {
         Self::with_api(API, app_id, private_key_pem)
     }
 
-    fn with_api(api: &str, app_id: String, private_key_pem: &[u8]) -> anyhow::Result<Self> {
+    /// The App, with GitHub's REST API at `api` rather than [`API`], e.g. a fake one in tests.
+    pub fn with_api(api: &str, app_id: String, private_key_pem: &[u8]) -> anyhow::Result<Self> {
         Ok(Self {
             api: api.to_owned(),
             app_id,
@@ -823,6 +824,26 @@ impl GitHubApp {
         })
         .await?
         .context("the GitHub App's installations keep disappearing")
+    }
+
+    /// The webhook events the App subscribes to (`GET /app`'s `events`), e.g. `pull_request`. A user's token has no
+    /// webhook, so none.
+    pub async fn events(&self) -> anyhow::Result<Vec<String>> {
+        if self.user.is_some() {
+            return Ok(Vec::new());
+        }
+        let app: Value = self
+            .app_get("/app")
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(app["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().map(str::to_owned))
+            .collect())
     }
 
     /// Repositories the app is installed on.
@@ -2267,7 +2288,9 @@ pub mod tests {
 
     /// The App, and its bot user.
     async fn app() -> Json<Value> {
-        Json(json!({"slug": "sloppod-test"}))
+        Json(
+            json!({"slug": "sloppod-test", "events": ["pull_request", "issue_comment", "release", "workflow_run"]}),
+        )
     }
 
     async fn bot(Path(login): Path<String>) -> Json<Value> {
