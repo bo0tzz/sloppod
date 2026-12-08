@@ -434,8 +434,9 @@ pub(crate) fn turn_end_prompt(message: &str, in_flight: &InFlight) -> String {
          the message says the agent itself is doing something now or is about to (\"I'm starting on X\", \"next I'll \
          do X\", \"now running X\") and nothing above is doing it. Answer {{\"ok\": true}} in every other case, \
          including when it reports finished work or results, waits on something outside the agent (a sub-session, \
-         a review, a proposal decision, CI, the user's answer), asks the user something, or says it will continue \
-         once something specific happens.\n\n\
+         a review, a proposal decision, CI, the user's answer), says what's blocked and what someone else (another \
+         session, the user) would have to do about it, asks the user something, or says it will continue once \
+         something specific happens.\n\n\
          The reason is one sentence to the agent: name what it said it would do, and tell it to start that now, \
          or to say plainly that it's stopping and why. Reply with the JSON only.",
         in_flight.describe()
