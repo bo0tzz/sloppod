@@ -26,6 +26,8 @@ const EVERY: Duration = Duration::from_secs(60);
 const QUIET: chrono::Duration = chrono::Duration::minutes(10);
 /// The most sessions read in one pass, so a backfill doesn't come as a burst.
 const AT_ONCE: i64 = 5;
+/// How far behind the time a pass reads to, for exports on their way to the store to have reached it.
+const LAG: chrono::Duration = chrono::Duration::minutes(1);
 /// How long after the store's earliest data a session must have started to count as read whole.
 const MARGIN: chrono::Duration = chrono::Duration::minutes(30);
 /// How far back the store's earliest data is looked for.
@@ -138,6 +140,14 @@ pub(crate) async fn pass(
     .await?;
     for (session, created_at, agent, read_to, whole) in due {
         let from = read_to.unwrap_or(created_at);
+        // A range query evaluates every step from `from` up to `end`, so what it counts stops at its last evaluation,
+        // which is how far the session is read: a later pass reads on from there, the rest of a long span included.
+        let end = now - LAG;
+        let step = pace::step(from, end);
+        let to = from + chrono::Duration::seconds((end - from).num_seconds().max(0) / step * step);
+        if to <= from {
+            continue;
+        }
         let (dollars, whole) = if agent != CLAUDE_CODE {
             (0.0, false)
         } else {
@@ -153,11 +163,8 @@ pub(crate) async fn pass(
                             chrono::Duration::zero()
                         }
                 });
-            // A range query evaluates every step from `from`, so its last reading can fall short of `now` by up to a step;
-            // asking two steps past it covers the last bucket, and nothing after `now` has been exported yet.
-            let past = chrono::Duration::seconds(pace::step(from, now) * 2);
             let dollars: f64 = query
-                .spent(from, now + past)
+                .spent(from, end)
                 .await?
                 .iter()
                 .filter(|series| series.session == Some(session))
@@ -173,7 +180,7 @@ pub(crate) async fn pass(
         )
         .bind(session)
         .bind(dollars)
-        .bind(now)
+        .bind(to)
         .bind(whole)
         // Only on top of the read this one follows, so two passes reading a session at once count it once.
         .bind(read_to)

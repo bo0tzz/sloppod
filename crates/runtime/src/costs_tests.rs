@@ -314,6 +314,60 @@ async fn a_long_sessions_last_exports_are_read_though_its_span_is_no_whole_numbe
         http: &http,
         base: &base,
     };
-    pass(&db, &query, now, &mut Since::default()).await.unwrap();
+    let mut since = Since::default();
+    // The first read stops at its last reading, before the last export; the next pass reads on from there.
+    pass(&db, &query, now, &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((1.0, true)));
+    pass(&db, &query, now + chrono::Duration::minutes(1), &mut since)
+        .await
+        .unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.0, true)));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn what_a_session_exports_while_a_pass_reads_it_is_counted_once(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let item = item(&db, graph, "woken").await;
+    let session = linked_session(&db, item, 60, 100).await;
+    let now = at(200);
+    let base = evaluating_api(vec![
+        (Uuid::now_v7(), vec![(at(0).timestamp(), 0.5)]),
+        (
+            session,
+            vec![
+                (at(70).timestamp(), 1.0),
+                // Woken as the pass reads it, it exports just after the pass's time.
+                ((now + chrono::Duration::seconds(10)).timestamp(), 2.0),
+            ],
+        ),
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let query = Query {
+        http: &http,
+        base: &base,
+    };
+    let mut since = Since::default();
+    pass(&db, &query, now, &mut since).await.unwrap();
+    assert_eq!(spend(&db, session).await, Some((1.0, true)));
+    sqlx::query("update sessions set active_at = $2 where id = $1")
+        .bind(session)
+        .bind(now + chrono::Duration::seconds(10))
+        .execute(&db)
+        .await
+        .unwrap();
+    for minutes in [20, 21, 40] {
+        pass(
+            &db,
+            &query,
+            now + chrono::Duration::minutes(minutes),
+            &mut since,
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(spend(&db, session).await, Some((3.0, true)));
 }
