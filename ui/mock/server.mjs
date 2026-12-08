@@ -3020,6 +3020,7 @@ function dashboard(sinceParam, runId) {
     done_items,
     summaries,
     runs: autopilotStopped(since),
+    sign_ins: lapsedSignIns(),
     ...(anchored ? { run: runView(anchored, scope) } : {}),
   };
 }
@@ -3300,8 +3301,97 @@ function shownOffered(server) {
   return { ...server, ...(name && !RESERVED_NAMES.includes(name) ? { grant_as: name } : {}) };
 }
 
+/** The authorization server mock sign-ins go to (ADR 21). */
+const MOCK_ISSUER = 'https://auth.example.com';
+/** Sign-ins started and not yet back, by their state. */
+const pendingSignIns = new Map();
+
+/** How the user would sign in to a definition's server, as `GET /capabilities/{id}/oauth` finds it: one whose URL has
+ * `oauth` in it takes OAuth, with CIMD, or with a client registered by hand when it has `manual` too. */
+function oauthDiscovery(definition, origin) {
+  const signIn = credentials.find((c) => c.kind === 'oauth' && c.config.definition === definition.id);
+  const shown = { redirect_uri: `${origin}/oauth/callback`, ...(signIn ? { signed_in: signIn.id } : {}) };
+  if (!definition.mcp_url.includes('oauth')) {
+    return {
+      ...shown,
+      registration: 'none',
+      scopes: [],
+      why: `the server says nothing of how to sign in to it: its answer has no resource_metadata and there's no protected resource metadata at ${new URL(definition.mcp_url).origin}/.well-known/oauth-protected-resource`,
+    };
+  }
+  const manual = definition.mcp_url.includes('manual');
+  return {
+    ...shown,
+    resource: definition.mcp_url,
+    issuer: MOCK_ISSUER,
+    registration: manual ? 'none' : 'cimd',
+    scopes: signIn?.config.scopes ?? ['files:read', 'offline_access'],
+    ...(manual
+      ? {
+          why: `${MOCK_ISSUER} takes neither a client ID metadata document nor dynamic registration. Register a client with it, with the redirect URI ${origin}/oauth/callback, and give its ID (and secret) here`,
+        }
+      : {}),
+  };
+}
+
+/** `GET /oauth/callback`: finishes a mock sign-in, as the runtime does, and goes back to Settings. */
+function oauthCallback(res, url) {
+  const pending = pendingSignIns.get(url.searchParams.get('state') ?? '');
+  pendingSignIns.delete(url.searchParams.get('state') ?? '');
+  const back = (query) => {
+    res.writeHead(302, { location: `/settings?${new URLSearchParams(query)}` });
+    res.end();
+  };
+  if (!pending) return back({ oauth: '', error: 'that sign-in is unknown, expired or already used: start it again' });
+  const definition = definitions.find((d) => d.id === pending.definition);
+  if (!definition) return back({ oauth: pending.definition, error: 'the capability is gone' });
+  let signIn = credentials.find((c) => c.kind === 'oauth' && c.config.definition === definition.id);
+  const config = {
+    definition: definition.id,
+    resource: definition.mcp_url,
+    issuer: MOCK_ISSUER,
+    client_id: pending.client?.client_id ?? 'http://localhost/oauth/client',
+    registration: pending.client ? 'pre-registered' : 'cimd',
+    scopes: pending.scopes,
+    signed_in_at: now(),
+  };
+  if (signIn) signIn.config = config;
+  else {
+    signIn = { id: randomUUID(), kind: 'oauth', name: definition.name, config, default: false, created_at: now() };
+    credentials.push(signIn);
+  }
+  definition.credential_id = signIn.id;
+  return back({ oauth: definition.id, result: 'signed-in' });
+}
+
+/** The user's sign-ins that lapsed, for the dashboard's Needs you. */
+function lapsedSignIns() {
+  return credentials
+    .filter((c) => c.kind === 'oauth' && c.config.signed_out)
+    .flatMap((c) => {
+      const definition = definitions.find((d) => d.id === c.config.definition && d.credential_id === c.id);
+      return definition ? [{ credential: c.id, definition: definition.id, name: definition.name, signed_out: c.config.signed_out }] : [];
+    });
+}
+
 function handleCapabilities(req, res, parts) {
   const method = req.method;
+  if (parts.length === 3 && parts[2] === 'oauth') {
+    const definition = definitions.find((d) => d.id === parts[1]);
+    if (!definition) return json(res, 404, { error: 'not found' });
+    const origin = `http://${req.headers.host}`;
+    if (method === 'GET') return json(res, 200, oauthDiscovery(definition, origin));
+    if (method === 'POST') {
+      return readBody(req).then((body) => {
+        const found = oauthDiscovery(definition, origin);
+        if (!found.issuer) return json(res, 400, { error: found.why });
+        if (found.registration === 'none' && !body.client?.client_id) return json(res, 400, { error: found.why });
+        const state = randomUUID();
+        pendingSignIns.set(state, { definition: definition.id, scopes: body.scopes ?? found.scopes, client: body.client });
+        return json(res, 200, { authorize_url: `/_mock/authorize?state=${state}` });
+      });
+    }
+  }
   if (parts.length === 1 && method === 'GET') return json(res, 200, definitions.map(shownDefinition));
   if (parts.length === 2 && parts[1] === 'offered' && method === 'GET') return json(res, 200, offered.map(shownOffered));
   if (parts.length === 2 && parts[1] === 'offered' && method === 'POST') {
@@ -3614,6 +3704,22 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   try {
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname === '/_mock/authorize' && req.method === 'GET') {
+      // The authorization server a mock sign-in goes to: it says yes at once, and sends the browser back.
+      const state = url.searchParams.get('state') ?? '';
+      const back = new URLSearchParams({ code: 'mock-code', state, iss: MOCK_ISSUER });
+      res.writeHead(302, { location: `/oauth/callback?${back}` });
+      return res.end();
+    }
+    if (url.pathname === '/oauth/callback' && req.method === 'GET') return oauthCallback(res, url);
+    if (url.pathname === '/_mock/sign-out' && req.method === 'POST') {
+      // A sign-in lapsed, as a refused refresh token marks it: `{definition, reason}`.
+      const body = await readBody(req);
+      const signIn = credentials.find((c) => c.kind === 'oauth' && c.config.definition === body.definition);
+      if (!signIn) return json(res, 404, { error: 'not signed in' });
+      signIn.config.signed_out = { at: now(), reason: body.reason ?? 'the authorization server refused its refresh token: invalid_grant' };
+      return json(res, 200, signIn);
+    }
     if (url.pathname === '/_mock/visit' && req.method === 'POST') {
       // When the user's last visit ended (#137): `{last_visit}`, null for none; they're seen now.
       const body = await readBody(req);

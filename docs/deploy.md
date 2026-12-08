@@ -240,7 +240,16 @@ spec:
 
 Everyone offered it shares that credential, and anyone who can reach the proxy can use it, so this is where the NetworkPolicy above matters.
 
-**A server that takes only OAuth** (GitHub's, Linear's, Notion's) can't be reached this way yet. ToolHive's answer is an `MCPRemoteProxy` with its embedded authorization server (`authServerRef` to an `MCPExternalAuthConfig` of type `embeddedAuthServer`, and an `oidcConfigRef`): the proxy signs each user in to the remote server and keeps their tokens, but only for clients that sign in to the proxy first, in a browser, and present the token it issues. sloppod's runtime is the client here and attaches only static tokens, so its requests are refused. [ADR 2](adr/0002-capabilities.md) (2026-12-05) has sloppod itself become the OAuth client for such servers, with the owner signing in from Settings ([#579](https://github.com/bo0tzz/sloppod/issues/579)); until then, a server that also takes a static token (a personal access token or API key) can be added with that, directly or through a proxy as above.
+**A server that takes only OAuth** (GitHub's, Linear's, Notion's) can't be reached this way yet. ToolHive's answer is an `MCPRemoteProxy` with its embedded authorization server (`authServerRef` to an `MCPExternalAuthConfig` of type `embeddedAuthServer`, and an `oidcConfigRef`): the proxy signs each user in to the remote server and keeps their tokens, but only for clients that sign in to the proxy first, in a browser, and present the token it issues. sloppod's runtime is the client here and holds no such token, so its requests are refused. Sloppod is the OAuth client for such servers instead: add the server's own URL as a capability and sign in to it from Settings (next section). A server that also takes a static token (a personal access token or API key) can still be added with that, directly or through a proxy as above.
+
+## MCP servers that take only OAuth
+
+Most hosted MCP servers take only OAuth. Sloppod signs in to them as the OAuth client ([ADR 21](adr/0021-credentials-live-in-the-runtime.md), 2026-12-08). Each owner signs in to a server once, from its capability in Settings (**Sign in**), and the runtime keeps that sign-in as an `oauth` credential. It attaches a fresh access token to every session request to the server, so no token enters a pod. It needs one setting:
+
+- **`publicUrl`**: sloppod's address outside the cluster, `https`, e.g. `https://sloppod.example.com`. Authorization servers fetch sloppod's client ID metadata document at `<publicUrl>/oauth/client` and send the owner's browser back to `<publicUrl>/oauth/callback`. The document's URL is sloppod's client ID at every authorization server, so changing `publicUrl` later makes sloppod a new client to them, and every owner has to sign in again. Without it, signing in is off, and Settings says why. `oauth.clientName` (default `sloppod`) is the name consent screens show.
+- `GET /oauth/client` has to reach the runtime without signing in, as `/webhooks/github` does (see [Exposing the UI](#exposing-the-ui)). `/oauth/callback` stays behind the authenticating proxy: the owner's browser comes back to it signed in.
+
+The runtime itself has to reach each server and its authorization server, since it signs in and refreshes from inside the cluster. It uses the same address checks as for sessions' requests. An authorization server that takes neither a client ID metadata document nor dynamic registration needs a client registered by hand: register one with the redirect URI `<publicUrl>/oauth/callback`, and give its ID (and secret, for a confidential client) on the sign-in form. Tokens are refreshed only when a session needs one. When a sign-in lapses (its refresh token was revoked or expired), the owner sees it in Settings and on the dashboard, and sessions are told to ask them to sign in again.
 
 ## What a session keeps
 
@@ -460,6 +469,8 @@ spec:
         - name: sloppod
           port: 8080
 ```
+
+For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a rule to that HTTPRoute matching `{type: Exact, value: /oauth/client}` with `method: GET`. It serves only sloppod's public client metadata document and acts as no user.
 
 Route only port 8080 (`http`). Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer. The chart's network policy enforces this inside the cluster.
 

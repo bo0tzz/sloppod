@@ -728,6 +728,8 @@ export type Dashboard = {
   summaries: Record<string, SessionSummary>;
   /** The user's autopilot runs that stopped since, newest first, to open each one's view. */
   runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null; digest: boolean }[];
+  /** The user's sign-ins to MCP servers that have lapsed (ADR 21), until they sign in again or delete them. */
+  sign_ins?: LapsedSignIn[];
   /** The run it's anchored on, with `?run=`. */
   run?: DashboardRun;
 };
@@ -831,7 +833,7 @@ export type StackPayload = {
   auto_merge?: boolean;
 };
 
-export type CredentialKind = 'claude' | 'github-app' | 'memini' | 'chatgpt' | 'github-user' | 'token' | 'endpoint';
+export type CredentialKind = 'claude' | 'github-app' | 'memini' | 'chatgpt' | 'github-user' | 'token' | 'endpoint' | 'oauth';
 
 export type Credential = {
   id: string;
@@ -855,13 +857,36 @@ export type GitHubUserConfig = {
   more_repositories: boolean;
 };
 
+/** A sign-in to a definition's server that has lapsed: only signing in again mends it. */
+export type LapsedSignIn = { credential: string; definition: string; name: string; signed_out: { at: string; reason: string } };
+
+/** How the user would sign in to a definition's server that takes only OAuth (ADR 21), discovered when it's asked. */
+export type OAuthDiscovery = {
+  /** The protected resource metadata's resource; absent when discovery stopped before it. */
+  resource?: string;
+  /** The authorization server it would sign in at. */
+  issuer?: string;
+  /** Which client it would use; `none`: give one (`client` when starting). */
+  registration: 'pre-registered' | 'cimd' | 'dcr' | 'none';
+  /** What it would ask for, which the user can change. */
+  scopes: string[];
+  /** To register a client by hand. */
+  redirect_uri: string;
+  /** The definition's `oauth` credential, once it has been signed in to. */
+  signed_in?: string;
+  /** For `none`, or discovery that stopped: what went wrong. */
+  why?: string;
+};
+
+export type StartOAuth = { scopes?: string[]; client?: { client_id: string; client_secret?: string } };
+
 /** One of the user's own capabilities (ADR 2): an MCP server the runtime serves to the sessions granted it, by name. */
 export type Definition = {
   id: string;
   name: string;
   description: string;
   mcp_url: string;
-  /** A `token` credential, attached to every request. */
+  /** A `token` credential, or its own `oauth` sign-in (ADR 21): either is attached to every request. */
   credential_id?: string;
   created_at: string;
   /** Added from a definition source (#405): the object it follows. Its URL is the source's, not the owner's to edit. */
@@ -1055,6 +1080,9 @@ export const api = {
   updateCapability: (id: string, body: DefinitionUpdate) =>
     call<Definition>('PATCH', `/capabilities/${encodeURIComponent(id)}`, body),
   deleteCapability: (id: string) => call<void>('DELETE', `/capabilities/${encodeURIComponent(id)}`),
+  getOAuth: (id: string) => call<OAuthDiscovery>('GET', `/capabilities/${encodeURIComponent(id)}/oauth`),
+  startOAuth: (id: string, body: StartOAuth) =>
+    call<{ authorize_url: string }>('POST', `/capabilities/${encodeURIComponent(id)}/oauth`, body),
   listOfferedServers: () => call<OfferedServer[]>('GET', '/capabilities/offered'),
   addOfferedServer: (body: AddOfferedServer) => call<Definition>('POST', '/capabilities/offered', body),
   /** Renames it (the agent doesn't rename it after this), or pins or unpins it. */

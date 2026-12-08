@@ -1217,7 +1217,19 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                     Vec::new()
                 }),
             };
-            Ok(grant_list(&row.to_api().grants, &requestable, &row.role()))
+            let mut text = grant_list(&row.to_api().grants, &requestable, &row.role());
+            let grants = row.context().grants;
+            match crate::oauth::lapsed_lines(state, &row.owner, &grants).await {
+                Ok(lines) => {
+                    for line in lines {
+                        text.push_str(&format!("\n{line}"));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(%session, error = %e, "listing a session's lapsed sign-ins")
+                }
+            }
+            Ok(text)
         }
         _ => Err("couldn't load the session".into()),
     }
