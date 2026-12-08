@@ -4916,3 +4916,57 @@ async fn the_agents_plan_is_kept_with_the_session_and_told_to_the_owners_uis() {
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_background_workflow_outlives_its_turn_until_its_notice() {
+    let mut h = Harness::ready().await;
+    let update = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": update}});
+    let turn = h.prompt("Run the reviews");
+    let turn_request = h.next().await;
+    for status in ["pending", "completed"] {
+        let call = update(json!({
+            "sessionUpdate": if status == "pending" { "tool_call" } else { "tool_call_update" },
+            "toolCallId": "w1", "title": "Workflow", "status": status, "rawInput": {"script": "..."},
+            "_meta": {"claudeCode": {"toolName": "Workflow"}},
+        }));
+        from_agent(&h.hub, h.id, &h.agent, call).await;
+    }
+    h.respond(&turn_request, json!({"stopReason": "end_turn"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(
+        h.hub.background_tasks(h.id).await,
+        1,
+        "running after its turn"
+    );
+
+    // Claude Code takes in the workflow's end on its own, and the adapter passes on that result's usage.
+    let notified = update(json!({
+        "sessionUpdate": "usage_update", "used": 1000, "size": 200000,
+        "_meta": {"_claude/origin": {"kind": "task-notification"}},
+    }));
+    from_agent(&h.hub, h.id, &h.agent, notified).await;
+    assert_eq!(h.hub.background_tasks(h.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_new_agent_link_forgets_background_tasks() {
+    let mut h = Harness::ready().await;
+    let turn = h.prompt("Run the reviews");
+    let turn_request = h.next().await;
+    let call = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": {
+        "sessionUpdate": "tool_call", "toolCallId": "a1", "status": "completed",
+        "rawInput": {"prompt": "review it", "run_in_background": true},
+        "_meta": {"claudeCode": {"toolName": "Agent"}},
+    }}});
+    from_agent(&h.hub, h.id, &h.agent, call).await;
+    h.respond(&turn_request, json!({"stopReason": "end_turn"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(h.hub.background_tasks(h.id).await, 1);
+
+    // The pod restarted: its tasks are gone and will never report their end.
+    let (tx, _to_agent) = mpsc::unbounded_channel();
+    h.hub.attach_agent(h.id, Arc::new(AgentConn::new(tx))).await;
+    assert_eq!(h.hub.background_tasks(h.id).await, 0);
+}
