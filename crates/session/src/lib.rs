@@ -2,6 +2,7 @@
 //! agent, the pure half of usage limits and the registry of proposal kinds it needs.
 
 pub mod agent;
+pub mod background;
 pub mod limits;
 pub mod proposal_kinds;
 pub mod session;

@@ -276,7 +276,8 @@ fn answer(answering: (u64, bool), now: (u64, bool), commands: Option<usize>) -> 
 }
 
 /// What goes on for a session outside its own commands (#429): its sub-sessions and what each is doing, its proposals
-/// in review or waiting for a decision, and the questions it asked the user.
+/// in review or waiting for a decision, the questions it asked the user, and the agent's background tasks that run in its
+/// own process.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight {
     /// Each sub-session that isn't stopped: its title, whether it's working, and what it's doing in words.
@@ -284,12 +285,16 @@ pub(crate) struct InFlight {
     /// Each proposal in review or waiting: what it is, and whether it's in review.
     pub(crate) proposals: Vec<(String, bool)>,
     pub(crate) questions: usize,
+    /// The agent's background tasks inside its own process (a Workflow, a background Agent), which none of its
+    /// commands shows.
+    pub(crate) background: usize,
 }
 
 impl InFlight {
     async fn of(state: &AppState, session: &db::SessionRow) -> Self {
         let mut in_flight = Self {
             questions: state.hub.open_questions(session.id).await,
+            background: state.hub.background_tasks(session.id).await,
             ..Self::default()
         };
         for child in db::children(&state.db, session.id)
@@ -328,10 +333,12 @@ impl InFlight {
         in_flight
     }
 
-    /// Work goes on elsewhere for the session: a sub-session working, or a proposal in review. What the agent says
-    /// of it then is a report, and a judgement would only second-guess it, as it did before (#429).
+    /// Work goes on elsewhere for the session: a sub-session working, a proposal in review, or a background task of the
+    /// agent's own. What the agent says of it then is a report, and a judgement would only second-guess it, as it did
+    /// before (#429).
     pub(crate) fn busy(&self) -> bool {
-        self.children.iter().any(|(_, working, _)| *working)
+        self.background > 0
+            || self.children.iter().any(|(_, working, _)| *working)
             || self.proposals.iter().any(|(_, in_review)| *in_review)
     }
 
@@ -563,11 +570,18 @@ mod tests {
             ..InFlight::default()
         };
         assert!(reviewed.busy());
+        // A Workflow or a background Agent running in the agent's own process, which no command shows.
+        let background = InFlight {
+            background: 1,
+            ..InFlight::default()
+        };
+        assert!(background.busy());
         // A child that's done, a proposal waiting on the user, or an open question still gets the judgement.
         let waiting = InFlight {
             children: vec![child(false)],
             proposals: vec![("pull request \"Fix it\" on o/r".into(), false)],
             questions: 1,
+            background: 0,
         };
         assert!(!waiting.busy());
     }

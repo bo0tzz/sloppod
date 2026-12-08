@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use uuid::Uuid;
 
 use crate::agent::{AgentConn, RpcError};
+use crate::background::Background;
 use crate::db::SessionRow;
 use crate::limits;
 use crate::store::SessionStore;
@@ -256,6 +257,8 @@ struct LiveState {
     /// turn's end ends them too. The value is the MCP server the call went to, when it is one: an elicitation that
     /// arrives while it runs is one of that server's questions (#481).
     tools: HashMap<String, Option<String>>,
+    /// The agent's background tasks, which may run on after its turns (see [`Background`]).
+    background: Background,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
     /// saw, so no turn's end is missed between its looks.
     turns_ended: u64,
@@ -355,6 +358,7 @@ impl Live {
     fn end_work(&self, state: &mut LiveState) {
         state.compacting = false;
         state.tools.clear();
+        state.background.turn_ended();
         self.boundary.notify_waiters();
     }
 }
@@ -1106,6 +1110,8 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
+            // Tasks of an agent whose pod restarted never report their end.
+            state.background = Background::default();
             // The new link reports the requests the agent still has open, and they're asked again under it.
             let resolved = take_agent_permissions(&mut state);
             live.sync_asks(&state);
@@ -1253,6 +1259,14 @@ impl Hub {
 
     pub async fn commands(&self, id: Uuid) -> Option<usize> {
         self.live(id).running_commands()
+    }
+
+    /// How many of the agent's background tasks run inside its own process, which its commands don't show (a Workflow,
+    /// a background Agent), as far as its updates tell.
+    pub async fn background_tasks(&self, id: Uuid) -> usize {
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.background.in_process(Instant::now())
     }
 
     pub async fn set_restart_notice(&self, id: Uuid, notice: String) {
@@ -1903,6 +1917,7 @@ impl Hub {
                 return;
             }
             self.heard_from_agent(id);
+            state.background.note(&update, Instant::now());
             if update["sessionUpdate"] == "usage_update"
                 && let Some(usage_seen) = self.usage_seen.lock().unwrap().clone()
             {
