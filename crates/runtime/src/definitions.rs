@@ -19,6 +19,7 @@ use sqlx::PgPool;
 use sqlx::types::Json as Jsonb;
 use uuid::Uuid;
 
+use crate::api::{ApiError, ErrorKind};
 use crate::sources::Sources;
 use crate::{AppState, db};
 
@@ -472,18 +473,13 @@ fn refuse(status: StatusCode, message: String) -> anyhow::Result<Response> {
 /// What a refusal looks like (#480): the request a session's MCP client made is a JSON-RPC call, so what it gets back
 /// is a JSON-RPC error rather than plain text — with a null id, since the body isn't read before refusing (it may be
 /// a stream being forwarded) — and the HTTP status says the same thing for anything that isn't that client. A server
-/// the session doesn't hold is an invalid request (`-32602`); one that can't be reached or isn't available is
-/// sloppod's own failure (`-32603`).
+/// the session doesn't hold is forbidden, one that can't be reached upstream and one that isn't available
+/// unavailable, coded as every surface codes those kinds (`sloppod_base::api_error`).
 fn refusal(status: StatusCode, message: String) -> Value {
-    let code = if status.is_server_error() {
-        -32603
-    } else {
-        -32602
-    };
     json!({
         "jsonrpc": "2.0",
         "id": Value::Null,
-        "error": {"code": code, "message": message},
+        "error": ApiError::new(ErrorKind::of_status(status), message).rpc(),
     })
 }
 
@@ -704,7 +700,7 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["jsonrpc"], "2.0");
         assert!(body["id"].is_null(), "{body}");
-        assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32005));
         assert!(
             body["error"]["message"]
                 .as_str()
@@ -724,7 +720,8 @@ mod tests {
         );
         assert_eq!(refused["jsonrpc"], "2.0");
         assert!(refused["id"].is_null(), "{refused}");
-        assert_eq!(refused["error"]["code"].as_i64(), Some(-32602));
+        assert_eq!(refused["error"]["code"].as_i64(), Some(-32003));
+        assert_eq!(refused["error"]["data"]["code"], "forbidden");
         assert!(
             refused["error"]["message"]
                 .as_str()
@@ -732,23 +729,23 @@ mod tests {
                 .contains("this session is parked"),
             "{refused}"
         );
-        // A server that can't be reached is sloppod's own failure, not something the request got wrong.
+        // A server that can't be reached is an upstream failure, not something the request got wrong.
         assert_eq!(
             refusal(
                 StatusCode::BAD_GATEWAY,
                 "sloppod: the logs server isn't reachable\n".into()
             )["error"]["code"]
                 .as_i64(),
-            Some(-32603)
+            Some(-32005)
         );
-        // Nor is one whose source says it isn't available.
+        // One whose source says it isn't available is unavailable.
         assert_eq!(
             refusal(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sloppod: the fetch server is unavailable\n".into()
             )["error"]["code"]
                 .as_i64(),
-            Some(-32603)
+            Some(-32006)
         );
     }
 

@@ -19,6 +19,7 @@ use crate::background::Background;
 use crate::db::SessionRow;
 use crate::limits;
 use crate::store::SessionStore;
+use sloppod_base::api_error::ErrorKind;
 
 #[derive(Clone, Debug)]
 pub enum UiEvent {
@@ -823,9 +824,10 @@ impl Hub {
         let waker = self.waker.lock().unwrap().clone();
         match waker {
             Some(waker) => waker(id, WakeFor::Message).await.map_err(|e| {
-                RpcError::new(
-                    -32603,
-                    format!("couldn't wake the session: {e}; the message stays queued"),
+                tracing::error!(session = %id, error = ?e, "waking a session for a message");
+                RpcError::of(
+                    ErrorKind::Internal,
+                    "couldn't wake the session; the message stays queued",
                 )
             }),
             None => Ok(()),
@@ -1532,14 +1534,17 @@ impl Hub {
                 Start::Run(agent_session_id, queued) => (agent_session_id, queued),
                 Start::Stopped(queued) => {
                     for reply in queued.into_iter().filter_map(|q| q.reply) {
-                        let _ = reply.send(Err(RpcError::new(-32002, "the session was stopped")));
+                        let _ = reply.send(Err(RpcError::of(
+                            ErrorKind::Conflict,
+                            "the session was stopped",
+                        )));
                     }
                     return;
                 }
                 Start::Failed(queued) => {
                     for reply in queued.into_iter().filter_map(|q| q.reply) {
-                        let _ = reply.send(Err(RpcError::new(
-                            -32603,
+                        let _ = reply.send(Err(RpcError::of(
+                            ErrorKind::Internal,
                             "the session's store failed; try again",
                         )));
                     }
@@ -1999,7 +2004,10 @@ impl Hub {
             if !state.runs_on(agent) {
                 agent.respond(
                     request_id,
-                    Err(RpcError::new(-32002, "this agent connection was replaced")),
+                    Err(RpcError::of(
+                        ErrorKind::Conflict,
+                        "this agent connection was replaced",
+                    )),
                 );
                 return;
             }
@@ -2189,8 +2197,8 @@ impl Hub {
         let state = live.state.lock().await;
         match (&state.agent, &state.agent_session_id) {
             (Some(agent), Some(sid)) => Ok((agent.clone(), sid.clone())),
-            _ => Err(RpcError::new(
-                -32002,
+            _ => Err(RpcError::of(
+                ErrorKind::Unavailable,
                 "the session's agent isn't running yet; try again shortly",
             )),
         }
@@ -2224,7 +2232,7 @@ impl Hub {
         let Some(message_id) = client_message_id(params) else {
             return Ok(true);
         };
-        let failed = |e: sqlx::Error| RpcError::new(-32603, e.to_string());
+        let failed = |e: sqlx::Error| RpcError::internal(e);
         if self
             .store
             .has_message(id, message_id)
@@ -2248,7 +2256,7 @@ impl Hub {
         let message_id = client_message_id(&params);
         // A UI sends a message again when it can't tell whether the first send arrived, e.g. after a reload; it
         // doesn't run twice. A UI can't always tell: it only has the latest of a long session's history.
-        let failed = |e: sqlx::Error| RpcError::new(-32603, e.to_string());
+        let failed = |e: sqlx::Error| RpcError::internal(e);
         let received = match message_id {
             Some(message_id) => self
                 .store
@@ -2318,8 +2326,8 @@ impl Hub {
         }
         match queued {
             Some(receiver) => receiver.await.unwrap_or_else(|_| {
-                Err(RpcError::new(
-                    -32002,
+                Err(RpcError::of(
+                    ErrorKind::Conflict,
                     "the session stopped before the prompt ran",
                 ))
             }),
@@ -2354,8 +2362,8 @@ impl Hub {
             })
             .await;
         }
-        RpcError::new(
-            -32002,
+        RpcError::of(
+            ErrorKind::Unavailable,
             "the agent's link dropped; the message is kept, and runs once the agent is back",
         )
     }
@@ -2433,8 +2441,8 @@ impl Hub {
             let mut state = live.state.lock().await;
             // Dropped with its link, it waits for the next one, which says whether the agent has it.
             if matches!(&result, Err(e) if e.is_disconnected()) {
-                return Err(RpcError::new(
-                    -32002,
+                return Err(RpcError::of(
+                    ErrorKind::Unavailable,
                     "the agent's link dropped; the message is kept, and runs once the agent is back if it didn't get it",
                 ));
             }
@@ -2526,10 +2534,10 @@ impl Hub {
                     };
                     self.requeue_held(id, key, put).await;
                 }
-                Err(RpcError::new(
-                    e.code,
-                    format!("{}; it's back in the queue", e.message),
-                ))
+                Err(RpcError {
+                    message: format!("{}; it's back in the queue", e.message),
+                    ..e
+                })
             }
         }
     }
@@ -2554,7 +2562,7 @@ impl Hub {
         let qid = params["id"]
             .as_str()
             .and_then(|q| q.parse::<Uuid>().ok())
-            .ok_or_else(|| RpcError::new(-32602, "missing or invalid id"))?;
+            .ok_or_else(|| RpcError::of(ErrorKind::Invalid, "missing or invalid id"))?;
         let taken = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -2562,12 +2570,14 @@ impl Hub {
                 .queue
                 .iter()
                 .position(|q| q.id == Some(qid))
-                .ok_or_else(|| RpcError::new(-32002, "that message isn't queued any more"))?;
+                .ok_or_else(|| {
+                    RpcError::of(ErrorKind::Conflict, "that message isn't queued any more")
+                })?;
             if let Take::Remove = take {
                 self.store
                     .remove_message(id, qid)
                     .await
-                    .map_err(|e| RpcError::new(-32603, e.to_string()))?;
+                    .map_err(RpcError::internal)?;
             }
             let queued = state.queue.remove(index);
             let held = match take {
@@ -2967,8 +2977,8 @@ impl Hub {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         self.return_riding_notes(id, riding).await;
-        Err(RpcError::new(
-            -32002,
+        Err(RpcError::of(
+            ErrorKind::Unavailable,
             "couldn't deliver the message; send it again",
         ))
     }
@@ -3077,7 +3087,10 @@ impl Hub {
     /// Changes a session config option; the mode is fixed, and a model change sticks across restarts.
     pub async fn set_config_option(&self, id: Uuid, mut params: Value) -> Result<Value, RpcError> {
         if params["configId"] == "mode" {
-            return Err(RpcError::new(-32602, "sessions always run in auto mode"));
+            return Err(RpcError::of(
+                ErrorKind::Invalid,
+                "sessions always run in auto mode",
+            ));
         }
         let (agent, agent_session_id) = self.agent_for(id).await?;
         params["sessionId"] = json!(agent_session_id);
@@ -3982,7 +3995,10 @@ impl Hub {
             (state.agent.take(), queued)
         };
         for reply in queued.into_iter().filter_map(|q| q.reply) {
-            let _ = reply.send(Err(RpcError::new(-32002, "the session was stopped")));
+            let _ = reply.send(Err(RpcError::of(
+                ErrorKind::Conflict,
+                "the session was stopped",
+            )));
         }
         if let Some(agent) = agent {
             agent.close();

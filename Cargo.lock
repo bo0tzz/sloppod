@@ -4102,6 +4102,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sloppod-contracts",
+ "sqlx",
  "tokio",
  "tracing",
  "uuid",

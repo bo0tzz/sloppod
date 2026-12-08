@@ -121,7 +121,9 @@ async fn check(response: reqwest::Response) -> anyhow::Result<Value> {
     if !status.is_success() {
         bail!(
             "{status}: {}",
-            body["error"].as_str().unwrap_or("request failed")
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("request failed")
         );
     }
     Ok(body)
