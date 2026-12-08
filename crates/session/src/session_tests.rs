@@ -4970,3 +4970,31 @@ async fn a_new_agent_link_forgets_background_tasks() {
     h.hub.attach_agent(h.id, Arc::new(AgentConn::new(tx))).await;
     assert_eq!(h.hub.background_tasks(h.id).await, 0);
 }
+
+#[tokio::test]
+async fn a_session_nothing_needs_has_its_entry_dropped_once_quiet() {
+    let h = Harness::ready().await;
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 0, "its agent is linked");
+
+    let ui = h.hub.subscribe(h.id);
+    h.hub.detach_agent(h.id, &h.agent).await;
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 0, "a UI follows it");
+    drop(ui);
+
+    let _queued = h.prompt("Later");
+    while kept_texts(&h).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 0, "a message waits for its agent");
+    // Stopping it clears its queue; a stopped session needs nothing more.
+    h.hub.stop(h.id).await.unwrap();
+
+    assert_eq!(h.hub.drop_quiet(Duration::from_secs(60)), 0, "not quiet long enough");
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 1);
+    assert_eq!(h.hub.entries(), 0);
+
+    // The next call that needs it makes it afresh.
+    let agent = Arc::new(AgentConn::new(mpsc::unbounded_channel().0));
+    h.hub.attach_agent(h.id, agent).await;
+    assert_eq!(h.hub.entries(), 1);
+}

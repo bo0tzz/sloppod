@@ -494,6 +494,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     ) {
         return;
     }
+    let _open = state.connections.links.open();
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ToSupervisor>();
     let writer = tokio::spawn(async move {

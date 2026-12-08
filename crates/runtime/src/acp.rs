@@ -409,6 +409,7 @@ async fn forward_sessions(conn: &Conn, mut changes: broadcast::Receiver<Uuid>) {
 }
 
 async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
+    let _open = state.connections.acp.open();
     let (mut sink, mut stream) = socket.split();
     let (out, mut rx) = mpsc::channel::<Value>(64);
     let writer = tokio::spawn(async move {

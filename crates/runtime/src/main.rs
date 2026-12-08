@@ -40,6 +40,7 @@ mod pulls;
 mod quota;
 mod rebases;
 mod reconcile;
+mod replicas;
 mod reviews;
 mod room;
 mod secrets;
@@ -148,6 +149,10 @@ pub struct Inner {
     pub github_events: webhooks::Events,
     /// The sealers secrets a session asks for are sealed with (ADR 36).
     pub sealers: secrets::Sealers,
+    /// This process as one of the runtime's replicas (ADR 38), new each time it starts.
+    pub replica: uuid::Uuid,
+    /// The connections this replica holds open, for its gauges.
+    pub connections: metrics::Connections,
 }
 
 #[derive(Clone)]
@@ -299,6 +304,9 @@ async fn main() -> anyhow::Result<()> {
     let texts = Arc::new(texts::registry(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
+    let replica = uuid::Uuid::now_v7();
+    replicas::register(&db, replica, config.pod_ip).await;
+    tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -334,6 +342,8 @@ async fn main() -> anyhow::Result<()> {
         semantic,
         github_events: webhooks::Events::default(),
         sealers: secrets::Sealers::builtin(),
+        replica,
+        connections: Default::default(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -417,6 +427,10 @@ async fn main() -> anyhow::Result<()> {
                 reviews::withdraw_archived(&state).await;
                 reviews::sweep_kept_reviewers(&state).await;
                 lifecycle::restart_out_of_date(&state).await;
+                let dropped = state.hub.drop_quiet(QUIET);
+                if dropped > 0 {
+                    tracing::debug!(dropped, "dropped the live state of sessions nothing needs");
+                }
             }
         });
     }
@@ -431,6 +445,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
+                replicas::forget_dead(&state.db).await;
             }
         });
     }
@@ -569,6 +584,7 @@ async fn main() -> anyhow::Result<()> {
         result = authz => result??,
         () = stopping(&state) => {}
     }
+    replicas::deregister(&state.db, state.replica).await;
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
@@ -602,6 +618,9 @@ async fn stopping(state: &AppState) {
         );
     }
 }
+
+/// How long nothing needs a session before the hub drops its live state (ADR 38).
+const QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Brings session pods and policies back in line with the database after a restart.
 async fn reconcile(state: &AppState) {

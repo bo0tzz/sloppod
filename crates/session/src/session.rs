@@ -363,9 +363,39 @@ impl Live {
     }
 }
 
+/// Whether nothing needs the session's entry, read under the lock of the hub's entries: with the map's the only
+/// reference, nothing can take another until that's released, nor holds any of the entry's locks.
+fn unneeded(live: &Arc<Live>) -> bool {
+    if Arc::strong_count(live) > 1 {
+        return false;
+    }
+    {
+        let mut events = live.events.lock().expect("hub lock");
+        if events.as_ref().is_some_and(|tx| tx.receiver_count() > 0) {
+            return false;
+        }
+        // Its UIs have gone, so the channel's slots go too, whether or not the entry does.
+        *events = None;
+    }
+    let Ok(state) = live.state.try_lock() else {
+        return false;
+    };
+    state.agent.is_none()
+        && !state.turn_running
+        && state.queue.is_empty()
+        && state.in_flight.is_empty()
+        && state.permissions.is_empty()
+        && state.limited_until.is_none()
+        && state.restart_notice.is_none()
+}
+
 pub struct Live {
     pub id: Uuid,
-    events: broadcast::Sender<UiEvent>,
+    /// The session's updates to its UIs; made when the first subscribes, since a channel's slots are allocated up
+    /// front (about 360 KB) and most sessions a runtime touches have none.
+    events: StdMutex<Option<broadcast::Sender<UiEvent>>>,
+    /// Since when nothing has needed the entry, as [`Hub::drop_quiet`] last found; `None` while something does.
+    quiet_since: StdMutex<Option<tokio::time::Instant>>,
     state: Mutex<LiveState>,
     /// Held while the session is parked or woken, so the two never overlap.
     transition: Mutex<()>,
@@ -851,7 +881,8 @@ impl Hub {
             .or_insert_with(|| {
                 Arc::new(Live {
                     id,
-                    events: broadcast::channel(4096).0,
+                    events: StdMutex::default(),
+                    quiet_since: StdMutex::default(),
                     state: Mutex::default(),
                     transition: Mutex::default(),
                     egress: Mutex::default(),
@@ -877,7 +908,37 @@ impl Hub {
     }
 
     pub fn subscribe(&self, id: Uuid) -> broadcast::Receiver<UiEvent> {
-        self.live(id).events.subscribe()
+        self.live(id)
+            .events
+            .lock()
+            .expect("hub lock")
+            .get_or_insert_with(|| broadcast::channel(4096).0)
+            .subscribe()
+    }
+
+    /// How many sessions the hub holds an entry for.
+    pub fn entries(&self) -> usize {
+        self.sessions.lock().expect("hub lock").len()
+    }
+
+    /// Drops the entries of sessions nothing has needed for `quiet` (ADR 38): no link to their agent, no UI
+    /// subscribed, nothing queued, held or asked, no usage limit or restart notice pending, and nothing holding the
+    /// entry. What else they kept is what a runtime restart loses too (what the agent did last, the count of its
+    /// turns), and the next call that needs the session makes its entry afresh. Says how many went.
+    pub fn drop_quiet(&self, quiet: std::time::Duration) -> usize {
+        let now = tokio::time::Instant::now();
+        let mut sessions = self.sessions.lock().expect("hub lock");
+        let before = sessions.len();
+        sessions.retain(|_, live| {
+            let unneeded = unneeded(live);
+            let mut since = live.quiet_since.lock().expect("hub lock");
+            if !unneeded {
+                *since = None;
+                return true;
+            }
+            now.duration_since(*since.get_or_insert(now)) < quiet
+        });
+        before - sessions.len()
     }
 
     pub fn agent_capabilities(&self) -> Option<Value> {
@@ -889,7 +950,9 @@ impl Hub {
     }
 
     fn broadcast(&self, id: Uuid, event: UiEvent) {
-        let _ = self.live(id).events.send(event);
+        if let Some(events) = self.live(id).events.lock().expect("hub lock").as_ref() {
+            let _ = events.send(event);
+        }
     }
 
     /// Saves the session's phase and tells its UIs; a failure is logged. Where what happens next depends on the phase

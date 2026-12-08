@@ -1,10 +1,11 @@
 //! The runtime's own metrics (#487), exported over OTLP to where the deployment collects metrics, the same URL
 //! sessions' agents export theirs to. For now each usage-limited account's quota: how much of each window it has
 //! used and when that resets, whether its provider refuses it now, how many sessions are in a turn on it, and how many
-//! hold the slots of the autopilot run going on it. Graph autopilot (#543) reads its per-session rate back from these,
-//! rather than the runtime keeping a history of its own.
+//! hold the slots of the autopilot run going on it; and what each replica holds (ADR 38). Graph autopilot (#543) reads
+//! its per-session rate back from the quotas, rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -70,6 +71,7 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
     };
     let readings = Arc::new(Mutex::new(Readings::default()));
     register(&provider.meter("sloppod"), readings.clone());
+    register_replica(&provider.meter("sloppod"), state);
     let state = state.clone();
     tokio::spawn(async move {
         // Held here: dropping the provider would stop the export.
@@ -472,4 +474,88 @@ pub(crate) mod tests {
             running.in_turn[0].attributes
         );
     }
+}
+
+/// How many of a kind of connection are open now.
+#[derive(Debug, Default, Clone)]
+pub struct Counter(Arc<AtomicUsize>);
+
+impl Counter {
+    /// Counts one more open until what it returns is dropped.
+    pub fn open(&self) -> Opened {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Opened(self.0.clone())
+    }
+
+    pub fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// One open connection, counted until it's dropped.
+#[derive(Debug)]
+pub struct Opened(Arc<AtomicUsize>);
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The connections a replica holds open (ADR 38), for its gauges.
+#[derive(Debug, Default)]
+pub struct Connections {
+    /// Supervisor links.
+    pub links: Counter,
+    /// UIs' `/acp` connections.
+    pub acp: Counter,
+    /// Sessions' `/mcp` streams of changes to their tools.
+    pub mcp_streams: Counter,
+}
+
+/// The gauges of what this replica holds (ADR 38): its hub's entries and its open connections, each with the
+/// replica's id, so replicas can be told apart and their spread of sessions seen.
+fn register_replica(meter: &Meter, state: &AppState) {
+    let gauge = |name: &'static str,
+                 description: &'static str,
+                 unit: &'static str,
+                 read: Box<dyn Fn(&AppState) -> usize + Send + Sync>| {
+        let state = state.clone();
+        meter
+            .u64_observable_gauge(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                let replica = [KeyValue::new(
+                    "sloppod.runtime.replica",
+                    state.replica.to_string(),
+                )];
+                observer.observe(read(&state) as u64, &replica);
+            })
+            .build()
+    };
+    gauge(
+        "sloppod.runtime.hub_sessions",
+        "How many sessions the replica's hub holds live state for",
+        "{session}",
+        Box::new(|state| state.hub.entries()),
+    );
+    gauge(
+        "sloppod.runtime.links",
+        "How many supervisor links are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.links.get()),
+    );
+    gauge(
+        "sloppod.runtime.acp_connections",
+        "How many UI connections (/acp) are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.acp.get()),
+    );
+    gauge(
+        "sloppod.runtime.mcp_streams",
+        "How many sessions' /mcp streams of tool changes are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.mcp_streams.get()),
+    );
 }
