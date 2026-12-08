@@ -16,6 +16,8 @@ mod definitions;
 #[cfg(test)]
 mod elicitation_tests;
 mod endpoint;
+#[cfg(test)]
+mod evals;
 mod fetch;
 mod grants;
 mod highlights;
