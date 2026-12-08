@@ -609,4 +609,41 @@ mod tests {
         assert_eq!(replayed.len() as i64, HISTORY_PAGE);
         assert_eq!(replayed[0].0, seqs[2]);
     }
+    #[tokio::test]
+    async fn the_pages_of_a_load_and_its_history_join_into_the_whole_log() {
+        let store = Arc::new(MemoryStore::default());
+        let hub = Hub::new(store.clone());
+        let session = Uuid::new_v4();
+        let seqs = record(&store, session, 2 * HISTORY_PAGE as usize + 5).await;
+        record(&store, Uuid::new_v4(), 3).await;
+
+        let (latest, resumed) = replay_page(&hub, session, *seqs.last().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(!resumed);
+        let mut pages = vec![latest];
+        // Older pages, as a UI scrolling back asks for them (`_sloppod/history`), until one says there's none before it.
+        while let Some(before) = older_than(pages.last().unwrap()) {
+            pages.push(
+                hub.events_before(session, before, HISTORY_PAGE)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let joined: Vec<(i64, Value)> = pages
+            .into_iter()
+            .rev()
+            .flatten()
+            .map(|(seq, _, update)| (seq, update))
+            .collect();
+        let whole: Vec<(i64, Value)> = hub
+            .events_after(session, 0, i64::MAX, i64::MAX)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(seq, _, update)| (seq, update))
+            .collect();
+        assert_eq!(joined.len(), seqs.len());
+        assert_eq!(joined, whole);
+    }
 }

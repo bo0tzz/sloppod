@@ -4302,6 +4302,43 @@ async fn an_update_goes_out_with_its_place_in_the_log() {
 }
 
 #[tokio::test]
+async fn updates_recorded_at_once_go_out_in_the_order_of_the_log() {
+    let h = Harness::ready().await;
+    let mut events = h.hub.subscribe(h.id);
+    let chunk = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+    // The first is stored, then slow to come back; the second is stored after it, while it waits.
+    h.store.gate_appends.store(true, Ordering::SeqCst);
+    let first = {
+        let (hub, id, update) = (h.hub.clone(), h.id, chunk("first"));
+        tokio::spawn(async move { hub.record(id, update).await })
+    };
+    h.store.append_started.notified().await;
+    h.store.gate_appends.store(false, Ordering::SeqCst);
+    let second = {
+        let (hub, id, update) = (h.hub.clone(), h.id, chunk("second"));
+        tokio::spawn(async move { hub.record(id, update).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.store.appends_released.notify_one();
+    first.await.unwrap();
+    second.await.unwrap();
+    let mut sent = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let UiEvent::Notification {
+            message,
+            seq: Some(seq),
+        } = event
+            && message["method"] == "session/update"
+        {
+            sent.push((seq, message["params"]["update"]["content"]["text"].clone()));
+        }
+    }
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].0 < sent[1].0, "{sent:?}");
+    assert_eq!(sent[0].1, "first");
+}
+
+#[tokio::test]
 async fn a_release_while_parked_and_a_wake_dont_interleave() {
     let h = Harness::starting().await;
     h.store.set_phase(h.id, Phase::Parked).await.unwrap();

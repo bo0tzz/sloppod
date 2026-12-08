@@ -1729,6 +1729,9 @@ pub async fn append_event(
 ) -> sqlx::Result<(i64, DateTime<Utc>)> {
     // The event and its search index are stored together, so a stop between them can't leave the event unindexed.
     let mut tx = db.begin().await?;
+    crate::history::lock(&mut tx, id).await?;
+    let previous = crate::history::previous_event(&mut *tx, id, i64::MAX).await?;
+    let previous = previous.as_ref().map(|(seq, payload)| (*seq, payload));
     let (seq, at): (i64, DateTime<Utc>) = sqlx::query_as(
         "insert into session_events (session_id, payload) values ($1, $2) returning seq, created_at",
     )
@@ -1736,21 +1739,28 @@ pub async fn append_event(
     .bind(payload)
     .fetch_one(&mut *tx)
     .await?;
-    sqlx::query(
-        "update sessions set updated_at = now(), active_at = now(), \
-         reply_seq = case when $3 then $2 else reply_seq end where id = $1",
+    // A chunk that carries on a message costs the log a row and nothing else: the session's row and the search index
+    // are written once a message, at its start and end (#64).
+    if previous.is_some_and(|(_, previous)| crate::history::continues(previous, payload)) {
+        tx.commit().await?;
+        return Ok((seq, at));
+    }
+    let replied = previous.filter(|(_, p)| p["sessionUpdate"] == "agent_message_chunk");
+    touch(
+        &mut tx,
+        id,
+        if payload["sessionUpdate"] == "agent_message_chunk" {
+            Some(seq)
+        } else {
+            replied.map(|(seq, _)| seq)
+        },
     )
-    .bind(id)
-    .bind(seq)
-    .bind(payload["sessionUpdate"] == "agent_message_chunk")
-    .execute(&mut *tx)
     .await?;
-    crate::history::lock(&mut tx, id).await?;
     // What's searched is derived from the log: an index that fails costs the event a place in search, not the event
     // its place in the log. The failure is kept to be tried again (`history::reconcile`).
     let mut indexing = sqlx::Acquire::begin(&mut *tx).await?;
-    match crate::history::index(&mut indexing, id, seq, payload).await {
-        Ok(()) => indexing.commit().await?,
+    match crate::history::index(&mut indexing, id, seq, payload, previous).await {
+        Ok(_) => indexing.commit().await?,
         Err(e) => {
             tracing::warn!(session = %id, seq, error = %e, "indexing an event for search; it will be tried again");
             indexing.rollback().await?;
@@ -1763,6 +1773,42 @@ pub async fn append_event(
     }
     tx.commit().await?;
     Ok((seq, at))
+}
+
+/// Notes on the session's row that its log moved: when, and where the agent's latest reply reaches if it moved.
+async fn touch(db: &mut sqlx::PgConnection, id: Uuid, reply: Option<i64>) -> sqlx::Result<()> {
+    sqlx::query(
+        "update sessions set updated_at = now(), active_at = now(), reply_seq = coalesce($2, reply_seq) where id = $1",
+    )
+    .bind(id)
+    .bind(reply)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Ends the message the session's log ends in, if it does, as the next event would: indexes it for search, and notes
+/// it on the session's row. For when nothing follows it yet, at a turn's end.
+pub async fn close_message(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    crate::history::lock(&mut tx, id).await?;
+    let Some((last, payload)) = crate::history::previous_event(&mut *tx, id, i64::MAX).await?
+    else {
+        return Ok(());
+    };
+    if payload["sessionUpdate"] == "agent_message_chunk" {
+        touch(&mut tx, id, Some(last)).await?;
+    }
+    let mut indexing = sqlx::Acquire::begin(&mut *tx).await?;
+    match crate::history::close(&mut indexing, id).await {
+        Ok(_) => indexing.commit().await?,
+        Err(e) => {
+            // The next event, or `history::reconcile` at the next start, indexes it.
+            tracing::warn!(session = %id, seq = last, error = %e, "indexing a message for search");
+            indexing.rollback().await?;
+        }
+    }
+    tx.commit().await
 }
 
 /// The sequence number of the session's latest event; 0 when it has none.

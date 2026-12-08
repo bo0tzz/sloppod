@@ -44,6 +44,10 @@ pub trait SessionStore: Send + Sync {
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
     /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
     async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)>;
+    /// Ends the message the session's log ends in, if it does, at a turn's end (`db::close_message`).
+    async fn close_message(&self, _id: Uuid) -> sqlx::Result<()> {
+        Ok(())
+    }
     /// The sequence number of the session's latest event; 0 when it has none.
     async fn last_event(&self, id: Uuid) -> sqlx::Result<i64>;
     /// Whether the session has a user message with this id, as its UI gave it.
@@ -166,6 +170,10 @@ impl SessionStore for PgStore {
 
     async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)> {
         db::append_event(&self.0, id, payload).await
+    }
+
+    async fn close_message(&self, id: Uuid) -> sqlx::Result<()> {
+        db::close_message(&self.0, id).await
     }
 
     async fn last_event(&self, id: Uuid) -> sqlx::Result<i64> {
@@ -320,7 +328,8 @@ pub mod memory {
         pub gate_reads: std::sync::atomic::AtomicBool,
         pub read_started: tokio::sync::Notify,
         pub reads_released: tokio::sync::Notify,
-        /// Holds recording an event until `appends_released`; says when one reaches it with `append_started`.
+        /// Holds recording an event, once it has its sequence number, until `appends_released`; says when one reaches
+        /// it with `append_started`.
         pub gate_appends: std::sync::atomic::AtomicBool,
         pub append_started: tokio::sync::Notify,
         pub appends_released: tokio::sync::Notify,
@@ -420,17 +429,20 @@ pub mod memory {
             id: Uuid,
             payload: &Value,
         ) -> sqlx::Result<(i64, DateTime<Utc>)> {
-            if self.gate_appends.load(std::sync::atomic::Ordering::SeqCst) {
-                self.append_started.notify_one();
-                self.appends_released.notified().await;
-            }
-            let mut events = self.events.lock().unwrap();
-            let seq = events.len() as i64 + 1;
-            events.push((id, seq, payload.clone()));
+            let seq = {
+                let mut events = self.events.lock().unwrap();
+                let seq = events.len() as i64 + 1;
+                events.push((id, seq, payload.clone()));
+                seq
+            };
             if payload["sessionUpdate"] == "agent_message_chunk"
                 && let Some(row) = self.sessions.lock().unwrap().get_mut(&id)
             {
                 row.reply_seq = Some(seq);
+            }
+            if self.gate_appends.load(std::sync::atomic::Ordering::SeqCst) {
+                self.append_started.notify_one();
+                self.appends_released.notified().await;
             }
             Ok((seq, at(seq)))
         }

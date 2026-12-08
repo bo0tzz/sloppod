@@ -273,53 +273,136 @@ async fn open_row(
     }))
 }
 
-/// Adds the event just stored as `seq` to the session's search index, `session_text`. Chunks of one message are
-/// separate events, so a chunk joins the row of the event before it when that was a chunk of the same message: a
-/// search then finds phrases that span chunks, and a hit's `seq` is where the message starts. The rows are built as the
-/// log is written, rather than generated from it, because the log has no one row per message to generate from.
+/// Whether the event `payload` carries on the message the event just before it, `previous`, was a chunk of: the two
+/// are chunks of one message, so `payload` joins its row of the index once that message ends.
+pub fn continues(previous: &Value, payload: &Value) -> bool {
+    match (piece(previous), piece(payload)) {
+        (Some(previous), Some(piece)) => {
+            piece.block.is_some() && previous.role == piece.role && previous.block == piece.block
+        }
+        _ => false,
+    }
+}
+
+/// Whether the event is a chunk of a message, which is indexed once the message ends.
+fn is_chunk(payload: &Value) -> bool {
+    piece(payload).is_some_and(|p| p.block.is_some())
+}
+
+/// The session's event just before `seq`, if there is one.
+pub async fn previous_event(
+    db: impl sqlx::PgExecutor<'_>,
+    session: Uuid,
+    seq: i64,
+) -> sqlx::Result<Option<(i64, Value)>> {
+    sqlx::query_as(
+        "select seq, payload from session_events where session_id = $1 and seq < $2 order by seq desc limit 1",
+    )
+    .bind(session)
+    .bind(seq)
+    .fetch_optional(db)
+    .await
+}
+
+/// Adds the event just stored as `seq` to the session's search index, `session_text`, given the event before it.
+/// Chunks of one message are separate events, and a message is a row, so a search finds phrases that span chunks and a
+/// hit's `seq` is where the message starts. A message's row is written once, when it ends: at the next event that
+/// isn't one of its chunks, or the turn's end ([`close`]). Rewriting it at every chunk, with its full-text and trigram
+/// entries, cost each chunk more the longer the message grew (#64). The rows are built as the log is written, rather
+/// than generated from it, because the log has no one row per message to generate from.
 pub async fn index(
     db: &mut sqlx::PgConnection,
     session: Uuid,
     seq: i64,
     payload: &Value,
-) -> sqlx::Result<()> {
-    let Some(piece) = piece(payload) else {
-        return Ok(());
-    };
-    if piece.block.is_some() {
-        let previous: Option<i64> = sqlx::query_scalar(
-            "select max(seq) from session_events where session_id = $1 and seq < $2",
-        )
-        .bind(session)
-        .bind(seq)
-        .fetch_one(&mut *db)
-        .await?;
-        if let Some(previous) = previous
-            && let Some((first, open)) = open_row(&mut *db, session, previous).await?
-            && joins(&open, &piece)
-        {
-            sqlx::query(
-                "update session_text set body = body || $3, last_seq = $4 where session_id = $1 and seq = $2",
-            )
-            .bind(session)
-            .bind(first)
-            .bind(format!("{}{}", piece.separator(), piece.text))
-            .bind(seq)
-            .execute(&mut *db)
-            .await?;
-            return Ok(());
+    previous: Option<(i64, &Value)>,
+) -> sqlx::Result<bool> {
+    let mut wrote = false;
+    if let Some((before, previous)) = previous {
+        if continues(previous, payload) {
+            return Ok(false);
+        }
+        if is_chunk(previous) {
+            wrote = index_message(&mut *db, session, before).await?;
         }
     }
-    insert_row(
-        db,
-        session,
-        seq,
-        seq,
-        piece.role,
-        piece.block.as_deref(),
-        &piece.text,
+    match piece(payload) {
+        Some(piece) if piece.block.is_none() => {
+            insert_row(db, session, seq, seq, piece.role, None, &piece.text).await?;
+            Ok(true)
+        }
+        _ => Ok(wrote),
+    }
+}
+
+/// Indexes the message the session's log ends in, if it ends in a chunk of one: what the next event would do, for
+/// when none follows yet, at a turn's end.
+pub async fn close(db: &mut sqlx::PgConnection, session: Uuid) -> sqlx::Result<bool> {
+    match previous_event(&mut *db, session, i64::MAX).await? {
+        Some((last, payload)) if is_chunk(&payload) => index_message(db, session, last).await,
+        _ => Ok(false),
+    }
+}
+
+/// Indexes the message whose last chunk is the event `end`, as far as no row covers it yet: a row that covers its
+/// start (indexed chunk by chunk by an older runtime) is carried on.
+async fn index_message(db: &mut sqlx::PgConnection, session: Uuid, end: i64) -> sqlx::Result<bool> {
+    // Its chunks, newest first, back to the event before the message.
+    let mut chunks: Vec<(i64, Value)> = Vec::new();
+    let mut before = end + 1;
+    'back: loop {
+        let page: Vec<(i64, Value)> = sqlx::query_as(
+            "select seq, payload from session_events where session_id = $1 and seq < $2 order by seq desc limit $3",
+        )
+        .bind(session)
+        .bind(before)
+        .bind(PAGE)
+        .fetch_all(&mut *db)
+        .await?;
+        let full = page.len() as i64 == PAGE;
+        for (seq, payload) in page {
+            let joins = match chunks.last() {
+                None => is_chunk(&payload),
+                Some((_, later)) => continues(&payload, later),
+            };
+            if !joins {
+                break 'back;
+            }
+            before = seq;
+            chunks.push((seq, payload));
+        }
+        if !full {
+            break;
+        }
+    }
+    chunks.reverse();
+    let Some(&(start, _)) = chunks.first() else {
+        return Ok(false);
+    };
+    let covered: Option<i64> = sqlx::query_scalar(
+        "select max(last_seq) from session_text where session_id = $1 and last_seq >= $2 and last_seq <= $3",
     )
-    .await
+    .bind(session)
+    .bind(start)
+    .bind(end)
+    .fetch_one(&mut *db)
+    .await?;
+    let current = match covered {
+        Some(last) if last >= end => return Ok(false),
+        Some(last) => open_row(&mut *db, session, last)
+            .await?
+            .map(|(first, open)| Building::stored(first, last, open)),
+        None => None,
+    };
+    let previous = covered.unwrap_or(start - 1);
+    let rest = chunks
+        .into_iter()
+        .filter(|(seq, _)| *seq > previous)
+        .map(|(seq, payload)| (seq, piece(&payload)));
+    for building in assemble(current, previous, rest) {
+        building.write(&mut *db, session).await?;
+    }
+    Ok(true)
 }
 
 async fn insert_row(
@@ -354,7 +437,7 @@ const BACKFILL_BATCH: i64 = 2_000;
 /// Whether the backfill has registered the sessions it has to index. Until it has, a search can't say which are done.
 static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A row the backfill is building: new, or the end of one already stored that it carries on.
+/// A row being built: new, or the end of one already stored that it carries on.
 struct Building {
     /// The stored row it adds to, by its first seq, if it does.
     stored: Option<i64>,
@@ -366,6 +449,17 @@ struct Building {
 }
 
 impl Building {
+    /// The stored row from `first` to `last`, to carry on.
+    fn stored(first: i64, last: i64, open: Open) -> Self {
+        Self {
+            stored: Some(first),
+            seq: first,
+            last_seq: last,
+            open,
+            body: String::new(),
+        }
+    }
+
     async fn write(self, db: &mut sqlx::PgConnection, session: Uuid) -> sqlx::Result<()> {
         match self.stored {
             Some(first) => {
@@ -396,49 +490,16 @@ impl Building {
     }
 }
 
-/// Indexes the next `batch` events of a session that the backfill hasn't, in one transaction with the note of how far
-/// it got, so a stop in the middle loses nothing and repeats nothing. Returns whether it has more to do.
-async fn backfill_batch(db: &PgPool, session: Uuid, batch: i64) -> sqlx::Result<bool> {
-    let mut tx = db.begin().await?;
-    let Some((upto, done_to)): Option<(i64, i64)> = sqlx::query_as(
-        "select upto, done_to from session_text_backfill where session_id = $1 for update",
-    )
-    .bind(session)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        return Ok(false);
-    };
-    if done_to >= upto {
-        return Ok(false);
-    }
-    let events = sqlx::query(
-        "select seq, payload from session_events where session_id = $1 and seq > $2 and seq <= $3 order by seq limit $4",
-    )
-    .bind(session)
-    .bind(done_to)
-    .bind(upto)
-    .bind(batch)
-    .fetch_all(&mut *tx)
-    .await?;
-    // The row the events before this batch ended in, which the first of them may carry on.
-    let mut current: Option<Building> = match done_to {
-        0 => None,
-        last => open_row(&mut *tx, session, last)
-            .await?
-            .map(|(first, open)| Building {
-                stored: Some(first),
-                seq: first,
-                last_seq: last,
-                open,
-                body: String::new(),
-            }),
-    };
+/// The rows that events in order make, each event with what it says as text, if anything: `current` is the row the
+/// event `previous`, just before them, ended in, which the first may carry on.
+fn assemble(
+    mut current: Option<Building>,
+    mut previous: i64,
+    events: impl IntoIterator<Item = (i64, Option<Piece>)>,
+) -> Vec<Building> {
     let mut finished = Vec::new();
-    let mut previous = done_to;
-    for event in &events {
-        let seq: i64 = event.get(0);
-        if let Some(piece) = piece(&event.get::<Value, _>(1)) {
+    for (seq, piece) in events {
+        if let Some(piece) = piece {
             let carries = current
                 .as_ref()
                 .is_some_and(|c| c.last_seq == previous && joins(&c.open, &piece));
@@ -466,7 +527,45 @@ async fn backfill_batch(db: &PgPool, session: Uuid, batch: i64) -> sqlx::Result<
         previous = seq;
     }
     finished.extend(current);
-    for building in finished {
+    finished
+}
+
+/// Indexes the next `batch` events of a session that the backfill hasn't, in one transaction with the note of how far
+/// it got, so a stop in the middle loses nothing and repeats nothing. Returns whether it has more to do.
+async fn backfill_batch(db: &PgPool, session: Uuid, batch: i64) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    let Some((upto, done_to)): Option<(i64, i64)> = sqlx::query_as(
+        "select upto, done_to from session_text_backfill where session_id = $1 for update",
+    )
+    .bind(session)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(false);
+    };
+    if done_to >= upto {
+        return Ok(false);
+    }
+    let events = sqlx::query(
+        "select seq, payload from session_events where session_id = $1 and seq > $2 and seq <= $3 order by seq limit $4",
+    )
+    .bind(session)
+    .bind(done_to)
+    .bind(upto)
+    .bind(batch)
+    .fetch_all(&mut *tx)
+    .await?;
+    // The row the events before this batch ended in, which the first of them may carry on.
+    let current = match done_to {
+        0 => None,
+        last => open_row(&mut *tx, session, last)
+            .await?
+            .map(|(first, open)| Building::stored(first, last, open)),
+    };
+    let pieces = events
+        .iter()
+        .map(|e| (e.get::<i64, _>(0), piece(&e.get::<Value, _>(1))));
+    for building in assemble(current, done_to, pieces) {
         building.write(&mut tx, session).await?;
     }
     let reached = events.last().map_or(upto, |e| e.get::<i64, _>(0));
@@ -594,8 +693,9 @@ pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
         if let Some(payload) = payload
             && !covered(&mut tx, session, seq).await?
         {
-            index(&mut tx, session, seq, &payload).await?;
-            indexed += 1;
+            let previous = previous_event(&mut *tx, session, seq).await?;
+            let previous = previous.as_ref().map(|(seq, payload)| (*seq, payload));
+            indexed += u64::from(index(&mut tx, session, seq, &payload, previous).await?);
         }
         sqlx::query("delete from session_text_gaps where session_id = $1 and seq = $2")
             .bind(session)
@@ -620,32 +720,41 @@ pub async fn reconcile(db: &PgPool) -> sqlx::Result<u64> {
     Ok(indexed)
 }
 
-/// Indexes a session's events after `after` that no row covers yet. Under the session's lock, the one a live append
-/// takes too, so an event stored and indexed while this runs is seen as covered and not indexed twice.
+/// Indexes a session's events after `after` that no row covers yet, and the message its log ends in. Under the
+/// session's lock, the one a live append takes too, so an event stored and indexed while this runs is seen as covered
+/// and not indexed twice.
 async fn recover_tail(db: &PgPool, session: Uuid, mut after: i64) -> sqlx::Result<u64> {
     let mut indexed = 0;
     loop {
         let mut tx = db.begin().await?;
         lock(&mut tx, session).await?;
-        let events = sqlx::query(
-            "select seq, payload from session_events where session_id = $1 and seq > $2 order by seq limit $3",
+        let events: Vec<(i64, Value)> = sqlx::query_as(
+            "select seq, payload from session_events where session_id = $1 and seq >= $2 order by seq limit $3",
         )
         .bind(session)
         .bind(after)
-        .bind(BACKFILL_BATCH)
+        .bind(BACKFILL_BATCH + 1)
         .fetch_all(&mut *tx)
         .await?;
-        for event in &events {
-            let seq: i64 = event.get(0);
-            let payload: Value = event.get(1);
-            if piece(&payload).is_some() && !covered(&mut tx, session, seq).await? {
-                index(&mut tx, session, seq, &payload).await?;
-                indexed += 1;
+        let first = usize::from(events.first().is_some_and(|(seq, _)| *seq == after));
+        for i in first..events.len() {
+            let (seq, payload) = &events[i];
+            let previous = i.checked_sub(1).map(|p| (events[p].0, &events[p].1));
+            // An event that ends a message indexes it, whether or not it says anything itself; a chunk waits for its
+            // message's end.
+            let ends = previous.is_some_and(|(_, p)| is_chunk(p) && !continues(p, payload));
+            let says = piece(payload).is_some_and(|p| p.block.is_none());
+            if ends || (says && !covered(&mut tx, session, *seq).await?) {
+                indexed += u64::from(index(&mut tx, session, *seq, payload, previous).await?);
             }
-            after = seq;
+            after = *seq;
+        }
+        let more = events.len() - first == BACKFILL_BATCH as usize;
+        if !more {
+            indexed += u64::from(close(&mut tx, session).await?);
         }
         tx.commit().await?;
-        if (events.len() as i64) < BACKFILL_BATCH {
+        if !more {
             return Ok(indexed);
         }
     }
@@ -2226,7 +2335,10 @@ mod db_tests {
                 json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
             }
         };
-        db::append_event(db, session.id, &update).await.unwrap().0
+        let seq = db::append_event(db, session.id, &update).await.unwrap().0;
+        // As at the end of a turn, so what was said is searchable.
+        db::close_message(db, session.id).await.unwrap();
+        seq
     }
 
     async fn ask(
@@ -2814,6 +2926,9 @@ mod db_tests {
                     .collect::<Vec<_>>()
             }
         };
+        for s in [&a, &b] {
+            db::close_message(&db, s.id).await.unwrap();
+        }
         let live = rows(&db).await;
         assert_eq!(live.iter().filter(|r| r.0 == a.id).count(), 12, "{live:?}");
         assert!(live.iter().any(|r| r.5.ends_with("needleword")));
@@ -2909,6 +3024,7 @@ mod db_tests {
         db::append_event(&db, live.id, &agent("indexed live"))
             .await
             .unwrap();
+        db::close_message(&db, live.id).await.unwrap();
         sqlx::query("delete from session_text_backfill")
             .execute(&db)
             .await
@@ -2964,6 +3080,102 @@ mod db_tests {
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_message_is_indexed_and_noted_on_the_session_once_it_ends(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let agent = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        let session = |db: PgPool| async move {
+            sqlx::query_as::<_, (Option<i64>, bool)>(
+                "select reply_seq, updated_at > now() - interval '1 hour' from sessions where id = $1",
+            )
+            .bind(me.id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        let rows = |db: PgPool| async move {
+            sqlx::query_as::<_, (i64, i64, String)>(
+                "select seq, last_seq, body from session_text where session_id = $1 order by seq",
+            )
+            .bind(me.id)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        };
+        let (first, _) = db::append_event(&db, me.id, &agent("Hello")).await.unwrap();
+        assert_eq!(session(db.clone()).await, (Some(first), true));
+        sqlx::query("update sessions set updated_at = now() - interval '1 day' where id = $1")
+            .bind(me.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        // The chunks that carry the message on touch neither the session's row nor the index.
+        db::append_event(&db, me.id, &agent(" there"))
+            .await
+            .unwrap();
+        let (last, _) = db::append_event(&db, me.id, &agent(", you")).await.unwrap();
+        assert_eq!(session(db.clone()).await, (Some(first), false));
+        assert_eq!(rows(db.clone()).await, []);
+        // What comes next ends it: one row, and the reply reaching its last chunk.
+        let (tool, _) = db::append_event(
+            &db,
+            me.id,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read it"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session(db.clone()).await, (Some(last), true));
+        assert_eq!(
+            rows(db.clone()).await,
+            [
+                (first, last, "Hello there, you".to_owned()),
+                (tool, tool, "Read it".to_owned())
+            ]
+        );
+        // A turn's last message is ended by the turn's end, with nothing after it.
+        let (closing, _) = db::append_event(&db, me.id, &agent("Done")).await.unwrap();
+        db::append_event(&db, me.id, &agent(".")).await.unwrap();
+        db::close_message(&db, me.id).await.unwrap();
+        let (end, _) = db::append_event(&db, me.id, &agent("!")).await.unwrap();
+        db::close_message(&db, me.id).await.unwrap();
+        db::close_message(&db, me.id).await.unwrap();
+        assert_eq!(
+            rows(db.clone()).await[2],
+            (closing, end, "Done.!".to_owned())
+        );
+        assert_eq!(rows(db.clone()).await.len(), 3);
+        assert_eq!(session(db.clone()).await.0, Some(end));
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn a_message_an_older_runtime_indexed_chunk_by_chunk_is_carried_on(db: PgPool) {
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let agent = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
+        // Its first chunk stored and indexed as it came, before this runtime started.
+        let (first,): (i64,) = sqlx::query_as(
+            "insert into session_events (session_id, payload) values ($1, $2) returning seq",
+        )
+        .bind(me.id)
+        .bind(agent("Half"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        insert_row(&db, me.id, first, first, "agent", Some(""), "Half")
+            .await
+            .unwrap();
+        let (last, _) = db::append_event(&db, me.id, &agent(" and half"))
+            .await
+            .unwrap();
+        db::close_message(&db, me.id).await.unwrap();
+        let rows: Vec<(i64, i64, String)> =
+            sqlx::query_as("select seq, last_seq, body from session_text where session_id = $1")
+                .bind(me.id)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(first, last, "Half and half".to_owned())]);
+    }
+
+    #[sqlx::test(migrator = "db::MIGRATOR")]
     async fn recovering_a_tail_does_not_index_again_what_was_indexed_meanwhile(db: PgPool) {
         let me = make(&db, "alice", "me", None, vec![]).await;
         let agent = |text: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}});
@@ -2975,6 +3187,7 @@ mod db_tests {
         // writer stores and indexes two chunks that merge into one row.
         db::append_event(&db, me.id, &agent("two ")).await.unwrap();
         db::append_event(&db, me.id, &agent("three")).await.unwrap();
+        db::close_message(&db, me.id).await.unwrap();
         let rows = || {
             let db = db.clone();
             async move {
