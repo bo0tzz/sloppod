@@ -77,6 +77,14 @@ pub trait SessionStore: Send + Sync {
     ) -> sqlx::Result<Vec<(i64, DateTime<Utc>, Value)>>;
     /// Keeps a session's queued messages, `{id, blocks}` each, replacing what was kept; none clears them.
     async fn save_queue(&self, id: Uuid, queue: &[Value]) -> sqlx::Result<()>;
+    /// Keeps a session's queue with a notice that must land once (ADR 38), if its producer still has the claim the
+    /// notice was produced under and the queue hasn't taken it before; says whether it was kept. `false` keeps nothing.
+    async fn save_queue_once(
+        &self,
+        id: Uuid,
+        queue: &[Value],
+        receipt: &crate::notices::Receipt,
+    ) -> sqlx::Result<bool>;
     /// Every session's kept queue, for after a restart.
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>>;
     /// Keeps questions the session's agent asked with `ask_user`, until they're answered.
@@ -223,6 +231,15 @@ impl SessionStore for PgStore {
         db::save_queue(&self.0, id, queue).await
     }
 
+    async fn save_queue_once(
+        &self,
+        id: Uuid,
+        queue: &[Value],
+        receipt: &crate::notices::Receipt,
+    ) -> sqlx::Result<bool> {
+        crate::notices::save_queue_once(&self.0, id, queue, receipt).await
+    }
+
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
         db::queues(&self.0).await
     }
@@ -293,6 +310,8 @@ pub mod memory {
         events: Mutex<Vec<(Uuid, i64, Value)>>,
         /// Sessions' kept queues.
         pub queues: Mutex<HashMap<Uuid, Vec<Value>>>,
+        /// The notices sessions' queues have taken, by session and notice id, for notices that must land once.
+        pub receipts: Mutex<HashSet<(Uuid, String)>>,
         /// The MCP servers sessions' agents were restarted for and haven't had yet.
         pub tools_due: Mutex<HashMap<Uuid, Vec<String>>>,
         /// Messages taken back out of sessions' queues.
@@ -542,6 +561,30 @@ pub mod memory {
                 queues.insert(id, queue.to_vec());
             }
             Ok(())
+        }
+
+        async fn save_queue_once(
+            &self,
+            id: Uuid,
+            queue: &[Value],
+            receipt: &crate::notices::Receipt,
+        ) -> sqlx::Result<bool> {
+            if self
+                .fail_saving_queues
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            if !self
+                .receipts
+                .lock()
+                .unwrap()
+                .insert((id, receipt.notice_id()))
+            {
+                return Ok(false);
+            }
+            self.save_queue(id, queue).await?;
+            Ok(true)
         }
 
         async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {

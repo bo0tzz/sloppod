@@ -17,6 +17,15 @@ pub const DEAD_AFTER: Duration = Duration::from_secs(20);
 /// own at once; this is for those that didn't get to.
 pub const FORGET_AFTER: Duration = Duration::from_secs(24 * 3600);
 
+/// SQL that says whether the claim whose replica is in `column` lapsed (ADR 38): it was never taken, or the replica that
+/// took it is dead or gone. `dead` is the parameter bound to [`DEAD_AFTER`] in seconds.
+pub fn lapsed(column: &str, dead: &str) -> String {
+    format!(
+        "({column} is null or not exists (select 1 from runtime_replicas r \
+         where r.id = {column} and r.heartbeat_at > now() - make_interval(secs => {dead})))"
+    )
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct ReplicaRow {
     pub id: Uuid,

@@ -20,6 +20,7 @@ use crate::db::SessionRow;
 use crate::limits;
 use crate::store::SessionStore;
 use sloppod_base::api_error::ErrorKind;
+use sloppod_db::notices::Receipt;
 
 #[derive(Clone, Debug)]
 pub enum UiEvent {
@@ -189,6 +190,37 @@ impl TurnEnd {
 /// What a session that waited for its usage limit is told when it carries on.
 pub const LIMIT_RESET_NOTICE: &str = "sloppod: your last turn stopped at the account's usage limit, which should have \
      reset by now. Carry on where you left off.";
+
+/// The session's queue as it's kept: what's held on its way to the agent, then what waits.
+fn stored_queue(state: &LiveState) -> Vec<Value> {
+    state
+        .in_flight
+        .iter()
+        .flat_map(|held| {
+            held.stored.iter().map(|q| {
+                let mut q = q.clone();
+                q["held"] =
+                    json!({"batch": held.key, "request": held.request, "steer": held.steer});
+                q
+            })
+        })
+        .chain(state.queue.iter().map(stored))
+        .collect()
+}
+
+/// Holds `batch` on its way to the agent, under a new key; keeping the queue is the caller's.
+fn push_held(state: &mut LiveState, batch: &[Queued]) -> Uuid {
+    let key = Uuid::new_v4();
+    state.in_flight.push(Held {
+        key,
+        request: None,
+        restored: false,
+        turn: false,
+        steer: false,
+        stored: batch.iter().map(stored).collect(),
+    });
+    key
+}
 
 /// A batch of prompts on its way to the agent.
 struct Held {
@@ -1842,20 +1874,7 @@ impl Hub {
     /// Keeps the session's queue in the store as it is now, so a restart doesn't lose it (#39). Called under the
     /// session's state lock, right after the queue changes. Says whether it was kept.
     async fn save_queue(&self, id: Uuid, state: &LiveState) -> bool {
-        let stored: Vec<Value> = state
-            .in_flight
-            .iter()
-            .flat_map(|held| {
-                held.stored.iter().map(|q| {
-                    let mut q = q.clone();
-                    q["held"] =
-                        json!({"batch": held.key, "request": held.request, "steer": held.steer});
-                    q
-                })
-            })
-            .chain(state.queue.iter().map(stored))
-            .collect();
-        match self.store.save_queue(id, &stored).await {
+        match self.store.save_queue(id, &stored_queue(state)).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(session = %id, error = %e, "keeping the session's queue");
@@ -1889,15 +1908,7 @@ impl Hub {
         if batch.is_empty() {
             return (None, true);
         }
-        let key = Uuid::new_v4();
-        state.in_flight.push(Held {
-            key,
-            request: None,
-            restored: false,
-            turn: false,
-            steer: false,
-            stored: batch.iter().map(stored).collect(),
-        });
+        let key = push_held(state, batch);
         let kept = self.save_queue(id, state).await;
         (Some(key), kept)
     }
@@ -3099,17 +3110,37 @@ impl Hub {
         summary: Option<String>,
         act: bool,
     ) -> bool {
+        self.tell_once(id, text, summary, act, None).await
+    }
+
+    /// Tells the agent news it has to act on, as [`Hub::notify`] does, that must land once however many times it's sent
+    /// (ADR 38): it's queued only if its producer still has the claim `receipt` names and the session's queue hasn't
+    /// taken it before, in one transaction with keeping the queue. A copy that fails either is dropped, as if it had been
+    /// told. Says whether the session has it: `false` only when keeping the queue failed, which leaves nothing behind,
+    /// for the producer to try again.
+    pub async fn notify_once(self: &Arc<Self>, id: Uuid, text: String, receipt: &Receipt) -> bool {
+        self.tell_once(id, text, None, true, Some(receipt)).await
+    }
+
+    async fn tell_once(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        summary: Option<String>,
+        act: bool,
+        receipt: Option<&Receipt>,
+    ) -> bool {
         let mut notice = notice_queued(&text);
         let blocks = notice.blocks.clone();
         // A turn of its own would take back a session's finish for news it has nothing to do about, so the session
         // wouldn't settle.
         let finished = !act
             && matches!(self.store.get_session(id).await, Ok(Some(row)) if row.finished_at.is_some());
-        let (delivery, kept) = {
+        let (delivery, kept) = 'told: {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             let up = state.agent.is_some() && state.agent_session_id.is_some();
-            if !up
+            let delivery = if !up
                 || (state.limited_until.is_some() && !state.turn_running)
                 || (finished && !state.turn_running)
             {
@@ -3120,21 +3151,61 @@ impl Hub {
                     notice.ride_along = true;
                 }
                 state.enqueue(notice);
-                let kept = self.save_queue(id, &state).await;
-                (Delivery::Queued(wake), kept)
+                Delivery::Queued(wake)
             } else if state.turn_running {
-                let (held, kept) = self
-                    .hold_kept(id, &mut state, std::slice::from_ref(&notice))
-                    .await;
-                (Delivery::Steer(held), kept)
+                Delivery::Steer(Some(push_held(&mut state, std::slice::from_ref(&notice))))
             } else {
                 state.turn_running = true;
-                let (held, kept) = self
-                    .hold_kept(id, &mut state, std::slice::from_ref(&notice))
-                    .await;
-                (Delivery::Turn(state.agent.clone(), notice, held), kept)
+                let held = push_held(&mut state, std::slice::from_ref(&notice));
+                Delivery::Turn(state.agent.clone(), notice, Some(held))
+            };
+            let Some(receipt) = receipt else {
+                let kept = self.save_queue(id, &state).await;
+                break 'told (delivery, kept);
+            };
+            match self
+                .store
+                .save_queue_once(id, &stored_queue(&state), receipt)
+                .await
+            {
+                Ok(true) => (delivery, true),
+                // Nothing was kept, so nothing goes: a copy is dropped, and a failure leaves it to the producer.
+                dropped => {
+                    match delivery {
+                        Delivery::Queued(_) => {
+                            state.queue.pop();
+                        }
+                        Delivery::Steer(held) => state.in_flight.retain(|h| Some(h.key) != held),
+                        Delivery::Turn(_, _, held) => {
+                            state.in_flight.retain(|h| Some(h.key) != held);
+                            state.turn_running = false;
+                        }
+                    }
+                    return match dropped {
+                        Ok(_) => {
+                            tracing::info!(session = %id, notice = %receipt.notice_id(), "dropped a copy of a notice");
+                            true
+                        }
+                        Err(e) => {
+                            tracing::warn!(session = %id, error = %e, "keeping the session's queue");
+                            false
+                        }
+                    };
+                }
             }
         };
+        self.deliver(id, delivery, blocks, summary, kept).await
+    }
+
+    /// Records a notice that was queued or held for the agent, and sends it on its way.
+    async fn deliver(
+        self: &Arc<Self>,
+        id: Uuid,
+        delivery: Delivery,
+        blocks: Vec<Value>,
+        summary: Option<String>,
+        kept: bool,
+    ) -> bool {
         self.record_notice(id, &blocks[0], summary.as_deref()).await;
         match delivery {
             Delivery::Queued(false) => {}
