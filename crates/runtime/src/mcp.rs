@@ -1,8 +1,6 @@
 //! The runtime's MCP endpoint: tools for proposals, reached from session pods and identified by their pod's token.
 
-use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Mutex as StdMutex;
 
 use axum::Json;
 use axum::extract::State;
@@ -1387,6 +1385,8 @@ fn grant_list(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex as StdMutex;
+
     use super::*;
     use sloppod_base::api_error::ErrorKind;
 

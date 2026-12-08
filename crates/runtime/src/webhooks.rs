@@ -9,10 +9,6 @@
 //! A delivery is taken only signed with the webhook secret of a GitHub App some owner added (`X-Hub-Signature-256`),
 //! and only once by its id (`X-GitHub-Delivery`): one sent again is refused.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -20,18 +16,16 @@ use axum::response::{IntoResponse, Response};
 use hmac::{KeyInit, Mac};
 use serde_json::Value;
 use sqlx::PgPool;
-use tokio::sync::broadcast;
 
 use crate::credentials::Credentials;
 use crate::{AppState, db};
 
-pub use sloppod_state::webhooks::{About, BACKSTOP, Event, Events, Hints, Listener};
+pub use sloppod_state::webhooks::{About, Event, Events, Hints};
 
 pub const PATH: &str = "/webhooks/github";
 
 /// How long deliveries are remembered, to refuse one sent again.
 const KEEP_DAYS: i32 = 30;
-
 
 /// Whether `signature` (`sha256=<hex>`) is `body`'s HMAC with `secret`.
 fn signed(secret: &[u8], body: &[u8], signature: &str) -> bool {
@@ -220,9 +214,12 @@ pub async fn purge(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use serde_json::json;
 
     use super::*;
+    use sloppod_state::webhooks::BACKSTOP;
 
     fn sign(secret: &[u8], body: &[u8]) -> String {
         let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();

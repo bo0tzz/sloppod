@@ -29,4 +29,3 @@ pub fn shown(server: OfferedServer) -> api::OfferedServer {
         headers,
     }
 }
-

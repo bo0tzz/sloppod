@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -21,14 +20,12 @@ use sloppod_contracts::{
     Decision, Grant, HttpRequest, ModelProvider, ModelTarget, OfferedModel, RequestPolicy,
     SessionContext, capability,
 };
-use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::credentials::{Account, CredentialRow, Credentials, ENDPOINT};
 use crate::{AppState, db};
 
-pub use sloppod_state::endpoint::{EndpointModel, ID_PREFIX, InFlight, Providers, Streams};
-
+pub use sloppod_state::endpoint::{EndpointModel, Providers};
 
 /// Where sessions reach their endpoint on the runtime's sessions port.
 pub const PREFIX: &str = "/inference";
@@ -699,6 +696,7 @@ mod tests {
 
     use super::*;
     use crate::policies::EndpointPolicy;
+    use sloppod_state::endpoint::Streams;
 
     #[test]
     fn an_endpoint_model_is_named_by_its_endpoint_and_name() {

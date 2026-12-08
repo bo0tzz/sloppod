@@ -3,8 +3,7 @@
 //! client, so the owner's subscription is used as it's meant to be. Judgements are advisory: they can make sloppod
 //! tell someone something, never authorize anything.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -26,7 +25,6 @@ const CONFIG_DIR: &str = "/workspace/.judge";
 const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long to wait for a utility session's agent to be up, e.g. after waking it.
 const UP_TIMEOUT: Duration = Duration::from_secs(180);
-
 
 /// Asks the owner's utility session for a judgement: `prompt` must ask for JSON only, and the reply is that JSON.
 /// `purpose` is for logs.
@@ -201,8 +199,7 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         None => turn_end_prompt(&message, &in_flight),
     };
     let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
-    let Ok(verdict) = judge(state, &session.owner, "turn-end", &prompt).await
-    else {
+    let Ok(verdict) = judge(state, &session.owner, "turn-end", &prompt).await else {
         state.events.emit(id, judged(None, false));
         return;
     };

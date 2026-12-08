@@ -4325,6 +4325,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "reqwest",
+ "serde",
  "serde_json",
  "sloppod-accounts",
  "sloppod-base",

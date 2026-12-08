@@ -14,8 +14,6 @@ use uuid::Uuid;
 
 use crate::{AppState, db};
 
-pub use sloppod_state::spend::Spending;
-
 /// What a key's info says it has spent, in dollars, and the most it may.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {

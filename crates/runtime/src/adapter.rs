@@ -1,8 +1,5 @@
 //! The agents sessions run, each through its ACP adapter (ADR 9).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use sloppod_contracts::{
     AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, NeededCredential, RepoGrant,
@@ -880,6 +877,8 @@ pub(crate) fn full_prompt() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use sloppod_contracts::SessionContext;
 
     use super::*;

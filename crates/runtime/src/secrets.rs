@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sloppod_contracts::SessionContext;
 use sloppod_contracts::sealer::{
-    DefaultBranch, DefaultBranchFile, Delivery, SealRequest, Sealer, SealingKeys, SecretField,
+    DefaultBranch, DefaultBranchFile, Delivery, SealRequest, SealingKeys, SecretField,
 };
 use sloppod_db::secrets::{self, NewSecretRequest, SecretRequestRow};
 use sloppod_protocol::link::is_repo_file_path;

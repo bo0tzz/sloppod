@@ -21,8 +21,6 @@ pub fn narrowed(grant: &Grant) -> Option<Value> {
     Some(params)
 }
 
-pub use crate::credentials::accounts;
-
 /// The accounts the owner gives a model grant, in order, checked (ADR 29): at least one, each one of theirs of the
 /// grant's kind, none twice. The first is the one it uses; putting another first is ADR 20's account switch.
 pub async fn accounts_given(

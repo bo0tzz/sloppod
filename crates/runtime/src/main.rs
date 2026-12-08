@@ -69,7 +69,6 @@ use sloppod_accounts::credentials;
 use sloppod_base::{
     capabilities, memini, paging, placement, pods, proxy, toolhive, vault, watches,
 };
-use sloppod_contracts::{Enforcer, PlacementBackend};
 use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;

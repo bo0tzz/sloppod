@@ -6,23 +6,18 @@
 //! Pushes to a branch are admitted one at a time, each numbered as it is, and auto-merge only goes back on for the
 //! latest, with the branch held so no push is admitted meanwhile. A push still landing never merges unreviewed.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tracing::Instrument;
-use uuid::Uuid;
 
+use crate::AppState;
 use crate::github::GitHubApp;
-use crate::{AppState, db};
 
-pub use sloppod_state::rebases::{Admission, Recheck, Rechecks};
+pub use sloppod_state::rebases::{Recheck, Rechecks};
 
 /// How long to wait for a push the authorizer let through to show as the pull request's head.
 const LANDING: Duration = Duration::from_secs(120);
@@ -338,6 +333,11 @@ async fn check_pull(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
     use super::*;
 
     const REVIEWED: &str = "diff --git a/src/a.rs b/src/a.rs

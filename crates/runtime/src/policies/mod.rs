@@ -10,4 +10,3 @@ pub use github::GitHubPolicy;
 pub use memini::{MeminiPolicy, SESSION_KEY};
 pub use model::ModelPolicy;
 pub use sloppod_state::policies::Policies;
-

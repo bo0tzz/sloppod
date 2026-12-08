@@ -11,9 +11,9 @@ use axum::http::{HeaderMap, header};
 use sqlx::PgPool;
 
 use crate::AppState;
+use crate::oidc::{Refusal, Settings, Verifier};
 use sloppod_base::api_error::ApiError;
 use sloppod_observe::config::Config;
-use crate::oidc::{Refusal, Settings, Verifier};
 
 #[derive(Debug, Clone)]
 pub struct User(pub String);

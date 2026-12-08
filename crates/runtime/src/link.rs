@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -13,9 +13,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
-use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec};
-use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, PostParams};
 use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{AgentContext, InferenceContext, MemoryContext};
@@ -30,7 +27,6 @@ use uuid::Uuid;
 
 use crate::adapter::{self, PLACEHOLDER};
 use crate::placement::WORKDIR;
-use crate::pods::SESSION_LABEL;
 use crate::session::Hub;
 use crate::traces::StartStage;
 use crate::{AppState, db};
