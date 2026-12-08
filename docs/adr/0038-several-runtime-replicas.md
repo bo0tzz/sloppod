@@ -190,12 +190,13 @@ Each loop falls into one of three classes:
   - semantic embedding;
   - merge watches, following undecided proposals and watched pull requests;
   - work-link following;
-  - autopilot runs, each run row claimed per pass, which replaces the `PASS` mutex. `count_slots` is counted under the claim, and the digest is started only `where digest_session is null`.
+  - autopilot runs. Each run is passed over under its advisory lock (below), which replaces the `PASS` mutex; the owner's stop and the digest's start take the same lock. `count_slots` counts each minute of the clock once, and the digest is started only `where digest_session is null` and none failed.
 - **Webhooks:** a delivery is handled by the replica GitHub's request reaches, which records it, deduplicated by delivery id as now. Its hint goes out by NOTIFY, so every replica's watchers hear it.
-- **Process-local locks become advisory locks:**
+- **Process-local locks become advisory locks.** Each is a session-level `pg_advisory_lock` on a connection opened for it, outside the pool, and held until the work under it ends. A paused process keeps its connection, so it keeps the lock, and a process that died loses it with the connection. A replica holds at most 8 such connections at once, and waits on each key with at most one. The locks:
   - `SPAWNING`, on the session tree's root;
   - the ChatGPT refresh, on the credential, so a single-use refresh token is used once;
-  - one judgement per owner in `Inference`, on the owner.
+  - one judgement per owner in `Inference`, on the owner;
+  - each autopilot run, for a pass over it.
 
 **3. Must run once in total: a job lease each.**
 
@@ -281,7 +282,7 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
    This is worth shipping alone for the memory it frees and for the numbers this ADR could only estimate from pod counts.
 2. **Make background work safe to run twice.**
    - Claims with claim numbers for proposals, waits, highlights and the other class 2 loops, checked where each records its outcome; notices checked against their producer's claim, with receipts; the advisory lock around proposal execution, and uncertain non-unique creates failing for the user; and `tell_untold` reordered.
-   - Autopilot's per-run claim, `count_slots` and the digest guard.
+   - Autopilot's per-run lock, `count_slots` and the digest guard.
    - Advisory locks for `SPAWNING`, the ChatGPT refresh and the judgement per owner.
    - Job leases for class 3.
 
@@ -325,3 +326,4 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
 - Issue: [#139](https://github.com/bo0tzz/sloppod/issues/139). Design first, chosen by the owner on 2026-12-08, with the constraint quoted in the Context.
 - The inventory of background work and process-local state above was made against `349f8a3`. A step that changes a loop should check that loop's current code, not this list.
 - Considered and set aside for the lease: a session-level `pg_advisory_lock` per owned session, on one long-lived connection per replica. Liveness would come free with the connection, and the lock would go the moment it dropped. But Postgres doesn't say which replica holds a lock without joining `pg_locks` on backend pids. A lock lingers until Postgres notices a half-open connection, which can take minutes without TCP keepalives tuned. And every owned session takes a slot in the shared lock table. Rows with a heartbeat are visible, can be queried, and lapse on a timer we choose.
+- 2026-12-09: Autopilot runs take an advisory lock per pass, not a row claim as first written. What a pass does (starting and waking sessions, standing approvals, placing pods) can't all be fenced by a claim number. A claim that lapses on a heartbeat would let a paused pass carry on while another replica passes over the same run, so both could fill the last free slot. That is the case "effects outside sloppod run under a lock that a pause can't lose" covers, as for proposals. The owner's stop takes the same lock, so it waits for a pass that is starting sessions, as it waited for `PASS`. Lock connections are opened outside the pool, so waiters can't use up the pool that holders need, and capped per replica, so they can't use up Postgres either.
