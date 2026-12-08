@@ -274,6 +274,19 @@ async fn main() -> anyhow::Result<()> {
     }));
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
+    let settled = state.clone();
+    state.hub.set_settle_silent_after(
+        state
+            .config
+            .turn_settle_silent_after
+            .get()
+            .and_then(|after| after.to_std().ok()),
+        Some(Arc::new(move |id, silent, how| {
+            settled
+                .events
+                .emit(id, events::turn_force_settled(silent, how));
+        })),
+    );
     let checker = state.clone();
     state.hub.set_turn_ended(Arc::new(move |id| {
         let state = checker.clone();
