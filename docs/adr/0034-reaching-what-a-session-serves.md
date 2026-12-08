@@ -141,3 +141,5 @@ When `show_user` is built (the second part), in the same change:
 Prior art: GitHub Codespaces and Gitpod forward ports to per-port subdomains with an auth cookie set through a redirect. claude.ai renders artifacts in a sandboxed iframe on a separate origin (`claudeusercontent.com`). Jupyter's `jupyter-server-proxy` proxies ports by path, which breaks apps that expect to serve from `/`, the reason for one origin per port here.
 
 For [ADR 13](0013-container-workloads.md)'s workloads: a server in the session's own namespace or its podman stack is reachable through the pod (a port published to `localhost`, or a forward the agent runs), so the same stream reaches it. A direct route to a namespace's Services is left until that namespace exists.
+
+2026-12-08: [ADR 38](0038-several-runtime-replicas.md) settles routing a stream with several replicas. `OpenStream` names the address to dial back to (`to`): the replica that holds the browser's request, which asks the session's owner over the peer link to open the stream. The supervisor dials there directly, so the bytes take one hop. Not built yet; until then the runtime is one replica and the stream comes back to it.

@@ -637,6 +637,12 @@ pub trait PlacementBackend: Send + Sync {
     async fn sessions(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
     }
+    /// The sessions whose pod it's set to run (placed and not suspended, nor being removed), as the cluster says now
+    /// rather than from a cache: what reconciling compares with the sessions that should have a pod (#71). `None` by
+    /// default, for a backend that can't tell, so no pod is put back or suspended on its word.
+    async fn running(&self) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     /// The volumes it holds in the cluster for sessions, whatever becomes of their sessions: what Settings → Storage
     /// accounts for. None by default, for a backend that can't list them.
     async fn volumes(&self) -> Result<Vec<Volume>> {
@@ -725,6 +731,12 @@ pub trait Enforcer: Send + Sync {
     /// `apply` restores it.
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()>;
     async fn remove(&self, session_id: &str) -> Result<()>;
+    /// The sessions whose egress is in force as [`apply`](Self::apply) left it (not released, nothing of it
+    /// missing), as the cluster says now: what reconciling compares with the sessions that should have it (#71).
+    /// `None` by default, for an enforcer that can't tell, so nothing is applied again on its word.
+    async fn in_force(&self) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     /// The sessions it holds objects for (policies, listeners), as [`PlacementBackend::sessions`].
     async fn sessions(&self) -> Result<Vec<String>> {
         Ok(Vec::new())

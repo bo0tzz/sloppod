@@ -3905,17 +3905,30 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<T>>,
     {
+        self.while_so(id, |row| row.phase() == Phase::Parked, |_| f())
+            .await
+    }
+
+    /// Runs `f` on a session under its transition lock, with its row as it is then, if `holds` says so of that row;
+    /// nothing otherwise, or if it's gone. For setting right what a session should have in its phase (#71): parking
+    /// and waking can't change the phase it was decided on meanwhile.
+    pub async fn while_so<P, T, F, Fut>(
+        &self,
+        id: Uuid,
+        holds: P,
+        f: F,
+    ) -> anyhow::Result<Option<T>>
+    where
+        P: FnOnce(&crate::db::SessionRow) -> bool,
+        F: FnOnce(crate::db::SessionRow) -> Fut,
+        Fut: Future<Output = anyhow::Result<T>>,
+    {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
-        let parked = self
-            .store
-            .get_session(id)
-            .await?
-            .is_some_and(|row| row.phase() == Phase::Parked);
-        if !parked {
-            return Ok(None);
+        match self.store.get_session(id).await? {
+            Some(row) if holds(&row) => f(row).await.map(Some),
+            _ => Ok(None),
         }
-        f().await.map(Some)
     }
 
     /// Wakes a parked session: `place` brings its pod back. A failure leaves it parked, so waking can be retried.
