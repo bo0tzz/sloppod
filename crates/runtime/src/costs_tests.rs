@@ -282,13 +282,17 @@ async fn a_long_sessions_last_exports_are_read_though_its_span_is_no_whole_numbe
         .unwrap()
         .id;
     let item = item(&db, graph, "long").await;
-    // Two weeks or so: readings come 1201 seconds apart, and the last one falls 999 seconds short of `now`.
-    let started = at(0);
-    let now = started + chrono::Duration::seconds(1201 * 1000 + 999);
+    // Two weeks or so: readings come 1201 seconds apart, and the last one falls short of `now`. The times aren't whole
+    // seconds, as the database's and the clock's aren't.
+    let started = at(0) + chrono::Duration::milliseconds(900);
+    let now = started
+        + chrono::Duration::seconds(1201 * 1000 + 999)
+        + chrono::Duration::milliseconds(200);
     let quiet = now - chrono::Duration::minutes(11);
     let session = linked_session(&db, item, 0, 0).await;
-    sqlx::query("update sessions set active_at = $2 where id = $1")
+    sqlx::query("update sessions set created_at = $2, active_at = $3 where id = $1")
         .bind(session)
+        .bind(started)
         .bind(quiet)
         .execute(&db)
         .await
@@ -319,6 +323,11 @@ async fn a_long_sessions_last_exports_are_read_though_its_span_is_no_whole_numbe
     pass(&db, &query, now, &mut since).await.unwrap();
     assert_eq!(spend(&db, session).await, Some((1.0, true)));
     pass(&db, &query, now + chrono::Duration::minutes(1), &mut since)
+        .await
+        .unwrap();
+    assert_eq!(spend(&db, session).await, Some((3.0, true)));
+    // Read to past its last activity, it isn't read again, and nothing is counted twice.
+    pass(&db, &query, now + chrono::Duration::minutes(20), &mut since)
         .await
         .unwrap();
     assert_eq!(spend(&db, session).await, Some((3.0, true)));

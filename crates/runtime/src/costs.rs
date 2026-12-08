@@ -9,7 +9,7 @@ use axum::extract::{Path, State};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -139,10 +139,11 @@ pub(crate) async fn pass(
     .fetch_all(db)
     .await?;
     for (session, created_at, agent, read_to, whole) in due {
-        let from = read_to.unwrap_or(created_at);
+        // In whole seconds, as the query sends them, so the boundary worked out here is the one it evaluates to.
+        let from = read_to.unwrap_or(created_at).trunc_subsecs(0);
         // A range query evaluates every step from `from` up to `end`, so what it counts stops at its last evaluation,
         // which is how far the session is read: a later pass reads on from there, the rest of a long span included.
-        let end = now - LAG;
+        let end = (now - LAG).trunc_subsecs(0);
         let step = pace::step(from, end);
         let to = from + chrono::Duration::seconds((end - from).num_seconds().max(0) / step * step);
         if to <= from {
