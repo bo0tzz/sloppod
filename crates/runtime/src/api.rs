@@ -67,6 +67,15 @@ pub fn routes() -> Router<AppState> {
             "/sessions/{id}/highlights/{highlight}/snooze",
             post(snooze_highlight),
         )
+        .route("/sessions/{id}/secret-requests", get(crate::secrets::list))
+        .route(
+            "/sessions/{id}/secret-requests/{request}/seal",
+            post(crate::secrets::seal),
+        )
+        .route(
+            "/sessions/{id}/secret-requests/{request}/decline",
+            post(crate::secrets::decline),
+        )
         .route("/repos", get(repos))
         .route(
             "/credentials",

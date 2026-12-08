@@ -734,12 +734,13 @@ pub async fn set_woken_for_news(db: &PgPool, session: Uuid, woken: bool) -> sqlx
 }
 
 /// Nothing in the session waits on the user: no proposal pending their decision, no open highlight, no question
-/// unanswered.
+/// unanswered, no secret request open (ADR 36).
 fn nothing_for_the_user() -> String {
     format!(
         "not exists (select 1 from proposals p where p.session_id = sessions.id and p.status = 'pending') \
          and not exists (select 1 from highlights where session_id = sessions.id {OPEN_HIGHLIGHT}) \
-         and not exists (select 1 from session_questions q where q.session_id = sessions.id)"
+         and not exists (select 1 from session_questions q where q.session_id = sessions.id) \
+         and not exists (select 1 from secret_requests s where s.session_id = sessions.id and s.state = 'open')"
     )
 }
 

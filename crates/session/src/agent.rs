@@ -75,6 +75,10 @@ pub struct AgentConn {
     late: std::sync::atomic::AtomicBool,
     /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
     git_identities: std::sync::atomic::AtomicBool,
+    /// The supervisor writes sealed files into checkouts (ADR 36); older ones don't.
+    write_files: std::sync::atomic::AtomicBool,
+    /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
+    up: std::sync::atomic::AtomicBool,
 }
 
 impl AgentConn {
@@ -91,6 +95,8 @@ impl AgentConn {
             missing: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
+            write_files: std::sync::atomic::AtomicBool::new(false),
+            up: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -244,6 +250,32 @@ impl AgentConn {
         if self.takes_git_identities() {
             let _ = self.tx.send(ToSupervisor::GitIdentities(identities));
         }
+    }
+
+    pub fn allow_write_files(&self) {
+        self.write_files.store(true, Ordering::Relaxed);
+    }
+
+    /// The supervisor has the agent up: attached to a running one, or started a new one.
+    pub fn set_up(&self) {
+        self.up.store(true, Ordering::SeqCst);
+    }
+
+    /// Asks the supervisor to write a sealed file into a checkout (ADR 36), if it writes files and has its agent up;
+    /// says whether it was asked. Its answer comes as `FileWritten`.
+    pub fn write_file(&self, id: Uuid, dir: String, path: String, content: String) -> bool {
+        self.write_files.load(Ordering::Relaxed)
+            && self.up.load(Ordering::SeqCst)
+            && !self.is_closed()
+            && self
+                .tx
+                .send(ToSupervisor::WriteFile {
+                    id,
+                    dir,
+                    path,
+                    content,
+                })
+                .is_ok()
     }
 
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.

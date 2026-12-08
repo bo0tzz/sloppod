@@ -8616,3 +8616,107 @@ test("a run's view says where its digest is, and the digest can be turned off", 
   expect((await page.request.get('/api/v1/dashboard?run=00000000-0000-7000-8000-000000000000')).status()).toBe(404);
   expect((await page.request.get(`/api/v1/dashboard?run=${stopped.id}&since=${hoursFromNow(-1)}`)).status()).toBe(400);
 });
+
+/** The identity of the mock's `.sops.yaml` recipient (`SOPS_RECIPIENT` in mock/server.mjs): a test key, nothing else's. */
+const SOPS_IDENTITY = 'AGE-SECRET-KEY-PQ-1P2ZJRU3S74WLQS58DN7TZYC7N0PZJW5QM88DL9TG5TXQCPAAD37SSH3K3R';
+
+/** What the real `sops` (mise.toml) opens a sealed file to, with the identity: as the cluster would. */
+async function sopsDecrypt(sealed: string): Promise<string> {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'sealed-'));
+  try {
+    writeFileSync(join(dir, 'oauth.sops.yaml'), sealed);
+    return execFileSync('sops', ['decrypt', 'oauth.sops.yaml'], {
+      cwd: dir,
+      env: { ...process.env, SOPS_AGE_KEY: SOPS_IDENTITY, SOPS_AGE_KEY_FILE: '' },
+    }).toString();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('a secret is sealed in the browser, and only the sealed file leaves it', async ({ page }) => {
+  const secret = 'hunter2-only-the-secret-holds-this';
+  const certificate = '-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----';
+  // Everything the page sends, by HTTP or on its sockets, and what it stores.
+  const sent: string[] = [];
+  page.on('request', (request) => sent.push(`${request.url()} ${request.postData() ?? ''}`));
+  page.on('websocket', (socket) => socket.on('framesent', ({ payload }) => sent.push(String(payload))));
+  await createSession(page, 'Ask for a secret for sloppod');
+
+  const card = page.getByTestId('secret-card');
+  await expect(card).toHaveAttribute('data-state', 'open');
+  await expect(card).toContainText('clusters/main/oauth.sops.yaml');
+  // The tool call is the form, not another row beside it.
+  await expect(page.getByTestId('tool-call').filter({ hasText: 'request_secret' })).toHaveCount(0);
+  // The keys it seals to, folded, and where they came from: never the session's checkout.
+  await expect(card.getByTestId('secret-key')).toHaveText('age1pq1e4vt5dkmgw2dx…37ndwyzmk8gy');
+  await expect(card.getByRole('link', { name: '.sops.yaml on main, creation rule 1 (path_regex ^clusters/)' })).toHaveAttribute('href', /blob\/0123456789abcdef/);
+  await expect(phase(page)).toHaveAttribute('title', /1 secret request/);
+
+  // The inputs don't echo what's typed.
+  const field = card.getByTestId('secret-field-CLIENT_SECRET');
+  await expect(field).toHaveAttribute('type', 'password');
+  await expect(card.getByTestId('secret-seal')).toBeDisabled();
+  await field.fill(secret);
+  await card.getByTestId('secret-field-CA').fill(certificate);
+
+  const sealing = page.waitForRequest((request) => request.url().endsWith('/seal') && request.method() === 'POST');
+  await card.getByTestId('secret-seal').click();
+  const sealed = (JSON.parse((await sealing).postData()!) as { sealed: string }).sealed;
+  await expect(card).toHaveAttribute('data-state', 'sealed');
+  await expect(card.getByTestId('secret-status')).toHaveText('Sealed and written');
+  await expect(card.getByTestId('secret-field-CLIENT_SECRET')).toHaveCount(0);
+
+  // The sealed file keeps the public parts as written, holds the values encrypted, and opens to them with the key.
+  expect(sealed).toContain('namespace: auth');
+  expect(sealed).toMatch(/CLIENT_SECRET: ENC\[AES256_GCM,/);
+  expect(sealed).toMatch(/CLIENT_ID: ENC\[AES256_GCM,/);
+  expect(sealed).toContain('encrypted_regex: ^(data|stringData)$');
+  const opened = await sopsDecrypt(sealed);
+  expect(opened).toContain(secret);
+  expect(opened).toContain('MIIBszCCAVmgAwIBAgIU');
+  expect(opened).toContain('CLIENT_ID: dex');
+
+  // Nothing the page sent or kept holds the values in plaintext.
+  for (const value of [secret, 'MIIBszCCAVmgAwIBAgIU']) {
+    expect(sent.filter((text) => text.includes(value))).toEqual([]);
+    expect(sealed).not.toContain(value);
+  }
+  const stored = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
+  expect(stored).not.toContain(secret);
+});
+
+test('a secret request declined tells the agent why, and keeps nothing typed', async ({ page }) => {
+  await createSession(page, 'Ask for a secret for sloppod');
+  const card = page.getByTestId('secret-card');
+  await card.getByTestId('secret-field-CLIENT_SECRET').fill('typed and then thought better of');
+  await card.getByTestId('secret-decline').click();
+  await card.getByTestId('secret-decline-reason').fill('Use the staging credentials instead');
+  await card.getByTestId('secret-decline-confirm').click();
+  await expect(card).toHaveAttribute('data-state', 'declined');
+  await expect(card.getByTestId('secret-reason')).toHaveText('Declined: Use the staging credentials instead');
+  await expect(card.locator('input[type="password"]')).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId('secret-card')).toHaveAttribute('data-state', 'declined');
+});
+
+test('a secret field the user leaves empty on purpose is sealed empty', async ({ page }) => {
+  await createSession(page, 'Ask for a secret for sloppod');
+  const card = page.getByTestId('secret-card');
+  await card.getByTestId('secret-field-CLIENT_SECRET').fill('s3cret-value');
+  // A blank input alone isn't an answer.
+  await expect(card.getByTestId('secret-seal')).toBeDisabled();
+  await card.getByTestId('secret-empty-CA').check();
+  await expect(card.getByTestId('secret-field-CA')).toBeDisabled();
+  const sealing = page.waitForRequest((request) => request.url().endsWith('/seal') && request.method() === 'POST');
+  await card.getByTestId('secret-seal').click();
+  const sealed = (JSON.parse((await sealing).postData()!) as { sealed: string }).sealed;
+  await expect(card).toHaveAttribute('data-state', 'sealed');
+  const opened = await sopsDecrypt(sealed);
+  expect(opened).toMatch(/CA: ["']{2}/);
+  expect(opened).toContain('s3cret-value');
+});

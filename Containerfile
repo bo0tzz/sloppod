@@ -27,11 +27,18 @@ RUN cargo build --release --locked -p sloppod-runtime -p sloppod-supervisor -p s
 FROM scratch AS cli
 COPY --from=build /out/sloppodctl /sloppodctl
 
+# The sealers' browser halves (ADR 36): sops compiled to WebAssembly, served with the UI.
+FROM golang:1.27.4-trixie AS sealers
+WORKDIR /src
+COPY ui/sealers ui/sealers
+RUN ui/sealers/sops/build.sh /out
+
 FROM node:24.22.1-trixie-slim AS ui
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci
 COPY ui/ ./
+COPY --from=sealers /out static/sealers
 # What this image was built from: publish.yml passes the commit on main and the tag on a release. The UI is baked with
 # it and the runtime carries it (below), so a page can tell when the runtime it reaches has been redeployed since
 # (#448), and the two can't name different builds, whatever a chart or a deployment says.

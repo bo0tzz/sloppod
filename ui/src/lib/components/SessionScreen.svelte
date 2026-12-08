@@ -68,7 +68,12 @@
   const waitingHighlights = $derived(openHighlights.filter((highlight) => !isSnoozed(highlight)));
   const waitingOnYou = $derived(
     session?.waiting && view.proposalsLoaded
-      ? { ...session.waiting, proposals: pendingProposals.length, highlights: waitingHighlights.length }
+      ? {
+          ...session.waiting,
+          proposals: pendingProposals.length,
+          highlights: waitingHighlights.length,
+          secrets: view.secretRequests.filter((request) => request.state === 'open').length,
+        }
       : session?.waiting,
   );
   const openProposals = $derived(
@@ -972,6 +977,9 @@
                   highlights={view.highlights}
                   onSeen={(highlight) => view.markHighlightSeen(highlight)}
                   onSnooze={(highlight, until) => view.snoozeHighlight(highlight, until)}
+                  secretRequests={view.secretRequests}
+                  onSeal={(request, sealed) => view.sealSecretRequest(request, sealed)}
+                  onDecline={(request, reason) => view.declineSecretRequest(request, reason)}
                   onResume={view.unsent.length > 0 ? undefined : resume}
                   awaiting={new Set(view.permissions.map((request) => request.toolCall.toolCallId))}
                   unreadAfter={atBottom && !holdBar && reading ? null : unreadAfter}
