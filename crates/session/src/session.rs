@@ -263,6 +263,11 @@ struct LiveState {
     tools: HashMap<String, Option<String>>,
     /// The agent's background tasks, which may run on after its turns (see [`Background`]).
     background: Background,
+    /// When the running turn's last model cycle ended, if the agent has sent nothing since that says work goes on: a
+    /// turn that stays silent from then is settled by the hub (#633).
+    silent_since: Option<tokio::time::Instant>,
+    /// The hub cancelled the running turn for its silence: the `cancelled` it ends with isn't someone's Stop.
+    force_settled: bool,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
     /// saw, so no turn's end is missed between its looks.
     turns_ended: u64,
@@ -363,6 +368,8 @@ impl Live {
         state.compacting = false;
         state.tools.clear();
         state.background.turn_ended();
+        state.silent_since = None;
+        state.force_settled = false;
         self.boundary.notify_waiters();
     }
 }
@@ -592,6 +599,33 @@ pub type UsageSeen =
 pub type LimitHit =
     Arc<dyn Fn(Uuid) -> Pin<Box<dyn Future<Output = limits::Next> + Send>> + Send + Sync>;
 
+/// Called when the hub cancels a turn that went silent after its last model call (#633), with how long it was silent.
+pub type ForceSettled = Arc<dyn Fn(Uuid, std::time::Duration) + Send + Sync>;
+
+/// What an agent's update says of its turn going silent after its last model call (#633).
+#[derive(Debug, PartialEq, Eq)]
+enum Silence {
+    /// A model cycle ended: claude-agent-acp sends a `usage_update` with the cost for each of Claude Code's results.
+    Starts,
+    /// Work goes on.
+    Ends,
+    /// Bookkeeping that says nothing either way: usage without a cost (the context's size mid-stream, a rate limit),
+    /// a new title.
+    Neither,
+}
+
+impl Silence {
+    fn of(update: &Value) -> Self {
+        match update["sessionUpdate"].as_str() {
+            Some("usage_update") if update.get("cost").is_some_and(|c| !c.is_null()) => {
+                Silence::Starts
+            }
+            Some("usage_update" | "session_info_update") => Silence::Neither,
+            _ => Silence::Ends,
+        }
+    }
+}
+
 pub struct Hub {
     store: Arc<dyn SessionStore>,
     /// Why the cluster can't place each session pod it can't place, in words (`room::check`).
@@ -601,6 +635,9 @@ pub struct Hub {
     proposal_kinds: StdMutex<Option<crate::proposal_kinds::ProposalKinds>>,
     turn_ended: StdMutex<Option<TurnEnded>>,
     usage_seen: StdMutex<Option<UsageSeen>>,
+    /// How long a turn may stay silent after its last model call before the hub cancels it (#633); `None` never does.
+    settle_silent_after: StdMutex<Option<std::time::Duration>>,
+    force_settled: StdMutex<Option<ForceSettled>>,
     sessions: StdMutex<HashMap<Uuid, Arc<Live>>>,
     agent_capabilities: StdMutex<Option<Value>>,
     /// The time the tests say it is, instead of the clock's.
@@ -689,6 +726,8 @@ impl Hub {
             proposal_kinds: StdMutex::default(),
             turn_ended: StdMutex::default(),
             usage_seen: StdMutex::default(),
+            settle_silent_after: StdMutex::default(),
+            force_settled: StdMutex::default(),
             sessions: StdMutex::default(),
             agent_capabilities: StdMutex::default(),
             limit_hit: StdMutex::default(),
@@ -804,6 +843,17 @@ impl Hub {
 
     pub fn set_usage_seen(&self, usage_seen: UsageSeen) {
         *self.usage_seen.lock().unwrap() = Some(usage_seen);
+    }
+
+    /// Settles a turn that stays silent for `after` once its last model call ended (#633), and calls `settled` when it
+    /// does; `None` never does.
+    pub fn set_settle_silent_after(
+        &self,
+        after: Option<std::time::Duration>,
+        settled: Option<ForceSettled>,
+    ) {
+        *self.settle_silent_after.lock().unwrap() = after;
+        *self.force_settled.lock().unwrap() = settled;
     }
 
     pub fn set_traces(&self, traces: crate::traces::Traces) {
@@ -2000,6 +2050,18 @@ impl Hub {
             }
             self.heard_from_agent(id);
             state.background.note(&update, Instant::now());
+            match Silence::of(&update) {
+                Silence::Starts if state.turn_running => {
+                    let since = tokio::time::Instant::now();
+                    state.silent_since = Some(since);
+                    let after = *self.settle_silent_after.lock().unwrap();
+                    if let Some(after) = after {
+                        tokio::spawn(self.clone().settle_if_silent(id, since, after));
+                    }
+                }
+                Silence::Neither => {}
+                _ => state.silent_since = None,
+            }
             if update["sessionUpdate"] == "usage_update"
                 && let Some(usage_seen) = self.usage_seen.lock().unwrap().clone()
             {
@@ -2482,6 +2544,8 @@ impl Hub {
                     params["_meta"] = json!({"traceparent": traceparent});
                 }
                 let (request, answer) = agent.send_request("session/prompt", params);
+                state.silent_since = None;
+                state.force_settled = false;
                 self.note_sent(id, &mut state, held, request, true).await;
                 Some(answer)
             } else {
@@ -2494,11 +2558,17 @@ impl Hub {
             return Err(self.unsent(id, held).await);
         };
         let result = answer.await;
-        let end = TurnEnd::of(&result);
+        let forced = std::mem::take(&mut self.live(id).state.lock().await.force_settled);
+        // A turn the hub settled for its silence had ended but for the agent's answer.
+        let end = match TurnEnd::of(&result) {
+            TurnEnd::Cancelled if forced => TurnEnd::Ended,
+            end => end,
+        };
         match &end {
             _ if matches!(&result, Err(e) if e.is_disconnected()) => {
                 trace.end("disconnected", None)
             }
+            TurnEnd::Ended if forced => trace.end("force_settled", None),
             TurnEnd::Ended => trace.end("ended", None),
             TurnEnd::Cancelled => trace.end("cancelled", None),
             TurnEnd::Limited => trace.end("limited", None),
@@ -3153,6 +3223,56 @@ impl Hub {
             self.answer_permission(id, pid, Ok(answer), &format!("the cancel by {by}"))
                 .await;
         }
+    }
+
+    /// Cancels the running turn once it has been silent for `after` since its last model call ended at `since` (#633):
+    /// claude-agent-acp sometimes never answers a `session/prompt` whose work is done, and the session would show
+    /// working until someone stopped it. Silent is nothing from the agent since that says work goes on, and none of its
+    /// work in flight: no tool call or compaction under way, no permission request or question open, no background
+    /// task in its own process (a Workflow, a background Agent, which a turn may wait on) and none of its commands
+    /// running by its supervisor's count. Until all that holds, the silence counts from when it last didn't.
+    async fn settle_if_silent(
+        self: Arc<Self>,
+        id: Uuid,
+        since: tokio::time::Instant,
+        after: std::time::Duration,
+    ) {
+        let mut quiet_from = since;
+        let mut next = since + after;
+        loop {
+            tokio::time::sleep_until(next).await;
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if state.silent_since != Some(since) || !state.turn_running || state.force_settled {
+                return;
+            }
+            let working = !state.tools.is_empty()
+                || !state.permissions.is_empty()
+                || state.compacting
+                || state.background.in_process(Instant::now()) > 0
+                || live.running_commands() != Some(0);
+            let now = tokio::time::Instant::now();
+            if working {
+                // Looked at as often as the supervisor reports the commands, so the silence counts from close to
+                // when the work ended.
+                quiet_from = now;
+                next = now + COMMANDS_EVERY.min(after);
+                continue;
+            }
+            if now < quiet_from + after {
+                next = quiet_from + after;
+                continue;
+            }
+            state.force_settled = true;
+            break;
+        }
+        let silent = since.elapsed();
+        tracing::warn!(session = %id, silent_secs = silent.as_secs(), "settling a turn that went silent after its last model call");
+        let settled = self.force_settled.lock().unwrap().clone();
+        if let Some(settled) = settled {
+            settled(id, silent);
+        }
+        self.cancel(id, "the runtime, for the turn's silence").await;
     }
 
     /// Changes a session config option; the mode is fixed, and a model change sticks across restarts.

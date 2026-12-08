@@ -111,6 +111,13 @@ pub fn judged(ok: Option<bool>, nudged: bool, sub_session_task: bool) -> Event {
         .detail("sloppod.judgement.sub_session_task", sub_session_task)
 }
 
+/// A turn the runtime cancelled because it stayed silent after its last model call (#633), the agent never having
+/// answered it.
+pub fn turn_force_settled(silent: std::time::Duration) -> Event {
+    Event::new("sloppod.turn.force_settled")
+        .detail("sloppod.turn.silent_seconds", silent.as_secs() as i64)
+}
+
 /// How the agent answered a turn-end notice: whether the turn that answered it left commands running.
 pub fn answered(started: bool) -> Event {
     Event::new("sloppod.turn_end.answered")
@@ -732,6 +739,7 @@ pub mod test_util {
         for event in [
             judged(Some(true), false, false),
             answered(true),
+            turn_force_settled(std::time::Duration::from_secs(180)),
             proposal_made(id, "github.pr.create", true),
             proposal_reviewed(id, "github.pr.create", 1, "pass", &[]),
             proposal_decided(id, "github.pr.create", true, "user", took),

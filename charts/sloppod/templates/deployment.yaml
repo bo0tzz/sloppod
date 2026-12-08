@@ -81,6 +81,8 @@ spec:
               value: {{ .Values.session.parkClearAfter | quote }}
             - name: SLOPPOD_SESSION_ARCHIVE_AFTER
               value: {{ .Values.session.archiveAfter | quote }}
+            - name: SLOPPOD_TURN_SETTLE_SILENT_AFTER
+              value: {{ .Values.session.settleSilentTurnAfter | quote }}
             - name: SLOPPOD_WAIT_MIN
               value: {{ .Values.session.waits.minimum | quote }}
             - name: SLOPPOD_WAIT_DEFAULT

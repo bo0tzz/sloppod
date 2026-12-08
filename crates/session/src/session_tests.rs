@@ -5061,3 +5061,158 @@ async fn a_container_end_is_news_once() {
             .first_told_of_container_end(h.id, at + chrono::TimeDelta::minutes(30))
     );
 }
+
+/// The result of one of Claude Code's model cycles, as claude-agent-acp passes it on: its usage with the cost.
+fn result_usage(origin: Option<&str>) -> Value {
+    let mut update = json!({
+        "sessionUpdate": "usage_update", "used": 1000, "size": 200000,
+        "cost": {"amount": 0.01, "currency": "USD"},
+    });
+    if let Some(kind) = origin {
+        update["_meta"] = json!({"_claude/origin": {"kind": kind}});
+    }
+    agent_update(update)
+}
+
+/// A hub that settles a silent turn after three minutes, with what it says it settled.
+fn settling(h: &Harness) -> Arc<std::sync::Mutex<Vec<(Uuid, Duration)>>> {
+    let settled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = settled.clone();
+    h.hub.set_settle_silent_after(
+        Some(Duration::from_secs(180)),
+        Some(Arc::new(move |id, silent| {
+            seen.lock().unwrap().push((id, silent))
+        })),
+    );
+    settled
+}
+
+/// The next ACP message the hub sent the agent, if it sent one.
+fn sent(h: &mut Harness) -> Option<Value> {
+    while let Ok(message) = h.to_agent.try_recv() {
+        if let ToSupervisor::Acp { message } = message {
+            return Some(message);
+        }
+    }
+    None
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_silent_after_its_last_model_call_is_settled() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    let request = h.next().await;
+    let say = agent_update(
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}}),
+    );
+    from_agent(&h.hub, h.id, &h.agent, say.clone()).await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+
+    // Work after a model call's end starts the silence afresh.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    from_agent(&h.hub, h.id, &h.agent, say).await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    // Usage without a cost says nothing of work going on.
+    let context =
+        agent_update(json!({"sessionUpdate": "usage_update", "used": 1000, "size": 200000}));
+    from_agent(&h.hub, h.id, &h.agent, context).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(sent(&mut h), None, "not silent for three minutes yet");
+    assert!(settled.lock().unwrap().is_empty());
+
+    // The agent never answers the turn: three minutes on, the hub cancels it.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let cancel = sent(&mut h).expect("the hub cancelled the turn");
+    assert_eq!(cancel["method"], "session/cancel");
+    assert_eq!(cancel["params"]["sessionId"], "agent-session");
+    assert_eq!(settled.lock().unwrap().len(), 1);
+    assert_eq!(settled.lock().unwrap()[0].0, h.id);
+
+    // Its `cancelled` is the end it had already had, not someone's Stop.
+    h.respond(&request, json!({"stopReason": "cancelled"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(h.phase().await, "idle");
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    assert!(
+        !h.store
+            .updates(h.id)
+            .iter()
+            .any(|u| u["sessionUpdate"] == "notice"),
+        "no Stopped marker"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_waiting_on_its_background_work_is_not_settled() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("Run the reviews");
+    let request = h.next().await;
+    for status in ["pending", "completed"] {
+        let call = agent_update(json!({
+            "sessionUpdate": if status == "pending" { "tool_call" } else { "tool_call_update" },
+            "toolCallId": "w1", "title": "Workflow", "status": status, "rawInput": {"script": "..."},
+            "_meta": {"claudeCode": {"toolName": "Workflow"}},
+        }));
+        from_agent(&h.hub, h.id, &h.agent, call).await;
+    }
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+
+    // The adapter holds the turn open for the workflow, however long it runs.
+    tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+    assert_eq!(sent(&mut h), None);
+
+    // Nor while one of the agent's commands runs.
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["cargo build".into()])
+        .await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        result_usage(Some("task-notification")),
+    )
+    .await;
+    assert_eq!(h.hub.background_tasks(h.id).await, 0);
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert_eq!(sent(&mut h), None);
+    assert!(settled.lock().unwrap().is_empty());
+
+    // Once nothing is in flight, the silence counts from then.
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    tokio::time::sleep(Duration::from_secs(150)).await;
+    assert_eq!(sent(&mut h), None);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+
+    h.respond(&request, json!({"stopReason": "cancelled"}))
+        .await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_answers_is_left_alone() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("Hello");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    // An autonomous cycle between turns isn't a turn to settle.
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        result_usage(Some("task-notification")),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert_eq!(sent(&mut h), None);
+    assert!(settled.lock().unwrap().is_empty());
+}
