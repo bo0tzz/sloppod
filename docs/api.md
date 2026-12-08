@@ -971,12 +971,13 @@ A delivery is only a hint, never taken as what happened: it makes what watches i
 
 | Event | Looks again at |
 | --- | --- |
-| `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a pull request | that pull request: its watch (notices, the board), a stack set to merge with it as a layer, or it waiting to be on the default branch to merge; and the undecided proposals on its repository |
+| `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment` on a pull request | that pull request: its watch (notices, the board), a stack set to merge with it as a layer, or it waiting to be on the default branch to merge, or a work item's link to it; and the undecided proposals on its repository |
 | `check_suite` completed | the pull requests it names, or every one on the repository when it names none (one from a fork); and the undecided proposals there |
-| `status`, unless pending | every pull request watched on the repository; and the undecided proposals there |
+| `status`, unless pending | every pull request watched on the repository and every issue and pull request linked from a work item there; and the undecided proposals there |
 | `push` | the undecided proposals on the repository (a pull request whose head was pushed hears of it as its own `pull_request` event) |
+| `issues` closed or reopened | a work item's link to that issue |
 
-Others are taken and ignored. Polling stays as a backstop, since a delivery can be lost and GitHub sends none when a pull request comes to conflict with its base: once a repository's deliveries arrive (one in the last 6 hours), what's on it is polled every five minutes rather than every minute (pull requests' watches, undecided proposals) or every 30 seconds (stacks and pull requests waiting to merge). A repository without deliveries is polled as before.
+Others are taken and ignored. Polling stays as a backstop, since a delivery can be lost and GitHub sends none when a pull request comes to conflict with its base: once a repository's deliveries arrive (one in the last 6 hours), what's on it is polled every five minutes rather than every minute (pull requests' watches, undecided proposals, the issues and pull requests work items link to) or every 30 seconds (stacks and pull requests waiting to merge). A repository without deliveries is polled as before.
 
 ## ACP at `/acp`
 

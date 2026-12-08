@@ -1,8 +1,9 @@
 //! GitHub's webhooks (#204). A delivery is only a hint that something changed on a repository: what watches it
-//! (pull requests' notices, undecided proposals following their base, stacks and pull requests waiting to merge)
-//! looks again at once, reading GitHub itself, rather than at its next poll. Nothing a delivery says is acted on as
-//! true. Polling stays as a backstop, slower for a repository whose deliveries arrive, since a delivery can be lost
-//! and GitHub sends none when a pull request comes to conflict with its base.
+//! (pull requests' notices, undecided proposals following their base, stacks and pull requests waiting to merge, the
+//! issues and pull requests work items link to) looks again at once, reading GitHub itself, rather than at its next
+//! poll. Nothing a delivery says is acted on as true. Polling stays as a backstop, slower for a repository whose
+//! deliveries arrive, since a delivery can be lost and GitHub sends none when a pull request comes to conflict with its
+//! base.
 //!
 //! A delivery is taken only signed with the webhook secret of a GitHub App some owner added (`X-Hub-Signature-256`),
 //! and only once by its id (`X-GitHub-Delivery`): one sent again is refused.
@@ -39,6 +40,8 @@ const KEEP_DAYS: i32 = 30;
 pub enum About {
     /// A pull request, by number: it changed, or its checks or reviews did.
     Pull(u64),
+    /// An issue, by number: it was closed or reopened.
+    Issue(u64),
     /// A push to a branch, which a pull request whose head it is hears of as its own event.
     Branch(String),
     /// Something on the repository whose pull requests aren't named, e.g. a commit status.
@@ -57,11 +60,11 @@ impl Event {
         self.repo.eq_ignore_ascii_case(repo)
     }
 
-    /// Whether it may change any of these pull requests on `repo`.
+    /// Whether it may change any of these pull requests on `repo`, or of these issues: they share its numbers.
     pub fn touches(&self, repo: &str, pulls: &[u64]) -> bool {
         self.on(repo)
             && match &self.about {
-                About::Pull(number) => pulls.contains(number),
+                About::Pull(number) | About::Issue(number) => pulls.contains(number),
                 About::Branch(_) => false,
                 About::Repo => true,
             }
@@ -269,6 +272,13 @@ fn events(kind: &str, payload: &Value) -> Vec<Event> {
                 .into_iter()
                 .collect()
         }
+        "issues" if matches!(payload["action"].as_str(), Some("closed" | "reopened")) => {
+            payload["issue"]["number"]
+                .as_u64()
+                .map(About::Issue)
+                .into_iter()
+                .collect()
+        }
         "check_suite" if payload["action"] == "completed" => {
             numbers(&payload["check_suite"]["pull_requests"])
         }
@@ -428,6 +438,20 @@ mod tests {
         );
         assert_eq!(
             events(
+                "issues",
+                &json!({"action": "closed", "repository": repo, "issue": {"number": 9}})
+            ),
+            [on(About::Issue(9))]
+        );
+        assert!(
+            events(
+                "issues",
+                &json!({"action": "labeled", "repository": repo, "issue": {"number": 9}})
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            events(
                 "check_suite",
                 &json!({"action": "completed", "repository": repo, "check_suite": {"pull_requests": [{"number": 1}, {"number": 2}]}})
             ),
@@ -467,6 +491,7 @@ mod tests {
         assert!(event(About::Pull(7)).touches("o/r", &[6, 7]));
         assert!(!event(About::Pull(7)).touches("o/r", &[6]));
         assert!(!event(About::Pull(7)).touches("o/other", &[7]));
+        assert!(event(About::Issue(7)).touches("o/r", &[7]));
         assert!(event(About::Repo).touches("o/r", &[6]));
         assert!(!event(About::Branch("main".into())).touches("o/r", &[6]));
         let hints = Hints::Events(vec![event(About::Branch("main".into()))]);

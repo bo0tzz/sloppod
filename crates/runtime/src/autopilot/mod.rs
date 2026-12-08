@@ -1658,9 +1658,6 @@ async fn settle_landed(state: &AppState) {
             continue;
         }
         tracing::info!(session = %session.id, "settled an autopilot session whose work has landed");
-        if let Err(e) = crate::work::follow::sessions(&state.db, Some(session.id)).await {
-            tracing::warn!(session = %session.id, error = ?e, "following a settled session's links");
-        }
         state.hub.broadcast_session(session.id).await;
     }
 }
