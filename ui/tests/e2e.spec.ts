@@ -8852,3 +8852,59 @@ test('a secret field the user leaves empty on purpose is sealed empty', async ({
   expect(opened).toMatch(/CA: ["']{2}/);
   expect(opened).toContain('s3cret-value');
 });
+
+test('the owner signs in to an OAuth-only server from Settings, and a lapsed sign-in needs them on the dashboard', async ({ page }) => {
+  const made: { id: string } = await (
+    await page.request.post('/api/v1/capabilities', {
+      data: { name: 'files', description: 'Shared files', mcp_url: 'https://files.example.com/oauth/mcp' },
+    })
+  ).json();
+  try {
+    await page.goto('/settings');
+    const capability = page.getByTestId('capability').filter({ hasText: 'Shared files' });
+    await capability.getByRole('button', { name: 'Sign in to files' }).click();
+    const form = page.getByTestId('sign-in-form');
+    await expect(form.getByTestId('sign-in-issuer')).toContainText('At https://auth.example.com');
+    await expect(form.getByRole('textbox', { name: 'Scopes' })).toHaveValue('files:read offline_access');
+    await form.getByRole('textbox', { name: 'Scopes' }).fill('files:read');
+    await form.getByRole('button', { name: 'Sign in' }).click();
+    // Through the authorization server and back to Settings, signed in.
+    await expect(page).toHaveURL(/\/settings$/);
+    await expect(capability.getByTestId('capability-signed-in')).toHaveText('Signed in at https://auth.example.com');
+    const signIn = (await (await page.request.get('/api/v1/credentials')).json()).find(
+      (c: { kind: string; config: { definition?: string } }) => c.kind === 'oauth' && c.config.definition === made.id,
+    );
+    expect(signIn.config.scopes).toEqual(['files:read']);
+
+    await page.request.post('/_mock/sign-out', { data: { definition: made.id } });
+    await page.goto('/');
+    const lapsed = page.getByTestId('dashboard-sign-ins').getByTestId('dashboard-sign-in');
+    await expect(lapsed).toContainText("server's sign-in has lapsed");
+    await expect(lapsed).toContainText('invalid_grant');
+    await page.goto('/settings');
+    await expect(capability.getByTestId('capability-signed-out')).toContainText('Signed out');
+  } finally {
+    await page.request.delete(`/api/v1/capabilities/${made.id}`);
+  }
+});
+
+test('a server whose authorization server takes no client sloppod can make asks for one registered by hand', async ({ page }) => {
+  const made: { id: string } = await (
+    await page.request.post('/api/v1/capabilities', {
+      data: { name: 'wiki', description: 'The wiki', mcp_url: 'https://wiki.example.com/oauth/manual/mcp' },
+    })
+  ).json();
+  try {
+    await page.goto('/settings');
+    const capability = page.getByTestId('capability').filter({ hasText: 'The wiki' });
+    await capability.getByRole('button', { name: 'Sign in to wiki' }).click();
+    const form = page.getByTestId('sign-in-form');
+    await expect(form.getByTestId('sign-in-why')).toContainText('/oauth/callback');
+    await expect(form.getByRole('button', { name: 'Sign in' })).toBeDisabled();
+    await form.getByRole('textbox', { name: 'Client ID' }).fill('by-hand');
+    await form.getByRole('button', { name: 'Sign in' }).click();
+    await expect(capability.getByTestId('capability-signed-in')).toBeVisible();
+  } finally {
+    await page.request.delete(`/api/v1/capabilities/${made.id}`);
+  }
+});

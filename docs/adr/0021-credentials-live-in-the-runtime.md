@@ -138,3 +138,13 @@ type OAuthDiscovery = {
 ```
 
 The dashboard's Needs you gets `sign_ins: {credential, definition, name, signed_out: {at, reason}}[]`.
+
+2026-12-08, built ([#579](https://github.com/bo0tzz/sloppod/issues/579)): as designed above, with these refinements, which `docs/api.md` describes:
+- **A second `401` signs the server out.** If the server refuses a token that was just refreshed, the credential is marked signed out ("the server refused a token just refreshed"), and the request gets the lapsed refusal. The design said only that such a request gets the refusal. But Settings would then show a sign-in as fine while sessions are told to ask the owner to sign in again. Marking it also stops every later request from spending a refresh on a server that won't take the token. It applies only while that token's generation (new with each sign-in and refresh) is still the credential's: a `401` to one another request or a new sign-in replaced meanwhile sends the request again with the new one.
+- **Only the listed errors lapse a sign-in.** A refresh refused with another OAuth error (`invalid_scope`, `invalid_request`) counts as transient: `502`, with the credential unchanged.
+- **The credential keeps more in its config:** the authorization and revocation endpoints, how the client authenticates at the token endpoint (`token_auth`: `none` for CIMD and the runtime's registrations, `client_secret_basic` or `client_secret_post` for a confidential client given by hand, as the server lists them), and the scopes asked for with `insufficient_scope` since the last sign-in (`challenged`).
+- **Deleting a definition deletes its sign-in**, revoking it first: the sign-in is for that server alone. A sign-in finishing holds the definition's row while it keeps and attaches its credential, and deleting it holds the same row, so the two take turns.
+- **A client given by hand names its issuer** (`client.issuer`, as Settings showed it), and the sign-in is refused if discovery now finds another, so its secret goes only to the authorization server it was registered with.
+- **`OAuthDiscovery`'s `resource` and `issuer` are absent** when discovery stopped before finding them. `why` says where it stopped.
+- **End-to-end tests run a plain-`http` authorization server.** A hidden setting, `SLOPPOD_OAUTH_INSECURE_HTTP`, lets its endpoints be `http` (dev/e2e.sh, `dev/mock-oauth.js`). It isn't in the chart, and a real deployment never sets it.
+- The ChatGPT login's refresh still uses its in-process lock. Moving it to the row lock is left for later.
