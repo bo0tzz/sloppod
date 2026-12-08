@@ -65,13 +65,13 @@ use sloppod_accounts::credentials;
 use sloppod_base::{
     capabilities, memini, paging, placement, pods, proxy, toolhive, vault, watches,
 };
+use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_observe::{config, events, traces};
 use sloppod_protocol::api::Phase;
 use sloppod_session::session;
-use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_state::{identity, users};
 
 pub use sloppod_state::{AppState, Inner};

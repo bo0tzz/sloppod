@@ -21,11 +21,11 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use sloppod_base::api_error::ApiResult;
+use sloppod_db::db;
 use sloppod_github::GitHubApp;
 use sloppod_session::session::Hub;
-use sloppod_state::users::User;
-use sloppod_db::db;
 use sloppod_state::AppState;
+use sloppod_state::users::User;
 
 mod plans;
 pub use plans::{

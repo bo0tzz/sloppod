@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
 
-pub use sloppod_github::names::{TELL_THE_USER, pull_ref, pull_url};
-use sloppod_state::webhooks::Hints;
 use sloppod_db::db;
+pub use sloppod_github::names::{TELL_THE_USER, pull_ref, pull_url};
 use sloppod_state::AppState;
+use sloppod_state::webhooks::Hints;
 
 pub const POLL: Duration = Duration::from_secs(60);
 

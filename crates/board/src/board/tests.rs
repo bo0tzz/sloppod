@@ -651,7 +651,9 @@ async fn an_item_handed_back_leaves_the_board(db: PgPool) {
         Some(item.id)
     );
 
-    sloppod_work::remove_link(&db, actor, link.id).await.unwrap();
+    sloppod_work::remove_link(&db, actor, link.id)
+        .await
+        .unwrap();
     assert_eq!(
         item_on_board(db::board_posts(&db, "dev", "o/r").await.unwrap()),
         None

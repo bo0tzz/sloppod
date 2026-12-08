@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
-use sloppod_state::AppState;
 use sloppod_github::GitHubApp;
+use sloppod_state::AppState;
 
 pub use sloppod_state::rebases::{Recheck, Rechecks};
 

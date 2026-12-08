@@ -5,8 +5,8 @@ use sloppod_contracts::{
     Decision, Error, HttpRequest, Manifest, RequestPolicy, Result, SessionContext,
 };
 
-use sloppod_base::capabilities::{Part, Provider, holds};
 use sloppod_accounts::credentials::{Account, CLAUDE, Credentials};
+use sloppod_base::capabilities::{Part, Provider, holds};
 
 const INFERENCE: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
 

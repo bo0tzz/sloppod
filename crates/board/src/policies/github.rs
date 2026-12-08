@@ -11,13 +11,13 @@ use sloppod_contracts::{
 };
 use sloppod_contracts::{operation, same_repo};
 
-use sloppod_base::capabilities::{Part, holds};
 use sloppod_accounts::credentials::Credentials;
+use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
-use sloppod_github::{GitHubApp, PushLog, acting_span};
-use sloppod_github::names::is_session_branch;
 use crate::rebases::{Recheck, Rechecks};
+use sloppod_github::names::is_session_branch;
+use sloppod_github::{GitHubApp, PushLog, acting_span};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
 /// grants (ADR 11); all other writes go through proposals.
@@ -846,10 +846,12 @@ mod tests {
         use sloppod_contracts::{Grant, capability};
 
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-        let credentials =
-            Credentials::new(db.clone(), sloppod_base::vault::Vault::from_base64(&key).unwrap())
-                .await
-                .unwrap();
+        let credentials = Credentials::new(
+            db.clone(),
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
         let (rechecks, _) = Rechecks::new(db);
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
@@ -894,10 +896,12 @@ mod tests {
         use sloppod_github::GitHubApp;
 
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
-        let credentials =
-            Credentials::new(db.clone(), sloppod_base::vault::Vault::from_base64(&key).unwrap())
-                .await
-                .unwrap();
+        let credentials = Credentials::new(
+            db.clone(),
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
         let (fake, app) = sloppod_github::tests::serve(fake).await;
         credentials
             .add_github_client("dev", GITHUB_APP, serde_json::json!({}), app)

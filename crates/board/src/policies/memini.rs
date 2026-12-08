@@ -62,10 +62,11 @@ impl RequestPolicy for MeminiPolicy {
                 request.method
             )));
         }
-        let Some(namespace) =
-            sloppod_base::capabilities::grant_with(session, &sloppod_base::capabilities::Part::Memory)
-                .and_then(|g| g.param("namespace"))
-        else {
+        let Some(namespace) = sloppod_base::capabilities::grant_with(
+            session,
+            &sloppod_base::capabilities::Part::Memory,
+        )
+        .and_then(|g| g.param("namespace")) else {
             return Ok(Decision::deny(
                 "sloppod: this session has no memory access.\n",
             ));
