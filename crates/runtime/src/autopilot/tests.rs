@@ -326,7 +326,13 @@ fn a_runs_session_starts_with_its_items_repository_the_settings_grants_and_track
         grant("work", json!({"graph": other.to_string(), "level": "read"})),
         grant("packages", serde_json::Value::Null),
     ];
-    let wanted = starting_set(Some("bo0tzz/sloppod"), &["github"], &extra, graph, "track");
+    let wanted = starting_set(
+        &["bo0tzz/sloppod".to_owned()],
+        &["github"],
+        &extra,
+        graph,
+        "track",
+    );
     let named: Vec<String> = wanted
         .iter()
         .map(|g| format!("{} {}", g.capability, g.params))

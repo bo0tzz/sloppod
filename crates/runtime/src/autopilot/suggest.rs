@@ -358,6 +358,42 @@ pub fn caps(windows: f64, left: f64, hours: f64, ready: i64, rates: &Rates) -> C
     }
 }
 
+/// A run's [`caps`] from `now` to `ends_at`, with the account's five-hour window as it stands (`five_hour`: used, and
+/// when it resets), `left` of its week, and the graph's slots and ready items (`graph`).
+pub fn project(
+    now: DateTime<Utc>,
+    five_hour: (f64, Option<DateTime<Utc>>),
+    left: f64,
+    ends_at: DateTime<Utc>,
+    graph: (i64, i64),
+    rates: &Rates,
+) -> Caps {
+    let (used, resets_at) = five_hour;
+    let (slots, ready) = graph;
+    let windows = estimate(now, used, resets_at, ends_at, slots, rates);
+    let hours = (ends_at - now).num_seconds() as f64 / 3600.0;
+    caps(windows, left, hours, ready, rates)
+}
+
+/// An account's [`Rates`] at `now`, read through `query`; `None` when reading its usage fails or it doesn't say.
+pub async fn account_rates(
+    db: &PgPool,
+    query: &Query<'_>,
+    owner: &str,
+    account: Uuid,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<Rates>> {
+    let usage = match usage(query, account, now).await {
+        Ok(usage) => usage,
+        Err(e) => {
+            tracing::info!(%account, error = %format!("{e:#}"), "reading an account's usage for an estimate");
+            return Ok(None);
+        }
+    };
+    let (autopilot, finished) = sessions(db, owner, account, now).await?;
+    Ok(rates(&usage, account, &autopilot, &finished))
+}
+
 /// A run the runtime suggests to the owner.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Suggestion {
@@ -457,33 +493,19 @@ pub async fn suggested(
         else {
             continue;
         };
-        let usage = match query {
-            Some(query) => usage(query, quota.credential_id, now)
-                .await
-                .inspect_err(|e| {
-                    tracing::info!(account = %quota.credential_id, error = %format!("{e:#}"), "reading an account's usage for a suggestion");
-                })
-                .ok(),
-            None => None,
-        };
-        let rates = match usage {
-            Some(usage) => {
-                let (autopilot, finished) = sessions(db, owner, quota.credential_id, now).await?;
-                rates(&usage, quota.credential_id, &autopilot, &finished)
-            }
+        let rates = match query {
+            Some(query) => account_rates(db, query, owner, quota.credential_id, now).await?,
             None => None,
         };
         let caps = rates.map(|rates| {
-            let windows = estimate(
+            project(
                 now,
-                five_hour_used,
-                five_hour_resets_at,
+                (five_hour_used, five_hour_resets_at),
+                left,
                 ends_at,
-                i64::from(slots),
+                (i64::from(slots), ready),
                 &rates,
-            );
-            let hours = (ends_at - now).num_seconds() as f64 / 3600.0;
-            caps(windows, left, hours, ready, &rates)
+            )
         });
         recheck(ends_at - SHORTEST);
         suggestions.push(Suggestion {
@@ -533,18 +555,23 @@ async fn graph_for(
             .await?
             .unwrap_or_default();
         if ready.iter().any(|item| item.unattended) {
-            let items: i64 = sqlx::query_scalar(
-                "select count(*) from work_items i where i.graph_id = $1 and i.state = 'open' and i.unattended \
-                   and not exists (select 1 from work_items p where p.parent_id = i.id \
-                     and p.state in ('open', 'active'))",
-            )
-            .bind(graph)
-            .fetch_one(db)
-            .await?;
-            return Ok(Some((graph, name, slots, items)));
+            return Ok(Some((graph, name, slots, ready_items(db, graph).await?)));
         }
     }
     Ok(None)
+}
+
+/// How many of the graph's items a run could start, now or once what they wait on is done: open, marked unattended,
+/// with no open parts.
+pub async fn ready_items(db: &PgPool, graph: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "select count(*) from work_items i where i.graph_id = $1 and i.state = 'open' and i.unattended \
+           and not exists (select 1 from work_items p where p.parent_id = i.id \
+             and p.state in ('open', 'active'))",
+    )
+    .bind(graph)
+    .fetch_one(db)
+    .await
 }
 
 #[cfg(test)]

@@ -409,18 +409,10 @@ fn wait_for(context: &AgentContext) -> Vec<Endpoint> {
     endpoints
 }
 
-/// The agent's view of its session. With `local_proxy`, its supervisor serves the runtime's endpoints on localhost
-/// and attaches the pod's identity; an older supervisor's agent calls the runtime directly.
-pub async fn agent_context(
-    state: &AppState,
-    session: &db::SessionRow,
-    local_proxy: bool,
-) -> AgentContext {
-    let endpoints = if local_proxy {
-        format!("http://{}", sloppod_protocol::link::LOCAL_PROXY)
-    } else {
-        state.config.runtime_url()
-    };
+/// The agent's view of its session. Its supervisor serves the runtime's endpoints on localhost and attaches the pod's
+/// identity, which is how the runtime knows the calling session (#196).
+pub async fn agent_context(state: &AppState, session: &db::SessionRow) -> AgentContext {
+    let endpoints = format!("http://{}", sloppod_protocol::link::LOCAL_PROXY);
     let inference = match session
         .model
         .as_deref()
@@ -519,13 +511,27 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((version, running, local_proxy, fetch_transcript, restart, takes_identities)) =
-        hello(&mut stream).await
+    let Some((
+        version,
+        running,
+        local_proxy,
+        fetch_transcript,
+        restart,
+        takes_identities,
+        writes_files,
+    )) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
         writer.abort();
         return;
     };
+    // Its agent would call the runtime directly, with nothing to say which session it is (#196). Supervisors since
+    // 2026-10-28 serve the endpoints, and exit if they can't.
+    if !local_proxy {
+        tracing::error!(session = %session_id, %version, "supervisor doesn't serve the runtime's endpoints locally");
+        writer.abort();
+        return;
+    }
     tracing::info!(session = %session_id, %version, attach = running.is_some(), "supervisor connected");
     // A pod is running: whatever it does from here, a report taken before it was the workspace as it was left
     // can't say (ADR 25). Here as well as on placing, for a pod the cluster replaced by itself.
@@ -539,6 +545,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if takes_identities {
         agent.allow_git_identities();
     }
+    if writes_files {
+        agent.allow_write_files();
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
@@ -550,6 +559,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
+            agent.set_up();
+            crate::secrets::deliver(&state, session_id).await;
             // The grants may have changed while the link was down.
             if agent.takes_git_identities() {
                 let (state, agent, session) = (state.clone(), agent.clone(), session.clone());
@@ -570,7 +581,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             if let Some(notice) = restart_notice {
                 state.hub.notify(session_id, notice).await;
             }
-            let context = agent_context(&state, &session, local_proxy).await;
+            let context = agent_context(&state, &session).await;
             match launch_for(
                 &state,
                 &session,
@@ -653,6 +664,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state.traces.reached(session_id, StartStage::AgentStarted);
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
+                agent.set_up();
+                crate::secrets::deliver(&state, session_id).await;
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
@@ -815,6 +828,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
+            }
+            FromSupervisor::FileWritten {
+                id,
+                replaced,
+                error,
+            } => {
+                crate::secrets::written(&state, session_id, id, replaced, error).await;
             }
             FromSupervisor::EndpointsUp => {
                 tracing::info!(session = %session_id, "endpoints the agent started without answer now");
@@ -1144,7 +1164,7 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(
     stream: &mut futures::stream::SplitStream<WebSocket>,
-) -> Option<(String, Option<RunningAgent>, bool, bool, bool, bool)> {
+) -> Option<(String, Option<RunningAgent>, bool, bool, bool, bool, bool)> {
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -1160,6 +1180,7 @@ async fn hello(
                         fetch_transcript,
                         restart,
                         git_identities,
+                        write_files,
                     } => Some((
                         version,
                         agent,
@@ -1167,6 +1188,7 @@ async fn hello(
                         fetch_transcript,
                         restart,
                         git_identities,
+                        write_files,
                     )),
                     _ => None,
                 };

@@ -8,6 +8,7 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sloppod_protocol::api::{NewSession, Proposal, Session};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -93,8 +94,25 @@ fn parse_key_value(s: &str) -> Result<(String, String), String> {
         .ok_or_else(|| format!("expected key=value, got {s}"))
 }
 
+/// The token for a deployment that checks one (ADR 23), sent as `Bearer`; a dev cluster needs none.
+fn token() -> Option<String> {
+    std::env::var("SLOPPOD_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
 fn http() -> reqwest::Client {
-    reqwest::Client::new()
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = token()
+        && let Ok(mut value) = reqwest::header::HeaderValue::try_from(format!("Bearer {token}"))
+    {
+        value.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("an HTTP client")
 }
 
 async fn check(response: reqwest::Response) -> anyhow::Result<Value> {
@@ -355,7 +373,13 @@ async fn acp(
         "{}/acp",
         base.trim_end_matches('/').replacen("http", "ws", 1)
     );
-    let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
+    let mut request = url.as_str().into_client_request()?;
+    if let Some(token) = token() {
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse()?);
+    }
+    let (socket, _) = tokio_tungstenite::connect_async(request)
         .await
         .context("connecting to /acp")?;
     let (mut sink, mut stream) = socket.split();

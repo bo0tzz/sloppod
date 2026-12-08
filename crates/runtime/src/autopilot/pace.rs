@@ -78,6 +78,23 @@ pub struct Windows {
     pub weekly_reset: Option<DateTime<Utc>>,
     /// Whether the deployment has a query API to pace by; a run can't start without one.
     pub metrics_query: bool,
+    /// How much of the week a run ending at each boundary could use, as a suggested run's is estimated; `None` when
+    /// the account's past week doesn't say, or without a query API.
+    pub projection: Option<Projection>,
+}
+
+/// A run's estimate at each of the [`Windows`]' boundaries, and what its caps go by, as a suggestion carries them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Projection {
+    /// How much of the week is left, 0 to 1.
+    pub left: f64,
+    /// One a boundary: `None` past the weekly reset, which spends the next week's.
+    pub caps: Vec<Option<super::suggest::Caps>>,
+    pub slots: i32,
+    pub ready: i64,
+    pub rate_per_session: f64,
+    pub other_use_per_hour: f64,
+    pub need: Option<f64>,
 }
 
 /// The boundaries of the five-hour windows from `now` to `until`: the running window's reset and every five hours
@@ -152,10 +169,12 @@ pub(super) fn window(
     (window.utilization.unwrap_or(0.0), resets_at)
 }
 
-/// An account's windows from now, for the end picker; `None` for an endpoint, or an account that isn't the owner's.
+/// The windows of the settings' account from now, for the end picker, with what a run on the settings' graph ending
+/// at each could use; `None` for an endpoint, or an account that isn't the owner's.
 pub async fn windows(
     state: &AppState,
     owner: &str,
+    settings: &super::Settings,
     account: Uuid,
 ) -> anyhow::Result<Option<Windows>> {
     let Some(row) = state
@@ -172,12 +191,52 @@ pub async fn windows(
     }
     let now = Utc::now();
     let quota = crate::quota::for_credential(&state.db, account, now).await?;
-    let (_, resets_at) = window(quota.as_ref(), "five_hour");
-    let (_, weekly_reset) = window(quota.as_ref(), "seven_day");
+    let (five_hour_used, resets_at) = window(quota.as_ref(), "five_hour");
+    let (week_used, weekly_reset) = window(quota.as_ref(), "seven_day");
+    let boundaries = offered(now, resets_at);
+    let rates = match query_url(state) {
+        Some(base) => {
+            let query = Query { http: &HTTP, base };
+            super::suggest::account_rates(&state.db, &query, owner, account, now).await?
+        }
+        None => None,
+    };
+    let projection = match rates {
+        Some(rates) => {
+            let left = (1.0 - week_used).clamp(0.0, 1.0);
+            let ready = super::suggest::ready_items(&state.db, settings.graph_id).await?;
+            let caps = boundaries
+                .iter()
+                .map(|&at| {
+                    weekly_reset.is_none_or(|reset| at <= reset).then(|| {
+                        super::suggest::project(
+                            now,
+                            (five_hour_used, resets_at),
+                            left,
+                            at,
+                            (i64::from(settings.slots), ready),
+                            &rates,
+                        )
+                    })
+                })
+                .collect();
+            Some(Projection {
+                left,
+                caps,
+                slots: settings.slots,
+                ready,
+                rate_per_session: rates.seven_day.per_slot,
+                other_use_per_hour: rates.seven_day.others,
+                need: rates.need,
+            })
+        }
+        None => None,
+    };
     Ok(Some(Windows {
-        boundaries: offered(now, resets_at),
+        boundaries,
         weekly_reset,
         metrics_query: query_url(state).is_some(),
+        projection,
     }))
 }
 
@@ -1898,6 +1957,12 @@ pub(crate) mod tests {
             groomer: None,
             waiting_on: None,
             stuck_since: None,
+            quota_at_start: None,
+            quota_at_stop: None,
+            digest_session: None,
+            digest: None,
+            digest_at: None,
+            digest_error: None,
         }
     }
 

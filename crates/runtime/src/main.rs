@@ -30,6 +30,7 @@ mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
+mod oidc;
 mod origin;
 mod policies;
 mod proposals;
@@ -38,6 +39,7 @@ mod quota;
 mod rebases;
 mod reviews;
 mod room;
+mod secrets;
 mod sent_links;
 mod skills;
 mod sources;
@@ -49,6 +51,8 @@ mod tags;
 mod telemetry;
 mod texts;
 mod users;
+mod waits;
+mod webhooks;
 mod work;
 mod work_done;
 
@@ -88,6 +92,8 @@ use crate::session::Hub;
 
 pub struct Inner {
     pub config: Config,
+    /// Who a request to the user API is from (ADR 23).
+    pub auth: users::Auth,
     pub db: PgPool,
     pub kube: kube::Client,
     pub pods: PodIndex,
@@ -135,6 +141,10 @@ pub struct Inner {
     pub texts: Arc<texts::Texts>,
     /// Semantic matching for `sessions_search`, when an embeddings endpoint is configured and the database keeps vectors.
     pub semantic: Option<Arc<semantic::Semantic>>,
+    /// GitHub's webhook deliveries, passed on to what watches GitHub (#204).
+    pub github_events: webhooks::Events,
+    /// The sealers secrets a session asks for are sealed with (ADR 36).
+    pub sealers: secrets::Sealers,
 }
 
 #[derive(Clone)]
@@ -183,6 +193,7 @@ async fn main() -> anyhow::Result<()> {
         .install_default()
         .map_err(|_| anyhow::anyhow!("installing the rustls crypto provider"))?;
     let config = Config::parse().without_an_empty_build();
+    let auth = users::Auth::start(&config)?;
 
     let db = db::connect(&config.database_url)
         .await
@@ -193,7 +204,11 @@ async fn main() -> anyhow::Result<()> {
     let pods = PodIndex::start(kube.clone(), &config.namespace);
 
     let vault = vault::Vault::from_base64(&config.secret_key).context("loading the master key")?;
-    let credentials = Arc::new(Credentials::new(db.clone(), vault).await?);
+    let credentials = Arc::new(
+        Credentials::new(db.clone(), vault)
+            .await?
+            .with_github_api(config.github_api.clone()),
+    );
 
     let mut providers = endpoint::Providers::default();
     providers.register(Arc::new(endpoint::OwnEndpoints::new(credentials.clone())));
@@ -237,38 +252,7 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
-    let mut proposals = ProposalKinds::default();
-    proposals.register(Arc::new(proposals::PullRequest::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::Stack::new(
-        credentials.clone(),
-        pushes.clone(),
-    )));
-    proposals.register(Arc::new(proposals::Issues::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::IssueUpdates::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::PullRequestUpdates::new(
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::CodeReview::new(credentials.clone())));
-    proposals.register(Arc::new(proposals::Report::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::RepoAccess::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::ActAsOwner::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(proposals::GrantRequest::new(db.clone())));
-    proposals.register(Arc::new(proposals::SessionTag::adding(db.clone())));
-    proposals.register(Arc::new(proposals::SessionTag::removing(db.clone())));
-    proposals.register(Arc::new(proposals::ProposeSkill::new(
-        db.clone(),
-        credentials.clone(),
-    )));
-    proposals.register(Arc::new(work::agent::WorkPlan::new(db.clone())));
+    let proposals = proposals::builtin(&db, &credentials, &pushes);
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));
@@ -315,6 +299,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
+        auth,
         db,
         kube,
         pods,
@@ -344,6 +329,8 @@ async fn main() -> anyhow::Result<()> {
         events,
         texts,
         semantic,
+        github_events: webhooks::Events::default(),
+        sealers: secrets::Sealers::builtin(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -427,6 +414,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::purge_stopped(&state).await;
                 storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
+                webhooks::purge(&state).await;
             }
         });
     }
@@ -458,6 +446,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(board::run(state.clone(), pushes_to_board));
     tokio::spawn(pulls::run(state.clone()));
     tokio::spawn(highlights::run(state.clone()));
+    tokio::spawn(waits::run(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(
         state.db.clone(),
@@ -500,6 +489,7 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 every.tick().await;
                 lifecycle::park_settled(&state).await;
+                waits::park(&state).await;
             }
         });
     }
@@ -508,6 +498,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))
+        .route(webhooks::PATH, post(webhooks::receive))
         .route("/healthz", get(|| async { "ok" }))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(

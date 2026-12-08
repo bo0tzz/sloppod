@@ -59,6 +59,8 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/read", put(set_read))
         .route("/sessions/{id}/work-done", get(work_done))
         .route("/sessions/{id}/highlights", get(list_highlights))
+        .route("/sessions/{id}/waits", get(crate::waits::list_api))
+        .route("/sessions/{id}/waits/{wait}", delete(crate::waits::end_api))
         .route(
             "/sessions/{id}/highlights/{highlight}/seen",
             post(mark_highlight_seen),
@@ -66,6 +68,15 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/sessions/{id}/highlights/{highlight}/snooze",
             post(snooze_highlight),
+        )
+        .route("/sessions/{id}/secret-requests", get(crate::secrets::list))
+        .route(
+            "/sessions/{id}/secret-requests/{request}/seal",
+            post(crate::secrets::seal),
+        )
+        .route(
+            "/sessions/{id}/secret-requests/{request}/decline",
+            post(crate::secrets::decline),
         )
         .route("/repos", get(repos))
         .route(
@@ -83,6 +94,7 @@ pub fn routes() -> Router<AppState> {
             delete(delete_definition).patch(update_definition),
         )
         .route("/credentials/{id}/default", post(default_credential))
+        .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
         .route(
@@ -1191,6 +1203,8 @@ async fn wake_session(
         ));
     }
     lifecycle::wake(&state, &session, "the user woke it").await?;
+    // Woken by hand, it stays up while it waits (#72).
+    sloppod_db::waits::set_parks(&state.db, id, false).await?;
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(not_found)?;
@@ -1218,6 +1232,7 @@ async fn archive_session(
             .await
             .map_err(park_error)?;
         db::request_archive(&state.db, id).await?;
+        crate::waits::end_all(&state, id, "archived", "the user archived the session").await;
     }
     let session = db::get_session(&state.db, id)
         .await?
@@ -1692,6 +1707,29 @@ async fn default_credential(
         .await?
         .ok_or_else(not_found)?;
     Ok(Json(row.to_api()))
+}
+
+#[derive(Deserialize)]
+struct WebhookSecret {
+    secret: Option<String>,
+}
+
+/// Sets or clears a GitHub App's webhook secret (#204).
+async fn set_webhook_secret(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Json(body): Json<WebhookSecret>,
+) -> ApiResult<impl IntoResponse> {
+    match state
+        .credentials
+        .set_webhook_secret(&user, id, body.secret.as_deref())
+        .await?
+    {
+        Ok(Some(row)) => Ok(Json(row.to_api())),
+        Ok(None) => Err(not_found()),
+        Err(invalid) => Err(bad_request(invalid.0)),
+    }
 }
 
 #[derive(Deserialize)]

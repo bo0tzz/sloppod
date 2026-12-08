@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Badge, Button, Field, Heading, Icon, Input, Select, Text, toastManager } from '@immich/ui';
+  import { Alert, Badge, Button, Checkbox, Field, Heading, Icon, Input, Select, Text, toastManager } from '@immich/ui';
   import { mdiChevronRight, mdiInformationOutline } from '@mdi/js';
   import { onMount, untrack } from 'svelte';
   import {
@@ -7,13 +7,16 @@
     type Autopilot,
     type AutopilotRun,
     type AutopilotRunSession,
+    type AutopilotSuggestionCaps,
+    type AutopilotWindows,
     type Credential,
     type Settings,
     type StartingGrant,
     type WorkItem,
   } from '#lib/api.ts';
-  import { holdsSlot, runState } from '#lib/autopilot.ts';
+  import { holdsSlot, runState, weekShare } from '#lib/autopilot.ts';
   import { clockTime, hoursMinutes } from '#lib/format.ts';
+  import AutopilotEstimateWhy from './AutopilotEstimateWhy.svelte';
   import AutopilotPace from './AutopilotPace.svelte';
   import AutopilotWindow from './AutopilotWindow.svelte';
   import ModelField from './ModelField.svelte';
@@ -53,6 +56,7 @@
   /** Extra grants with parameters (a repository, a graph, a token), set through the API: kept as they are. */
   let structured = $state<StartingGrant[]>([]);
   let excluded = $state('');
+  let digest = $state(true);
   let endsAt = $state('');
 
   /** Paths may hold a space, so they split only at commas; capabilities split at spaces too. */
@@ -75,12 +79,13 @@
       .join(', ');
     structured = s.grants.filter((g) => !plain(g));
     excluded = s.excluded_paths.join(', ');
+    digest = s.digest ?? true;
     savedForm = formState();
   }
 
   /** The form as fill() left it, compared as typed rather than parsed, since a saved path may hold a space. */
   let savedForm = $state<string | null>(null);
-  const formState = () => JSON.stringify([account, slots, model, extra, excluded]);
+  const formState = () => JSON.stringify([account, slots, model, extra, excluded, digest]);
 
   async function load() {
     try {
@@ -164,12 +169,17 @@
     windowsPicked = Math.max(1, bounds.findLastIndex((b) => Date.parse(b) <= by) + 1);
   });
 
-  /** A boundary as offered: when, how many windows, and whether it spends the next week's. */
-  function boundaryLabel(at: string, index: number, weeklyReset: string | null): string {
-    const windows = index + 1 === 1 ? '1 window' : `${index + 1} windows`;
-    const after = weeklyReset && Date.parse(at) > Date.parse(weeklyReset) ? `, past the weekly reset at ${clockTime(weeklyReset)}` : '';
-    return `${clockTime(at)} (${windows}${after})`;
+  /** A boundary as offered: when, how many windows, whether it spends the next week's, and how much of the week it could use. */
+  function boundaryLabel(at: string, index: number, windows: AutopilotWindows): string {
+    const count = index + 1 === 1 ? '1 window' : `${index + 1} windows`;
+    const reset = windows.weekly_reset;
+    const after = reset && Date.parse(at) > Date.parse(reset) ? `, past the weekly reset at ${clockTime(reset)}` : '';
+    const caps = windows.projection?.caps[index];
+    return `${clockTime(at)} (${count}${after})${caps ? ` ~${weekShare(estimate(caps))} of the week` : ''}`;
   }
+
+  /** A projection's estimate: the cap that binds. */
+  const estimate = (caps: AutopilotSuggestionCaps) => caps[caps.binding] ?? caps.windows;
 
   async function act(what: string, change: () => Promise<unknown>) {
     busy = true;
@@ -195,6 +205,7 @@
         model: model.trim() || null,
         grants: [...structured, ...list(extra).map((capability) => ({ capability }))],
         excluded_paths: list(excluded, /,/),
+        digest,
       }),
     );
   }
@@ -403,13 +414,41 @@
                 <Select
                   options={windows.boundaries.map((at, index) => ({
                     value: String(index + 1),
-                    label: boundaryLabel(at, index, windows.weekly_reset),
+                    label: boundaryLabel(at, index, windows),
                   }))}
                   value={String(windowsPicked ?? 1)}
                   onChange={(value) => (windowsPicked = Number(value))}
                   />
               </Field>
             </div>
+            {#if windows.projection}
+              {@const projection = windows.projection}
+              {@const caps = projection.caps[(windowsPicked ?? 1) - 1] ?? null}
+              <div class="flex flex-col gap-1.5 text-sm" data-testid="autopilot-projection">
+                <dl class="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-0.5">
+                  <dt class="text-muted">Week left</dt>
+                  <dd class="flex items-center gap-2" data-testid="autopilot-projection-left">
+                    <div class="bg-light-200 h-1 grow overflow-hidden rounded-full">
+                      <div class="bg-primary h-full rounded-full" style:width="{Math.min(100, projection.left * 100)}%"></div>
+                    </div>
+                    <span>{weekShare(projection.left)}</span>
+                  </dd>
+                  <dt class="text-muted" title={caps ? 'Of the week, the least of its caps' : 'Past the weekly reset, it spends the next week’s'}>Estimate</dt>
+                  <dd class="text-end" data-testid="autopilot-projection-estimate">{caps ? `~${weekShare(estimate(caps))}` : '—'}</dd>
+                </dl>
+                {#if caps}
+                  <AutopilotEstimateWhy
+                    {caps}
+                    slots={projection.slots}
+                    ready={projection.ready}
+                    rate_per_session={projection.rate_per_session}
+                    other_use_per_hour={projection.other_use_per_hour}
+                    need={projection.need}
+                    testid="autopilot-projection"
+                  />
+                {/if}
+              </div>
+            {/if}
           {:else}
             <div>
               <Field label="Until">
@@ -486,6 +525,10 @@
           </Field>
         </div>
       </div>
+      <label class="flex items-center gap-2 text-sm">
+        <Checkbox bind:checked={digest} aria-label="End each run with a digest" size="tiny" data-testid="autopilot-digest" />
+        End each run with a digest: one more session, in the last window's margin, writes what the run's list can't say
+      </label>
       <div><Button type="submit" shape="round" size="small" disabled={busy}>Save settings</Button></div>
     </form>
 
@@ -502,7 +545,8 @@
                 <th class="py-1 pe-3 font-normal">Account</th>
                 <th class="py-1 pe-3 text-end font-normal">Sessions</th>
                 <th class="py-1 pe-3 text-end font-normal" title="Items its sessions were on that are done now">Done</th>
-                <th class="py-1 text-end font-normal" title="Sessions that handed their item back unfinished">Wrapped up</th>
+                <th class="py-1 pe-3 text-end font-normal" title="Sessions that handed their item back unfinished">Wrapped up</th>
+                <th class="py-1 font-normal"><span class="sr-only">View</span></th>
               </tr>
             </thead>
             <tbody>
@@ -544,11 +588,16 @@
                     {/if}
                   </td>
                   <td class="py-1 pe-3 text-end tabular-nums" data-testid="autopilot-past-done">{itemsDone(past)}</td>
-                  <td class="py-1 text-end tabular-nums" data-testid="autopilot-past-wrapped-up">{past.sessions.filter((s) => s.wrapped_up_at).length}</td>
+                  <td class="py-1 pe-3 text-end tabular-nums" data-testid="autopilot-past-wrapped-up">{past.sessions.filter((s) => s.wrapped_up_at).length}</td>
+                  <td class="py-1 text-end">
+                    <a class="underline" href="/?run={encodeURIComponent(past.id)}" title="What it did, on the dashboard, with its digest" data-testid="autopilot-past-view">
+                      {past.digest ? 'Digest' : 'View'}
+                    </a>
+                  </td>
                 </tr>
                 {#if stuck || open}
                   <tr data-testid="autopilot-past-run-detail" data-run={past.id}>
-                    <td colspan="7" class="pb-2 ps-4">
+                    <td colspan="8" class="pb-2 ps-4">
                       <div class="flex flex-col gap-2">
                         {#if stuck}
                           {@render waiting(past)}

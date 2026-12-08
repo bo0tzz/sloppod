@@ -75,6 +75,10 @@ export type Session = {
   status?: { text: string; at: string };
   /** How far along its agent's latest plan is (ADR 35): entries done, of how many, and the one in progress. */
   plan?: { done: number; total: number; current?: string };
+  /** How many waits its agent has open (`wait_for`, #72): `api.listWaits` lists them. */
+  waits?: number;
+  /** How many times one of its waits fired and asked it to act. */
+  condition_wakes?: number;
 };
 
 export type Doing = { kind: 'tool' | 'message'; text: string; at: string };
@@ -163,6 +167,8 @@ export type Waiting = {
   permissions: number;
   /** What the agent highlighted for the user and they haven't marked seen (#439). */
   highlights?: number;
+  /** Secrets the agent asked for that the user hasn't sealed or declined (ADR 36). */
+  secrets?: number;
 };
 
 /** An issue or pull request the session has acted on, from its carried-out proposals (#205). */
@@ -197,6 +203,61 @@ export type Highlight = {
   /** When the agent took it back (it was wrong, or no longer applies): no longer open, and kept in the chat with why. */
   retracted_at?: string;
   retraction_reason?: string;
+};
+
+/** A wait the agent set with `wait_for` (#72): the first of its timer and its events to fire ends it. */
+export type Wait = {
+  id: string;
+  /** What the agent waits for, as it told the user. */
+  reason: string;
+  /** When its timer runs out. */
+  until: string;
+  /** GitHub webhook events that also end it, each where its CEL `filter` holds of the delivery. */
+  events: { event: string; repo: string; filter?: string }[];
+  created_at: string;
+};
+
+/** One value the secret form asks for, for the placeholder `{{secret:NAME}}` of the same name. */
+export type SecretField = {
+  name: string;
+  label: string;
+  description?: string;
+  /** It takes several lines: a certificate, a key, a kubeconfig. */
+  multiline?: boolean;
+  /** `base64` where the file holds the value base64-encoded; the user types it plain. */
+  encoding: 'plain' | 'base64';
+};
+
+/**
+ * A secret the agent asked for with `request_secret` (ADR 36). It holds no secret: the template and fields are the
+ * agent's own text, the keys are public. The values the user types are sealed in the browser by the module registered
+ * under `sealer`, and only the sealed file is sent back.
+ */
+export type SecretRequest = {
+  id: string;
+  session_id: string;
+  sealer: string;
+  repo: string;
+  /** Where the sealed file goes, relative to the repository's root. */
+  path: string;
+  format: string;
+  template: string;
+  fields: SecretField[];
+  keys: {
+    /** What it seals to, e.g. age recipients. */
+    keys: string[];
+    /** Where they came from: never anything the session can write. */
+    source: { description: string; url?: string; commit?: string };
+    /** The sealer's settings, for its module (for sops, the matched creation rule). */
+    settings: unknown;
+  };
+  state: 'open' | 'sealed' | 'declined' | 'withdrawn';
+  reason?: string;
+  created_at: string;
+  closed_at?: string;
+  /** When the session's pod wrote the sealed file into its checkout, or why it couldn't. */
+  delivered_at?: string;
+  delivery_error?: string;
 };
 
 export type NewSession = {
@@ -355,6 +416,8 @@ export type AutopilotSettings = {
   grants: StartingGrant[];
   /** Paths a pull request may not touch and still be approved without the user; a directory ends in `/`. */
   excluded_paths: string[];
+  /** Whether a run ends with a session that writes its digest (#137). */
+  digest: boolean;
 };
 /** A session an autopilot run started, or woke held from an earlier run. */
 export type AutopilotRunSession = {
@@ -406,6 +469,18 @@ export type AutopilotRun = {
   ends_stuck_at?: string | null;
   /** How the run going paces itself by its account's windows, as last decided; absent on an endpoint and once stopped. */
   pace?: AutopilotPace | null;
+  /** The account's windows as it started and as it stopped; null on an endpoint or from before they were kept. */
+  quota_at_start?: AutopilotQuota | null;
+  quota_at_stop?: AutopilotQuota | null;
+  /** The session that writes its digest (#137), what it wrote and when, or why it couldn't start. */
+  digest_session?: string | null;
+  digest?: string | null;
+  digest_at?: string | null;
+  digest_error?: string | null;
+};
+export type AutopilotQuota = {
+  five_hour?: { utilization: number | null; resets_at: string | null };
+  seven_day?: { utilization: number | null; resets_at: string | null };
 };
 /**
  * An item a run aimed at it needs and can't start: the user has to mark or finish it, a session is on it, or only a time
@@ -441,6 +516,20 @@ export type AutopilotWindows = {
   weekly_reset: string | null;
   /** Whether the deployment has the metrics query API a run on this account needs. */
   metrics_query: boolean;
+  /** How much of the week a run ending at each boundary could use, as a suggestion's estimate; null when the account's past week doesn't say. */
+  projection?: AutopilotProjection | null;
+};
+/** A run's estimate at each boundary, with what its caps go by, as a suggestion carries them. */
+export type AutopilotProjection = {
+  /** How much of the week is left, 0 to 1. */
+  left: number;
+  /** One a boundary: null past the weekly reset, which spends the next week's. */
+  caps: (AutopilotSuggestionCaps | null)[];
+  slots: number;
+  ready: number;
+  rate_per_session: number;
+  other_use_per_hour: number;
+  need: number | null;
 };
 export type Autopilot = {
   settings: AutopilotSettings;
@@ -586,6 +675,31 @@ export type Dashboard = {
   }[];
   done_items: { id: string; graph_id: string; graph: string; title: string; at: string | null }[];
   summaries: Record<string, SessionSummary>;
+  /** The user's autopilot runs that stopped since, newest first, to open each one's view. */
+  runs: { id: string; graph_id: string; graph: string; started_at: string; stopped_at: string; stop_reason: string | null; digest: boolean }[];
+  /** The run it's anchored on, with `?run=`. */
+  run?: DashboardRun;
+};
+
+/** The autopilot run a dashboard is anchored on (#137): what it went through and spent, and its digest. */
+export type DashboardRun = {
+  id: string;
+  graph_id: string;
+  graph: string;
+  account: string;
+  account_name?: string;
+  started_at: string;
+  ends_at: string;
+  stopped_at?: string;
+  stop_reason?: string;
+  target?: string;
+  /** What it started or woke, its groomer and its digest session: what the dashboard keeps to. */
+  sessions: string[];
+  /** The five-hour windows it went through; absent on an endpoint or from before they were kept. */
+  windows?: { from: string; to: string }[];
+  /** The account's weekly utilization as it started and stopped; `spent` is absent when the week reset during it. */
+  week?: { at_start: number; at_stop: number; spent?: number; reset_during: boolean };
+  digest: { on: boolean; session_id?: string; text?: string; at?: string; error?: string };
 };
 
 /** A change a `sloppod.work.plan` proposal makes to a work graph (ADR 30). */
@@ -672,7 +786,7 @@ export type Credential = {
   id: string;
   kind: CredentialKind;
   name: string;
-  /** Strings, except a `github-user`'s, which is a {@link GitHubUserConfig}. */
+  /** Strings, except a `github-user`'s, which is a {@link GitHubUserConfig}, and a `github-app`'s `webhook`, whether its webhook secret is set. */
   config: Record<string, unknown>;
   default: boolean;
   created_at: string;
@@ -813,8 +927,20 @@ export class ApiError extends Error {
   }
 }
 
+const RELOADED_AT = 'sloppod.reloaded-for-sign-in';
+
+/** On a 401, the token the gateway forwards has lapsed (ADR 23): reloading the page once sends the browser through
+ * its login. A second 401 straight after is shown as an error rather than reloading again. */
+function signInAgain() {
+  const last = Number(sessionStorage.getItem(RELOADED_AT) ?? 0);
+  if (Date.now() - last < 60_000) return;
+  sessionStorage.setItem(RELOADED_AT, String(Date.now()));
+  location.reload();
+}
+
 /** A failed answer as an error, with the runtime's message where it gave one. */
 async function failure(response: Response): Promise<ApiError> {
+  if (response.status === 401) signInAgain();
   let message = `${response.status} ${response.statusText}`;
   try {
     const error = await response.json();
@@ -858,7 +984,8 @@ export const api = {
   listSessions: () => call<Session[]>('GET', '/sessions'),
   /** The user is here now; says when their visit before this one ended. */
   seen: () => call<{ last_visit: string | null }>('POST', '/me/seen', {}),
-  getDashboard: (since?: string) => call<Dashboard>('GET', `/dashboard${since ? `?since=${encodeURIComponent(since)}` : ''}`),
+  getDashboard: (anchor: { since?: string; run?: string } = {}) =>
+    call<Dashboard>('GET', `/dashboard${anchor.run ? `?run=${encodeURIComponent(anchor.run)}` : anchor.since ? `?since=${encodeURIComponent(anchor.since)}` : ''}`),
   getSession: (id: string) => call<Session>('GET', `/sessions/${encodeURIComponent(id)}`),
   createSession: (body: NewSession) => call<Session>('POST', '/sessions', body),
   /** With `workItem`, what's suggested follows that item too. */
@@ -994,9 +1121,21 @@ export const api = {
   createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
+  setWebhookSecret: (id: string, secret: string | null) =>
+    call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
   setRead: (session: string, seq: number) =>
     call<{ seq: number }>('PUT', `/sessions/${encodeURIComponent(session)}/read`, { seq }),
   listWorkDone: (session: string) => call<WorkDone[]>('GET', `/sessions/${encodeURIComponent(session)}/work-done`),
+  listWaits: (session: string) => call<Wait[]>('GET', `/sessions/${encodeURIComponent(session)}/waits`),
+  endWait: (session: string, wait: string) =>
+    call<Wait>('DELETE', `/sessions/${encodeURIComponent(session)}/waits/${encodeURIComponent(wait)}`),
+  listSecretRequests: (session: string) =>
+    call<SecretRequest[]>('GET', `/sessions/${encodeURIComponent(session)}/secret-requests`),
+  /** Sends the sealed file, and only that: never the values it was sealed from. */
+  sealSecretRequest: (session: string, request: string, sealed: string) =>
+    call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/seal`, { sealed }),
+  declineSecretRequest: (session: string, request: string, reason: string) =>
+    call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/decline`, { reason }),
   listHighlights: (session: string) => call<Highlight[]>('GET', `/sessions/${encodeURIComponent(session)}/highlights`),
   markHighlightSeen: (session: string, highlight: string) =>
     call<Highlight>('POST', `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/seen`, {}),

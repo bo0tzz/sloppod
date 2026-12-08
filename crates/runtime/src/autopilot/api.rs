@@ -62,7 +62,7 @@ async fn get_autopilot(
         }
     }
     let windows = match settings.account {
-        Some(account) => super::pace::windows(&state, &user, account).await?,
+        Some(account) => super::pace::windows(&state, &user, &settings, account).await?,
         None => None,
     };
     Ok(Json(json!({

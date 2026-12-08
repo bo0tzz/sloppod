@@ -2,9 +2,11 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a proposal
-# decided, a sub-session's report, parking and waking, and a runtime restart in the middle of a turn. CI runs it on
-# pull requests. It adds an endpoint credential `e2e-mock` for the user if they have none, and deletes the session
-# and work graph it made.
+# decided, a sub-session's report, parking and waking, waits (#72) for a time, for news and for a signed webhook
+# delivery, and a runtime restart in the middle of a turn. CI runs it on pull requests. It adds an endpoint credential
+# `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the waits it sets the
+# runtime's `SLOPPOD_WAIT_MIN` to a minute and points `SLOPPOD_GITHUB_API` at the mock's fake GitHub, putting both back
+# at the end; the webhook step adds a GitHub App `e2e-app`, and is skipped for a user who has an App of their own.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -46,13 +48,19 @@ forward() {
   forwarder=$!
   until_ok 'get me' 60 || fail "the runtime isn't answering"
 }
-trap '[[ -n $forwarder ]] && kill $forwarder 2>/dev/null || true' EXIT
+restore_env() { :; }
+trap '[[ -n $forwarder ]] && kill $forwarder 2>/dev/null; restore_env' EXIT
 
 step "the scripted model"
 script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f -)
 k apply -f "$here/mock-model.yaml" >/dev/null
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
+# Waits (#72) need a timer of a minute rather than 10, and GitHub's API faked by the mock, put back at the end.
+min_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_MIN")].value}')
+restore_env() { k set env deploy/sloppod SLOPPOD_GITHUB_API- "SLOPPOD_WAIT_MIN=${min_before:-10m}" >/dev/null 2>&1 || true; }
+k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=1m >/dev/null
+k rollout status deploy/sloppod --timeout 5m
 forward
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
 if [[ -z $credential ]]; then
@@ -130,6 +138,84 @@ out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'awake after {prompts}')" --a
 echo "$out" | tail -3
 grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't wake with its conversation"
 
+
+# The id in a `wait_for` result, "Waiting (wait <id>) …".
+wait_id() { grep -o 'wait [0-9a-f-]\{36\}' <<<"$1" | head -1 | cut -d' ' -f2; }
+phase_is() { get "sessions/$id" | jq -e --arg p "$1" '.phase == $p' >/dev/null; }
+open_waits() { get "sessions/$id/waits" | jq length; }
+
+step "a time wait parks the session, and its timer wakes it"
+ctl wait "$id" --timeout 120
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a few minutes", until: "3m"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'waiting: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+timer=$(wait_id "$out")
+[[ -n $timer ]] || fail "wait_for didn't set a wait"
+until_ok "phase_is parked" 240 || fail "the waiting session didn't park"
+until_ok "ctl log $id | grep -q 'your wait $timer (\"e2e: a few minutes\") fired: its timer ran out'" 300 || fail "the timer didn't wake the session"
+until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
+[[ $(open_waits) == 0 ]] || fail "the wait that fired is still open"
+get "sessions/$id" | jq -e '.condition_wakes >= 1' >/dev/null || fail "the wake wasn't counted"
+
+step "news wakes a waiting session, which leaves the wait armed and parks again, until stop_waiting"
+ctl wait "$id" --timeout 120
+news_item=$(post "work/graphs/$graph/items" '{"title": "e2e item for news"}' | jq -r .id)
+tools=$(jq -nc --arg item "$news_item" \
+  '[["propose_work_plan", {changes: [{item: $item, action: "drop"}], reason: "e2e"}], ["wait_for", {reason: "e2e: armed", until: "30m"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'armed: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+armed=$(wait_id "$out")
+[[ -n $armed ]] || fail "wait_for didn't set a wait"
+# A pending proposal doesn't hold it up: its outcome wakes it anyway.
+until_ok "phase_is parked" 240 || fail "the waiting session didn't park with a proposal pending"
+news=$(get "proposals?session=$id&status=pending" | jq -r '[.[] | select(.kind == "sloppod.work.plan")][0].id // empty')
+[[ -n $news ]] || fail "no pending proposal"
+ctl reject "$news" --reason "e2e: news" >/dev/null
+until_ok "! phase_is parked" 120 || fail "the rejection didn't wake the session"
+until_ok "phase_is parked" 300 || fail "the session didn't park again for its wait"
+get "sessions/$id/waits" | jq -e --arg w "$armed" '[.[].id] == [$w]' >/dev/null || fail "the news ended the wait"
+out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc --arg w "$armed" '[["stop_waiting", {id: $w}]]')")" --allow)
+echo "$out" | tail -3
+[[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
+
+step "an event wait fires at a signed webhook delivery its filter matches, and not at one it doesn't"
+if get credentials | jq -e '[.[] | select(.kind == "github-app")] | length > 0' >/dev/null; then
+  # Its webhook secret would have to change; the waits' own tests cover this.
+  echo "skipped: the user has a GitHub App of their own"
+else
+  key=$(openssl genrsa -traditional 2048 2>/dev/null)
+  app=$(post credentials "$(jq -nc --arg key "$key" '{kind: "github-app", name: "e2e-app", config: {app_id: "1"}, secret: $key}')" | jq -r .id)
+  webhook_secret=e2e-webhook-secret
+  curl -fsS -X PUT -H 'content-type: application/json' -d "{\"secret\": \"$webhook_secret\"}" "$api/credentials/$app/webhook-secret" >/dev/null
+  post "sessions/$id/repos" '{"repo": "e2e/repo"}' >/dev/null
+  # As GitHub sends one, from the App's own webhook.
+  deliver() {
+    local body signature
+    body=$(jq -nc --arg action "$2" '{action: $action, repository: {full_name: "e2e/repo", html_url: "https://github.com/e2e/repo"},
+      issue: {number: 7, html_url: "https://github.com/e2e/repo/issues/7"}, sender: {login: "e2e"}}')
+    signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$webhook_secret" | sed 's/^.*= //')
+    curl -fsS -X POST "$SLOPPOD_URL/webhooks/github" -H 'content-type: application/json' \
+      -H "X-GitHub-Event: $1" -H "X-GitHub-Delivery: e2e-$(date +%s%N)" -H "X-Hub-Signature-256: sha256=$signature" \
+      -H 'X-GitHub-Hook-Installation-Target-Type: integration' -H 'X-GitHub-Hook-Installation-Target-ID: 1' -d "$body"
+  }
+  ctl wait "$id" --timeout 120
+  tools=$(jq -nc '[["wait_for", {reason: "e2e: issue 7 to close",
+    events: [{event: "issues", repo: "e2e/repo", filter: "payload.action == '"'closed'"' && payload.issue.number == 7"}]}]]')
+  out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'listening: {result}' "$tools")" --allow)
+  echo "$out" | tail -3
+  event_wait=$(wait_id "$out")
+  [[ -n $event_wait ]] || fail "wait_for didn't set an event wait"
+  until_ok "phase_is parked" 240 || fail "the waiting session didn't park"
+  deliver issues reopened
+  sleep 10
+  phase_is parked || fail "a delivery the filter doesn't match woke the session"
+  [[ $(open_waits) == 1 ]] || fail "a delivery the filter doesn't match ended the wait"
+  deliver issues closed
+  until_ok "ctl log $id | grep -q 'your wait $event_wait (\"e2e: issue 7 to close\") fired: a .issues. event (action .closed.) came on e2e/repo'" 120 ||
+    fail "the matching delivery didn't wake the session"
+  [[ $(open_waits) == 0 ]] || fail "the wait an event fired is still open"
+  curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
+fi
 step "the runtime restarts mid-turn"
 ctl wait "$id" --timeout 120
 # The model's first answer is held while the runtime restarts, and let go once the old runtime is stopping: it lets

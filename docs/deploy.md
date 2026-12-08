@@ -36,6 +36,7 @@ Everything else is added in the UI, under Settings, after the first login:
 
 - **A Claude account:** a long-lived token from `claude setup-token`. It stays in the runtime; session pods only see a placeholder.
 - **A GitHub App:** its app ID and private key (PEM). Sessions act through it, commit as its bot user (`<slug>[bot]`), and it opens approved pull requests and files approved issues, so it needs **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** and **Metadata: read**, installed on every repository sessions may work on. With **Workflows: read & write** as well, sessions can also push changes to `.github/workflows`; without it, GitHub refuses those pushes. The repositories a first message can pick from are its installations. (`sl0pz`, the app sloppod itself is developed with, has these on `bo0tzz/sloppod`.)
+- **The GitHub App's webhook, optionally** ([#204](https://github.com/bo0tzz/sloppod/issues/204)): without it, the runtime polls GitHub for what changes on the pull requests it opened, every minute (every 30 seconds for those waiting to merge). With it, it looks as GitHub tells it, and polls every five minutes as a backstop. In the App's settings, turn the webhook on, set its URL to `https://<sloppod's host>/webhooks/github` and a secret (`openssl rand -hex 32`), and subscribe to **Pull request**, **Pull request review**, **Pull request review comment**, **Pull request review thread**, **Issue comment**, **Check suite**, **Status** and **Push**; Check suite and Status need the **Checks: read** and **Commit statuses: read** permissions, and without them checks finishing are only seen by the backstop. Then set the same secret on the App under Settings (**Set webhook secret**). The path has to reach the runtime without signing in (see [Exposing the UI](#exposing-the-ui)).
 - **A ChatGPT login, optionally:** for Codex reviews of proposals ([ADR 24](adr/0024-automated-review-before-human-review.md)). Log in with a fresh Codex home (`CODEX_HOME=$(mktemp -d) codex login`) and paste that directory's `auth.json`. The runtime keeps the tokens and refreshes them; refresh tokens are single-use, so don't use that login anywhere else. Sessions get a `codex` grant, and the authorizer attaches the token to Codex's API on `chatgpt.com`; session pods only see a placeholder.
 - **memini, optionally:** its URL, an admin key, and your personal namespace (e.g. `personal/bo0tzz`; sessions read it, and those without a repository write under it). Only the runtime talks to memini, sessions go through it, so prefer the in-cluster address (e.g. `http://memini.slop.svc.cluster.local:8080`). The runtime uses the admin key only to mint one key per session ([ADR 22](adr/0022-memini-keys-per-session.md)).
 
@@ -246,8 +247,8 @@ Everyone offered it shares that credential, and anyone who can reach the proxy c
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):
 
 - **Running** (starting, idle, working, waiting): its Sandbox and pod, its workspace volume, its CiliumNetworkPolicy and CiliumEnvoyConfig listener, and its keys.
-- **Parked:** its Sandbox (suspended) and volume. A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself. The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
-- **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed. A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned or its last report shows work not pushed. One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report. The owner archives one by hand from its menu. Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
+- **Parked:** its Sandbox (suspended) and volume. A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself, and one waiting on a time or an event (`wait_for`, #72) once it has been quiet for a minute; a wait's timer is at least `session.waits.minimum` (default `10m`) and at most `session.waits.maximum` (`30d`) away, and `session.waits.default` (`7d`) when the agent gives none. The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
+- **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed. A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned, its last report shows work not pushed, or it has a wait open (its quiet counts from when its last wait ended). One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report. The owner archives one by hand from its menu. Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
 - **Stopped** (it can't start again): its pod is ended, fenced in while it goes, and then its policy, listener and keys go. Its volume, with the suspended Sandbox that owns it, goes a week after it stopped, unless the user keeps it (Settings → Storage).
 - **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes. A review session that's done goes at once.
 
@@ -316,8 +317,9 @@ The runtime also records what only it knows, as it happens: an OTel log event to
 | `sloppod.pull_request.checks`: a pull request's checks settled | `sloppod.checks.result` (`passed`, `failed`, or `flaky` for passing on the commit they failed on), `sloppod.repo` |
 | `sloppod.pull_request.merged`, `.closed` (took: from the proposal that opened it) | `sloppod.repo`, `sloppod.pull_request.number` |
 | `sloppod.sub_session.reported`: a sub-session's report carried out (took: from its start) | `sloppod.review.verdict` (`none` if unreviewed), `.rounds`, `sloppod.report.has_commits` |
-| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `sub_session_finished`, …) |
+| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `waiting`, `sub_session_finished`, …) |
 | `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
+| `sloppod.session.wait`: a session's wait (#72) set or ended | `sloppod.wait.what` (`set`, or how it ended: `time`, `event`, `stopped` by the agent, `ended` by the user, `archived`) |
 | `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
 | `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
@@ -345,6 +347,7 @@ What lasts longer than the runtime stays up between deploys is written as a span
 
 - `sloppod.autopilot.run`, from a run's start to its stop: `sloppod.autopilot.run.id`, `.graph.id`, `.owner`, `.target` (the item an aimed run is aimed at), `.ends_at`, `.released`, `.sessions` (how many it started or woke), `sloppod.credential.id`, and `sloppod.autopilot.end`, how it ended: `ended` at its time, `spent`, `stopped` by the owner, `done` or `dropped` (`docs/api.md`, Autopilot). Its events say when it added each session (`sloppod.autopilot.session`, with `sloppod.session.id`, `sloppod.work_item` and `sloppod.autopilot.woken`), told one to wrap up and saw it do so (`.told_to_wrap_up`, `.wrapped_up`), and when the owner asked it to stop (`.stop_requested`). Its context is worked out from the run's id, so the turns of each session it starts link to it while it goes.
 - `sloppod.question`, from an `ask_user` to its answer or withdrawal, with `sloppod.question.end` (`answered`, `declined`, `cancelled` or `withdrawn`): how long the session waited on the user. `sloppod.highlight` likewise, from a highlight to the user seeing it or the agent taking it back (`sloppod.highlight.end`: `seen`, `retracted`), with `sloppod.highlight.id`.
+- `sloppod.session.wait`, from a `wait_for` to the wait ending, with `sloppod.wait.id`, `sloppod.wait.end` (as `sloppod.wait.what` above), `sloppod.wait.events` (how many events it listened for) and, for one an event ended, `sloppod.wait.event`.
 - `sloppod.session.active`, a stretch the session's pod ran, from its start or wake to its park or stop: `sloppod.wake.why` (`started`, the wake's reason as `sloppod.session.woken` has it, or `runtime_restarted` for one running when this was first deployed), `sloppod.session.end` (`parked` or `stopped`), and for a park, `sloppod.park.why` and `sloppod.session.finished`, whether it parked as done by `finish_session`. A session's whole life, mostly parked, would read badly as one span, so each stretch is one; a pod the runtime places again after a restart stays in the stretch it was in.
 
 A session's start or wake is timed too, to show where it spends its time: a `sloppod.session.start` span from it being asked for (the user's request to create it, or the runtime deciding to wake it) to its first turn being sent, or to its agent being ready when it has nothing to run. It's kept in memory until then, so one under way when the runtime restarts is lost, and a runtime restart that finds the agent still running isn't one. It has `sloppod.wake.why` (as `sloppod.session.active` has it), `sloppod.start.kind` (`new` or `wake`) and `sloppod.start.end` (`turn`, `ready`, `parked` or `stopped` before it was ready, `failed` when starting or waking it failed, or `placed_again`), and a `sloppod.start.stage` child for each stage, named by its `sloppod.start.stage` attribute after what ends it: `placing` (the runtime got to placing its pod: for a new session, checking the request and writing its rows; for one resumed from the archive, removing what archiving left; a placement nothing asked for, like one after a runtime restart, starts here), `placed` (the runtime applied the placement: memini key, egress policy, Sandbox), `pod_created`, `scheduled` (including provisioning a new volume), `pod_ready_to_start` (volume attached and mounted, network set up; on clusters with the `PodReadyToStartContainers` condition), `container_started` (including pulling the image), `supervisor_linked`, `launch_sent`, `agent_started` (the supervisor preparing the pod), `agent_ready` (the agent's `initialize` and `session/new` or `session/load`) and `turn_started`. Each runs from the end of the one before, so a stage whose end wasn't seen is counted in the next; the cluster's times are to the second. The supervisor's parts of preparing the pod are children too, with `sloppod.start.by` `supervisor` rather than `runtime`: `files`, `transcript`, `clone` or `copy`, `checkout`, `tools` (`mise install`), `endpoints` (waiting for the agent's endpoints) and `spawn`.
@@ -390,9 +393,73 @@ The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: 
 
 ## Exposing the UI
 
-The runtime has **no authentication of its own**. Every request acts as the user named in the `X-Forwarded-User` header (`auth.userHeader`), so put sloppod behind an authenticating proxy that sets it and strips it from client requests; with Envoy Gateway, an OIDC `SecurityPolicy` whose `jwt.claimToHeaders` maps `preferred_username` to that header. Users only see their own sessions and credentials ([ADR 23](adr/0023-users-and-ownership.md)). The UI needs WebSockets (`/acp`). From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
+Put sloppod behind an authenticating proxy that logs users in and forwards their OIDC ID token; the runtime checks the token itself ([ADR 23](adr/0023-users-and-ownership.md)): its signature against the issuer's published keys (asymmetric algorithms only), its issuer, that its audience contains `auth.oidc.audience`, and its expiry, with 60 seconds of leeway. The user is the claim `auth.oidc.userClaim` (`preferred_username` by default). A request without a valid token is `401` with the check that failed ("expired", "audience mismatch"), which the runtime also logs at `info` with the values it expected; one whose key it can't fetch from the provider is `503`. Users only see their own sessions and credentials. With Envoy Gateway, an OIDC `SecurityPolicy` on the route to the runtime forwards the ID token and renews it before it lapses:
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: sloppod
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sloppod
+  oidc:
+    provider:
+      issuer: https://id.example.com/realms/main
+    clientID: sloppod
+    clientSecret:
+      name: sloppod-oidc
+    redirectURL: https://sloppod.example.com/oauth2/callback
+    refreshToken: true
+    forwardIDToken:
+      header: Authorization
+```
+
+```yaml
+auth:
+  oidc:
+    issuer: https://id.example.com/realms/main
+    audience: sloppod # the SecurityPolicy's clientID
+```
+
+On a gateway without `forwardIDToken`, pin the cookie names (`cookieNames.suffix: sloppod`) and set `auth.oidc.tokenCookie: IdToken-sloppod` instead. The runtime finds the keys at `{issuer}/.well-known/openid-configuration` (or `auth.oidc.jwksUrl`), fetches them again for a key id it doesn't know (at most every 30 seconds) and every hour, and keeps using the ones it has while the provider is down; it starts without them, and only the user API answers `503` until they arrive. `auth.oidc.issuer` without `audience`, or with `auth.defaultUser`, stops the runtime at startup. With an issuer set, `X-Forwarded-User` counts for nothing, and requests the runtime sends on for sessions drop the token's header or cookie with the other forwarding headers. A `401` in the UI reloads the page once, which takes the browser through the gateway's login. `sloppodctl` sends `SLOPPOD_TOKEN` as `Bearer`.
+
+Without an issuer, requests aren't authenticated, and the runtime says so at startup: they act as the user named in the `X-Forwarded-User` header (`auth.userHeader`), or as `auth.defaultUser`, which is for dev clusters (`dev/`). The header lasts one more release, while deployments move over:
+
+1. Upgrade. With no issuer set, nothing changes but the startup warning.
+2. Add `forwardIDToken` to the `SecurityPolicy`, keeping its `jwt.claimToHeaders` for now, so requests carry both.
+3. Set `auth.oidc.issuer` and `audience` (and `userClaim`, if the header came from another claim) and `helm upgrade`. If the UI shows your sessions, the names match; if it shows none, the claim gives another name than the header did (the runtime logs, once per name, a user it has no sessions or credentials for), and setting `userClaim` right brings them back; if it's `401`, the log says which check failed.
+4. Remove `claimToHeaders`.
+
+To get back in when the gateway is broken: first remove every other route to port 8080 (the `HTTPRoute`), since what follows makes every request that reaches the runtime you. Then set `auth.oidc.issuer` empty and `auth.defaultUser` to your name, `helm upgrade`, and use `kubectl port-forward svc/sloppod`. When it's fixed, set the issuer again and clear `auth.defaultUser` before the route goes back.
+
+The UI needs WebSockets (`/acp`), whose upgrade is checked like any other request. From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
 
 The runtime serves the UI with a `Content-Security-Policy`: `default-src 'self'`, scripts only from itself and by hash (the page's inline scripts are hashed from the built `index.html` at startup, so there is no `'unsafe-inline'` for scripts), images only from itself and `data:`/`blob:`, `connect-src 'self'` (the `/acp` WebSocket), `form-action 'self'`, `frame-ancestors 'none'`, `base-uri 'self'` and `object-src 'none'`; styles allow `'unsafe-inline'`, which the component library needs. Markdown from agents and users is rendered as Markdown only: raw HTML shows as text, and an image that isn't inline (`data:`, `blob:`) is a link, not an image (even in the user's own message, and even on the runtime's origin; the policy would block another origin anyway, [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)). On top of Markdown, fenced code with a language hint is highlighted (highlight.js), `$…$`, `$$…$$`, `\(…\)` and `\[…\]` are maths (KaTeX, with `trust` off) and `mermaid` fences are diagrams (Mermaid, `securityLevel: 'strict'`), each loaded from its own chunk on first use. Mermaid draws into a document while it renders, before anything is sanitized, so it runs in a hidden frame whose own policy (`default-src 'none'`, its script from `'self'`, `img-src data:`) lets nothing a diagram contains, such as an image node or a style's `url()`, make a request, even to this site. The diagram then shows as a `data:` image of its SVG, sanitized again, so it fits `img-src` and nothing in it can run, load or style the page; the sanitizer keeps only the highlighter's classes, and other classes and inline styles only on KaTeX's own spans. A proxy in front must not replace or drop the header.
+
+**GitHub's webhook** (`POST /webhooks/github`) is the one path that has to reach the runtime without a user: GitHub can't sign in. The runtime authenticates it itself, taking only deliveries signed with a GitHub App's webhook secret (`X-Hub-Signature-256`) and each only once (`X-GitHub-Delivery`; one sent again gets `409`), and a delivery only makes it look at GitHub sooner: what it says isn't acted on. With Envoy Gateway, give the path its own HTTPRoute that no `SecurityPolicy` targets, and have the OIDC one target sloppod's main HTTPRoute rather than the Gateway (a Gateway-wide policy covers every route on it):
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sloppod-webhooks
+  namespace: slop
+spec:
+  parentRefs:
+    - name: gateway          # your Gateway
+      namespace: gateway
+  hostnames: [sloppod.example.com]
+  rules:
+    - matches:
+        - path: {type: Exact, value: /webhooks/github}
+          method: POST
+      backendRefs:
+        - name: sloppod
+          port: 8080
+```
 
 Route only port 8080 (`http`). Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer. The chart's network policy enforces this inside the cluster.
 

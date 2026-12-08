@@ -1,0 +1,405 @@
+//! The digest of an autopilot run (#137): one session, started in the margin of the run's last window, that reads what
+//! its sessions did and writes what the dashboard's list of it can't say: pull requests that conflict or overlap,
+//! patterns across sessions, an order for the morning, and the graph changes it proposes. The list stays the source of
+//! truth; the digest sits at the top of the run's view and links into it.
+//!
+//! Like a run's groomer it isn't one of the run's sessions: it holds no slot and has no standing approval. Past the
+//! run's end it's held to the run as they are ([`hold_past_end`]), so it spends nothing after the time picked.
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{DRAIN, Launch, RUN_COLUMNS, Repos, Run, launch, run_sessions, settings};
+use crate::AppState;
+
+/// How long before its end a draining run starts its digest session at the latest, when its sessions haven't all given
+/// up their slots by then.
+pub const LEAD: Duration = Duration::minutes(10);
+
+/// How long after a run stopped early its digest can still start: a runtime that was down for longer leaves it out.
+const LATE: Duration = Duration::hours(1);
+
+/// The longest digest, in characters: it's read above a list, not as a report.
+const LIMIT: usize = 20_000;
+
+/// The digest session's tool.
+pub const WRITE: &str = "write_digest";
+
+/// What a run's view and digest cover: the sessions it started or woke, its groomer and its digest session, and the
+/// items it started sessions for.
+#[derive(Debug, Default)]
+pub struct Scope {
+    pub sessions: Vec<Uuid>,
+    pub items: Vec<Uuid>,
+}
+
+pub async fn scope(db: &PgPool, run: &Run) -> sqlx::Result<Scope> {
+    let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select session_id, item_id from autopilot_run_sessions where run_id = $1 order by added_at, session_id",
+    )
+    .bind(run.id)
+    .fetch_all(db)
+    .await?;
+    let mut scope = Scope::default();
+    for id in rows
+        .iter()
+        .map(|(session, _)| *session)
+        .chain(run.groomer)
+        .chain(run.digest_session)
+    {
+        if !scope.sessions.contains(&id) {
+            scope.sessions.push(id);
+        }
+    }
+    for item in rows.iter().filter_map(|(_, item)| *item) {
+        if !scope.items.contains(&item) {
+            scope.items.push(item);
+        }
+    }
+    Ok(scope)
+}
+
+/// The runs whose digest is due: on a graph that has them on, with sessions to write about, none started or tried
+/// yet, and time left before the run's end. A run going is due once it drains and its sessions have given up their
+/// slots, or [`LEAD`] before its end; one that stopped early (its last window spent, stuck, or its target done) right
+/// away. A run the owner stopped has none: they're there.
+pub async fn due(db: &PgPool) -> sqlx::Result<Vec<Run>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where id in ( \
+           select r.id from autopilot_runs r join autopilot_settings s on s.graph_id = r.graph_id \
+           where s.digest and r.digest_session is null and r.digest_error is null and r.ends_at > now() \
+             and r.stop_reason is distinct from 'stopped' \
+             and exists (select 1 from autopilot_run_sessions where run_id = r.id) \
+             and (r.stopped_at > now() - $3 \
+               or (r.stopped_at is null and r.ends_at - $1 <= now() \
+                 and (r.ends_at - $2 <= now() or not exists (select 1 from sessions x where x.autopilot_run = r.id \
+                   and x.deleted_at is null and x.phase not in ('parked', 'stopped')))))) \
+         order by started_at"
+    )))
+    .bind(DRAIN)
+    .bind(LEAD)
+    .bind(LATE)
+    .fetch_all(db)
+    .await
+}
+
+/// Starts the digest sessions that are due. One that fails to start is recorded on its run and not tried again.
+pub async fn start_due(state: &AppState) {
+    let runs = match due(&state.db).await {
+        Ok(runs) => runs,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing autopilot runs whose digest is due");
+            return;
+        }
+    };
+    for run in runs {
+        match start(state, &run).await {
+            Ok(id) => {
+                tracing::info!(run = %run.id, session = %id, "started an autopilot run's digest")
+            }
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting an autopilot run's digest");
+                if let Err(e) =
+                    sqlx::query("update autopilot_runs set digest_error = $2 where id = $1")
+                        .bind(run.id)
+                        .bind(format!("{e:#}"))
+                        .execute(&state.db)
+                        .await
+                {
+                    tracing::warn!(run = %run.id, error = %e, "recording that a run's digest didn't start");
+                }
+            }
+        }
+    }
+}
+
+/// A session of the run, as its digest session is told of it.
+#[derive(Debug, Clone, Default)]
+pub struct Reported {
+    pub id: Uuid,
+    pub title: String,
+    pub item: Option<(Uuid, String)>,
+    pub woken: bool,
+    pub phase: String,
+    pub wrapped_up: bool,
+    pub summary: Option<String>,
+    /// `owner/repo#n "title" (STATE) url`
+    pub pulls: Vec<String>,
+    pub failure: Option<String>,
+}
+
+/// What the digest session is told of the run.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub run: Uuid,
+    pub graph: String,
+    pub graph_id: Uuid,
+    pub started_at: DateTime<Utc>,
+    pub ends_at: DateTime<Utc>,
+    pub stop_reason: Option<String>,
+    pub sessions: Vec<Reported>,
+}
+
+/// The digest session's first message.
+pub fn prompt(report: &Report) -> String {
+    let graph_id = report.graph_id;
+    let mut text = format!(
+        "Write the digest of an autopilot run on the graph `{graph}`.\n\n\
+         The user handed their account over to autopilot from {start} UTC until {end} UTC, and it ran sessions for \
+         the graph's items while they were away{how}. They'll read what it did on their dashboard's view of the run \
+         (/?run={run}), which lists every proposal, pull request, failure and item of its sessions, each with the \
+         session's own summary. That list stays the source of truth. Your digest sits above it and says what a list \
+         can't:\n\
+         - pull requests that conflict or overlap: the same files or code, one undoing or repeating another (`gh pr \
+           view`, `gh pr diff`);\n\
+         - patterns across sessions: the same flaky test or failing check in several, the same obstacle, the same \
+           missing grant;\n\
+         - a suggested order for the morning: what to review or merge first, and why;\n\
+         - what the graph should change: items to add, split, reorder, block or drop. Propose those with \
+           `propose_work_plan` and say in the digest what you proposed. Don't edit items directly with \
+           `update_work`, and don't link this session to any.\n\n\
+         Read the sessions' histories (`sessions_read`, `sessions_search`) and their pull requests where the digest \
+         needs them, not everything. Don't redo or fix their work, open pull requests, or message the sessions.\n\n\
+         Write it with `{WRITE}`: Markdown, short (at most a screen), leading with what matters most, and leaving \
+         out what the list already says plainly, such as that a pull request merged or what a session's summary \
+         says. Link what you mention: a session as [its title](/sessions/<id>), an item as [its \
+         title](/work/{graph_id}?item=<id>), a pull request by its URL. If nothing is worth saying beyond the \
+         list, say that in a line. Then call `finish_session`. The account is the user's again at {end} UTC: be \
+         done before then.\n\nThe run's sessions:",
+        graph = report.graph,
+        start = report.started_at.format("%Y-%m-%d %H:%M"),
+        end = report.ends_at.format("%H:%M"),
+        run = report.run,
+        how = match report.stop_reason.as_deref() {
+            Some("spent") => ", until its last window had no room for another session",
+            Some("done") => ", until the item it was aimed at was done",
+            Some("stuck") => ", until it was stuck on what only the user can move",
+            Some("dropped") => ", until the item it was aimed at was dropped",
+            _ => "",
+        },
+    );
+    for session in &report.sessions {
+        text.push_str(&format!(
+            "\n- [{}](/sessions/{}), {}",
+            session.title,
+            session.id,
+            if session.woken {
+                "woken from an earlier run"
+            } else {
+                "started"
+            }
+        ));
+        if let Some((id, title)) = &session.item {
+            text.push_str(&format!(" for \"{title}\" ({id})"));
+        }
+        text.push_str(&format!("; {}", session.phase));
+        if session.wrapped_up {
+            text.push_str("; handed its item back unfinished");
+        }
+        if let Some(summary) = &session.summary {
+            text.push_str(&format!("\n  Its summary: {summary}"));
+        }
+        for pull in &session.pulls {
+            text.push_str(&format!("\n  Pull request: {pull}"));
+        }
+        if let Some(failure) = &session.failure {
+            text.push_str(&format!("\n  Failed: {failure}"));
+        }
+    }
+    text
+}
+
+/// What the run's digest session is told of it.
+async fn report(state: &AppState, run: &Run) -> anyhow::Result<Report> {
+    let db = &state.db;
+    let sessions = run_sessions(db, run.id).await?;
+    let ids: Vec<Uuid> = sessions.iter().map(|s| s.session_id).collect();
+    let summaries = sloppod_db::dashboard::summaries(db, &ids).await?;
+    let pulls = sloppod_db::dashboard::opened(db, &ids).await?;
+    let failures =
+        sloppod_db::dashboard::failures(db, &run.owner, run.started_at, Some(&ids)).await?;
+    let graph = super::graph_name(state, run).await?;
+    let sessions = sessions
+        .into_iter()
+        .map(|s| Reported {
+            id: s.session_id,
+            title: s.title,
+            item: s.item_id.zip(s.item_title),
+            woken: s.woken,
+            phase: if s.deleted { "deleted".into() } else { s.phase },
+            wrapped_up: s.wrapped_up_at.is_some(),
+            summary: summaries
+                .iter()
+                .find(|x| x.session_id == s.session_id)
+                .map(|x| x.text.clone()),
+            pulls: pulls
+                .iter()
+                .filter(|p| p.session_id == s.session_id)
+                .map(|p| {
+                    let url = p
+                        .url
+                        .clone()
+                        .unwrap_or_else(|| crate::pulls::pull_url(&p.repo, p.number.max(0) as u64));
+                    format!(
+                        "{}#{} \"{}\" ({}) {url}",
+                        p.repo,
+                        p.number,
+                        p.title.as_deref().unwrap_or_default(),
+                        p.state.as_deref().unwrap_or("not watched"),
+                    )
+                })
+                .collect(),
+            failure: failures
+                .iter()
+                .find(|f| f.session_id == s.session_id)
+                .map(|f| {
+                    let mut failure = f.title.clone();
+                    if let Some(description) = &f.description {
+                        failure.push_str(&format!(": {description}"));
+                    }
+                    if f.count > 1 {
+                        failure.push_str(&format!(" ({} times)", f.count));
+                    }
+                    failure
+                }),
+        })
+        .collect();
+    Ok(Report {
+        run: run.id,
+        graph,
+        graph_id: run.graph_id,
+        started_at: run.started_at,
+        ends_at: run.ends_at,
+        stop_reason: run.stop_reason.clone(),
+        sessions,
+    })
+}
+
+/// Starts `run`'s digest session on its account, with the repositories its sessions worked in and `plan` on the graph
+/// to propose changes to it, and records it on the run.
+async fn start(state: &AppState, run: &Run) -> anyhow::Result<Uuid> {
+    let settings = settings(&state.db, &run.owner, run.graph_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the graph is gone"))?;
+    let report = report(state, run).await?;
+    let repos: Vec<String> = sqlx::query_scalar(
+        "select s.repo from autopilot_run_sessions r join sessions s on s.id = r.session_id \
+         where r.run_id = $1 and s.repo is not null group by s.repo order by count(*) desc, s.repo",
+    )
+    .bind(run.id)
+    .fetch_all(&state.db)
+    .await?;
+    // Recorded before its pod is placed, so it has its tool from its first connection, and a restart in between
+    // doesn't start another.
+    let id = Uuid::new_v4();
+    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
+        .bind(run.id)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    let launched = launch(
+        state,
+        run,
+        &settings,
+        Launch {
+            id,
+            repos: Repos::These(&repos),
+            prompt: &prompt(&report),
+            title: &format!("Digest of the autopilot run on {}", report.graph),
+            level: "plan",
+            work_item: None,
+            run: None,
+        },
+    )
+    .await;
+    if let Err(e) = launched {
+        sqlx::query("update autopilot_runs set digest_session = null where id = $1")
+            .bind(run.id)
+            .execute(&state.db)
+            .await?;
+        return Err(e);
+    }
+    Ok(id)
+}
+
+/// The run whose digest `session` writes, if it's a digest session.
+pub async fn run_of(db: &PgPool, session: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("select id from autopilot_runs where digest_session = $1")
+        .bind(session)
+        .fetch_optional(db)
+        .await
+}
+
+pub fn tool() -> Value {
+    json!({
+        "name": WRITE,
+        "description": "Write the digest of the autopilot run this session was started for. It shows at the top of the user's view of the run, above the list of what the run's sessions did, which links stay the source of truth for. Calling it again replaces it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "The digest, in Markdown: short, leading with what matters most, linking what it mentions"},
+            },
+            "required": ["text"],
+        },
+    })
+}
+
+/// Keeps the digest `session` wrote of its run.
+pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<String, String> {
+    let text = arguments["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("give the digest as `text`")?;
+    if text.chars().count() > LIMIT {
+        return Err(format!(
+            "keep the digest under {LIMIT} characters: it's read above the list, not as a report"
+        ));
+    }
+    let kept = sqlx::query(
+        "update autopilot_runs set digest = $2, digest_at = now() where digest_session = $1",
+    )
+    .bind(session)
+    .bind(text)
+    .execute(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    if kept.rows_affected() == 0 {
+        return Err("this session doesn't write a run's digest".into());
+    }
+    Ok("Kept: it shows at the top of the run's view. Call `finish_session` once what you propose is proposed.".into())
+}
+
+/// Holds the digest sessions of runs whose end has passed to their run, once each, as the run's own sessions are
+/// held (ADR 32): parked, woken by nothing but the owner, and with no usage limit's reset carrying them on, so nothing
+/// the run started spends the account after the time picked. Gives the sessions it held. One the owner wakes after is
+/// let go as any held session is, and isn't held again.
+pub async fn hold_past_end(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "with due as ( \
+           update autopilot_runs set digest_held_at = now() \
+           where digest_session is not null and digest_held_at is null and stopped_at is not null \
+             and ends_at <= now() \
+           returning id, digest_session) \
+         update sessions s set autopilot_run = due.id from due \
+         where s.id = due.digest_session and s.deleted_at is null and s.settled_at is null \
+         returning s.id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// [`hold_past_end`], dropping any wait for a usage limit's reset; the controller's [`super::park_held`] parks them.
+pub async fn hold_due(state: &AppState) {
+    match hold_past_end(&state.db).await {
+        Ok(held) => {
+            for id in held {
+                state.hub.drop_limit(id).await;
+                tracing::info!(session = %id, "held an autopilot run's digest session at the run's end");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "holding digest sessions at their run's end"),
+    }
+}

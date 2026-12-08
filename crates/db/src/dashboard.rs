@@ -60,11 +60,12 @@ const OWNED: &str =
 
 /// The owner's proposals the dashboard shows: those still to be decided (in review, sent back, or pending), those that
 /// failed in the last week that their session hasn't followed with another proposal, and those carried out since
-/// `since`. Oldest first.
+/// `since`. Oldest first. With `only`, only those of these sessions.
 pub async fn proposals(
     db: &PgPool,
     owner: &str,
     since: DateTime<Utc>,
+    only: Option<&[Uuid]>,
 ) -> sqlx::Result<Vec<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals p where session_id in ({OWNED}) and ( \
@@ -72,11 +73,12 @@ pub async fn proposals(
            or (status = 'failed' and decided_at > now() - interval '7 days' \
                and not exists (select 1 from proposals later where later.session_id = p.session_id \
                                and later.created_at > p.created_at)) \
-           or (status = 'executed' and decided_at > $2)) \
+           or (status = 'executed' and decided_at > $2)) and ($3::uuid[] is null or session_id = any($3)) \
          order by created_at"
     )))
     .bind(owner)
     .bind(since)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -109,12 +111,18 @@ pub struct OpenQuestion {
     pub created_at: DateTime<Utc>,
 }
 
-pub async fn open_questions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<OpenQuestion>> {
+/// The owner's open questions, oldest first; with `only`, those of these sessions.
+pub async fn open_questions(
+    db: &PgPool,
+    owner: &str,
+    only: Option<&[Uuid]>,
+) -> sqlx::Result<Vec<OpenQuestion>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select id, session_id, questions, created_at from session_questions \
-         where session_id in ({OWNED}) order by created_at"
+         where session_id in ({OWNED}) and ($2::uuid[] is null or session_id = any($2)) order by created_at"
     )))
     .bind(owner)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -129,22 +137,38 @@ pub struct Failure {
     pub count: i64,
 }
 
+/// The owner's sessions' latest failures since `since`; with `only`, those of these sessions.
 pub async fn failures(
     db: &PgPool,
     owner: &str,
     since: DateTime<Utc>,
+    only: Option<&[Uuid]>,
 ) -> sqlx::Result<Vec<Failure>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select distinct on (session_id) session_id, title, description, at, \
            count(*) over (partition by session_id) as count \
          from session_failures where session_id in ({OWNED}) and at > $2 \
+           and ($3::uuid[] is null or session_id = any($3)) \
          order by session_id, at desc"
     )))
     .bind(owner)
     .bind(since)
+    .bind(only)
     .fetch_all(db)
     .await
 }
+
+/// The pull requests the runtime opened for sessions, from their carried-out proposals: a pull request's, and each of a
+/// stack's, with the session, the lowercased repository, the number, the title and the URL.
+const OPENED: &str = "opened as ( \
+    select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number, \
+      p.payload->>'title' as title, p.result->>'url' as url \
+    from proposals p where p.kind = 'github.pr.create' and p.status = 'executed' and p.result ? 'number' \
+    union all \
+    select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint, \
+      p.payload->'pull_requests'->((n - 1)::int)->>'title', pull->>'url' \
+    from proposals p, jsonb_array_elements(p.result->'pull_requests') with ordinality as layer(pull, n) \
+    where p.kind = 'github.stack.create' and p.status = 'executed' and pull ? 'number')";
 
 /// A pull request the runtime opened for one of the owner's sessions that it saw merged.
 #[derive(Debug, Clone, FromRow)]
@@ -157,25 +181,50 @@ pub struct Merged {
     pub at: DateTime<Utc>,
 }
 
-/// The pull requests of the owner's sessions seen merged since `since`, newest first.
-pub async fn merged(db: &PgPool, owner: &str, since: DateTime<Utc>) -> sqlx::Result<Vec<Merged>> {
+/// The pull requests of the owner's sessions seen merged since `since`, newest first; with `only`, those of these
+/// sessions.
+pub async fn merged(
+    db: &PgPool,
+    owner: &str,
+    since: DateTime<Utc>,
+    only: Option<&[Uuid]>,
+) -> sqlx::Result<Vec<Merged>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "with opened as ( \
-           select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number, \
-             p.payload->>'title' as title, p.result->>'url' as url \
-           from proposals p where p.kind = 'github.pr.create' and p.status = 'executed' and p.result ? 'number' \
-           union all \
-           select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint, \
-             p.payload->'pull_requests'->((n - 1)::int)->>'title', pull->>'url' \
-           from proposals p, jsonb_array_elements(p.result->'pull_requests') with ordinality as layer(pull, n) \
-           where p.kind = 'github.stack.create' and p.status = 'executed' and pull ? 'number') \
+        "with {OPENED} \
          select o.session_id, o.repo, o.number, o.title, o.url, w.updated_at as at from opened o \
          join pull_watches w on w.repo = o.repo and w.number = o.number \
          where o.session_id in ({OWNED}) and upper(w.observed->>'state') = 'MERGED' and w.updated_at > $2 \
+           and ($3::uuid[] is null or o.session_id = any($3)) \
          order by w.updated_at desc"
     )))
     .bind(owner)
     .bind(since)
+    .bind(only)
+    .fetch_all(db)
+    .await
+}
+
+/// A pull request the runtime opened for a session, and its state as last seen (`OPEN`, `MERGED`, `CLOSED`), if it
+/// was watched.
+#[derive(Debug, Clone, FromRow)]
+pub struct Opened {
+    pub session_id: Uuid,
+    pub repo: String,
+    pub number: i64,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub state: Option<String>,
+}
+
+/// The pull requests the runtime opened for `sessions`, in the order they were opened.
+pub async fn opened(db: &PgPool, sessions: &[Uuid]) -> sqlx::Result<Vec<Opened>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with {OPENED} \
+         select o.session_id, o.repo, o.number, o.title, o.url, upper(w.observed->>'state') as state from opened o \
+         left join pull_watches w on w.repo = o.repo and w.number = o.number \
+         where o.session_id = any($1) order by o.repo, o.number"
+    )))
+    .bind(sessions)
     .fetch_all(db)
     .await
 }
@@ -193,39 +242,46 @@ pub struct DashboardItem {
     pub settled_at: Option<DateTime<Utc>>,
 }
 
-/// The owner's items handed back unfinished since `since` (ADR 32), most recent first.
+/// The owner's items handed back unfinished since `since` (ADR 32), most recent first; with `only`, those handed back
+/// by these sessions.
 pub async fn unfinished(
     db: &PgPool,
     owner: &str,
     since: DateTime<Utc>,
+    only: Option<&[Uuid]>,
 ) -> sqlx::Result<Vec<DashboardItem>> {
     sqlx::query_as(
         "select i.id, i.graph_id, g.name as graph, i.title, i.wrapped_up, i.settled_at from work_items i \
          join work_graphs g on g.id = i.graph_id \
          where g.owner = $1 and i.wrapped_up is not null and i.state in ('open', 'active') \
            and (i.wrapped_up->>'at')::timestamptz > $2 \
+           and ($3::uuid[] is null or i.wrapped_up->>'session_id' = any($3::uuid[]::text[])) \
          order by (i.wrapped_up->>'at')::timestamptz desc",
     )
     .bind(owner)
     .bind(since)
+    .bind(only)
     .fetch_all(db)
     .await
 }
 
-/// The owner's items done since `since`, most recent first.
+/// The owner's items done since `since`, most recent first; with `only`, these items.
 pub async fn done_items(
     db: &PgPool,
     owner: &str,
     since: DateTime<Utc>,
+    only: Option<&[Uuid]>,
 ) -> sqlx::Result<Vec<DashboardItem>> {
     sqlx::query_as(
         "select i.id, i.graph_id, g.name as graph, i.title, i.wrapped_up, i.settled_at from work_items i \
          join work_graphs g on g.id = i.graph_id \
          where g.owner = $1 and i.state = 'done' and i.settled_at > $2 \
+           and ($3::uuid[] is null or i.id = any($3)) \
          order by i.settled_at desc",
     )
     .bind(owner)
     .bind(since)
+    .bind(only)
     .fetch_all(db)
     .await
 }

@@ -127,6 +127,23 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_ARCHIVE_AFTER", default_value = "14d", value_parser = period)]
     pub session_archive_after: Period,
 
+    /// GitHub's REST API as the runtime calls it, for end-to-end tests: dev/e2e.sh points it at a fake (`dev/mock-model.js`).
+    /// Unset, it's GitHub's own.
+    #[arg(long, env = "SLOPPOD_GITHUB_API", hide = true)]
+    pub github_api: Option<String>,
+
+    /// How soon a wait's timer may run out at the earliest (`wait_for`, #72), e.g. `10m`.
+    #[arg(long, env = "SLOPPOD_WAIT_MIN", default_value = "10m", value_parser = span)]
+    pub wait_min: chrono::Duration,
+
+    /// When a wait's timer runs out if the agent gives it none (#72): every wait has one, since webhooks get missed.
+    #[arg(long, env = "SLOPPOD_WAIT_DEFAULT", default_value = "7d", value_parser = span)]
+    pub wait_default: chrono::Duration,
+
+    /// How far off a wait's timer may be at the latest (#72).
+    #[arg(long, env = "SLOPPOD_WAIT_MAX", default_value = "30d", value_parser = span)]
+    pub wait_max: chrono::Duration,
+
     #[arg(long, env = "SLOPPOD_SESSION_CPU")]
     pub session_cpu: Option<String>,
 
@@ -156,9 +173,13 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOLHIVE_NAMESPACES", value_delimiter = ',')]
     pub toolhive_namespaces: Vec<String>,
 
-    /// User for requests without the header; unset, such requests are refused.
+    /// User for requests without the header, for dev clusters: it can't be set with an OIDC issuer (ADR 23). Unset,
+    /// such requests are refused.
     #[arg(long, env = "SLOPPOD_DEFAULT_USER")]
     pub default_user: Option<String>,
+
+    #[command(flatten)]
+    pub oidc: Oidc,
 
     /// Prefix for every memory namespace, e.g. `dev/` to keep a test install's memories apart.
     #[arg(long, env = "SLOPPOD_MEMINI_NAMESPACE_PREFIX", default_value = "")]
@@ -215,6 +236,56 @@ pub struct Otlp {
 
     #[arg(long = "otlp-traces", env = "SLOPPOD_OTLP_TRACES")]
     pub traces: Option<String>,
+}
+
+/// The identity provider whose ID tokens, forwarded by the gateway, say who a request is from (ADR 23). Without an
+/// issuer, the user header or `default_user` does.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct Oidc {
+    /// The issuer, e.g. `https://id.example.com/realms/main`: its keys are found from
+    /// `{issuer}/.well-known/openid-configuration`, and a token's `iss` must be it.
+    #[arg(long = "oidc-issuer", env = "SLOPPOD_OIDC_ISSUER")]
+    pub issuer: Option<String>,
+
+    /// What a token's `aud` must contain: the gateway's client id. Needed with an issuer.
+    #[arg(long = "oidc-audience", env = "SLOPPOD_OIDC_AUDIENCE")]
+    pub audience: Option<String>,
+
+    /// The claim that names the user.
+    #[arg(
+        long = "oidc-user-claim",
+        env = "SLOPPOD_OIDC_USER_CLAIM",
+        default_value = "preferred_username"
+    )]
+    pub user_claim: String,
+
+    /// The key set's URL, to skip discovery.
+    #[arg(long = "oidc-jwks-url", env = "SLOPPOD_OIDC_JWKS_URL")]
+    pub jwks_url: Option<String>,
+
+    /// The header the token comes in, as `Bearer` or bare.
+    #[arg(
+        long = "oidc-token-header",
+        env = "SLOPPOD_OIDC_TOKEN_HEADER",
+        default_value = "authorization"
+    )]
+    pub token_header: String,
+
+    /// The cookie the token comes in instead, e.g. Envoy Gateway's `IdToken-<suffix>`.
+    #[arg(long = "oidc-token-cookie", env = "SLOPPOD_OIDC_TOKEN_COOKIE")]
+    pub token_cookie: Option<String>,
+}
+
+impl Oidc {
+    /// The issuer, when one is set.
+    pub fn issuer(&self) -> Option<&str> {
+        self.issuer.as_deref().filter(|issuer| !issuer.is_empty())
+    }
+
+    /// The token cookie, when one is set.
+    pub fn token_cookie(&self) -> Option<&str> {
+        self.token_cookie.as_deref().filter(|name| !name.is_empty())
+    }
 }
 
 /// An OpenAI-compatible embeddings endpoint, with which `sessions_search` also matches related wording: one for the
@@ -283,6 +354,19 @@ impl Config {
         litellm_namespaces(self.litellm_namespaces.as_deref(), &self.namespace)
     }
 
+    /// The headers that say who a request is from (ADR 23): the user header, and the token's header or, for a token in
+    /// a cookie, `cookie`. Requests the runtime sends on for sessions never keep them.
+    pub fn identity_headers(&self) -> Vec<String> {
+        let mut headers = vec![
+            self.user_header.to_ascii_lowercase(),
+            self.oidc.token_header.to_ascii_lowercase(),
+        ];
+        if self.oidc.token_cookie().is_some() {
+            headers.push("cookie".to_owned());
+        }
+        headers
+    }
+
     /// The namespaces ToolHive operator resources are watched in, without blanks.
     pub fn toolhive_namespaces(&self) -> Vec<String> {
         self.toolhive_namespaces
@@ -342,6 +426,13 @@ fn period(given: &str) -> Result<Period, String> {
         _ => return Err(wrong()),
     };
     Ok(Period(Some(duration)))
+}
+
+/// A period like [`period`]'s that can't be off.
+fn span(given: &str) -> Result<chrono::Duration, String> {
+    period(given)?
+        .get()
+        .ok_or_else(|| format!("a period like 30m, 4h or 14d: {given}"))
 }
 
 fn litellm_namespaces(given: Option<&str>, own: &str) -> Vec<String> {

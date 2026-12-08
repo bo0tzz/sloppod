@@ -307,6 +307,43 @@ pub mod api {
         /// How far along its agent's latest plan is (ADR 35); kept while it's parked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub plan: Option<PlanProgress>,
+        /// How many waits its agent has open (`wait_for`, #72); `GET /sessions/{id}/waits` lists them.
+        #[serde(default)]
+        pub waits: usize,
+        /// How many times one of its waits fired and asked it to act, to see whether waits loop.
+        #[serde(default)]
+        pub condition_wakes: u32,
+    }
+
+    /// A wait a session's agent set (`wait_for`, #72, ADR 5): its conditions are alternatives, and the first to fire
+    /// ends it. Every wait has a timer.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    pub struct Wait {
+        pub id: Uuid,
+        /// What the agent waits for, as it told the user.
+        pub reason: String,
+        /// When its timer runs out.
+        pub until: String,
+        /// The GitHub webhook events that also end it.
+        #[serde(default)]
+        pub events: Vec<WaitEvent>,
+        pub created_at: String,
+        /// When it ended, for one that has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended_at: Option<String>,
+        /// How it ended: `time`, `event`, `stopped` (by the agent), `ended` (by the user) or `archived`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended: Option<String>,
+    }
+
+    /// A webhook event a wait listens for: `event` on `repo`, where the CEL expression `filter`, if any, holds of
+    /// the delivery's `payload`.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WaitEvent {
+        pub event: String,
+        pub repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub filter: Option<String>,
     }
 
     /// What a session's agent says it's working on (`set_status`, ADR 35).
@@ -419,6 +456,9 @@ pub mod api {
         /// What the agent highlighted for the user and they haven't marked seen (#439).
         #[serde(default)]
         pub highlights: usize,
+        /// Secrets the agent asked for that the user hasn't sealed or declined (ADR 36).
+        #[serde(default)]
+        pub secrets: usize,
     }
 
     /// An issue or pull request the session has acted on (#205): what its carried-out proposals did to it.
@@ -453,6 +493,39 @@ pub mod api {
         /// The checks that failed, when they did.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub failing: Vec<String>,
+    }
+
+    /// A secret the agent asked for with `request_secret` (ADR 36): what the form shows, and what came of it. It holds
+    /// no secret: the template and fields are the agent's own text, the keys are public.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct SecretRequest {
+        pub id: Uuid,
+        pub session_id: Uuid,
+        /// The sealer's name, e.g. `sops`; the UI seals with the browser module registered under it.
+        pub sealer: String,
+        pub repo: String,
+        /// Where the sealed file goes, relative to the repository's root.
+        pub path: String,
+        pub format: String,
+        /// The file the values go into, with a placeholder `{{secret:NAME}}` as the whole of each secret value.
+        pub template: String,
+        pub fields: Vec<sloppod_contracts::sealer::SecretField>,
+        /// What the sealer seals to, where that came from, and its settings for the browser's module.
+        pub keys: sloppod_contracts::sealer::SealingKeys,
+        /// `open`, `sealed`, `declined` or `withdrawn`.
+        pub state: String,
+        /// Why the user declined it, or the agent took it back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
+        pub created_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub closed_at: Option<String>,
+        /// When the session's pod wrote the sealed file into its checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delivered_at: Option<String>,
+        /// Why the pod couldn't write it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delivery_error: Option<String>,
     }
 
     /// Something the agent asked the user to see with its `highlight` tool: open until they mark it seen.
@@ -767,6 +840,16 @@ pub mod link {
                 .all(|c| c == '-' || (c.is_alphanumeric() && !c.is_uppercase()))
     }
 
+    /// Whether `path` can be where a file goes in a repository's checkout (ADR 36): relative and staying inside it,
+    /// as [`is_skill_file_path`] has it, and nowhere in git's own directory. Checked when the agent names the path
+    /// and again when a supervisor writes there.
+    pub fn is_repo_file_path(path: &str) -> bool {
+        is_skill_file_path(path)
+            && !path
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+    }
+
     /// Whether `path` can be a file of a skill: relative, `/`-separated, with no part empty, `.` or `..`, so it
     /// stays in the skill's directory.
     pub fn is_skill_file_path(path: &str) -> bool {
@@ -987,6 +1070,14 @@ pub mod link {
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.
         GitIdentities(GitIdentities),
+        /// Write a sealed file (ADR 36) at `path` in the checkout at `dir`, replacing what's there, but never through a
+        /// symlink; for a supervisor that said `write_files`. Answered with `FileWritten`.
+        WriteFile {
+            id: Uuid,
+            dir: String,
+            path: String,
+            content: String,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -997,7 +1088,8 @@ pub mod link {
             /// An agent still running from an earlier link; the runtime attaches to it rather than launching.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             agent: Option<RunningAgent>,
-            /// The supervisor serves the runtime's session endpoints at [`LOCAL_PROXY`]; older ones don't.
+            /// The supervisor serves the runtime's session endpoints at [`LOCAL_PROXY`], which every one since 2026-10-28 does;
+            /// the runtime refuses one that doesn't (#196).
             #[serde(default)]
             local_proxy: bool,
             /// The supervisor fetches transcript files it's missing rather than having them inline in `Launch`, which
@@ -1011,6 +1103,9 @@ pub mod link {
             /// `GitIdentities` as they change); older ones take one identity for everything from the environment.
             #[serde(default)]
             git_identities: bool,
+            /// The supervisor writes sealed files into checkouts (`WriteFile`); older ones don't.
+            #[serde(default)]
+            write_files: bool,
         },
         Status {
             message: String,
@@ -1092,6 +1187,14 @@ pub mod link {
         /// The endpoints the agent was started without, since they didn't answer (`Launch::wait_for`), answer now.
         /// Sent on each link until the agent is restarted.
         EndpointsUp,
+        /// What came of a `WriteFile`: whether a file was there that it replaced, or why it couldn't write.
+        FileWritten {
+            id: Uuid,
+            #[serde(default)]
+            replaced: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        },
     }
 
     /// A repository checked out in the session's workspace, or a worktree of one, and what of its work is only there.

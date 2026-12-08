@@ -1,12 +1,11 @@
-//! The runtime's MCP endpoint: tools for proposals, reached from session pods and identified by pod IP.
+//! The runtime's MCP endpoint: tools for proposals, reached from session pods and identified by their pod's token.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Mutex as StdMutex;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -379,11 +378,10 @@ fn sse(messages: Messages) -> Response {
 
 pub async fn handler(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     Json(message): Json<Value>,
 ) -> Response {
-    let Some(id) = crate::identity::calling_session(&state, &headers, peer.ip()).await else {
+    let Some(id) = crate::identity::calling_session(&state, &headers).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
     // In its header, as Claude Code sends it, or where MCP reserves it in the message.
@@ -514,12 +512,8 @@ async fn current_tools(state: &AppState, session: Uuid) -> Vec<Value> {
 /// `GET /mcp`: the stream the server sends the agent's MCP client notifications on (MCP's streamable HTTP until
 /// 2026-07-28, whose clients listen with `subscriptions/listen` instead). The only one sent is
 /// `notifications/tools/list_changed`.
-pub async fn stream(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    let Some(id) = crate::identity::calling_session(&state, &headers, peer.ip()).await else {
+pub async fn stream(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    let Some(id) = crate::identity::calling_session(&state, &headers).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
     sse(tool_notices(&RuntimeSession {
@@ -620,14 +614,27 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
             .collect(),
         _ => Vec::new(),
     };
-    listed(
+    let mut tools = listed(
         &state.proposals,
         row.kind,
         &row.context(),
         row.custom_title,
         &models,
         state.semantic.is_some(),
-    )
+    );
+    if crate::secrets::offered(&row.context()) {
+        tools.extend(crate::secrets::tools(&state.sealers));
+    }
+    // Only the session an autopilot run started to write its digest (#137).
+    if row.kind == SessionKind::Work
+        && matches!(
+            crate::autopilot::digest::run_of(&state.db, row.id).await,
+            Ok(Some(_))
+        )
+    {
+        tools.push(crate::autopilot::digest::tool());
+    }
+    tools
 }
 
 /// The tools a session of `kind` gets, given the endpoint models `spawn_session` names, and whether
@@ -648,8 +655,8 @@ fn listed(
     let mut tools: Vec<Value> = proposals
         .tools()
         .into_iter()
-        // The tag tools propose only for a tag with instructions; they're listed below, as tools of their own.
-        .filter(|t| t.name != ADD_TAG && t.name != REMOVE_TAG)
+        // The tag tools propose only for a tag with instructions or a new one; they're listed below, as tools of their own.
+        .filter(|t| t.name != ADD_TAG && t.name != REMOVE_TAG && t.name != proposals::NEW_TAG_TOOL)
         .filter(|t| work::agent::shown(context, &t.name))
         .map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.input_schema}))
         .collect();
@@ -726,7 +733,7 @@ fn listed(
     }
     tools.push(set_status_tool());
     tools.push(withdraw_question_tool());
-    tools.push(tag_tool(ADD_TAG, "Tag this session with one of the user's existing tags, labels they find sessions by (UI work, say, once you know the session is about it). You can't create tags or change what they mean; an unknown name is refused with the list of the user's tags. The user sees the tag in the session and can take it off. A tag that carries instructions changes what you're told, so adding it is a proposal the user decides, and its instructions reach you from your next start."));
+    tools.push(tag_tool(ADD_TAG, "Tag this session with one of the user's tags, labels they find sessions by (UI work, say, once you know the session is about it). The name is matched to theirs without regard to case; prefer one of theirs that fits. A name that matches none of theirs is a proposal to create that tag, only a name, and put it on this session, which the user decides; the reply lists their tags, so if you meant one of those, withdraw the proposal and add that one. You can't change what a tag means (its rules or instructions). The user sees the tag in the session and can take it off. A tag that carries instructions changes what you're told, so adding it is a proposal the user decides, and its instructions reach you from your next start."));
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
@@ -752,6 +759,7 @@ fn listed(
     ));
     tools.extend(crate::board::tools(context));
     tools.extend(work::agent::tools(context));
+    tools.extend(crate::waits::tools(&context.role));
     tools
 }
 
@@ -773,9 +781,33 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
                 })
         })
         .map(|tool| tool.to_string())
+        .chain([crate::autopilot::digest::tool().to_string()])
+        .chain(
+            crate::secrets::tools(&crate::secrets::Sealers::builtin())
+                .iter()
+                .map(Value::to_string),
+        )
         .collect();
     tools.sort();
     tools.dedup();
+    tools
+}
+
+/// Every tool a work session with every grant gets at most: with an endpoint model, search that matches related
+/// wording, the secret tools and an autopilot run's digest. Its size is budgeted (#447).
+#[cfg(test)]
+pub(crate) fn full_tools(proposals: &ProposalKinds) -> Vec<Value> {
+    let (kind, context) = crate::texts::sample_sessions().swap_remove(0);
+    let mut tools = listed(
+        proposals,
+        kind,
+        &context,
+        false,
+        &["model (endpoint)".to_owned()],
+        true,
+    );
+    tools.extend(crate::secrets::tools(&crate::secrets::Sealers::builtin()));
+    tools.push(crate::autopilot::digest::tool());
     tools
 }
 
@@ -882,6 +914,17 @@ async fn finish_session(
     arguments: &Value,
 ) -> Result<String, String> {
     let summary = finish_summary(arguments)?;
+    // A session waiting on something isn't done, and wouldn't settle (#72).
+    let open = sloppod_db::waits::open(&state.db, session)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !open.is_empty() {
+        let ids: Vec<String> = open.iter().map(|w| w.id.to_string()).collect();
+        return Err(format!(
+            "this session has open waits ({}), and doesn't settle while it waits: `stop_waiting` the ones you no longer need, or leave them and don't finish yet",
+            ids.join(", ")
+        ));
+    }
     db::set_finished(&state.db, session, Some(summary))
         .await
         .map_err(|e| e.to_string())?;
@@ -921,7 +964,7 @@ fn name_session_tool() -> Value {
 }
 
 fn tag_tool(name: &str, description: &str) -> Value {
-    json!({
+    let mut tool = json!({
         "name": name,
         "description": description,
         "inputSchema": {
@@ -931,7 +974,14 @@ fn tag_tool(name: &str, description: &str) -> Value {
             },
             "required": ["name"],
         },
-    })
+    });
+    if name == ADD_TAG {
+        tool["inputSchema"]["properties"]["reason"] = json!({
+            "type": "string",
+            "description": "Why the session needs a new tag, shown to the user with the proposal to create it; unused for one of their tags",
+        });
+    }
+    tool
 }
 
 fn text(text: String, is_error: bool) -> Value {
@@ -962,9 +1012,14 @@ async fn call(
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
+        crate::secrets::REQUEST => crate::secrets::request(state, &row, &arguments).await,
+        crate::secrets::WITHDRAW => crate::secrets::withdraw(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
         SET_STATUS => set_status(state, session, &arguments).await,
         FINISH_SESSION => finish_session(state, session, &arguments).await,
+        crate::autopilot::digest::WRITE => {
+            crate::autopilot::digest::write(&state.db, session, &arguments).await
+        }
         ADD_TAG | REMOVE_TAG => tag_session(state, &row, agent, name, &arguments).await,
         LIST_GRANTS => list_grants_text(state, session).await,
         "get_proposal" => get_proposal(state, session, &arguments).await,
@@ -986,6 +1041,9 @@ async fn call(
                 tracing::warn!(%session, error = ?e, "posting a session's item on the board");
             }
             result
+        }
+        crate::waits::WAIT_FOR | crate::waits::STOP_WAITING | crate::waits::LIST_WAITS => {
+            crate::waits::call(state, &row, name, &arguments).await
         }
         crate::board::POST_PLAN | crate::board::WITHDRAW_PLAN | crate::board::SEARCH_BOARD => {
             crate::board::call(&state.db, &state.hub, &row, name, &arguments).await
@@ -1084,6 +1142,18 @@ async fn tag_session(
         }
         // It changes what the agent is told, so the owner decides (ADR 31).
         AgentTagging::Instructed(_) => propose(state, row.id, agent, tool, arguments.clone()).await,
+        // Creating a tag is the owner's to decide (ADR 31): only its name, with the agent's reason.
+        AgentTagging::New(name) => {
+            let arguments = json!({"name": name, "reason": arguments["reason"]});
+            let proposed =
+                propose(state, row.id, agent, proposals::NEW_TAG_TOOL, arguments).await?;
+            let choices = crate::tags::choices(&state.db, &row.owner).await;
+            Ok(format!(
+                "The user has no tag called {name}, so this proposes creating it and tagging the session with it. \
+                 {proposed} If you meant one of the user's tags, withdraw the proposal and add that one instead; \
+                 {choices}."
+            ))
+        }
     }
 }
 
@@ -1498,7 +1568,10 @@ mod tests {
         kinds.register(std::sync::Arc::new(proposals::SessionTag::adding(
             db.clone(),
         )));
-        kinds.register(std::sync::Arc::new(proposals::SessionTag::removing(db)));
+        kinds.register(std::sync::Arc::new(proposals::SessionTag::removing(
+            db.clone(),
+        )));
+        kinds.register(std::sync::Arc::new(proposals::NewTag::new(db)));
         let context = SessionContext {
             session_id: Uuid::nil().to_string(),
             owner: "dev".into(),
@@ -1514,6 +1587,8 @@ mod tests {
             );
             assert!(kinds.by_tool(tool).is_some(), "{tool}");
         }
+        assert!(!tools.iter().any(|t| t["name"] == proposals::NEW_TAG_TOOL));
+        assert!(kinds.by_tool(proposals::NEW_TAG_TOOL).is_some());
     }
 
     #[test]

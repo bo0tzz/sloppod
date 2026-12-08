@@ -445,7 +445,7 @@ pub async fn proxy(
         .find(|(key, _)| key == "name")
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
-    match forward(&state, peer, &name, request).await {
+    match forward(&state, &name, request).await {
         Ok(response) => response,
         Err(e) => {
             tracing::warn!(%peer, server = %name, error = %format!("{e:#}"), "proxying to an MCP server");
@@ -487,14 +487,8 @@ fn refusal(status: StatusCode, message: String) -> Value {
     })
 }
 
-async fn forward(
-    state: &AppState,
-    peer: SocketAddr,
-    name: &str,
-    request: Request,
-) -> anyhow::Result<Response> {
-    let Some(session) = crate::identity::calling_session(state, request.headers(), peer.ip()).await
-    else {
+async fn forward(state: &AppState, name: &str, request: Request) -> anyhow::Result<Response> {
+    let Some(session) = crate::identity::calling_session(state, request.headers()).await else {
         return refuse(
             StatusCode::FORBIDDEN,
             "sloppod: servers are only for session pods\n".into(),
@@ -540,7 +534,7 @@ async fn forward(
             body,
             set,
             remove: vec!["authorization".into(), "cookie".into()],
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         })
         .await
 }

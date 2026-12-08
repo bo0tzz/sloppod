@@ -38,15 +38,6 @@ fn any_with_ip(pods: &[std::sync::Arc<Pod>], ip: &str) -> bool {
         .any(|pod| pod.status.as_ref().and_then(|s| s.pod_ip.as_deref()) == Some(ip))
 }
 
-fn sole_session(pods: &[std::sync::Arc<Pod>], ip: &str) -> Option<Uuid> {
-    let mut sessions = pods
-        .iter()
-        .filter(|pod| live_with_ip(pod, ip))
-        .filter_map(|pod| session_of(pod));
-    let session = sessions.next()?;
-    sessions.all(|other| other == session).then_some(session)
-}
-
 /// Whether the session has a pod, live or still terminating. Until the watch has listed the pods (`listed`), a
 /// session may have one the store doesn't know yet, so it's taken to have one.
 fn has_pod(pods: &[std::sync::Arc<Pod>], session: Uuid, listed: bool) -> bool {
@@ -127,10 +118,6 @@ fn is_live(pod: &Pod) -> bool {
         )
 }
 
-fn live_with_ip(pod: &Pod, ip: &str) -> bool {
-    is_live(pod) && pod.status.as_ref().and_then(|s| s.pod_ip.as_deref()) == Some(ip)
-}
-
 /// Why the scheduler couldn't place a pod, from its `PodScheduled` condition, and since when; none for a pod that's
 /// scheduled or not looked at yet.
 fn unschedulable(pod: &Pod, now: k8s_openapi::jiff::Timestamp) -> Option<Unschedulable> {
@@ -207,8 +194,6 @@ impl PodIndex {
         Self { store, ready }
     }
 
-    /// The session whose live pod has `ip`. A pod that has finished (evicted, say) keeps its IP in its status while
-    /// the IP goes to another pod, so only live ones count; if two still claim it, neither gets it.
     /// The image the session's live pod runs, if it has one.
     pub fn session_image(&self, session: Uuid) -> Option<String> {
         self.session_pod(session).map(|pod| pod.image)
@@ -219,12 +204,8 @@ impl PodIndex {
         session_pod(&self.store.state(), session)
     }
 
-    pub fn session_for_ip(&self, ip: &str) -> Option<Uuid> {
-        sole_session(&self.store.state(), ip)
-    }
-
-    /// Whether any session pod, live or not, has or had `ip`. Wider than [`Self::session_for_ip`] on purpose: it's
-    /// what keeps session pods off the user API, so an IP that's ambiguous between sessions still counts.
+    /// Whether any session pod, live or not, has or had `ip`, which keeps session pods off the user API as defence in
+    /// depth. Which session a request comes from is never told by its IP, but by its pod's token (#196).
     pub fn is_session_ip(&self, ip: &str) -> bool {
         any_with_ip(&self.store.state(), ip)
     }
@@ -329,39 +310,6 @@ mod tests {
         let mut pod = (*pod).clone();
         pod.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
         Arc::new(pod)
-    }
-
-    #[test]
-    fn an_ip_belongs_to_the_one_session_with_a_live_pod_on_it() {
-        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        assert_eq!(sole_session(&[pod(a, "Running", IP)], IP), Some(a));
-        assert_eq!(sole_session(&[pod(a, "Pending", IP)], IP), Some(a));
-        assert_eq!(sole_session(&[pod(a, "Running", "10.0.0.2")], IP), None);
-        // A finished or deleting pod that kept the IP doesn't count against the live one that has it now.
-        assert_eq!(
-            sole_session(&[pod(a, "Failed", IP), pod(b, "Running", IP)], IP),
-            Some(b)
-        );
-        assert_eq!(
-            sole_session(&[pod(a, "Succeeded", IP), pod(b, "Running", IP)], IP),
-            Some(b)
-        );
-        assert_eq!(
-            sole_session(
-                &[deleting(pod(a, "Running", IP)), pod(b, "Running", IP)],
-                IP
-            ),
-            Some(b)
-        );
-        // Two pods of one session are fine; two sessions on one IP match neither.
-        assert_eq!(
-            sole_session(&[pod(a, "Running", IP), pod(a, "Pending", IP)], IP),
-            Some(a)
-        );
-        assert_eq!(
-            sole_session(&[pod(a, "Running", IP), pod(b, "Running", IP)], IP),
-            None
-        );
     }
 
     fn unscheduled(session: Uuid, reason: &str, message: &str, since: i64) -> Arc<Pod> {

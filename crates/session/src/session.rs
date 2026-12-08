@@ -982,6 +982,22 @@ impl Hub {
         );
     }
 
+    /// Tells the UIs that a secret request was made, sealed, declined, withdrawn or delivered (ADR 36), and the
+    /// owner's, that what the session waits on changed.
+    pub fn broadcast_secret_request(&self, request: &sloppod_protocol::api::SecretRequest) {
+        let _ = self.touched.send(request.session_id);
+        self.broadcast(
+            request.session_id,
+            UiEvent::Notification {
+                seq: None,
+                message: notification(
+                    "_sloppod/secret_request",
+                    json!({"secret_request": request}),
+                ),
+            },
+        );
+    }
+
     /// When the agent was last heard from. Until this runtime has heard from it, that's the session's last activity,
     /// read before this runtime records or sends anything for the session.
     async fn heard_at(&self, id: Uuid) -> Option<DateTime<Utc>> {
@@ -1160,6 +1176,10 @@ impl Hub {
             });
         session.waiting.highlights = self.store.open_highlights(row.id).await.unwrap_or_else(|e| {
             tracing::warn!(session = %row.id, error = %e, "counting the session's open highlights");
+            0
+        });
+        session.waiting.secrets = self.store.open_secret_requests(row.id).await.unwrap_or_else(|e| {
+            tracing::warn!(session = %row.id, error = %e, "counting the session's open secret requests");
             0
         });
         session.waiting.proposals = self.store.pending_proposals(row.id).await.unwrap_or_else(|e| {

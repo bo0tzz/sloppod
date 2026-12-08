@@ -55,9 +55,7 @@ pub async fn proxy(
         )
             .into_response();
     };
-    let Some(session) =
-        crate::identity::calling_session(&state, request.headers(), peer.ip()).await
-    else {
+    let Some(session) = crate::identity::calling_session(&state, request.headers()).await else {
         return (
             StatusCode::FORBIDDEN,
             "sloppod: telemetry is only for session pods\n",
@@ -144,7 +142,7 @@ async fn forward(
             set: Vec::new(),
             // The pod's own token, which the supervisor attached, isn't the collector's business.
             remove: vec!["authorization".to_owned()],
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         },
     )
     .await

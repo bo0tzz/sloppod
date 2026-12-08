@@ -249,6 +249,11 @@ pub fn woken(why: &str, news: bool) -> Event {
         .label("sloppod.wake.news", news)
 }
 
+/// A session's wait (#72): `set`, or how it ended (`time`, `event`, `stopped`, `ended`, `archived`).
+pub fn wait(what: &str) -> Event {
+    Event::new("sloppod.session.wait").label("sloppod.wait.what", what.to_owned())
+}
+
 /// A session's agent or pod started again: `what` is `agent` or `pod`.
 pub fn restarted(what: &'static str, why: &'static str) -> Event {
     Event::new("sloppod.session.restarted")

@@ -64,6 +64,7 @@ fn done(tagging: AgentTagging) -> String {
     match tagging {
         AgentTagging::Done(said) => said,
         AgentTagging::Instructed(tag) => panic!("{} has instructions", tag.name),
+        AgentTagging::New(name) => panic!("{name} proposed as a new tag"),
     }
 }
 
@@ -315,31 +316,89 @@ async fn the_agent_tags_its_session_with_an_existing_tag_and_takes_it_off(db: Pg
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn the_agent_cant_create_tags_or_use_anothers(db: PgPool) {
+async fn the_agent_proposes_a_tag_it_doesnt_find_and_cant_use_anothers(db: PgPool) {
     create(&db, "alice", "ui", &[], None).await.unwrap();
     create(&db, "alice", "homelab", &[], None).await.unwrap();
     create(&db, "bob", "secret", &[], None).await.unwrap();
     let id = session(&db, "alice", &[]).await;
 
     for name in ["new", "secret"] {
-        let err = agent_add(&db, "alice", id, name).await.unwrap_err();
+        // Adding an unknown name proposes it, as it would be stored; nothing changes yet.
+        assert!(matches!(
+            agent_add(&db, "alice", id, &format!(" {name} ")).await.unwrap(),
+            AgentTagging::New(n) if n == name
+        ));
+        let err = agent_remove(&db, "alice", id, name).await.unwrap_err();
         assert!(err.contains("homelab, ui"), "{err}");
         assert!(
             !err.contains("secret, ") && !err.contains(", secret"),
             "{err}"
         );
-        let err = agent_remove(&db, "alice", id, name).await.unwrap_err();
-        assert!(err.contains("homelab, ui"), "{err}");
     }
     assert_eq!(list(&db, "alice").await.unwrap().len(), 2);
     assert!(tags_of(&db, id).await.is_empty());
+    assert!(
+        agent_add(&db, "alice", id, &"x".repeat(MAX_NAME + 1))
+            .await
+            .is_err()
+    );
 
-    let err = agent_add(&db, "carol", id, "x").await.unwrap_err();
-    assert!(err.contains("no tags"), "{err}");
+    assert!(choices(&db, "carol").await.contains("no tags"));
+    assert_eq!(
+        choices(&db, "alice").await,
+        "the owner's tags are: homelab, ui"
+    );
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn the_agent_tagging_waits_for_a_delete_in_progress_and_is_then_refused(db: PgPool) {
+async fn a_new_tag_approved_is_created_and_put_on_the_session(db: PgPool) {
+    let id = session(&db, "alice", &[]).await;
+    let proposal = Uuid::now_v7();
+    assert_eq!(
+        create_on_session(&db, "alice", id, " Photos ", proposal)
+            .await
+            .unwrap(),
+        "The tag Photos is created, and the session is tagged with it."
+    );
+    assert_eq!(tags_of(&db, id).await, ["Photos"]);
+    let tag = tag_named(&db, "alice", "Photos").await;
+    assert!(tag.rules.is_empty());
+    assert_eq!(tag.instructions, None);
+
+    // Carried out again after a restart, it answers as before and leaves the owner's change since be.
+    remove(&db, "alice", tag.id).await.unwrap();
+    assert_eq!(
+        create_on_session(&db, "alice", id, "Photos", proposal)
+            .await
+            .unwrap(),
+        "The tag Photos is created, and the session is tagged with it."
+    );
+    assert!(list(&db, "alice").await.unwrap().is_empty());
+    assert!(tags_of(&db, id).await.is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_tag_the_owner_made_meanwhile_is_used(db: PgPool) {
+    let id = session(&db, "alice", &[]).await;
+    let AgentTagging::New(name) = agent_add(&db, "alice", id, "photos").await.unwrap() else {
+        panic!("not proposed");
+    };
+    let made = create(&db, "alice", "Photos", &["immich-app/*".into()], None)
+        .await
+        .unwrap();
+    let said = create_on_session(&db, "alice", id, &name, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert!(said.contains("meanwhile"), "{said}");
+    assert_eq!(tags_of(&db, id).await, ["Photos"]);
+    let tags = list(&db, "alice").await.unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].id, made.id);
+    assert_eq!(tags[0].rules, ["immich-app/*"]);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_agent_tagging_waits_for_a_delete_in_progress_and_then_proposes_the_tag(db: PgPool) {
     create(&db, "alice", "ui", &[], None).await.unwrap();
     let id = session(&db, "alice", &[]).await;
 
@@ -356,8 +415,10 @@ async fn the_agent_tagging_waits_for_a_delete_in_progress_and_is_then_refused(db
         .unwrap();
     tx.commit().await.unwrap();
 
-    let err = agent.await.unwrap().unwrap_err();
-    assert!(err.contains("isn't one of the owner's tags"), "{err}");
+    assert!(matches!(
+        agent.await.unwrap().unwrap(),
+        AgentTagging::New(_)
+    ));
     assert!(tags_of(&db, id).await.is_empty());
 }
 
@@ -551,4 +612,45 @@ async fn a_merge_whose_instructions_would_be_too_long_changes_nothing(db: PgPool
 
     let (merged, _) = merge(&db, "alice", a.id, c.id).await.unwrap();
     assert_eq!(merged.instructions.unwrap().len(), MAX_INSTRUCTIONS);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_tag_isnt_swapped_for_one_with_instructions_made_meanwhile(db: PgPool) {
+    let id = session(&db, "alice", &[]).await;
+    create(&db, "alice", "photos", &[], Some("Use Immich's API."))
+        .await
+        .unwrap();
+    let err = create_on_session(&db, "alice", id, "Photos", Uuid::now_v7())
+        .await
+        .unwrap_err();
+    assert!(err.contains("instructions"), "{err}");
+    assert!(tags_of(&db, id).await.is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_new_tag_settings_creates_at_the_same_moment_is_used(db: PgPool) {
+    let id = session(&db, "alice", &[]).await;
+    // Settings creating the tag, not yet committed, without the owner's lock.
+    let mut tx = db.begin().await.unwrap();
+    let made = Uuid::now_v7();
+    sqlx::query("insert into tags (id, owner, name) values ($1, 'alice', 'photos')")
+        .bind(made)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let pool = db.clone();
+    let approving = tokio::spawn(async move {
+        create_on_session(&pool, "alice", id, "Photos", Uuid::now_v7()).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !approving.is_finished(),
+        "the insert didn't wait for Settings'"
+    );
+    tx.commit().await.unwrap();
+
+    let said = approving.await.unwrap().unwrap();
+    assert!(said.contains("meanwhile"), "{said}");
+    assert_eq!(tags_of(&db, id).await, ["photos"]);
+    assert_eq!(list(&db, "alice").await.unwrap()[0].id, made);
 }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod github;
+pub mod sealer;
 
 /// Describes an implementation of one or more extension points.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -402,14 +403,15 @@ pub const CLIENT_CREDENTIAL_HEADERS: &[&str] = &[
 /// Headers an authenticating proxy in front of a service uses to say who and where a request comes from. A
 /// session's request the runtime sends on (`/servers`, `/memini`) never keeps them: the runtime's API takes the user
 /// from one of them, and the runtime is where the request would come from. Any other `x-forwarded-` header is
-/// dropped too, as is the deployment's own user header, whatever it's called.
+/// dropped too, as are the deployment's own headers that say who a request is from (its user header, and the token's
+/// header or cookie), whatever they're called.
 pub const FORWARDING_HEADERS: &[&str] = &["forwarded", "x-real-ip"];
 
-/// Whether `name` (lowercase, as `http` keeps names) is a forwarding header, or `user_header`.
-pub fn forwarding_header(name: &str, user_header: &str) -> bool {
+/// Whether `name` (lowercase, as `http` keeps names) is a forwarding header, or one of `identity`.
+pub fn forwarding_header(name: &str, identity: &[String]) -> bool {
     FORWARDING_HEADERS.contains(&name)
         || name.starts_with("x-forwarded-")
-        || name.eq_ignore_ascii_case(user_header)
+        || identity.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
 /// What an allowed request's headers become, for whatever applies the decision: the headers to remove (the client's

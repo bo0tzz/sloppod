@@ -19,6 +19,7 @@ import {
   newerSession,
   type Highlight,
   type Proposal,
+  type SecretRequest,
   type Session,
   type WorkDone,
 } from './api.ts';
@@ -146,6 +147,8 @@ export class SessionView {
   workDone = $state<WorkDone[]>([]);
   /** What the agent highlighted for the user in this session, oldest first, the ones marked seen included (#439). */
   highlights = $state<Highlight[]>([]);
+  /** The secrets the agent asked for (ADR 36), oldest first, closed ones included. */
+  secretRequests = $state<SecretRequest[]>([]);
   #loadFailures = 0;
   /** Refreshes started, and the latest one that succeeded: a failure of an older one than that isn't an error to show. */
   #refreshes = 0;
@@ -289,10 +292,11 @@ export class SessionView {
     clearTimeout(this.#loadRetry);
     const refresh = ++this.#refreshes;
     try {
-      const [session, proposals, highlights] = await Promise.all([
+      const [session, proposals, highlights, secretRequests] = await Promise.all([
         api.getSession(this.id),
         api.listProposals({ session: this.id }),
         api.listHighlights(this.id),
+        api.listSecretRequests(this.id),
       ]);
       this.setSession(session);
       // The work done is fetched once below, not for each proposal that turns out to be executed.
@@ -300,6 +304,7 @@ export class SessionView {
       for (const proposal of proposals) this.upsertProposal(proposal);
       this.#listing = false;
       for (const highlight of highlights) this.upsertHighlight(highlight);
+      for (const request of secretRequests) this.upsertSecretRequest(request);
       // After the proposals, so what it lists is at least as new as they are. A log beside the chat: not worth failing
       // the load for.
       await this.#fetchWorkDone().catch(() => {});
@@ -454,6 +459,11 @@ export class SessionView {
         if (proposal.session_id === this.id) this.upsertProposal(proposal);
         break;
       }
+      case '_sloppod/secret_request': {
+        const { secret_request } = params as { secret_request: SecretRequest };
+        if (secret_request.session_id === this.id) this.upsertSecretRequest(secret_request);
+        break;
+      }
       case '_sloppod/highlight': {
         const { highlight } = params as { highlight: Highlight };
         if (highlight.session_id === this.id) this.upsertHighlight(highlight);
@@ -592,6 +602,30 @@ export class SessionView {
     } else if (!this.highlights[index].seen_at && !this.highlights[index].retracted_at) {
       this.highlights[index] = highlight;
     }
+  }
+
+  /**
+   * Adds a secret request or updates it. It only moves on (open, then closed, then a sealed one delivered), so a copy
+   * from a slow fetch doesn't take it back a step.
+   */
+  upsertSecretRequest(request: SecretRequest) {
+    const step = (r: SecretRequest) => (r.state === 'open' ? 0 : r.delivered_at || r.delivery_error ? 2 : 1);
+    const index = this.secretRequests.findIndex((existing) => existing.id === request.id);
+    if (index === -1) {
+      this.secretRequests.push(request);
+      this.secretRequests.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    } else if (step(request) >= step(this.secretRequests[index])) {
+      this.secretRequests[index] = request;
+    }
+  }
+
+  /** Sends the sealed file, and nothing the user typed: the values stay in the form that sealed them. */
+  async sealSecretRequest(request: SecretRequest, sealed: string) {
+    this.upsertSecretRequest(await api.sealSecretRequest(this.id, request.id, sealed));
+  }
+
+  async declineSecretRequest(request: SecretRequest, reason: string) {
+    this.upsertSecretRequest(await api.declineSecretRequest(this.id, request.id, reason));
   }
 
   /** The user has seen a highlight. That's all: no turn starts and the agent isn't told. */

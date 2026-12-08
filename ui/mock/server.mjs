@@ -16,8 +16,8 @@ import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
-import { handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotSet, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -56,6 +56,16 @@ const sessions = new Map();
 const proposals = new Map();
 /** What agents highlighted for the user (#439), by id. */
 const highlights = new Map();
+/** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
+const waits = new Map();
+/** Secrets agents asked for with `request_secret` (ADR 36), by id. */
+const secretRequests = new Map();
+/**
+ * The age recipient the mock's `.sops.yaml` names: post-quantum, as `age-keygen` makes them now. Its identity is the
+ * tests' (`tests/e2e.spec.ts`), to open what the browser sealed.
+ */
+const SOPS_RECIPIENT =
+  'age1pq1e4vt5dkmgw2dxqcddfdnvrquqpqt208uw3ft2l2hzkjz56mvjrrspzakx25fxtlj4xstnhyxanvspwsjn28ez6a3kkm3535sr3cg9dznrkqtetrgeyyc5c78jdt9pxep8d4fyasdpqaal8q8ataq4gxqh9ua8vw2xftd4ay42yaf5y4nq9a59wkpgfw9g2y090j4gursr7uqzte3mwf309zk7yyvzu52vdj9x2nwvap74jnlxweg2dehfgdvy0y3yjjxf7jke062vzrp4rnx0rvwtdcgvyr848v2vrwpwnwt3vefkw6xe7txnunvrpafc2f903teu9fs9947wjtze2wp2xvk5thyq7qr8dztkd9vck9xh0fk4p5j7f0mppgtr92ehm2yw3xeyq4fefp9gq3lu7p293y4pzgm8r26x2y57yucpjgcdf6ppv0zvlev5ylhdw3jf49zyhvyc384rtl8tqmq60qjrqtzs2jsrre2w90mkppvex5dldjt689qplk5qvqny8y4cpex20mgaz2ve2nt33l5qnxusxp9p45su79p5pyeyvtcc9d0sgqs5zyxy6cy458jp3vyuveru5rg50dh2znrxecnff82sjqdg6qljhs3uc293tzjsudqntpzg7tstww80uk80fcszwkj8zw06dkxxl43zea4jfseq5uhavd2uenxq9auxhvxhee5hdtayygup5jkrx5243t62zufjs9mgccl55t8uh65kmpcgk7h5gdj72nhufrcuay4y6s6xg4trj9hscjhjjjw79t8u87thmczdpfxnf7h059rjw6gpgu8vkp48z78ycvwf95ef5u2ghnggvwkg5m9pjh8x7t95gekgmxnhgjm5c0832tlppq3j3mkpmcgcg7p88hmpfhw8hy6fvwvzdsyx7fpxaufrd9xz0pedkmh64g229qp4gu655udgugh4s2pgkh9ntzg98fwfvxymdyanxsyunq4dzmekavva3d8vhqqsm9rxzg5hkwlhqqnyefxhqgx06u34rg5kq7wcmg5ugm3jsu9a3zcjnnuh47pt2pukkjazqeyp85zwuwe9x9jfqjcwtqej27gnasqwwsukz75eg0uz5mrg6tjvszs6elmtttewhtmx5qlvdsdt9zn37hr0aq7hnj3k9fy04wrmadv2pdzptrxexsqpgdhu44ltku3f6ahckjyxzdr8n9j735xvlpcjegtp8njpy3hryh967cjl0qu2et5t2kxcwgan2p7pnz6evr8wwctwu8m4fz8exq6cpsyz5u3z46mtlsm2recm9pmn9t0tk590rz95jnyc3zpupz8ly2sygfqpv52jfmhrjtq6p2useaxa4fnvsns0kefz50wzzt4p5jejsa2rq3fhrhf25vfh9ahq7u7235jkevs54jdcxjnwwns9cj9w9ztfg5ycg9fch284y59cq7qqg2ncd9k0e27j64dx6zewlrtl7xppy94xqvr4njncwekaaaau0v6pvus4023y43ljwprhd3a58qhvm4m2gxlsarxfj4z6qs5nm2cf2n50c68qgjjmdfj5ggjyxyev4knrh0tgm2w27hs02my3tujdm0t8elpqp9ncp2uzlq6scqukzf8gkn2cf8vtju0wpkff73fdrtrhmu0n32e6j53a2cpwut4q6r60pcyhvvrjnyjxx2xqc2nluk5ft9488nskyh2a3chqpskdk3j2nvcnpmqgxlazqrt5r3hphz62pdjw7tysyhyujaawep6ptep8nfrcfhfpy0f89n93rncjzkkz9twq9rqgsdm9r9t8r7tnr2mdkcfgfggfj2jw0pum6kf0lszhlagfqkg6y22w7xdmf2qte9uznc4aqd5jcvg7upn4rmkjk0v7ak8lhqavm99djz6her0t8axqf5z40qwxk2j37ndwyzmk8gy';
 /** Review rounds by proposal id (ADR 24). */
 const reviews = new Map();
 const connections = new Set();
@@ -149,12 +159,15 @@ class MockSession {
           questions: pending.filter((p) => p.method === 'elicitation/create').length,
           permissions: pending.filter((p) => p.method !== 'elicitation/create').length,
           highlights: [...highlights.values()].filter((h) => h.session_id === data.id && !h.seen_at && !h.retracted_at && !isSnoozed(h)).length,
+          secrets: [...secretRequests.values()].filter((r) => r.session_id === data.id && r.state === 'open').length,
         };
       },
     });
     // Like `waiting`, kept live by the runtime and read when the session is sent.
     Object.defineProperty(data, 'queued', { enumerable: true, get: () => (this.waiting ?? []).length });
     Object.defineProperty(data, 'work_item', { enumerable: true, get: () => sessionWorkItem(data.id) });
+    Object.defineProperty(data, 'waits', { enumerable: true, get: () => [...waits.values()].filter((w) => w.session_id === data.id).length });
+    data.condition_wakes ??= 0;
     /** Every `session/update` params object, replayed by `session/load`. */
     this.log = [];
     /** @type {Set<Connection>} */
@@ -981,6 +994,53 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // The agent asks for a secret (ADR 36): `Ask for a secret`, a Kubernetes Secret sealed with sops to the recipient of
+  // the default branch's `.sops.yaml`. The form seals in the browser; the runtime only ever gets the sealed file.
+  if (/^ask for a secret/i.test(prompt)) {
+    const callId = randomUUID();
+    const input = {
+      sealer: 'sops',
+      path: 'clusters/main/oauth.sops.yaml',
+      template:
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: oauth\n  namespace: auth\nstringData:\n  CLIENT_ID: dex\n  CLIENT_SECRET: '{{secret:CLIENT_SECRET}}'\n  CA: '{{secret:CA}}'\n",
+      fields: [
+        { name: 'CLIENT_SECRET', label: 'OAuth client secret', description: "From the provider's console, under Credentials" },
+        { name: 'CA', label: 'CA certificate', multiline: true },
+      ],
+    };
+    tool({ toolCallId: callId, title: 'mcp__sloppod__request_secret', kind: 'other', status: 'pending', rawInput: input });
+    await step(1);
+    const request = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      sealer: 'sops',
+      repo: session.data.repo ?? 'bo0tzz/sloppod',
+      path: input.path,
+      format: 'yaml',
+      template: input.template,
+      fields: input.fields.map((field) => ({ multiline: false, encoding: 'plain', ...field })),
+      keys: {
+        keys: [SOPS_RECIPIENT],
+        source: {
+          description: '.sops.yaml on main, creation rule 1 (path_regex ^clusters/)',
+          url: 'https://github.com/bo0tzz/sloppod/blob/0123456789abcdef0123456789abcdef01234567/.sops.yaml',
+          commit: '0123456789abcdef0123456789abcdef01234567',
+        },
+        settings: { recipients: [SOPS_RECIPIENT], encrypted_regex: '^(data|stringData)$' },
+      },
+      state: 'open',
+      created_at: now(),
+    };
+    secretRequests.set(request.id, request);
+    broadcastSecretRequest(request);
+    update(callId, {
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `Asked (secret request ${request.id}). The sealed file arrives later.` } }],
+    });
+    await say("I've asked for the client secret; I'll commit the sealed file once it's here.");
+    return;
+  }
+
   // The agent highlights something for the user, one call for each of the texts after `Highlight:`, split by |.
   // With `Highlight (codex):` the calls are reported as codex-acp does: its own title, the input wrapped with the server and
   // tool, and the result as `rawOutput` rather than content.
@@ -1283,6 +1343,23 @@ async function agentScript(session, turn, prompt) {
     proposals.set(proposal.id, proposal);
     broadcastProposal(proposal);
     await say("I've proposed a **release** skill.");
+    return;
+  }
+
+  if (/propose a new tag/i.test(prompt)) {
+    await step(2);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.tag.create',
+      status: 'pending',
+      payload: { name: 'photos', reason: 'This session is about Immich, and none of your tags says so.' },
+      summary: 'creating the tag photos and tagging the session with it',
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("You have no tag that fits, so I've proposed **photos**.");
     return;
   }
 
@@ -1758,6 +1835,12 @@ function wakeHighlight(highlight) {
 function broadcastHighlight(highlight) {
   const session = sessions.get(highlight.session_id);
   for (const conn of session?.subscribers ?? []) conn.notify('_sloppod/highlight', { highlight });
+  session?.push();
+}
+
+function broadcastSecretRequest(request) {
+  const session = sessions.get(request.session_id);
+  for (const conn of session?.subscribers ?? []) conn.notify('_sloppod/secret_request', { secret_request: request });
   session?.push();
 }
 
@@ -2281,8 +2364,11 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'dashboard' && parts.length === 1 && method === 'GET') {
     const since = url.searchParams.get('since');
+    const runId = url.searchParams.get('run');
     if (since && Number.isNaN(Date.parse(since))) return json(res, 400, { error: "since isn't an RFC 3339 time" });
-    return json(res, 200, dashboard(since ?? undefined));
+    if (since && runId) return json(res, 400, { error: 'give since or run, not both' });
+    if (runId && !autopilotRun(runId)) return json(res, 404, { error: 'not found' });
+    return json(res, 200, dashboard(since ?? undefined, runId ?? undefined));
   }
 
   // A link to a .png is a 1×1 image; one with "missing" in it fails; anything else isn't an image (#282).
@@ -2484,6 +2570,40 @@ async function handleApi(req, res, url) {
       return json(res, 200, session.data);
     }
     if (parts.length === 3 && parts[2] === 'work-done' && method === 'GET') return json(res, 200, workDone(session.data.id));
+    if (parts.length === 3 && parts[2] === 'waits' && method === 'GET') {
+      return json(res, 200, [...waits.values()].filter((w) => w.session_id === session.data.id).sort((a, b) => a.until.localeCompare(b.until)));
+    }
+    if (parts.length === 4 && parts[2] === 'waits' && method === 'DELETE') {
+      const wait = waits.get(parts[3]);
+      if (!wait || wait.session_id !== session.data.id) return json(res, 404, { error: 'no such open wait' });
+      waits.delete(wait.id);
+      session.broadcast();
+      return json(res, 200, { ...wait, ended_at: now(), ended: 'ended' });
+    }
+    if (parts.length === 3 && parts[2] === 'secret-requests' && method === 'GET') {
+      return json(res, 200, [...secretRequests.values()].filter((r) => r.session_id === session.data.id));
+    }
+    // The sealed file of the user's form, which the runtime checks against the template and keys, keeps until the pod
+    // has written it, and then tells the agent. The mock takes the pod's write as done at once.
+    if (parts.length === 5 && parts[2] === 'secret-requests' && parts[4] === 'seal' && method === 'POST') {
+      const request = secretRequests.get(parts[3]);
+      if (!request || request.session_id !== session.data.id) return json(res, 404, { error: 'not found' });
+      if (request.state !== 'open') return json(res, 400, { error: `the request is ${request.state} already` });
+      const { sealed } = await readBody(req);
+      if (typeof sealed !== 'string' || !sealed.includes('ENC[AES256_GCM')) return json(res, 400, { error: 'the sealed file isn’t a sops file' });
+      Object.assign(request, { state: 'sealed', closed_at: now(), delivered_at: now() });
+      broadcastSecretRequest(request);
+      return json(res, 200, request);
+    }
+    if (parts.length === 5 && parts[2] === 'secret-requests' && parts[4] === 'decline' && method === 'POST') {
+      const request = secretRequests.get(parts[3]);
+      if (!request || request.session_id !== session.data.id) return json(res, 404, { error: 'not found' });
+      if (request.state !== 'open') return json(res, 400, { error: 'the request isn’t open' });
+      const { reason } = await readBody(req);
+      Object.assign(request, { state: 'declined', closed_at: now(), reason: reason || undefined });
+      broadcastSecretRequest(request);
+      return json(res, 200, request);
+    }
     if (parts.length === 3 && parts[2] === 'highlights' && method === 'GET') {
       return json(res, 200, [...highlights.values()].filter((h) => h.session_id === session.data.id));
     }
@@ -2804,10 +2924,16 @@ const VISIT_GAP_MS = 30 * 60_000;
 const failures = [];
 
 /** The home page's dashboard (`GET /api/v1/dashboard`), as the runtime gathers it. */
-function dashboard(sinceParam) {
-  const since = sinceParam ?? visit.last_visit ?? new Date(Date.now() - 24 * 3600_000).toISOString();
+function dashboard(sinceParam, runId) {
+  const anchored = runId ? autopilotRun(runId) : undefined;
+  // A run's view counts from its start, and keeps to its sessions and the items it started them for.
+  const scope = anchored && {
+    sessions: [...new Set([...anchored.run.sessions.map((s) => s.session_id), anchored.run.groomer, anchored.run.digest_session].filter(Boolean))],
+    items: anchored.run.sessions.map((s) => s.item_id).filter(Boolean),
+  };
+  const since = anchored?.run.started_at ?? sinceParam ?? visit.last_visit ?? new Date(Date.now() - 24 * 3600_000).toISOString();
   const after = (at) => Boolean(at) && Date.parse(at) > Date.parse(since);
-  const work = (id) => sessions.get(id)?.data.kind === 'work' && !sessions.get(id)?.data.deleted_at;
+  const work = (id) => sessions.get(id)?.data.kind === 'work' && !sessions.get(id)?.data.deleted_at && (!scope || scope.sessions.includes(id));
   const all = [...proposals.values()].filter((p) => work(p.session_id)).sort((a, b) => a.created_at.localeCompare(b.created_at));
   const weekAgo = Date.now() - 7 * 24 * 3600_000;
   const shown = all.filter(
@@ -2846,13 +2972,14 @@ function dashboard(sinceParam) {
     .filter(({ key }) => pullStates.get(key)?.state === 'merged' && after(pullSeenAt.get(key)))
     .map(({ p, number, url, title, key }) => ({ session_id: p.session_id, repo: p.payload.repo.toLowerCase(), number, title, url, at: pullSeenAt.get(key) }))
     .sort((a, b) => b.at.localeCompare(a.at));
-  const { unfinished, done_items } = dashboardItems(since);
+  const { unfinished, done_items } = dashboardItems(since, scope);
   const named = new Set([
     ...shown.map((p) => p.session_id),
     ...questions.map((q) => q.session_id),
     ...failed.keys(),
     ...merged.map((m) => m.session_id),
     ...unfinished.map((u) => u.session_id).filter(Boolean),
+    ...(scope?.sessions ?? []),
   ]);
   const summaries = {};
   for (const id of named) {
@@ -2873,9 +3000,58 @@ function dashboard(sinceParam) {
     unfinished,
     done_items,
     summaries,
+    runs: autopilotStopped(since),
+    ...(anchored ? { run: runView(anchored, scope) } : {}),
   };
 }
 
+
+const WINDOW_MS = 5 * 3600_000;
+
+/** The run a dashboard is anchored on, as the runtime shows it: its windows, its week and its digest (#137). */
+function runView({ run, digestOn, graph }, scope) {
+  const stopped = run.stopped_at ?? now();
+  const first = run.quota_at_start?.five_hour;
+  let windows;
+  if (first) {
+    let to = first.resets_at && Date.parse(first.resets_at) > Date.parse(run.started_at) ? Date.parse(first.resets_at) : Date.parse(run.started_at) + WINDOW_MS;
+    windows = [];
+    for (;;) {
+      windows.push({ from: new Date(to - WINDOW_MS).toISOString(), to: new Date(to).toISOString() });
+      if (to >= Date.parse(stopped) || windows.length >= 34) break;
+      to += WINDOW_MS;
+    }
+  }
+  const start = run.quota_at_start?.seven_day;
+  const stop = run.quota_at_stop?.seven_day;
+  let week;
+  if (start?.utilization != null && stop?.utilization != null) {
+    const reset_during =
+      start.resets_at && stop.resets_at ? Math.abs(Date.parse(stop.resets_at) - Date.parse(start.resets_at)) > 3600_000 : stop.utilization < start.utilization;
+    week = { at_start: start.utilization, at_stop: stop.utilization, reset_during, ...(reset_during ? {} : { spent: Math.max(0, stop.utilization - start.utilization) }) };
+  }
+  const digest = { on: digestOn };
+  for (const [key, field] of [['session_id', 'digest_session'], ['text', 'digest'], ['at', 'digest_at'], ['error', 'digest_error']]) {
+    if (run[field]) digest[key] = run[field];
+  }
+  const account = credentials.find((c) => c.id === run.account);
+  return {
+    id: run.id,
+    graph_id: run.graph_id,
+    graph,
+    account: run.account,
+    ...(account ? { account_name: account.name } : {}),
+    started_at: run.started_at,
+    ends_at: run.ends_at,
+    ...(run.stopped_at ? { stopped_at: run.stopped_at } : {}),
+    ...(run.stop_reason ? { stop_reason: run.stop_reason } : {}),
+    ...(run.target ? { target: run.target } : {}),
+    sessions: scope.sessions,
+    ...(windows ? { windows } : {}),
+    ...(week ? { week } : {}),
+    digest,
+  };
+}
 /** Approves a proposal; like the runtime, it answers right away and the outcome follows as a proposal update. */
 function approve(proposal, body, decidedBy) {
   const session = sessions.get(proposal.session_id);
@@ -2973,6 +3149,13 @@ function approve(proposal, body, decidedBy) {
       notice = `Your skill proposal was approved: ${proposal.result.message}`;
       ack = 'Thanks, the skill is yours now.';
     }
+  } else if (proposal.kind === 'sloppod.tag.create') {
+    proposal.status = 'executed';
+    const message = session ? createTagOnSession(session, proposal.payload.name) : '';
+    if (session) session.broadcast();
+    proposal.result = { message };
+    notice = `Your proposal was approved and done. ${message}`;
+    ack = 'Thanks, the session is tagged.';
   } else if (proposal.kind === 'sloppod.repo.grant') {
     proposal.status = 'executed';
     if (session) grantRepo(session, proposal.payload.repo);
@@ -3197,6 +3380,8 @@ function inspectUserToken(secret) {
 }
 
 function addCredential({ kind, name, config }) {
+  // A GitHub App shows whether its webhook secret is set (#204).
+  if (kind === 'github-app') config = { ...config, webhook: config.webhook ?? false };
   const credential = {
     id: randomUUID(),
     kind,
@@ -3245,6 +3430,15 @@ async function handleCredentials(req, res, parts) {
     for (const c of credentials) if (c.kind === credential.kind) c.default = c === credential;
     return json(res, 200, credential);
   }
+  if (parts.length === 3 && parts[2] === 'webhook-secret' && method === 'PUT') {
+    if (credential.kind !== 'github-app') return json(res, 404, { error: 'credential not found' });
+    const body = await readBody(req);
+    if (body.secret !== null && !String(body.secret ?? '').trim()) {
+      return json(res, 400, { error: "a webhook secret can't be empty; send null to clear it" });
+    }
+    credential.config.webhook = body.secret !== null;
+    return json(res, 200, credential);
+  }
   if (parts.length === 2 && method === 'DELETE') {
     credentials.splice(credentials.indexOf(credential), 1);
     // A capability that named it keeps existing without it (the runtime's `on delete set null`).
@@ -3268,6 +3462,7 @@ const TYPES = {
   '.png': 'image/png',
   '.json': 'application/json',
   '.webmanifest': 'application/manifest+json',
+  '.wasm': 'application/wasm',
 };
 
 function serveStatic(res, url) {
@@ -3290,7 +3485,7 @@ function contentSecurityPolicy(root) {
     .map(([, body]) => ` 'sha256-${createHash('sha256').update(body).digest('base64')}'`)
     .join('');
   return (
-    `default-src 'self'; script-src 'self'${hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ` +
+    `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ` +
     "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
   );
 }
@@ -3468,6 +3663,10 @@ const server = http.createServer(async (req, res) => {
         throw e;
       }
     }
+    if (url.pathname === '/_mock/autopilot-past' && req.method === 'POST') {
+      // A run that has stopped, with what it started and kept (#137): see `autopilotPast`.
+      return json(res, 200, autopilotPast(await readBody(req)));
+    }
     if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
       groomersDone();
       return json(res, 200, {});
@@ -3530,6 +3729,19 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/_mock/drop-next-prompt' && req.method === 'POST') {
       dropNextPrompt = url.searchParams.get('when') === 'after' ? 'after' : 'before';
       return json(res, 200, { dropNextPrompt });
+    }
+    if (url.pathname === '/_mock/wait' && req.method === 'POST') {
+      // The agent sets a wait (`wait_for`, #72); `wakes` sets how many times waits woke the session.
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'no such session' });
+      const body = await readBody(req);
+      if (body.wakes !== undefined) session.data.condition_wakes = body.wakes;
+      if (body.reason) {
+        const wait = { id: randomUUID(), session_id: session.data.id, reason: body.reason, until: body.until, events: body.events ?? [], created_at: now() };
+        waits.set(wait.id, wait);
+      }
+      session.broadcast();
+      return json(res, 200, {});
     }
     if (url.pathname === '/_mock/unverify-history' && req.method === 'POST') {
       // A session from before its repositories were tracked (#506).

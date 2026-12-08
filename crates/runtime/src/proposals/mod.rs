@@ -13,6 +13,7 @@ mod skill;
 mod tag;
 mod updates;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -39,10 +40,35 @@ pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_
 pub use report::{REPORT, Report};
 pub use skill::ProposeSkill;
 pub use sloppod_session::proposal_kinds::ProposalKinds;
-pub use tag::SessionTag;
+pub use tag::{NEW_TAG_TOOL, NewTag, SessionTag};
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::new(e.to_string())
+}
+
+/// The proposal kinds the runtime has.
+pub fn builtin(
+    db: &sqlx::PgPool,
+    credentials: &Arc<crate::credentials::Credentials>,
+    pushes: &Arc<crate::github::PushLog>,
+) -> ProposalKinds {
+    let mut proposals = ProposalKinds::default();
+    proposals.register(Arc::new(PullRequest::new(credentials.clone())));
+    proposals.register(Arc::new(Stack::new(credentials.clone(), pushes.clone())));
+    proposals.register(Arc::new(Issues::new(credentials.clone())));
+    proposals.register(Arc::new(IssueUpdates::new(credentials.clone())));
+    proposals.register(Arc::new(PullRequestUpdates::new(credentials.clone())));
+    proposals.register(Arc::new(CodeReview::new(credentials.clone())));
+    proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(GrantRequest::new(db.clone())));
+    proposals.register(Arc::new(SessionTag::adding(db.clone())));
+    proposals.register(Arc::new(SessionTag::removing(db.clone())));
+    proposals.register(Arc::new(NewTag::new(db.clone())));
+    proposals.register(Arc::new(ProposeSkill::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(crate::work::agent::WorkPlan::new(db.clone())));
+    proposals
 }
 
 /// The branch a pull request or report is from: the session branch unless one named after it is named.
@@ -203,11 +229,18 @@ pub(crate) async fn followed(
 const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Keeps undecided proposals on what they were prepared against as that moves by itself (#141), e.g. a pull request
-/// on a branch that merged: approving it as it was would fail.
+/// on a branch that merged: approving it as it was would fail. A proposal is looked at again at GitHub's delivery
+/// about its repository (#204), and polled every minute, or every five once that repository's deliveries arrive.
 pub async fn follow_undecided(state: AppState) {
     let mut every = tokio::time::interval(FOLLOW_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut deliveries = state.github_events.listen();
+    let mut followed: HashMap<Uuid, std::time::Instant> = HashMap::new();
     loop {
-        every.tick().await;
+        let hints = tokio::select! {
+            _ = every.tick() => None,
+            first = deliveries.first() => Some(deliveries.gather(first).await),
+        };
         let proposals = match db::undecided_proposals(&state.db).await {
             Ok(proposals) => proposals,
             Err(e) => {
@@ -215,7 +248,19 @@ pub async fn follow_undecided(state: AppState) {
                 continue;
             }
         };
+        followed.retain(|id, _| proposals.iter().any(|p| p.id == *id));
         for proposal in proposals {
+            let repo = proposal.payload["repo"].as_str().unwrap_or_default();
+            if !state.github_events.due(
+                hints.as_ref(),
+                repo,
+                None,
+                followed.get(&proposal.id).copied(),
+                FOLLOW_EVERY,
+            ) {
+                continue;
+            }
+            followed.insert(proposal.id, std::time::Instant::now());
             if let Err(e) = follow(&state, &proposal).await {
                 tracing::debug!(proposal = %proposal.id, error = %e, "following what moved under a proposal");
             }
@@ -444,7 +489,10 @@ fn next_step(session: &SessionContext) -> String {
     session.role.repo_next_step()
 }
 
-fn target_repo<'a>(session: &'a SessionContext, named: Option<&str>) -> Result<RepoGrant<'a>> {
+pub(crate) fn target_repo<'a>(
+    session: &'a SessionContext,
+    named: Option<&str>,
+) -> Result<RepoGrant<'a>> {
     if let Some(repo) = named {
         return session.writable_repo_for(repo).ok_or_else(|| {
             Error::new(format!(
@@ -1074,8 +1122,9 @@ async fn carry_out(
     Ok(())
 }
 
-/// How often a pull request that waits on something to merge itself is checked: a stack set to merge, or a pull
-/// request onto another branch waiting to be on the default branch.
+/// How often a pull request that waits on something to merge itself is polled (a stack set to merge, or a pull request
+/// onto another branch waiting to be on the default branch) until its repository's deliveries arrive (#204); it's
+/// checked at each delivery about it too.
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a watch of a session's pull requests on `repo` acts with, and the span it acts in: whoever the session acts
@@ -1100,8 +1149,8 @@ async fn watch_client(
 }
 
 /// Watches a stack that's set to merge itself until it has: if a layer moves from the commit that was proposed,
-/// however it got there, its auto-merge goes off and the session hears why. Polling narrows the time a moved layer
-/// could merge to a check's interval; it doesn't rule it out. Other proposals are left alone.
+/// however it got there, its auto-merge goes off and the session hears why. Checking at each delivery about a layer and
+/// polling narrow the time a moved layer could merge; they don't rule it out. Other proposals are left alone.
 pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
     let result = proposal.result.clone().unwrap_or_default();
     if proposal.kind != "github.stack.create" || result["auto_merge"] != true {
@@ -1131,10 +1180,14 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
         .unwrap_or_default()
         .to_owned();
     let (state, id, session_id) = (state.clone(), proposal.id, proposal.session_id);
+    let mut deliveries = state.github_events.listen();
+    let numbers: Vec<u64> = layers.iter().map(|(number, _)| *number).collect();
     tokio::spawn(async move {
         let layers: Vec<(u64, &str)> = layers.iter().map(|(n, sha)| (*n, sha.as_str())).collect();
         loop {
-            tokio::time::sleep(WATCH_EVERY).await;
+            deliveries
+                .until(&state.github_events, &repo, &numbers, WATCH_EVERY)
+                .await;
             let checked = match watch_client(&state, session_id, &repo).await {
                 Ok(None) => return,
                 Ok(Some((app, span))) => {
@@ -1187,9 +1240,12 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
     let payload = proposal.payload.clone();
     let repo = payload["repo"].as_str().unwrap_or_default().to_owned();
     let (state, id, session_id) = (state.clone(), proposal.id, proposal.session_id);
+    let mut deliveries = state.github_events.listen();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(WATCH_EVERY).await;
+            deliveries
+                .until(&state.github_events, &repo, &[number], WATCH_EVERY)
+                .await;
             let landing = match watch_client(&state, session_id, &repo).await {
                 Ok(None) => return,
                 Ok(Some((app, span))) => pull_request::land(

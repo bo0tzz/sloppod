@@ -447,7 +447,7 @@ pub async fn proxy(
         )
             .into_response();
     };
-    match forward(&state, peer, request).await {
+    match forward(&state, request).await {
         // The request's span ends once the answer has streamed back, and before the drain hears it's done: a tuple's
         // fields drop in order.
         Ok((response, span)) => counted(response, (span, in_flight)),
@@ -465,11 +465,9 @@ pub async fn proxy(
 /// Sends a session's request on to its endpoint: the answer, and the request's span (#487).
 async fn forward(
     state: &AppState,
-    peer: SocketAddr,
     request: Request,
 ) -> anyhow::Result<(Response, Option<crate::traces::Span>)> {
-    let Some(session) = crate::identity::calling_session(state, request.headers(), peer.ip()).await
-    else {
+    let Some(session) = crate::identity::calling_session(state, request.headers()).await else {
         return Ok((
             (
                 StatusCode::FORBIDDEN,
@@ -520,7 +518,7 @@ async fn forward(
             policy: state.endpoint.as_ref(),
             providers: &state.providers,
             reach: &state.inference_reach,
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         },
         &session.context(),
         parts.method,
@@ -549,7 +547,7 @@ pub struct Target<'a> {
     pub policy: &'a dyn RequestPolicy,
     pub providers: &'a Providers,
     pub reach: &'a crate::proxy::Reach,
-    pub user_header: &'a str,
+    pub identity: &'a [String],
 }
 
 /// Sends a session's request (its path still under [`PREFIX`]) to its endpoint, if the endpoint policy allows it,
@@ -626,7 +624,7 @@ pub async fn send(
             body,
             set,
             remove,
-            user_header: target.user_header,
+            identity: target.identity,
         })
         .await
 }
@@ -1102,7 +1100,7 @@ mod tests {
                 policy: &policy,
                 providers: &providers,
                 reach,
-                user_header: "x-sloppod-user",
+                identity: &[],
             },
             session,
             method,

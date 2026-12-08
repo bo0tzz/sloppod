@@ -166,21 +166,34 @@ async fn named(
     .await
 }
 
-/// What the agent's tag tools say when `name` isn't one of the owner's tags: the tags it can choose among.
-async fn unknown(db: &PgPool, owner: &str, name: &str) -> String {
+/// The owner's tags, as the agent's tag tools list them: the ones it can choose among.
+pub async fn choices(db: &PgPool, owner: &str) -> String {
     let tags: Vec<String> = match list(db, owner).await {
         Ok(tags) => tags.into_iter().map(|t| t.name).collect(),
         Err(e) => return e.to_string(),
     };
-    let choices = if tags.is_empty() {
+    if tags.is_empty() {
         "the owner has no tags".to_owned()
     } else {
         format!("the owner's tags are: {}", tags.join(", "))
-    };
+    }
+}
+
+/// What the agent's tag tools say when `name` isn't one of the owner's tags.
+async fn unknown(db: &PgPool, owner: &str, name: &str) -> String {
     format!(
-        "{:?} isn't one of the owner's tags, and you can't create tags; {choices}",
-        name.trim()
+        "{:?} isn't one of the owner's tags; {}",
+        name.trim(),
+        choices(db, owner).await
     )
+}
+
+/// A name the agent proposes for a new tag, as it would be stored.
+pub fn agent_new_name(name: &str) -> Result<&str, String> {
+    check_name(name).map_err(|e| match e {
+        TagError::Invalid(message) => message,
+        e => format!("{e:?}"),
+    })
 }
 
 /// What the agent's `add_tag` or `remove_tag` did.
@@ -191,9 +204,12 @@ pub enum AgentTagging {
     /// Nothing yet: the tag carries instructions, so putting it on the session or taking it off is a proposal the
     /// owner decides (ADR 31), and `set_on_session` carries it out once approved.
     Instructed(Tag),
+    /// Nothing yet: the owner has no tag by this name (as it would be stored), so creating one and putting it on the
+    /// session is a proposal the owner decides (ADR 31), and `create_on_session` carries it out once approved.
+    New(String),
 }
 
-/// The agent tags its own session with one of its owner's tags (`add_tag`). It can't create tags.
+/// The agent tags its own session with one of its owner's tags (`add_tag`), or proposes a new one.
 pub async fn agent_add(
     db: &PgPool,
     owner: &str,
@@ -228,6 +244,9 @@ async fn agent_tag(
         .map_err(|e| e.to_string())?
     else {
         drop(tx);
+        if on {
+            return Ok(AgentTagging::New(agent_new_name(name)?.to_owned()));
+        }
         return Err(unknown(db, owner, name).await);
     };
     let has = carries(&mut *tx, session, tag.id)
@@ -324,6 +343,75 @@ pub async fn set_on_session(
     let name = name.ok_or("the tag was deleted meanwhile")?;
     set(&mut tx, session, tag, on).await.map_err(fail)?;
     let message = tagged_message(&name, on);
+    sqlx::query("insert into tag_proposals (proposal, message) values ($1, $2)")
+        .bind(proposal)
+        .bind(&message)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
+    tx.commit().await.map_err(fail)?;
+    Ok(message)
+}
+
+/// Carries out an approved proposal of the agent's to create a tag that's only a label (a name, no rules or
+/// instructions) and put it on its session. A tag the owner made by that name meanwhile is used instead, unless it
+/// carries instructions, which the owner hasn't seen in this proposal: that fails, and changes nothing. Recorded like
+/// `set_on_session`'s, so carried out again it answers as before and changes nothing.
+pub async fn create_on_session(
+    db: &PgPool,
+    owner: &str,
+    session: Uuid,
+    name: &str,
+    proposal: Uuid,
+) -> Result<String, String> {
+    let fail = |e: sqlx::Error| e.to_string();
+    let name = agent_new_name(name)?;
+    let mut tx = db.begin().await.map_err(fail)?;
+    lock(&mut tx, owner).await.map_err(fail)?;
+    let done: Option<String> =
+        sqlx::query_scalar("select message from tag_proposals where proposal = $1")
+            .bind(proposal)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(fail)?;
+    if let Some(message) = done {
+        return Ok(message);
+    }
+    // A tag Settings makes meanwhile doesn't take this lock: the insert waits for it, then finds it.
+    let id = Uuid::now_v7();
+    let created = sqlx::query(
+        "insert into tags (id, owner, name) values ($1, $2, $3) on conflict do nothing",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(name)
+    .execute(&mut *tx)
+    .await
+    .map_err(fail)?
+    .rows_affected()
+        > 0;
+    let message = if created {
+        set(&mut tx, session, id, true).await.map_err(fail)?;
+        format!("The tag {name} is created, and the session is tagged with it.")
+    } else {
+        let tag = named(&mut *tx, owner, name)
+            .await
+            .map_err(fail)?
+            .ok_or("the tag couldn't be created")?;
+        // The owner approved a name, not instructions: those are a proposal of their own, which shows them.
+        if tag.instructions.is_some() {
+            return Err(format!(
+                "The owner made a tag {} meanwhile, and it carries instructions, so it isn't added with this \
+                 proposal; call add_tag {} again to propose adding it.",
+                tag.name, tag.name
+            ));
+        }
+        set(&mut tx, session, tag.id, true).await.map_err(fail)?;
+        format!(
+            "The owner made a tag {} meanwhile; the session is tagged with it.",
+            tag.name
+        )
+    };
     sqlx::query("insert into tag_proposals (proposal, message) values ($1, $2)")
         .bind(proposal)
         .bind(&message)

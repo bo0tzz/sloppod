@@ -623,6 +623,42 @@ test("a session from before repositories were tracked can be opened to the user'
   await expect(verify).toHaveCount(0);
 });
 
+test('the sidebar lists what the agent waits for, and the user can end a wait', async ({ page }) => {
+  const id = await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const panel = await sessionDetails(page);
+  await expect(panel.getByTestId('session-waits')).toHaveCount(0);
+
+  const until = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  await page.request.post(`/_mock/wait?session=${id}`, {
+    data: {
+      reason: 'The deploy workflow on main to finish',
+      until,
+      events: [{ event: 'workflow_run', repo: 'bo0tzz/sloppod', filter: "payload.action == 'completed'" }],
+      wakes: 2,
+    },
+  });
+  await page.request.post(`/_mock/wait?session=${id}`, {
+    data: { reason: 'Check back on the release', until: new Date(Date.now() + 86_400_000).toISOString() },
+  });
+  const waits = panel.getByTestId('wait');
+  await expect(waits).toHaveCount(2);
+  // The soonest timer first.
+  await expect(waits.first().getByTestId('wait-reason')).toHaveText('Check back on the release');
+  await expect(waits.first().getByTestId('wait-until')).toContainText('until');
+  const deploy = waits.filter({ hasText: 'The deploy workflow on main to finish' });
+  await expect(deploy.getByTestId('wait-events')).toContainText("workflow_run on bo0tzz/sloppod where payload.action == 'completed'");
+  await expect(deploy.getByTestId('wait-until')).toContainText('or until');
+  await expect(deploy.getByTestId('wait-until')).toHaveAttribute('datetime', until);
+  await expect(panel.getByTestId('condition-wakes')).toHaveText('Waits have woken it 2 times.');
+
+  await deploy.getByRole('button', { name: 'End' }).click();
+  await expect(waits).toHaveCount(1);
+  const listed = await (await page.request.get(`/api/v1/sessions/${id}/waits`)).json();
+  expect(listed.map((w: { reason: string }) => w.reason)).toEqual(['Check back on the release']);
+  await page.reload();
+  await expect((await sessionDetails(page)).getByTestId('wait')).toHaveCount(1);
+});
+
 test('a queued message with more than text can be removed but not edited', async ({ page }) => {
   const sessionId = await createSession(page, 'Edit my queue in sloppod');
   await expect(permissionCard(page)).toBeVisible();
@@ -3936,6 +3972,20 @@ test('manages credentials and nudges when they are missing', async ({ page }) =>
   await expect(row('claude', 'Personal').getByTestId('default-badge')).toBeVisible();
   await expect(row('github-app', 'sloppod-dev')).toContainText('App ID: 1234567');
 
+  // A GitHub App's webhook secret is set and cleared from its row, and never shown (#204).
+  const app = row('github-app', 'sloppod-dev');
+  await expect(app.getByTestId('webhook-status')).toHaveText('No webhook: GitHub is polled');
+  await app.getByRole('button', { name: 'Set webhook secret' }).click();
+  await expect(app.getByTestId('webhook-form')).toContainText('/webhooks/github');
+  await app.getByLabel('Webhook secret').fill('hook-secret');
+  await app.getByRole('button', { name: 'Save' }).click();
+  await expect(app.getByTestId('webhook-status')).toHaveText('Webhook secret set');
+  await expect(app.getByTestId('webhook-form')).toHaveCount(0);
+  await expect(page.getByText('hook-secret')).toHaveCount(0);
+  await app.getByRole('button', { name: 'Change webhook secret' }).click();
+  await app.getByRole('button', { name: 'Clear' }).click();
+  await expect(app.getByTestId('webhook-status')).toHaveText('No webhook: GitHub is polled');
+
   // A new kind's first credential becomes its default; secrets are never shown.
   await add('memini', 'memini server', { Name: 'Home', URL: 'https://memini.example.com', 'Admin key': 'top-secret-key' });
   await expect(row('memini', 'Home')).toContainText('URL: https://memini.example.com');
@@ -4430,6 +4480,38 @@ test.describe('the dashboard on a phone', () => {
     await expect(page.getByRole('link', { name: 'New session' })).toBeVisible();
     const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
     expect(fits).toBe(true);
+  });
+
+  test("doesn't list the sessions the dashboard has as cards again", async ({ page }) => {
+    await page.goto('/');
+    const waiting = page.getByTestId('dashboard-waiting').getByTestId('session-row');
+    await expect(waiting.first()).toBeVisible();
+    const href = await waiting.first().getAttribute('href');
+    await expect(page.getByTestId('all-sessions').getByTestId('session-row').first()).toBeVisible();
+    await expect(page.getByTestId('all-sessions').locator(`[data-testid="session-row"][href="${href}"]`)).toHaveCount(0);
+  });
+
+  test('puts what marks a proposal above its text, and leaves its session to its card', async ({ page }) => {
+    await lastVisit(page, 3600_000);
+    const id = await quietSession(page, 'marks on a phone');
+    await page.request.post(`/_mock/status?session=${id}&text=${encodeURIComponent('Up for review')}`);
+    await page.request.post('/_mock/proposal', {
+      data: {
+        session: id,
+        kind: 'github.pull_request.create',
+        status: 'pending',
+        payload: { repo: 'bo0tzz/sloppod', title: 'Marks', head: 'sloppod/marks', base: 'main', body: '' },
+        review: { verdict: 'pass', summary: 'Sound, with a note about naming that runs on long enough to wrap.' },
+      },
+    });
+    await page.goto('/');
+    const item = page.getByTestId('dashboard-to-review').getByTestId('dashboard-proposal').filter({ hasText: 'Sound, with a note' });
+    const verdict = await item.getByTestId('dashboard-verdict').boundingBox();
+    const summary = await item.getByTestId('dashboard-review-summary').boundingBox();
+    expect(summary!.y).toBeGreaterThan(verdict!.y + verdict!.height - 1);
+    expect(summary!.width).toBeGreaterThan(250);
+    await expect(item.getByTestId('dashboard-session')).toBeVisible();
+    await expect(item.getByTestId('dashboard-summary')).toBeHidden();
   });
 });
 
@@ -7392,8 +7474,9 @@ test('a diagram in a message still streaming in shows as its source until the me
 });
 test('sessions are tagged with their repository, and the list narrows to tags (ADR 31)', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
-  const tagged = await createSession(page, 'Tag me with the repository of sloppod');
-  const untagged = await createSession(page, 'Leave me without any tag at all');
+  // Through their turns with nothing waiting on the user: on a phone the dashboard has those as cards, not the list.
+  const tagged = await quietSession(page, 'tag me with the repository of sloppod');
+  const untagged = await quietSession(page, 'leave me without any tag at all');
   const session = await (await page.request.get(`/api/v1/sessions/${tagged}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
 
@@ -7594,6 +7677,26 @@ test('a skill a session proposes is reviewed as its files, then as a diff when i
   } finally {
     await page.request.delete(`/api/v1/skills/${release!.id}`);
   }
+});
+
+test('a new tag a session proposes is reviewed with its reason, and approving tags the session with it (add_tag)', async ({ page }) => {
+  const id = await createSession(page, 'Please propose a new tag');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.tag.create');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Create the tag photos and tag the session with it');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  await expect(detail.getByTestId('proposal-reason')).toContainText('none of your tags says so');
+  await expect(detail).toContainText('only a name');
+  await page.getByRole('button', { name: 'Approve' }).click();
+  await expect(detail).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('The tag photos is created');
+  const session: { tags: { name: string }[] } = await (await page.request.get(`/api/v1/sessions/${id}`)).json();
+  expect(session.tags.map((tag) => tag.name)).toContain('photos');
+  const tags: { id: string; name: string; rules: string[]; instructions: string | null }[] = await (await page.request.get('/api/v1/tags')).json();
+  const photos = tags.find((tag) => tag.name === 'photos');
+  expect(photos).toMatchObject({ rules: [], instructions: null });
+  await page.request.delete(`/api/v1/tags/${photos!.id}`);
 });
 
 test('a new session can be started for a ready work item, which it claims', async ({ page }) => {
@@ -7819,7 +7922,14 @@ test('a work graph hands an account to autopilot until a time, and stops it', as
   // A Claude account has windows: the run ends at the end of one of them, picked by how many.
   await start.getByRole('combobox', { name: 'Until' }).click();
   await expect(page.getByRole('option', { name: '(1 window)' })).toBeVisible();
+  await expect(page.getByRole('option', { name: '(1 window) ~5.0% of the week' })).toBeVisible();
   await page.getByRole('option', { name: '(2 windows)' }).click();
+  // Each end comes with how much of the week the run could use, as a suggested run does.
+  const projection = start.getByTestId('autopilot-projection');
+  await expect(projection.getByTestId('autopilot-projection-left')).toHaveText('100%');
+  await expect(projection.getByTestId('autopilot-projection-estimate')).toHaveText('~10%');
+  await projection.getByTestId('autopilot-projection-why').locator('summary').click();
+  await expect(projection.locator('[data-testid="autopilot-projection-cap"][data-binding="true"]')).toHaveAttribute('data-cap', 'windows');
   await start.getByRole('button', { name: 'Start a run' }).click();
   const run = autopilot.getByTestId('autopilot-run');
   await expect(run.getByTestId('autopilot-account')).toHaveText('Personal');
@@ -8421,4 +8531,228 @@ test("a repository's board shows its sessions with their items, branches, pull r
   await page.reload();
   await expect(page.getByTestId('board-sessions')).toBeVisible();
   await expect(page.getByTestId('board-session').filter({ hasText: title })).toHaveCount(0);
+});
+
+/** A run that stopped on `graph`, as the runtime keeps it (#137): see the mock's `autopilotPast`. */
+async function pastRun(page: Page, data: object): Promise<{ id: string }> {
+  const account = (await (await page.request.get('/api/v1/credentials')).json()).find((c: { kind: string }) => c.kind === 'claude').id;
+  return (await page.request.post('/_mock/autopilot-past', { data: { account, ...data } })).json();
+}
+
+const hoursFromNow = (hours: number) => new Date(Date.now() + hours * 3600_000).toISOString();
+
+test("an autopilot run's view has its digest, windows and week, and only what its sessions did", async ({ page }) => {
+  await lastVisit(page, 3600_000);
+  const name = await workGraph(page, ['Run: its item', 'Run: not its item']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const items: { id: string; title: string }[] = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items;
+  const item = (title: string) => items.find((i) => i.title === title)!.id;
+  const ours = await quietSession(page, 'run: ours');
+  const theirs = await quietSession(page, 'run: theirs');
+  const writer = await quietSession(page, 'run: the digest');
+  for (const [session, title] of [
+    [ours, 'Run: our change'],
+    [theirs, 'Run: their change'],
+  ]) {
+    await mockProposal(page, {
+      session,
+      kind: 'github.pr.create',
+      status: 'pending',
+      payload: { repo: 'bo0tzz/sloppod', head: `run-${title.length}-${session.slice(0, 4)}`, base: 'main', title, body: '', draft: false },
+    });
+    await page.request.post(`/_mock/failure?session=${session}&title=${encodeURIComponent(`The turn failed: ${title}`)}`);
+  }
+  for (const title of ['Run: its item', 'Run: not its item']) await page.request.post(`/api/v1/work/items/${item(title)}/state`, { data: { state: 'done' } });
+  const digest = `## Morning\n\nReview [our change](/sessions/${ours}) first: it moves the code theirs builds on.`;
+  const run = await pastRun(page, {
+    graph,
+    started_at: hoursFromNow(-8),
+    stopped_at: hoursFromNow(-0.5),
+    stop_reason: 'ended',
+    sessions: [{ session_id: ours, item_id: item('Run: its item'), title: 'Our session' }],
+    // Started an hour into a window: it went through that one and two more.
+    quota_at_start: { five_hour: { utilization: 0.2, resets_at: hoursFromNow(-7) }, seven_day: { utilization: 0.4, resets_at: hoursFromNow(72) } },
+    quota_at_stop: { five_hour: { utilization: 0.9, resets_at: hoursFromNow(3) }, seven_day: { utilization: 0.55, resets_at: hoursFromNow(72) } },
+    digest_session: writer,
+    digest,
+    digest_at: hoursFromNow(-0.6),
+  });
+
+  // The home page lists it as stopped since the last visit, leading to its view.
+  await page.goto('/');
+  const listed = page.getByTestId('dashboard-run').and(page.locator(`[data-run="${run.id}"]`));
+  await expect(listed).toContainText(name);
+  await expect(listed).toContainText('its digest and what it did');
+  await listed.getByRole('link').click();
+  await expect(page).toHaveURL(new RegExp(`\\?run=${run.id}`));
+  await expect(page.getByTestId('session-title')).toHaveText('Autopilot run');
+
+  const view = page.getByTestId('run-view');
+  await expect(view.getByTestId('run-view-graph')).toHaveText(name);
+  await expect(view.getByTestId('run-view-how')).toHaveText('ended at its time');
+  // The digest is at the top, rendered, linking into the list.
+  const shown = view.getByTestId('run-view-digest');
+  await expect(shown.getByRole('heading', { name: 'Morning' })).toBeVisible();
+  await expect(shown.getByRole('link', { name: 'our change' })).toHaveAttribute('href', `/sessions/${ours}`);
+  await expect(shown.getByTestId('run-view-digest-session')).toHaveAttribute('href', `/sessions/${writer}`);
+  await expect(view.getByTestId('run-view-account')).toHaveText('Personal');
+  await expect(view.getByTestId('run-view-windows')).toHaveAttribute('data-count', '3');
+  await expect(view.getByTestId('run-view-week')).toHaveText('15% spent, 40% to 55%');
+
+  // The lists keep to its sessions and its items, counted from its start.
+  await expect(page.getByTestId('dashboard-since').getByRole('heading')).toHaveText('During the run');
+  const toReview = page.getByTestId('dashboard-to-review');
+  await expect(toReview.getByTestId('dashboard-proposal').filter({ hasText: 'Run: our change' })).toBeVisible();
+  await expect(toReview.getByTestId('dashboard-proposal').filter({ hasText: 'Run: their change' })).toHaveCount(0);
+  const failures = page.getByTestId('dashboard-failures');
+  await expect(failures.getByTestId('dashboard-failure')).toHaveCount(1);
+  await expect(failures).toContainText('Run: our change');
+  const done = page.getByTestId('dashboard-done');
+  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Run: its item' })).toBeVisible();
+  await expect(done.locator('[data-kind="item"]').filter({ hasText: 'Run: not its item' })).toHaveCount(0);
+  await expect(page.getByTestId('work-frontier')).toHaveCount(0);
+
+  // The graph's past runs lead to it too.
+  await page.goto(`/work/${graph}?view=autopilot`);
+  const past = page.getByTestId('autopilot-past-run').and(page.locator(`[data-run="${run.id}"]`));
+  await expect(past.getByTestId('autopilot-past-view')).toHaveText('Digest');
+  await past.getByTestId('autopilot-past-view').click();
+  await expect(page.getByTestId('run-view')).toHaveAttribute('data-run', run.id);
+});
+
+test("a run's view says where its digest is, and the digest can be turned off", async ({ page }) => {
+  const name = await workGraph(page, []);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const writer = await quietSession(page, 'run: writing the digest');
+  const view = (id: string) => page.goto(`/?run=${id}`);
+  const digest = page.getByTestId('run-view-digest');
+  const at = { graph, started_at: hoursFromNow(-3), stopped_at: hoursFromNow(-1) };
+
+  await view((await pastRun(page, { ...at, digest_session: writer })).id);
+  await expect(digest.getByTestId('run-view-digest-pending').getByRole('link')).toHaveAttribute('href', `/sessions/${writer}`);
+  await view((await pastRun(page, { ...at, digest_error: 'no agent' })).id);
+  await expect(digest.getByTestId('run-view-digest-error')).toHaveText("The digest session didn't start: no agent");
+  // A run from before its quota was kept has no windows or week to show.
+  await expect(page.getByTestId('run-view-windows')).toHaveCount(0);
+  await expect(page.getByTestId('run-view-week')).toHaveCount(0);
+  const stopped = await pastRun(page, { ...at, stop_reason: 'stopped' });
+  await view(stopped.id);
+  await expect(digest.getByTestId('run-view-digest-none')).toBeVisible();
+
+  // Turned off in the settings, the run's view says so.
+  await page.goto(`/work/${graph}?view=autopilot`);
+  const settings = page.getByTestId('autopilot-settings');
+  await settings.getByTestId('autopilot-digest').click();
+  await settings.getByRole('button', { name: 'Save settings' }).click();
+  await expect.poll(async () => (await (await page.request.get(`/api/v1/work/graphs/${graph}/autopilot`)).json()).settings.digest).toBe(false);
+  await view(stopped.id);
+  await expect(digest.getByTestId('run-view-digest-off')).toBeVisible();
+
+  // Someone else's run, or none, isn't there.
+  expect((await page.request.get('/api/v1/dashboard?run=00000000-0000-7000-8000-000000000000')).status()).toBe(404);
+  expect((await page.request.get(`/api/v1/dashboard?run=${stopped.id}&since=${hoursFromNow(-1)}`)).status()).toBe(400);
+});
+
+/** The identity of the mock's `.sops.yaml` recipient (`SOPS_RECIPIENT` in mock/server.mjs): a test key, nothing else's. */
+const SOPS_IDENTITY = 'AGE-SECRET-KEY-PQ-1P2ZJRU3S74WLQS58DN7TZYC7N0PZJW5QM88DL9TG5TXQCPAAD37SSH3K3R';
+
+/** What the real `sops` (mise.toml) opens a sealed file to, with the identity: as the cluster would. */
+async function sopsDecrypt(sealed: string): Promise<string> {
+  const { execFileSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'sealed-'));
+  try {
+    writeFileSync(join(dir, 'oauth.sops.yaml'), sealed);
+    return execFileSync('sops', ['decrypt', 'oauth.sops.yaml'], {
+      cwd: dir,
+      env: { ...process.env, SOPS_AGE_KEY: SOPS_IDENTITY, SOPS_AGE_KEY_FILE: '' },
+    }).toString();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('a secret is sealed in the browser, and only the sealed file leaves it', async ({ page }) => {
+  const secret = 'hunter2-only-the-secret-holds-this';
+  const certificate = '-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n-----END CERTIFICATE-----';
+  // Everything the page sends, by HTTP or on its sockets, and what it stores.
+  const sent: string[] = [];
+  page.on('request', (request) => sent.push(`${request.url()} ${request.postData() ?? ''}`));
+  page.on('websocket', (socket) => socket.on('framesent', ({ payload }) => sent.push(String(payload))));
+  await createSession(page, 'Ask for a secret for sloppod');
+
+  const card = page.getByTestId('secret-card');
+  await expect(card).toHaveAttribute('data-state', 'open');
+  await expect(card).toContainText('clusters/main/oauth.sops.yaml');
+  // The tool call is the form, not another row beside it.
+  await expect(page.getByTestId('tool-call').filter({ hasText: 'request_secret' })).toHaveCount(0);
+  // The keys it seals to, folded, and where they came from: never the session's checkout.
+  await expect(card.getByTestId('secret-key')).toHaveText('age1pq1e4vt5dkmgw2dx…37ndwyzmk8gy');
+  await expect(card.getByRole('link', { name: '.sops.yaml on main, creation rule 1 (path_regex ^clusters/)' })).toHaveAttribute('href', /blob\/0123456789abcdef/);
+  await expect(phase(page)).toHaveAttribute('title', /1 secret request/);
+
+  // The inputs don't echo what's typed.
+  const field = card.getByTestId('secret-field-CLIENT_SECRET');
+  await expect(field).toHaveAttribute('type', 'password');
+  await expect(card.getByTestId('secret-seal')).toBeDisabled();
+  await field.fill(secret);
+  await card.getByTestId('secret-field-CA').fill(certificate);
+
+  const sealing = page.waitForRequest((request) => request.url().endsWith('/seal') && request.method() === 'POST');
+  await card.getByTestId('secret-seal').click();
+  const sealed = (JSON.parse((await sealing).postData()!) as { sealed: string }).sealed;
+  await expect(card).toHaveAttribute('data-state', 'sealed');
+  await expect(card.getByTestId('secret-status')).toHaveText('Sealed and written');
+  await expect(card.getByTestId('secret-field-CLIENT_SECRET')).toHaveCount(0);
+
+  // The sealed file keeps the public parts as written, holds the values encrypted, and opens to them with the key.
+  expect(sealed).toContain('namespace: auth');
+  expect(sealed).toMatch(/CLIENT_SECRET: ENC\[AES256_GCM,/);
+  expect(sealed).toMatch(/CLIENT_ID: ENC\[AES256_GCM,/);
+  expect(sealed).toContain('encrypted_regex: ^(data|stringData)$');
+  const opened = await sopsDecrypt(sealed);
+  expect(opened).toContain(secret);
+  expect(opened).toContain('MIIBszCCAVmgAwIBAgIU');
+  expect(opened).toContain('CLIENT_ID: dex');
+
+  // Nothing the page sent or kept holds the values in plaintext.
+  for (const value of [secret, 'MIIBszCCAVmgAwIBAgIU']) {
+    expect(sent.filter((text) => text.includes(value))).toEqual([]);
+    expect(sealed).not.toContain(value);
+  }
+  const stored = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
+  expect(stored).not.toContain(secret);
+});
+
+test('a secret request declined tells the agent why, and keeps nothing typed', async ({ page }) => {
+  await createSession(page, 'Ask for a secret for sloppod');
+  const card = page.getByTestId('secret-card');
+  await card.getByTestId('secret-field-CLIENT_SECRET').fill('typed and then thought better of');
+  await card.getByTestId('secret-decline').click();
+  await card.getByTestId('secret-decline-reason').fill('Use the staging credentials instead');
+  await card.getByTestId('secret-decline-confirm').click();
+  await expect(card).toHaveAttribute('data-state', 'declined');
+  await expect(card.getByTestId('secret-reason')).toHaveText('Declined: Use the staging credentials instead');
+  await expect(card.locator('input[type="password"]')).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId('secret-card')).toHaveAttribute('data-state', 'declined');
+});
+
+test('a secret field the user leaves empty on purpose is sealed empty', async ({ page }) => {
+  await createSession(page, 'Ask for a secret for sloppod');
+  const card = page.getByTestId('secret-card');
+  await card.getByTestId('secret-field-CLIENT_SECRET').fill('s3cret-value');
+  // A blank input alone isn't an answer.
+  await expect(card.getByTestId('secret-seal')).toBeDisabled();
+  await card.getByTestId('secret-empty-CA').check();
+  await expect(card.getByTestId('secret-field-CA')).toBeDisabled();
+  const sealing = page.waitForRequest((request) => request.url().endsWith('/seal') && request.method() === 'POST');
+  await card.getByTestId('secret-seal').click();
+  const sealed = (JSON.parse((await sealing).postData()!) as { sealed: string }).sealed;
+  await expect(card).toHaveAttribute('data-state', 'sealed');
+  const opened = await sopsDecrypt(sealed);
+  expect(opened).toMatch(/CA: ["']{2}/);
+  expect(opened).toContain('s3cret-value');
 });
