@@ -415,9 +415,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(costs::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
-    if let Some(semantic) = state.semantic.clone() {
-        tokio::spawn(semantic.run(state.db.clone(), state.replica));
-    }
+    let embedding = state
+        .semantic
+        .clone()
+        .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
     metrics::start(&state, meters);
     {
         let state = state.clone();
@@ -523,6 +524,12 @@ async fn main() -> anyhow::Result<()> {
         () = stopping(&state) => {}
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
+    // Embedding claims its rows without their locks, so it stops before its claims are freed, or another replica would
+    // embed them again beside it.
+    if let Some(embedding) = embedding {
+        embedding.abort();
+        let _ = embedding.await;
+    }
     heartbeat.abort();
     let _ = heartbeat.await;
     replicas::deregister(&state.db, state.replica).await;

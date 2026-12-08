@@ -261,7 +261,7 @@ async fn poll(
     checked: &mut HashMap<(String, i64), Instant>,
     hints: Option<&Hints>,
 ) {
-    let watched = match db::watched_pulls(&state.db).await {
+    let watched = match db::watched_pulls(&state.db, None).await {
         Ok(watched) => watched,
         Err(e) => {
             tracing::warn!(error = %e, "listing the pull requests to watch");
@@ -291,8 +291,10 @@ async fn poll(
     // One watch per pull request: of two proposals that came to the same one, the later's, listed first.
     // Each claimed, and read again under its claim, so another replica watching too checks others, and neither tells
     // a change the other already told (ADR 38).
-    let list = || async {
-        let watched = db::watched_pulls(&state.db).await?;
+    let due = &due;
+    let list = |only: Option<String>| async move {
+        let only = only.as_deref().and_then(watched_pull);
+        let watched = db::watched_pulls(&state.db, only).await?;
         Ok(watched
             .into_iter()
             .filter(|pull| due.contains(&watch_key(pull)))
@@ -327,6 +329,12 @@ async fn poll(
 /// What a watched pull request's claim is under.
 fn watch_key(pull: &db::WatchedPull) -> String {
     format!("{}#{}", pull.repo, pull.number)
+}
+
+/// The repository and number a watch's key names.
+fn watched_pull(key: &str) -> Option<(&str, i64)> {
+    let (repo, number) = key.rsplit_once('#')?;
+    Some((repo, number.parse().ok()?))
 }
 
 /// Saves what was seen of a watched pull request under the claim it was checked under, so a stale worker doesn't set
@@ -756,7 +764,10 @@ mod tests {
         opened(&db, 7).await;
         opened(&db, 7).await;
         opened(&db, 8).await;
-        let list = || async { Ok(db::watched_pulls(&db).await?) };
+        let list = |only: Option<String>| {
+            let db = db.clone();
+            async move { Ok(db::watched_pulls(&db, only.as_deref().and_then(watched_pull)).await?) }
+        };
         let acted =
             sloppod_db::claims::test_util::two_runners(&db, kinds::PULL_WATCH, list, watch_key)
                 .await;
@@ -765,7 +776,7 @@ mod tests {
             [("o/r#7".to_owned(), 1), ("o/r#8".to_owned(), 1)].into()
         );
 
-        let pull = db::watched_pulls(&db).await.unwrap().remove(0);
+        let pull = db::watched_pulls(&db, None).await.unwrap().remove(0);
         let (old, new) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
         for replica in [old, new] {
             sloppod_db::replicas::register(&db, replica, None)

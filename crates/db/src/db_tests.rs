@@ -776,7 +776,7 @@ async fn the_pull_requests_sloppod_opened_are_watched_until_they_close(db: PgPoo
     db::set_phase(&db, stopped, Phase::Stopped).await.unwrap();
 
     let numbers = |pulls: Vec<db::WatchedPull>| pulls.iter().map(|p| p.number).collect::<Vec<_>>();
-    let watched = db::watched_pulls(&db).await.unwrap();
+    let watched = db::watched_pulls(&db, None).await.unwrap();
     assert!(
         watched
             .iter()
@@ -796,7 +796,7 @@ async fn the_pull_requests_sloppod_opened_are_watched_until_they_close(db: PgPoo
     db::save_pull_watch(&db, "o/r", 2, s, &json!({"state": "MERGED"}))
         .await
         .unwrap();
-    let watched = db::watched_pulls(&db).await.unwrap();
+    let watched = db::watched_pulls(&db, None).await.unwrap();
     assert_eq!(watched[0].observed.as_ref().unwrap()["checks"], "SUCCESS");
     assert_eq!(
         numbers(watched),
