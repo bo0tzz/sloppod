@@ -51,6 +51,7 @@ mod tags;
 mod telemetry;
 mod texts;
 mod users;
+mod waits;
 mod webhooks;
 mod work;
 mod work_done;
@@ -203,7 +204,11 @@ async fn main() -> anyhow::Result<()> {
     let pods = PodIndex::start(kube.clone(), &config.namespace);
 
     let vault = vault::Vault::from_base64(&config.secret_key).context("loading the master key")?;
-    let credentials = Arc::new(Credentials::new(db.clone(), vault).await?);
+    let credentials = Arc::new(
+        Credentials::new(db.clone(), vault)
+            .await?
+            .with_github_api(config.github_api.clone()),
+    );
 
     let mut providers = endpoint::Providers::default();
     providers.register(Arc::new(endpoint::OwnEndpoints::new(credentials.clone())));
@@ -440,6 +445,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(board::run(state.clone(), pushes_to_board));
     tokio::spawn(pulls::run(state.clone()));
     tokio::spawn(highlights::run(state.clone()));
+    tokio::spawn(waits::run(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(
         state.db.clone(),
@@ -482,6 +488,7 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 every.tick().await;
                 lifecycle::park_settled(&state).await;
+                waits::park(&state).await;
             }
         });
     }

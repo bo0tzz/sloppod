@@ -307,6 +307,43 @@ pub mod api {
         /// How far along its agent's latest plan is (ADR 35); kept while it's parked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub plan: Option<PlanProgress>,
+        /// How many waits its agent has open (`wait_for`, #72); `GET /sessions/{id}/waits` lists them.
+        #[serde(default)]
+        pub waits: usize,
+        /// How many times one of its waits fired and asked it to act, to see whether waits loop.
+        #[serde(default)]
+        pub condition_wakes: u32,
+    }
+
+    /// A wait a session's agent set (`wait_for`, #72, ADR 5): its conditions are alternatives, and the first to fire
+    /// ends it. Every wait has a timer.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    pub struct Wait {
+        pub id: Uuid,
+        /// What the agent waits for, as it told the user.
+        pub reason: String,
+        /// When its timer runs out.
+        pub until: String,
+        /// The GitHub webhook events that also end it.
+        #[serde(default)]
+        pub events: Vec<WaitEvent>,
+        pub created_at: String,
+        /// When it ended, for one that has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended_at: Option<String>,
+        /// How it ended: `time`, `event`, `stopped` (by the agent), `ended` (by the user) or `archived`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ended: Option<String>,
+    }
+
+    /// A webhook event a wait listens for: `event` on `repo`, where the CEL expression `filter`, if any, holds of
+    /// the delivery's `payload`.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WaitEvent {
+        pub event: String,
+        pub repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub filter: Option<String>,
     }
 
     /// What a session's agent says it's working on (`set_status`, ADR 35).
