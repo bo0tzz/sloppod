@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::session::ParkError;
 use crate::{AppState, db, lifecycle};
+use sloppod_base::api_error::failure_message;
 
 /// The most sub-sessions a tree of sessions may have running at once.
 pub const MAX_RUNNING: i64 = 5;
@@ -146,7 +147,7 @@ pub async fn spawn(
         .ok_or("give the child its `task`")?;
     let parent = db::get_session(&state.db, parent)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("this session no longer exists")?;
     if parent.kind != SessionKind::Work {
         return Err("only work sessions can spawn sub-sessions".into());
@@ -203,7 +204,7 @@ pub async fn spawn(
         .ok_or_else(|| format!("there's no agent called {agent}"))?;
     let setting = db::user_sub_session_model(&state.db, &parent.owner)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     let model = child_model(
         arguments["model"]
             .as_str()
@@ -222,7 +223,7 @@ pub async fn spawn(
         model.as_deref(),
     )
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(failure_message)??;
     let on_endpoint =
         crate::endpoint::EndpointModel::parse(model.as_deref().unwrap_or_default()).is_some();
     let needed = adapter.credential();
@@ -230,7 +231,7 @@ pub async fn spawn(
         .credentials
         .has_default(&parent.owner, &needed.kind)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     let inference = adapter.inference_capability();
     if !on_endpoint && (!has_credential || !grants.iter().any(|g| g.capability == inference)) {
         return Err(format!(
@@ -245,13 +246,13 @@ pub async fn spawn(
     let _spawning = SPAWNING.lock().await;
     if db::deleted_in_line(&state.db, parent.id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     {
         return Err("this session, or one it's a sub-session of, is being deleted".into());
     }
     let running = db::running_in_tree(&state.db, parent.id)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     if running >= MAX_RUNNING {
         return Err(format!(
             "{running} sub-sessions of this tree are running, the most at once; wait for one to finish"
@@ -349,7 +350,7 @@ const LIST_MAX: usize = 200;
 pub async fn list(state: &AppState, parent: Uuid, arguments: &Value) -> Result<String, String> {
     let descendants = db::descendants(&state.db, parent)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     let mut lines = Vec::new();
     for child in &descendants {
         let api = state.hub.session_api(child).await;
@@ -405,11 +406,11 @@ pub async fn message(state: &AppState, from: Uuid, arguments: &Value) -> Result<
         .ok_or("give the message's `text`")?;
     let sender = db::get_session(&state.db, from)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("this session no longer exists")?;
     let target = db::get_session(&state.db, to)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     let (who, summary) = match &target {
         Some(target) if target.parent_id == Some(from) => (
             "your parent session".to_owned(),
@@ -429,7 +430,7 @@ pub async fn message(state: &AppState, from: Uuid, arguments: &Value) -> Result<
     if target.phase() == Phase::Parked && target.parent_id.is_some() {
         let running = db::running_in_tree(&state.db, to)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(failure_message)?;
         if running >= MAX_RUNNING {
             return Err(format!(
                 "that session is parked, and waking it would make more than {MAX_RUNNING} sub-sessions of this tree \
@@ -448,7 +449,7 @@ pub async fn message(state: &AppState, from: Uuid, arguments: &Value) -> Result<
     // A no-op unless it's parked, also if it parked since it was looked at.
     lifecycle::wake_for_news(state, &target, "a message from another session")
         .await
-        .map_err(|e| format!("sent, but waking it failed: {e:#}"))?;
+        .map_err(|e| format!("sent, but waking it failed: {}", failure_message(e)))?;
     Ok("Sent.".into())
 }
 
@@ -461,12 +462,12 @@ pub(crate) async fn parkable(
 ) -> Result<db::SessionRow, String> {
     let child = db::get_session(db, id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .filter(|child| child.deleted_at.is_none())
         .ok_or("you can park your own sub-sessions, at any depth")?;
     if !db::descendant_of(db, child.id, parent)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     {
         return Err("you can park your own sub-sessions, at any depth".into());
     }
@@ -492,7 +493,7 @@ pub async fn park(state: &AppState, parent: Uuid, arguments: &Value) -> Result<S
             Err("it's in a turn; message it to wrap up, or try again once it's idle".into())
         }
         Err(ParkError::Stopped) => Err("that session is stopped".into()),
-        Err(ParkError::Failed(e)) => Err(format!("{e:#}")),
+        Err(ParkError::Failed(e)) => Err(failure_message(e)),
     }
 }
 

@@ -918,10 +918,15 @@ export type Settings = {
 /** Whether proposals are reviewed by another model before a human sees them. */
 export type ReviewPolicy = 'off' | 'required';
 
+/** The kinds of error the runtime answers with (`docs/api.md`), in `error.code`. */
+export type ErrorCode = 'invalid' | 'unauthenticated' | 'forbidden' | 'not_found' | 'conflict' | 'unavailable' | 'upstream' | 'internal';
+
 export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** The kind of error, when the runtime said; absent for an answer that isn't the runtime's, e.g. a proxy's. */
+    public code?: ErrorCode,
   ) {
     super(message);
   }
@@ -942,15 +947,15 @@ function signInAgain() {
 async function failure(response: Response): Promise<ApiError> {
   if (response.status === 401) signInAgain();
   let message = `${response.status} ${response.statusText}`;
+  let code: ErrorCode | undefined;
   try {
-    const error = await response.json();
-    if (typeof error?.error === 'string') {
-      message = error.error;
-    }
+    const { error } = await response.json();
+    if (typeof error?.message === 'string') message = error.message;
+    if (typeof error?.code === 'string') code = error.code;
   } catch {
     // not JSON; keep the status line
   }
-  return new ApiError(response.status, message);
+  return new ApiError(response.status, message, code);
 }
 
 /** The image at a link, fetched by the runtime since the browser can't read it across origins (#282); null for a link
@@ -961,8 +966,11 @@ async function imageLink(url: string): Promise<Blob | null> {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ url }),
   });
-  if (response.status === 415) return null;
-  if (!response.ok) throw await failure(response);
+  if (!response.ok) {
+    const error = await failure(response);
+    if (error.code === 'invalid') return null;
+    throw error;
+  }
   return response.blob();
 }
 

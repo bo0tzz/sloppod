@@ -18,6 +18,7 @@ use crate::link::RpcError;
 use crate::session::{Hub, UiEvent, event_time, session_update_at};
 use crate::users::User;
 use crate::{AppState, db, quota};
+use sloppod_base::api_error::ErrorKind;
 
 pub async fn handler(
     State(state): State<AppState>,
@@ -125,23 +126,33 @@ impl Conn {
     ) -> Result<(Value, Vec<(u64, String, Value)>, Value), RpcError> {
         if db::owned_session(&self.state.db, session, &self.user)
             .await
-            .map_err(internal)?
+            .map_err(RpcError::internal)?
             .is_none()
         {
-            return Err(RpcError::new(-32602, "unknown session"));
+            return Err(RpcError::of(ErrorKind::Invalid, "unknown session"));
         }
         // Subscribe before reading the log, so nothing falls between the two; the sequence filter drops overlap.
         let events = self.state.hub.subscribe(session);
         // Up to the end of the log as it is now; what's recorded meanwhile comes from the subscription.
-        let until = self.state.hub.last_event(session).await.map_err(internal)?;
+        let until = self
+            .state
+            .hub
+            .last_event(session)
+            .await
+            .map_err(RpcError::internal)?;
         let (latest, resumed) = replay_page(&self.state.hub, session, until, after)
             .await
-            .map_err(internal)?;
+            .map_err(RpcError::internal)?;
         for (seq, at, update) in &latest {
             self.send(session_update_at(session, *seq, *at, update))
                 .await;
         }
-        let replay = self.state.hub.replay(session).await.map_err(internal)?;
+        let replay = self
+            .state
+            .hub
+            .replay(session)
+            .await
+            .map_err(RpcError::internal)?;
         let task = tokio::spawn(self.clone().forward(session, events, until));
         if let Some(old) = self.loaded.lock().await.insert(session, task) {
             old.abort();
@@ -164,13 +175,13 @@ impl Conn {
     async fn history(&self, session: Uuid, params: &Value) -> Result<Value, RpcError> {
         let before = params["before"]
             .as_i64()
-            .ok_or_else(|| RpcError::new(-32602, "`before` is required"))?;
+            .ok_or_else(|| RpcError::of(ErrorKind::Invalid, "`before` is required"))?;
         let page = self
             .state
             .hub
             .events_before(session, before, HISTORY_PAGE)
             .await
-            .map_err(internal)?;
+            .map_err(RpcError::internal)?;
         let before = older_than(&page);
         let times: Vec<String> = page.iter().map(|(_, at, _)| event_time(*at)).collect();
         // Each update's own sequence number, in step with them and their times: one sequence serves every session, so a
@@ -220,8 +231,11 @@ impl Conn {
         if let Some(session) = session
             && !self.loaded.lock().await.contains_key(&session)
         {
-            self.reply(id, Err(RpcError::new(-32602, "load the session first")))
-                .await;
+            self.reply(
+                id,
+                Err(RpcError::of(ErrorKind::Invalid, "load the session first")),
+            )
+            .await;
             return;
         }
         let result = match (method.as_str(), session) {
@@ -270,9 +284,9 @@ impl Conn {
                     None => hub.set_config_option(session, params).await,
                 }
             }
-            (_, None) if method.starts_with("session/") || method.starts_with("_session/") => {
-                Err(RpcError::new(-32602, "missing or invalid sessionId"))
-            }
+            (_, None) if method.starts_with("session/") || method.starts_with("_session/") => Err(
+                RpcError::of(ErrorKind::Invalid, "missing or invalid sessionId"),
+            ),
             _ => Err(RpcError::new(-32601, format!("{method} is not supported"))),
         };
         self.reply(id, result).await;
@@ -306,7 +320,7 @@ impl Conn {
     async fn list(&self) -> Result<Value, RpcError> {
         let sessions = db::list_sessions(&self.state.db, &self.user)
             .await
-            .map_err(internal)?;
+            .map_err(RpcError::internal)?;
         let mut listed = Vec::new();
         for s in &sessions {
             listed.push(json!({
@@ -374,10 +388,6 @@ async fn replay_page(
     }
     let latest = hub.events_before(session, until + 1, HISTORY_PAGE).await?;
     Ok((latest, false))
-}
-
-fn internal(e: impl std::fmt::Display) -> RpcError {
-    RpcError::new(-32603, e.to_string())
 }
 
 /// Sends the connection each change of one of its owner's sessions, as a `_sloppod/session` notification: the session

@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::proposals::ProposalKinds;
 use crate::tags::AgentTagging;
 use crate::{AppState, db, history, proposals, reviews, subsessions, work};
+use sloppod_base::api_error::failure_message;
 
 /// Every protocol version the endpoint serves, newest first. The first is the stateless era (2026-07-28: every request
 /// carries its version and client capabilities in `_meta`); the others are the era of `initialize`.
@@ -532,7 +533,7 @@ async fn session_kind(state: &AppState, session: Uuid) -> Result<db::SessionRow,
             Some(why) => Err(format!("this session is {why}, so it has no tools")),
         },
         Ok(None) => Err("this session no longer exists".into()),
-        Err(e) => Err(format!("couldn't load the session: {e}")),
+        Err(e) => Err(format!("couldn't load the session: {}", failure_message(e))),
     }
 }
 
@@ -917,7 +918,7 @@ async fn finish_session(
     // A session waiting on something isn't done, and wouldn't settle (#72).
     let open = sloppod_db::waits::open(&state.db, session)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     if !open.is_empty() {
         let ids: Vec<String> = open.iter().map(|w| w.id.to_string()).collect();
         return Err(format!(
@@ -927,7 +928,7 @@ async fn finish_session(
     }
     db::set_finished(&state.db, session, Some(summary))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     state.hub.broadcast_session(session).await;
     Ok("Noted: the session settles once it has been quiet for a minute, with every pull request it opened merged or closed and nothing of yours waiting on review or the user. Anything that reaches you before then takes this back.".into())
 }
@@ -1069,7 +1070,7 @@ async fn highlight(state: &AppState, session: Uuid, arguments: &Value) -> Result
     }
     let row = db::insert_highlight(&state.db, session, text)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     state.hub.broadcast_highlight(&row.to_api());
     // The id is what ties the agent's tool call to the highlight: its result is in the transcript under the call, where
     // the UI reads it, since the call itself doesn't carry the agent's tool call id.
@@ -1112,7 +1113,7 @@ async fn retract_clipboard(
     // one of this session's cards.
     let shown = db::log_mentions(&state.db, session, &format!("(clip {id})"))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     if !shown {
         return Err("no such card of yours".into());
     }
@@ -1174,7 +1175,7 @@ async fn name_session(
     }
     if !db::set_agent_title(&state.db, session, title)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     {
         return Err("this session's title was chosen for it, so it keeps that one".into());
     }
@@ -1212,7 +1213,7 @@ async fn set_status(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     }
     db::set_status(&state.db, session, Some(text))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     state.hub.broadcast_session(session).await;
     Ok("Status set.".into())
 }
@@ -1266,7 +1267,7 @@ async fn retract_highlight(
     let reason = reason(arguments)?;
     match db::retract_highlight(&state.db, session, id, reason)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     {
         db::Retraction::Retracted(row) => {
             crate::highlights::trace_closed(state, &row);
@@ -1365,7 +1366,7 @@ async fn withdraw_proposal(
         Ok(None) => Err(
             "no undecided proposal of yours with that id; decided ones can't be withdrawn".into(),
         ),
-        Err(e) => Err(format!("couldn't withdraw it: {e}")),
+        Err(e) => Err(format!("couldn't withdraw it: {}", failure_message(e))),
     }
 }
 

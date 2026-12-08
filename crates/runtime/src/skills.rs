@@ -78,7 +78,7 @@ impl From<SkillError> for ApiError {
         match e {
             SkillError::NotFound => not_found(),
             SkillError::Invalid(message) => bad_request(message),
-            SkillError::Conflict(message) => ApiError(StatusCode::CONFLICT, message),
+            SkillError::Conflict(message) => ApiError::conflict(message),
             SkillError::Failed(e) => e.into(),
         }
     }

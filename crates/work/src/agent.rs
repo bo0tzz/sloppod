@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::rules::{LinkKind, LinkStatus, Role, State};
 use super::text;
 use super::{Actor, ItemEdit, ItemMove, NewItem, NewLink, WorkError};
+use sloppod_base::api_error::failure_message;
 
 /// What a `work` grant lets a session do with its graph (ADR 30), each level including the ones before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -65,7 +66,7 @@ pub fn granted(session: &SessionContext) -> Vec<(Uuid, Level)> {
 pub async fn grant(db: &PgPool, owner: &str, params: &Value) -> std::result::Result<Grant, String> {
     let graph = super::graph(db, owner, graph_param(params)?)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("that isn't one of your work graphs")?;
     grant_of(&graph, params)
 }
@@ -143,7 +144,7 @@ fn work_error(e: WorkError) -> String {
     match e {
         WorkError::NotFound => "no such item or link in this graph".into(),
         WorkError::Invalid(message) | WorkError::Conflict(message) => message,
-        WorkError::Db(e) => e.to_string(),
+        WorkError::Db(e) => failure_message(e),
     }
 }
 
@@ -156,7 +157,7 @@ async fn in_graph(
 ) -> std::result::Result<super::Item, String> {
     match super::item(db, owner, item)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     {
         Some(found) if found.graph_id == graph => Ok(found),
         _ => Err("no such item in this graph".into()),
@@ -168,7 +169,7 @@ async fn has_parts(db: &PgPool, item: Uuid) -> std::result::Result<bool, String>
         .bind(item)
         .fetch_one(db)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(failure_message)
 }
 
 /// An item with parts is done once they are, if nothing completing is linked to it: a first part added to an item
@@ -394,7 +395,7 @@ pub async fn call(
             let link = uuid_arg(arguments, "link")?;
             let on = super::link_item(db, owner, link)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(failure_message)?
                 .ok_or("no such link in this graph")?;
             in_graph(db, owner, graph, on).await?;
             if action == "unlink" {
@@ -431,7 +432,7 @@ pub async fn call(
                     .bind(session_id)
                     .fetch_optional(db)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(failure_message)?
                     .flatten();
             let wrap_up = super::WrapUp {
                 note: text("note").unwrap_or_default(),
@@ -500,14 +501,14 @@ async fn list(
 ) -> std::result::Result<String, String> {
     let all = super::graph_items(db, owner, graph)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("that graph is gone")?;
     let window = sloppod_base::paging::Window::of(arguments, LIST_PAGE, LIST_MAX);
     match arguments["view"].as_str().unwrap_or("graph") {
         "frontier" => {
             let ready = super::frontier(db, owner, graph)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(failure_message)?
                 .ok_or("that graph is gone")?;
             Ok(window.page(&text::frontier(&ready, &all), "Nothing is ready to start."))
         }
@@ -515,7 +516,7 @@ async fn list(
             let item = in_graph(db, owner, graph, uuid_arg(arguments, "item")?).await?;
             let history = super::item_history(db, owner, item.id)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(failure_message)?
                 .unwrap_or_default();
             Ok(text::item(&item, &all, &history))
         }

@@ -1002,7 +1002,7 @@ test('retries loading a session that failed to load', async ({ page }) => {
   // stay up for as long as the test looks at it.
   let failing = true;
   await page.route(`**/api/v1/sessions/${session.id}`, (route) =>
-    failing ? route.fulfill({ status: 500, json: { error: 'database unavailable' } }) : route.fallback(),
+    failing ? route.fulfill({ status: 500, json: { error: { code: 'internal', message: 'database unavailable' } } }) : route.fallback(),
   );
   await page.goto(`/sessions/${session.id}`);
   await expect(page.getByTestId('load-error')).toContainText('database unavailable');
@@ -1023,7 +1023,7 @@ test('a load that fails after a newer one succeeded shows no error', async ({ pa
   await page.route(`**/api/v1/sessions/${session.id}`, async (route) => {
     if (calls++ > 0) return route.fallback();
     await held;
-    await route.fulfill({ status: 500, json: { error: 'database unavailable' } });
+    await route.fulfill({ status: 500, json: { error: { code: 'internal', message: 'database unavailable' } } });
     failed();
   });
   await page.goto(`/sessions/${session.id}`);
@@ -3676,7 +3676,7 @@ test('a highlight that could not be marked seen says so, and can be tried again'
   await createSession(page, 'Highlight: Re-run the nightly job');
   const item = page.getByTestId('side-panel').getByTestId('highlight-item');
   let failing = true;
-  await page.route('**/highlights/*/seen', (route) => (failing ? route.fulfill({ status: 500, json: { error: 'database unavailable' } }) : route.fallback()));
+  await page.route('**/highlights/*/seen', (route) => (failing ? route.fulfill({ status: 500, json: { error: { code: 'internal', message: 'database unavailable' } } }) : route.fallback()));
   await item.getByRole('button', { name: 'Seen' }).click();
   await expect(item.getByTestId('highlight-error')).toContainText('database unavailable');
   await expect(item.getByRole('button', { name: 'Seen' })).toBeEnabled();
@@ -5321,7 +5321,7 @@ test('a grant gets a new expiry, and a refused change can be tried again', async
   await page.route('**/api/v1/sessions/*/grants/*', async (route) => {
     if (refused) return route.fallback();
     refused = true;
-    await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'try again' }) });
+    await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'try again' } }) });
   });
   await runsOut('Never runs out');
   await expect(page.getByTestId('grants').getByText('try again')).toBeVisible();
@@ -6206,7 +6206,7 @@ test("a consumer that failed early tries again though a later one is still loadi
     // first delay, so the connection is still coming up when it's due.
     let calls = 0;
     await page.route('**/api/v1/quotas', (route) =>
-      ++calls === 1 ? route.fulfill({ status: 500, json: { error: 'the quotas are unavailable' } }) : route.fallback(),
+      ++calls === 1 ? route.fulfill({ status: 500, json: { error: { code: 'internal', message: 'the quotas are unavailable' } } }) : route.fallback(),
     );
     const socketsBefore = sockets.length;
     await page.request.post('/_mock/drop?slowload=3000');
@@ -6237,7 +6237,7 @@ test("a fetch left pending across a reconnect doesn't cancel the retry of the ne
         await released;
         await route.fulfill({ response });
       } else if (call === 2) {
-        await route.fulfill({ status: 500, json: { error: 'the quotas are unavailable' } });
+        await route.fulfill({ status: 500, json: { error: { code: 'internal', message: 'the quotas are unavailable' } } });
       } else {
         await route.fallback();
       }

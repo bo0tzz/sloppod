@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -24,6 +23,7 @@ use crate::api::{ApiError, ApiResult, not_found};
 use crate::users::User;
 use crate::webhooks::Delivery;
 use crate::{AppState, db, lifecycle};
+use sloppod_base::api_error::failure_message;
 
 pub const WAIT_FOR: &str = "wait_for";
 pub const STOP_WAITING: &str = "stop_waiting";
@@ -140,7 +140,7 @@ async fn wait_for(
     }
     let wait = waits::insert(&state.db, row.id, reason, until, &events)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     if let Err(e) = waits::set_parks(&state.db, row.id, true).await {
         tracing::warn!(session = %row.id, error = %e, "noting a session parks for its waits");
     }
@@ -285,7 +285,7 @@ async fn check_events(
         .credentials
         .has_webhook(&row.owner)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
     {
         return Err("the owner's GitHub App has no webhook secret set in sloppod, so its events don't reach it; wait on a time instead, and tell the user that setting the webhook up (docs/deploy.md) lets sessions wait on events".into());
     }
@@ -366,7 +366,7 @@ async fn stop_waiting(
         .ok_or("give the wait's `id`, as `wait_for` or `list_waits` gave it")?;
     let ended = waits::end(&state.db, session, id, "stopped", None, None)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(failure_message)?
         .ok_or("no such open wait of yours; `list_waits` lists them")?;
     ended_quietly(state, &ended).await;
     Ok("Stopped: the wait is over without firing.".into())
@@ -375,7 +375,7 @@ async fn stop_waiting(
 async fn list(state: &AppState, session: Uuid) -> Result<String, String> {
     let open = waits::open(&state.db, session)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(failure_message)?;
     if open.is_empty() {
         return Ok("No open waits.".into());
     }
@@ -761,7 +761,7 @@ pub async fn end_api(
         .ok_or_else(not_found)?;
     let ended = waits::end(&state.db, id, wait, "ended", None, None)
         .await?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such open wait".into()))?;
+        .ok_or_else(|| ApiError::not_found("no such open wait"))?;
     ended_quietly(&state, &ended).await;
     state
         .hub

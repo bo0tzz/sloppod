@@ -745,7 +745,7 @@ pub async fn choose(
             };
             if pending != row.pending_model.as_deref() {
                 if let Err(e) = db::set_pending_model(&state.db, session, pending).await {
-                    return Some(Err(crate::link::RpcError::new(-32603, e.to_string())));
+                    return Some(Err(crate::link::RpcError::internal(e)));
                 }
                 state.hub.broadcast_session(session).await;
             }
@@ -760,6 +760,7 @@ pub async fn choose(
 /// model the user didn't expect.
 pub async fn apply_pending(state: &AppState, session: Uuid) -> Result<(), crate::link::RpcError> {
     use crate::link::RpcError;
+    use sloppod_base::api_error::ErrorKind;
     state
         .hub
         .one_switch_at_a_time(session, async {
@@ -781,15 +782,15 @@ pub async fn apply_pending(state: &AppState, session: Uuid) -> Result<(), crate:
                     // A move clears the pick with the model; one there was nothing to do for is cleared here.
                     db::set_pending_model(&state.db, session, None)
                         .await
-                        .map_err(|e| RpcError::new(-32603, e.to_string()))
+                        .map_err(RpcError::internal)
                 }
                 Err(why) => {
                     if let Err(e) = db::set_pending_model(&state.db, session, None).await {
                         tracing::warn!(%session, error = %e, "dropping a model pick that failed");
                     }
                     state.hub.broadcast_session(session).await;
-                    Err(RpcError::new(
-                        -32603,
+                    Err(RpcError::of(
+                        ErrorKind::Upstream,
                         format!(
                             "the message wasn't sent: the switch to {pending} failed, and the session stays on {}: {why}",
                             row.model.as_deref().unwrap_or("its model")
@@ -806,10 +807,11 @@ async fn session_row(
     session: Uuid,
 ) -> Result<db::SessionRow, crate::link::RpcError> {
     use crate::link::RpcError;
+    use sloppod_base::api_error::ErrorKind;
     match db::get_session(&state.db, session).await {
         Ok(Some(row)) => Ok(row),
-        Ok(None) => Err(RpcError::new(-32602, "no such session")),
-        Err(e) => Err(RpcError::new(-32603, e.to_string())),
+        Ok(None) => Err(RpcError::of(ErrorKind::Invalid, "no such session")),
+        Err(e) => Err(RpcError::internal(e)),
     }
 }
 
@@ -828,17 +830,18 @@ async fn prepare(
     value: &str,
 ) -> Result<Option<MoveTo>, crate::link::RpcError> {
     use crate::link::RpcError;
+    use sloppod_base::api_error::ErrorKind;
     let Some(adapter) = state.agents.get(&row.agent) else {
         return Ok(None);
     };
     let resolved = chosen(&state.providers, &row.owner, adapter.as_ref(), Some(value))
         .await
-        .map_err(|e| RpcError::new(-32603, e.to_string()))?;
+        .map_err(RpcError::internal)?;
     let was = EndpointModel::parse(row.model.as_deref().unwrap_or_default());
     let model = match resolved {
         Ok(Some(model)) => model,
         Ok(None) => value.to_owned(),
-        Err(why) => return Err(RpcError::new(-32602, why)),
+        Err(why) => return Err(RpcError::of(ErrorKind::Invalid, why)),
     };
     let to = EndpointModel::parse(&model);
     if was.is_none() && to.is_none() {
@@ -849,15 +852,15 @@ async fn prepare(
         match own_provider_ready(&state.credentials, &row.context(), adapter.as_ref(), &model).await
         {
             Ok(Ok(())) => {}
-            Ok(Err(why)) => return Err(RpcError::new(-32602, why)),
-            Err(e) => return Err(RpcError::new(-32603, e.to_string())),
+            Ok(Err(why)) => return Err(RpcError::of(ErrorKind::Invalid, why)),
+            Err(e) => return Err(RpcError::internal(e)),
         }
     }
     let grant = match &to {
         Some(to) => match session_grant(state, &row.owner, to).await {
             Ok(Ok(grant)) => Some(grant),
-            Ok(Err(why)) => return Err(RpcError::new(-32602, why)),
-            Err(e) => return Err(RpcError::new(-32603, format!("{e:#}"))),
+            Ok(Err(why)) => return Err(RpcError::of(ErrorKind::Invalid, why)),
+            Err(e) => return Err(RpcError::internal(e)),
         },
         None => None,
     };

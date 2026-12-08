@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sloppod_base::api_error::{ApiError, ErrorKind};
 use sloppod_protocol::link::{AgentReady, GitIdentities, ToSupervisor};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -25,12 +26,22 @@ const DISCONNECTED: &str = "the session's agent disconnected";
 impl RpcError {
     /// The answer to a request whose link closed before the agent answered.
     pub fn disconnected() -> Self {
-        Self::new(-32002, DISCONNECTED)
+        Self::of(ErrorKind::Unavailable, DISCONNECTED)
     }
 
     /// Whether this is the answer to a request whose link closed before the agent answered.
     pub fn is_disconnected(&self) -> bool {
-        self.code == -32002 && self.message == DISCONNECTED
+        self.code == ErrorKind::Unavailable.rpc_code() && self.message == DISCONNECTED
+    }
+
+    /// An error of sloppod's own, coded as on every surface (`sloppod_base::api_error`).
+    pub fn of(kind: ErrorKind, message: impl Into<String>) -> Self {
+        ApiError::new(kind, message).into()
+    }
+
+    /// The runtime's own failure: logged, and answered without its detail.
+    pub fn internal(error: impl Into<ApiError>) -> Self {
+        error.into().into()
     }
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
@@ -46,6 +57,16 @@ impl RpcError {
             code: value["code"].as_i64().unwrap_or(-32603),
             message: value["message"].as_str().unwrap_or("error").to_owned(),
             data: value.get("data").cloned(),
+        }
+    }
+}
+
+impl From<ApiError> for RpcError {
+    fn from(e: ApiError) -> Self {
+        Self {
+            code: e.kind.rpc_code(),
+            message: e.message,
+            data: Some(json!({"code": e.kind.code()})),
         }
     }
 }
