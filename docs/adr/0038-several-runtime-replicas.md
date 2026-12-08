@@ -154,10 +154,15 @@ Each loop falls into one of three classes:
 
 **2. Works through rows: every replica runs the loop, and each row is claimed before it is acted on.**
 
-- **Claims:** `UPDATE … SET claimed_by = $replica, claimed_at = now() WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED LIMIT n) RETURNING …`. A claim lapses with its replica's heartbeat, so a dead replica's rows are picked up again. The replicas split the work, and none duplicates it.
+- **Claims:** `UPDATE … SET claimed_by = $replica, claim = claim + 1 WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED LIMIT n) RETURNING …, claim`. A claim lapses with its replica's heartbeat, so a dead replica's rows are picked up again. The replicas split the work.
+- **A lapsed claim doesn't stop its worker by itself.** A worker can pause for longer than 20 s and then carry on, while another replica holds a newer claim on the same row. So a claim alone gives only "one worker at a time, unless one paused". Three rules make the effects safe anyway:
+  - **The claim is checked where the effect is recorded.** Every write that finishes or advances a claimed row carries the claim number it was taken with (`WHERE id = $1 AND claim = $2`). A stale worker's write does nothing, and the worker stops. This is the session lease's epoch fencing, applied to rows.
+  - **Effects inside sloppod are deduplicated by a stable id.** Each notice a claimed row produces has the id of its row and kind, such as the wait's id. The owner's queue inserts it with `ON CONFLICT (notice_id) DO NOTHING` in the same transaction that stores the queue. Two workers that both get as far as sending it give the session one notice.
+  - **Effects outside sloppod must be safe to repeat, including while another attempt is under way.** This applies to a proposal's pull request, merge, issue or grant. The claim makes overlap rare, but can't exclude it. Each proposal kind's `carry_out` keys what it does on the proposal (its branch, a marker in what it creates) and looks before it acts. That is needed already after a crash (#326); the overlap adds the case where the other attempt hasn't finished.
+- **Stopping voluntarily is not lapsing.** A replica that is draining, or that steps down after 15 s without a heartbeat, first cancels its claimed work and job runs, and waits for them to stop (a few seconds, bounded). Only then does it release its claims and leases. So a handover by choice has no overlap at all; only a paused process can cause one.
 - **Proposals ([ADR 3](0003-proposals-and-trusted-executor.md))** move from `approved` to `executing` under a claim, and `resume_approved` takes only unclaimed rows or rows whose claim lapsed.
-  - An execution cut off by its replica's death is tried again by another. The executor already has to cope with that after a restart (#326). This ADR doesn't change it: a proposal kind's `carry_out` must find what a previous try did, such as a pull request already open for its branch.
-- **Notices to sessions** are claimed, sent through `SessionHandle`, then marked done. If a replica dies in between, the notice is sent again, but never by two replicas at once.
+  - An execution cut off by its replica's death, or by a pause past its claim, is tried again by another, under the rules above: its outcome is recorded only with the current claim, and what it does outside sloppod is safe to repeat.
+- **Notices to sessions** are claimed, sent through `SessionHandle` with their stable id, then marked done under the claim. If a replica dies or pauses in between, the notice is sent again, and the owner's queue drops the copy.
   - `tell_untold` is reordered to this.
   - The notice lands in the queue on the session's owner, because `SessionHandle` puts it there.
 - **These loops:**
@@ -185,7 +190,7 @@ Each loop falls into one of three classes:
   - announcing quota resets;
   - polling ChatGPT logins and LiteLLM spend;
   - the quota and autopilot gauges, so the series aren't doubled.
-- **`job_leases(name, replica_id, epoch)`** works like a session lease and lapses with its replica.
+- **`job_leases(name, replica_id, epoch)`** works like a session lease and lapses with its replica. A job run checks its lease's epoch where it records what it did, as claimed rows do.
 - **Jobs are shared out:** a replica takes a free job only while it holds no more jobs than any other live replica. So with three replicas and six jobs, each runs two. A draining replica releases its jobs first.
 - **Today's startup reconcile splits up.** Its per-session part (placing each active session, restoring queues, questions and limits) runs when a replica claims the session. A session whose pod is running gets claimed as its supervisor reconnects. Active sessions with no link (a pod that is starting or lost) are claimed by a class 2 sweep, which places them, as the reconcile does now.
 - **Startup tasks that must happen once:**
@@ -214,7 +219,7 @@ What a session loses is the same as in a runtime restart today, and it happens t
 On `SIGTERM` a replica **drains**:
 
 1. It fails its readiness probe and sets `draining`. The Service stops sending it new connections, and no other replica hands it anything.
-2. It releases its job leases. Others take them within a heartbeat.
+2. It cancels its job runs and claimed work, waits for them to stop, then releases its job leases and claims. Others take them within a heartbeat.
 3. It hands off its sessions:
    - Each goes to the live, non-draining replica that owns the fewest. During a roll, that is mostly the new pod.
    - The handoff moves the lease to the target in one statement (epoch + 1). The draining replica then sends its supervisor `Redirect {address}` and closes the link.
@@ -260,7 +265,7 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
 
    This is worth shipping alone for the memory it frees and for the numbers this ADR couldn't get.
 2. **Make background work safe to run twice.**
-   - Claims for proposals, waits, highlights and the other class 2 loops, and `tell_untold` reordered.
+   - Claims with claim numbers for proposals, waits, highlights and the other class 2 loops, checked where each records its outcome; stable ids for notices, deduplicated in the queue; and `tell_untold` reordered.
    - Autopilot's per-run claim, `count_slots` and the digest guard.
    - Advisory locks for `SPAWNING`, the ChatGPT refresh and the judgement per owner.
    - Job leases for class 3.
