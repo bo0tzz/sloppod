@@ -2454,6 +2454,132 @@ async fn an_idle_work_session_is_due_for_parking_once_quiet_with_no_question_ope
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_idle_work_session_with_nothing_at_stake_is_due_for_parking_sooner(db: PgPool) {
+    let clear = |db: PgPool, quiet_since| async move {
+        db::idle_and_clear_since(&db, quiet_since)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>()
+    };
+    use sloppod_protocol::link::Checkout;
+    let checkout = |uncommitted, unpushed| Checkout {
+        path: "repo".into(),
+        head: Some("abc".into()),
+        uncommitted,
+        unpushed,
+    };
+    let later = Utc::now() + Duration::minutes(1);
+    let s = session(&db, "dev").await;
+    db::set_phase(&db, s, Phase::Idle).await.unwrap();
+    assert!(
+        clear(db.clone(), later).await.is_empty(),
+        "no checkout report yet"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 0)], false, false, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        clear(db.clone(), later).await.is_empty(),
+        "a report that couldn't read every checkout"
+    );
+    db::set_checkouts(&db, s, &[checkout(false, 1)], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert!(clear(db.clone(), later).await.is_empty(), "work unpushed");
+    db::set_checkouts(&db, s, &[checkout(false, 0)], true, false, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(clear(db.clone(), later).await, [s]);
+    assert!(
+        clear(db.clone(), Utc::now() - Duration::minutes(1))
+            .await
+            .is_empty(),
+        "not quiet for long enough"
+    );
+
+    // A pull request it opened that's still open keeps it up; one that landed doesn't.
+    let proposal = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({"repo": "O/R"}),
+    )
+    .await
+    .unwrap();
+    for status in ["in_review", "changes_requested", "pending", "approved"] {
+        sqlx::query("update proposals set status = $2 where id = $1")
+            .bind(proposal.id)
+            .bind(status)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            clear(db.clone(), later).await.is_empty(),
+            "a proposal {status}"
+        );
+    }
+    sqlx::query("update proposals set status = 'executed', result = $2 where id = $1")
+        .bind(proposal.id)
+        .bind(json!({"number": 1}))
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(clear(db.clone(), later).await.is_empty(), "not seen yet");
+    db::save_pull_watch(&db, "o/r", 1, s, &json!({"state": "OPEN"}))
+        .await
+        .unwrap();
+    assert!(clear(db.clone(), later).await.is_empty(), "still open");
+    db::save_pull_watch(&db, "o/r", 1, s, &json!({"state": "MERGED"}))
+        .await
+        .unwrap();
+    assert_eq!(clear(db.clone(), later).await, [s]);
+
+    // Anything waiting on the user keeps it up.
+    let highlight = db::insert_highlight(&db, s, "Look").await.unwrap();
+    assert!(
+        clear(db.clone(), later).await.is_empty(),
+        "an open highlight"
+    );
+    db::mark_highlight_seen(&db, s, highlight.id).await.unwrap();
+    let question = Uuid::now_v7();
+    db::save_question(&db, s, question, &json!([]))
+        .await
+        .unwrap();
+    assert!(
+        clear(db.clone(), later).await.is_empty(),
+        "an open question"
+    );
+    db::forget_question(&db, question).await.unwrap();
+    assert_eq!(clear(db.clone(), later).await, [s]);
+
+    // Not sub-sessions, nor other kinds, nor ones not idle.
+    let child = session(&db, "dev").await;
+    db::set_parent(&db, child, s).await.unwrap();
+    db::set_phase(&db, child, Phase::Idle).await.unwrap();
+    db::set_checkouts(&db, child, &[checkout(false, 0)], true, false, Utc::now())
+        .await
+        .unwrap();
+    let reviewer = session_of_kind(&db, "dev", SessionKind::Review).await;
+    db::set_phase(&db, reviewer, Phase::Idle).await.unwrap();
+    db::set_checkouts(
+        &db,
+        reviewer,
+        &[checkout(false, 0)],
+        true,
+        false,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clear(db.clone(), later).await, [s]);
+    db::set_phase(&db, s, Phase::Working).await.unwrap();
+    assert!(clear(db.clone(), later).await.is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_title_the_user_chooses_holds_against_the_agent(db: PgPool) {
     let s = session(&db, "dev").await;
     assert!(db::set_agent_title(&db, s, "Agent's").await.unwrap());

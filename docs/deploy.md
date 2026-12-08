@@ -247,7 +247,7 @@ Everyone offered it shares that credential, and anyone who can reach the proxy c
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):
 
 - **Running** (starting, idle, working, waiting): its Sandbox and pod, its workspace volume, its CiliumNetworkPolicy and CiliumEnvoyConfig listener, and its keys.
-- **Parked:** its Sandbox (suspended) and volume. A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself. The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
+- **Parked:** its Sandbox (suspended) and volume. A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself, and a work session with nothing at stake (its last checkout report shows its work all pushed, no pull request open, nothing in review or waiting on the user) sooner, after `session.parkClearAfter` (default `30m`, `off` to leave it to `session.parkAfter`). The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
 - **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed. A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned or its last report shows work not pushed. One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report. The owner archives one by hand from its menu. Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
 - **Stopped** (it can't start again): its pod is ended, fenced in while it goes, and then its policy, listener and keys go. Its volume, with the suspended Sandbox that owns it, goes a week after it stopped, unless the user keeps it (Settings → Storage).
 - **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes. A review session that's done goes at once.
@@ -317,7 +317,7 @@ The runtime also records what only it knows, as it happens: an OTel log event to
 | `sloppod.pull_request.checks`: a pull request's checks settled | `sloppod.checks.result` (`passed`, `failed`, or `flaky` for passing on the commit they failed on), `sloppod.repo` |
 | `sloppod.pull_request.merged`, `.closed` (took: from the proposal that opened it) | `sloppod.repo`, `sloppod.pull_request.number` |
 | `sloppod.sub_session.reported`: a sub-session's report carried out (took: from its start) | `sloppod.review.verdict` (`none` if unreviewed), `.rounds`, `sloppod.report.has_commits` |
-| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `sub_session_finished`, …) |
+| `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `idle`, `idle_clear`, `sub_session_finished`, …) |
 | `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
 | `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |

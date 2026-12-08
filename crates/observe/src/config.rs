@@ -122,6 +122,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSION_PARK_AFTER", default_value = "4h", value_parser = period)]
     pub session_park_after: Period,
 
+    /// How long a session with nothing at stake stays idle before it's parked (ADR 25): its work all pushed, no pull
+    /// request open, nothing in review or waiting on the user. `off` leaves those to `session_park_after`.
+    #[arg(long, env = "SLOPPOD_SESSION_PARK_CLEAR_AFTER", default_value = "30m", value_parser = period)]
+    pub session_park_clear_after: Period,
+
     /// How long a session stays parked, and quiet, before it's archived (ADR 25), e.g. `14d`; `off` never archives one
     /// for that.
     #[arg(long, env = "SLOPPOD_SESSION_ARCHIVE_AFTER", default_value = "14d", value_parser = period)]
