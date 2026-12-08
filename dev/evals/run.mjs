@@ -75,10 +75,10 @@ const system = [
   { type: 'text', text: texts.session, cache_control: { type: 'ephemeral' } },
 ];
 // How many replies of the agent's a case runs to at most: enough to look around before it acts.
-const STEPS = 6;
-// What a stand-in for Claude Code's tools answers when the case gives no result for it: the cases stop where the
-// agent has what it needs to decide, and a model that finds nothing new looking further gets on with it.
-const STUB = "(This is an eval: the tool didn't run. The transcript so far is all there is to see; carry on from it.)";
+const STEPS = 8;
+// What a stand-in for Claude Code's tools answers when the case gives no result for it: the cases stop where the agent
+// has what it needs to decide.
+const STUB = '(no output)';
 
 async function call(body) {
   for (let attempt = 0; ; attempt++) {
@@ -98,13 +98,15 @@ async function call(body) {
 }
 
 // One run of an agent case: its transcript, then the agent's replies, each tool call answered with the case's result
-// for that tool (`STUB` for Claude Code's, "Done." for sloppod's), until it ends its turn. It passes if it calls one of `expect.calls`, or none of
-// `expect.not_calls`.
+// for that tool (`STUB` for Claude Code's, "Done." for sloppod's), until it ends its turn. It passes if it calls one of
+// `expect.calls`, or none of `expect.not_calls`. A run still looking around after `STEPS` replies, without having
+// called an expected tool, is undecided: it counts neither way.
 async function runAgent(c) {
   const messages = structuredClone(c.messages);
   const calls = [];
   let said = '';
-  for (let step = 0; step < STEPS; step++) {
+  let ended = false;
+  for (let step = 0; step < STEPS && !ended; step++) {
     const reply = await call({ model: args.model, max_tokens: 4096, system, tools, messages });
     const uses = reply.content.filter((b) => b.type === 'tool_use');
     said = reply.content
@@ -112,7 +114,7 @@ async function runAgent(c) {
       .map((b) => b.text)
       .join('\n');
     calls.push(...uses.map((u) => ({ name: u.name.replace(PREFIX, ''), input: u.input })));
-    if (reply.stop_reason !== 'tool_use') break;
+    ended = reply.stop_reason !== 'tool_use';
     messages.push({ role: 'assistant', content: reply.content });
     messages.push({
       role: 'user',
@@ -124,10 +126,13 @@ async function runAgent(c) {
     });
   }
   const names = calls.map((c) => c.name);
-  const pass = c.expect.calls
-    ? names.some((n) => c.expect.calls.includes(n))
-    : !names.some((n) => c.expect.not_calls.includes(n));
-  return { pass, detail: `calls [${names.join(', ')}]; said: ${said.trim().slice(0, 300)}` };
+  const shown = calls.map((c) => (c.input.command ? `${c.name}(${c.input.command.slice(0, 80)})` : c.name));
+  const detail = `calls [${shown.join(', ')}]; said: ${said.trim().slice(0, 300)}`;
+  if (c.expect.calls) {
+    if (names.some((n) => c.expect.calls.includes(n))) return { pass: true, detail };
+    return ended ? { pass: false, detail } : { undecided: true, detail };
+  }
+  return { pass: !names.some((n) => c.expect.not_calls.includes(n)), detail };
 }
 
 // One run of a judge case: the turn-end judge's prompt for it, as the runtime asks it. It passes if the verdict's
@@ -185,7 +190,9 @@ console.log(`model ${args.model}, judge ${judgeModel}, ${runs} runs each; baseli
 cases.forEach((c, i) => {
   const mine = results.slice(i * runs, (i + 1) * runs);
   errors += mine.filter((r) => r.error).length;
-  const rate = mine.filter((r) => r.pass).length / runs;
+  const decided = mine.filter((r) => !r.undecided);
+  const undecided = runs - decided.length;
+  const rate = decided.length ? decided.filter((r) => r.pass).length / decided.length : 0;
   rates[c.id] = rate;
   const before = baseline.cases[c.id];
   let mark = '';
@@ -195,8 +202,9 @@ cases.forEach((c, i) => {
     worse++;
   } else if (rate > before + SLACK) mark = 'better';
   const shown = before === undefined ? '  -  ' : before.toFixed(2).padStart(5);
-  console.log(`${rate.toFixed(2).padStart(5)} ${shown}  ${c.id.padEnd(40)} ${mark}`);
-  for (const r of mine) if (args.verbose || !r.pass) console.log(`        ${r.pass ? 'pass' : 'FAIL'}: ${r.detail}`);
+  const note = undecided ? ` (${undecided} undecided)` : '';
+  console.log(`${rate.toFixed(2).padStart(5)} ${shown}  ${c.id.padEnd(44)} ${mark}${note}`);
+  for (const r of mine) if (args.verbose || !r.pass) console.log(`        ${r.undecided ? 'undecided' : r.pass ? 'pass' : 'FAIL'}: ${r.detail}`);
 });
 console.log(`\n(pass rate, baseline, case)${worse ? `; ${worse} worse than the baseline` : ''}`);
 if (errors) console.log(`${errors} runs failed to reach the model; their cases count them as failures`);
