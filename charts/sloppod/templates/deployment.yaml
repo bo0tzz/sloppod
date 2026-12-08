@@ -243,11 +243,17 @@ spec:
             httpGet:
               path: /healthz
               port: http
+          # Startup checks the bucket (up to a minute) and more before the port answers; liveness waits for it.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 30
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:

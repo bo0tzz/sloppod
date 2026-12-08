@@ -16,8 +16,11 @@ use uuid::Uuid;
 
 use crate::config::BlobsS3;
 
-/// How long the startup check may take before the runtime gives up on the bucket.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long each step of the startup check may take before the runtime gives up on the bucket: 60s in all, within the
+/// chart's startup probe.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+const DELETE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An S3-compatible bucket.
 pub struct S3(Arc<dyn ObjectStore>);
@@ -116,7 +119,7 @@ impl BlobStore for S3 {
             .try_collect()
             .await
             .map_err(|e| failed("listing", prefix, e))?;
-        // Objects someone else put in the bucket under names that aren't keys aren't the runtime's.
+        // The bucket is the runtime's alone (docs/deploy.md); anything there under a name that isn't a key isn't its.
         let mut entries: Vec<_> = found
             .into_iter()
             .filter_map(|meta| {
@@ -133,14 +136,16 @@ impl BlobStore for S3 {
 }
 
 /// Writes, reads back and deletes a blob of its own, so a runtime whose bucket is missing, unreachable or read-only
-/// says so as it starts rather than when a session first shows a file.
+/// says so as it starts rather than when a session first shows a file. Once the write has gone through, the blob is
+/// deleted whatever the read did, so a runtime that restarts on a failed check doesn't leave one behind each time.
 pub async fn check(store: &dyn BlobStore) -> anyhow::Result<()> {
     let key = BlobKey::parse(&format!("health/{}", Uuid::new_v4()))?;
     let written = b"sloppod".to_vec();
-    let checked = async {
-        store.put(&key, written.clone()).await?;
-        let read = store.get(&key).await?;
-        store.delete(&key).await?;
+    let read = async {
+        within(WRITE_TIMEOUT, "writing", store.put(&key, written.clone())).await?;
+        let read = within(READ_TIMEOUT, "reading back", store.get(&key)).await;
+        let deleted = within(DELETE_TIMEOUT, "deleting", store.delete(&key)).await;
+        let read = read?;
         anyhow::ensure!(
             read.as_ref() == Some(&written),
             "a blob written to the store read back as {}",
@@ -150,17 +155,24 @@ pub async fn check(store: &dyn BlobStore) -> anyhow::Result<()> {
                 "missing"
             }
         );
-        Ok(())
+        deleted
     };
-    tokio::time::timeout(CHECK_TIMEOUT, checked)
+    read.await.with_context(|| {
+        format!(
+            "checking the blob store ({}) can be written to",
+            store.manifest().name
+        )
+    })
+}
+
+async fn within<T>(
+    limit: Duration,
+    what: &str,
+    step: impl Future<Output = Result<T>>,
+) -> anyhow::Result<T> {
+    Ok(tokio::time::timeout(limit, step)
         .await
-        .with_context(|| format!("no answer from the blob store in {CHECK_TIMEOUT:?}"))?
-        .with_context(|| {
-            format!(
-                "checking the blob store ({}) can be written to",
-                store.manifest().name
-            )
-        })
+        .map_err(|_| anyhow::anyhow!("{what} a blob took over {limit:?}"))??)
 }
 
 #[cfg(test)]
@@ -296,6 +308,42 @@ mod tests {
         assert!(
             error.contains("read-only") && error.contains("AccessDenied"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_still_deletes_what_the_check_wrote() {
+        #[derive(Default)]
+        struct WriteOnly(sloppod_contracts::blob::Memory);
+        #[async_trait]
+        impl BlobStore for WriteOnly {
+            fn manifest(&self) -> Manifest {
+                Manifest::builtin("write-only")
+            }
+            async fn put(&self, key: &BlobKey, bytes: Vec<u8>) -> Result<()> {
+                self.0.put(key, bytes).await
+            }
+            async fn get(&self, _: &BlobKey) -> Result<Option<Vec<u8>>> {
+                Err(Error::new("AccessDenied"))
+            }
+            async fn delete(&self, key: &BlobKey) -> Result<()> {
+                self.0.delete(key).await
+            }
+            async fn list(&self, prefix: &BlobKey) -> Result<Vec<BlobEntry>> {
+                self.0.list(prefix).await
+            }
+        }
+        let store = WriteOnly::default();
+        let error = format!("{:#}", check(&store).await.unwrap_err());
+        assert!(error.contains("AccessDenied"), "{error}");
+        assert_eq!(
+            store
+                .0
+                .list(&BlobKey::parse("health").unwrap())
+                .await
+                .unwrap(),
+            [],
+            "the check's blob is gone"
         );
     }
 }

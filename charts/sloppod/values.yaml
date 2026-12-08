@@ -69,10 +69,10 @@ masterKey:
   existingSecret: ""
   secretKey: master-key
 
-# The S3-compatible bucket the runtime keeps blobs in (ADR 34), such as copies of the files sessions show, so they can
-# still be shown while a session is parked. Required, like the database: the runtime checks at startup that it can write
-# to the bucket, and doesn't start otherwise. Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket;
-# what's in it is a cache the runtime can lose, so it needs no backup. See docs/deploy.md.
+# The S3-compatible bucket the runtime keeps blobs in (ADR 34): with `show_user`, copies of the files sessions show, so
+# they can still be shown while a session is parked. Required, like the database: the runtime checks at startup that it
+# can write to the bucket, and doesn't start otherwise. Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's
+# bucket, one of sloppod's own; what's in it is a cache the runtime can lose, so it needs no backup. See docs/deploy.md.
 blobs:
   s3:
     # The S3 API's URL, e.g. http://garage.storage.svc:3900. Empty for AWS itself, by `region`.

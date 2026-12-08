@@ -40,11 +40,12 @@ impl BlobKey {
         &self.0
     }
 
-    /// Whether this key is `prefix` or under it, by whole segments: `shown/a` is under `shown`, `shownx` isn't.
+    /// Whether this key is below `prefix`, by whole segments: `shown/a` is under `shown`; `shownx` and `shown` itself
+    /// aren't, as an S3 listing of `shown/` doesn't have them.
     pub fn is_under(&self, prefix: &BlobKey) -> bool {
         self.0
             .strip_prefix(&prefix.0)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -93,7 +94,7 @@ pub trait BlobStore: Send + Sync {
     /// The blob's bytes, or `None` when the key holds nothing.
     async fn get(&self, key: &BlobKey) -> Result<Option<Vec<u8>>>;
     async fn delete(&self, key: &BlobKey) -> Result<()>;
-    /// Every blob under `prefix` (by whole segments, as [`BlobKey::is_under`]), in key order.
+    /// Every blob below `prefix` (by whole segments, as [`BlobKey::is_under`]; not `prefix` itself), in key order.
     async fn list(&self, prefix: &BlobKey) -> Result<Vec<BlobEntry>>;
 }
 
@@ -201,6 +202,11 @@ pub async fn conformance(store: &dyn BlobStore) {
         [],
         "a prefix matches whole segments"
     );
+    assert_eq!(
+        store.list(&BlobKey::shown(session, a)).await.unwrap(),
+        [],
+        "a listing has what's below its prefix, not a blob at the prefix itself"
+    );
 
     for entry in expected {
         store.delete(&entry.key).await.unwrap();
@@ -243,7 +249,7 @@ mod tests {
         let shown = BlobKey::shown(session, Uuid::new_v4());
         assert!(BlobKey::parse(shown.as_str()).is_ok());
         assert!(shown.is_under(&BlobKey::shown_by(session)));
-        assert!(shown.is_under(&shown));
+        assert!(!shown.is_under(&shown), "a key isn't under itself");
         assert!(!BlobKey::shown_by(session).is_under(&shown));
     }
 }
