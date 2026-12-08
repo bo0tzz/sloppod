@@ -380,3 +380,29 @@ async fn what_a_session_exports_while_a_pass_reads_it_is_counted_once(db: PgPool
     }
     assert_eq!(spend(&db, session).await, Some((3.0, true)));
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_session_exported_cumulatively_is_read_from_nothing(db: PgPool) {
+    let graph = crate::work::create_graph(&db, "dev", "costs")
+        .await
+        .unwrap()
+        .id;
+    let cumulative = |session: Uuid, readings: &[(i64, f64)]| {
+        series(
+            json!({"__name__": "claude_code.cost.usage", "sloppod.session.id": session.to_string()}),
+            readings,
+        )
+    };
+    let twice = linked_session(&db, item(&db, graph, "twice").await, 60, 100).await;
+    let once = linked_session(&db, item(&db, graph, "once").await, 60, 100).await;
+    let base = query_api(vec![
+        cost(Uuid::now_v7(), &[(0, 0.5)]),
+        // Its counter's first reading is all it had spent by then.
+        cumulative(twice, &[(70, 2.0), (80, 5.0)]),
+        cumulative(once, &[(70, 4.0)]),
+    ])
+    .await;
+    read_all(&db, &base, 200).await;
+    assert_eq!(spend(&db, twice).await, Some((5.0, true)));
+    assert_eq!(spend(&db, once).await, Some((4.0, true)));
+}

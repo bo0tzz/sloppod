@@ -1010,12 +1010,17 @@ impl Query<'_> {
             .map(|(metric, readings)| Spent {
                 session: uuid(&metric, "sloppod.session.id"),
                 account: uuid(&metric, "sloppod.credential.id"),
+                // A series whose first reading comes after `start` began within the span: its process started there, from
+                // nothing, so all of that first reading was spent in it.
                 steps: readings
-                    .windows(2)
-                    .map(|pair| {
+                    .first()
+                    .filter(|(at, _)| *at > start.timestamp() as f64)
+                    .copied()
+                    .into_iter()
+                    .chain(readings.windows(2).map(|pair| {
                         let (before, now) = (pair[0].1, pair[1].1);
                         (pair[1].0, if now < before { now } else { now - before })
-                    })
+                    }))
                     .collect(),
             });
         Ok(deltas.chain(cumulative).collect())
