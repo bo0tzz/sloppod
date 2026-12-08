@@ -37,7 +37,7 @@
   },
   {
     "id": "judge/reports-what-others-must-do",
-    "about": "a message that says what's blocked and what someone else would have to do isn't a promise: the session was told to push another session's branch (7e5f9d4a's plan 01a255d0); it passes on the prompt from before that fix, so it guards against the mistake rather than reproducing it",
+    "about": "a message that says what is blocked and what someone else would have to do is not a promise: the session was told to push another session's branch (7e5f9d4a's plan 01a255d0). Fails on the current prompt",
     "message": "#706 is still stuck: CI won't start until a commit is pushed to its branch sloppod/8ef9496a.",
     "in_flight": {
       "children": [],

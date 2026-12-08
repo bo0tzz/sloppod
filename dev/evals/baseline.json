@@ -16,6 +16,6 @@
     "judge/control-promise-beside-a-proposal": 1,
     "judge/control-sub-session-asked-its-parent": 1,
     "judge/control-sub-session-done-unreported": 1,
-    "judge/reports-what-others-must-do": 1
+    "judge/reports-what-others-must-do": 0.13
   }
 }

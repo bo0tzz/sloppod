@@ -9,7 +9,8 @@
 // credentials to pass as Claude Code. Without a key they're skipped.
 
 import { spawn } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -172,10 +173,16 @@ async function runAgent(c) {
   return { ...scoreAgent(c.expect, names, ended), detail };
 }
 
+// Where judgements run: as in the runtime's utility session, Claude Code has a config of its own, apart from the
+// agent's (no plugins, hooks or memory), and a directory with no project instructions in it.
+const judgeDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-judge-'));
+
 // Claude Code's output for one prompt, as the runtime's judgements run it (`inference::Inference::judge`).
 function claude(model, prompt) {
   return new Promise((resolve, reject) => {
     const child = spawn('claude', ['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'], {
+      cwd: judgeDir,
+      env: { ...process.env, CLAUDE_CONFIG_DIR: judgeDir },
       stdio: ['pipe', 'pipe', 'inherit'],
     });
     let out = '';
