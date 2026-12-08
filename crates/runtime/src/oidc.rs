@@ -52,8 +52,14 @@ pub struct Verifier {
     http: reqwest::Client,
     validation: Validation,
     keys: RwLock<Option<JwkSet>>,
-    /// When the key set was last fetched for an unknown key id; held while that fetch runs.
-    last_refetch: Mutex<Option<Instant>>,
+    /// The last fetch for an unknown key id; held while that fetch runs.
+    last_refetch: Mutex<Option<Refetch>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Refetch {
+    at: Instant,
+    failed: bool,
 }
 
 impl Verifier {
@@ -163,11 +169,22 @@ impl Verifier {
         if let Some(key) = self.cached(kid).await {
             return key;
         }
-        if last.is_some_and(|at| at.elapsed() < REFETCH_EVERY) {
-            return Err(self.missing().await);
+        if let Some(last) = *last
+            && last.at.elapsed() < REFETCH_EVERY
+        {
+            // Until it can be fetched again, a key missing because the provider was down is still an outage.
+            return Err(if last.failed || self.keys.read().await.is_none() {
+                Refusal::Unavailable
+            } else {
+                invalid("unknown signing key")
+            });
         }
-        *last = Some(Instant::now());
-        match self.fetch().await {
+        let fetched = self.fetch().await;
+        *last = Some(Refetch {
+            at: Instant::now(),
+            failed: fetched.is_err(),
+        });
+        match fetched {
             Ok(set) => *self.keys.write().await = Some(set),
             Err(e) => {
                 tracing::warn!(issuer = %self.settings.issuer, "can't fetch the identity provider's keys: {e:#}");
@@ -177,15 +194,6 @@ impl Verifier {
         match self.cached(kid).await {
             Some(key) => key,
             None => Err(invalid("unknown signing key")),
-        }
-    }
-
-    /// Why a key isn't there when it can't be fetched again yet: none were ever fetched, or this one isn't among them.
-    async fn missing(&self) -> Refusal {
-        if self.keys.read().await.is_some() {
-            invalid("unknown signing key")
-        } else {
-            Refusal::Unavailable
         }
     }
 
@@ -294,6 +302,7 @@ pub(crate) mod tests {
     pub(crate) struct Provider {
         keys: Arc<std::sync::Mutex<Vec<Jwk>>>,
         fetches: Arc<AtomicUsize>,
+        down: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Provider {
@@ -305,11 +314,16 @@ pub(crate) mod tests {
             async fn discovery(State((_, base)): State<(Provider, String)>) -> Json<Value> {
                 Json(json!({"issuer": ISSUER, "jwks_uri": format!("{base}/keys")}))
             }
-            async fn keys(State((provider, _)): State<(Provider, String)>) -> Json<JwkSet> {
+            async fn keys(
+                State((provider, _)): State<(Provider, String)>,
+            ) -> Result<Json<JwkSet>, axum::http::StatusCode> {
                 provider.fetches.fetch_add(1, Ordering::SeqCst);
-                Json(JwkSet {
+                if provider.down.load(Ordering::SeqCst) {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(Json(JwkSet {
                     keys: provider.keys.lock().unwrap().clone(),
-                })
+                }))
             }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -465,7 +479,7 @@ pub(crate) mod tests {
             refused("unknown signing key")
         );
         assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
-        *verifier.last_refetch.lock().await = Some(Instant::now() - REFETCH_EVERY);
+        backdate(&verifier).await;
         assert_eq!(
             verifier.verify(&new.sign(claims())).await,
             Ok("alice".to_owned())
@@ -489,6 +503,48 @@ pub(crate) mod tests {
             Ok("alice".to_owned())
         );
         assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    /// Lets the next unknown key id fetch the key set again, as 30 seconds passing would.
+    async fn backdate(verifier: &Verifier) {
+        if let Some(last) = verifier.last_refetch.lock().await.as_mut() {
+            last.at = Instant::now() - REFETCH_EVERY;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_key_while_the_provider_is_down_is_an_outage_until_it_can_be_fetched() {
+        let provider = Provider::default();
+        let (old, new) = (Signer::rsa(), Signer::ec());
+        provider.publish(vec![old.jwk()]);
+        let verifier = verifier(&provider).await;
+        assert_eq!(
+            verifier.verify(&old.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
+
+        provider.down.store(true, Ordering::SeqCst);
+        provider.publish(vec![old.jwk(), new.jwk()]);
+        backdate(&verifier).await;
+        for _ in 0..3 {
+            assert_eq!(
+                verifier.verify(&new.sign(claims())).await,
+                Err(Refusal::Unavailable)
+            );
+        }
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
+        // The cached key keeps working meanwhile.
+        assert_eq!(
+            verifier.verify(&old.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
+
+        provider.down.store(false, Ordering::SeqCst);
+        backdate(&verifier).await;
+        assert_eq!(
+            verifier.verify(&new.sign(claims())).await,
+            Ok("alice".to_owned())
+        );
     }
 
     #[tokio::test]
