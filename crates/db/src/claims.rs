@@ -101,10 +101,17 @@ pub async fn forget_lapsed(db: &PgPool) -> sqlx::Result<u64> {
 
 /// Acts, one at a time, on each row `list` gives that this replica claims under `kind` (ADR 38, class 2), and lets each
 /// claim go once it's done: another replica running the same loop acts on the others. `key` names a row as its claim
-/// does. The rows are listed again once claimed, and only those still listed are acted on: one another replica finished
-/// between the first listing and the claim isn't acted on again. A claim left by an error letting it go lapses with the
-/// replica, or is taken again by its next pass. `act` gets the claim's number, for an outcome it records under it
-/// ([`holds`]).
+/// does. For each row listed, in turn:
+///
+/// 1. its advisory lock is taken, on a connection of its own, or the row is left: another worker, perhaps one that
+///    paused past its claim, is acting on it. A pause can't lose this lock; it goes only with its connection.
+/// 2. under the lock, the row is claimed, or left to the live replica that holds it. A worker that holds the lock
+///    therefore never has its claim replaced by one that couldn't take it.
+/// 3. under both, the rows are listed again, and the row is acted on only if it's still listed, as it is now: one
+///    another worker finished meanwhile isn't acted on again, nor from what it was before.
+///
+/// `act` gets the claim's number, for an outcome it records under it ([`holds`]). A claim left by an error letting it
+/// go lapses with the replica, or is taken again by its next pass.
 pub async fn each_claimed<T, L, LFut, K, F, Fut>(
     db: &PgPool,
     replica: Uuid,
@@ -126,48 +133,40 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
             return;
         }
     };
-    if listed.is_empty() {
-        return;
-    }
-    let keys: Vec<String> = listed.iter().map(&key).collect();
-    let mut claimed = match take(db, kind, &keys, replica).await {
-        Ok(claimed) => claimed,
-        Err(e) => {
-            tracing::warn!(kind, error = %e, "claiming rows to act on; the next pass tries again");
-            return;
-        }
-    };
-    if !claimed.is_empty() {
-        match list().await {
-            Ok(rows) => {
-                for row in rows {
-                    let key = key(&row);
-                    let Some(claim) = claimed.remove(&key) else {
-                        continue;
-                    };
-                    // Under the row's lock too, which a paused worker keeps: a newer claim's worker leaves the row
-                    // until it's done, rather than acting beside it.
-                    match Lock::take(db, kind, &key).await {
-                        Ok(Some(lock)) => {
-                            act(row, claim).await;
-                            lock.release().await;
-                        }
-                        Ok(None) => tracing::info!(
-                            kind,
-                            key,
-                            "a row's earlier worker is still acting on it; left for now"
-                        ),
-                        Err(e) => tracing::warn!(kind, key, error = %e, "taking a row's lock"),
-                    }
-                    let_go(db, kind, &key, claim).await;
-                }
+    let mut seen = std::collections::HashSet::new();
+    let keys: Vec<String> = listed
+        .iter()
+        .map(&key)
+        .filter(|k| seen.insert(k.clone()))
+        .collect();
+    for wanted in keys {
+        let lock = match Lock::take(db, kind, &wanted).await {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(kind, key = wanted, error = %e, "taking a row's lock");
+                continue;
             }
-            Err(e) => tracing::warn!(kind, error = %e, "listing claimed rows to act on"),
+        };
+        let claim = match take(db, kind, std::slice::from_ref(&wanted), replica).await {
+            Ok(claimed) => claimed.get(&wanted).copied(),
+            Err(e) => {
+                tracing::warn!(kind, key = wanted, error = %e, "claiming a row to act on");
+                None
+            }
+        };
+        if let Some(claim) = claim {
+            match list().await {
+                Ok(rows) => {
+                    if let Some(row) = rows.into_iter().find(|row| key(row) == wanted) {
+                        act(row, claim).await;
+                    }
+                }
+                Err(e) => tracing::warn!(kind, error = %e, "listing a claimed row to act on"),
+            }
+            let_go(db, kind, &wanted, claim).await;
         }
-    }
-    // Claimed, and no longer listed.
-    for (key, claim) in claimed {
-        let_go(db, kind, &key, claim).await;
+        lock.release().await;
     }
 }
 
@@ -230,7 +229,8 @@ pub mod test_util {
     use uuid::Uuid;
 
     /// Runs one pass of a loop on two replicas at once, over what `list` gives under `kind` as the loop does, acting
-    /// slowly enough that the passes overlap; says how many times each row was acted on, by its key.
+    /// slowly enough that the passes overlap; says how many times each row was acted on, by its key. Acting on a row
+    /// finishes it, as the loop's own acting does: it isn't listed again.
     pub async fn two_runners<T, L, LFut, K>(
         db: &PgPool,
         kind: &str,
@@ -245,9 +245,17 @@ pub mod test_util {
         let acted = Mutex::new(HashMap::<String, usize>::new());
         let pass = |replica: Uuid| {
             let (acted, list) = (&acted, &list);
+            let unfinished = move || async move {
+                let rows = list().await?;
+                let acted = acted.lock().unwrap();
+                Ok(rows
+                    .into_iter()
+                    .filter(|row| !acted.contains_key(&key(row)))
+                    .collect())
+            };
             async move {
                 crate::replicas::register(db, replica, None).await.unwrap();
-                super::each_claimed(db, replica, kind, list, key, |row, _| async move {
+                super::each_claimed(db, replica, kind, unfinished, key, |row, _| async move {
                     *acted.lock().unwrap().entry(key(&row)).or_default() += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 })

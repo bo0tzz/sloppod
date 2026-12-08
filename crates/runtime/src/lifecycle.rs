@@ -800,7 +800,13 @@ where
     Fut: Future<Output = anyhow::Result<()>>,
 {
     let id = session.id;
-    if session.workspace_copy_stage.as_deref() != Some(COPY_PLACING) {
+    // Only a session the fallback is under way for: one done with it since it was read isn't removed again.
+    let placing = match session.workspace_copy_stage.as_deref() {
+        Some(COPY_PLACING) => true,
+        Some(COPY_DROPPING) => false,
+        _ => return false,
+    };
+    if !placing {
         match placement.removed(&id.to_string()).await {
             Ok(true) => {
                 if let Err(e) = db::begin_workspace_placing(db, id).await {
@@ -2404,5 +2410,25 @@ mod tests {
             two_runners(&db, kinds::COPIED_WORKSPACE, list, key).await,
             copied.id,
         );
+    }
+
+    /// A session read as waiting for a fresh placement whose fallback another replica finished since isn't removed
+    /// again: with no stage, nothing of it is deleted, and it isn't placed (ADR 38).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_copy_fallback_finished_meanwhile_is_left(db: sqlx::PgPool) {
+        let row = copied_session(&db, uuid::Uuid::now_v7(), uuid::Uuid::new_v4()).await;
+        assert_eq!(row.workspace_copy_stage, None);
+        let fresh = Claims::new(Some(sloppod_contracts::Volume {
+            name: format!("workdir-sloppod-{}", row.id),
+            session_id: Some(row.id.to_string()),
+            capacity: Some(20 << 30),
+            requested: Some(20 << 30),
+            resizing: false,
+        }));
+        assert!(
+            !super::advance_dropped_copy(&fresh, &db, &row, || async { panic!("placed again") })
+                .await
+        );
+        assert!(fresh.deleted.lock().unwrap().is_empty());
     }
 }
