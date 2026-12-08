@@ -27,7 +27,6 @@ pub async fn run(state: AppState) {
                 }
             }
         };
-        // What moved before it listened is made up for by the first pass below, which comes after.
         follow::sessions_moving(db, listener).await;
     });
     let mut every = tokio::time::interval(POLL);

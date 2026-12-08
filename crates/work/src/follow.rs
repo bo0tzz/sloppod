@@ -366,9 +366,12 @@ pub async fn listen(db: &PgPool) -> sqlx::Result<PgListener> {
     Ok(listener)
 }
 
-/// Follows each session's links as the session moves, from when `listener` began listening. Once its connection was
-/// lost, what moved meanwhile went untold, so it follows them all.
+/// Follows each session's links as the session moves, from when `listener` began listening: all of them first, for what
+/// moved before, and again once its connection was lost, as what moved meanwhile went untold.
 pub async fn sessions_moving(db: PgPool, mut listener: PgListener) {
+    if let Err(e) = sessions(&db, None).await {
+        tracing::warn!(error = ?e, "following linked sessions");
+    }
     loop {
         let only = match listener.try_recv().await {
             Ok(Some(notice)) => match notice.payload().parse::<Uuid>() {
@@ -944,12 +947,14 @@ mod tests {
         use sloppod_protocol::api::Phase;
 
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
-        let (settling, parking) = (session(&db).await, session(&db).await);
-        let (fix, other) = (
+        let (settling, parking, early) =
+            (session(&db).await, session(&db).await, session(&db).await);
+        let (fix, other, before) = (
             new_item(&db, graph, "fix").await,
             new_item(&db, graph, "other").await,
+            new_item(&db, graph, "before").await,
         );
-        for (item, session) in [(fix, settling), (other, parking)] {
+        for (item, session) in [(fix, settling), (other, parking), (before, early)] {
             link(
                 &db,
                 item,
@@ -959,6 +964,13 @@ mod tests {
             )
             .await;
         }
+        // Before anything listens: no one hears of it.
+        sqlx::query("update sessions set phase = 'stopped' where id = $1")
+            .bind(early)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(state(&db, before).await, "active");
         let listener = listen(&db).await.unwrap();
         let following = tokio::spawn(sessions_moving(db.clone(), listener));
         let becomes = async |item: Uuid, want: &str| {
@@ -970,6 +982,8 @@ mod tests {
             }
             panic!("{item} isn't {want}: {}", state(&db, item).await);
         };
+        // Followed once it listens.
+        becomes(before, "open").await;
 
         sloppod_db::db::set_settled(&db, settling, true)
             .await
@@ -998,6 +1012,49 @@ mod tests {
             .unwrap();
         becomes(other, "done").await;
         following.abort();
+    }
+
+    /// A link to a session or proposal that has moved on already starts where it stands, with nothing to tell of it.
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_new_link_follows_what_it_points_at(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let settled = session(&db).await;
+        sqlx::query("update sessions set phase = 'parked', settled_at = now() where id = $1")
+            .bind(settled)
+            .execute(&db)
+            .await
+            .unwrap();
+        let proposal = sloppod_db::db::insert_proposal(
+            &db,
+            settled,
+            "github.issue.create",
+            sloppod_protocol::api::ProposalStatus::Rejected,
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let (fix, filed) = (
+            new_item(&db, graph, "fix").await,
+            new_item(&db, graph, "filed").await,
+        );
+        let new = NewLink {
+            kind: LinkKind::Session,
+            target: settled.to_string(),
+            role: Role::Completes,
+        };
+        let made = crate::add_link(&db, DEV, fix, &new).await.unwrap();
+        assert_eq!(made.status, "finished");
+        assert_eq!(state(&db, fix).await, "done");
+        link(
+            &db,
+            filed,
+            LinkKind::Proposal,
+            &proposal.id.to_string(),
+            Role::Completes,
+        )
+        .await;
+        assert_eq!(stored_status(&db, filed).await, "abandoned");
+        assert_eq!(state(&db, filed).await, "open");
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
