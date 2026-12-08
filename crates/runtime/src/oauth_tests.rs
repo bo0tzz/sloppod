@@ -573,9 +573,10 @@ async fn a_token_about_to_expire_is_refreshed_once_across_requests(db: PgPool) {
     let mock = serve(Mock::default()).await;
     let (_, id) = signed_in_to(&db, &credentials, &mock, 30).await;
     let reach = reach();
+    let url = mcp(&mock);
     let (a, b) = tokio::join!(
-        credentials.access(&reach, "dev", id, &mcp(&mock), None),
-        credentials.access(&reach, "dev", id, &mcp(&mock), None)
+        credentials.access(&reach, "dev", id, &url, None),
+        credentials.access(&reach, "dev", id, &url, None)
     );
     assert_eq!(a.unwrap(), Access::Token("access-2".into()));
     assert_eq!(b.unwrap(), Access::Token("access-2".into()));

@@ -97,9 +97,6 @@ pub struct Issued {
     expires_in: Option<i64>,
     #[serde(default)]
     pub refresh_token: Option<String>,
-    /// When the access token expires, from `expires_in` as `token_request` checked it.
-    #[serde(skip)]
-    expires_at: Option<DateTime<Utc>>,
 }
 
 /// When a token issued at `now` with `expires_in` expires: never said for none, at once for `0`, and an error for one
@@ -201,7 +198,7 @@ pub async fn token_request(
             None => TokenError::Transient(format!("the token endpoint answered {status}")),
         });
     }
-    let mut issued: Issued = json
+    let issued: Issued = json
         .and_then(|j| serde_json::from_value(j).ok())
         .ok_or_else(|| {
             TokenError::Transient("the token endpoint's answer has no access_token".into())
@@ -218,7 +215,7 @@ pub async fn token_request(
             "the token endpoint gave a {kind} token, not a bearer one"
         )));
     }
-    issued.expires_at = expiry(issued.expires_in, Utc::now()).map_err(TokenError::Transient)?;
+    expiry(issued.expires_in, Utc::now()).map_err(TokenError::Transient)?;
     Ok(issued)
 }
 
@@ -290,7 +287,7 @@ impl Credentials {
         client_secret: Option<&str>,
     ) -> anyhow::Result<CredentialRow> {
         let tokens = Tokens {
-            expires_at: issued.expires_at,
+            expires_at: expiry(issued.expires_in, Utc::now()).map_err(anyhow::Error::msg)?,
             access_token: issued.access_token,
             refresh_token: issued.refresh_token.filter(|t| !t.is_empty()),
             client_secret: client_secret.map(str::to_owned),
@@ -484,8 +481,12 @@ impl Credentials {
                 )));
             }
         };
+        let expires_at = match expiry(issued.expires_in, Utc::now()) {
+            Ok(at) => at,
+            Err(why) => return Ok(Access::Transient(why)),
+        };
         let refreshed = Tokens {
-            expires_at: issued.expires_at,
+            expires_at,
             access_token: issued.access_token,
             // An authorization server that doesn't rotate it keeps the one it has.
             refresh_token: issued
