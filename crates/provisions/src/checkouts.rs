@@ -9,18 +9,18 @@ use uuid::Uuid;
 use crate::{AppState, db};
 
 /// A turn ended: asks the session's supervisor how its checkouts stand, so the answer can nudge the agent to push.
-pub async fn turn_ended(state: &AppState, id: Uuid) {
+/// Whether the session is a work session, whose sealed files the pod couldn't write before are tried again.
+pub async fn turn_ended(state: &AppState, id: Uuid) -> bool {
     let Ok(Some(session)) = db::get_session(&state.db, id).await else {
-        return;
+        return false;
     };
     if session.kind != SessionKind::Work {
-        return;
+        return false;
     }
     if let Some(agent) = state.hub.agent(id).await {
         agent.report_checkouts();
     }
-    // A sealed file the pod couldn't write before (its checkout wasn't there, say) is tried again.
-    crate::secrets::deliver(state, id).await;
+    true
 }
 
 /// A report of a session's checkouts, as its supervisor sent it.
