@@ -187,19 +187,23 @@ async fn not_acting(
             |_| async move {
                 let session = id.to_string();
                 if runs {
+                    // Fenced first, so a pod that won't suspend is still denied egress, and release takes it from here.
+                    cluster.hub.release_egress(id, cluster.enforcer).await?;
+                    db::set_released(cluster.db, id, false).await?;
                     tracing::info!(%session, "suspending the pod of a session that's parked or stopped");
-                    cluster
+                    return cluster
                         .placement
                         .suspend(&session)
                         .await
-                        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                        .map_err(|e| anyhow::anyhow!(e.to_string()));
                 }
+                // Released, yet its egress is held.
                 let gone = cluster
                     .placement
                     .pod_gone(&session)
                     .await
                     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                if released && gone {
+                if gone {
                     tracing::info!(%session, "removing the egress a session was released of");
                     cluster.hub.remove_egress(id, cluster.enforcer).await
                 } else {
@@ -230,6 +234,8 @@ mod tests {
         running: Mutex<BTreeSet<String>>,
         suspended: Mutex<Vec<String>>,
         terminating: Mutex<BTreeSet<String>>,
+        /// Whether suspending fails, as when the cluster refuses the patch.
+        refuses: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -244,6 +250,9 @@ mod tests {
         }
 
         async fn suspend(&self, session_id: &str) -> Result<()> {
+            if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(sloppod_contracts::Error::new("the cluster refused"));
+            }
             self.running.lock().unwrap().remove(session_id);
             self.suspended.lock().unwrap().push(session_id.to_owned());
             Ok(())
@@ -531,6 +540,24 @@ mod tests {
         world.reconcile().await;
         assert_eq!(*world.placement.suspended.lock().unwrap(), [id.to_string()]);
         // Fenced, and left to release, which removes the fence once the pod is gone.
+        assert_eq!(world.enforcer.of(id), Some(Egress::Fenced));
+        let unreleased = db::unreleased(&world.db).await.unwrap();
+        assert!(unreleased.iter().any(|row| row.id == id));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_pod_that_wont_suspend_is_fenced_all_the_same(db: PgPool) {
+        let world = World::new(db);
+        let id = world.session(Phase::Parked, true).await;
+        db::set_released(&world.db, id, true).await.unwrap();
+        world.enforcer.set(id, Egress::Applied);
+        world
+            .placement
+            .refuses
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        world.reconcile().await;
+        assert!(world.placement.suspended.lock().unwrap().is_empty());
         assert_eq!(world.enforcer.of(id), Some(Egress::Fenced));
         let unreleased = db::unreleased(&world.db).await.unwrap();
         assert!(unreleased.iter().any(|row| row.id == id));
