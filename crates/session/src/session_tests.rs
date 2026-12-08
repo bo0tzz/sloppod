@@ -5049,3 +5049,15 @@ async fn a_new_agent_link_forgets_background_tasks() {
     h.hub.attach_agent(h.id, Arc::new(AgentConn::new(tx))).await;
     assert_eq!(h.hub.background_tasks(h.id).await, 0);
 }
+
+#[tokio::test]
+async fn a_container_end_is_news_once() {
+    let h = Harness::ready().await;
+    let at = START.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    assert!(h.hub.first_told_of_container_end(h.id, at));
+    assert!(!h.hub.first_told_of_container_end(h.id, at));
+    assert!(
+        h.hub
+            .first_told_of_container_end(h.id, at + chrono::TimeDelta::minutes(30))
+    );
+}

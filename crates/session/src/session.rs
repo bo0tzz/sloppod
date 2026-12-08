@@ -402,6 +402,8 @@ pub struct Live {
     queued: StdMutex<usize>,
     /// A push of the session to its owner's UIs is due, gathering the changes to what it's doing until then.
     push_due: std::sync::atomic::AtomicBool,
+    /// When the pod's container last ended, as the agent was last told of it ([`Hub::first_told_of_container_end`]).
+    container_end_told: StdMutex<Option<DateTime<Utc>>>,
 }
 
 /// A session's workspace-volume reports (#479): one at a time, in the order they came in. Two a session's supervisor
@@ -871,6 +873,7 @@ impl Hub {
                     doing: StdMutex::default(),
                     queued: StdMutex::default(),
                     push_due: Default::default(),
+                    container_end_told: StdMutex::default(),
                 })
             })
             .clone()
@@ -1289,6 +1292,18 @@ impl Hub {
 
     pub async fn take_restart_notice(&self, id: Uuid) -> Option<String> {
         self.live(id).state.lock().await.restart_notice.take()
+    }
+
+    /// Notes that the agent is told its pod's container ended `at`, and says whether that's news: a container end is
+    /// told once, however many times the agent starts after it.
+    pub fn first_told_of_container_end(&self, id: Uuid, at: DateTime<Utc>) -> bool {
+        let live = self.live(id);
+        let mut told = live.container_end_told.lock().expect("hub lock");
+        if told.is_some_and(|told| told >= at) {
+            return false;
+        }
+        *told = Some(at);
+        true
     }
 
     /// Carries on with an agent that outlived the last link: its session, the turn it's running and the questions
