@@ -39,46 +39,16 @@ const KEY = process.env.ANTHROPIC_API_KEY ?? 'sloppod-placeholder';
 // serve only requests that do.
 const IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
 const PREFIX = 'mcp__sloppod__';
-// Stand-ins for Claude Code's own tools, which the cases' transcripts use.
-const BUILTIN = [
-  {
-    name: 'Bash',
-    description: 'Executes a bash command and returns its output.',
-    input_schema: {
-      type: 'object',
-      properties: { command: { type: 'string' }, description: { type: 'string' } },
-      required: ['command'],
-    },
-  },
-  {
-    name: 'Read',
-    description: 'Reads a file from the local filesystem.',
-    input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
-  },
-  {
-    name: 'Edit',
-    description: 'Performs exact string replacement in a file.',
-    input_schema: {
-      type: 'object',
-      properties: { file_path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } },
-      required: ['file_path', 'old_string', 'new_string'],
-    },
-  },
-];
-const tools = [
-  ...BUILTIN,
-  ...texts.tools.map((t) => ({ name: PREFIX + t.name, description: t.description, input_schema: t.inputSchema })),
-];
+// Only sloppod's tools: the cases' transcripts stop where the agent has what it needs to decide, and with Claude Code's
+// tools it would look around a stubbed workspace instead (their calls in the transcripts need no definitions).
+const tools = texts.tools.map((t) => ({ name: PREFIX + t.name, description: t.description, input_schema: t.inputSchema }));
 tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
 const system = [
   { type: 'text', text: IDENTITY },
   { type: 'text', text: texts.session, cache_control: { type: 'ephemeral' } },
 ];
-// How many replies of the agent's a case runs to at most: enough to look around before it acts.
-const STEPS = 8;
-// What a stand-in for Claude Code's tools answers when the case gives no result for it: the cases stop where the agent
-// has what it needs to decide.
-const STUB = '(no output)';
+// How many replies of the agent's a case runs to at most.
+const STEPS = 4;
 
 async function call(body) {
   for (let attempt = 0; ; attempt++) {
@@ -98,9 +68,9 @@ async function call(body) {
 }
 
 // One run of an agent case: its transcript, then the agent's replies, each tool call answered with the case's result
-// for that tool (`STUB` for Claude Code's, "Done." for sloppod's), until it ends its turn. It passes if it calls one of
-// `expect.calls`, or none of `expect.not_calls`. A run still looking around after `STEPS` replies, without having
-// called an expected tool, is undecided: it counts neither way.
+// for that tool or "Done.", until it ends its turn. It passes if it calls one of
+// `expect.calls`, or none of `expect.not_calls`. A run still calling other tools after `STEPS` replies, without having
+// called an expected one, is undecided: it counts neither way.
 async function runAgent(c) {
   const messages = structuredClone(c.messages);
   const calls = [];
@@ -118,11 +88,12 @@ async function runAgent(c) {
     messages.push({ role: 'assistant', content: reply.content });
     messages.push({
       role: 'user',
-      content: uses.map((u) => ({
-        type: 'tool_result',
-        tool_use_id: u.id,
-        content: c.results?.[u.name.replace(PREFIX, '')] ?? (u.name.startsWith(PREFIX) ? 'Done.' : STUB),
-      })),
+      content: uses.map((u) =>
+        u.name.startsWith(PREFIX)
+          ? { type: 'tool_result', tool_use_id: u.id, content: c.results?.[u.name.replace(PREFIX, '')] ?? 'Done.' }
+          : // What Claude Code answers a call of a tool it doesn't have.
+            { type: 'tool_result', tool_use_id: u.id, is_error: true, content: `Error: No such tool available: ${u.name}` },
+      ),
     });
   }
   const names = calls.map((c) => c.name);
