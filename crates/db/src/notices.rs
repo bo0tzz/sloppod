@@ -12,6 +12,13 @@ use uuid::Uuid;
 pub enum Producer {
     /// A wait that fired (`session_waits`).
     Wait { id: Uuid, claim: i64 },
+    /// A row claimed in `row_claims` (`claims`), under its claim's number, which no other claim has: `notice` names
+    /// what it tells, the same under every claim, e.g. a watched pull request's change from what was seen before.
+    Claimed {
+        kind: &'static str,
+        claim: i64,
+        notice: u64,
+    },
 }
 
 /// What a notice that must land once carries.
@@ -27,12 +34,37 @@ impl Receipt {
         }
     }
 
+    /// A notice from a row claimed under `kind` with claim `claim`; `notice` names what it tells, stably (e.g. with
+    /// [`fingerprint`]).
+    pub fn claimed(kind: &'static str, claim: i64, notice: u64) -> Self {
+        Self {
+            producer: Producer::Claimed {
+                kind,
+                claim,
+                notice,
+            },
+        }
+    }
+
     /// The notice's stable id: its producer's kind and row, the same under every claim.
     pub fn notice_id(&self) -> String {
         match self.producer {
             Producer::Wait { id, .. } => wait_notice(id),
+            Producer::Claimed { kind, notice, .. } => format!("{kind}:{notice:016x}"),
         }
     }
+}
+
+/// A stable fingerprint of `parts`, the same on every replica and build (FNV-1a), for a notice's id.
+pub fn fingerprint(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// The notice id of wait `id`'s notice.
@@ -68,6 +100,14 @@ pub async fn save_queue_once(
         )
         .bind(id)
         .bind(session)
+        .bind(claim)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some(),
+        Producer::Claimed { kind, claim, .. } => sqlx::query_scalar::<_, i32>(
+            "select 1 from row_claims where kind = $1 and claim = $2 for update",
+        )
+        .bind(kind)
         .bind(claim)
         .fetch_optional(&mut *tx)
         .await?

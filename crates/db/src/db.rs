@@ -650,7 +650,7 @@ pub async fn finish_purge(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 }
 
 /// A pull request the runtime opened for a session, and what it last saw of it (`pulls`).
-#[derive(Debug, FromRow)]
+#[derive(Debug, Clone, FromRow)]
 pub struct WatchedPull {
     pub session_id: Uuid,
     pub owner: String,
@@ -674,21 +674,15 @@ const OPENED_PULLS: &str = "\
 
 /// The open pull requests the runtime opened, from executed pull request and stack proposals, of sessions that
 /// aren't stopped or deleted. One last seen merged or closed isn't watched any more.
-pub async fn watched_pulls(
-    db: &PgPool,
-    only: Option<(&str, i64)>,
-) -> sqlx::Result<Vec<WatchedPull>> {
+pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with opened as ({OPENED_PULLS}) \
          select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed from opened o \
          join sessions s on s.id = o.session_id \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
          where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
-         and ($1::text is null or (o.repo = $1 and o.number = $2)) \
          order by o.repo, o.number, o.proposed_at desc"
     )))
-    .bind(only.map(|(repo, _)| repo))
-    .bind(only.map(|(_, number)| number))
     .fetch_all(db)
     .await
 }
@@ -748,6 +742,19 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
 }
 
 /// Keeps what was last seen of a pull request.
+/// What was last seen of pull request `number` of `repo`, if anything was.
+pub async fn pull_watch_observed(
+    db: &PgPool,
+    repo: &str,
+    number: i64,
+) -> sqlx::Result<Option<Value>> {
+    sqlx::query_scalar("select observed from pull_watches where repo = $1 and number = $2")
+        .bind(repo)
+        .bind(number)
+        .fetch_optional(db)
+        .await
+}
+
 pub async fn save_pull_watch(
     db: impl sqlx::PgExecutor<'_>,
     repo: &str,

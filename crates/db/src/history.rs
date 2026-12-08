@@ -2538,14 +2538,6 @@ mod db_tests {
             "and the postgres table for the sign in credentials",
         )
         .await;
-<<<<<<< HEAD
-        assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 0);
-        // Nor is one that has settled but is within the worker's normal lag.
-        let lag = (Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
-        date(&db, recent, &lag).await;
-        let own = search_as(&writer, "authentication").await;
-        assert!(!own.contains("aren't embedded yet"), "{own}");
-=======
         assert_eq!(
             semantic
                 .embed_pending(&db, Uuid::now_v7(), &mut backoff)
@@ -2553,7 +2545,11 @@ mod db_tests {
                 .unwrap(),
             0
         );
->>>>>>> 31918dd (Watched pull requests and semantic embedding claim their rows (ADR 38, 2c))
+        // Nor is one that has settled but is within the worker's normal lag.
+        let lag = (Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+        date(&db, recent, &lag).await;
+        let own = search_as(&writer, "authentication").await;
+        assert!(!own.contains("aren't embedded yet"), "{own}");
 
         let found = search("authentication").await;
         let [Some(near), far] = places(&found, &[login, helm])[..] else {
@@ -2626,7 +2622,10 @@ mod db_tests {
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
         );
-        semantic.embed_pending(&db, &mut backoff).await.unwrap();
+        semantic
+            .embed_pending(&db, Uuid::now_v7(), &mut backoff)
+            .await
+            .unwrap();
         let fresh = db::get_session(&db, me.id).await.unwrap().unwrap();
         let search = async |query: &str| {
             call(
