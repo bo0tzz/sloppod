@@ -357,7 +357,10 @@ impl LiveState {
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
     /// as after a restart. (A steer's sender puts it back itself when its answer is dropped.)
     fn link_lost(&mut self) {
-        self.silent_before_link_lost = self.prompt_request.zip(self.silent_since);
+        // A silent prompt's silence goes on under the next link (#633), unless background tasks of the agent's own
+        // run: the next link can't tell when they end, as their tracking starts afresh with it.
+        let quiet = self.background.in_process(Instant::now()) == 0;
+        self.silent_before_link_lost = self.prompt_request.zip(self.silent_since).filter(|_| quiet);
         for held in self
             .in_flight
             .iter_mut()
@@ -1488,34 +1491,40 @@ impl Hub {
                     state.loading = false;
                     state.turn_running = true;
                     state.prompt_request = Some(request);
-                    // The prompt's silence (#633) goes on from where the last link left it. One the runtime didn't see
-                    // begin (it restarted since) waits for the agent's next model cycle to end.
+                    // The hub's cancel of this prompt (#633), sent on the link that went, stays the hub's on this
+                    // one, whose answer may be to it, whatever the agent said since; and since it may never have
+                    // reached the agent, it goes again here.
+                    let cancelled = state
+                        .force_settled
+                        .as_ref()
+                        .filter(|s| s.request == request)
+                        .map(|s| s.since);
+                    if let Some(since) = cancelled {
+                        agent.notify(
+                            "session/cancel",
+                            json!({"sessionId": state.agent_session_id}),
+                        );
+                        state.force_settled = Some(Settling {
+                            agent: agent.clone(),
+                            request,
+                            since,
+                        });
+                        let hub = self.clone();
+                        let agent = agent.clone();
+                        tokio::spawn(async move {
+                            hub.report_if_unanswered(id, agent, request, since).await
+                        });
+                    }
+                    // Its silence goes on from where the last link left it. One the runtime didn't see begin (it
+                    // restarted since), or that its work in flight can't be told across the link, waits for the
+                    // agent's next model cycle to end.
                     if let Some((silent, since)) = state.silent_before_link_lost.take()
                         && silent == request
                     {
                         state.silent_since = Some(since);
-                        let cancelled = state
-                            .force_settled
-                            .as_ref()
-                            .is_some_and(|s| s.request == request);
-                        if cancelled {
-                            // The hub's cancel stays the hub's on this link, whose answer may be to it; and since it
-                            // may never have reached the agent, it goes again here.
-                            agent.notify(
-                                "session/cancel",
-                                json!({"sessionId": state.agent_session_id}),
-                            );
-                            state.force_settled = Some(Settling {
-                                agent: agent.clone(),
-                                request,
-                                since,
-                            });
-                            let hub = self.clone();
-                            let agent = agent.clone();
-                            tokio::spawn(async move {
-                                hub.report_if_unanswered(id, agent, request, since).await
-                            });
-                        } else if let Some(after) = *self.settle_silent_after.lock().unwrap() {
+                        if cancelled.is_none()
+                            && let Some(after) = *self.settle_silent_after.lock().unwrap()
+                        {
                             tokio::spawn(self.clone().settle_if_silent(id, since, after));
                         }
                     }
@@ -3361,14 +3370,15 @@ impl Hub {
             tokio::time::sleep_until(next).await;
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            // A reconnect leaves this silence's watcher from before it and the one adopting the prompt started; a
-            // stopped prompt is the user's to end.
+            // The hub cancels a prompt once: a reconnect leaves this silence's watcher from before it and the one
+            // adopting the prompt started, and the agent may say more after the cancel. A stopped prompt is the
+            // user's to end.
             if state.silent_since != Some(since)
                 || !state.turn_running
                 || state
                     .force_settled
                     .as_ref()
-                    .is_some_and(|s| s.since == since)
+                    .is_some_and(|s| Some(s.request) == state.prompt_request)
                 || state
                     .stopped_prompt
                     .as_ref()

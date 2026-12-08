@@ -5559,3 +5559,59 @@ async fn an_answer_to_the_hubs_cancel_on_the_next_link_is_still_the_hubs() {
     assert_eq!(reported, ["answered"]);
     drop(turn);
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_hubs_cancel_stays_the_hubs_across_output_and_a_reconnect() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(cancels(&mut h.to_agent), 1);
+
+    // The agent says something more, and a fresh model cycle ends; the hub doesn't cancel the prompt again.
+    let say = agent_update(
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Stopping."}}),
+    );
+    from_agent(&h.hub, h.id, &h.agent, say).await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+    assert_eq!(cancels(&mut h.to_agent), 0, "cancelled once");
+
+    // Then the link drops; the answer that comes on the next one is still to the hub's cancel.
+    let (new, _to_new) = reconnect(&h, &request).await;
+    let answer =
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "cancelled"}});
+    from_agent(&h.hub, h.id, &new, answer).await;
+    until_ended(&h).await;
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    let reported: Vec<_> = settled.lock().unwrap().iter().map(|s| s.2).collect();
+    assert_eq!(reported, ["unanswered", "answered"]);
+    drop(turn);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_during_a_workflow_starts_no_silence() {
+    let mut h = Harness::ready().await;
+    let _settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let _turn = h.prompt("Run the reviews");
+    let request = h.next().await;
+    for status in ["pending", "completed"] {
+        let call = agent_update(json!({
+            "sessionUpdate": if status == "pending" { "tool_call" } else { "tool_call_update" },
+            "toolCallId": "w1", "title": "Workflow", "status": status, "rawInput": {"script": "..."},
+            "_meta": {"claudeCode": {"toolName": "Workflow"}},
+        }));
+        from_agent(&h.hub, h.id, &h.agent, call).await;
+    }
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    // The new link can't see the workflow, and its supervisor reports no commands.
+    let (_new, mut to_new) = reconnect(&h, &request).await;
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    assert_eq!(cancels(&mut to_new), 0);
+}
