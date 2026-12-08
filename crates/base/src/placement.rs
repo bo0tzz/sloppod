@@ -213,6 +213,12 @@ fn sandbox(spec: &PlacementSpec, service_account: &str, pull_policy: &str) -> se
     })
 }
 
+/// Whether a Sandbox is set to run its pod: not suspended (`Running` is the default), and not being deleted.
+fn runs(sandbox: &DynamicObject) -> bool {
+    sandbox.metadata.deletion_timestamp.is_none()
+        && sandbox.data["spec"]["operatingMode"].as_str() != Some("Suspended")
+}
+
 #[async_trait]
 impl PlacementBackend for AgentSandbox {
     fn manifest(&self) -> Manifest {
@@ -347,6 +353,26 @@ impl PlacementBackend for AgentSandbox {
         Ok(sessions)
     }
 
+    async fn running(&self) -> Result<Option<Vec<String>>> {
+        let selector = kube::api::ListParams::default().labels(crate::pods::SESSION_LABEL);
+        let sandboxes = self.api.list(&selector).await.map_err(err)?;
+        Ok(Some(
+            sandboxes
+                .items
+                .iter()
+                .filter(|sandbox| runs(sandbox))
+                .filter_map(|sandbox| {
+                    sandbox
+                        .metadata
+                        .labels
+                        .as_ref()?
+                        .get(crate::pods::SESSION_LABEL)
+                        .cloned()
+                })
+                .collect(),
+        ))
+    }
+
     async fn volumes(&self) -> Result<Vec<Volume>> {
         let claims = self
             .claims
@@ -410,6 +436,31 @@ impl PlacementBackend for AgentSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_runs_unless_suspended_or_being_deleted() {
+        let sandbox = |mode: Option<&str>, deleting: bool| {
+            let mut spec = json!({"podTemplate": {}});
+            if let Some(mode) = mode {
+                spec["operatingMode"] = json!(mode);
+            }
+            let mut metadata = json!({"name": "sloppod-s"});
+            if deleting {
+                metadata["deletionTimestamp"] = json!("2026-12-08T16:00:00Z");
+            }
+            serde_json::from_value::<DynamicObject>(json!({
+                "apiVersion": "agents.x-k8s.io/v1beta1",
+                "kind": "Sandbox",
+                "metadata": metadata,
+                "spec": spec,
+            }))
+            .unwrap()
+        };
+        assert!(runs(&sandbox(Some("Running"), false)));
+        assert!(runs(&sandbox(None, false)));
+        assert!(!runs(&sandbox(Some("Suspended"), false)));
+        assert!(!runs(&sandbox(Some("Running"), true)));
+    }
 
     #[test]
     fn reads_what_a_claim_is_and_what_it_asks_for() {

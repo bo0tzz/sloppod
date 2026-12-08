@@ -1433,6 +1433,18 @@ pub async fn unreleased(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     .await
 }
 
+/// Of `ids`, the parked and stopped sessions whose volumes are still there, each with whether its egress was released
+/// (`released_at`): what reconciling checks the cluster's objects of against (#71).
+pub async fn not_acting(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<(Uuid, bool)>> {
+    sqlx::query_as(
+        "select id, released_at is not null from sessions where id = any($1) and phase in ('parked', 'stopped') \
+         and purged_at is null and volume_removed_at is null",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+}
+
 /// Claims stopped sessions, stopped longer than `age` ago, whose volumes the user doesn't keep, for their volumes'
 /// removal, and any claimed before whose removal hasn't finished. Their transcripts and proposals stay in the
 /// database; the claim is kept apart from a deleted session's purge, so such a session can still be deleted and
