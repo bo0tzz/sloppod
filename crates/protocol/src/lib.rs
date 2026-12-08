@@ -803,6 +803,16 @@ pub mod link {
                 .all(|c| c == '-' || (c.is_alphanumeric() && !c.is_uppercase()))
     }
 
+    /// Whether `path` can be where a file goes in a repository's checkout (ADR 36): relative and staying inside it,
+    /// as [`is_skill_file_path`] has it, and nowhere in git's own directory. Checked when the agent names the path
+    /// and again when a supervisor writes there.
+    pub fn is_repo_file_path(path: &str) -> bool {
+        is_skill_file_path(path)
+            && !path
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+    }
+
     /// Whether `path` can be a file of a skill: relative, `/`-separated, with no part empty, `.` or `..`, so it
     /// stays in the skill's directory.
     pub fn is_skill_file_path(path: &str) -> bool {
@@ -1023,6 +1033,14 @@ pub mod link {
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.
         GitIdentities(GitIdentities),
+        /// Write a sealed file (ADR 36) at `path` in the checkout at `dir`, replacing what's there, but never through a
+        /// symlink; for a supervisor that said `write_files`. Answered with `FileWritten`.
+        WriteFile {
+            id: Uuid,
+            dir: String,
+            path: String,
+            content: String,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1048,6 +1066,9 @@ pub mod link {
             /// `GitIdentities` as they change); older ones take one identity for everything from the environment.
             #[serde(default)]
             git_identities: bool,
+            /// The supervisor writes sealed files into checkouts (`WriteFile`); older ones don't.
+            #[serde(default)]
+            write_files: bool,
         },
         Status {
             message: String,
@@ -1129,6 +1150,14 @@ pub mod link {
         /// The endpoints the agent was started without, since they didn't answer (`Launch::wait_for`), answer now.
         /// Sent on each link until the agent is restarted.
         EndpointsUp,
+        /// What came of a `WriteFile`: whether a file was there that it replaced, or why it couldn't write.
+        FileWritten {
+            id: Uuid,
+            #[serde(default)]
+            replaced: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        },
     }
 
     /// A repository checked out in the session's workspace, or a worktree of one, and what of its work is only there.

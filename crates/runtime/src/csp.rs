@@ -5,6 +5,10 @@
 //! Scripts are allowed by hash rather than `'unsafe-inline'`. The built `index.html` has inline scripts (the theme
 //! class and SvelteKit's bootstrap) whose content changes with each build, so the hashes are read from the file being
 //! served. Styles need `'unsafe-inline'`: the component library and Svelte write `style` attributes.
+//!
+//! WebAssembly compiles under `'wasm-unsafe-eval'`, which allows that and no `eval` of scripts: the sealers' browser
+//! modules are WebAssembly (ADR 36). A file built with a gzipped copy beside it (`sops.wasm.gz`) is served that way
+//! to a browser that takes it.
 
 use std::path::Path;
 
@@ -23,7 +27,9 @@ pub fn ui(dir: &Path) -> Router {
         &std::fs::read_to_string(dir.join("index.html")).unwrap_or_default(),
     ))
     .expect("the policy is ASCII");
-    let files = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
+    let files = ServeDir::new(dir)
+        .precompressed_gzip()
+        .fallback(ServeFile::new(dir.join("index.html")));
     Router::new()
         .fallback_service(files)
         .layer(map_response(move |mut response: Response| {
@@ -42,7 +48,7 @@ fn policy(index_html: &str) -> String {
         .map(|script| format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(script))))
         .collect();
     format!(
-        "default-src 'self'; script-src 'self'{hashes}; style-src 'self' 'unsafe-inline'; \
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{hashes}; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; \
          base-uri 'self'; object-src 'none'"
     )

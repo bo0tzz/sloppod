@@ -905,6 +905,32 @@ impl GitHubApp {
             .context("repository without default branch")
     }
 
+    /// A file as it is at the head of the repository's default branch, which changes only through reviewed pull
+    /// requests (ADR 36): the branch, the commit it was read at, and the file's content, none if it isn't there.
+    pub async fn default_branch_file(
+        &self,
+        repo: &str,
+        path: &str,
+    ) -> anyhow::Result<(String, String, Option<Vec<u8>>)> {
+        let branch = self.default_branch(repo).await?;
+        let commit = self
+            .commit_of(repo, &branch)
+            .await?
+            .context("the default branch has no commit")?;
+        let response = self
+            .repo_get(
+                repo,
+                &format!("/contents/{}?ref={commit}", branch_in_path(path)),
+                "application/vnd.github.raw+json",
+            )
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok((branch, commit, None));
+        }
+        let content = response.error_for_status()?.bytes().await?.to_vec();
+        Ok((branch, commit, Some(content)))
+    }
+
     pub async fn compare(&self, repo: &str, base: &str, head: &str) -> anyhow::Result<Comparison> {
         self.compare_if_found(repo, base, head)
             .await?
@@ -2923,6 +2949,55 @@ pub mod tests {
                 &json!({"title": "T", "body": "B\nCo-authored-by: Claude <noreply@anthropic.com>"})
             ),
             json!({"title": "T", "body": "B"})
+        );
+    }
+
+    /// A sealer's keys come from the default branch's head, never the session's branch (ADR 36).
+    #[tokio::test]
+    async fn reads_a_file_at_the_default_branchs_head() {
+        use axum::extract::{Path, Query};
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+        use std::collections::HashMap;
+
+        const MAIN: &str = "0123456789abcdef0123456789abcdef01234567";
+        async fn repository() -> Json<Value> {
+            Json(json!({"default_branch": "main"}))
+        }
+        async fn commit(Path((_, _, reference)): Path<(String, String, String)>) -> String {
+            assert_eq!(reference, "main");
+            MAIN.to_owned()
+        }
+        async fn contents(
+            Path((_, name, path)): Path<(String, String, String)>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> Response {
+            match (name.as_str(), path.as_str(), query["ref"].as_str()) {
+                ("r", ".sops.yaml", MAIN) => "on main".into_response(),
+                ("r", ".sops.yaml", _) => "on another branch".into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        let router = Router::new()
+            .route("/repos/{owner}/{name}", get(repository))
+            .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
+            .route("/repos/{owner}/{name}/contents/{*path}", get(contents));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
+        assert_eq!(
+            app.default_branch_file("o/r", ".sops.yaml").await.unwrap(),
+            (
+                "main".to_owned(),
+                MAIN.to_owned(),
+                Some(b"on main".to_vec())
+            )
+        );
+        assert_eq!(
+            app.default_branch_file("o/s", ".sops.yaml").await.unwrap(),
+            ("main".to_owned(), MAIN.to_owned(), None)
         );
     }
 

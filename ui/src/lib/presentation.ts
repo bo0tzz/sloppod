@@ -46,6 +46,7 @@ export function waitingParts(waiting?: Waiting): string[] {
     waiting?.questions ? plural(waiting.questions, 'question', 'questions') : '',
     waiting?.permissions ? plural(waiting.permissions, 'permission request', 'permission requests') : '',
     waiting?.highlights ? plural(waiting.highlights, 'highlight', 'highlights') : '',
+    waiting?.secrets ? plural(waiting.secrets, 'secret request', 'secret requests') : '',
   ].filter(Boolean);
 }
 

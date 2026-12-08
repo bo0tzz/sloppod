@@ -163,6 +163,8 @@ export type Waiting = {
   permissions: number;
   /** What the agent highlighted for the user and they haven't marked seen (#439). */
   highlights?: number;
+  /** Secrets the agent asked for that the user hasn't sealed or declined (ADR 36). */
+  secrets?: number;
 };
 
 /** An issue or pull request the session has acted on, from its carried-out proposals (#205). */
@@ -197,6 +199,49 @@ export type Highlight = {
   /** When the agent took it back (it was wrong, or no longer applies): no longer open, and kept in the chat with why. */
   retracted_at?: string;
   retraction_reason?: string;
+};
+
+/** One value the secret form asks for, for the placeholder `{{secret:NAME}}` of the same name. */
+export type SecretField = {
+  name: string;
+  label: string;
+  description?: string;
+  /** It takes several lines: a certificate, a key, a kubeconfig. */
+  multiline?: boolean;
+  /** `base64` where the file holds the value base64-encoded; the user types it plain. */
+  encoding: 'plain' | 'base64';
+};
+
+/**
+ * A secret the agent asked for with `request_secret` (ADR 36). It holds no secret: the template and fields are the
+ * agent's own text, the keys are public. The values the user types are sealed in the browser by the module registered
+ * under `sealer`, and only the sealed file is sent back.
+ */
+export type SecretRequest = {
+  id: string;
+  session_id: string;
+  sealer: string;
+  repo: string;
+  /** Where the sealed file goes, relative to the repository's root. */
+  path: string;
+  format: string;
+  template: string;
+  fields: SecretField[];
+  keys: {
+    /** What it seals to, e.g. age recipients. */
+    keys: string[];
+    /** Where they came from: never anything the session can write. */
+    source: { description: string; url?: string; commit?: string };
+    /** The sealer's settings, for its module (for sops, the matched creation rule). */
+    settings: unknown;
+  };
+  state: 'open' | 'sealed' | 'declined' | 'withdrawn';
+  reason?: string;
+  created_at: string;
+  closed_at?: string;
+  /** When the session's pod wrote the sealed file into its checkout, or why it couldn't. */
+  delivered_at?: string;
+  delivery_error?: string;
 };
 
 export type NewSession = {
@@ -1065,6 +1110,13 @@ export const api = {
   setRead: (session: string, seq: number) =>
     call<{ seq: number }>('PUT', `/sessions/${encodeURIComponent(session)}/read`, { seq }),
   listWorkDone: (session: string) => call<WorkDone[]>('GET', `/sessions/${encodeURIComponent(session)}/work-done`),
+  listSecretRequests: (session: string) =>
+    call<SecretRequest[]>('GET', `/sessions/${encodeURIComponent(session)}/secret-requests`),
+  /** Sends the sealed file, and only that: never the values it was sealed from. */
+  sealSecretRequest: (session: string, request: string, sealed: string) =>
+    call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/seal`, { sealed }),
+  declineSecretRequest: (session: string, request: string, reason: string) =>
+    call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/decline`, { reason }),
   listHighlights: (session: string) => call<Highlight[]>('GET', `/sessions/${encodeURIComponent(session)}/highlights`),
   markHighlightSeen: (session: string, highlight: string) =>
     call<Highlight>('POST', `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/seen`, {}),

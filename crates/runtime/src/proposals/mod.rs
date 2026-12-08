@@ -464,7 +464,10 @@ fn next_step(session: &SessionContext) -> String {
     session.role.repo_next_step()
 }
 
-fn target_repo<'a>(session: &'a SessionContext, named: Option<&str>) -> Result<RepoGrant<'a>> {
+pub(crate) fn target_repo<'a>(
+    session: &'a SessionContext,
+    named: Option<&str>,
+) -> Result<RepoGrant<'a>> {
     if let Some(repo) = named {
         return session.writable_repo_for(repo).ok_or_else(|| {
             Error::new(format!(

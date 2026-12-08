@@ -69,7 +69,7 @@ pub struct SealRequest {
 /// Where a sealer's keys came from, for the form to show and link: never anything the session can write.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeySource {
-    /// What it is, e.g. "`.sops.yaml` on main, creation rule 2 (`path_regex: ^secrets/`)".
+    /// What it is, e.g. ".sops.yaml on main, creation rule 2 (path_regex ^secrets/)".
     pub description: String,
     /// Where to see it, at the commit it was read at.
     #[serde(default, skip_serializing_if = "Option::is_none")]

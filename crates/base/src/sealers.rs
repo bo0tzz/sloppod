@@ -562,13 +562,13 @@ impl Sealer for Sops {
             .map_err(|_| Error::new(format!("{SOPS_CONFIG} isn't text")))?;
         let (n, path_regex, rule) = creation_rule(&config, &request.path)?;
         let matched = match &path_regex {
-            Some(r) => format!("creation rule {n} (`path_regex: {r}`)"),
+            Some(r) => format!("creation rule {n} (path_regex {r})"),
             None => format!("creation rule {n} (every path)"),
         };
         Ok(SealingKeys {
             keys: rule.recipients.clone(),
             source: KeySource {
-                description: format!("`{SOPS_CONFIG}` on {}, {matched}", file.branch),
+                description: format!("{SOPS_CONFIG} on {}, {matched}", file.branch),
                 url: Some(format!(
                     "https://github.com/{}/blob/{}/{SOPS_CONFIG}",
                     request.repo, file.commit

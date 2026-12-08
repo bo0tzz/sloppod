@@ -20,3 +20,5 @@ rm "$sops/publish/gcs.go" "$sops/publish/s3.go" "$sops/publish/vault.go"
 cp "$here/linked/publish/destinations.go" "$sops/publish/"
 GOOS=js GOARCH=wasm go build -mod=vendor -trimpath -ldflags="-s -w" -o "$out/sops.wasm" .
 cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" "$out/wasm_exec.js"
+# The runtime serves it gzipped to a browser that takes it: about a quarter of the size.
+gzip -9 -k -f "$out/sops.wasm"
