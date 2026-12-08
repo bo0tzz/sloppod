@@ -193,9 +193,7 @@ pub async fn park_idle(state: &AppState) {
 /// agent's commands are running, and not for the turn that answers an earlier notice. The supervisor reports its
 /// commands every [`COMMANDS_EVERY`], so the check waits for one report after the turn ends: a command started in
 /// the turn's last seconds is running though the last report didn't have it yet (#429). It's skipped while work goes
-/// on elsewhere for the session (`InFlight::busy`), and otherwise the judgement is given what's in flight. A session
-/// that declared itself done (`finish_session`) has said it's stopping, so it isn't judged: a notice would take that
-/// back.
+/// on elsewhere for the session (`InFlight::busy`), and otherwise the judgement is given what's in flight.
 pub async fn check_turn_end(state: &AppState, id: Uuid) {
     let Ok(Some(session)) = db::get_session(&state.db, id).await else {
         return;
@@ -214,7 +212,7 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         }
         return;
     }
-    if session.finished_at.is_some() || state.hub.commands(id).await != Some(0) {
+    if state.hub.commands(id).await != Some(0) {
         return;
     }
     // The turn being checked; a judgement that comes back after the session moved on is about the past.
@@ -436,8 +434,9 @@ fn turn_end_prompt(message: &str, in_flight: &InFlight) -> String {
          the message says the agent itself is doing something now or is about to (\"I'm starting on X\", \"next I'll \
          do X\", \"now running X\") and nothing above is doing it. Answer {{\"ok\": true}} in every other case, \
          including when it reports finished work or results, waits on something outside the agent (a sub-session, \
-         a review, a proposal decision, CI, the user's answer), asks the user something, or says it will continue \
-         once something specific happens.\n\n\
+         a review, a proposal decision, CI, the user's answer), says what's blocked and what someone else (another \
+         session, the user) would have to do about it, asks the user something, or says it will continue once \
+         something specific happens.\n\n\
          The reason is one sentence to the agent: name what it said it would do, and tell it to start that now, \
          or to say plainly that it's stopping and why. Reply with the JSON only.",
         in_flight.describe()
