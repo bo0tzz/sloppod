@@ -1226,21 +1226,31 @@ pub async fn park_settled(state: &AppState) {
 
 /// Parks the work sessions idle for longer than the cluster's `session.parkAfter` (ADR 25): no turn, nothing queued,
 /// no open question or permission request, and none of the agent's commands running. Pinned ones too: parking keeps
-/// everything, and a message wakes them. No turn is taken for it.
+/// everything, and a message wakes them. No turn is taken for it. Those with nothing at stake park sooner, after
+/// `session.parkClearAfter` ([`db::idle_and_clear_since`]): a backstop for an agent that didn't declare its session
+/// done.
 pub async fn park_idle(state: &AppState) {
-    let Some(after) = state.config.session_park_after.get() else {
-        return;
-    };
-    let sessions = match db::idle_since(&state.db, chrono::Utc::now() - after).await {
-        Ok(sessions) => sessions,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing idle sessions to park");
-            return;
+    let now = chrono::Utc::now();
+    if let Some(after) = state.config.session_park_clear_after.get() {
+        match db::idle_and_clear_since(&state.db, now - after).await {
+            Ok(sessions) => park_all_idle(state, sessions, "idle_clear").await,
+            Err(e) => {
+                tracing::warn!(error = %e, "listing idle sessions with nothing at stake to park")
+            }
         }
-    };
+    }
+    if let Some(after) = state.config.session_park_after.get() {
+        match db::idle_since(&state.db, now - after).await {
+            Ok(sessions) => park_all_idle(state, sessions, "idle").await,
+            Err(e) => tracing::warn!(error = %e, "listing idle sessions to park"),
+        }
+    }
+}
+
+async fn park_all_idle(state: &AppState, sessions: Vec<db::SessionRow>, why: &'static str) {
     for session in sessions {
-        match park_quiet(state, &session, "idle").await {
-            Ok(true) => tracing::info!(session = %session.id, "parked an idle session"),
+        match park_quiet(state, &session, why).await {
+            Ok(true) => tracing::info!(session = %session.id, why, "parked an idle session"),
             Ok(false) => {}
             Err(e) => {
                 tracing::info!(session = %session.id, error = %e, "not parking an idle session now")
