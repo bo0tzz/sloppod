@@ -3556,6 +3556,7 @@ dependencies = [
  "flate2",
  "futures",
  "graphql-parser",
+ "hmac 0.13.0",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",

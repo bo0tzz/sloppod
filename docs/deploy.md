@@ -36,6 +36,7 @@ Everything else is added in the UI, under Settings, after the first login:
 
 - **A Claude account:** a long-lived token from `claude setup-token`. It stays in the runtime; session pods only see a placeholder.
 - **A GitHub App:** its app ID and private key (PEM). Sessions act through it, commit as its bot user (`<slug>[bot]`), and it opens approved pull requests and files approved issues, so it needs **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** and **Metadata: read**, installed on every repository sessions may work on. With **Workflows: read & write** as well, sessions can also push changes to `.github/workflows`; without it, GitHub refuses those pushes. The repositories a first message can pick from are its installations. (`sl0pz`, the app sloppod itself is developed with, has these on `bo0tzz/sloppod`.)
+- **The GitHub App's webhook, optionally** ([#204](https://github.com/bo0tzz/sloppod/issues/204)): without it, the runtime polls GitHub for what changes on the pull requests it opened, every minute (every 30 seconds for those waiting to merge). With it, it looks as GitHub tells it, and polls every five minutes as a backstop. In the App's settings, turn the webhook on, set its URL to `https://<sloppod's host>/webhooks/github` and a secret (`openssl rand -hex 32`), and subscribe to **Pull request**, **Pull request review**, **Pull request review comment**, **Pull request review thread**, **Issue comment**, **Check suite**, **Status** and **Push**; Check suite and Status need the **Checks: read** and **Commit statuses: read** permissions, and without them checks finishing are only seen by the backstop. Then set the same secret on the App under Settings (**Set webhook secret**). The path has to reach the runtime without signing in (see [Exposing the UI](#exposing-the-ui)).
 - **A ChatGPT login, optionally:** for Codex reviews of proposals ([ADR 24](adr/0024-automated-review-before-human-review.md)). Log in with a fresh Codex home (`CODEX_HOME=$(mktemp -d) codex login`) and paste that directory's `auth.json`. The runtime keeps the tokens and refreshes them; refresh tokens are single-use, so don't use that login anywhere else. Sessions get a `codex` grant, and the authorizer attaches the token to Codex's API on `chatgpt.com`; session pods only see a placeholder.
 - **memini, optionally:** its URL, an admin key, and your personal namespace (e.g. `personal/bo0tzz`; sessions read it, and those without a repository write under it). Only the runtime talks to memini, sessions go through it, so prefer the in-cluster address (e.g. `http://memini.slop.svc.cluster.local:8080`). The runtime uses the admin key only to mint one key per session ([ADR 22](adr/0022-memini-keys-per-session.md)).
 
@@ -435,6 +436,28 @@ To get back in when the gateway is broken: first remove every other route to por
 The UI needs WebSockets (`/acp`), whose upgrade is checked like any other request. From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
 
 The runtime serves the UI with a `Content-Security-Policy`: `default-src 'self'`, scripts only from itself and by hash (the page's inline scripts are hashed from the built `index.html` at startup, so there is no `'unsafe-inline'` for scripts), images only from itself and `data:`/`blob:`, `connect-src 'self'` (the `/acp` WebSocket), `form-action 'self'`, `frame-ancestors 'none'`, `base-uri 'self'` and `object-src 'none'`; styles allow `'unsafe-inline'`, which the component library needs. Markdown from agents and users is rendered as Markdown only: raw HTML shows as text, and an image that isn't inline (`data:`, `blob:`) is a link, not an image (even in the user's own message, and even on the runtime's origin; the policy would block another origin anyway, [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)). On top of Markdown, fenced code with a language hint is highlighted (highlight.js), `$…$`, `$$…$$`, `\(…\)` and `\[…\]` are maths (KaTeX, with `trust` off) and `mermaid` fences are diagrams (Mermaid, `securityLevel: 'strict'`), each loaded from its own chunk on first use. Mermaid draws into a document while it renders, before anything is sanitized, so it runs in a hidden frame whose own policy (`default-src 'none'`, its script from `'self'`, `img-src data:`) lets nothing a diagram contains, such as an image node or a style's `url()`, make a request, even to this site. The diagram then shows as a `data:` image of its SVG, sanitized again, so it fits `img-src` and nothing in it can run, load or style the page; the sanitizer keeps only the highlighter's classes, and other classes and inline styles only on KaTeX's own spans. A proxy in front must not replace or drop the header.
+
+**GitHub's webhook** (`POST /webhooks/github`) is the one path that has to reach the runtime without a user: GitHub can't sign in. The runtime authenticates it itself, taking only deliveries signed with a GitHub App's webhook secret (`X-Hub-Signature-256`) and each only once (`X-GitHub-Delivery`; one sent again gets `409`), and a delivery only makes it look at GitHub sooner: what it says isn't acted on. With Envoy Gateway, give the path its own HTTPRoute that no `SecurityPolicy` targets, and have the OIDC one target sloppod's main HTTPRoute rather than the Gateway (a Gateway-wide policy covers every route on it):
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sloppod-webhooks
+  namespace: slop
+spec:
+  parentRefs:
+    - name: gateway          # your Gateway
+      namespace: gateway
+  hostnames: [sloppod.example.com]
+  rules:
+    - matches:
+        - path: {type: Exact, value: /webhooks/github}
+          method: POST
+      backendRefs:
+        - name: sloppod
+          port: 8080
+```
 
 Route only port 8080 (`http`). Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer. The chart's network policy enforces this inside the cluster.
 

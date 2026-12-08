@@ -50,6 +50,7 @@ mod tags;
 mod telemetry;
 mod texts;
 mod users;
+mod webhooks;
 mod work;
 mod work_done;
 
@@ -138,6 +139,8 @@ pub struct Inner {
     pub texts: Arc<texts::Texts>,
     /// Semantic matching for `sessions_search`, when an embeddings endpoint is configured and the database keeps vectors.
     pub semantic: Option<Arc<semantic::Semantic>>,
+    /// GitHub's webhook deliveries, passed on to what watches GitHub (#204).
+    pub github_events: webhooks::Events,
 }
 
 #[derive(Clone)]
@@ -350,6 +353,7 @@ async fn main() -> anyhow::Result<()> {
         events,
         texts,
         semantic,
+        github_events: webhooks::Events::default(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -432,6 +436,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::purge_stopped(&state).await;
                 storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
+                webhooks::purge(&state).await;
             }
         });
     }
@@ -513,6 +518,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))
+        .route(webhooks::PATH, post(webhooks::receive))
         .route("/healthz", get(|| async { "ok" }))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(
