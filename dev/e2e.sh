@@ -224,14 +224,15 @@ else
   curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
 fi
 step "a check's first run says how it went: refused a host no grant reaches, and timed out"
-# dev/checks' modules, written into the pod as the agent would build them.
+# dev/checks' modules, written into the workspace as the agent would build them: not /tmp, which a pod that parked
+# and woke has lost.
 write_modules=""
 for m in wake slow denied; do
-  write_modules+="printf %s '$(base64 -w0 "$here/checks/$m.wasm")' | base64 -d > /tmp/e2e-$m.wasm; "
+  write_modules+="printf %s '$(base64 -w0 "$here/checks/$m.wasm")' | base64 -d > e2e-checks/$m.wasm; "
 done
 ctl wait "$id" --timeout 120
-out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'wrote: {result}' "$(bash_tool "${write_modules}ls /tmp/e2e-*.wasm")")" --allow)
-tools=$(jq -nc '[["wait_for", {reason: "e2e: denied", check: {module: "/tmp/e2e-denied.wasm", every: "1m"}}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'wrote: {result}' "$(bash_tool "mkdir -p e2e-checks; ${write_modules}ls e2e-checks")")" --allow)
+tools=$(jq -nc '[["wait_for", {reason: "e2e: denied", check: {module: "e2e-checks/denied.wasm", every: "1m"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 denied=$(wait_id "$out")
@@ -244,7 +245,7 @@ out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
 
 step "a check wakes a parked session once a run says so"
-tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "/tmp/e2e-wake.wasm", every: "2m"}}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "e2e-checks/wake.wasm", every: "2m"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 woke=$(wait_id "$out")
@@ -258,7 +259,7 @@ until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
 
 step "three failed runs in a row end a check's wait and wake the session with the error"
 ctl wait "$id" --timeout 120
-tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "/tmp/e2e-slow.wasm", every: "1m"}}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "e2e-checks/slow.wasm", every: "1m"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 slow=$(wait_id "$out")
