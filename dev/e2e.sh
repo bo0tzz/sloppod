@@ -2,11 +2,12 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a proposal
-# decided, a sub-session's report, parking and waking, waits (#72) for a time, for news and for a signed webhook
-# delivery, and a runtime restart in the middle of a turn. CI runs it on pull requests. It adds an endpoint credential
-# `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the waits it sets the
-# runtime's `SLOPPOD_WAIT_MIN` to a minute and points `SLOPPOD_GITHUB_API` at the mock's fake GitHub, putting both back
-# at the end; the webhook step adds a GitHub App `e2e-app`, and is skipped for a user who has an App of their own.
+# decided, a sub-session's report, parking and waking, waits (#72) for a time, for news, for a signed webhook delivery
+# and for a check (dev/checks), and a runtime restart in the middle of a turn. CI runs it on pull requests. It adds an
+# endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
+# waits it sets the runtime's `SLOPPOD_WAIT_MIN` and `SLOPPOD_WAIT_CHECK_EVERY_MIN` to a minute and points
+# `SLOPPOD_GITHUB_API` at the mock's fake GitHub, putting them back at the end; the webhook step adds a GitHub App
+# `e2e-app`, and is skipped for a user who has an App of their own.
 set -euo pipefail
 
 name=${SLOPPOD_KIND_NAME:-sloppod}
@@ -56,10 +57,16 @@ script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js"
 k apply -f "$here/mock-model.yaml" >/dev/null
 [[ $script_changed == *configured* ]] && k rollout restart deploy/mock-model >/dev/null
 k rollout status deploy/mock-model --timeout 3m
-# Waits (#72) need a timer of a minute rather than 10, and GitHub's API faked by the mock, put back at the end.
+# Waits (#72) need a timer of a minute rather than 10, checks that run every minute rather than 15, and GitHub's API
+# faked by the mock, all put back at the end.
 min_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_MIN")].value}')
-restore_env() { k set env deploy/sloppod SLOPPOD_GITHUB_API- "SLOPPOD_WAIT_MIN=${min_before:-10m}" >/dev/null 2>&1 || true; }
-k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=1m >/dev/null
+every_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_CHECK_EVERY_MIN")].value}')
+restore_env() {
+  k set env deploy/sloppod SLOPPOD_GITHUB_API- "SLOPPOD_WAIT_MIN=${min_before:-10m}" \
+    "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" >/dev/null 2>&1 || true
+}
+k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=1m \
+  SLOPPOD_WAIT_CHECK_EVERY_MIN=1m >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
@@ -216,6 +223,53 @@ else
   [[ $(open_waits) == 0 ]] || fail "the wait an event fired is still open"
   curl -fsS -X DELETE "$api/credentials/$app" >/dev/null
 fi
+step "a check's first run says how it went: refused a host no grant reaches, and timed out"
+# dev/checks' modules, written into the workspace as the agent would build them: not /tmp, which a pod that parked
+# and woke has lost.
+write_modules=""
+for m in wake slow denied; do
+  write_modules+="printf %s '$(base64 -w0 "$here/checks/$m.wasm")' | base64 -d > e2e-checks/$m.wasm; "
+done
+ctl wait "$id" --timeout 120
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'wrote: {result}' "$(bash_tool "mkdir -p e2e-checks; ${write_modules}ls e2e-checks")")" --allow)
+tools=$(jq -nc '[["wait_for", {reason: "e2e: denied", check: {module: "e2e-checks/denied.wasm", every: "1m"}}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+denied=$(wait_id "$out")
+[[ -n $denied ]] || fail "wait_for didn't set a wait with a check"
+grep -q 'its first run, just now, failed: GET https://example.com/ was refused (403): sloppod: no request policy for example.com' <<<"$out" ||
+  fail "the check's request to a host outside its grants wasn't refused"
+get "sessions/$id/waits" | jq -e --arg w "$denied" '.[] | select(.id == $w) | .check.failures == 1 and (.check.runs[0].error | test("no request policy"))' >/dev/null ||
+  fail "the failed run wasn't kept on the wait"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc --arg w "$denied" '[["stop_waiting", {id: $w}]]')")" --allow)
+[[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
+
+step "a check wakes a parked session once a run says so"
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "e2e-checks/wake.wasm", every: "2m"}}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+woke=$(wait_id "$out")
+[[ -n $woke ]] || fail "wait_for didn't set a wait with a check"
+grep -q "its first run, just now, already said to wake: e2e: it's out" <<<"$out" || fail "wait_for didn't say what the first run said"
+until_ok "phase_is parked" 240 || fail "the session waiting on a check didn't park"
+until_ok "ctl log $id | grep -q 'your wait $woke (\"e2e: a release\") fired: its check said to wake: e2e: it.s out'" 300 ||
+  fail "the check didn't wake the session"
+until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
+[[ $(open_waits) == 0 ]] || fail "the wait its check fired is still open"
+
+step "three failed runs in a row end a check's wait and wake the session with the error"
+ctl wait "$id" --timeout 120
+tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "e2e-checks/slow.wasm", every: "1m"}}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
+echo "$out" | tail -3
+slow=$(wait_id "$out")
+[[ -n $slow ]] || fail "wait_for didn't set a wait with a check"
+grep -q 'its first run, just now, failed: it took longer than' <<<"$out" || fail "the first run didn't time out"
+until_ok "phase_is parked" 240 || fail "the session waiting on a check didn't park"
+until_ok "ctl log $id | grep -q 'your wait $slow (\"e2e: slow\") ended: its check failed 3 runs in a row, the last with: it took longer than'" 420 ||
+  fail "three failed runs didn't wake the session"
+[[ $(open_waits) == 0 ]] || fail "the wait whose check failed is still open"
+
 step "the runtime restarts mid-turn"
 ctl wait "$id" --timeout 120
 # The model's first answer is held while the runtime restarts, and let go once the old runtime is stopping: it lets

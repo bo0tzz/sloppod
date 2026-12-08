@@ -1,5 +1,6 @@
-//! Sessions wait for a time or a GitHub event (#72, ADR 5). The agent sets a wait with `wait_for`: a reason, a timer
-//! and, optionally, webhook events, each with a CEL filter on its payload. Its conditions are alternatives: the first to
+//! Sessions wait for a time, a GitHub event or a check (#72, ADR 5). The agent sets a wait with `wait_for`: a reason, a
+//! timer and, optionally, webhook events, each with a CEL filter on its payload, and a check ([`check`]), a wasm module
+//! of its own the runtime runs on a schedule. Its conditions are alternatives: the first to
 //! fire ends the wait, and the session is told as news it has to act on, which wakes it if it's parked. A session with
 //! an open wait parks once it's quiet for a minute, unless the user woke it or wrote to it since; it doesn't settle,
 //! and isn't archived by time. Waits end only when they fire or are cleared (`stop_waiting`, the user, archiving): news,
@@ -24,6 +25,8 @@ use crate::api::{ApiError, ApiResult, not_found};
 use crate::users::User;
 use crate::webhooks::Delivery;
 use crate::{AppState, db, lifecycle};
+
+pub mod check;
 
 pub const WAIT_FOR: &str = "wait_for";
 pub const STOP_WAITING: &str = "stop_waiting";
@@ -58,7 +61,7 @@ pub fn tools(role: &SessionRole) -> Vec<Value> {
     vec![
         json!({
             "name": WAIT_FOR,
-            "description": "Wait for something outside this session: a time, or a GitHub event on a repository. Once you've set a wait and gone quiet for a minute (nothing queued, no permission request open, none of your commands running), the session parks; an open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway. The first of the wait's conditions to fire ends the wait and wakes the session with a notice naming the wait and what fired, for you to act on. A wait is one-shot: once it has fired it's over, so set a new one if you still need to wait. Every wait has a timer, since webhooks get missed: `until`, or the deployment's default (a week, unless it's set otherwise) without it; the reply says when it runs out. When the timer fires first, check for yourself whether what you waited for happened. You can hold several waits at once. News, messages and the user waking the session don't end a wait; only its firing, `stop_waiting`, the user ending it or archiving the session do. While a wait is open the session doesn't settle, so `stop_waiting` what you no longer need before `finish_session`. Say what you wait for in your status (`set_status`) before you go quiet.\n\nEvents come from the owner's GitHub App's webhook: only events the App subscribes to, on repositories it's installed on and this session holds a grant for. For anything else, such as an upstream project's releases on a repository without the App, wait on a time and check then. `filter` is a CEL expression on the delivery's `payload` (and `event`, its name) that has to be true for the event to count; a field the payload lacks makes it false, so guard optional ones with `has()`. Examples:\n- a pull request in another repository merged: {\"event\": \"pull_request\", \"repo\": \"o/other\", \"filter\": \"payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged\"}\n- Renovate opened a pull request: {\"event\": \"pull_request\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'opened' && payload.sender.login == 'renovate[bot]'\"}\n- the deploy workflow on main finished: {\"event\": \"workflow_run\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'completed' && payload.workflow_run.name == 'deploy' && payload.workflow_run.head_branch == 'main'\"}\n- issue 7 got a comment or closed, as two events of one wait: {\"event\": \"issue_comment\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'created' && payload.issue.number == 7\"} and {\"event\": \"issues\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'closed' && payload.issue.number == 7\"}\n- a release of one of the owner's repositories: {\"event\": \"release\", \"repo\": \"o/lib\", \"filter\": \"payload.action == 'published'\"}",
+            "description": "Wait for something outside this session: a time, a GitHub event on a repository, or what a check of yours finds. Once you've set a wait and gone quiet for a minute (nothing queued, no permission request open, none of your commands running), the session parks; an open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway. The first of the wait's conditions to fire ends the wait and wakes the session with a notice naming the wait and what fired, for you to act on. A wait is one-shot: once it has fired it's over, so set a new one if you still need to wait. Every wait has a timer, since webhooks get missed: `until`, or the deployment's default (a week, unless it's set otherwise) without it; the reply says when it runs out. When the timer fires first, check for yourself whether what you waited for happened. You can hold several waits at once. News, messages and the user waking the session don't end a wait; only its firing, `stop_waiting`, the user ending it or archiving the session do. While a wait is open the session doesn't settle, so `stop_waiting` what you no longer need before `finish_session`. Say what you wait for in your status (`set_status`) before you go quiet.\n\nEvents come from the owner's GitHub App's webhook: only events the App subscribes to, on repositories it's installed on and this session holds a grant for. For anything else, such as an upstream project's releases on a repository without the App, use a `check`. `filter` is a CEL expression on the delivery's `payload` (and `event`, its name) that has to be true for the event to count; a field the payload lacks makes it false, so guard optional ones with `has()`. Examples:\n- a pull request in another repository merged: {\"event\": \"pull_request\", \"repo\": \"o/other\", \"filter\": \"payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged\"}\n- Renovate opened a pull request: {\"event\": \"pull_request\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'opened' && payload.sender.login == 'renovate[bot]'\"}\n- the deploy workflow on main finished: {\"event\": \"workflow_run\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'completed' && payload.workflow_run.name == 'deploy' && payload.workflow_run.head_branch == 'main'\"}\n- issue 7 got a comment or closed, as two events of one wait: {\"event\": \"issue_comment\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'created' && payload.issue.number == 7\"} and {\"event\": \"issues\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'closed' && payload.issue.number == 7\"}\n- a release of one of the owner's repositories: {\"event\": \"release\", \"repo\": \"o/lib\", \"filter\": \"payload.action == 'published'\"}\n\n`check` is for what sends no webhook (an upstream release, a package version, an endpoint coming up): a WebAssembly module of yours that the runtime runs every `every` (at least 15m), without a model. It's read from your workspace and run once as the wait is set, and the reply says how that went. The module exports `check`, which gets `config` as its JSON input and outputs JSON {\"wake\": bool, \"note\"?: string}: a run that says wake fires the wait with its note, and 3 failed runs in a row end it with the error. Build it with an Extism PDK: JS (`mise use -g github:extism/js-pdk aqua:WebAssembly/binaryen`, then `extism-js check.js -i check.d.ts -o check.wasm`, check.d.ts being `declare module \"main\" { export function check(): I32; }`) or Rust (`extism-pdk`, `--target wasm32-unknown-unknown`). Its HTTP (the PDK's `Http.request` or `http::request`) goes through this session's egress like yours, credentials included, but https only, to public addresses, following no redirects; no files, environment, sockets or sleep. A run gets about 10s, 64 MiB and 10 requests of up to 1 MiB. Example, a new release of o/r, with config {\"repo\": \"o/r\", \"current\": \"v1.2.0\"}:\n```js\nfunction check() {\n  const { repo, current } = JSON.parse(Host.inputString());\n  const r = Http.request({ url: `https://api.github.com/repos/${repo}/releases/latest`, method: \"GET\" });\n  if (r.status !== 200) throw new Error(`${r.status}: ${r.body}`);\n  const tag = JSON.parse(r.body).tag_name;\n  Host.outputString(JSON.stringify({ wake: tag !== current, note: tag }));\n}\nmodule.exports = { check };\n```",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -77,6 +80,16 @@ pub fn tools(role: &SessionRole) -> Vec<Value> {
                             },
                             "required": ["event", "repo"],
                         },
+                    },
+                    "check": {
+                        "type": "object",
+                        "description": "A check that also ends the wait, once a run of it says to wake",
+                        "properties": {
+                            "module": {"type": "string", "description": "The path of its .wasm file in your workspace"},
+                            "every": {"type": "string", "description": "How often it runs, like \"15m\", \"1h\" or \"1d\""},
+                            "config": {"description": "JSON it's given as its input"},
+                        },
+                        "required": ["module", "every"],
                     },
                 },
                 "required": ["reason"],
@@ -138,9 +151,20 @@ async fn wait_for(
     if !events.is_empty() {
         check_events(state, row, &events).await?;
     }
-    let wait = waits::insert(&state.db, row.id, reason, until, &events)
-        .await
-        .map_err(|e| e.to_string())?;
+    let check = match &arguments["check"] {
+        Value::Null => None,
+        given => Some(check::prepare(state, row.id, given).await?),
+    };
+    let wait = waits::insert(
+        &state.db,
+        row.id,
+        reason,
+        until,
+        &events,
+        check.as_ref().map(|c| c.new_check(Utc::now())).as_ref(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     if let Err(e) = waits::set_parks(&state.db, row.id, true).await {
         tracing::warn!(session = %row.id, error = %e, "noting a session parks for its waits");
     }
@@ -151,10 +175,16 @@ async fn wait_for(
     } else {
         format!(", or until {}", describe_events(&events))
     };
+    let check = check.map(|c| c.describe()).unwrap_or_default();
     Ok(format!(
-        "Waiting (wait {}) until {} at the latest{events}. The session parks once you've been quiet for a minute, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
+        "Waiting (wait {}) until {} at the latest{events}{}.{check} The session parks once you've been quiet for a minute, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
         wait.id,
-        time(until)
+        time(until),
+        if check.is_empty() {
+            ""
+        } else {
+            ", or until its check says to wake"
+        },
     ))
 }
 
@@ -211,19 +241,22 @@ fn parse_until(given: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String>
     let wrong = || {
         format!("`until` is an RFC 3339 time or a duration like 30m, 2h, 3d or 1w, not {given:?}")
     };
-    let split = given
-        .find(|c: char| !c.is_ascii_digit())
-        .ok_or_else(wrong)?;
-    let amount: i64 = given[..split].parse().map_err(|_| wrong())?;
-    let duration = match given[split..].trim() {
+    let span = parse_span(given).map_err(|_| wrong())?;
+    now.checked_add_signed(span).ok_or_else(wrong)
+}
+
+/// A duration like `30m`, `2h`, `3d` or `1w`.
+fn parse_span(given: &str) -> Result<chrono::Duration, ()> {
+    let split = given.find(|c: char| !c.is_ascii_digit()).ok_or(())?;
+    let amount: i64 = given[..split].parse().map_err(|_| ())?;
+    match given[split..].trim() {
         "m" | "min" | "mins" | "minutes" => chrono::Duration::try_minutes(amount),
         "h" | "hours" => chrono::Duration::try_hours(amount),
         "d" | "days" => chrono::Duration::try_days(amount),
         "w" | "weeks" => chrono::Duration::try_weeks(amount),
         _ => None,
     }
-    .ok_or_else(wrong)?;
-    now.checked_add_signed(duration).ok_or_else(wrong)
+    .ok_or(())
 }
 
 fn parse_events(given: &Value) -> Result<Vec<WaitEvent>, String> {
@@ -388,8 +421,29 @@ async fn list(state: &AppState, session: Uuid) -> Result<String, String> {
             } else {
                 format!(", or {}", describe_events(&events))
             };
+            let check = match (w.check_every_secs, w.check_runs().first()) {
+                (Some(every), last) => format!(
+                    ", or its check (every {}{})",
+                    period(chrono::Duration::seconds(every.into())),
+                    match last {
+                        Some(run) => match &run.error {
+                            Some(e) => format!("; its last run failed: {e}"),
+                            None => format!(
+                                "; its last run said {}{}",
+                                if run.wake { "to wake" } else { "not yet" },
+                                run.note
+                                    .as_ref()
+                                    .map(|n| format!(": {n}"))
+                                    .unwrap_or_default()
+                            ),
+                        },
+                        None => String::new(),
+                    }
+                ),
+                (None, _) => String::new(),
+            };
             format!(
-                "- {}: \"{}\", until {}{events} (set {})",
+                "- {}: \"{}\", until {}{events}{check} (set {})",
                 w.id,
                 w.reason,
                 time(w.until),
@@ -417,7 +471,8 @@ fn trace(state: &AppState, wait: &WaitRow) {
     )
     .attribute("sloppod.wait.id", wait.id.to_string())
     .attribute("sloppod.wait.end", how.to_owned())
-    .attribute("sloppod.wait.events", wait.events().len() as i64);
+    .attribute("sloppod.wait.events", wait.events().len() as i64)
+    .attribute("sloppod.wait.check", wait.check_every_secs.is_some());
     if let Some(event) = wait.fired.as_ref().and_then(|f| f["event"].as_str()) {
         span = span.attribute("sloppod.wait.event", event.to_owned());
     }

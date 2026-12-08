@@ -215,6 +215,20 @@ export type Wait = {
   /** GitHub webhook events that also end it, each where its CEL `filter` holds of the delivery. */
   events: { event: string; repo: string; filter?: string }[];
   created_at: string;
+  /** A wasm module of the agent's the runtime runs every so often, which ends the wait once a run says to wake. */
+  check?: WaitCheck;
+};
+
+export type WaitCheck = {
+  every_secs: number;
+  /** The module's input. */
+  config: unknown;
+  /** When it runs next. */
+  next_at?: string;
+  /** How many runs in a row have failed: three end the wait. */
+  failures: number;
+  /** The latest runs, the latest first: what each said, or why it failed. */
+  runs: { at: string; wake: boolean; note?: string; error?: string }[];
 };
 
 /** One value the secret form asks for, for the placeholder `{{secret:NAME}}` of the same name. */

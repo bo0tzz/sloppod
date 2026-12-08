@@ -449,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(pulls::run(state.clone()));
     tokio::spawn(highlights::run(state.clone()));
     tokio::spawn(waits::run(state.clone()));
+    tokio::spawn(waits::check::run_due(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::poll::run(state.clone()));
     tokio::spawn(autopilot::run_controller(state.clone()));
