@@ -374,8 +374,10 @@ async fn main() -> anyhow::Result<()> {
             .turn_settle_silent_after
             .get()
             .and_then(|after| after.to_std().ok()),
-        Some(Arc::new(move |id, silent| {
-            settled.events.emit(id, events::turn_force_settled(silent));
+        Some(Arc::new(move |id, silent, how| {
+            settled
+                .events
+                .emit(id, events::turn_force_settled(silent, how));
         })),
     );
     let checker = state.clone();

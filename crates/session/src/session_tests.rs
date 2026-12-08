@@ -5074,17 +5074,29 @@ fn result_usage(origin: Option<&str>) -> Value {
     agent_update(update)
 }
 
-/// A hub that settles a silent turn after three minutes, with what it says it settled.
-fn settling(h: &Harness) -> Arc<std::sync::Mutex<Vec<(Uuid, Duration)>>> {
-    let settled = Arc::new(std::sync::Mutex::new(Vec::new()));
+/// What the hub reports it settled: the session, how long its turn was silent, and how.
+type Settled = Arc<std::sync::Mutex<Vec<(Uuid, Duration, &'static str)>>>;
+
+/// A hub that settles a silent turn after three minutes, with what it reports it settled.
+fn settling(h: &Harness) -> Settled {
+    let settled: Settled = Arc::default();
     let seen = settled.clone();
     h.hub.set_settle_silent_after(
         Some(Duration::from_secs(180)),
-        Some(Arc::new(move |id, silent| {
-            seen.lock().unwrap().push((id, silent))
+        Some(Arc::new(move |id, silent, how| {
+            seen.lock().unwrap().push((id, silent, how))
         })),
     );
     settled
+}
+
+/// Whether the hub has asked the supervisor to restart the agent since the last look.
+fn restart_sent(h: &mut Harness) -> bool {
+    let mut restart = false;
+    while let Ok(message) = h.to_agent.try_recv() {
+        restart |= matches!(message, ToSupervisor::Restart);
+    }
+    restart
 }
 
 /// The next ACP message the hub sent the agent, if it sent one.
@@ -5127,13 +5139,17 @@ async fn a_turn_silent_after_its_last_model_call_is_settled() {
     let cancel = sent(&mut h).expect("the hub cancelled the turn");
     assert_eq!(cancel["method"], "session/cancel");
     assert_eq!(cancel["params"]["sessionId"], "agent-session");
-    assert_eq!(settled.lock().unwrap().len(), 1);
-    assert_eq!(settled.lock().unwrap()[0].0, h.id);
+    // Reported only once the turn has ended.
+    assert!(settled.lock().unwrap().is_empty());
 
     // Its `cancelled` is the end it had already had, not someone's Stop.
     h.respond(&request, json!({"stopReason": "cancelled"}))
         .await;
     turn.await.unwrap().unwrap();
+    let reported = settled.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1);
+    assert_eq!((reported[0].0, reported[0].2), (h.id, "cancelled"));
+    assert_eq!(reported[0].1, Duration::from_secs(181));
     assert_eq!(h.phase().await, "idle");
     assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
     assert!(
@@ -5215,4 +5231,126 @@ async fn a_turn_that_answers_is_left_alone() {
     tokio::time::sleep(Duration::from_secs(10 * 60)).await;
     assert_eq!(sent(&mut h), None);
     assert!(settled.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_that_ends_between_looks_starts_the_silence_afresh() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("Wrap up");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+
+    // A command runs from the first minute until just before the deadline, as its supervisor reports.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    for _ in 0..5 {
+        h.hub
+            .set_commands(h.id, &h.agent, 1, vec!["cargo test".into()])
+            .await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(sent(&mut h), None, "silent only since the command ended");
+
+    // So is a question that opens and closes between looks.
+    let ask = json!({"jsonrpc": "2.0", "id": "p-1", "method": "session/request_permission", "params": {
+        "sessionId": "agent-session", "toolCall": {"toolCallId": "t1"},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+    }});
+    from_agent(&h.hub, h.id, &h.agent, ask).await;
+    let asked = h.hub.replay(h.id).await.unwrap().permissions[0].0;
+    h.hub
+        .answer_permission(
+            h.id,
+            asked,
+            Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow"}})),
+            "test",
+        )
+        .await;
+    while sent(&mut h).is_some() {}
+    tokio::time::sleep(Duration::from_secs(170)).await;
+    assert_eq!(sent(&mut h), None, "silent only since the question closed");
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+    h.respond(&request, json!({"stopReason": "cancelled"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    assert_eq!(settled.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_steer_into_a_silent_turn_ends_its_silence() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("First");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(170)).await;
+
+    let _next = h.prompt("And another thing");
+    let queued = wait_for_queue(&h, 1).await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let _steer = tokio::spawn(async move { hub.steer_queued(id, json!({"id": queued[0]})).await });
+    assert_eq!(h.next().await["method"], "_session/steering");
+    // The agent hasn't said anything of the steer yet when the old silence would have run out.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(sent(&mut h), None);
+    assert!(settled.lock().unwrap().is_empty());
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_adopted_turn_settled_for_its_silence_ends_as_ended() {
+    let turn = json!({"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": {"sessionId": "agent-session"}});
+    let mut h = Harness::adopted(vec![turn.clone()], Vec::new()).await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+
+    h.respond(&turn, json!({"stopReason": "cancelled"})).await;
+    for _ in 0..100 {
+        if h.hub.turns_ended(h.id).await.0 == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    assert_eq!(settled.lock().unwrap()[0].2, "cancelled");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_agent_that_ignores_the_cancel_too_is_restarted() {
+    let mut h = Harness::ready().await;
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    let _later = h.prompt("Later");
+    wait_for_queue(&h, 1).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+
+    // No answer to the cancel either: a minute on, the agent is restarted and its turn answered here.
+    tokio::time::sleep(Duration::from_secs(57)).await;
+    assert!(!restart_sent(&mut h));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(restart_sent(&mut h));
+    let answer = turn.await.unwrap().unwrap();
+    assert_eq!(answer["stopReason"], "cancelled");
+    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
+    assert_eq!(settled.lock().unwrap()[0].2, "restarted");
+    // Its message is done with, not kept to be sent again. The one behind it goes on: the harness's link stays, where a
+    // real supervisor's ends with the restart and the message is sent again on the next.
+    assert_eq!(
+        h.queued().await.len(),
+        0,
+        "the next message went to the agent"
+    );
 }

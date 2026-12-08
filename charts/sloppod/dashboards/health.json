@@ -370,9 +370,9 @@
             "type": "prometheus",
             "uid": "${metrics}"
           },
-          "expr": "sum by (sloppod.session.owner) (increase(sloppod.events{event.name=\"sloppod.turn.force_settled\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "expr": "sum by (sloppod.turn.settled_by) (increase(sloppod.events{event.name=\"sloppod.turn.force_settled\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
           "refId": "A",
-          "legendFormat": "{{sloppod.session.owner}}",
+          "legendFormat": "{{sloppod.turn.settled_by}}",
           "range": true,
           "instant": false,
           "format": "time_series"
