@@ -1317,7 +1317,11 @@ pub async fn set_agent_session(
 }
 
 /// Replaces a session's kept queue (#39); an empty one is removed.
-pub async fn save_queue(db: &PgPool, id: Uuid, queue: &[Value]) -> sqlx::Result<()> {
+pub async fn save_queue<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    id: Uuid,
+    queue: &[Value],
+) -> sqlx::Result<()> {
     if queue.is_empty() {
         sqlx::query("delete from session_queues where session_id = $1")
             .bind(id)
@@ -2292,15 +2296,6 @@ pub async fn proposals_with_status(
         "select {PROPOSAL_COLUMNS} from proposals where status = $1"
     )))
     .bind(status.as_str())
-    .fetch_all(db)
-    .await
-}
-
-/// Proposals that were approved but not carried out, e.g. because the runtime restarted in between.
-pub async fn approved_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "select {PROPOSAL_COLUMNS} from proposals where status = 'approved' order by decided_at"
-    )))
     .fetch_all(db)
     .await
 }

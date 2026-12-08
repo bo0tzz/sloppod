@@ -364,31 +364,51 @@ async fn a_timer_fires_once_and_a_stopped_wait_not_at_all(db: PgPool) {
     assert!(end_due(&db, later).await.is_empty());
     assert!(waits::open(&db, s).await.unwrap().is_empty());
 
-    // Its notice is kept with it until the session's queue has it, so a restart before that tells it then.
-    let untold = |db: PgPool| async move {
-        waits::untold(&db, Utc::now())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|w| (w.id, w.notice))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        untold(db.clone()).await,
-        [(timer.id, Some(notice.to_owned()))]
-    );
+    // Its notice is kept with it until the session's queue has it, so a restart before that tells it then: whichever
+    // replica claims it.
+    let replica = Uuid::now_v7();
+    sloppod_db::replicas::register(&db, replica, None)
+        .await
+        .unwrap();
     assert!(
-        waits::untold(&db, Utc::now() - Span::minutes(1))
+        waits::claim_untold(&db, Utc::now() - Span::minutes(1), replica)
             .await
             .unwrap()
             .is_empty(),
         "left to the path that fired it for a while"
     );
-    assert!(waits::told(&db, timer.id).await.unwrap());
-    assert!(!waits::told(&db, timer.id).await.unwrap(), "counted once");
-    assert!(untold(db.clone()).await.is_empty());
+    let claimed = waits::claim_untold(&db, Utc::now(), replica).await.unwrap();
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|w| (w.id, w.notice.as_deref(), w.claim))
+            .collect::<Vec<_>>(),
+        [(timer.id, Some(notice), 1)]
+    );
+    let other = Uuid::now_v7();
+    sloppod_db::replicas::register(&db, other, None)
+        .await
+        .unwrap();
     assert!(
-        !waits::told(&db, stopped.id).await.unwrap(),
+        waits::claim_untold(&db, Utc::now(), other)
+            .await
+            .unwrap()
+            .is_empty(),
+        "not while a live replica holds it"
+    );
+    assert!(waits::told(&db, timer.id, 1).await.unwrap());
+    assert!(
+        !waits::told(&db, timer.id, 1).await.unwrap(),
+        "counted once"
+    );
+    assert!(
+        waits::claim_untold(&db, Utc::now(), replica)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !waits::told(&db, stopped.id, 0).await.unwrap(),
         "a stopped wait tells nothing"
     );
     let row = db::get_session(&db, s).await.unwrap().unwrap();
@@ -567,4 +587,226 @@ async fn a_checks_runs_are_taken_when_due_and_kept(db: PgPool) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A wait whose timer has run out, ended with its notice, for its session `s`.
+async fn fired_wait(db: &PgPool, s: Uuid) -> WaitRow {
+    let wait = waits::insert(
+        db,
+        s,
+        "the deploy",
+        Utc::now() + Span::minutes(10),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let ended = end_due(db, Utc::now() + Span::minutes(11)).await;
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].id, wait.id);
+    ended.into_iter().next().unwrap()
+}
+
+/// A replica registered as alive.
+async fn replica(db: &PgPool) -> Uuid {
+    let id = Uuid::now_v7();
+    sloppod_db::replicas::register(db, id, None).await.unwrap();
+    id
+}
+
+/// A replica's heartbeat stops long enough that it counts as dead, as one paused or gone does.
+async fn lapse(db: &PgPool, replica: Uuid) {
+    sqlx::query(
+        "update runtime_replicas set heartbeat_at = now() - interval '1 minute' where id = $1",
+    )
+    .bind(replica)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// How many copies of `notice` session `s` has: in its kept queue, and in its log.
+async fn copies(db: &PgPool, s: Uuid, notice: &str) -> (usize, usize) {
+    let queued = db::queues(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(id, _)| *id == s)
+        .flat_map(|(_, messages)| messages)
+        .filter(|m| m["blocks"][0]["text"].as_str() == Some(notice))
+        .count();
+    let logged = db::events_before(db, s, i64::MAX, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, _, p)| {
+            p["_meta"]["sloppod"]["notice"] == true && p["content"]["text"].as_str() == Some(notice)
+        })
+        .count();
+    (queued, logged)
+}
+
+async fn receipts(db: &PgPool) -> i64 {
+    sqlx::query_scalar("select count(*) from notice_receipts")
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+fn hub(db: &PgPool) -> Arc<crate::session::Hub> {
+    Arc::new(crate::session::Hub::new(Arc::new(crate::store::PgStore(
+        db.clone(),
+    ))))
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_notice_two_workers_send_at_once_lands_once(db: PgPool) {
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let wait = fired_wait(&db, s).await;
+    let notice = wait.notice.clone().unwrap();
+    let a = replica(&db).await;
+    let claimed = waits::claim_notice(&db, wait.id, a).await.unwrap().unwrap();
+    assert_eq!(claimed.claim, 1);
+    let receipt = Receipt::wait(wait.id, claimed.claim);
+
+    // Two workers sending under the same claim at once, through the hub holding the session (until sessions have
+    // owners, ADR 38 step 4, the runtime is one replica), with news already queued for it.
+    let one = hub(&db);
+    assert!(one.notify(s, "sloppod: earlier news".into()).await);
+    let (x, y) = tokio::join!(
+        one.notify_once(s, notice.clone(), &receipt),
+        one.notify_once(s, notice.clone(), &receipt)
+    );
+    assert!(x && y, "a dropped copy counts as told");
+    assert_eq!(copies(&db, s, &notice).await, (1, 1));
+    assert_eq!(receipts(&db).await, 1);
+    assert_eq!(
+        copies(&db, s, "sloppod: earlier news").await,
+        (1, 1),
+        "what was queued stays"
+    );
+
+    assert!(waits::told(&db, wait.id, claimed.claim).await.unwrap());
+    assert_eq!(
+        receipts(&db).await,
+        0,
+        "the receipt goes with the wait told"
+    );
+    assert!(one.notify_once(s, notice.clone(), &receipt).await);
+    assert_eq!(copies(&db, s, &notice).await, (1, 1), "nor after it's told");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_notice_sent_again_after_its_worker_died_lands_once(db: PgPool) {
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let wait = fired_wait(&db, s).await;
+    let notice = wait.notice.clone().unwrap();
+    let (a, b) = (replica(&db).await, replica(&db).await);
+    let first = waits::claim_notice(&db, wait.id, a).await.unwrap().unwrap();
+    assert!(
+        waits::claim_notice(&db, wait.id, b)
+            .await
+            .unwrap()
+            .is_none(),
+        "not while a holds it"
+    );
+    assert!(
+        hub(&db)
+            .notify_once(s, notice.clone(), &Receipt::wait(wait.id, first.claim))
+            .await
+    );
+
+    // a dies before marking it told; b claims it, and sends it again.
+    lapse(&db, a).await;
+    let second = waits::claim_untold(&db, Utc::now(), b).await.unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].claim, 2);
+    let hub_b = hub(&db);
+    assert!(
+        hub_b
+            .notify_once(s, notice.clone(), &Receipt::wait(wait.id, 2))
+            .await
+    );
+    assert_eq!(
+        copies(&db, s, &notice).await,
+        (1, 1),
+        "the receipt drops it"
+    );
+    assert!(
+        !waits::told(&db, wait.id, first.claim).await.unwrap(),
+        "not under the lapsed claim"
+    );
+    assert!(waits::told(&db, wait.id, 2).await.unwrap());
+    let row = db::get_session(&db, s).await.unwrap().unwrap();
+    assert_eq!(row.condition_wakes, 1);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_stale_paused_worker_sends_nothing(db: PgPool) {
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let wait = fired_wait(&db, s).await;
+    let notice = wait.notice.clone().unwrap();
+    let (a, b) = (replica(&db).await, replica(&db).await);
+    let stale = waits::claim_notice(&db, wait.id, a).await.unwrap().unwrap();
+
+    // a pauses past its claim before sending; b takes the notice over.
+    lapse(&db, a).await;
+    let current = waits::claim_notice(&db, wait.id, b).await.unwrap().unwrap();
+    assert_eq!(current.claim, stale.claim + 1);
+
+    // a carries on: its copy is dropped, before b's or after b's is told.
+    let hub_a = hub(&db);
+    assert!(
+        hub_a
+            .notify_once(s, notice.clone(), &Receipt::wait(wait.id, stale.claim))
+            .await
+    );
+    assert_eq!(copies(&db, s, &notice).await, (0, 0));
+    assert_eq!(receipts(&db).await, 0);
+    assert!(
+        hub(&db)
+            .notify_once(s, notice.clone(), &Receipt::wait(wait.id, current.claim))
+            .await
+    );
+    assert_eq!(copies(&db, s, &notice).await, (1, 1));
+    assert!(waits::told(&db, wait.id, current.claim).await.unwrap());
+    assert!(
+        hub_a
+            .notify_once(s, notice.clone(), &Receipt::wait(wait.id, stale.claim))
+            .await
+    );
+    assert!(!waits::told(&db, wait.id, stale.claim).await.unwrap());
+    assert_eq!(copies(&db, s, &notice).await, (1, 1));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_notice_kept_by_a_sender_that_stopped_before_logging_it_is_logged_once(db: PgPool) {
+    use sloppod_db::notices::{self, Saved};
+
+    let s = sloppod_db::test_util::session(&db, "dev").await;
+    let wait = fired_wait(&db, s).await;
+    let notice = wait.notice.clone().unwrap();
+    let (a, b) = (replica(&db).await, replica(&db).await);
+    let first = waits::claim_notice(&db, wait.id, a).await.unwrap().unwrap();
+
+    // a's sender keeps the queue with the notice and its receipt, and stops before recording it in the log.
+    let queue = [json!({"blocks": [{"type": "text", "text": notice}], "notice": true})];
+    assert_eq!(
+        notices::save_queue_once(&db, s, &queue, &Receipt::wait(wait.id, first.claim))
+            .await
+            .unwrap(),
+        Saved::Kept
+    );
+    assert_eq!(copies(&db, s, &notice).await, (1, 0));
+
+    // b takes it over: the queue has it, so only the log gets it, once.
+    lapse(&db, a).await;
+    let second = waits::claim_notice(&db, wait.id, b).await.unwrap().unwrap();
+    let hub_b = hub(&db);
+    let receipt = Receipt::wait(wait.id, second.claim);
+    assert!(hub_b.notify_once(s, notice.clone(), &receipt).await);
+    assert_eq!(copies(&db, s, &notice).await, (1, 1));
+    assert!(hub_b.notify_once(s, notice.clone(), &receipt).await);
+    assert_eq!(copies(&db, s, &notice).await, (1, 1), "logged once");
+    assert!(waits::told(&db, wait.id, second.claim).await.unwrap());
 }

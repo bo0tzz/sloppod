@@ -8,6 +8,7 @@ use uuid::Uuid;
 use sloppod_protocol::api;
 
 use crate::db::{SESSION_COLUMNS, SessionRow, WAITING};
+use crate::{notices, replicas};
 
 #[derive(Debug, Clone, FromRow)]
 pub struct WaitRow {
@@ -33,6 +34,10 @@ pub struct WaitRow {
     pub check_next_at: Option<DateTime<Utc>>,
     check_runs: Value,
     pub check_failures: i32,
+    /// The replica telling its notice, and the number of that claim (ADR 38), which the notice is queued and marked
+    /// told under.
+    pub claimed_by: Option<Uuid>,
+    pub claim: i64,
 }
 
 impl WaitRow {
@@ -68,7 +73,7 @@ impl WaitRow {
 }
 
 const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at, \
-     check_every_secs, check_config, check_next_at, check_runs, check_failures";
+     check_every_secs, check_config, check_next_at, check_runs, check_failures, claimed_by, claim";
 
 /// A check a wait is set with: its module, how often it runs, what it's given, and its first run, which `wait_for`
 /// made as it set the wait.
@@ -257,30 +262,73 @@ pub async fn listening(
     .await
 }
 
-/// Notes that the session's queue has taken the notice of wait `id`, which fired, and counts the wake it asked for;
-/// says whether this was the first to note it.
-pub async fn told(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
-    let counted = sqlx::query(
-        "with told as (update session_waits set notified_at = now() \
-           where id = $1 and notice is not null and notified_at is null returning session_id) \
-         update sessions set condition_wakes = condition_wakes + 1 where id in (select session_id from told)",
-    )
+/// Claims wait `id`'s notice for `replica` to tell (ADR 38), if it fired and its session hasn't been told: unclaimed,
+/// claimed by a replica that died since, or by `replica` itself, which is trying again. The row comes back with the
+/// claim's number, which the notice is queued and marked told under.
+pub async fn claim_notice(db: &PgPool, id: Uuid, replica: Uuid) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set claimed_by = $2, claim = claim + 1 \
+         where id = $1 and notice is not null and notified_at is null and (claimed_by = $2 or {}) \
+         returning {COLUMNS}",
+        replicas::lapsed("claimed_by", "$3")
+    )))
     .bind(id)
-    .execute(db)
-    .await?;
-    Ok(counted.rows_affected() > 0)
+    .bind(replica)
+    .bind(replicas::DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await
 }
 
-/// The waits that fired before `ended_before` whose notice their session's queue hasn't taken yet: a restart came in
-/// between, or keeping the queue failed.
-pub async fn untold(db: &PgPool, ended_before: DateTime<Utc>) -> sqlx::Result<Vec<WaitRow>> {
+/// Claims, for `replica`, the waits that fired before `ended_before` whose notice their session's queue hasn't taken
+/// yet (a restart came in between, or keeping the queue failed), as [`claim_notice`] does: not those another live
+/// replica holds. Another replica claiming at once claims others.
+pub async fn claim_untold(
+    db: &PgPool,
+    ended_before: DateTime<Utc>,
+    replica: Uuid,
+) -> sqlx::Result<Vec<WaitRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {COLUMNS} from session_waits where notice is not null and notified_at is null and ended_at <= $1 \
-         order by ended_at"
+        "update session_waits set claimed_by = $2, claim = claim + 1 \
+         where id in (select id from session_waits \
+           where notice is not null and notified_at is null and ended_at <= $1 and (claimed_by = $2 or {}) \
+           order by ended_at for update skip locked) \
+         returning {COLUMNS}",
+        replicas::lapsed("claimed_by", "$3")
     )))
     .bind(ended_before)
+    .bind(replica)
+    .bind(replicas::DEAD_AFTER.as_secs_f64())
     .fetch_all(db)
     .await
+}
+
+/// Notes that the session's queue has taken the notice of wait `id`, which fired, under `claim`, and counts the wake it
+/// asked for; its receipt goes, since nothing can queue the notice once it's marked told. Says whether this was the
+/// first to note it: not if it was already, or if a newer claim was taken on it meanwhile, whose teller notes it.
+pub async fn told(db: &PgPool, id: Uuid, claim: i64) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    let session: Option<Uuid> = sqlx::query_scalar(
+        "update session_waits set notified_at = now() \
+         where id = $1 and claim = $2 and notice is not null and notified_at is null returning session_id",
+    )
+    .bind(id)
+    .bind(claim)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(session) = session else {
+        return Ok(false);
+    };
+    sqlx::query("update sessions set condition_wakes = condition_wakes + 1 where id = $1")
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from notice_receipts where session_id = $1 and notice_id = $2")
+        .bind(session)
+        .bind(notices::wait_notice(id))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Notes whether the session parks once it's quiet while it has open waits.
