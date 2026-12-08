@@ -290,6 +290,53 @@ fn epoch_seconds(at: &str) -> Option<f64> {
         .map(|at| at.timestamp() as f64)
 }
 
+/// The gauges of what this replica holds (ADR 38): its hub's entries and its open connections, each with the
+/// replica's id, so replicas can be told apart and their spread of sessions seen.
+fn register_replica(meter: &Meter, state: &AppState) {
+    let gauge = |name: &'static str,
+                 description: &'static str,
+                 unit: &'static str,
+                 read: Box<dyn Fn(&AppState) -> usize + Send + Sync>| {
+        let state = state.clone();
+        meter
+            .u64_observable_gauge(name)
+            .with_description(description)
+            .with_unit(unit)
+            .with_callback(move |observer| {
+                let replica = [KeyValue::new(
+                    "sloppod.runtime.replica",
+                    state.replica.to_string(),
+                )];
+                observer.observe(read(&state) as u64, &replica);
+            })
+            .build()
+    };
+    gauge(
+        "sloppod.runtime.hub_sessions",
+        "How many sessions the replica's hub holds live state for",
+        "{session}",
+        Box::new(|state| state.hub.entries()),
+    );
+    gauge(
+        "sloppod.runtime.links",
+        "How many supervisor links are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.links.get()),
+    );
+    gauge(
+        "sloppod.runtime.acp_connections",
+        "How many UI connections (/acp) are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.acp.get()),
+    );
+    gauge(
+        "sloppod.runtime.mcp_streams",
+        "How many sessions' /mcp streams of tool changes are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.mcp_streams.get()),
+    );
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use chrono::Duration;
@@ -473,51 +520,4 @@ pub(crate) mod tests {
             running.in_turn[0].attributes
         );
     }
-}
-
-/// The gauges of what this replica holds (ADR 38): its hub's entries and its open connections, each with the
-/// replica's id, so replicas can be told apart and their spread of sessions seen.
-fn register_replica(meter: &Meter, state: &AppState) {
-    let gauge = |name: &'static str,
-                 description: &'static str,
-                 unit: &'static str,
-                 read: Box<dyn Fn(&AppState) -> usize + Send + Sync>| {
-        let state = state.clone();
-        meter
-            .u64_observable_gauge(name)
-            .with_description(description)
-            .with_unit(unit)
-            .with_callback(move |observer| {
-                let replica = [KeyValue::new(
-                    "sloppod.runtime.replica",
-                    state.replica.to_string(),
-                )];
-                observer.observe(read(&state) as u64, &replica);
-            })
-            .build()
-    };
-    gauge(
-        "sloppod.runtime.hub_sessions",
-        "How many sessions the replica's hub holds live state for",
-        "{session}",
-        Box::new(|state| state.hub.entries()),
-    );
-    gauge(
-        "sloppod.runtime.links",
-        "How many supervisor links are open to the replica",
-        "{connection}",
-        Box::new(|state| state.connections.links.get()),
-    );
-    gauge(
-        "sloppod.runtime.acp_connections",
-        "How many UI connections (/acp) are open to the replica",
-        "{connection}",
-        Box::new(|state| state.connections.acp.get()),
-    );
-    gauge(
-        "sloppod.runtime.mcp_streams",
-        "How many sessions' /mcp streams of tool changes are open to the replica",
-        "{connection}",
-        Box::new(|state| state.connections.mcp_streams.get()),
-    );
 }

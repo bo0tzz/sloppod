@@ -95,7 +95,9 @@ mod tests {
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_replica_is_alive_while_its_heartbeat_is_recent(db: PgPool) {
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        register(&db, a, Some("10.0.0.1".parse().unwrap())).await.unwrap();
+        register(&db, a, Some("10.0.0.1".parse().unwrap()))
+            .await
+            .unwrap();
         register(&db, b, None).await.unwrap();
         let ids = |rows: Vec<ReplicaRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(alive(&db).await.unwrap()), [a, b]);
@@ -111,7 +113,10 @@ mod tests {
 
         drain(&db, a).await.unwrap();
         let rows = alive(&db).await.unwrap();
-        assert!(rows.iter().find(|r| r.id == a).unwrap().draining, "a draining replica is still alive");
+        assert!(
+            rows.iter().find(|r| r.id == a).unwrap().draining,
+            "a draining replica is still alive"
+        );
         assert!(!rows.iter().find(|r| r.id == b).unwrap().draining);
 
         deregister(&db, a).await.unwrap();
@@ -124,11 +129,13 @@ mod tests {
         let (dead, alive_) = (Uuid::now_v7(), Uuid::now_v7());
         register(&db, dead, None).await.unwrap();
         register(&db, alive_, None).await.unwrap();
-        sqlx::query("update runtime_replicas set heartbeat_at = now() - interval '25 hours' where id = $1")
-            .bind(dead)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "update runtime_replicas set heartbeat_at = now() - interval '25 hours' where id = $1",
+        )
+        .bind(dead)
+        .execute(&db)
+        .await
+        .unwrap();
         assert_eq!(forget_dead(&db).await.unwrap(), 1);
         assert_eq!(forget_dead(&db).await.unwrap(), 0);
         assert!(heartbeat(&db, alive_).await.unwrap());
