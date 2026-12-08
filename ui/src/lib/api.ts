@@ -75,6 +75,10 @@ export type Session = {
   status?: { text: string; at: string };
   /** How far along its agent's latest plan is (ADR 35): entries done, of how many, and the one in progress. */
   plan?: { done: number; total: number; current?: string };
+  /** How many waits its agent has open (`wait_for`, #72): `api.listWaits` lists them. */
+  waits?: number;
+  /** How many times one of its waits fired and asked it to act. */
+  condition_wakes?: number;
 };
 
 export type Doing = { kind: 'tool' | 'message'; text: string; at: string };
@@ -199,6 +203,18 @@ export type Highlight = {
   /** When the agent took it back (it was wrong, or no longer applies): no longer open, and kept in the chat with why. */
   retracted_at?: string;
   retraction_reason?: string;
+};
+
+/** A wait the agent set with `wait_for` (#72): the first of its timer and its events to fire ends it. */
+export type Wait = {
+  id: string;
+  /** What the agent waits for, as it told the user. */
+  reason: string;
+  /** When its timer runs out. */
+  until: string;
+  /** GitHub webhook events that also end it, each where its CEL `filter` holds of the delivery. */
+  events: { event: string; repo: string; filter?: string }[];
+  created_at: string;
 };
 
 /** One value the secret form asks for, for the placeholder `{{secret:NAME}}` of the same name. */
@@ -1110,6 +1126,9 @@ export const api = {
   setRead: (session: string, seq: number) =>
     call<{ seq: number }>('PUT', `/sessions/${encodeURIComponent(session)}/read`, { seq }),
   listWorkDone: (session: string) => call<WorkDone[]>('GET', `/sessions/${encodeURIComponent(session)}/work-done`),
+  listWaits: (session: string) => call<Wait[]>('GET', `/sessions/${encodeURIComponent(session)}/waits`),
+  endWait: (session: string, wait: string) =>
+    call<Wait>('DELETE', `/sessions/${encodeURIComponent(session)}/waits/${encodeURIComponent(wait)}`),
   listSecretRequests: (session: string) =>
     call<SecretRequest[]>('GET', `/sessions/${encodeURIComponent(session)}/secret-requests`),
   /** Sends the sealed file, and only that: never the values it was sealed from. */

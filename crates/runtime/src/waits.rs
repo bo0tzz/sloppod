@@ -1,0 +1,780 @@
+//! Sessions wait for a time or a GitHub event (#72, ADR 5). The agent sets a wait with `wait_for`: a reason, a timer
+//! and, optionally, webhook events, each with a CEL filter on its payload. Its conditions are alternatives: the first to
+//! fire ends the wait, and the session is told as news it has to act on, which wakes it if it's parked. A session with
+//! an open wait parks once it's quiet for a minute, unless the user woke it or wrote to it since; it doesn't settle,
+//! and isn't archived by time. Waits end only when they fire or are cleared (`stop_waiting`, the user, archiving): news,
+//! messages and waking clear nothing. Every wait has a timer, since webhooks get missed.
+
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sloppod_contracts::{SessionRole, same_repo};
+use sloppod_db::waits::{self, WaitRow};
+use sloppod_protocol::api::WaitEvent;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::api::{ApiError, ApiResult, not_found};
+use crate::users::User;
+use crate::webhooks::Delivery;
+use crate::{AppState, db, lifecycle};
+
+pub const WAIT_FOR: &str = "wait_for";
+pub const STOP_WAITING: &str = "stop_waiting";
+pub const LIST_WAITS: &str = "list_waits";
+
+/// How long a wait's reason may be, in characters: it's shown to the user.
+const REASON_LIMIT: usize = 300;
+/// How many events one wait may listen for.
+const EVENTS_LIMIT: usize = 10;
+/// How long a filter may be, in characters.
+const FILTER_LIMIT: usize = 1000;
+/// How long a filter may take on one delivery: CEL always ends, but a payload can be large.
+const FILTER_TIME: Duration = Duration::from_millis(100);
+/// How much of a delivery's payload the session is told, in characters.
+const PAYLOAD_LIMIT: usize = 4000;
+/// How much of each text in it, in characters.
+const TEXT_LIMIT: usize = 500;
+/// How often timers are checked: about when they run out, rather than at the minute.
+const EVERY: Duration = Duration::from_secs(60);
+/// How long a session with an open wait has to have been quiet before it parks.
+const PARK_AFTER: chrono::Duration = chrono::Duration::minutes(1);
+
+/// Whether a session has the wait tools: work sessions and sub-sessions, not reviewers.
+pub fn offered(role: &SessionRole) -> bool {
+    matches!(role, SessionRole::Work | SessionRole::SubSession { .. })
+}
+
+pub fn tools(role: &SessionRole) -> Vec<Value> {
+    if !offered(role) {
+        return Vec::new();
+    }
+    vec![
+        json!({
+            "name": WAIT_FOR,
+            "description": "Wait for something outside this session: a time, or a GitHub event on a repository. Once you've set a wait and gone quiet for a minute (nothing queued, no permission request open, none of your commands running), the session parks; an open question or a pending proposal doesn't hold it up, since their outcomes wake it anyway. The first of the wait's conditions to fire ends the wait and wakes the session with a notice naming the wait and what fired, for you to act on. A wait is one-shot: once it has fired it's over, so set a new one if you still need to wait. Every wait has a timer, since webhooks get missed: `until`, or the deployment's default (a week, unless it's set otherwise) without it; the reply says when it runs out. When the timer fires first, check for yourself whether what you waited for happened. You can hold several waits at once. News, messages and the user waking the session don't end a wait; only its firing, `stop_waiting`, the user ending it or archiving the session do. While a wait is open the session doesn't settle, so `stop_waiting` what you no longer need before `finish_session`. Say what you wait for in your status (`set_status`) before you go quiet.\n\nEvents come from the owner's GitHub App's webhook: only events the App subscribes to, on repositories it's installed on and this session holds a grant for. For anything else, such as an upstream project's releases on a repository without the App, wait on a time and check then. `filter` is a CEL expression on the delivery's `payload` (and `event`, its name) that has to be true for the event to count; a field the payload lacks makes it false, so guard optional ones with `has()`. Examples:\n- a pull request in another repository merged: {\"event\": \"pull_request\", \"repo\": \"o/other\", \"filter\": \"payload.action == 'closed' && payload.pull_request.number == 42 && payload.pull_request.merged\"}\n- Renovate opened a pull request: {\"event\": \"pull_request\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'opened' && payload.sender.login == 'renovate[bot]'\"}\n- the deploy workflow on main finished: {\"event\": \"workflow_run\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'completed' && payload.workflow_run.name == 'deploy' && payload.workflow_run.head_branch == 'main'\"}\n- issue 7 got a comment or closed, as two events of one wait: {\"event\": \"issue_comment\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'created' && payload.issue.number == 7\"} and {\"event\": \"issues\", \"repo\": \"o/r\", \"filter\": \"payload.action == 'closed' && payload.issue.number == 7\"}\n- a release of one of the owner's repositories: {\"event\": \"release\", \"repo\": \"o/lib\", \"filter\": \"payload.action == 'published'\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "What you wait for and why, a line under 300 characters; the user sees it"},
+                    "until": {"type": "string", "description": "When the timer runs out: an RFC 3339 time, or a duration from now like \"30m\", \"2h\", \"3d\" or \"1w\". At least 10 minutes and at most 30 days away, unless the deployment sets otherwise"},
+                    "events": {
+                        "type": "array",
+                        "maxItems": EVENTS_LIMIT,
+                        "description": "GitHub webhook events that also end the wait, the first one to arrive",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "event": {"type": "string", "description": "The webhook event's name, e.g. pull_request, workflow_run, issue_comment, issues, release"},
+                                "repo": {"type": "string", "description": "owner/name"},
+                                "filter": {"type": "string", "description": "A CEL expression on `payload` (and `event`) that has to be true"},
+                            },
+                            "required": ["event", "repo"],
+                        },
+                    },
+                },
+                "required": ["reason"],
+            },
+        }),
+        json!({
+            "name": STOP_WAITING,
+            "description": "End one of your waits without it firing, e.g. when what you waited for no longer matters or you found out otherwise.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"id": {"type": "string", "description": "The wait's id, from `wait_for` or `list_waits`"}},
+                "required": ["id"],
+            },
+        }),
+        json!({
+            "name": LIST_WAITS,
+            "description": "List this session's open waits, with their ids, reasons, timers and events.",
+            "inputSchema": {"type": "object", "properties": {}},
+        }),
+    ]
+}
+
+pub async fn call(
+    state: &AppState,
+    row: &db::SessionRow,
+    name: &str,
+    arguments: &Value,
+) -> Result<String, String> {
+    match name {
+        WAIT_FOR => wait_for(state, row, arguments).await,
+        STOP_WAITING => stop_waiting(state, row.id, arguments).await,
+        LIST_WAITS => list(state, row.id).await,
+        _ => Err(format!("{name} isn't a wait tool")),
+    }
+}
+
+async fn wait_for(
+    state: &AppState,
+    row: &db::SessionRow,
+    arguments: &Value,
+) -> Result<String, String> {
+    let reason = arguments["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .ok_or("give the `reason` you wait, which the user sees")?;
+    if reason.contains('\n') || reason.chars().count() > REASON_LIMIT {
+        return Err(format!(
+            "keep the reason to one line under {REASON_LIMIT} characters"
+        ));
+    }
+    let now = Utc::now();
+    let limits = Limits::of(state);
+    let until = match arguments["until"].as_str().map(str::trim) {
+        Some(given) if !given.is_empty() => limits.check(parse_until(given, now)?, now)?,
+        _ => now + limits.default,
+    };
+    let events = parse_events(&arguments["events"])?;
+    if !events.is_empty() {
+        check_events(state, row, &events).await?;
+    }
+    let wait = waits::insert(&state.db, row.id, reason, until, &events)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Err(e) = waits::set_parks(&state.db, row.id, true).await {
+        tracing::warn!(session = %row.id, error = %e, "noting a session parks for its waits");
+    }
+    state.events.emit(row.id, crate::events::wait("set"));
+    state.hub.broadcast_session(row.id).await;
+    let events = if events.is_empty() {
+        String::new()
+    } else {
+        format!(", or until {}", describe_events(&events))
+    };
+    Ok(format!(
+        "Waiting (wait {}) until {} at the latest{events}. The session parks once you've been quiet for a minute, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
+        wait.id,
+        time(until)
+    ))
+}
+
+/// When a wait's timer may run out, as the deployment sets it.
+struct Limits {
+    min: chrono::Duration,
+    default: chrono::Duration,
+    max: chrono::Duration,
+}
+
+impl Limits {
+    fn of(state: &AppState) -> Self {
+        Self {
+            min: state.config.wait_min,
+            default: state.config.wait_default,
+            max: state.config.wait_max,
+        }
+    }
+
+    fn check(&self, until: DateTime<Utc>, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+        if until < now + self.min {
+            return Err(format!(
+                "the timer has to be at least {} away",
+                period(self.min)
+            ));
+        }
+        if until > now + self.max {
+            return Err(format!(
+                "the timer can be at most {} away; wait again once it runs out if you still need to",
+                period(self.max)
+            ));
+        }
+        Ok(until)
+    }
+}
+
+/// A period as people write it: `10 minutes`, `7 days`.
+fn period(d: chrono::Duration) -> String {
+    let (n, unit) = if d.num_days() > 0 && d.num_hours() % 24 == 0 {
+        (d.num_days(), "day")
+    } else if d.num_hours() > 0 && d.num_minutes() % 60 == 0 {
+        (d.num_hours(), "hour")
+    } else {
+        (d.num_minutes(), "minute")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// An RFC 3339 time, or a duration from `now` like `30m`, `2h`, `3d` or `1w`.
+fn parse_until(given: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    if let Ok(at) = DateTime::parse_from_rfc3339(given) {
+        return Ok(at.with_timezone(&Utc));
+    }
+    let wrong = || {
+        format!("`until` is an RFC 3339 time or a duration like 30m, 2h, 3d or 1w, not {given:?}")
+    };
+    let split = given
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(wrong)?;
+    let amount: i64 = given[..split].parse().map_err(|_| wrong())?;
+    let duration = match given[split..].trim() {
+        "m" | "min" | "mins" | "minutes" => chrono::Duration::try_minutes(amount),
+        "h" | "hours" => chrono::Duration::try_hours(amount),
+        "d" | "days" => chrono::Duration::try_days(amount),
+        "w" | "weeks" => chrono::Duration::try_weeks(amount),
+        _ => None,
+    }
+    .ok_or_else(wrong)?;
+    now.checked_add_signed(duration).ok_or_else(wrong)
+}
+
+fn parse_events(given: &Value) -> Result<Vec<WaitEvent>, String> {
+    if given.is_null() {
+        return Ok(Vec::new());
+    }
+    let events: Vec<WaitEvent> = serde_json::from_value(given.clone())
+        .map_err(|e| format!("`events` is a list of {{event, repo, filter?}}: {e}"))?;
+    if events.len() > EVENTS_LIMIT {
+        return Err(format!("a wait listens for at most {EVENTS_LIMIT} events"));
+    }
+    events
+        .into_iter()
+        .map(|e| {
+            let filter = e
+                .filter
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty());
+            if let Some(filter) = &filter {
+                if filter.chars().count() > FILTER_LIMIT {
+                    return Err(format!("keep a filter under {FILTER_LIMIT} characters"));
+                }
+                compile(filter)
+                    .map_err(|e| format!("the filter {filter:?} isn't CEL that compiles: {e}"))?;
+            }
+            Ok(WaitEvent {
+                event: e.event.trim().to_owned(),
+                repo: e.repo.trim().to_owned(),
+                filter,
+            })
+        })
+        .collect()
+}
+
+/// Whether the session can listen for `events`: the owner's GitHub App has a webhook, subscribes to each event, and is
+/// installed on each repository, which the session holds a grant for.
+async fn check_events(
+    state: &AppState,
+    row: &db::SessionRow,
+    events: &[WaitEvent],
+) -> Result<(), String> {
+    let context = row.context();
+    for event in events {
+        if !sloppod_contracts::is_repo_name(&event.repo) {
+            return Err(format!("{:?} isn't a repository's owner/name", event.repo));
+        }
+        if !context.repos().any(|r| same_repo(r, &event.repo)) {
+            return Err(format!(
+                "this session holds no grant for {}; ask for one (`request_repository`) to wait on its events",
+                event.repo
+            ));
+        }
+    }
+    let app = state.credentials.github(&row.owner).await.map_err(|_| {
+        "events come from the owner's GitHub App, and they have none; wait on a time instead"
+            .to_owned()
+    })?;
+    if !state
+        .credentials
+        .has_webhook(&row.owner)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("the owner's GitHub App has no webhook secret set in sloppod, so its events don't reach it; wait on a time instead, and tell the user that setting the webhook up (docs/deploy.md) lets sessions wait on events".into());
+    }
+    let subscribed = app
+        .events()
+        .await
+        .map_err(|e| format!("couldn't read which events the GitHub App subscribes to: {e}"))?;
+    for event in events {
+        if !subscribed.contains(&event.event) {
+            return Err(format!(
+                "the GitHub App doesn't subscribe to `{}` events, so none would arrive; it subscribes to: {}",
+                event.event,
+                subscribed.join(", ")
+            ));
+        }
+        match app.installed_on(&event.repo).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "the GitHub App isn't installed on {}, so its events don't reach sloppod; wait on a time and check then",
+                    event.repo
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "couldn't tell whether the GitHub App is installed on {}: {e}",
+                    event.repo
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+static ENV: LazyLock<Arc<cel::Env>> = LazyLock::new(|| Arc::new(cel::Env::stdlib()));
+
+fn compile(filter: &str) -> Result<cel::Program, String> {
+    ENV.compile(filter).map_err(|e| e.to_string())
+}
+
+/// Whether `filter` holds of a delivery of `kind` whose payload is `payload`. One that fails, e.g. on a field the
+/// payload lacks, or takes too long, doesn't.
+fn holds(filter: &str, kind: &str, payload: &cel::Value) -> bool {
+    let Ok(program) = compile(filter) else {
+        return false;
+    };
+    let deadline = cel::Deadline::after(FILTER_TIME);
+    let mut context = cel::Context::with_env(ENV.clone());
+    context.add_variable_from_value("payload", payload.clone());
+    context.add_variable_from_value("event", kind.to_owned());
+    context.set_interrupt(&deadline);
+    matches!(program.execute(&context), Ok(cel::Value::Bool(true)))
+}
+
+fn describe_events(events: &[WaitEvent]) -> String {
+    let each: Vec<String> = events
+        .iter()
+        .map(|e| match &e.filter {
+            Some(filter) => format!("`{}` on {} where `{filter}`", e.event, e.repo),
+            None => format!("`{}` on {}", e.event, e.repo),
+        })
+        .collect();
+    each.join(" or ")
+}
+
+fn time(at: DateTime<Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+async fn stop_waiting(
+    state: &AppState,
+    session: Uuid,
+    arguments: &Value,
+) -> Result<String, String> {
+    let id = arguments["id"]
+        .as_str()
+        .and_then(|s| s.parse::<Uuid>().ok())
+        .ok_or("give the wait's `id`, as `wait_for` or `list_waits` gave it")?;
+    let ended = waits::end(&state.db, session, id, "stopped", None, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("no such open wait of yours; `list_waits` lists them")?;
+    ended_quietly(state, &ended).await;
+    Ok("Stopped: the wait is over without firing.".into())
+}
+
+async fn list(state: &AppState, session: Uuid) -> Result<String, String> {
+    let open = waits::open(&state.db, session)
+        .await
+        .map_err(|e| e.to_string())?;
+    if open.is_empty() {
+        return Ok("No open waits.".into());
+    }
+    let lines: Vec<String> = open
+        .iter()
+        .map(|w| {
+            let events = w.events();
+            let events = if events.is_empty() {
+                String::new()
+            } else {
+                format!(", or {}", describe_events(&events))
+            };
+            format!(
+                "- {}: \"{}\", until {}{events} (set {})",
+                w.id,
+                w.reason,
+                time(w.until),
+                time(w.created_at)
+            )
+        })
+        .collect();
+    Ok(format!("Open waits:\n{}", lines.join("\n")))
+}
+
+/// Notes a wait that ended without firing: its event and span, and the session's count of open waits.
+async fn ended_quietly(state: &AppState, wait: &WaitRow) {
+    trace(state, wait);
+    state.hub.broadcast_session(wait.session_id).await;
+}
+
+/// The event and span of a wait that ended.
+fn trace(state: &AppState, wait: &WaitRow) {
+    let how = wait.ended_how.as_deref().unwrap_or("ended");
+    state.events.emit(wait.session_id, crate::events::wait(how));
+    let mut span = crate::traces::Written::new(
+        "sloppod.session.wait",
+        wait.created_at,
+        wait.ended_at.unwrap_or_else(Utc::now),
+    )
+    .attribute("sloppod.wait.id", wait.id.to_string())
+    .attribute("sloppod.wait.end", how.to_owned())
+    .attribute("sloppod.wait.events", wait.events().len() as i64);
+    if let Some(event) = wait.fired.as_ref().and_then(|f| f["event"].as_str()) {
+        span = span.attribute("sloppod.wait.event", event.to_owned());
+    }
+    state.traces.finished_about(wait.session_id, span);
+}
+
+/// A wait fired: its ending is noted, and its session told.
+async fn fired(state: &AppState, wait: &WaitRow) {
+    trace(state, wait);
+    tracing::info!(session = %wait.session_id, wait = %wait.id, how = ?wait.ended_how, "a wait fired");
+    tell(state, wait).await;
+}
+
+/// Tells a wait's session that it fired, as news it has to act on, which wakes it if it's parked (as news does, so not
+/// a deleted session, a sub-session at its tree's limit, one waiting on a usage limit or one an autopilot run holds:
+/// the notice waits for its next wake), and counts the wake once the session's queue has kept it. Until then the
+/// notice stays with the wait, for [`tell_untold`] to try again, through a restart too.
+async fn tell(state: &AppState, wait: &WaitRow) {
+    let Some(notice) = wait.notice.clone() else {
+        return;
+    };
+    if !state.hub.notify(wait.session_id, notice).await {
+        tracing::warn!(session = %wait.session_id, wait = %wait.id, "a wait's notice wasn't kept; trying again later");
+        return;
+    }
+    match waits::told(&state.db, wait.id).await {
+        Ok(_) => state.hub.broadcast_session(wait.session_id).await,
+        // Told again at the next try: a notice twice is better than none.
+        Err(e) => tracing::warn!(wait = %wait.id, error = %e, "noting a wait's notice was told"),
+    }
+}
+
+/// How long a fired wait's notice is left to the path that fired it before [`tell_untold`] tries it.
+const UNTOLD_AFTER: chrono::Duration = chrono::Duration::minutes(1);
+
+/// Tells the sessions of waits that fired but whose notice wasn't kept: the runtime stopped in between, or keeping
+/// the session's queue failed.
+async fn tell_untold(state: &AppState) {
+    let untold = match waits::untold(&state.db, Utc::now() - UNTOLD_AFTER).await {
+        Ok(untold) => untold,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing fired waits whose sessions weren't told");
+            return;
+        }
+    };
+    for wait in untold {
+        tell(state, &wait).await;
+    }
+}
+
+fn timer_notice(wait: &WaitRow) -> String {
+    let events = wait.events();
+    let before = if events.is_empty() {
+        String::new()
+    } else {
+        format!(", before {}", describe_events(&events))
+    };
+    format!(
+        "sloppod: your wait {} (\"{}\") fired: its timer ran out ({}){before}. Check for yourself whether what you waited for has happened. The wait is over; set a new one with `wait_for` if you still need to wait.",
+        wait.id,
+        wait.reason,
+        time(wait.until)
+    )
+}
+
+fn event_notice(wait: &WaitRow, event: &WaitEvent, payload: &Value) -> String {
+    let action = payload["action"]
+        .as_str()
+        .map(|a| format!(" (action `{a}`)"))
+        .unwrap_or_default();
+    let filter = event
+        .filter
+        .as_ref()
+        .map(|f| format!(" and its filter `{f}` held"))
+        .unwrap_or_default();
+    let url = object_url(&event.event, payload)
+        .map(|u| format!(" {u}"))
+        .unwrap_or_default();
+    format!(
+        "sloppod: your wait {} (\"{}\") fired: a `{}` event{action} came on {}{filter}.{url}\nIts payload, trimmed:\n```json\n{}\n```\nThe wait is over; set a new one with `wait_for` if you still need to wait.",
+        wait.id,
+        wait.reason,
+        event.event,
+        event.repo,
+        trimmed(payload)
+    )
+}
+
+/// The web page of what a delivery is about: a comment or review where it's about one, else its object, else its
+/// repository.
+fn object_url<'a>(kind: &str, payload: &'a Value) -> Option<&'a str> {
+    [
+        "comment",
+        "review",
+        kind,
+        "pull_request",
+        "issue",
+        "release",
+        "workflow_run",
+        "check_run",
+        "discussion",
+    ]
+    .iter()
+    .find_map(|key| payload[*key]["html_url"].as_str())
+    .or_else(|| payload["repository"]["html_url"].as_str())
+}
+
+/// A delivery's payload, without what's in every one and says little (API URLs, node ids, the repository's and
+/// accounts' details), cut to [`PAYLOAD_LIMIT`].
+fn trimmed(payload: &Value) -> String {
+    fn trim(value: &Value) -> Value {
+        match value {
+            // An account: its login says who.
+            Value::Object(o) if o.contains_key("login") && o.contains_key("node_id") => {
+                o["login"].clone()
+            }
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .filter(|(k, _)| {
+                        k.as_str() != "node_id"
+                            && (!k.ends_with("_url") || k.as_str() == "html_url")
+                    })
+                    .map(|(k, v)| (k.clone(), trim(v)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(trim).collect()),
+            // A long text (a pull request's description, say) would leave no room for the rest.
+            Value::String(s) => match s.char_indices().nth(TEXT_LIMIT) {
+                Some((at, _)) => Value::String(format!("{}…", &s[..at])),
+                None => value.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+    let mut payload = payload.clone();
+    if let Some(o) = payload.as_object_mut() {
+        for key in ["organization", "enterprise", "installation"] {
+            o.remove(key);
+        }
+        if let Some(name) = o
+            .get("repository")
+            .and_then(|r| r["full_name"].as_str())
+            .map(str::to_owned)
+        {
+            o.insert("repository".into(), Value::String(name));
+        }
+    }
+    let text = serde_json::to_string_pretty(&trim(&payload)).unwrap_or_default();
+    match text.char_indices().nth(PAYLOAD_LIMIT) {
+        Some((at, _)) => format!("{}\n… (trimmed)", &text[..at]),
+        None => text,
+    }
+}
+
+/// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] and
+/// at startup.
+pub async fn run(state: AppState) {
+    let mut every = tokio::time::interval(EVERY);
+    loop {
+        every.tick().await;
+        tell_untold(&state).await;
+        for wait in end_due(&state.db, Utc::now()).await {
+            fired(&state, &wait).await;
+        }
+    }
+}
+
+/// Ends the waits whose timer has run out by `now`, each with the notice its session gets.
+async fn end_due(db: &PgPool, now: DateTime<Utc>) -> Vec<WaitRow> {
+    let due = match waits::due(db, now).await {
+        Ok(due) => due,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing waits whose timer ran out");
+            return Vec::new();
+        }
+    };
+    let mut ended = Vec::new();
+    for wait in due {
+        let notice = timer_notice(&wait);
+        match waits::end(db, wait.session_id, wait.id, "time", None, Some(&notice)).await {
+            Ok(Some(wait)) => ended.push(wait),
+            // An event or a stop got there first.
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(wait = %wait.id, error = %e, "ending a wait whose timer ran out")
+            }
+        }
+    }
+    ended
+}
+
+/// Ends the waits a delivery fires, and tells their sessions.
+pub async fn delivered(state: &AppState, delivery: &Delivery) {
+    for wait in end_delivered(&state.db, delivery).await {
+        fired(state, &wait).await;
+    }
+}
+
+/// Ends the waits a delivery fires, each with the notice its session gets: those of sessions owned by whoever's
+/// GitHub App signed it, listening for its event on its repository with a filter that holds of it, whose session still
+/// holds a grant for the repository.
+async fn end_delivered(db: &PgPool, delivery: &Delivery) -> Vec<WaitRow> {
+    let Some(repo) = delivery.payload["repository"]["full_name"].as_str() else {
+        return Vec::new();
+    };
+    let listening = match waits::listening(db, &delivery.owners, &delivery.kind, repo).await {
+        Ok(listening) => listening,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing the waits a GitHub delivery may end");
+            return Vec::new();
+        }
+    };
+    if listening.is_empty() {
+        return Vec::new();
+    }
+    let payload = match cel::to_value(&delivery.payload) {
+        Ok(payload) => payload,
+        Err(e) => {
+            tracing::warn!(error = %e, "reading a GitHub delivery for waits' filters");
+            return Vec::new();
+        }
+    };
+    let mut ended = Vec::new();
+    for wait in listening {
+        let Some(event) = wait.events().into_iter().find(|e| {
+            e.event == delivery.kind
+                && same_repo(&e.repo, repo)
+                && e.filter
+                    .as_deref()
+                    .is_none_or(|f| holds(f, &delivery.kind, &payload))
+        }) else {
+            continue;
+        };
+        match db::get_session(db, wait.session_id).await {
+            Ok(Some(session)) if session.context().repos().any(|r| same_repo(r, repo)) => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(wait = %wait.id, error = %e, "reading the session of a wait");
+                continue;
+            }
+        }
+        let what = json!({
+            "event": delivery.kind,
+            "repo": repo,
+            "action": delivery.payload["action"],
+            "url": object_url(&delivery.kind, &delivery.payload),
+        });
+        let notice = event_notice(&wait, &event, &delivery.payload);
+        match waits::end(
+            db,
+            wait.session_id,
+            wait.id,
+            "event",
+            Some(&what),
+            Some(&notice),
+        )
+        .await
+        {
+            Ok(Some(wait)) => ended.push(wait),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(wait = %wait.id, error = %e, "ending a wait an event fired"),
+        }
+    }
+    ended
+}
+
+/// Parks the work sessions, sub-sessions included, that have an open wait and have been quiet for [`PARK_AFTER`],
+/// unless the user woke them or wrote to them since they last set a wait or were woken for news. The hub's quiet check
+/// says whether something of the agent's (a turn, the queue, a permission request, a command) keeps one up.
+pub async fn park(state: &AppState) {
+    let sessions = match waits::to_park(&state.db, Utc::now() - PARK_AFTER).await {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::warn!(error = %e, "listing sessions to park for their waits");
+            return;
+        }
+    };
+    for session in sessions {
+        match lifecycle::park_quiet(state, &session, "waiting").await {
+            Ok(true) => tracing::info!(session = %session.id, "parked a session for its waits"),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::info!(session = %session.id, error = %e, "not parking a waiting session now")
+            }
+        }
+    }
+}
+
+/// Ends all of a session's open waits, as archiving it by hand does, and tells its agent, as information only.
+pub async fn end_all(state: &AppState, session: Uuid, how: &str, why: &str) {
+    let ended = match waits::end_all(&state.db, session, how).await {
+        Ok(ended) => ended,
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "ending a session's waits");
+            return;
+        }
+    };
+    if ended.is_empty() {
+        return;
+    }
+    for wait in &ended {
+        trace(state, wait);
+    }
+    let ids: Vec<String> = ended.iter().map(|w| w.id.to_string()).collect();
+    state
+        .hub
+        .notify_info(
+            session,
+            format!("sloppod: {why}, which ended your waits {}.", ids.join(", ")),
+        )
+        .await;
+    state.hub.broadcast_session(session).await;
+}
+
+/// `GET /sessions/{id}/waits`: the session's open waits, the soonest timer first.
+pub async fn list_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    let open: Vec<_> = waits::open(&state.db, id)
+        .await?
+        .iter()
+        .map(WaitRow::to_api)
+        .collect();
+    Ok(Json(open))
+}
+
+/// `DELETE /sessions/{id}/waits/{wait}`: the user ends one of the session's open waits. Its agent is told, as
+/// information only.
+pub async fn end_api(
+    State(state): State<AppState>,
+    User(user): User,
+    Path((id, wait)): Path<(Uuid, Uuid)>,
+) -> ApiResult<impl IntoResponse> {
+    db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    let ended = waits::end(&state.db, id, wait, "ended", None, None)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such open wait".into()))?;
+    ended_quietly(&state, &ended).await;
+    state
+        .hub
+        .notify_info(
+            id,
+            format!(
+                "sloppod: the user ended your wait {} (\"{}\"); it won't fire.",
+                ended.id, ended.reason
+            ),
+        )
+        .await;
+    Ok(Json(ended.to_api()))
+}
+
+#[cfg(test)]
+mod tests;

@@ -623,6 +623,42 @@ test("a session from before repositories were tracked can be opened to the user'
   await expect(verify).toHaveCount(0);
 });
 
+test('the sidebar lists what the agent waits for, and the user can end a wait', async ({ page }) => {
+  const id = await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const panel = await sessionDetails(page);
+  await expect(panel.getByTestId('session-waits')).toHaveCount(0);
+
+  const until = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  await page.request.post(`/_mock/wait?session=${id}`, {
+    data: {
+      reason: 'The deploy workflow on main to finish',
+      until,
+      events: [{ event: 'workflow_run', repo: 'bo0tzz/sloppod', filter: "payload.action == 'completed'" }],
+      wakes: 2,
+    },
+  });
+  await page.request.post(`/_mock/wait?session=${id}`, {
+    data: { reason: 'Check back on the release', until: new Date(Date.now() + 86_400_000).toISOString() },
+  });
+  const waits = panel.getByTestId('wait');
+  await expect(waits).toHaveCount(2);
+  // The soonest timer first.
+  await expect(waits.first().getByTestId('wait-reason')).toHaveText('Check back on the release');
+  await expect(waits.first().getByTestId('wait-until')).toContainText('until');
+  const deploy = waits.filter({ hasText: 'The deploy workflow on main to finish' });
+  await expect(deploy.getByTestId('wait-events')).toContainText("workflow_run on bo0tzz/sloppod where payload.action == 'completed'");
+  await expect(deploy.getByTestId('wait-until')).toContainText('or until');
+  await expect(deploy.getByTestId('wait-until')).toHaveAttribute('datetime', until);
+  await expect(panel.getByTestId('condition-wakes')).toHaveText('Waits have woken it 2 times.');
+
+  await deploy.getByRole('button', { name: 'End' }).click();
+  await expect(waits).toHaveCount(1);
+  const listed = await (await page.request.get(`/api/v1/sessions/${id}/waits`)).json();
+  expect(listed.map((w: { reason: string }) => w.reason)).toEqual(['Check back on the release']);
+  await page.reload();
+  await expect((await sessionDetails(page)).getByTestId('wait')).toHaveCount(1);
+});
+
 test('a queued message with more than text can be removed but not edited', async ({ page }) => {
   const sessionId = await createSession(page, 'Edit my queue in sloppod');
   await expect(permissionCard(page)).toBeVisible();
