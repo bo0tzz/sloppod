@@ -30,6 +30,15 @@ session:
     minimum: 10m
     default: 7d
     maximum: 30d
+    # A wait's check (#72): a wasm module of the session's the runtime runs every so often. How often it may run at the
+    # most, and what one run may take: time, memory, requests and the size of each answer. How many run at once.
+    checks:
+      everyMin: 15m
+      timeout: 10s
+      memoryMiB: 64
+      requests: 10
+      responseKiB: 1024
+      concurrency: 2
   cpu: ""
   # Also sets how many jobs cargo runs at once in a session pod: one per GiB, at least 2.
   memory: 4Gi

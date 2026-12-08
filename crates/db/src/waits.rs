@@ -1,4 +1,4 @@
-//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time or a GitHub event ends it.
+//! Sessions' waits (#72, ADR 5): what `wait_for` sets, until a time, a GitHub event or a check ends it.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -18,18 +18,30 @@ pub struct WaitRow {
     events: Value,
     pub created_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
-    /// How it ended: `time`, `event`, `stopped`, `ended` or `archived`.
+    /// How it ended: `time`, `event`, `check`, `check_failed`, `stopped`, `ended` or `archived`.
     pub ended_how: Option<String>,
-    /// For one an event ended: which of its events fired, and what the delivery was about.
+    /// For one an event ended: which of its events fired, and what the delivery was about; for one its check ended,
+    /// the run that did.
     pub fired: Option<Value>,
     /// For one that fired: what its session is told, until its queue has taken it (`notified_at`).
     pub notice: Option<String>,
     pub notified_at: Option<DateTime<Utc>>,
+    /// For one with a check: how often it runs, in seconds, what it's given, when it runs next, its latest runs (the
+    /// latest first) and how many in a row have failed.
+    pub check_every_secs: Option<i32>,
+    pub check_config: Option<Value>,
+    pub check_next_at: Option<DateTime<Utc>>,
+    check_runs: Value,
+    pub check_failures: i32,
 }
 
 impl WaitRow {
     pub fn events(&self) -> Vec<api::WaitEvent> {
         serde_json::from_value(self.events.clone()).unwrap_or_default()
+    }
+
+    pub fn check_runs(&self) -> Vec<api::WaitCheckRun> {
+        serde_json::from_value(self.check_runs.clone()).unwrap_or_default()
     }
 
     pub fn to_api(&self) -> api::Wait {
@@ -41,11 +53,32 @@ impl WaitRow {
             created_at: self.created_at.to_rfc3339(),
             ended_at: self.ended_at.map(|at| at.to_rfc3339()),
             ended: self.ended_how.clone(),
+            check: self.check_every_secs.map(|every| api::WaitCheck {
+                every_secs: every.max(0) as u32,
+                config: self.check_config.clone().unwrap_or(Value::Null),
+                next_at: self
+                    .check_next_at
+                    .filter(|_| self.ended_at.is_none())
+                    .map(|at| at.to_rfc3339()),
+                failures: self.check_failures.max(0) as u32,
+                runs: self.check_runs(),
+            }),
         }
     }
 }
 
-const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at";
+const COLUMNS: &str = "id, session_id, reason, until, events, created_at, ended_at, ended_how, fired, notice, notified_at, \
+     check_every_secs, check_config, check_next_at, check_runs, check_failures";
+
+/// A check a wait is set with: its module, how often it runs, what it's given, and its first run, which `wait_for`
+/// made as it set the wait.
+pub struct NewCheck<'a> {
+    pub module: &'a [u8],
+    pub every_secs: i32,
+    pub config: &'a Value,
+    pub next_at: DateTime<Utc>,
+    pub first_run: &'a api::WaitCheckRun,
+}
 
 pub async fn insert(
     db: &PgPool,
@@ -53,18 +86,90 @@ pub async fn insert(
     reason: &str,
     until: DateTime<Utc>,
     events: &[api::WaitEvent],
+    check: Option<&NewCheck<'_>>,
 ) -> sqlx::Result<WaitRow> {
     let events = serde_json::to_value(events).expect("wait events serialize");
-    sqlx::query_as(AssertSqlSafe(format!(
-        "insert into session_waits (id, session_id, reason, until, events) values ($1, $2, $3, $4, $5) \
-         returning {COLUMNS}"
+    let mut tx = db.begin().await?;
+    let wait: WaitRow = sqlx::query_as(AssertSqlSafe(format!(
+        "insert into session_waits (id, session_id, reason, until, events, check_every_secs, check_config, \
+           check_next_at, check_runs, check_failures) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, coalesce($9, '[]'::jsonb), $10) returning {COLUMNS}"
     )))
     .bind(Uuid::now_v7())
     .bind(session)
     .bind(reason)
     .bind(until)
     .bind(events)
-    .fetch_one(db)
+    .bind(check.map(|c| c.every_secs))
+    .bind(check.map(|c| c.config))
+    .bind(check.map(|c| c.next_at))
+    .bind(check.map(|c| Value::Array(vec![serde_json::to_value(c.first_run).expect("a run serializes")])))
+    .bind(check.map_or(0, |c| i32::from(c.first_run.error.is_some())))
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Some(check) = check {
+        sqlx::query("insert into session_wait_modules (wait_id, module) values ($1, $2)")
+            .bind(wait.id)
+            .bind(check.module)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(wait)
+}
+
+/// The module of wait `id`'s check.
+pub async fn module(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar("select module from session_wait_modules where wait_id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// How many of a check's runs a wait keeps.
+const RUNS_KEPT: i64 = 10;
+
+/// Takes the open waits whose check is due by `now`, at most `limit` of them, setting each one's next run `every`
+/// later and up to a tenth of that more, so runs set together spread out; not those of deleted sessions. Another
+/// runtime taking them at once takes others.
+pub async fn take_due_checks(
+    db: &PgPool,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> sqlx::Result<Vec<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set check_next_at = $1 + make_interval(secs => check_every_secs * (1 + random() / 10)) \
+         where id in (select id from session_waits w where ended_at is null and check_next_at <= $1 \
+           and exists (select 1 from sessions s where s.id = w.session_id and s.deleted_at is null) \
+           order by check_next_at limit $2 for update skip locked) \
+         returning {COLUMNS}"
+    )))
+    .bind(now)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Keeps a run of open wait `id`'s check, the latest first, and counts the runs that failed in a row; `None` once the
+/// wait has ended.
+pub async fn record_check(
+    db: &PgPool,
+    id: Uuid,
+    run: &api::WaitCheckRun,
+) -> sqlx::Result<Option<WaitRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update session_waits set \
+           check_runs = (select coalesce(jsonb_agg(r order by i), '[]'::jsonb) \
+             from jsonb_array_elements(jsonb_build_array($2::jsonb) || check_runs) with ordinality as t(r, i) \
+             where i <= $3), \
+           check_failures = case when $4 then check_failures + 1 else 0 end \
+         where id = $1 and ended_at is null returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(serde_json::to_value(run).expect("a run serializes"))
+    .bind(RUNS_KEPT)
+    .bind(run.error.is_some())
+    .fetch_optional(db)
     .await
 }
 

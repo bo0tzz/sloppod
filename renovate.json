@@ -211,6 +211,20 @@
       "automerge": false
     },
     {
+      "description": "Extism runs agent-written wait checks in the runtime, whose HTTP and log functions sloppod replaces (#72); wasmparser checks modules at wasmtime's version. Reviewed, together",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "extism",
+        "wasmparser",
+        "wat"
+      ],
+      "groupName": "Extism + wasm tools",
+      "separateMajorMinor": false,
+      "automerge": false
+    },
+    {
       "description": "tonic and prost move together (opentelemetry-proto pins them)",
       "matchManagers": [
         "cargo"

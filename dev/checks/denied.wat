@@ -1,0 +1,20 @@
+;; A wait's check (#72) for dev/e2e.sh that asks for https://example.com/, which no grant of the session's reaches.
+(module
+  (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+  (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+  (import "extism:host/env" "length" (func $length (param i64) (result i64)))
+  (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+  (import "extism:host/env" "http_request" (func $http_request (param i64 i64) (result i64)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "{\"url\": \"https://example.com/\"}")
+  (func (export "check") (result i32)
+    (local $request i64) (local $body i64) (local $i i32)
+    (local.set $request (call $alloc (i64.const 31)))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (i32.const 31)))
+      (call $store_u8 (i64.add (local.get $request) (i64.extend_i32_u (local.get $i))) (i32.load8_u (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next)))
+    (local.set $body (call $http_request (local.get $request) (i64.const 0)))
+    (call $output_set (local.get $body) (call $length (local.get $body)))
+    (i32.const 0)))

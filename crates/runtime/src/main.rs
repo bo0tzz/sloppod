@@ -446,6 +446,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(pulls::run(state.clone()));
     tokio::spawn(highlights::run(state.clone()));
     tokio::spawn(waits::run(state.clone()));
+    tokio::spawn(waits::check::run_due(state.clone()));
     tokio::spawn(proposals::follow_undecided(state.clone()));
     tokio::spawn(work::follow::run(
         state.db.clone(),
