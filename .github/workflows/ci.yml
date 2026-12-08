@@ -190,12 +190,19 @@ jobs:
       - name: The chart leaves the runtime's build to its image
         run: |
           ! helm template charts/sloppod --set image.tag=v0.0.0 --set session.image.tag=v0.0.0 \
-            --set database.existingSecret=db --set masterKey.existingSecret=key | grep -q 'name: SLOPPOD_BUILD'
+            --set database.existingSecret=db --set masterKey.existingSecret=key \
+            --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3 | grep -q 'name: SLOPPOD_BUILD'
+      # A bucket is required, like the database (ADR 34): the chart doesn't render without one.
+      - name: The chart requires a bucket
+        run: |
+          ! out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key 2>&1)
+          grep -q "blobs.s3.bucket and blobs.s3.existingSecret are required" <<< "$out"
       # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
       - name: The chart renders its dashboards and alert rules
         run: |
           for kind in VMRule PrometheusRule; do
             out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key \
+              --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3 \
               --set telemetry.dashboards.enabled=true --set telemetry.alerts.enabled=true \
               --set telemetry.alerts.kind=$kind)
             [ "$(grep -c 'grafana_dashboard: "1"' <<< "$out")" = 3 ]

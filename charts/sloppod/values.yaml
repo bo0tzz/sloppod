@@ -65,6 +65,23 @@ masterKey:
   existingSecret: ""
   secretKey: master-key
 
+# The S3-compatible bucket the runtime keeps blobs in (ADR 34), such as copies of the files sessions show, so they can
+# still be shown while a session is parked. Required, like the database: the runtime checks at startup that it can write
+# to the bucket, and doesn't start otherwise. Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket;
+# what's in it is a cache the runtime can lose, so it needs no backup. See docs/deploy.md.
+blobs:
+  s3:
+    # The S3 API's URL, e.g. http://garage.storage.svc:3900. Empty for AWS itself, by `region`.
+    endpoint: ""
+    bucket: ""
+    region: us-east-1
+    # Name the bucket in the path rather than the host, as most servers in a cluster (Garage, MinIO) need.
+    pathStyle: false
+    # The Secret with the access key, and the keys it's under.
+    existingSecret: ""
+    accessKeyIdKey: access-key-id
+    secretAccessKeyKey: secret-access-key
+
 # Who a request is from (ADR 23): the ID token the gateway forwards, checked against the identity provider's keys.
 auth:
   oidc:

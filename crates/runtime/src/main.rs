@@ -2,6 +2,7 @@ mod acp;
 mod adapter;
 mod api;
 mod authz;
+mod blobs;
 mod autopilot;
 mod board;
 mod checkouts;
@@ -107,6 +108,8 @@ async fn main() -> anyhow::Result<()> {
     let db = db::connect(&config.database_url)
         .await
         .context("connecting to Postgres")?;
+    let blobs: Arc<dyn sloppod_contracts::blob::BlobStore> = Arc::new(blobs::S3::new(&config.blobs_s3)?);
+    blobs::check(blobs.as_ref()).await?;
     let kube = kube::Client::try_default()
         .await
         .context("connecting to Kubernetes")?;
@@ -240,6 +243,7 @@ async fn main() -> anyhow::Result<()> {
         semantic,
         github_events: webhooks::Events::default(),
         sealers: secrets::Sealers::builtin(),
+        blobs,
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use sloppod_accounts::credentials::Credentials;
 use sloppod_base::pods::PodIndex;
 use sloppod_base::proxy;
+use sloppod_contracts::blob::BlobStore;
 use sloppod_contracts::{Enforcer, PlacementBackend, RequestPolicy};
 use sloppod_db::semantic;
 use sloppod_enforcer::{Cilium, tls};
@@ -90,6 +91,8 @@ pub struct Inner {
     pub github_events: webhooks::Events,
     /// The sealers secrets a session asks for are sealed with (ADR 36).
     pub sealers: secrets::Sealers,
+    /// Where large bytes the runtime can lose are kept, such as copies of shown files (ADR 34).
+    pub blobs: Arc<dyn BlobStore>,
 }
 
 #[derive(Clone)]

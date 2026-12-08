@@ -4,7 +4,7 @@ A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs 
 
 ## Layout
 
-- `crates/contracts`: extension-point traits ([ADR 7](docs/adr/0007-extension-points.md)). Built-in implementations register through these like a plugin would; the core never branches on which implementation it has.
+- `crates/contracts`: extension-point traits ([ADR 7](docs/adr/0007-extension-points.md)). Built-in implementations register through these like a plugin would; the core never branches on which implementation it has. The in-memory blob store and the blob-store contract's checks (`blob::Memory`, `blob::conformance`) are behind the `test-util` feature, which the runtime's dev-dependency turns on.
 - `crates/protocol`: wire types for the runtime API and the supervisor link.
 - `crates/accounts`: the credentials the runtime uses on users' behalf (`credentials`: storing, minting and attaching them, ADR 21) and what's left of their usage limits (`quota`: reading reports of them and keeping them; following them, `Quotas`, stays in the runtime). `Credentials::add_github_client` is behind the `test-util` feature, which the runtime's dev-dependency turns on.
 - `crates/base`: the runtime's modules that need nothing of it, for the crates above it: the session proxy, paging, the vault, memini administration, questions, session pods and their placement, operator watches, ToolHive, the built-in capabilities, the credential kinds, the built-in sealers' runtime half (`sealers`, ADR 36) and the API's error type. `Reach::local` (for tests' servers on loopback) is behind the `test-util` feature, which the runtime's dev-dependency turns on.
@@ -29,7 +29,7 @@ A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs 
 - New migrations in `crates/db/migrations` are named by UTC timestamp, `YYYYMMDDHHMMSS_name.sql` (what `sqlx migrate add` makes), not the next number: sessions work on parallel branches, and two of them taking the next number clash. The existing `0001`–`0075` keep their names (renaming an applied migration breaks deployments). sqlx applies every migration not yet recorded, in version order, so one merging after a newer timestamp still runs. A test next to `MIGRATOR` (`crates/db/src/db.rs`) fails on a shared version or a new one that isn't a timestamp.
 - UI: `cd ui && npm ci`, then `npm run check` and `npm run test:e2e` (Playwright against the mock runtime); `mise run ui:check` runs all three. The tests tagged `@scroll` (scrolling and the unread bar) also run in Firefox in CI (`npm run test:e2e:firefox`; it needs the browser's system libraries, so a session pod can't run it).
 - End-to-end on a local cluster, where docker and kind are available:
-  1. `dev/up.sh` creates a kind cluster with Cilium, agent-sandbox and Postgres, plus the `sloppod-db` and `sloppod-master-key` Secrets.
+  1. `dev/up.sh` creates a kind cluster with Cilium, agent-sandbox, Postgres and a Garage S3 server with the runtime's bucket (`dev/blobs.yaml`), plus the `sloppod-db`, `sloppod-blobs` and `sloppod-master-key` Secrets.
   2. `dev/deploy.sh` builds both images, loads them and installs the chart.
   3. Port-forward `svc/sloppod` (e.g. to 18080) and drive it with `sloppodctl` (`cargo build -p sloppod-cli`; set `SLOPPOD_URL`) or the UI. Requests act as the user `dev`.
   4. Add a Claude account and a GitHub App under Settings, or with `sloppodctl add-credential` (see `docs/deploy.md`); they're stored in the database, not in Secrets.

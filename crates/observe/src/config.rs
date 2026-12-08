@@ -236,6 +236,9 @@ pub struct Config {
     #[command(flatten)]
     pub embeddings: Embeddings,
 
+    #[command(flatten)]
+    pub blobs_s3: BlobsS3,
+
     /// A Prometheus-compatible query API the runtime reads its own metrics back from, e.g. VictoriaMetrics'
     /// `http://vm:8428` (#487). Graph autopilot (#543) reads its per-session rate there to pace a run on
     /// an account with usage windows, and can't start one without it.
@@ -265,6 +268,64 @@ pub struct Otlp {
 
     #[arg(long = "otlp-traces", env = "SLOPPOD_OTLP_TRACES")]
     pub traces: Option<String>,
+}
+
+
+/// The S3-compatible bucket the runtime keeps blobs in (ADR 34), such as the copies of files sessions show: Garage,
+/// MinIO or SeaweedFS in the cluster, or a cloud provider's bucket. Required, like the database: the runtime checks at
+/// startup that it can write there, and doesn't start otherwise.
+#[derive(Clone, clap::Args)]
+pub struct BlobsS3 {
+    /// The S3 API's URL, e.g. `http://garage:3900`. Unset, AWS's own for the region.
+    #[arg(long = "blobs-s3-endpoint", env = "SLOPPOD_BLOBS_S3_ENDPOINT")]
+    pub endpoint: Option<String>,
+
+    #[arg(long = "blobs-s3-bucket", env = "SLOPPOD_BLOBS_S3_BUCKET")]
+    pub bucket: String,
+
+    #[arg(
+        long = "blobs-s3-region",
+        env = "SLOPPOD_BLOBS_S3_REGION",
+        default_value = "us-east-1"
+    )]
+    pub region: String,
+
+    /// Name the bucket in the path (`{endpoint}/{bucket}/{key}`) rather than the host (`{bucket}.{endpoint}`), as most
+    /// servers in a cluster need.
+    #[arg(
+        long = "blobs-s3-path-style",
+        env = "SLOPPOD_BLOBS_S3_PATH_STYLE",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub path_style: bool,
+
+    #[arg(
+        long = "blobs-s3-access-key-id",
+        env = "SLOPPOD_BLOBS_S3_ACCESS_KEY_ID",
+        hide_env_values = true
+    )]
+    pub access_key_id: Option<String>,
+
+    #[arg(
+        long = "blobs-s3-secret-access-key",
+        env = "SLOPPOD_BLOBS_S3_SECRET_ACCESS_KEY",
+        hide_env_values = true
+    )]
+    pub secret_access_key: Option<String>,
+}
+
+impl std::fmt::Debug for BlobsS3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobsS3")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("path_style", &self.path_style)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &self.secret_access_key.as_ref().map(|_| "…"))
+            .finish()
+    }
 }
 
 /// The identity provider whose ID tokens, forwarded by the gateway, say who a request is from (ADR 23). Without an
@@ -522,5 +583,37 @@ mod tests {
         assert_eq!(build_name(None), None);
         assert_eq!(build_name(Some(String::new())), None);
         assert_eq!(build_name(Some("4f1a32e".into())), Some("4f1a32e".into()));
+    }
+
+    #[test]
+    fn a_bucket_is_required_and_the_rest_has_defaults() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Only {
+            #[command(flatten)]
+            blobs: super::BlobsS3,
+        }
+        assert!(Only::try_parse_from(["sloppod"]).is_err(), "no bucket");
+        let blobs = Only::try_parse_from(["sloppod", "--blobs-s3-bucket", "sloppod"])
+            .unwrap()
+            .blobs;
+        assert_eq!(blobs.bucket, "sloppod");
+        assert_eq!(blobs.region, "us-east-1");
+        assert!(!blobs.path_style);
+        assert_eq!(blobs.endpoint, None);
+        let blobs = Only::try_parse_from([
+            "sloppod",
+            "--blobs-s3-bucket",
+            "b",
+            "--blobs-s3-path-style",
+            "true",
+            "--blobs-s3-secret-access-key",
+            "hunter2",
+        ])
+        .unwrap()
+        .blobs;
+        assert!(blobs.path_style, "the chart sets it as true or false");
+        assert!(!format!("{blobs:?}").contains("hunter2"), "the secret isn't logged");
     }
 }
