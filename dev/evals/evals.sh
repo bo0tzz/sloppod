@@ -9,7 +9,7 @@ export SLOPPOD_EVAL_TEXTS="${SLOPPOD_EVAL_TEXTS:-$PWD/target/eval-texts.json}"
 rm -f "$SLOPPOD_EVAL_TEXTS"
 cargo test --locked -q -p sloppod-runtime evals::writes_the_texts_for_the_evals -- --ignored --exact >&2
 # In a sloppod session, Claude Code's own login is the session's: the authorizer attaches the account to this
-# placeholder (crates/runtime/src/adapter.rs).
+# placeholder (crates/provisions/src/adapter.rs).
 if [[ -e /workspace/.sloppod/runtime.json && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
   export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-sloppod-placeholder
 fi
