@@ -5327,12 +5327,13 @@ async fn an_adopted_turn_settled_for_its_silence_ends_as_ended() {
 #[tokio::test(start_paused = true)]
 async fn an_agent_that_ignores_the_cancel_too_is_restarted() {
     let mut h = Harness::ready().await;
+    h.agent.allow_restart();
     let settled = settling(&h);
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
     let turn = h.prompt("You're done");
     h.next().await;
     from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
-    let _later = h.prompt("Later");
+    let later = h.prompt("Later");
     wait_for_queue(&h, 1).await;
     tokio::time::sleep(Duration::from_secs(181)).await;
     assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
@@ -5344,13 +5345,85 @@ async fn an_agent_that_ignores_the_cancel_too_is_restarted() {
     assert!(restart_sent(&mut h));
     let answer = turn.await.unwrap().unwrap();
     assert_eq!(answer["stopReason"], "cancelled");
-    assert_eq!(h.hub.turns_ended(h.id).await, (1, Some(TurnEnd::Ended)));
     assert_eq!(settled.lock().unwrap()[0].2, "restarted");
-    // Its message is done with, not kept to be sent again. The one behind it goes on: the harness's link stays, where a
-    // real supervisor's ends with the restart and the message is sent again on the next.
-    assert_eq!(
-        h.queued().await.len(),
-        0,
-        "the next message went to the agent"
+    // Nothing more goes on the old link, and the message behind waits for the next one.
+    tokio::task::yield_now().await;
+    assert!(
+        h.to_agent.try_recv().is_err(),
+        "nothing sent after the restart"
     );
+    assert_eq!(h.queued().await.len(), 1);
+
+    // The restart ends the link; the agent comes back on a new one, which gets the waiting message, and only that.
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let (tx, mut to_new) = mpsc::unbounded_channel();
+    let new = Arc::new(AgentConn::new(tx));
+    h.hub.attach_agent(h.id, new.clone()).await;
+    h.hub
+        .agent_ready(h.id, &new, "agent-session".into(), json!({}), None)
+        .await;
+    let mut prompts = Vec::new();
+    while let Ok(Some(message)) =
+        tokio::time::timeout(Duration::from_millis(100), to_new.recv()).await
+    {
+        if let ToSupervisor::Acp { message } = message
+            && message["method"] == "session/prompt"
+        {
+            prompts.push(message);
+        }
+    }
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompt_text(&prompts[0]), ["Later"]);
+    let answer =
+        json!({"jsonrpc": "2.0", "id": prompts[0]["id"], "result": {"stopReason": "end_turn"}});
+    from_agent(&h.hub, h.id, &new, answer).await;
+    later.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_that_comes_back_after_the_cancel_holds_off_the_restart() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    let _settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("First");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+
+    // The user steers in, and the agent takes the steer without answering the turn.
+    let _next = h.prompt("And another thing");
+    let queued = wait_for_queue(&h, 1).await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let _steer = tokio::spawn(async move { hub.steer_queued(id, json!({"id": queued[0]})).await });
+    let steering = h.next().await;
+    assert_eq!(steering["method"], "_session/steering");
+    h.respond(&steering, json!({"outcome": "steered"})).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(!restart_sent(&mut h));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_the_cancel_just_in_time_holds_off_the_restart() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_restart();
+    let settled = settling(&h);
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let turn = h.prompt("You're done");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, result_usage(None)).await;
+    tokio::time::sleep(Duration::from_secs(181)).await;
+    assert_eq!(sent(&mut h).expect("settled")["method"], "session/cancel");
+    tokio::time::sleep(Duration::from_secs(58)).await;
+    // The answer has reached its reply, though the turn hasn't taken it in yet.
+    h.agent.handle_response(
+        &json!({"jsonrpc": "2.0", "id": request["id"], "result": {"stopReason": "cancelled"}}),
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!restart_sent(&mut h));
+    turn.await.unwrap().unwrap();
+    assert_eq!(settled.lock().unwrap()[0].2, "cancelled");
 }

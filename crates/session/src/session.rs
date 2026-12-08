@@ -371,6 +371,17 @@ impl Live {
             .map(|c| c.running)
     }
 
+    /// Whether any of the agent's work is in flight that a silent turn may be waiting on (#633): a tool call or a
+    /// compaction under way, a permission request or question open, a background task in its own process, or a
+    /// command running by its supervisor's count (or no count yet).
+    fn in_flight(&self, state: &mut LiveState) -> bool {
+        !state.tools.is_empty()
+            || !state.permissions.is_empty()
+            || state.compacting
+            || state.background.in_process(Instant::now()) > 0
+            || self.running_commands() != Some(0)
+    }
+
     /// Nothing of the agent's work is under way any more: its turn ended, or it was replaced, parked or stopped.
     fn end_work(&self, state: &mut LiveState) {
         state.compacting = false;
@@ -3256,9 +3267,9 @@ impl Hub {
     /// (`busy_at`, or a look that found work).
     ///
     /// The cancel goes to the turn's own prompt, decided and sent under the state lock, so nothing the agent sends
-    /// meanwhile is overtaken by it. An agent that doesn't answer it within [`CANCEL_ANSWERED_WITHIN`] is restarted,
-    /// and its turn answered here as cancelled: the message it carried is done with, not sent again, and what waits
-    /// behind it runs on the new agent.
+    /// meanwhile is overtaken by it. An agent that doesn't answer it within [`CANCEL_ANSWERED_WITHIN`], still silent
+    /// and with nothing in flight, is restarted, and its turn answered here as cancelled: the message it carried is
+    /// done with, not sent again, and what waits behind it runs on the new agent.
     async fn settle_if_silent(
         self: Arc<Self>,
         id: Uuid,
@@ -3270,19 +3281,11 @@ impl Hub {
             tokio::time::sleep_until(next).await;
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            if state.silent_since != Some(since)
-                || !state.turn_running
-                || state.force_settled.is_some()
-            {
+            if state.silent_since != Some(since) || !state.turn_running {
                 return;
             }
-            let working = !state.tools.is_empty()
-                || !state.permissions.is_empty()
-                || state.compacting
-                || state.background.in_process(Instant::now()) > 0
-                || live.running_commands() != Some(0);
             let now = tokio::time::Instant::now();
-            if working {
+            if live.in_flight(&mut state) {
                 // Looked at as often as the supervisor reports the commands, so the silence counts from close to
                 // when the work ended.
                 state.busy_at = Some(now);
@@ -3311,19 +3314,36 @@ impl Hub {
         };
         tokio::time::sleep(CANCEL_ANSWERED_WITHIN).await;
         let live = self.live(id);
-        let state = live.state.lock().await;
+        let mut state = live.state.lock().await;
+        // Work that came back meanwhile (a steer, a tool call, an update) ended the silence, and its own end starts
+        // another.
         if state.force_settled != Some(since)
+            || state.silent_since != Some(since)
             || state.prompt_request != Some(request)
-            || !state.runs_on(&agent)
+            || !state.ends_on(&agent)
+            || !agent.can_restart()
+            || live.in_flight(&mut state)
         {
             return;
         }
+        // The agent's own answer, had it come, has taken the reply, and the turn ends with it.
+        let Some(reply) = agent.claim_reply(request) else {
+            return;
+        };
         tracing::warn!(session = %id, "the agent didn't answer the cancel of its silent turn; restarting it");
+        // One transition: the turn's message is done with, so the next link doesn't send it again; nothing more goes
+        // on this link, whose turn's end is the restart's to settle; and the agent is restarted, which ends the link.
+        let held = state
+            .in_flight
+            .iter()
+            .find(|h| h.request == Some(request))
+            .map(|h| h.key);
+        self.release(id, &mut state, held).await;
+        agent.close();
         agent.restart();
-        agent.handle_response(&json!({
-            "id": request,
-            "result": {"stopReason": "cancelled", "_meta": {"sloppod": {"forceSettled": "restarted"}}},
-        }));
+        let _ = reply.send(Ok(json!({
+            "stopReason": "cancelled", "_meta": {"sloppod": {"forceSettled": "restarted"}},
+        })));
     }
 
     /// How a turn ended, from the agent's answer to its prompt, and whether the hub settled it for its silence: then
