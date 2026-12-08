@@ -681,7 +681,7 @@ pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
          join sessions s on s.id = o.session_id \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
          where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
-         order by o.repo, o.number"
+         order by o.repo, o.number, o.proposed_at desc"
     )))
     .fetch_all(db)
     .await

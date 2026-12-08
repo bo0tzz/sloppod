@@ -294,9 +294,10 @@ impl Semantic {
     }
 
     /// Embeds one round of the rows that need it, and says how many it took on. Each row is claimed for `replica`
-    /// first, and those another live replica holds are left to it (ADR 38), so replicas embedding at the same time
-    /// embed different rows. One another replica stored between this one's reading it and claiming it is embedded
-    /// again, which only costs a call: storing it is an upsert.
+    /// first (ADR 38). Rows another live replica holds are left to it, so replicas embedding at the same time embed
+    /// different rows; this replica's own, left by a round that couldn't let them go, it takes again. One another
+    /// replica stored between this one's reading it and claiming it is embedded again, which only costs a call:
+    /// storing it is an upsert.
     pub async fn embed_pending(
         &self,
         db: &PgPool,
@@ -306,7 +307,7 @@ impl Semantic {
         let mut rows: Vec<Pending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select t.session_id, t.seq, t.last_seq, t.role, e.created_at as at, t.body \
              {} and not exists (select 1 from row_claims c \
-               where c.kind = $3 and c.key = {KEY} and not {}) \
+               where c.kind = $3 and c.key = {KEY} and c.claimed_by <> $5 and not {}) \
              order by t.seq desc limit $1",
             pending("join session_events e on e.seq = t.seq"),
             lapsed("c.claimed_by", "$4"),
@@ -315,6 +316,7 @@ impl Semantic {
         .bind(self.skipped())
         .bind(kinds::EMBED)
         .bind(DEAD_AFTER.as_secs_f64())
+        .bind(replica)
         .fetch_all(db)
         .await?;
         if rows.is_empty() {

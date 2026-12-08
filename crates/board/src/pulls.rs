@@ -288,6 +288,7 @@ async fn poll(
         checked.insert(key, Instant::now());
         due.insert(watch_key(&pull));
     }
+    // One watch per pull request: of two proposals that came to the same one, the later's, listed first.
     // Each claimed, and read again under its claim, so another replica watching too checks others, and neither tells
     // a change the other already told (ADR 38).
     let list = || async {
@@ -751,12 +752,18 @@ mod tests {
     /// what it saw over what the replica that claimed it since saw (ADR 38).
     #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
     async fn two_replicas_watching_check_a_pull_request_once(db: sqlx::PgPool) {
+        // Two proposals that came to the same pull request, and another beside it in the same pass.
         opened(&db, 7).await;
+        opened(&db, 7).await;
+        opened(&db, 8).await;
         let list = || async { Ok(db::watched_pulls(&db).await?) };
         let acted =
             sloppod_db::claims::test_util::two_runners(&db, kinds::PULL_WATCH, list, watch_key)
                 .await;
-        assert_eq!(acted, [("o/r#7".to_owned(), 1)].into());
+        assert_eq!(
+            acted,
+            [("o/r#7".to_owned(), 1), ("o/r#8".to_owned(), 1)].into()
+        );
 
         let pull = db::watched_pulls(&db).await.unwrap().remove(0);
         let (old, new) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
