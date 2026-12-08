@@ -987,7 +987,9 @@ fn container_end_notice(
         return None;
     }
     let why = match (ended.reason.as_deref(), &pod.memory_limit) {
-        (Some("OOMKilled"), Some(limit)) => format!(" because it ran out of memory (its limit is {limit})"),
+        (Some("OOMKilled"), Some(limit)) => {
+            format!(" because it ran out of memory (its limit is {limit})")
+        }
         (Some("OOMKilled"), None) => " because it ran out of memory".to_owned(),
         (Some(reason), _) => format!(" ({reason}, exit code {})", ended.exit_code),
         (None, _) => format!(" (exit code {})", ended.exit_code),
@@ -1474,7 +1476,10 @@ mod tests {
 
         let (at, oom) = container_end_notice(&pod(Some("OOMKilled"), ended), now).unwrap();
         assert_eq!(at, ended);
-        assert!(oom.contains("ran out of memory (its limit is 4Gi)"), "{oom}");
+        assert!(
+            oom.contains("ran out of memory (its limit is 4Gi)"),
+            "{oom}"
+        );
         assert!(oom.contains("background ones too"), "{oom}");
         assert!(oom.contains("run less at once"), "{oom}");
 
@@ -1484,7 +1489,10 @@ mod tests {
 
         // One that ended long ago isn't news to an agent starting now, nor is a container that never ended.
         let long_ago = now - chrono::TimeDelta::hours(1);
-        assert_eq!(container_end_notice(&pod(Some("OOMKilled"), long_ago), now), None);
+        assert_eq!(
+            container_end_notice(&pod(Some("OOMKilled"), long_ago), now),
+            None
+        );
         let mut running = pod(None, ended);
         running.container_ended = None;
         assert_eq!(container_end_notice(&running, now), None);

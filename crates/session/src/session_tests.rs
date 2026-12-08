@@ -4977,7 +4977,8 @@ async fn a_container_end_is_news_once() {
     let at = START.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
     assert!(h.hub.first_told_of_container_end(h.id, at));
     assert!(!h.hub.first_told_of_container_end(h.id, at));
-    assert!(h
-        .hub
-        .first_told_of_container_end(h.id, at + chrono::TimeDelta::minutes(30)));
+    assert!(
+        h.hub
+            .first_told_of_container_end(h.id, at + chrono::TimeDelta::minutes(30))
+    );
 }

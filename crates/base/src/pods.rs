@@ -88,7 +88,7 @@ fn session_pod(pods: &[std::sync::Arc<Pod>], session: Uuid) -> Option<SessionPod
                     c.state
                         .as_ref()
                         .and_then(|s| s.terminated.as_ref())
-                        .or(c.last_state.as_ref()?.terminated.as_ref())
+                        .or_else(|| c.last_state.as_ref()?.terminated.as_ref())
                 })
                 .map(|ended| ContainerEnd {
                     reason: ended.reason.clone(),
@@ -353,7 +353,11 @@ mod tests {
         use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 
         let a = Uuid::now_v7();
-        let at = |second| Some(Time(k8s_openapi::jiff::Timestamp::from_second(second).unwrap()));
+        let at = |second| {
+            Some(Time(
+                k8s_openapi::jiff::Timestamp::from_second(second).unwrap(),
+            ))
+        };
         let oom = ContainerState {
             terminated: Some(ContainerStateTerminated {
                 reason: Some("OOMKilled".into()),
