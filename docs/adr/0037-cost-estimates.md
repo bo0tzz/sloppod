@@ -52,6 +52,7 @@ Each candidate was tried on the 93 finished items, leaving each one out and esti
 | Flat mean, as autopilot's need is today | 100% | 2.53× | 38% | 2.18× |
 | Same parent | 61% | 1.72× | 61% | 2.11× |
 | **Nearest ancestor with ≥3, else global** | 100% | **1.69×** | **59%** | 2.18× |
+| Nearest ancestor with ≥3, else global, their mean (for sums, below) | 100% | 1.72× | 53% | 2.18× |
 | Marked unattended or not | 100% | 2.09× | 45% | 2.18× |
 | Design or build (title says ADR, spike, research, measure…) | 100% | 2.14× | 47% | 2.18× |
 | Labels of the linked issue | 17% | 2.83× | 25% | 2.75× |
@@ -77,14 +78,14 @@ The ancestor is the simplest of the useful candidates. It needs no new data, sin
 
 - **A typical figure and the neighbours' spread, with where they come from:** "≈ 5% of a window; half of the 8 items under *Autopilot paces runs well* took 2–12%". The figure is the neighbours' median. The range is their quartiles, which describe the neighbours; it's not a promise about this item. That's why it reads "half of … took", not "will take". On the data, an item's actual cost fell within its neighbours' quartiles 33% of the time, and at or below their upper quartile 62% of the time: few neighbours give a narrow range. The share of a window uses the account the graph's runs go on, or the owner's first Claude account. Without a fit for that account, it's shown in dollars.
 - **A done item shows its actual cost** beside where its estimate was, so the owner can see how good the estimates are.
-- **Too little data: no estimate.** Fewer than 10 costed items in the graph means no estimate at all, only "no estimate yet". Below that, the global median is a guess in disguise. An item worked on by Codex, or whose cost isn't final, shows nothing.
-- **For sums, the mean, not the median.** Cost is skewed: across the 93 items, the sum of their neighbours' medians came to $572 against an actual $928, while the sum of their means came to $966. So a figure that adds items up uses each item's neighbours' mean: the weekly suggestion's cap on ready items, and what a run's sessions need in the last window. A single item's figure shows the median.
+- **Too little data: no estimate.** Fewer than 10 costed items in the graph means no estimate at all, only "no estimate yet". Below that, the global median is a guess in disguise. A done item whose sessions ran on Codex, or whose sessions aren't all in the store, has no actual cost and shows none; an open or ready item has no actual cost yet, but still shows its estimate when the graph has enough data. An item never shows an actual cost until it's final.
+- **For sums, the mean, not the median.** Cost is skewed: across the 93 items, the sum of their neighbours' medians came to $572 against an actual $928, while the sum of their means came to $966. So a figure that adds items up uses each item's neighbours' mean: the weekly suggestion's cap on ready items, and what a run's sessions need in the last window. A single item's figure shows the median. Per item, the mean is nearly as close as the median (off by 1.72× against 1.69×, 53% within a factor of 2 against 59%), but it runs high: the typical item cost 0.84× its neighbours' mean.
 
 ### Where it's used, in order
 
 1. **The work graph.** Done items show their actual cost, and ready and open items their estimate. This comes first because it acts on nothing. It lets the owner judge the estimates before anything depends on them, and the costs it records are what everything after it reads.
 2. **Autopilot.** Two parts:
-   - The flat figures become per-item ones. In the last window, what a session needs is its item's estimate (neighbours' mean) rather than the mean of the run's finished sessions. The weekly suggestion's ready-items cap sums the estimates of the ready items rather than charging each the flat average. On the data, the flat figure is off by 2.53× per item, and the estimate by 1.69×.
+   - The flat figures become per-item ones. In the last window, what a session needs is its item's estimate (neighbours' mean) rather than the mean of the run's finished sessions. The weekly suggestion's ready-items cap sums the estimates of the ready items rather than charging each the flat average. On the data, per item, the flat mean is off by 2.53× (38% within a factor of 2) and the neighbours' mean by 1.72× (53%); over all 93 items, the neighbours' means summed to $966 against an actual $928.
    - In the last window, a run starts the first ready item whose estimate fits what's left, rather than none at all when the next in rank doesn't fit.
 
    This is second because it acts on the estimates, so it waits until the graph has shown them for a while.
@@ -101,7 +102,7 @@ The ancestor is the simplest of the useful candidates. It needs no new data, sin
 
 ### Consequences
 
-- Good: autopilot plans with a figure per item, which on the data is off by 1.69× where its flat average is off by 2.53×.
+- Good: autopilot plans with a figure per item: on the data, its neighbours' mean is off by 1.72× per item where the flat average is off by 2.53×, and adds up to within 4% of the actual total.
 - Good: the owner sees what work costs, by item and by part of the graph, without opening a dashboard.
 - Good: no new data source, and nothing at read time. One small query per finished item, from a reader that exists, into one table.
 - Bad: the estimate is rough. Only 59% of items fall within a factor of two of it, and a few items take most of the spend; none of the candidates saw the $248 item coming. It's for planning in aggregate, not a quote.
