@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::claims::{self, kinds};
+use crate::replicas::{DEAD_AFTER, lapsed};
+
 /// The extension that provides the `vector` type: pgvector's, which VectorChord also brings.
 const EXTENSION: &str = "vector";
 
@@ -276,10 +279,10 @@ impl Semantic {
 
     /// Embeds the rows that need it, newest first, until there are none, then looks again every so often. Errors from
     /// the endpoint are retried with backoff; nothing waits on this, and search says when it's behind.
-    pub async fn run(self: Arc<Self>, db: PgPool) {
+    pub async fn run(self: Arc<Self>, db: PgPool, replica: Uuid) {
         let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(600));
         loop {
-            match self.embed_pending(&db, &mut backoff).await {
+            match self.embed_pending(&db, replica, &mut backoff).await {
                 Ok(0) => tokio::time::sleep(IDLE).await,
                 Ok(_) => {}
                 Err(e) => {
@@ -290,19 +293,51 @@ impl Semantic {
         }
     }
 
-    /// Embeds one round of the rows that need it, and says how many it took on.
-    pub async fn embed_pending(&self, db: &PgPool, backoff: &mut Backoff) -> anyhow::Result<usize> {
-        let rows: Vec<Pending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    /// Embeds one round of the rows that need it, and says how many it took on. Each row is claimed for `replica`
+    /// first, and those another live replica holds are left to it (ADR 38), so replicas embedding at the same time
+    /// embed different rows. One another replica stored between this one's reading it and claiming it is embedded
+    /// again, which only costs a call: storing it is an upsert.
+    pub async fn embed_pending(
+        &self,
+        db: &PgPool,
+        replica: Uuid,
+        backoff: &mut Backoff,
+    ) -> anyhow::Result<usize> {
+        let mut rows: Vec<Pending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select t.session_id, t.seq, t.last_seq, t.role, e.created_at as at, t.body \
-             {} order by t.seq desc limit $1",
-            pending("join session_events e on e.seq = t.seq")
+             {} and not exists (select 1 from row_claims c \
+               where c.kind = $3 and c.key = {KEY} and not {}) \
+             order by t.seq desc limit $1",
+            pending("join session_events e on e.seq = t.seq"),
+            lapsed("c.claimed_by", "$4"),
         )))
         .bind(ROUND)
         .bind(self.skipped())
+        .bind(kinds::EMBED)
+        .bind(DEAD_AFTER.as_secs_f64())
         .fetch_all(db)
         .await?;
         if rows.is_empty() {
             return Ok(0);
+        }
+        let key = |row: &Pending| format!("{}:{}", row.session_id, row.seq);
+        let keys: Vec<String> = rows.iter().map(key).collect();
+        let claimed = claims::take(db, kinds::EMBED, &keys, replica).await?;
+        rows.retain(|row| claimed.contains_key(&key(row)));
+        let embedded = self.embed_claimed(db, &rows, backoff).await;
+        claims::release_all(db, kinds::EMBED, &claimed).await?;
+        embedded?;
+        Ok(rows.len())
+    }
+
+    async fn embed_claimed(
+        &self,
+        db: &PgPool,
+        rows: &[Pending],
+        backoff: &mut Backoff,
+    ) -> anyhow::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
         }
         let texts: Vec<String> = rows.iter().map(|r| opening(&r.body).to_owned()).collect();
         let vectors = self.embed_round(&texts, backoff).await?;
@@ -317,7 +352,7 @@ impl Semantic {
             }
         }
         self.store(db, &embedded).await?;
-        Ok(rows.len())
+        Ok(())
     }
 
     /// The rows the endpoint refused, which aren't sent again until the runtime restarts.
@@ -389,6 +424,9 @@ impl Semantic {
         .await
     }
 }
+
+/// A pending row's key, as its claim names it.
+const KEY: &str = "(t.session_id::text || ':' || t.seq)";
 
 /// A row that needs embedding.
 #[derive(sqlx::FromRow)]

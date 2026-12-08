@@ -416,7 +416,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(autopilot::run_controller(state.clone()));
     tokio::spawn(history::backfill(state.db.clone()));
     if let Some(semantic) = state.semantic.clone() {
-        tokio::spawn(semantic.run(state.db.clone()));
+        tokio::spawn(semantic.run(state.db.clone(), state.replica));
     }
     metrics::start(&state, meters);
     {

@@ -743,7 +743,7 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
 
 /// Keeps what was last seen of a pull request.
 pub async fn save_pull_watch(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repo: &str,
     number: i64,
     session: Uuid,

@@ -25,6 +25,10 @@ pub mod kinds {
     /// Giving up on a copied workspace and placing its session fresh (`lifecycle::sweep_copied_workspaces`), by
     /// session.
     pub const COPIED_WORKSPACE: &str = "copied_workspace";
+    /// Checking a pull request the runtime opened and telling its session what changed (`pulls`), by `repo#number`.
+    pub const PULL_WATCH: &str = "pull_watch";
+    /// Embedding a message for semantic search (`semantic`), by `session_id:seq`.
+    pub const EMBED: &str = "embed";
 }
 
 /// Claims for `replica` those of `keys` that no live replica holds under `kind`, and gives back each one it got with
@@ -65,6 +69,26 @@ pub async fn release(db: &PgPool, kind: &str, key: &str, claim: i64) -> sqlx::Re
         .execute(db)
         .await?;
     Ok(deleted.rows_affected() > 0)
+}
+
+/// Lets go of the claims of `kind` in `claimed`, as [`take`] gave them, that are still current.
+pub async fn release_all(
+    db: &PgPool,
+    kind: &str,
+    claimed: &HashMap<String, i64>,
+) -> sqlx::Result<()> {
+    let (keys, numbers): (Vec<&str>, Vec<i64>) =
+        claimed.iter().map(|(k, n)| (k.as_str(), *n)).unzip();
+    sqlx::query(
+        "delete from row_claims c using unnest($2::text[], $3::bigint[]) as x(key, claim) \
+         where c.kind = $1 and c.key = x.key and c.claim = x.claim",
+    )
+    .bind(kind)
+    .bind(&keys)
+    .bind(&numbers)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Whether `claim` is still the row's claim, holding it so in `conn`'s transaction: an outcome written in the same
