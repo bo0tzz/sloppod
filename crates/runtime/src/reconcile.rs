@@ -223,11 +223,13 @@ mod tests {
 
     use super::*;
 
-    /// A placement backend that runs the pods of the sessions in `running`, whose pods are gone once suspended.
+    /// A placement backend that runs the pods of the sessions in `running`, whose pods are gone once suspended but for
+    /// those in `terminating`.
     #[derive(Default)]
     struct Placement {
         running: Mutex<BTreeSet<String>>,
         suspended: Mutex<Vec<String>>,
+        terminating: Mutex<BTreeSet<String>>,
     }
 
     #[async_trait]
@@ -256,7 +258,8 @@ mod tests {
         }
 
         async fn pod_gone(&self, session_id: &str) -> Result<bool> {
-            Ok(!self.running.lock().unwrap().contains(session_id))
+            Ok(!self.running.lock().unwrap().contains(session_id)
+                && !self.terminating.lock().unwrap().contains(session_id))
         }
 
         async fn sessions(&self) -> Result<Vec<String>> {
@@ -515,6 +518,13 @@ mod tests {
     async fn a_parked_sessions_pod_that_runs_again_is_suspended_and_fenced(db: PgPool) {
         let world = World::new(db);
         let id = world.session(Phase::Parked, true).await;
+        // Its pod takes a while to end once suspended.
+        world
+            .placement
+            .terminating
+            .lock()
+            .unwrap()
+            .insert(id.to_string());
         db::set_released(&world.db, id, true).await.unwrap();
         world.enforcer.set(id, Egress::Applied);
 
