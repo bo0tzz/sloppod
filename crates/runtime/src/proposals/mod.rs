@@ -46,6 +46,31 @@ fn err(e: impl std::fmt::Display) -> Error {
     Error::new(e.to_string())
 }
 
+/// The proposal kinds the runtime has.
+pub fn builtin(
+    db: &sqlx::PgPool,
+    credentials: &Arc<crate::credentials::Credentials>,
+    pushes: &Arc<crate::github::PushLog>,
+) -> ProposalKinds {
+    let mut proposals = ProposalKinds::default();
+    proposals.register(Arc::new(PullRequest::new(credentials.clone())));
+    proposals.register(Arc::new(Stack::new(credentials.clone(), pushes.clone())));
+    proposals.register(Arc::new(Issues::new(credentials.clone())));
+    proposals.register(Arc::new(IssueUpdates::new(credentials.clone())));
+    proposals.register(Arc::new(PullRequestUpdates::new(credentials.clone())));
+    proposals.register(Arc::new(CodeReview::new(credentials.clone())));
+    proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(GrantRequest::new(db.clone())));
+    proposals.register(Arc::new(SessionTag::adding(db.clone())));
+    proposals.register(Arc::new(SessionTag::removing(db.clone())));
+    proposals.register(Arc::new(NewTag::new(db.clone())));
+    proposals.register(Arc::new(ProposeSkill::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(crate::work::agent::WorkPlan::new(db.clone())));
+    proposals
+}
+
 /// The branch a pull request or report is from: the session branch unless one named after it is named.
 pub(crate) fn head_branch<'a>(session_branch: &'a str, named: Option<&'a str>) -> Result<&'a str> {
     let Some(head) = named.map(str::trim).filter(|h| !h.is_empty()) else {

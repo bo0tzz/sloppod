@@ -77,15 +77,33 @@ mod tests {
     /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
     /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
     const PROMPT_BUDGET: usize = 15_925;
-    const TOOLS_BUDGET: usize = 29_263;
+    const TOOLS_BUDGET: usize = 43_775;
 
-    #[test]
-    fn what_every_session_is_given_stays_within_its_budget() {
+    #[tokio::test]
+    async fn what_every_session_is_given_stays_within_its_budget() {
+        use base64::Engine;
+
+        // The proposal kinds only list their tools here: they're never asked to reach the database or GitHub.
+        let db = sqlx::PgPool::connect_lazy("postgres://unused").unwrap();
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let credentials = std::sync::Arc::new(
+            crate::credentials::Credentials::new(
+                db.clone(),
+                crate::vault::Vault::from_base64(&key).unwrap(),
+            )
+            .await
+            .unwrap(),
+        );
+        let proposals = crate::proposals::builtin(&db, &credentials, &std::sync::Arc::default());
         let prompt = crate::adapter::full_prompt().chars().count();
-        let tools: usize = crate::mcp::full_tools(&ProposalKinds::default())
-            .iter()
-            .map(|t| t.to_string().chars().count())
-            .sum();
+        let tools = crate::mcp::full_tools(&proposals);
+        for name in ["propose_pull_request", "propose_stack", "propose_work_plan"] {
+            assert!(
+                tools.iter().any(|t| t["name"] == name),
+                "the budgeted tools lack {name}"
+            );
+        }
+        let tools: usize = tools.iter().map(|t| t.to_string().chars().count()).sum();
         let mut off = Vec::new();
         for (text, size, budget, name) in [
             ("The session prompt", prompt, PROMPT_BUDGET, "PROMPT_BUDGET"),
