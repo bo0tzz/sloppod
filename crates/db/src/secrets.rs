@@ -176,24 +176,52 @@ pub async fn undelivered(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<SecretR
     .await
 }
 
-/// The pod wrote the sealed file (`error` none), replacing one that was there or not, or couldn't. The stored copy
-/// goes either way. None if it was already written: a write the pod was asked for twice is told once.
-pub async fn delivered(
+/// The pod wrote the sealed file, replacing one that was there or not: the stored copy goes. None if it was already
+/// written: a write the pod was asked for twice is told once.
+pub async fn written(
     db: &PgPool,
     session: Uuid,
     id: Uuid,
     replaced: bool,
-    error: Option<&str>,
 ) -> sqlx::Result<Option<SecretRequestRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update secret_requests set sealed = null, delivered_at = case when $4::text is null then now() end, \
-         delivery_error = $4, replaced = $3 \
+        "update secret_requests set sealed = null, delivered_at = now(), delivery_error = null, replaced = $3 \
          where session_id = $1 and id = $2 and sealed is not null returning {COLUMNS}"
     )))
     .bind(session)
     .bind(id)
-    .bind(error.is_none().then_some(replaced))
-    .bind(error)
+    .bind(replaced)
     .fetch_optional(db)
     .await
+}
+
+/// The pod couldn't write the sealed file. The stored copy stays, for the next try (`undelivered`), and the error is
+/// kept; says too whether this is its first failure, the one the agent is told of. None if it was written already.
+pub async fn write_failed(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+    error: &str,
+) -> sqlx::Result<Option<(SecretRequestRow, bool)>> {
+    let mut tx = db.begin().await?;
+    let before: Option<Option<String>> = sqlx::query_scalar(
+        "select delivery_error from secret_requests \
+         where session_id = $1 and id = $2 and sealed is not null for update",
+    )
+    .bind(session)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(before) = before else {
+        return Ok(None);
+    };
+    let row: SecretRequestRow = sqlx::query_as(AssertSqlSafe(format!(
+        "update secret_requests set delivery_error = $2 where id = $1 returning {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(error)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((row, before.is_none())))
 }

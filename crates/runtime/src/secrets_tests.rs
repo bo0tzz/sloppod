@@ -250,16 +250,31 @@ async fn nothing_the_runtime_keeps_sends_or_says_holds_the_value(pool: sqlx::PgP
     assert!(!sent.contains(VALUE), "{sent}");
     assert!(decrypts_to(&sealed, &identity).contains(VALUE));
 
-    let written = secrets::delivered(&pool, session, row.id, false, None)
+    // A write that fails keeps the sealed file for the next try, and only the first failure is told.
+    let missing = "there's no checkout at /workspace/repos/o/r; clone the repository there first";
+    let (failed, first) = secrets::write_failed(&pool, session, row.id, missing)
         .await
         .unwrap()
         .unwrap();
+    assert!(first && failed.sealed.is_some());
+    assert!(written_notice(&failed).contains("The sealed file is kept"));
+    let (_, again) = secrets::write_failed(&pool, session, row.id, missing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again, "a failure told once isn't told again");
+    assert_eq!(secrets::undelivered(&pool, session).await.unwrap().len(), 1);
+    let written = secrets::written(&pool, session, row.id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(written.delivery_error.is_none() && written.delivered_at.is_some());
     assert!(
         written.sealed.is_none(),
         "the stored copy goes once it's written"
     );
     assert!(
-        secrets::delivered(&pool, session, row.id, false, None)
+        secrets::written(&pool, session, row.id, false)
             .await
             .unwrap()
             .is_none()

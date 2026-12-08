@@ -8703,3 +8703,20 @@ test('a secret request declined tells the agent why, and keeps nothing typed', a
   await page.reload();
   await expect(page.getByTestId('secret-card')).toHaveAttribute('data-state', 'declined');
 });
+
+test('a secret field the user leaves empty on purpose is sealed empty', async ({ page }) => {
+  await createSession(page, 'Ask for a secret for sloppod');
+  const card = page.getByTestId('secret-card');
+  await card.getByTestId('secret-field-CLIENT_SECRET').fill('s3cret-value');
+  // A blank input alone isn't an answer.
+  await expect(card.getByTestId('secret-seal')).toBeDisabled();
+  await card.getByTestId('secret-empty-CA').check();
+  await expect(card.getByTestId('secret-field-CA')).toBeDisabled();
+  const sealing = page.waitForRequest((request) => request.url().endsWith('/seal') && request.method() === 'POST');
+  await card.getByTestId('secret-seal').click();
+  const sealed = (JSON.parse((await sealing).postData()!) as { sealed: string }).sealed;
+  await expect(card).toHaveAttribute('data-state', 'sealed');
+  const opened = await sopsDecrypt(sealed);
+  expect(opened).toMatch(/CA: ["']{2}/);
+  expect(opened).toContain('s3cret-value');
+});

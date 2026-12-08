@@ -219,6 +219,27 @@ fn a_sealed_file_that_isnt_the_template_sealed_is_refused() {
             "a comment added",
             sealed.replace("    namespace: admin\n", "    namespace: admin # hunter2\n"),
         ),
+        // The value carried in what sops writes about the file.
+        (
+            "in the version",
+            replace_line(&sealed, "    version: ", "    version: hunter2"),
+        ),
+        (
+            "in lastmodified",
+            replace_line(
+                &sealed,
+                "    lastmodified: ",
+                "    lastmodified: \"hunter2\"",
+            ),
+        ),
+        (
+            "after the age armor",
+            sealed.replacen(
+                "-----END AGE ENCRYPTED FILE-----",
+                "-----END AGE ENCRYPTED FILE-----\n            hunter2",
+                1,
+            ),
+        ),
         ("the plaintext file", plain.clone()),
     ];
     for (what, file) in tampered {
@@ -384,4 +405,13 @@ async fn rules_it_cant_seal_to_all_of_are_refused() {
         e.0.contains("no .sops.yaml on its default branch (main)"),
         "{e}"
     );
+}
+
+/// `text` with its line starting `prefix` replaced by `line`.
+fn replace_line(text: &str, prefix: &str, line: &str) -> String {
+    text.lines()
+        .map(|l| if l.starts_with(prefix) { line } else { l })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
 }

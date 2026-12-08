@@ -60,6 +60,7 @@ prost = "0.14.4"
 rustls = "0.23.46"
 serde_norway = "0.9.42"
 regex = "1.13.1"
+rustix = { version = "1", features = ["fs"] }
 tar = { version = "0.4.46", default-features = false }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }

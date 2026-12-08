@@ -31,13 +31,16 @@
 
   function clear() {
     values = {};
+    empty = {};
   }
   onDestroy(clear);
   $effect(() => {
     if (!open) clear();
   });
 
-  const filled = $derived(request.fields.every((field) => (values[field.name] ?? '') !== ''));
+  /** Fields the user means to leave empty, which a blank input alone doesn't say. */
+  let empty = $state<Record<string, boolean>>({});
+  const filled = $derived(request.fields.every((field) => empty[field.name] || (values[field.name] ?? '') !== ''));
 
   /** A long key (a post-quantum age recipient is about two thousand characters) shown by its start and end. */
   function folded(key: string): string {
@@ -50,7 +53,10 @@
     try {
       const sealer = browserSealer(request.sealer);
       if (!sealer) throw new Error(`this page has no ${request.sealer} sealer`);
-      const sealed = (await sealer).seal(request, { ...values });
+      const typed = Object.fromEntries(
+        request.fields.map((field) => [field.name, empty[field.name] ? '' : (values[field.name] ?? '')]),
+      );
+      const sealed = (await sealer).seal(request, typed);
       await onSeal(request, sealed);
       clear();
     } catch (cause) {
@@ -137,6 +143,7 @@
       }}
     >
       {#each request.fields as field (field.name)}
+        <div class="flex flex-col gap-1">
         <label class="flex flex-col gap-1 text-sm">
           <span class="font-medium">{field.label}</span>
           {#if field.description}
@@ -151,6 +158,7 @@
               autocapitalize="off"
               spellcheck="false"
               data-testid="secret-field-{field.name}"
+              disabled={empty[field.name]}
               value={values[field.name] ?? ''}
               oninput={(event) => (values[field.name] = event.currentTarget.value)}
             ></textarea>
@@ -160,11 +168,17 @@
               class="border-light-300 bg-light rounded-lg border px-3 py-2 font-mono text-sm"
               autocomplete="off"
               data-testid="secret-field-{field.name}"
+              disabled={empty[field.name]}
               value={values[field.name] ?? ''}
               oninput={(event) => (values[field.name] = event.currentTarget.value)}
             />
           {/if}
         </label>
+        <label class="text-muted flex items-center gap-1 text-xs">
+          <input type="checkbox" class="accent-primary" data-testid="secret-empty-{field.name}" bind:checked={empty[field.name]} />
+          Leave it empty
+        </label>
+        </div>
       {/each}
       <div>
         <button type="button" class="text-muted text-xs underline" onclick={() => (showTemplate = !showTemplate)}>

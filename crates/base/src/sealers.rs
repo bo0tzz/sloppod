@@ -467,6 +467,18 @@ fn verify_sealed(sealed: &str, request: &SealRequest, rule: &Rule) -> Result<()>
     verify_block(&block, rule).or_else(|e| refused(&e.0))
 }
 
+/// The version sops writes into a file.
+static SOPS_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+$").expect("a regex"));
+
+/// An age-encrypted data key, all of it: the armor and base64 lines, nothing else.
+static AGE_ARMOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^-----BEGIN AGE ENCRYPTED FILE-----\n(?:[A-Za-z0-9+/=]+\n)+-----END AGE ENCRYPTED FILE-----\n?$",
+    )
+    .expect("a regex")
+});
+
 /// The `sops` block holds only what sops writes there for this rule: an `age` entry for exactly each recipient, the
 /// rule's setting, `lastmodified`, an encrypted `mac` and `version`.
 fn verify_block(block: &Yaml, rule: &Rule) -> Result<()> {
@@ -480,7 +492,10 @@ fn verify_block(block: &Yaml, rule: &Rule) -> Result<()> {
         seen.push(key);
         let ok = match key {
             "age" => true,
-            "lastmodified" | "version" => entry.is_string(),
+            "version" => entry.as_str().is_some_and(|v| SOPS_VERSION.is_match(v)),
+            "lastmodified" => entry
+                .as_str()
+                .is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()),
             "mac" => entry.as_str().is_some_and(|m| ENCRYPTED.is_match(m)),
             "mac_only_encrypted" => rule.mac_only_encrypted && entry.as_bool() == Some(true),
             k if k == setting => entry.as_str() == Some(value.as_str()),
@@ -512,11 +527,7 @@ fn verify_block(block: &Yaml, rule: &Rule) -> Result<()> {
         let recipient = key.get("recipient").and_then(Yaml::as_str);
         let enc = key.get("enc").and_then(Yaml::as_str);
         match (recipient, enc, key.len()) {
-            (Some(r), Some(enc), 2)
-                if enc
-                    .trim_start()
-                    .starts_with("-----BEGIN AGE ENCRYPTED FILE-----") =>
-            {
+            (Some(r), Some(enc), 2) if AGE_ARMOR.is_match(enc) => {
                 recipients.push(r.to_owned());
             }
             _ => {

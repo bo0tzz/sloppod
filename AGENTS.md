@@ -17,7 +17,7 @@ A runtime for coding-agent sessions on Kubernetes. The design lives in the ADRs 
 - `crates/runtime`: the `sloppod` binary. API, ACP proxy, authorizer, and starting and stopping sessions.
 - `crates/supervisor`: `sloppod-supervisor`, the session pod's entrypoint ([ADR 17](docs/adr/0017-in-pod-supervisor.md)).
 - `crates/cli`: `sloppodctl`, a test client.
-- `ui`: the web UI (SvelteKit SPA with @immich/ui), served by the runtime. `ui/mock` is a mock runtime for UI tests. `ui/sealers/sops` is the sops sealer's browser half (ADR 36): sops's own Go packages compiled to WebAssembly (`npm run sealers` builds it into `ui/static/sealers`; the end-to-end tests do that themselves), linking only the age key source (`linked/` stands in for the others). Its Go tests decrypt with the real `sops` (`go -C ui/sealers/sops test ./...`).
+- `ui`: the web UI (SvelteKit SPA with @immich/ui), served by the runtime. `ui/mock` is a mock runtime for UI tests. `ui/sealers/sops` is the sops sealer's browser half (ADR 36): sops's own Go packages compiled to WebAssembly (`npm run sealers` builds it into `ui/static/sealers`; the end-to-end tests do that themselves), linking only the age key source (`_linked/`, which Go's `./...` skips, stands in for the others). Its Go tests decrypt with the real `sops` (`go -C ui/sealers/sops test ./...`).
 - `charts/sloppod`: the Helm chart. `Containerfile` builds both images (`--target runtime`, `--target session`).
 - `docs/api.md` is the contract between the runtime and UIs; `docs/deploy.md` covers deploying.
 - `docs/practice.md` is how we work with sloppod: priorities, talking to the user, running sub-sessions, proposals. Read it before taking on work.

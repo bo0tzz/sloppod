@@ -266,6 +266,10 @@ func TestVerifyRefusesAResultThatIsntTheTemplateSealed(t *testing.T) {
 		"a public value changed": strings.Replace(sealed, "namespace: admin", "namespace: hunter2", 1),
 		"a key added":            strings.Replace(sealed, "    namespace: admin\n", "    namespace: admin\n    leak: hunter2\n", 1),
 		"a comment added":        strings.Replace(sealed, "    namespace: admin\n", "    namespace: admin # hunter2\n", 1),
+		// The value carried in what sops writes about the file.
+		"in the version":      regexp.MustCompile(`(?m)^    version: .*$`).ReplaceAllString(sealed, "    version: hunter2"),
+		"in lastmodified":     regexp.MustCompile(`(?m)^    lastmodified: .*$`).ReplaceAllString(sealed, `    lastmodified: "hunter2"`),
+		"after the age armor": strings.Replace(sealed, "-----END AGE ENCRYPTED FILE-----", "-----END AGE ENCRYPTED FILE-----\n            hunter2", 1),
 	}
 	for name, file := range tampered {
 		if file == sealed {

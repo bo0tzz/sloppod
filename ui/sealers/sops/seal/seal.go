@@ -396,6 +396,58 @@ func fill(value interface{}, valueOf func(string) string) (interface{}, error) {
 // The keys sops writes in its block for an age-only file, besides the rule's own settings.
 var sopsBlock = map[string]bool{"age": true, "lastmodified": true, "mac": true, "version": true}
 
+var (
+	sopsVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	// An age-encrypted data key, all of it: the armor and base64 lines, nothing else.
+	ageArmor = regexp.MustCompile(`^-----BEGIN AGE ENCRYPTED FILE-----\n(?:[A-Za-z0-9+/=]+\n)+-----END AGE ENCRYPTED FILE-----\n?$`)
+)
+
+// blockValue says whether a value in the sops block has the shape sops writes for its key, so nothing else can ride
+// along there: a version number, a time, an encrypted MAC, and recipients each with an armored data key.
+func blockValue(key string, value interface{}) bool {
+	switch key {
+	case "version":
+		s, ok := value.(string)
+		return ok && sopsVersion.MatchString(s)
+	case "lastmodified":
+		switch v := value.(type) {
+		case time.Time:
+			return true
+		case string:
+			_, err := time.Parse(time.RFC3339, v)
+			return err == nil
+		}
+		return false
+	case "mac":
+		s, ok := value.(string)
+		return ok && encrypted.MatchString(s)
+	case "age":
+		keys, ok := value.([]interface{})
+		if !ok || len(keys) == 0 {
+			return false
+		}
+		for _, k := range keys {
+			entry, ok := k.(sops.TreeBranch)
+			if !ok || len(entry) != 2 {
+				return false
+			}
+			for _, item := range entry {
+				s, ok := item.Value.(string)
+				switch {
+				case !ok:
+					return false
+				case item.Key == "recipient":
+				case item.Key == "enc" && ageArmor.MatchString(s):
+				default:
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // Verify checks that the sealed file is the template with everything the rule selects encrypted: the same keys in
 // the same places and no others but the `sops` block; every value the rule leaves alone the template's own; every
 // value it selects ciphertext (or empty, which sops leaves as it is); and a `sops` block of exactly the rule's
@@ -530,6 +582,9 @@ func checkBlock(s sops.Store, sealed string, block interface{}, rule Rule) error
 		}
 		if !sopsBlock[key] {
 			return fmt.Errorf("the sops block has %q, which isn't the rule's", key)
+		}
+		if !blockValue(key, item.Value) {
+			return fmt.Errorf("the sops block's %s isn't what sops writes there", key)
 		}
 	}
 	if len(found) != len(settings) {

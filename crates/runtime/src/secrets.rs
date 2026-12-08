@@ -464,7 +464,8 @@ pub fn written_notice(row: &SecretRequestRow) -> String {
     if let Some(error) = &row.delivery_error {
         return format!(
             "sloppod: the user sealed the secret you asked for (secret request {}), but it couldn't be written at {} in \
-             your checkout of {}: {error}. Fix that and ask again with `{REQUEST}`.",
+             your checkout of {}: {error}. The sealed file is kept: fix that (clone the repository there, say) and it's \
+             written again as your turn ends, and you're told.",
             row.id, row.path, row.repo
         );
     }
@@ -495,7 +496,9 @@ pub fn written_notice(row: &SecretRequestRow) -> String {
     )
 }
 
-/// The pod says it wrote a sealed file, or why it couldn't: the stored copy goes, and the agent is told.
+/// The pod says it wrote a sealed file, or why it couldn't. Written, the stored copy goes and the agent is told. Not,
+/// the copy stays for the next try (as a turn ends, or the pod links again), and the agent is told the first time only,
+/// so a try that fails again as each turn ends doesn't make a turn of its own.
 pub async fn written(
     state: &AppState,
     session: Uuid,
@@ -503,8 +506,14 @@ pub async fn written(
     replaced: bool,
     error: Option<String>,
 ) {
-    let row = match secrets::delivered(&state.db, session, id, replaced, error.as_deref()).await {
-        Ok(Some(row)) => row,
+    let outcome = match &error {
+        None => secrets::written(&state.db, session, id, replaced)
+            .await
+            .map(|row| row.map(|row| (row, true))),
+        Some(error) => secrets::write_failed(&state.db, session, id, error).await,
+    };
+    let (row, tell) = match outcome {
+        Ok(Some(found)) => found,
         Ok(None) => return,
         Err(e) => {
             tracing::warn!(%session, request = %id, error = %e, "recording a sealed file written");
@@ -512,7 +521,9 @@ pub async fn written(
         }
     };
     state.hub.broadcast_secret_request(&row.to_api());
-    state.hub.notify(session, written_notice(&row)).await;
+    if tell {
+        state.hub.notify(session, written_notice(&row)).await;
+    }
 }
 
 #[cfg(test)]
