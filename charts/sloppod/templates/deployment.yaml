@@ -81,6 +81,8 @@ spec:
               value: {{ .Values.session.parkClearAfter | quote }}
             - name: SLOPPOD_SESSION_ARCHIVE_AFTER
               value: {{ .Values.session.archiveAfter | quote }}
+            - name: SLOPPOD_TURN_SETTLE_SILENT_AFTER
+              value: {{ .Values.session.settleSilentTurnAfter | quote }}
             - name: SLOPPOD_WAIT_MIN
               value: {{ .Values.session.waits.minimum | quote }}
             - name: SLOPPOD_WAIT_DEFAULT
@@ -153,6 +155,12 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.publicUrl }}
+            - name: SLOPPOD_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: SLOPPOD_OAUTH_CLIENT_NAME
+              value: {{ .Values.oauth.clientName | quote }}
             {{- with .Values.auth.allowedOrigins }}
             - name: SLOPPOD_ALLOWED_ORIGINS
               value: {{ join "," . | quote }}

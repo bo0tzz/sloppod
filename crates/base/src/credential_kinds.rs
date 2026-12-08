@@ -13,3 +13,7 @@ pub const TOKEN: &str = "token";
 /// An Anthropic-compatible endpoint the owner runs or uses, e.g. a LiteLLM proxy (#461): its base URL and the models
 /// it serves in the config, its key as the secret. Sessions on one of its models reach it through the runtime.
 pub const ENDPOINT: &str = "endpoint";
+/// The owner's sign-in to an MCP server that only takes OAuth, with the runtime as the OAuth client (ADR 21,
+/// 2026-12-08): made only by signing in, for one definition. Its secret is the tokens; the runtime attaches a fresh
+/// access token to sessions' requests to the server.
+pub const OAUTH: &str = "oauth";

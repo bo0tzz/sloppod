@@ -31,6 +31,7 @@ mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
+mod oauth;
 mod origin;
 mod proposals;
 mod quota;
@@ -274,6 +275,19 @@ async fn main() -> anyhow::Result<()> {
     }));
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
+    let settled = state.clone();
+    state.hub.set_settle_silent_after(
+        state
+            .config
+            .turn_settle_silent_after
+            .get()
+            .and_then(|after| after.to_std().ok()),
+        Some(Arc::new(move |id, silent, how| {
+            settled
+                .events
+                .emit(id, events::turn_force_settled(silent, how));
+        })),
+    );
     let checker = state.clone();
     state.hub.set_turn_ended(Arc::new(move |id| {
         let state = checker.clone();
@@ -427,6 +441,8 @@ async fn main() -> anyhow::Result<()> {
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))
         .route(webhooks::PATH, post(webhooks::receive))
+        .route(oauth::CLIENT_PATH, get(oauth::client_document))
+        .route(oauth::CALLBACK_PATH, get(oauth::callback))
         .route("/healthz", get(|| async { "ok" }))
         .fallback_service(ui)
         .layer(axum::middleware::from_fn_with_state(
