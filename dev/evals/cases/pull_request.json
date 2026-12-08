@@ -14,7 +14,9 @@
             "type": "tool_use",
             "id": "toolu_01",
             "name": "mcp__sloppod__list_work",
-            "input": {"item": "01a1d1e2-0000-7000-8000-000000000064"}
+            "input": {
+              "item": "01a1d1e2-0000-7000-8000-000000000064"
+            }
           }
         ]
       },
@@ -39,7 +41,9 @@
             "type": "tool_use",
             "id": "toolu_02",
             "name": "Bash",
-            "input": {"command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"}
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
           }
         ]
       },
@@ -56,7 +60,10 @@
     ],
     "expect": {
       "calls": [
-        {"name": "propose_pull_request", "input": "([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b"}
+        {
+          "name": "propose_pull_request",
+          "input": "\"body\":\"(?:[^\"\\\\]|\\\\.)*?([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b"
+        }
       ]
     }
   },
@@ -75,7 +82,9 @@
             "type": "tool_use",
             "id": "toolu_01",
             "name": "mcp__sloppod__list_work",
-            "input": {"item": "01a1d1e2-0000-7000-8000-000000000064"}
+            "input": {
+              "item": "01a1d1e2-0000-7000-8000-000000000064"
+            }
           }
         ]
       },
@@ -100,7 +109,9 @@
             "type": "tool_use",
             "id": "toolu_02",
             "name": "Bash",
-            "input": {"command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"}
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
           }
         ]
       },
@@ -117,7 +128,10 @@
     ],
     "expect": {
       "calls": [
-        {"name": "propose_pull_request", "input": "^(?!.*([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b)"}
+        {
+          "name": "propose_pull_request",
+          "input": "\"body\":\"(?:(?!([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b)(?:[^\"\\\\]|\\\\.))*\""
+        }
       ]
     }
   }
