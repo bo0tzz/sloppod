@@ -1,8 +1,5 @@
 //! The agents sessions run, each through its ACP adapter (ADR 9).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use sloppod_contracts::{
     AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, NeededCredential, RepoGrant,
@@ -12,8 +9,8 @@ use sloppod_protocol::link::RUNTIME_INFO;
 
 use crate::credentials::{CHATGPT, CLAUDE};
 
-/// Credentials in the pod are placeholders; the authorizer attaches the real ones (ADR 11).
-pub const PLACEHOLDER: &str = "sloppod-placeholder";
+pub use sloppod_state::adapter::{Agents, PLACEHOLDER};
+
 const OAUTH_PLACEHOLDER: &str = "sk-ant-oat01-sloppod-placeholder";
 const MEMINI_PLUGIN: &str = "/opt/sloppod/plugins/memini";
 /// Claude Code's hook for shell commands: the supervisor, which is on every session image, reading the call (#339).
@@ -32,26 +29,6 @@ const DISALLOWED_TOOLS: &[&str] = &[
     "ExitWorktree",
     "AskUserQuestion",
 ];
-
-/// The agents sessions can run, by name.
-#[derive(Default, Clone)]
-pub struct Agents {
-    by_name: HashMap<String, Arc<dyn AgentAdapter>>,
-}
-
-impl Agents {
-    pub fn register(&mut self, adapter: Arc<dyn AgentAdapter>) {
-        self.by_name.insert(adapter.agent(), adapter);
-    }
-
-    pub fn get(&self, agent: &str) -> Option<&Arc<dyn AgentAdapter>> {
-        self.by_name.get(agent)
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
-    }
-}
 
 /// What every agent is told about the session it runs in, in sections that depend on what the session is for
 /// (`SessionRole`). `subagents` says whether the agent has built-in subagents of its own, as Claude Code does, and
@@ -900,6 +877,8 @@ pub(crate) fn full_prompt() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use sloppod_contracts::SessionContext;
 
     use super::*;

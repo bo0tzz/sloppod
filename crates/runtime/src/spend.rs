@@ -31,26 +31,6 @@ pub fn from_key_info(answer: &Value) -> Option<Reading> {
     })
 }
 
-/// A user's spend changed, for their UIs (`_sloppod/spend`).
-pub struct Spending {
-    changed: broadcast::Sender<String>,
-}
-
-impl Default for Spending {
-    fn default() -> Self {
-        Self {
-            changed: broadcast::channel(64).0,
-        }
-    }
-}
-
-impl Spending {
-    /// The owners whose spend changes, as it does.
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
-        self.changed.subscribe()
-    }
-}
-
 /// Keeps a key's reading, taken when its request went out (`at`), unless a reading of a request sent later is kept
 /// already: a poll whose answer comes in after a key's final reading doesn't replace it. Says whether it changed what
 /// was kept.

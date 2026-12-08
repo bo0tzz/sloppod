@@ -13,49 +13,10 @@ use crate::events::{self, Event};
 use crate::{AppState, db};
 
 pub use sloppod_accounts::quota::*;
+pub use sloppod_state::quota::{Change, Quotas};
 
 /// Where the Codex CLI reads a ChatGPT login's limits.
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-
-/// A credential's quota changed, for whoever needs to know at once: the session waits on usage limits, and the
-/// owner's UIs (`_sloppod/quota`).
-#[derive(Debug, Clone)]
-pub struct Change {
-    pub owner: String,
-    pub credential_id: Uuid,
-    /// As it stands now; `None` once the credential is gone.
-    pub quota: Option<Quota>,
-}
-
-pub struct Quotas {
-    http: reqwest::Client,
-    changed: broadcast::Sender<Change>,
-}
-
-impl Quotas {
-    pub fn new() -> anyhow::Result<Self> {
-        Ok(Self {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()?,
-            changed: broadcast::channel(64).0,
-        })
-    }
-
-    /// Every credential's quota as it changes.
-    pub fn subscribe(&self) -> broadcast::Receiver<Change> {
-        self.changed.subscribe()
-    }
-
-    /// Tells whoever follows quotas that a credential's quota is `quota` now, or gone.
-    pub fn send(&self, owner: &str, credential_id: Uuid, quota: Option<Quota>) {
-        let _ = self.changed.send(Change {
-            owner: owner.to_owned(),
-            credential_id,
-            quota,
-        });
-    }
-}
 
 /// Sends an owner's UI connection each change of `owner`'s quotas, as a `_sloppod/quota` notification:
 /// `{credentialId, quota}`, `quota` null once the credential is gone. Ends when the connection does; a connection that

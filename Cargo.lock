@@ -4272,6 +4272,7 @@ dependencies = [
  "sloppod-observe",
  "sloppod-protocol",
  "sloppod-session",
+ "sloppod-state",
  "sloppod-work",
  "sqlx",
  "tar",
@@ -4307,6 +4308,35 @@ dependencies = [
  "sloppod-protocol",
  "sqlx",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "sloppod-state"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "jsonwebtoken",
+ "k8s-openapi",
+ "kube",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-enforcer",
+ "sloppod-github",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sloppod-session",
+ "sqlx",
  "tokio",
  "tracing",
  "uuid",
