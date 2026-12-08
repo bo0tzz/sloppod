@@ -357,6 +357,8 @@ async fn main() -> anyhow::Result<()> {
                 reviews::settle_reviewers(&state).await;
                 lifecycle::roll_images(&state).await;
                 lifecycle::ask_about_commands(&state).await;
+                // Approved proposals a replica that died, or a restart, left behind (ADR 38).
+                proposals::resume_approved(&state).await;
             }
         });
     }

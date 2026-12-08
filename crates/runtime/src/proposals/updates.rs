@@ -5,6 +5,7 @@
 use serde_json::{Map, Value, json};
 use sloppod_contracts::{Error, Result};
 
+use super::Attempt;
 use crate::github::GitHubApp;
 
 pub const MAX_UPDATES: usize = 50;
@@ -174,21 +175,30 @@ pub fn describe(update: &Value, state: Vec<String>) -> String {
     parts.join(", ")
 }
 
-/// The part of an update GitHub treats alike for an issue and a pull request: the comment, then the labels. Carrying
-/// out an approved proposal again (after a restart) repeats only what's harmless to repeat: the comment carries
-/// `marker`, the update's own, and isn't posted again if one with it is there, whoever else said the same (#346).
+/// The part of an update GitHub treats alike for an issue and a pull request: the comment, then the labels. The comment
+/// carries `marker`, the update's own. After an uncertain attempt (ADR 38) it isn't posted again, since GitHub would
+/// post it twice: one with the marker is taken for it, and without one the update fails for the user to check.
+/// Labels are harmless to set again.
 pub async fn comment_and_label(
     app: &GitHubApp,
     repo: &str,
     number: u64,
     update: &Value,
     marker: &str,
+    attempt: Attempt,
 ) -> anyhow::Result<()> {
     if let Some(comment) = update["comment"].as_str() {
-        let comments = app.issue_comments(repo, number).await?;
-        if !comments.iter().any(|c| c.contains(marker)) {
-            app.comment_on_issue(repo, number, &super::marked(comment, marker))
-                .await?;
+        match attempt {
+            Attempt::First => {
+                app.comment_on_issue(repo, number, &super::marked(comment, marker))
+                    .await?;
+            }
+            Attempt::AfterUncertain => {
+                let comments = app.issue_comments(repo, number).await?;
+                if !comments.iter().any(|c| c.contains(marker)) {
+                    anyhow::bail!("{}", super::may_have_been("its comment may have been posted"));
+                }
+            }
         }
     }
     let added: Vec<&str> = update["add_labels"]

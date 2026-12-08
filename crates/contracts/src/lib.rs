@@ -1049,15 +1049,28 @@ pub trait ProposalKind: Send + Sync {
             _ => Ok(payload.clone()),
         }
     }
-    /// Runs the approved action with the runtime's credentials. It can run again for the same `proposal` (a restart
-    /// before its outcome was recorded), so what it does outside sloppod should be recognisable as this proposal's,
-    /// e.g. by marking it with the id, and not done twice.
+    /// Runs the approved action with the runtime's credentials. It runs once per proposal; an attempt cut off before
+    /// its outcome was recorded is followed by `reconcile`, so what it does outside sloppod should be recognisable as
+    /// this proposal's, e.g. by marking it with the id.
     async fn execute(
         &self,
         session: &SessionContext,
         proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value>;
+    /// Carries the proposal out after an attempt whose outcome isn't known (ADR 38): the runtime that made it was
+    /// lost, and its requests may still land. By default `execute` again, for a kind whose effects can't happen twice
+    /// (GitHub refuses a second pull request for the same branches; a grant is kept with the proposal's id). A kind
+    /// whose creates GitHub would repeat, like an issue or a comment, creates nothing: it records what it finds
+    /// carrying its mark, and fails the rest as "may have been carried out; check", for the user to decide.
+    async fn reconcile(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+    ) -> Result<Value> {
+        self.execute(session, proposal, payload).await
+    }
 }
 
 #[cfg(test)]

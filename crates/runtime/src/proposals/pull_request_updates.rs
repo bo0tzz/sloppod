@@ -11,7 +11,7 @@ use sloppod_contracts::{
 };
 
 use super::updates::{self, MAX_UPDATES};
-use super::{err, target_repo};
+use super::{Attempt, err, target_repo};
 use crate::credentials::Credentials;
 
 pub struct PullRequestUpdates {
@@ -178,13 +178,36 @@ impl ProposalKind for PullRequestUpdates {
         proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::First)
+            .await
+    }
+
+    async fn reconcile(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+    ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::AfterUncertain)
+            .await
+    }
+}
+
+impl PullRequestUpdates {
+    async fn carry_out(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+        attempt: Attempt,
+    ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let list = update_list(&payload["updates"])?;
         let app = super::github_for(&self.credentials, session, repo).await?;
         updates::execute_all(&list, "pull requests", describe, |item, number, update| {
             let (app, repo) = (app.clone(), repo.to_owned());
             let marker = super::marker(proposal, item);
-            async move { apply(&app, &repo, number, &update, &marker).await }
+            async move { apply(&app, &repo, number, &update, &marker, attempt).await }
         })
         .await
     }
@@ -193,17 +216,18 @@ impl ProposalKind for PullRequestUpdates {
 /// Makes one update. The pull request is looked up first, so a number that is only an issue is refused before anything
 /// is written (comments, labels and edits all go through the issues API, which would take it). Then the comment and
 /// labels as for any update, reopening, marking a draft ready (GitHub refuses that for a closed one), and the
-/// remaining fields. Carrying out an approved proposal again (after a restart) repeats only what's harmless to repeat:
-/// a pull request that's no longer a draft isn't marked again.
+/// remaining fields. Carrying out an approved proposal again (after an uncertain attempt) repeats only what's harmless
+/// to repeat: a pull request that's no longer a draft isn't marked again.
 async fn apply(
     app: &crate::github::GitHubApp,
     repo: &str,
     number: u64,
     update: &Value,
     marker: &str,
+    attempt: Attempt,
 ) -> anyhow::Result<()> {
     let pull = app.pull(repo, number).await?;
-    updates::comment_and_label(app, repo, number, update, marker).await?;
+    updates::comment_and_label(app, repo, number, update, marker, attempt).await?;
     if update.get("reopen").is_some() {
         app.update_issue(repo, number, &json!({"state": "open"}))
             .await?;

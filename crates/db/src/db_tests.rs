@@ -119,7 +119,7 @@ async fn only_approved_proposals_are_resumed(db: PgPool) {
         .is_none()
     );
 
-    let resumed: Vec<Uuid> = db::approved_proposals(&db)
+    let resumed: Vec<Uuid> = crate::executions::claimable(&db)
         .await
         .unwrap()
         .iter()
