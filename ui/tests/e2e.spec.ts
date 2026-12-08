@@ -7424,8 +7424,9 @@ test('a diagram in a message still streaming in shows as its source until the me
 });
 test('sessions are tagged with their repository, and the list narrows to tags (ADR 31)', async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
-  const tagged = await createSession(page, 'Tag me with the repository of sloppod');
-  const untagged = await createSession(page, 'Leave me without any tag at all');
+  // Through their turns with nothing waiting on the user: on a phone the dashboard has those as cards, not the list.
+  const tagged = await quietSession(page, 'tag me with the repository of sloppod');
+  const untagged = await quietSession(page, 'leave me without any tag at all');
   const session = await (await page.request.get(`/api/v1/sessions/${tagged}`)).json();
   expect(session.tags.map((tag: { name: string }) => tag.name)).toEqual(['bo0tzz/sloppod']);
 
