@@ -19,6 +19,8 @@ pub async fn turn_ended(state: &AppState, id: Uuid) {
     if let Some(agent) = state.hub.agent(id).await {
         agent.report_checkouts();
     }
+    // A sealed file the pod couldn't write before (its checkout wasn't there, say) is tried again.
+    crate::secrets::deliver(state, id).await;
 }
 
 /// A report of a session's checkouts, as its supervisor sent it.

@@ -6,6 +6,7 @@ mod endpoints;
 mod git_identity;
 mod guard;
 mod proxy;
+mod sealed;
 mod shutdown;
 
 use std::collections::HashMap;
@@ -282,6 +283,7 @@ async fn run(
             fetch_transcript: true,
             restart: true,
             git_identities: true,
+            write_files: true,
         },
     )
     .await?;
@@ -433,6 +435,18 @@ async fn run(
                             // identity, which outranks the config.
                             None => tracing::info!("not writing who commits are by for an agent started without"),
                         },
+                        Ok(ToSupervisor::WriteFile { id, dir, path, content }) => {
+                            let (replaced, error) = match sealed::write(Path::new(&dir), &path, &content) {
+                                Ok(replaced) => (replaced, None),
+                                Err(e) => {
+                                    tracing::warn!(%path, error = %e, "writing a sealed file");
+                                    (false, Some(e))
+                                }
+                            };
+                            if send(&mut sink, &FromSupervisor::FileWritten { id, replaced, error }).await.is_err() {
+                                break Event::LinkEnded;
+                            }
+                        }
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },

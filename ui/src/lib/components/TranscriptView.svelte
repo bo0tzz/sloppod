@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { MessageItem, ToolItem, TranscriptItem } from '#lib/acp/transcript.svelte.ts';
-  import type { Highlight } from '#lib/api.ts';
+  import type { Highlight, SecretRequest } from '#lib/api.ts';
   import { clipboardCards } from '#lib/clipboard.ts';
   import { matchHighlights } from '#lib/highlights.ts';
+  import { matchSecretRequests } from '#lib/secrets.ts';
   import { toolImages } from '#lib/images.ts';
   import ClipboardCard from './ClipboardCard.svelte';
   import CompactionView from './CompactionView.svelte';
@@ -10,6 +11,7 @@
   import MessageView from './MessageView.svelte';
   import NoticeView from './NoticeView.svelte';
   import PlanView from './PlanView.svelte';
+  import SecretRequestCard from './SecretRequestCard.svelte';
   import SystemNotice from './SystemNotice.svelte';
   import ThoughtView from './ThoughtView.svelte';
   import ToolCallView from './ToolCallView.svelte';
@@ -22,6 +24,9 @@
     highlights = [],
     onSeen,
     onSnooze,
+    secretRequests = [],
+    onSeal,
+    onDecline,
     onResume,
     awaiting = new Set<string>(),
     unreadAfter = null,
@@ -34,6 +39,10 @@
     onSeen?: (highlight: Highlight) => Promise<void>;
     /** Puts a highlight off until later (#467). */
     onSnooze?: (highlight: Highlight, until: Date) => Promise<void>;
+    /** The secrets the agent asked for (ADR 36): a `request_secret` call that made one shows as its form. */
+    secretRequests?: SecretRequest[];
+    onSeal?: (request: SecretRequest, sealed: string) => Promise<void>;
+    onDecline?: (request: SecretRequest, reason: string) => Promise<void>;
     onResume?: () => void;
     /** The ids of the tool calls waiting for the user's permission: they stay out of a fold. */
     awaiting?: Set<string>;
@@ -42,18 +51,20 @@
   } = $props();
   const highlighted = $derived(matchHighlights(items, highlights));
   const clips = $derived(clipboardCards(items));
+  const secrets = $derived(matchSecretRequests(items, secretRequests));
 
   /** The sloppod tools that put something in front of the user: a question, a proposal, a report. */
   const ASKS = /(^|__|\.)(ask_user|AskUserQuestion|propose_[a-z_]+|request_repository|request_owner_identity|report_done)$/;
   /** What stays out of a fold because the user needs to see it: a highlight, text to copy, a failed call, a permission request, an image... */
   const needsUser = (item: ToolItem) =>
     highlighted.has(item.toolCallId) ||
+    secrets.matched.has(item.toolCallId) ||
     clips.has(item.toolCallId) ||
     item.status === 'failed' ||
     awaiting.has(item.toolCallId) ||
     ASKS.test(item.title) ||
     toolImages(item.content).length > 0 ||
-    /(^|__|\.)(highlight|retract_highlight|retract_clipboard)$/.test(item.title);
+    /(^|__|\.)(highlight|retract_highlight|retract_clipboard|withdraw_secret_request)$/.test(item.title);
 
   /**
    * What's drawn: each item as it is, except that a run with two or more tool calls folds into one block (#446). A run is
@@ -167,6 +178,8 @@
           <ThoughtView thought={item} active={running && index === items.length - 1} />
         {:else if item.type === 'tool' && highlighted.has(item.toolCallId) && onSeen}
           <HighlightCard highlight={highlighted.get(item.toolCallId)!} {onSeen} {onSnooze} />
+        {:else if item.type === 'tool' && secrets.matched.has(item.toolCallId) && onSeal && onDecline}
+          <SecretRequestCard request={secrets.matched.get(item.toolCallId)!} {onSeal} {onDecline} />
         {:else if item.type === 'tool' && clips.has(item.toolCallId)}
           <ClipboardCard clip={clips.get(item.toolCallId)!} />
         {:else if item.type === 'tool'}
@@ -182,4 +195,10 @@
       {/if}
     </div>
   {/each}
+  <!-- An open request no call in the transcript claims (an agent that doesn't pass results on) still shows, after it. -->
+  {#if onSeal && onDecline}
+    {#each secrets.unmatched.filter((request) => request.state === 'open') as request (request.id)}
+      <SecretRequestCard {request} {onSeal} {onDecline} />
+    {/each}
+  {/if}
 </div>

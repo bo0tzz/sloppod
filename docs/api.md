@@ -38,6 +38,9 @@ POST   /api/v1/sessions/{id}/highlights/{highlight}/seen -> Highlight  the user 
 POST   /api/v1/sessions/{id}/highlights/{highlight}/snooze -> Highlight  body: {until: string}; the user puts it off until then (#467), an RFC 3339 time: it stops counting in `waiting.highlights` until then, and the runtime brings it back at that time itself (below). 400 for a time that isn't one, 404 when it isn't the session's open highlight, or the agent has taken it back
 GET    /api/v1/sessions/{id}/waits -> Wait[]  the session's open waits (#72), the soonest timer first (see "Waits" below)
 DELETE /api/v1/sessions/{id}/waits/{wait} -> Wait  the user ends one of its open waits without it firing; its agent is told, as information only. 404 when it isn't one of the session's open waits
+GET    /api/v1/sessions/{id}/secret-requests -> SecretRequest[]  the secrets the agent asked for with `request_secret` (ADR 36), oldest first, closed ones included
+POST   /api/v1/sessions/{id}/secret-requests/{request}/seal -> SecretRequest  body: {sealed: string}; the sealed file the browser's sealer made from the form, and nothing else of it. Checked against the template and keys (400 saying why it isn't what they promised, or when the request isn't open), kept as ciphertext until the session's pod has written it, then the agent is told. A parked session is woken for it
+POST   /api/v1/sessions/{id}/secret-requests/{request}/decline -> SecretRequest  body: {reason?: string}; the user declines it, and the agent hears why. 400 when it isn't open
 GET    /api/v1/repos                -> string[]    repositories sessions can be granted, e.g. ["bo0tzz/sloppod"]
 GET    /api/v1/me                   -> {user: string, version: string | null, build: string | null}   version: the release, e.g. 0.1.2-main.153 (SLOPPOD_VERSION, the chart's version); build: the commit or tag it was built from (SLOPPOD_BUILD, which the image it runs was built with)
 GET    /api/v1/settings             -> Settings
@@ -161,7 +164,7 @@ type Session = {
   limited_until?: string; // the session hit the account's usage limit and carries on by itself then (see "When a turn fails on the account's usage limit" below)
   commands: number | null; // how many of the agent's commands are running, foreground or background, as its supervisor last said (`null` until it says, e.g. no pod); an `idle` session with some running is waiting on them, not done (#413). Kept live, not stored: a dropped link makes it `null` again
   command_lines?: string[]; // those commands' command lines, each cut to 300 characters, when the supervisor sends them
-  waiting: { proposals: number; questions: number; permissions: number; highlights: number }; // what waits on the user: proposals awaiting a decision, open questions (`ask_user`'s too), the agent's permission requests and highlights neither marked seen nor retracted (#439) and not snoozed until later (#467), so a list of sessions can say which need them (#368). Counted when the session is sent (proposals from the database, the rest kept live) and pushed as `_sloppod/session` whenever it changes
+  waiting: { proposals: number; questions: number; permissions: number; highlights: number; secrets: number }; // what waits on the user: proposals awaiting a decision, open questions (`ask_user`'s too), the agent's permission requests, highlights neither marked seen nor retracted (#439) and not snoozed until later (#467), and secret requests neither sealed, declined nor withdrawn (ADR 36), so a list of sessions can say which need them (#368). Counted when the session is sent (proposals from the database, the rest kept live) and pushed as `_sloppod/session` whenever it changes
   unschedulable?: string; // why the cluster can't place the session's pod, once it has been unschedulable for 20 s (#454): "waiting for room (insufficient memory)" when it's short of resources, otherwise the scheduler's own message (a taint, a volume that can't attach, a quota). Absent while a pod is merely being placed. Kept live and pushed as `_sloppod/session` when it changes
   disk?: { used: number; size: number; seen_at: string }; // its workspace volume's use and size in bytes, as its supervisor last said (every 5 minutes), and when; kept while it's parked (#455)
   context?: { used: number; size: number }; // how many tokens of its context are used, of how many, from the `used` and `size` of the latest `usage_update` its agent sent (not one replayed; one kept late, after a newer one, changes nothing); kept while it's parked, and pushed as `_sloppod/session` when it changes (#508). The web UI shows it in the session header, and from 200k on in the session list and as a hint in the composer to start a fresh session for the next task (docs/practice.md, "Short sessions")
@@ -206,6 +209,30 @@ type Highlight = {
   snoozed_until?: string; // until when the user put it off (#467); absent when it isn't snoozed, cleared when the runtime brings it back
   retracted_at?: string; // when the agent took it back (it was wrong, or no longer applies); no longer open, kept in the chat with the reason
   retraction_reason?: string;
+};
+
+// A secret the agent asked for with `request_secret` (ADR 36). It holds no secret: the template and fields are the
+// agent's own text, the keys are public.
+type SecretRequest = {
+  id: string;
+  session_id: string;
+  sealer: string;        // e.g. "sops"; the UI seals with the browser module registered under this name
+  repo: string;
+  path: string;          // where the sealed file goes, relative to the repository's root
+  format: string;        // "yaml" or "json"
+  template: string;      // the file, with `{{secret:NAME}}` as the whole of each secret value
+  fields: { name: string; label: string; description?: string; multiline: boolean; encoding: "plain" | "base64" }[];
+  keys: {
+    keys: string[];      // what it seals to, e.g. age recipients
+    source: { description: string; url?: string; commit?: string }; // where they came from: never the session's checkout
+    settings: unknown;   // the sealer's own, for its browser module (sops: the matched creation rule)
+  };
+  state: "open" | "sealed" | "declined" | "withdrawn";
+  reason?: string;       // why the user declined it, or the agent took it back
+  created_at: string;
+  closed_at?: string;
+  delivered_at?: string; // when the session's pod wrote the sealed file into its checkout
+  delivery_error?: string; // why it couldn't
 };
 
 type Phase =
@@ -993,6 +1020,7 @@ Runtime → UI:
 | `_sloppod/session` `{session: Session}` | The session's phase, title, repository or grants changed, the agent's running commands (`commands`, `command_lines`), what it's doing (`doing`, a push a second at most) or the messages queued behind its turn (`queued`), or what waits on the user (`waiting`: a proposal made, decided, withdrawn or carried out, a question asked or answered, a permission request opened or resolved). Sent on every connection of the owner for any of the owner's sessions, with or without it loaded, so a session list follows them without fetching; a connection that falls behind is dropped, so its UI reconnects and fetches the list. A connection that has the session loaded may get it twice. |
 | `_sloppod/proposal` `{proposal: Proposal}` | A proposal for a loaded session was created or changed. |
 | `_sloppod/highlight` `{highlight: Highlight}` | The agent highlighted something for a loaded session, or the user marked one seen or put one off until later, or the runtime brought a snoozed one back (so another tab shows it). Any of these also changes the session's `waiting.highlights`, which `_sloppod/session` carries to every connection of the owner. |
+| `_sloppod/secret_request` `{secret_request: SecretRequest}` | The agent asked a loaded session's user for a secret, or took the request back, or the user sealed or declined it, or the pod wrote the sealed file (ADR 36). It also changes the session's `waiting.secrets`. |
 
 ### Work done
 
@@ -1069,6 +1097,12 @@ type Wait = {
 };
 ```
 
+### Secrets
+
+A session that needs a secret in its change (a sops-encrypted Kubernetes Secret, say) asks for it with `request_secret {sealer, repo?, path, template, fields}` ([ADR 36](adr/0036-secrets-sealed-outside-the-pod.md), [#375](https://github.com/bo0tzz/sloppod/issues/375)), never in the chat or with `ask_user`. Work sessions and sub-sessions that can push to a repository have it; reviewers don't. `template` is the file with a placeholder `{{secret:NAME}}` as the whole of each secret value, and `fields` one `{name, label, description?, multiline?, encoding?}` per placeholder (`encoding` `base64` for a value the file holds base64-encoded, as a Secret's `data` does). When the tool is called the runtime reads the sealer's keys from a source the session can't write, and checks the template against them, so the agent hears at once of a placeholder that would stay in plaintext. For `sops` that's `.sops.yaml` at the head of the repository's default branch, read from GitHub with the identity the session acts with there: the first creation rule whose `path_regex` matches `path` gives the age recipients and the setting that chooses what sops encrypts (`encrypted_regex` and the like). A rule that names PGP, a KMS, Vault, key groups or a comment regex is refused, as is a template with comments, anchors, aliases, tags or more than one document, a placeholder in a key, as part of a value or where the rule leaves values in plaintext, and fields that don't match the placeholders. The format comes from `path`'s extension (`.yaml`, `.yml`, `.json`). The call returns at once with `Asked (secret request <id>). …`; the request is kept (`GET /sessions/{id}/secret-requests`), pushed as `_sloppod/secret_request`, and counted in `waiting.secrets` while it's open. `withdraw_secret_request {id, reason}` takes it back.
+
+The UI shows it as a card of its own where the tool call is (matched by that id; one no call claims shows after the transcript): a lock, the sealer, the path, the keys it seals to (a long one folded to its start and end) and where they came from, linked at the commit they were read at, and an input for each field that doesn't echo. Sealing happens in the browser: `ui/src/lib/sealers.ts` registers each sealer's browser half by name, and sops's is sops itself compiled to WebAssembly (`ui/sealers/sops`, served as `/sealers/sops.wasm`, gzipped where the browser takes it, and fetched only once a form opens). It fills the placeholders in sops's parsed tree, encrypts as `sops encrypt` would, checks its own result, and the page sends only that: `POST /sessions/{id}/secret-requests/{request}/seal {sealed}`. The values live in the form's inputs and nowhere else (no draft, no storage) and are cleared once the file is sent or the form closes. The runtime checks the result again, structurally: the template's keys in the same places and no others, every value the rule leaves alone the template's own, every value it selects ciphertext (or empty, which sops leaves so), and a `sops` block of exactly the rule's recipients and setting. It then keeps the file (ciphertext) until the session's pod has written it into the checkout at `path` (the session's own repository at `/workspace/repo`, another under `/workspace/repos/<owner>/<name>`), refusing a path outside it, under `.git` or through a symlink, and tells the agent: `sloppod: the user sealed the secret you asked for (secret request <id>): <path> in your checkout of <repo> is written, uncommitted, …`, naming the fields, the keys and where they came from, never a value; or that it couldn't be written, and why. A pod that isn't up gets the file when its agent next is, and a parked session is woken for it. The user can decline instead, with an optional reason the agent is told (`sloppod: the user declined your secret request <id> …`).
+
 ## Session pods
 
 Every agent is told about its session in a prompt the runtime writes (`session_prompt` in `adapter.rs`): appended to Claude Code's system prompt, and in Codex's `AGENTS.md` after the owner's instructions. It has sections by what the session is for (`SessionRole`):
@@ -1093,6 +1127,7 @@ Session pods use four more endpoints, on their own port (8081, `sessions`); that
   - `get_proposal {id}` returns a proposal's status and result as text: its kind, status and summary, when it was made and decided and by whom, and any reason, error or result; not the payload, which the agent wrote itself. The agent is also told when its proposals are decided.
   - `highlight {text}` (see Highlights, above) puts text in the user's "for you" list and as a card in the chat; not for sub-sessions or reviewers. `retract_highlight {id, reason}` takes one back while the user hasn't marked it seen; `withdraw_question {id, reason}` takes back a question asked with `ask_user` (every session that has `ask_user` has it).
   - `copy_to_clipboard {text, label?}` (see Text to copy, above) shows text in the chat as a card with a Copy button; not for sub-sessions or reviewers. It returns at once, naming the card's id, and keeps nothing. `retract_clipboard {id, reason}` takes a card back.
+  - `request_secret {sealer, repo?, path, template, fields}` (see Secrets, above) asks the user for a secret through a form of its own that seals it in their browser; the sealed file arrives in the checkout later, with a notice. `withdraw_secret_request {id, reason}` takes one back. Offered to work sessions and sub-sessions that can push to a repository; not to reviewers.
   - `name_session {title}` names the session for the user's list, one line under 80 characters, once the agent knows what it's about (the prompt says so, and to name it again if the work turns into something else); the adapter's automatic title no longer replaces it. Offered to a work session whose title nobody chose.
   - `set_status {text}` sets the session's `status` (ADR 35), one line up to 140 characters, not blank, replacing the one before, and returns at once. The prompt asks for it once the agent knows the task, when the work moves to another stage and before it goes quiet, in the same message as another tool call. Offered to a work session, sub-sessions included; not to reviewers or the utility session. `list_sessions` and `sessions_list` show each session's status, as that session's own words.
   - `finish_session {summary}` declares the session done (ADR 25, the 2026-12-05 note): it sets `finished` (`summary` up to 1000 characters, not blank; calling it again replaces it), and the session settles as one whose pull requests have landed does (see "News wakes a parked session"), parked as `finished`, except that a minute of quiet is enough rather than 5. It doesn't park anything itself. Anything that reaches the agent after it (a turn, or a message steered into one) or waking the session clears it; information-only news doesn't get a turn while it stands, and rides along with whatever next reaches the agent instead. Offered to work sessions, not sub-sessions (they have `report_done`) or reviewers. The prompt's "Short sessions" part tells the agent to call it once its batch is done and written down, whether or not it opened pull requests, and a session whose work is an answer (a question, a discussion) to call it once it has answered, rather than wait to hear whether the user has more.

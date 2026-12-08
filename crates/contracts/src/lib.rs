@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod github;
+pub mod sealer;
 
 /// Describes an implementation of one or more extension points.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

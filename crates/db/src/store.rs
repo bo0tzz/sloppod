@@ -20,6 +20,10 @@ pub trait SessionStore: Send + Sync {
     async fn open_highlights(&self, _id: Uuid) -> sqlx::Result<usize> {
         Ok(0)
     }
+    /// How many of the secrets the session's agent asked for wait on the user (ADR 36).
+    async fn open_secret_requests(&self, _id: Uuid) -> sqlx::Result<usize> {
+        Ok(0)
+    }
     /// How far the owner has read the session (#48).
     async fn read_seq(&self, _id: Uuid, _owner: &str) -> sqlx::Result<Option<i64>> {
         Ok(None)
@@ -122,6 +126,10 @@ impl SessionStore for PgStore {
 
     async fn open_highlights(&self, id: Uuid) -> sqlx::Result<usize> {
         db::open_highlights(&self.0, id).await
+    }
+
+    async fn open_secret_requests(&self, id: Uuid) -> sqlx::Result<usize> {
+        crate::secrets::open_count(&self.0, id).await
     }
 
     async fn read_seq(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<i64>> {

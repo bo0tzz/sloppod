@@ -39,6 +39,7 @@ mod quota;
 mod rebases;
 mod reviews;
 mod room;
+mod secrets;
 mod sent_links;
 mod skills;
 mod sources;
@@ -142,6 +143,8 @@ pub struct Inner {
     pub semantic: Option<Arc<semantic::Semantic>>,
     /// GitHub's webhook deliveries, passed on to what watches GitHub (#204).
     pub github_events: webhooks::Events,
+    /// The sealers secrets a session asks for are sealed with (ADR 36).
+    pub sealers: secrets::Sealers,
 }
 
 #[derive(Clone)]
@@ -359,6 +362,7 @@ async fn main() -> anyhow::Result<()> {
         texts,
         semantic,
         github_events: webhooks::Events::default(),
+        sealers: secrets::Sealers::builtin(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();

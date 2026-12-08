@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+sloppod-contracts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

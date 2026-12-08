@@ -58,6 +58,14 @@ const proposals = new Map();
 const highlights = new Map();
 /** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
 const waits = new Map();
+/** Secrets agents asked for with `request_secret` (ADR 36), by id. */
+const secretRequests = new Map();
+/**
+ * The age recipient the mock's `.sops.yaml` names: post-quantum, as `age-keygen` makes them now. Its identity is the
+ * tests' (`tests/e2e.spec.ts`), to open what the browser sealed.
+ */
+const SOPS_RECIPIENT =
+  'age1pq1e4vt5dkmgw2dxqcddfdnvrquqpqt208uw3ft2l2hzkjz56mvjrrspzakx25fxtlj4xstnhyxanvspwsjn28ez6a3kkm3535sr3cg9dznrkqtetrgeyyc5c78jdt9pxep8d4fyasdpqaal8q8ataq4gxqh9ua8vw2xftd4ay42yaf5y4nq9a59wkpgfw9g2y090j4gursr7uqzte3mwf309zk7yyvzu52vdj9x2nwvap74jnlxweg2dehfgdvy0y3yjjxf7jke062vzrp4rnx0rvwtdcgvyr848v2vrwpwnwt3vefkw6xe7txnunvrpafc2f903teu9fs9947wjtze2wp2xvk5thyq7qr8dztkd9vck9xh0fk4p5j7f0mppgtr92ehm2yw3xeyq4fefp9gq3lu7p293y4pzgm8r26x2y57yucpjgcdf6ppv0zvlev5ylhdw3jf49zyhvyc384rtl8tqmq60qjrqtzs2jsrre2w90mkppvex5dldjt689qplk5qvqny8y4cpex20mgaz2ve2nt33l5qnxusxp9p45su79p5pyeyvtcc9d0sgqs5zyxy6cy458jp3vyuveru5rg50dh2znrxecnff82sjqdg6qljhs3uc293tzjsudqntpzg7tstww80uk80fcszwkj8zw06dkxxl43zea4jfseq5uhavd2uenxq9auxhvxhee5hdtayygup5jkrx5243t62zufjs9mgccl55t8uh65kmpcgk7h5gdj72nhufrcuay4y6s6xg4trj9hscjhjjjw79t8u87thmczdpfxnf7h059rjw6gpgu8vkp48z78ycvwf95ef5u2ghnggvwkg5m9pjh8x7t95gekgmxnhgjm5c0832tlppq3j3mkpmcgcg7p88hmpfhw8hy6fvwvzdsyx7fpxaufrd9xz0pedkmh64g229qp4gu655udgugh4s2pgkh9ntzg98fwfvxymdyanxsyunq4dzmekavva3d8vhqqsm9rxzg5hkwlhqqnyefxhqgx06u34rg5kq7wcmg5ugm3jsu9a3zcjnnuh47pt2pukkjazqeyp85zwuwe9x9jfqjcwtqej27gnasqwwsukz75eg0uz5mrg6tjvszs6elmtttewhtmx5qlvdsdt9zn37hr0aq7hnj3k9fy04wrmadv2pdzptrxexsqpgdhu44ltku3f6ahckjyxzdr8n9j735xvlpcjegtp8njpy3hryh967cjl0qu2et5t2kxcwgan2p7pnz6evr8wwctwu8m4fz8exq6cpsyz5u3z46mtlsm2recm9pmn9t0tk590rz95jnyc3zpupz8ly2sygfqpv52jfmhrjtq6p2useaxa4fnvsns0kefz50wzzt4p5jejsa2rq3fhrhf25vfh9ahq7u7235jkevs54jdcxjnwwns9cj9w9ztfg5ycg9fch284y59cq7qqg2ncd9k0e27j64dx6zewlrtl7xppy94xqvr4njncwekaaaau0v6pvus4023y43ljwprhd3a58qhvm4m2gxlsarxfj4z6qs5nm2cf2n50c68qgjjmdfj5ggjyxyev4knrh0tgm2w27hs02my3tujdm0t8elpqp9ncp2uzlq6scqukzf8gkn2cf8vtju0wpkff73fdrtrhmu0n32e6j53a2cpwut4q6r60pcyhvvrjnyjxx2xqc2nluk5ft9488nskyh2a3chqpskdk3j2nvcnpmqgxlazqrt5r3hphz62pdjw7tysyhyujaawep6ptep8nfrcfhfpy0f89n93rncjzkkz9twq9rqgsdm9r9t8r7tnr2mdkcfgfggfj2jw0pum6kf0lszhlagfqkg6y22w7xdmf2qte9uznc4aqd5jcvg7upn4rmkjk0v7ak8lhqavm99djz6her0t8axqf5z40qwxk2j37ndwyzmk8gy';
 /** Review rounds by proposal id (ADR 24). */
 const reviews = new Map();
 const connections = new Set();
@@ -151,6 +159,7 @@ class MockSession {
           questions: pending.filter((p) => p.method === 'elicitation/create').length,
           permissions: pending.filter((p) => p.method !== 'elicitation/create').length,
           highlights: [...highlights.values()].filter((h) => h.session_id === data.id && !h.seen_at && !h.retracted_at && !isSnoozed(h)).length,
+          secrets: [...secretRequests.values()].filter((r) => r.session_id === data.id && r.state === 'open').length,
         };
       },
     });
@@ -985,6 +994,53 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // The agent asks for a secret (ADR 36): `Ask for a secret`, a Kubernetes Secret sealed with sops to the recipient of
+  // the default branch's `.sops.yaml`. The form seals in the browser; the runtime only ever gets the sealed file.
+  if (/^ask for a secret/i.test(prompt)) {
+    const callId = randomUUID();
+    const input = {
+      sealer: 'sops',
+      path: 'clusters/main/oauth.sops.yaml',
+      template:
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: oauth\n  namespace: auth\nstringData:\n  CLIENT_ID: dex\n  CLIENT_SECRET: '{{secret:CLIENT_SECRET}}'\n  CA: '{{secret:CA}}'\n",
+      fields: [
+        { name: 'CLIENT_SECRET', label: 'OAuth client secret', description: "From the provider's console, under Credentials" },
+        { name: 'CA', label: 'CA certificate', multiline: true },
+      ],
+    };
+    tool({ toolCallId: callId, title: 'mcp__sloppod__request_secret', kind: 'other', status: 'pending', rawInput: input });
+    await step(1);
+    const request = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      sealer: 'sops',
+      repo: session.data.repo ?? 'bo0tzz/sloppod',
+      path: input.path,
+      format: 'yaml',
+      template: input.template,
+      fields: input.fields.map((field) => ({ multiline: false, encoding: 'plain', ...field })),
+      keys: {
+        keys: [SOPS_RECIPIENT],
+        source: {
+          description: '.sops.yaml on main, creation rule 1 (path_regex ^clusters/)',
+          url: 'https://github.com/bo0tzz/sloppod/blob/0123456789abcdef0123456789abcdef01234567/.sops.yaml',
+          commit: '0123456789abcdef0123456789abcdef01234567',
+        },
+        settings: { recipients: [SOPS_RECIPIENT], encrypted_regex: '^(data|stringData)$' },
+      },
+      state: 'open',
+      created_at: now(),
+    };
+    secretRequests.set(request.id, request);
+    broadcastSecretRequest(request);
+    update(callId, {
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `Asked (secret request ${request.id}). The sealed file arrives later.` } }],
+    });
+    await say("I've asked for the client secret; I'll commit the sealed file once it's here.");
+    return;
+  }
+
   // The agent highlights something for the user, one call for each of the texts after `Highlight:`, split by |.
   // With `Highlight (codex):` the calls are reported as codex-acp does: its own title, the input wrapped with the server and
   // tool, and the result as `rawOutput` rather than content.
@@ -1782,6 +1838,12 @@ function broadcastHighlight(highlight) {
   session?.push();
 }
 
+function broadcastSecretRequest(request) {
+  const session = sessions.get(request.session_id);
+  for (const conn of session?.subscribers ?? []) conn.notify('_sloppod/secret_request', { secret_request: request });
+  session?.push();
+}
+
 function broadcastProposal(proposal) {
   const session = sessions.get(proposal.session_id);
   for (const conn of session?.subscribers ?? []) conn.notify('_sloppod/proposal', { proposal: publicProposal(proposal) });
@@ -2517,6 +2579,30 @@ async function handleApi(req, res, url) {
       waits.delete(wait.id);
       session.broadcast();
       return json(res, 200, { ...wait, ended_at: now(), ended: 'ended' });
+    }
+    if (parts.length === 3 && parts[2] === 'secret-requests' && method === 'GET') {
+      return json(res, 200, [...secretRequests.values()].filter((r) => r.session_id === session.data.id));
+    }
+    // The sealed file of the user's form, which the runtime checks against the template and keys, keeps until the pod
+    // has written it, and then tells the agent. The mock takes the pod's write as done at once.
+    if (parts.length === 5 && parts[2] === 'secret-requests' && parts[4] === 'seal' && method === 'POST') {
+      const request = secretRequests.get(parts[3]);
+      if (!request || request.session_id !== session.data.id) return json(res, 404, { error: 'not found' });
+      if (request.state !== 'open') return json(res, 400, { error: `the request is ${request.state} already` });
+      const { sealed } = await readBody(req);
+      if (typeof sealed !== 'string' || !sealed.includes('ENC[AES256_GCM')) return json(res, 400, { error: 'the sealed file isn’t a sops file' });
+      Object.assign(request, { state: 'sealed', closed_at: now(), delivered_at: now() });
+      broadcastSecretRequest(request);
+      return json(res, 200, request);
+    }
+    if (parts.length === 5 && parts[2] === 'secret-requests' && parts[4] === 'decline' && method === 'POST') {
+      const request = secretRequests.get(parts[3]);
+      if (!request || request.session_id !== session.data.id) return json(res, 404, { error: 'not found' });
+      if (request.state !== 'open') return json(res, 400, { error: 'the request isn’t open' });
+      const { reason } = await readBody(req);
+      Object.assign(request, { state: 'declined', closed_at: now(), reason: reason || undefined });
+      broadcastSecretRequest(request);
+      return json(res, 200, request);
     }
     if (parts.length === 3 && parts[2] === 'highlights' && method === 'GET') {
       return json(res, 200, [...highlights.values()].filter((h) => h.session_id === session.data.id));
@@ -3376,6 +3462,7 @@ const TYPES = {
   '.png': 'image/png',
   '.json': 'application/json',
   '.webmanifest': 'application/manifest+json',
+  '.wasm': 'application/wasm',
 };
 
 function serveStatic(res, url) {
@@ -3398,7 +3485,7 @@ function contentSecurityPolicy(root) {
     .map(([, body]) => ` 'sha256-${createHash('sha256').update(body).digest('base64')}'`)
     .join('');
   return (
-    `default-src 'self'; script-src 'self'${hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ` +
+    `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ` +
     "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
   );
 }

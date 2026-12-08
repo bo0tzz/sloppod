@@ -511,8 +511,15 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((version, running, local_proxy, fetch_transcript, restart, takes_identities)) =
-        hello(&mut stream).await
+    let Some((
+        version,
+        running,
+        local_proxy,
+        fetch_transcript,
+        restart,
+        takes_identities,
+        writes_files,
+    )) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
         writer.abort();
@@ -538,6 +545,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if takes_identities {
         agent.allow_git_identities();
     }
+    if writes_files {
+        agent.allow_write_files();
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
@@ -549,6 +559,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             state.traces.found_running(session_id);
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
+            agent.set_up();
+            crate::secrets::deliver(&state, session_id).await;
             // The grants may have changed while the link was down.
             if agent.takes_git_identities() {
                 let (state, agent, session) = (state.clone(), agent.clone(), session.clone());
@@ -652,6 +664,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state.traces.reached(session_id, StartStage::AgentStarted);
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
+                agent.set_up();
+                crate::secrets::deliver(&state, session_id).await;
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
@@ -814,6 +828,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
+            }
+            FromSupervisor::FileWritten {
+                id,
+                replaced,
+                error,
+            } => {
+                crate::secrets::written(&state, session_id, id, replaced, error).await;
             }
             FromSupervisor::EndpointsUp => {
                 tracing::info!(session = %session_id, "endpoints the agent started without answer now");
@@ -1143,7 +1164,7 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
 async fn hello(
     stream: &mut futures::stream::SplitStream<WebSocket>,
-) -> Option<(String, Option<RunningAgent>, bool, bool, bool, bool)> {
+) -> Option<(String, Option<RunningAgent>, bool, bool, bool, bool, bool)> {
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -1159,6 +1180,7 @@ async fn hello(
                         fetch_transcript,
                         restart,
                         git_identities,
+                        write_files,
                     } => Some((
                         version,
                         agent,
@@ -1166,6 +1188,7 @@ async fn hello(
                         fetch_transcript,
                         restart,
                         git_identities,
+                        write_files,
                     )),
                     _ => None,
                 };

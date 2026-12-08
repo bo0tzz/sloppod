@@ -8,6 +8,7 @@ pub mod db;
 #[cfg(test)]
 mod db_tests;
 pub mod history;
+pub mod secrets;
 pub mod semantic;
 pub mod store;
 pub mod tags;

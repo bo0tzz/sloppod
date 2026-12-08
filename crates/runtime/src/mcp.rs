@@ -622,6 +622,9 @@ async fn tools(state: &AppState, row: &db::SessionRow) -> Vec<Value> {
         &models,
         state.semantic.is_some(),
     );
+    if crate::secrets::offered(&row.context()) {
+        tools.extend(crate::secrets::tools(&state.sealers));
+    }
     // Only the session an autopilot run started to write its digest (#137).
     if row.kind == SessionKind::Work
         && matches!(
@@ -779,6 +782,11 @@ pub(crate) fn tool_texts(proposals: &ProposalKinds) -> Vec<String> {
         })
         .map(|tool| tool.to_string())
         .chain([crate::autopilot::digest::tool().to_string()])
+        .chain(
+            crate::secrets::tools(&crate::secrets::Sealers::builtin())
+                .iter()
+                .map(Value::to_string),
+        )
         .collect();
     tools.sort();
     tools.dedup();
@@ -986,6 +994,8 @@ async fn call(
         COPY_TO_CLIPBOARD => copy_to_clipboard(&arguments),
         RETRACT_CLIPBOARD => retract_clipboard(state, session, &arguments).await,
         WITHDRAW_QUESTION => withdraw_question(state, session, &arguments).await,
+        crate::secrets::REQUEST => crate::secrets::request(state, &row, &arguments).await,
+        crate::secrets::WITHDRAW => crate::secrets::withdraw(state, session, &arguments).await,
         NAME_SESSION => name_session(state, session, &arguments).await,
         SET_STATUS => set_status(state, session, &arguments).await,
         FINISH_SESSION => finish_session(state, session, &arguments).await,
