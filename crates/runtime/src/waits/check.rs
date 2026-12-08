@@ -41,7 +41,8 @@ const CONFIG_LIMIT: usize = 64 << 10;
 const NOTE_LIMIT: usize = 500;
 /// How much of a run's error is kept, in characters.
 const ERROR_LIMIT: usize = 1000;
-/// How many elements a module's table may have at the most; a table without a maximum would grow without one.
+/// How many elements a module's tables may have at the most, all of them together: Extism's memory cap doesn't count
+/// them, and a table without a maximum would grow without one.
 const TABLE_LIMIT: u64 = 1 << 20;
 /// The largest body a check's request may have.
 const REQUEST_BODY_LIMIT: usize = 1 << 20;
@@ -162,16 +163,17 @@ pub fn validate(module: &[u8]) -> Result<(), String> {
             )
         })?;
     let types = types.as_ref();
+    let mut elements: u64 = 0;
     for table in 0..types.table_count() {
-        if !types
-            .table_at(table)
-            .maximum
-            .is_some_and(|max| max <= TABLE_LIMIT)
-        {
-            return Err(format!(
-                "the module's table {table} has no maximum, or one over {TABLE_LIMIT} elements"
-            ));
-        }
+        let Some(max) = types.table_at(table).maximum else {
+            return Err(format!("the module's table {table} has no maximum"));
+        };
+        elements = elements.saturating_add(max);
+    }
+    if elements > TABLE_LIMIT {
+        return Err(format!(
+            "the module's tables may have {elements} elements, over the limit of {TABLE_LIMIT} for all of them"
+        ));
     }
     Ok(())
 }
@@ -398,16 +400,30 @@ fn http_request(
         )));
     }
     http.made += 1;
+    let time = left.min(REQUEST_TIME);
+    // All of it, resolving and deciding too: the timeout doesn't interrupt a host function.
     let answer = http
         .handle
-        .block_on(fetch(
-            &*http.egress,
-            http.network,
-            request,
-            body,
-            http.settings.response_bytes,
-            left.min(REQUEST_TIME),
-        ))
+        .block_on(async {
+            tokio::time::timeout(
+                time,
+                fetch(
+                    &*http.egress,
+                    http.network,
+                    request,
+                    body,
+                    http.settings.response_bytes,
+                    time,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "the request took longer than {}s",
+                    time.as_secs_f32()
+                ))
+            })
+        })
         .map_err(extism::Error::msg)?;
     http.status = answer.status;
     http.headers = answer.headers;

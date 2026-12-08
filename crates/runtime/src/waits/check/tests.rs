@@ -186,6 +186,15 @@ fn only_modules_within_bounds_are_checks() {
     )
     .unwrap();
     assert!(validate(&bounded).is_ok());
+    // Each within the limit, but not all of them together.
+    let tables: String = (0..4)
+        .map(|_| format!("(table {TABLE_LIMIT} {TABLE_LIMIT} funcref)"))
+        .collect();
+    let many = wat::parse_str(format!(
+        r#"(module {tables} (func (export "check") (result i32) (i32.const 0)))"#
+    ))
+    .unwrap();
+    assert!(validate(&many).unwrap_err().contains("for all of them"));
     let gc = wat::parse_str(
         r#"(module (type $s (struct (field i32))) (func (export "check") (result i32) (drop (struct.new $s (i32.const 1))) (i32.const 0)))"#,
     )
@@ -397,4 +406,32 @@ async fn the_end_to_end_tests_modules() {
         "{denied}"
     );
     assert_eq!(egress.asked.lock().unwrap()[0].0.host, "example.com");
+}
+
+/// Decides nothing, ever.
+struct Stalled;
+
+#[async_trait]
+impl Egress for Stalled {
+    async fn decide(&self, _: &HttpRequest, _: Option<IpAddr>) -> Decision {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_decision_fails_the_run_in_its_time() {
+    let started = Instant::now();
+    let stalled = run_local(
+        fetches(&json!({"url": "http://127.0.0.1:1/"})),
+        &json!({}),
+        Arc::new(Stalled),
+    )
+    .await
+    .unwrap_err();
+    assert!(stalled.contains("took longer than"), "{stalled}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
 }
