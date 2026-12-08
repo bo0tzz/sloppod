@@ -2317,6 +2317,20 @@ pub async fn withdraw_proposal(
     .await
 }
 
+/// Withdraws the proposals sent back by their review whose sessions are archived: news doesn't wake an archived
+/// session (ADR 25), so it can't ask for the next round, and they'd wait on it for good.
+pub async fn withdraw_sent_back_of_archived(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set status = 'withdrawn', reason = 'its session was archived with the review''s findings \
+         unanswered', decided_by = 'sloppod', decided_at = now() \
+         where status = 'changes_requested' \
+         and session_id in (select id from sessions where archived_at is not null) \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .fetch_all(db)
+    .await
+}
+
 pub async fn get_proposal(db: &PgPool, id: Uuid) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals where id = $1"

@@ -45,3 +45,7 @@ run = [
   "cargo clippy --all-targets --locked -- -D warnings",
   "dev/with-db.sh cargo test --locked",
 ]
+
+[tasks.evals]
+description = "Evals of the agent's texts on a cheap model (#447): model calls, so on demand only"
+run = "dev/evals/evals.sh"

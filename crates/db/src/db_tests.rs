@@ -3215,3 +3215,65 @@ async fn a_sessions_work_item_counts_its_parts(db: PgPool) {
         "a dropped part doesn't count"
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn proposals_sent_back_to_archived_sessions_are_withdrawn(db: PgPool) {
+    let archived = session(&db, "dev").await;
+    let live = session(&db, "dev").await;
+    let propose = |session, status| {
+        let db = db.clone();
+        async move {
+            db::insert_proposal(&db, session, "github.pr.create", status, &json!({}))
+                .await
+                .unwrap()
+        }
+    };
+    let sent_back = propose(archived, ProposalStatus::InReview).await;
+    db::move_proposal(
+        &db,
+        sent_back.id,
+        ProposalStatus::InReview,
+        ProposalStatus::ChangesRequested,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pending = propose(archived, ProposalStatus::Pending).await;
+    let live_sent_back = propose(live, ProposalStatus::InReview).await;
+    db::move_proposal(
+        &db,
+        live_sent_back.id,
+        ProposalStatus::InReview,
+        ProposalStatus::ChangesRequested,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::set_archived(&db, archived).await.unwrap();
+
+    let withdrawn = db::withdraw_sent_back_of_archived(&db).await.unwrap();
+    assert_eq!(
+        withdrawn.iter().map(|p| p.id).collect::<Vec<_>>(),
+        [sent_back.id]
+    );
+    assert_eq!(withdrawn[0].status, ProposalStatus::Withdrawn);
+    assert_eq!(withdrawn[0].decided_by.as_deref(), Some("sloppod"));
+    // What the user can still approve stays, as does what a live session can still answer.
+    let status = |id| {
+        let db = db.clone();
+        async move { db::get_proposal(&db, id).await.unwrap().unwrap().status }
+    };
+    assert_eq!(status(pending.id).await, ProposalStatus::Pending);
+    assert_eq!(
+        status(live_sent_back.id).await,
+        ProposalStatus::ChangesRequested
+    );
+    assert!(
+        db::withdraw_sent_back_of_archived(&db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
