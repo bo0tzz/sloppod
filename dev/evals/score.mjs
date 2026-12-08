@@ -1,15 +1,24 @@
 // How a run of a case scores (#447), apart from running it, so it can be tested without a model.
 
-// An agent case's run, from the tools it called and whether it ended its turn: it passes if it called one of
-// `expect.calls`, or ended its turn having called none of `expect.not_calls`. A forbidden call fails it at once, and
-// an expected one passes it at once; a run that stopped at the step limit otherwise hasn't decided, and is undecided:
-// it counts neither way.
-export function scoreAgent(expect, names, ended) {
+// Whether a call is one a case names: by its tool's name, or, given as `{"name", "input"}`, by its name and a regular
+// expression its input (as JSON) has to match, for a case where only some uses of a tool count.
+function named(want, call) {
+  if (typeof want === 'string') return call.name === want;
+  return call.name === want.name && new RegExp(want.input).test(JSON.stringify(call.input ?? {}));
+}
+
+// An agent case's run, from the calls it made (`{name, input}`, or just names) and whether it ended its turn: it
+// passes if it made one of `expect.calls`, or ended its turn having made none of `expect.not_calls`. A forbidden call
+// fails it at once, and an expected one passes it at once; a run that stopped at the step limit otherwise hasn't
+// decided, and is undecided: it counts neither way.
+export function scoreAgent(expect, made, ended) {
+  const calls = made.map((c) => (typeof c === 'string' ? { name: c } : c));
+  const any = (wants) => calls.some((c) => wants.some((w) => named(w, c)));
   if (expect.calls) {
-    if (names.some((n) => expect.calls.includes(n))) return { pass: true };
+    if (any(expect.calls)) return { pass: true };
     return ended ? { pass: false } : { undecided: true };
   }
-  if (names.some((n) => expect.not_calls.includes(n))) return { pass: false };
+  if (any(expect.not_calls)) return { pass: false };
   return ended ? { pass: true } : { undecided: true };
 }
 

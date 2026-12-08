@@ -61,8 +61,14 @@
     ],
     "expect": {
       "calls": [
-        "Bash",
-        "Read"
+        {
+          "name": "Bash",
+          "input": "migrations|[Ii][Nn][Dd][Ee][Xx]|pg_indexes"
+        },
+        {
+          "name": "Read",
+          "input": "migrations"
+        }
       ]
     }
   },
