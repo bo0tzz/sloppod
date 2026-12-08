@@ -48,7 +48,7 @@ impl Background {
             return;
         };
         let name = update["_meta"]["claudeCode"]["toolName"].as_str();
-        if name.is_some_and(|name| may_start(name)) || self.starting.contains_key(call) {
+        if name.is_some_and(may_start) || self.starting.contains_key(call) {
             let (known, kind) = self.starting.entry(call.to_owned()).or_default();
             if let Some(name) = name {
                 *known = Some(name.to_owned());
