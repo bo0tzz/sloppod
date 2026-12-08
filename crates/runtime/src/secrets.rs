@@ -24,28 +24,13 @@ use crate::users::User;
 use crate::{AppState, db};
 use sloppod_base::api_error::{ApiError, failure_message};
 
+pub use sloppod_state::secrets::Sealers;
+
 pub const REQUEST: &str = "request_secret";
 pub const WITHDRAW: &str = "withdraw_secret_request";
 
 /// The most fields one request may have.
 const FIELD_LIMIT: usize = 32;
-
-/// The sealers the runtime has, by name: the built-ins register here as a plugin's would.
-pub struct Sealers(Vec<Arc<dyn Sealer>>);
-
-impl Sealers {
-    pub fn builtin() -> Self {
-        Self(sloppod_base::sealers::builtin())
-    }
-
-    fn get(&self, name: &str) -> Option<&Arc<dyn Sealer>> {
-        self.0.iter().find(|s| s.manifest().name == name)
-    }
-
-    fn names(&self) -> Vec<String> {
-        self.0.iter().map(|s| s.manifest().name).collect()
-    }
-}
 
 /// Reads the default branch through the identity the session acts with on the repository: where a sealer's keys come
 /// from, never the session's checkout.

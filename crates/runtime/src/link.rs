@@ -36,6 +36,7 @@ use crate::traces::StartStage;
 use crate::{AppState, db};
 
 pub use sloppod_session::agent::{AgentConn, RpcError, from_agent};
+pub(crate) use sloppod_state::identity::authenticate;
 
 pub const REPO_DIR: &str = "/workspace/repo";
 /// Where sessions without a repository work.
@@ -84,53 +85,6 @@ pub async fn handler(
     ws.max_message_size(256 << 20)
         .max_frame_size(256 << 20)
         .on_upgrade(move |socket| run(state, session, socket))
-}
-
-/// The session whose pod a ServiceAccount token was issued to, checked by the Kubernetes API.
-pub(crate) async fn authenticate(state: &AppState, token: &str) -> anyhow::Result<Uuid> {
-    let review = TokenReview {
-        spec: TokenReviewSpec {
-            token: Some(token.to_owned()),
-            audiences: Some(vec!["sloppod".into()]),
-        },
-        ..Default::default()
-    };
-    let review = Api::<TokenReview>::all(state.kube.clone())
-        .create(&PostParams::default(), &review)
-        .await?;
-    let status = review.status.context("token review without status")?;
-    if status.authenticated != Some(true) {
-        bail!(
-            "token not authenticated: {}",
-            status.error.unwrap_or_default()
-        );
-    }
-    let user = status.user.context("token review without user")?;
-    let expected = format!(
-        "system:serviceaccount:{}:{}",
-        state.config.namespace, state.config.session_service_account
-    );
-    if user.username.as_deref() != Some(expected.as_str()) {
-        bail!("unexpected identity {:?}", user.username);
-    }
-    let pod = user
-        .extra
-        .as_ref()
-        .and_then(|e| e.get("authentication.kubernetes.io/pod-name"))
-        .and_then(|v| v.first())
-        .context("token is not bound to a pod")?;
-    if let Some(session) = state.pods.session_for_pod(pod) {
-        return Ok(session);
-    }
-    let pod = Api::<Pod>::namespaced(state.kube.clone(), &state.config.namespace)
-        .get(pod)
-        .await?;
-    pod.metadata
-        .labels
-        .as_ref()
-        .and_then(|l| l.get(SESSION_LABEL))
-        .and_then(|s| s.parse().ok())
-        .context("pod is not a session pod")
 }
 
 /// How much of a transcript file the runtime reads at once while sending it.

@@ -11,8 +11,8 @@ use axum::http::{HeaderMap, header};
 use sqlx::PgPool;
 
 use crate::AppState;
-use crate::api::ApiError;
-use crate::config::Config;
+use sloppod_base::api_error::ApiError;
+use sloppod_observe::config::Config;
 use crate::oidc::{Refusal, Settings, Verifier};
 
 #[derive(Debug, Clone)]

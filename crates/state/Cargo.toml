@@ -1,0 +1,42 @@
+[package]
+name = "sloppod-state"
+description = "The sloppod runtime's shared state and the types it holds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Helpers the runtime's tests use.
+test-util = []
+
+[dependencies]
+sloppod-accounts.workspace = true
+sloppod-base.workspace = true
+sloppod-contracts.workspace = true
+sloppod-db.workspace = true
+sloppod-enforcer.workspace = true
+sloppod-github.workspace = true
+sloppod-observe.workspace = true
+sloppod-protocol.workspace = true
+sloppod-session.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+jsonwebtoken.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sloppod-base = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
