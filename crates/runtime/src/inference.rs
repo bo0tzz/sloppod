@@ -478,6 +478,7 @@ pub(crate) fn judge_texts() -> Vec<String> {
         children: vec![("title".into(), true, "doing".into())],
         proposals: vec![("proposal".into(), true), ("proposal".into(), false)],
         questions: 1,
+        background: 0,
     };
     let mut texts = vec![MODEL.to_owned()];
     for in_flight in [InFlight::default(), in_flight] {
@@ -608,6 +609,7 @@ mod tests {
             )],
             proposals: vec![("pull request \"Fix it\" on o/r".into(), false)],
             questions: 2,
+            background: 0,
         };
         let prompt = turn_end_prompt(
             "#369 is with a sub-session; I'll pick up its report.",
