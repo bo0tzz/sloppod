@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::pool::PoolConnection;
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
 use crate::replicas::{DEAD_AFTER, lapsed};
@@ -28,7 +29,7 @@ pub mod kinds {
 
 /// Claims for `replica` those of `keys` that no live replica holds under `kind`, and gives back each one it got with
 /// its claim's number. A replica takes its own claim again, numbered anew: a loop's passes on one replica run one at
-/// a time, so one it holds is left from a pass that couldn't let it go.
+/// a time, so one it holds is left from a pass that couldn't let it go. A key given more than once is claimed once.
 pub async fn take(
     db: &PgPool,
     kind: &str,
@@ -39,7 +40,7 @@ pub async fn take(
         return Ok(HashMap::new());
     }
     let rows: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-        "insert into row_claims (kind, key, claimed_by) select $1, key, $2 from unnest($3::text[]) key \
+        "insert into row_claims (kind, key, claimed_by) select distinct $1, key, $2 from unnest($3::text[]) key \
          on conflict (kind, key) do update set claimed_by = excluded.claimed_by, \
            claim = nextval('row_claim_numbers'), claimed_at = now() \
          where row_claims.claimed_by = excluded.claimed_by or {} \
@@ -144,7 +145,20 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
                     let Some(claim) = claimed.remove(&key) else {
                         continue;
                     };
-                    act(row, claim).await;
+                    // Under the row's lock too, which a paused worker keeps: a newer claim's worker leaves the row
+                    // until it's done, rather than acting beside it.
+                    match Lock::take(db, kind, &key).await {
+                        Ok(Some(lock)) => {
+                            act(row, claim).await;
+                            lock.release().await;
+                        }
+                        Ok(None) => tracing::info!(
+                            kind,
+                            key,
+                            "a row's earlier worker is still acting on it; left for now"
+                        ),
+                        Err(e) => tracing::warn!(kind, key, error = %e, "taking a row's lock"),
+                    }
                     let_go(db, kind, &key, claim).await;
                 }
             }
@@ -160,6 +174,50 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
 async fn let_go(db: &PgPool, kind: &str, key: &str, claim: i64) {
     if let Err(e) = release(db, kind, key, claim).await {
         tracing::warn!(kind, key, error = %e, "letting go of a claim on a row");
+    }
+}
+
+/// A row's advisory lock, held on a connection of its own for as long as its worker acts on it (ADR 38: "a lock that
+/// a pause can't lose"). A claim lapses with its replica's heartbeat while a paused worker may still act; the lock goes
+/// only with its connection, so the worker of a newer claim can't act beside one that paused, or one still finishing
+/// while its replica stops.
+struct Lock(Option<PoolConnection<Postgres>>);
+
+/// The lock of row `$1`.
+const LOCK: &str = "hashtextextended('sloppod.row:' || $1, 0)";
+
+impl Lock {
+    async fn take(db: &PgPool, kind: &str, key: &str) -> sqlx::Result<Option<Self>> {
+        let mut conn = db.acquire().await?;
+        let locked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "select pg_try_advisory_lock({LOCK})"
+        )))
+        .bind(format!("{kind}:{key}"))
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(locked.then_some(Self(Some(conn))))
+    }
+
+    async fn release(mut self) {
+        let Some(mut conn) = self.0.take() else {
+            return;
+        };
+        let unlocked = sqlx::query("select pg_advisory_unlock_all()")
+            .execute(&mut *conn)
+            .await;
+        if unlocked.is_err() {
+            // The lock goes with the connection, rather than back to the pool with it.
+            drop(conn.detach());
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Dropped without being released (its worker was cancelled): closed, so the lock goes with it.
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
     }
 }
 
@@ -334,5 +392,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 0, "the claim on the row no longer listed let go too");
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_key_given_twice_is_claimed_once(db: PgPool) {
+        let a = replica(&db).await;
+        let got = take(&db, "k", &keys(&["one", "two", "one"]), a)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2);
+    }
+
+    /// A worker that paused past its claim keeps its row's lock, so the replica that claims the row since leaves it
+    /// until the worker is done, rather than acting beside it.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_row_a_paused_worker_still_acts_on_is_left(db: PgPool) {
+        let (paused, other) = (replica(&db).await, replica(&db).await);
+        let one = || async { Ok(vec!["one"]) };
+        let key = |row: &&str| (*row).to_owned();
+        let held = Lock::take(&db, "k", "one").await.unwrap().unwrap();
+        take(&db, "k", &keys(&["one"]), paused).await.unwrap();
+        lapse(&db, paused).await;
+
+        let acted = AtomicUsize::new(0);
+        let count = |_, _| {
+            acted.fetch_add(1, Ordering::Relaxed);
+            async {}
+        };
+        each_claimed(&db, other, "k", one, key, count).await;
+        assert_eq!(
+            acted.load(Ordering::Relaxed),
+            0,
+            "left while its lock is held"
+        );
+
+        held.release().await;
+        each_claimed(&db, other, "k", one, key, count).await;
+        assert_eq!(acted.load(Ordering::Relaxed), 1, "acted on once it's free");
     }
 }
