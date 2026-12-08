@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::session::{Hub, TurnEnd, UiEvent, WakeFor};
+use crate::session::{CONTAINER_END_NEWS_FOR, Hub, TurnEnd, UiEvent, WakeFor};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
 
@@ -5048,6 +5048,79 @@ async fn a_new_agent_link_forgets_background_tasks() {
     let (tx, _to_agent) = mpsc::unbounded_channel();
     h.hub.attach_agent(h.id, Arc::new(AgentConn::new(tx))).await;
     assert_eq!(h.hub.background_tasks(h.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_session_nothing_needs_has_its_entry_dropped_once_quiet() {
+    let h = Harness::ready().await;
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 0, "its agent is linked");
+
+    let ui = h.hub.subscribe(h.id);
+    h.hub.detach_agent(h.id, &h.agent).await;
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 0, "a UI follows it");
+    drop(ui);
+
+    let _queued = h.prompt("Later");
+    while kept_texts(&h).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        h.hub.drop_quiet(Duration::ZERO),
+        0,
+        "a message waits for its agent"
+    );
+    // Stopping it clears its queue; a stopped session needs nothing more.
+    h.hub.stop(h.id).await.unwrap();
+
+    assert_eq!(
+        h.hub.drop_quiet(Duration::from_secs(60)),
+        0,
+        "not quiet long enough"
+    );
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 1);
+    assert_eq!(h.hub.entries(), 0);
+
+    // The next call that needs it makes it afresh.
+    let agent = Arc::new(AgentConn::new(mpsc::unbounded_channel().0));
+    h.hub.attach_agent(h.id, agent).await;
+    assert_eq!(h.hub.entries(), 1);
+}
+
+#[tokio::test]
+async fn a_ui_following_a_session_between_sweeps_starts_its_quiet_period_over() {
+    let quiet = Duration::from_millis(200);
+    let h = Harness::ready().await;
+    h.hub.detach_agent(h.id, &h.agent).await;
+    assert_eq!(h.hub.drop_quiet(quiet), 0, "its quiet period starts");
+    tokio::time::sleep(quiet).await;
+
+    drop(h.hub.subscribe(h.id));
+    assert_eq!(h.hub.drop_quiet(quiet), 0, "a UI followed it since");
+    assert_eq!(h.hub.entries(), 1);
+    tokio::time::sleep(quiet).await;
+    assert_eq!(h.hub.drop_quiet(quiet), 1);
+}
+
+#[tokio::test]
+async fn a_session_told_of_its_container_end_keeps_its_entry_while_that_is_news() {
+    let h = Harness::ready().await;
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let now = chrono::Utc::now();
+    assert!(h.hub.first_told_of_container_end(h.id, now));
+    assert_eq!(
+        h.hub.drop_quiet(Duration::ZERO),
+        0,
+        "it would be told again"
+    );
+
+    let long_ago = now - CONTAINER_END_NEWS_FOR - chrono::TimeDelta::minutes(1);
+    let other = Uuid::now_v7();
+    assert!(h.hub.first_told_of_container_end(other, long_ago));
+    assert_eq!(
+        h.hub.drop_quiet(Duration::ZERO),
+        1,
+        "only the old end's goes"
+    );
 }
 
 #[tokio::test]

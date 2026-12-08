@@ -436,12 +436,17 @@ pub async fn stream(State(state): State<AppState>, headers: axum::http::HeaderMa
     let Some(id) = crate::identity::calling_session(&state, &headers).await else {
         return (StatusCode::FORBIDDEN, "not a session pod").into_response();
     };
-    sse(tool_notices(&RuntimeSession {
+    let open = state.connections.mcp_streams.open();
+    let notices = tool_notices(&RuntimeSession {
         state: &state,
         id,
         agent: None,
     })
-    .await)
+    .await;
+    // Counted for as long as the stream is.
+    sse(Box::pin(notices.inspect(move |_| {
+        let _ = &open;
+    })))
 }
 
 /// Which tools a session gets depends on its kind, so a session that can't be loaded gets none.
