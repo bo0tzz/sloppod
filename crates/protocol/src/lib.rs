@@ -419,6 +419,9 @@ pub mod api {
         /// What the agent highlighted for the user and they haven't marked seen (#439).
         #[serde(default)]
         pub highlights: usize,
+        /// Secrets the agent asked for that the user hasn't sealed or declined (ADR 36).
+        #[serde(default)]
+        pub secrets: usize,
     }
 
     /// An issue or pull request the session has acted on (#205): what its carried-out proposals did to it.
@@ -453,6 +456,39 @@ pub mod api {
         /// The checks that failed, when they did.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub failing: Vec<String>,
+    }
+
+    /// A secret the agent asked for with `request_secret` (ADR 36): what the form shows, and what came of it. It holds
+    /// no secret: the template and fields are the agent's own text, the keys are public.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct SecretRequest {
+        pub id: Uuid,
+        pub session_id: Uuid,
+        /// The sealer's name, e.g. `sops`; the UI seals with the browser module registered under it.
+        pub sealer: String,
+        pub repo: String,
+        /// Where the sealed file goes, relative to the repository's root.
+        pub path: String,
+        pub format: String,
+        /// The file the values go into, with a placeholder `{{secret:NAME}}` as the whole of each secret value.
+        pub template: String,
+        pub fields: Vec<sloppod_contracts::sealer::SecretField>,
+        /// What the sealer seals to, where that came from, and its settings for the browser's module.
+        pub keys: sloppod_contracts::sealer::SealingKeys,
+        /// `open`, `sealed`, `declined` or `withdrawn`.
+        pub state: String,
+        /// Why the user declined it, or the agent took it back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
+        pub created_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub closed_at: Option<String>,
+        /// When the session's pod wrote the sealed file into its checkout.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delivered_at: Option<String>,
+        /// Why the pod couldn't write it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub delivery_error: Option<String>,
     }
 
     /// Something the agent asked the user to see with its `highlight` tool: open until they mark it seen.

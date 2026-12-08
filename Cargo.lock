@@ -3414,8 +3414,11 @@ dependencies = [
  "futures",
  "k8s-openapi",
  "kube",
+ "regex",
  "reqwest",
+ "serde",
  "serde_json",
+ "serde_norway",
  "sloppod-contracts",
  "tokio",
  "tracing",
@@ -3536,6 +3539,7 @@ version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
+ "sloppod-contracts",
  "uuid",
 ]
 
