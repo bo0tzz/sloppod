@@ -149,6 +149,30 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_WAIT_MAX", default_value = "30d", value_parser = span)]
     pub wait_max: chrono::Duration,
 
+    /// How often a wait's check may run at the most (#72): a run every this long at the shortest, e.g. `15m`.
+    #[arg(long, env = "SLOPPOD_WAIT_CHECK_EVERY_MIN", default_value = "15m", value_parser = span)]
+    pub wait_check_every_min: chrono::Duration,
+
+    /// How long one run of a wait's check may take, its requests included, e.g. `10s`.
+    #[arg(long, env = "SLOPPOD_WAIT_CHECK_TIMEOUT", default_value = "10s", value_parser = span)]
+    pub wait_check_timeout: chrono::Duration,
+
+    /// How much memory one run of a wait's check may use, in MiB.
+    #[arg(long, env = "SLOPPOD_WAIT_CHECK_MEMORY_MIB", default_value_t = 64)]
+    pub wait_check_memory_mib: u32,
+
+    /// How many requests one run of a wait's check may make.
+    #[arg(long, env = "SLOPPOD_WAIT_CHECK_REQUESTS", default_value_t = 10)]
+    pub wait_check_requests: u32,
+
+    /// How large a response a wait's check may read, in KiB.
+    #[arg(long, env = "SLOPPOD_WAIT_CHECK_RESPONSE_KIB", default_value_t = 1024)]
+    pub wait_check_response_kib: u32,
+
+    /// How many wait checks run at once.
+    #[arg(long, env = "SLOPPOD_WAIT_CHECK_CONCURRENCY", default_value_t = 2)]
+    pub wait_check_concurrency: u32,
+
     #[arg(long, env = "SLOPPOD_SESSION_CPU")]
     pub session_cpu: Option<String>,
 
@@ -425,6 +449,7 @@ fn period(given: &str) -> Result<Period, String> {
         .filter(|n| *n > 0)
         .ok_or_else(wrong)?;
     let duration = match &given[unit..] {
+        "s" => chrono::Duration::seconds(amount),
         "m" => chrono::Duration::minutes(amount),
         "h" => chrono::Duration::hours(amount),
         "d" => chrono::Duration::days(amount),

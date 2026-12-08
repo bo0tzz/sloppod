@@ -3743,7 +3743,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       if (body.wakes !== undefined) session.data.condition_wakes = body.wakes;
       if (body.reason) {
-        const wait = { id: randomUUID(), session_id: session.data.id, reason: body.reason, until: body.until, events: body.events ?? [], created_at: now() };
+        const wait = { id: randomUUID(), session_id: session.data.id, reason: body.reason, until: body.until, events: body.events ?? [], created_at: now(), check: body.check };
         waits.set(wait.id, wait);
       }
       session.broadcast();

@@ -638,13 +638,31 @@ test('the sidebar lists what the agent waits for, and the user can end a wait', 
     },
   });
   await page.request.post(`/_mock/wait?session=${id}`, {
-    data: { reason: 'Check back on the release', until: new Date(Date.now() + 86_400_000).toISOString() },
+    data: {
+      reason: 'Check back on the release',
+      until: new Date(Date.now() + 86_400_000).toISOString(),
+      check: {
+        every_secs: 3600,
+        config: { repo: 'o/r' },
+        next_at: new Date(Date.now() + 3_600_000).toISOString(),
+        failures: 1,
+        runs: [
+          { at: new Date(Date.now() - 60_000).toISOString(), wake: false, error: 'it took longer than 10s' },
+          { at: new Date(Date.now() - 3_660_000).toISOString(), wake: false, note: 'still v1.2.0' },
+        ],
+      },
+    },
   });
   const waits = panel.getByTestId('wait');
   await expect(waits).toHaveCount(2);
   // The soonest timer first.
   await expect(waits.first().getByTestId('wait-reason')).toHaveText('Check back on the release');
-  await expect(waits.first().getByTestId('wait-until')).toContainText('until');
+  await expect(waits.first().getByTestId('wait-until')).toContainText('or until');
+  const check = waits.first().getByTestId('wait-check');
+  await expect(check).toContainText('Its check, every 1 hour, next');
+  await expect(check).toContainText('1 failed in a row');
+  await expect(check.getByTestId('wait-check-runs').locator('li')).toHaveText([/failed: it took longer than 10s/, /not yet: still v1\.2\.0/]);
+  await expect(waits.filter({ hasText: 'The deploy workflow on main to finish' }).getByTestId('wait-check')).toHaveCount(0);
   const deploy = waits.filter({ hasText: 'The deploy workflow on main to finish' });
   await expect(deploy.getByTestId('wait-events')).toContainText("workflow_run on bo0tzz/sloppod where payload.action == 'completed'");
   await expect(deploy.getByTestId('wait-until')).toContainText('or until');
