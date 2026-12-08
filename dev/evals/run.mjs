@@ -2,11 +2,19 @@
 // Runs the evals (#447): each case several times on a cheap model, against the live texts that
 // `writes_the_texts_for_the_evals` (crates/runtime/src/evals.rs) renders, and reports each case's pass rate against
 // the stored baseline. `mise run evals` renders the texts and runs this; see README.md.
+//
+// Judge cases run as the runtime's judgements do (ADR 26): a one-shot `claude -p`, so on the account Claude Code is
+// logged in with. Agent cases need transcripts and tools Claude Code can't be handed, so they call the Messages API
+// themselves, which takes an API key (`ANTHROPIC_API_KEY`): ADR 26 rules out shaping requests on a subscription's
+// credentials to pass as Claude Code. Without a key they're skipped.
 
+import { spawn } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+
+import { baselineRefusal, judgeReply, scoreAgent } from './score.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { values: args } = parseArgs({
@@ -34,11 +42,7 @@ const cases = readdirSync(join(here, 'cases'))
   .filter((c) => !args.only || c.id.includes(args.only));
 
 const API = (process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/$/, '');
-// In a sloppod session the key is attached outside the pod, so any value does.
-const KEY = process.env.ANTHROPIC_API_KEY ?? 'sloppod-placeholder';
-// Sessions and judgements both run in Claude Code, whose system prompt starts so; a subscription's credentials also
-// serve only requests that do.
-const IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
+const KEY = process.env.ANTHROPIC_API_KEY;
 const PREFIX = 'mcp__sloppod__';
 // Stand-ins for Claude Code's own tools, which the cases' transcripts use.
 const BUILTIN = [
@@ -71,10 +75,7 @@ const tools = [
   ...texts.tools.map((t) => ({ name: PREFIX + t.name, description: t.description, input_schema: t.inputSchema })),
 ];
 tools[tools.length - 1] = { ...tools[tools.length - 1], cache_control: { type: 'ephemeral' } };
-const system = [
-  { type: 'text', text: IDENTITY },
-  { type: 'text', text: texts.session, cache_control: { type: 'ephemeral' } },
-];
+const system = [{ type: 'text', text: texts.session, cache_control: { type: 'ephemeral' } }];
 // How many replies of the agent's a case runs to at most: enough to look around before it acts.
 const STEPS = 8;
 
@@ -131,7 +132,6 @@ push) succeeds quietly.`;
   const reply = await call({
     model: args['sim-model'],
     max_tokens: 2048,
-    system: [{ type: 'text', text: IDENTITY }],
     messages: [{ role: 'user', content: prompt }],
   });
   return reply.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim() || '(no output)';
@@ -140,7 +140,8 @@ push) succeeds quietly.`;
 // One run of an agent case: its transcript, then the agent's replies until it ends its turn. sloppod's tools answer
 // with the case's `results` for them or "Done.", Claude Code's with `simulate`. It passes if it calls one of
 // `expect.calls`, or none of `expect.not_calls`. A run still looking around after `STEPS` replies, without having
-// called an expected tool, is undecided: it counts neither way.
+// called an expected tool, or after `STEPS` replies without having called a forbidden one, is undecided
+// (`scoreAgent`).
 async function runAgent(c) {
   const messages = structuredClone(c.messages);
   const calls = [];
@@ -168,36 +169,35 @@ async function runAgent(c) {
   const names = calls.map((c) => c.name);
   const shown = calls.map((c) => (c.input.command ? `${c.name}(${c.input.command.slice(0, 80)})` : c.name));
   const detail = `calls [${shown.join(', ')}]; said: ${said.trim().slice(0, 300)}`;
-  if (c.expect.calls) {
-    if (names.some((n) => c.expect.calls.includes(n))) return { pass: true, detail };
-    return ended ? { pass: false, detail } : { undecided: true, detail };
-  }
-  return { pass: !names.some((n) => c.expect.not_calls.includes(n)), detail };
+  return { ...scoreAgent(c.expect, names, ended), detail };
 }
 
-// One run of a judge case: the turn-end judge's prompt for it, as the runtime asks it. It passes if the verdict's
-// `ok` is the expected one.
+// Claude Code's output for one prompt, as the runtime's judgements run it (`inference::Inference::judge`).
+function claude(model, prompt) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('claude', ['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'], {
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`claude exited ${code}: ${out.slice(0, 300)}`))));
+    child.stdin.end(prompt);
+  });
+}
+
+// One run of a judge case: the turn-end judge's prompt for it, asked as the runtime asks it. It passes if the
+// verdict's `ok` is the expected one.
 async function runJudge(c) {
   const prompt = texts.judge[c.id];
   if (!prompt) throw new Error(`no judge prompt for ${c.id}: render the texts again`);
-  const reply = await call({
-    model: judgeModel,
-    max_tokens: 1024,
-    system: [{ type: 'text', text: IDENTITY }],
-    messages: [{ role: 'user', content: prompt }],
-  });
-  const text = reply.content
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('')
-    .trim()
-    .replace(/^```(json)?/, '')
-    .replace(/```$/, '');
+  const output = await claude(judgeModel, prompt);
   let verdict;
   try {
-    verdict = JSON.parse(text);
-  } catch {
-    return { pass: false, detail: `not JSON: ${text.slice(0, 300)}` };
+    verdict = judgeReply(output);
+  } catch (e) {
+    if (/Claude Code says/.test(e.message)) throw e;
+    return { pass: false, detail: `not JSON: ${output.slice(0, 300)}` };
   }
   return { pass: verdict.ok === c.expect.ok, detail: JSON.stringify(verdict) };
 }
@@ -216,7 +216,9 @@ async function pool(jobs, size) {
   return results;
 }
 
-const jobs = cases.flatMap((c) => Array.from({ length: runs }, () => () => (c.message ? runJudge(c) : runAgent(c))));
+const skipped = KEY ? [] : cases.filter((c) => !c.message);
+const ran = cases.filter((c) => !skipped.includes(c));
+const jobs = ran.flatMap((c) => Array.from({ length: runs }, () => () => (c.message ? runJudge(c) : runAgent(c))));
 const results = await pool(jobs, Number(args.concurrency));
 
 const baselinePath = join(here, 'baseline.json');
@@ -227,7 +229,7 @@ const rates = {};
 let worse = 0;
 let errors = 0;
 console.log(`model ${args.model}, judge ${judgeModel}, ${runs} runs each; baseline: ${baseline.model}\n`);
-cases.forEach((c, i) => {
+ran.forEach((c, i) => {
   const mine = results.slice(i * runs, (i + 1) * runs);
   errors += mine.filter((r) => r.error).length;
   const decided = mine.filter((r) => !r.undecided);
@@ -248,13 +250,18 @@ cases.forEach((c, i) => {
 });
 console.log(`\n(pass rate, baseline, case)${worse ? `; ${worse} worse than the baseline` : ''}`);
 if (errors) console.log(`${errors} runs failed to reach the model; their cases count them as failures`);
+if (skipped.length) console.log(`${skipped.length} agent cases skipped: they need ANTHROPIC_API_KEY`);
 
 if (args['save-baseline']) {
-  if (args.only) throw new Error("--save-baseline needs every case: don't pass --only");
-  writeFileSync(
-    baselinePath,
-    `${JSON.stringify({ model: args.model, judge_model: judgeModel, runs, cases: rates }, null, 2)}\n`,
-  );
+  const refusal = baselineRefusal({ only: args.only, errors });
+  if (refusal) {
+    console.log(`baseline not saved: ${refusal}`);
+    process.exit(1);
+  }
+  // A skipped case keeps its score; a case that's gone loses it.
+  const kept = Object.fromEntries(cases.map((c) => [c.id, rates[c.id] ?? baseline.cases[c.id]]).filter(([, r]) => r !== undefined));
+  const model = skipped.length ? baseline.model : args.model;
+  writeFileSync(baselinePath, `${JSON.stringify({ model, judge_model: judgeModel, runs, cases: kept }, null, 2)}\n`);
   console.log(`saved ${baselinePath}`);
 }
 process.exit(worse || errors ? 1 : 0);

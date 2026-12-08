@@ -1,0 +1,37 @@
+// `node --test dev/evals`: how runs score, without a model.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { baselineRefusal, judgeReply, scoreAgent } from './score.mjs';
+
+test('an expected call passes a run, ending without one fails it, and the step limit leaves it undecided', () => {
+  const expect = { calls: ['ask_user'] };
+  assert.deepEqual(scoreAgent(expect, ['Bash', 'ask_user'], false), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['Bash'], true), { pass: false });
+  assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false), { undecided: true });
+});
+
+test("a forbidden call fails a run at once, and a run still looking around at the step limit hasn't passed", () => {
+  const expect = { not_calls: ['ask_user', 'highlight'] };
+  assert.deepEqual(scoreAgent(expect, ['Bash', 'highlight'], false), { pass: false });
+  assert.deepEqual(scoreAgent(expect, ['Bash'], true), { pass: true });
+  assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false), { undecided: true });
+});
+
+test("a judgement's reply is read as the runtime reads it", () => {
+  const output = (result) => JSON.stringify({ type: 'result', is_error: false, result });
+  assert.deepEqual(judgeReply(output('{"ok": true}')), { ok: true });
+  assert.deepEqual(judgeReply(output('```json\n{"ok": false, "reason": "Start it."}\n```')), {
+    ok: false,
+    reason: 'Start it.',
+  });
+  assert.throws(() => judgeReply(output('Sure! Here you go.')));
+  assert.throws(() => judgeReply(JSON.stringify({ is_error: true, result: 'rate limited' })));
+});
+
+test("a run with failed requests or only some cases doesn't save a baseline", () => {
+  assert.equal(baselineRefusal({ only: undefined, errors: 0 }), null);
+  assert.match(baselineRefusal({ only: undefined, errors: 3 }), /3 runs failed/);
+  assert.match(baselineRefusal({ only: 'judge/', errors: 0 }), /--only/);
+});
