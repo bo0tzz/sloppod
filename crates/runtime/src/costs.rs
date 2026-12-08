@@ -102,6 +102,15 @@ async fn earliest(query: &Query<'_>, now: DateTime<Utc>) -> anyhow::Result<Optio
     Ok(first(rough - step * 2, rough).await?.or(Some(rough)))
 }
 
+/// A session due to be read: its id, when it started, its agent, and how far it was read and whether whole.
+type Due = (
+    Uuid,
+    DateTime<Utc>,
+    String,
+    Option<DateTime<Utc>>,
+    Option<bool>,
+);
+
 /// One pass: notes the estimates of items whose work has just started, reads what up to [`AT_ONCE`] quiet sessions
 /// spent since it was last read, and keeps the fits that show estimates as a share of a window fresh.
 pub(crate) async fn pass(
@@ -111,7 +120,7 @@ pub(crate) async fn pass(
     since: &mut Since,
 ) -> anyhow::Result<()> {
     costs::note_started(db, now - STARTED_WITHIN).await?;
-    let due: Vec<(Uuid, DateTime<Utc>, String, Option<DateTime<Utc>>, Option<bool>)> = sqlx::query_as(
+    let due: Vec<Due> = sqlx::query_as(
         "with recursive tree (id) as ( \
              select session_id from work_session_items \
              union \

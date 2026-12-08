@@ -156,7 +156,7 @@ async fn items_are_estimated_from_the_costs_of_finished_ones_once_there_are_enou
         .await
         .unwrap();
     assert_eq!((costs.costed, costs.enough, costs.least), (9, false, 10));
-    assert!(costs.items.get(&next).is_none());
+    assert!(!costs.items.contains_key(&next));
     assert_eq!(costs.items[&finished[10]].actual, Some(16.0));
 
     // With eleven, the next item is estimated at their median, within the factor that held half of them.
