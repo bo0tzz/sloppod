@@ -5,8 +5,8 @@ use sloppod_contracts::{
     Decision, Error, HttpRequest, Manifest, RequestPolicy, Result, SessionContext,
 };
 
-use crate::capabilities::{Part, Provider, holds};
-use crate::credentials::{Account, CHATGPT, Credentials};
+use sloppod_base::capabilities::{Part, Provider, holds};
+use sloppod_accounts::credentials::{Account, CHATGPT, Credentials};
 
 /// Codex's model API on the ChatGPT backend, reached with one of the owner's ChatGPT subscriptions (ADR 24).
 const CODEX_PATH: &str = "/backend-api/codex/";

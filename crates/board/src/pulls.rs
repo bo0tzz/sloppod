@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
 
-pub use crate::github::names::{TELL_THE_USER, pull_ref, pull_url};
-use crate::webhooks::Hints;
-use crate::{AppState, db};
+pub use sloppod_github::names::{TELL_THE_USER, pull_ref, pull_url};
+use sloppod_state::webhooks::Hints;
+use sloppod_db::db;
+use sloppod_state::AppState;
 
 pub const POLL: Duration = Duration::from_secs(60);
 
@@ -196,7 +197,7 @@ fn changes(repo: &str, number: u64, before: Option<&Seen>, now: &Seen) -> Vec<Ch
 
 /// What to tell the session whose merge finished the last part of an item that now waits only on its issues: the
 /// sessions on its parts each did a step of the issue, so none closed it, and nothing else will.
-fn last_part(waiting: &crate::work::follow::WaitingOnIssues) -> Change {
+fn last_part(waiting: &sloppod_work::follow::WaitingOnIssues) -> Change {
     let them = if waiting.issues.len() == 1 {
         "it"
     } else {
@@ -283,7 +284,7 @@ async fn poll(
             continue;
         }
         checked.insert(key, Instant::now());
-        let span = crate::github::acting_span(&pull.session_id.to_string(), None);
+        let span = sloppod_github::acting_span(&pull.session_id.to_string(), None);
         match check(state, &pull).instrument(span).await {
             Ok(()) => {
                 if let Some(count) = failures.worked(&pull.repo, pull.number) {
@@ -310,7 +311,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
                 .repo_credential(&pull.repo)
                 .map(str::to_owned)
         });
-    crate::github::record_credential(credential.as_deref());
+    sloppod_github::record_credential(credential.as_deref());
     let app = state
         .credentials
         .github_as(&pull.owner, credential.as_deref())
@@ -371,11 +372,11 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
     let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
     // Items linked to it move with it (ADR 30).
     let target = pull_ref(&pull.repo, pull.number as u64);
-    let status = crate::work::follow::pull_status(&now.state);
-    if let Err(e) = crate::work::follow::follow(
+    let status = sloppod_work::follow::pull_status(&now.state);
+    if let Err(e) = sloppod_work::follow::follow(
         &state.db,
         &pull.owner,
-        crate::work::rules::LinkKind::PullRequest,
+        sloppod_work::rules::LinkKind::PullRequest,
         &target,
         status,
     )
@@ -388,7 +389,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
             .as_ref()
             .is_none_or(|before| before.state != "MERGED")
     {
-        match crate::work::follow::left_to_issues(&state.db, &pull.owner, &target, pull.session_id)
+        match sloppod_work::follow::left_to_issues(&state.db, &pull.owner, &target, pull.session_id)
             .await
         {
             Ok(waiting) => changes.extend(waiting.iter().map(last_part)),
@@ -421,7 +422,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
     if let Some(result) = settled(before.as_ref(), &now) {
         state.events.emit(
             pull.session_id,
-            crate::events::checks(&pull.repo, pull.number, result),
+            sloppod_observe::events::checks(&pull.repo, pull.number, result),
         );
     }
     if now.state != "OPEN"
@@ -431,7 +432,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
     {
         state.events.emit(
             pull.session_id,
-            crate::events::pull_request_ended(
+            sloppod_observe::events::pull_request_ended(
                 &pull.repo,
                 pull.number,
                 now.state == "MERGED",

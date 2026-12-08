@@ -11,12 +11,12 @@ use sloppod_contracts::{
 };
 use sloppod_contracts::{operation, same_repo};
 
-use crate::capabilities::{Part, holds};
-use crate::credentials::Credentials;
+use sloppod_base::capabilities::{Part, holds};
+use sloppod_accounts::credentials::Credentials;
 use tracing::Instrument;
 
-use crate::github::{GitHubApp, PushLog, acting_span};
-use crate::proposals::is_session_branch;
+use sloppod_github::{GitHubApp, PushLog, acting_span};
+use sloppod_github::names::is_session_branch;
 use crate::rebases::{Recheck, Rechecks};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
@@ -839,7 +839,7 @@ mod tests {
         }
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_repository_without_github_reaches_no_github(db: sqlx::PgPool) {
         use base64::Engine;
         use serde_json::json;
@@ -847,7 +847,7 @@ mod tests {
 
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         let credentials =
-            Credentials::new(db.clone(), crate::vault::Vault::from_base64(&key).unwrap())
+            Credentials::new(db.clone(), sloppod_base::vault::Vault::from_base64(&key).unwrap())
                 .await
                 .unwrap();
         let (rechecks, _) = Rechecks::new(db);
@@ -887,25 +887,25 @@ mod tests {
     /// repositories it reaches, and whether there are more), `github_pat_0` on, whose credential ids it returns.
     async fn reads_policy(
         db: sqlx::PgPool,
-        fake: crate::github::tests::Fake,
+        fake: sloppod_github::tests::Fake,
         reaches: &[(&[&str], bool)],
-    ) -> (GitHubPolicy, Arc<crate::github::tests::Fake>, Vec<String>) {
-        use crate::credentials::{GITHUB_APP, GITHUB_USER};
-        use crate::github::GitHubApp;
+    ) -> (GitHubPolicy, Arc<sloppod_github::tests::Fake>, Vec<String>) {
+        use sloppod_accounts::credentials::{GITHUB_APP, GITHUB_USER};
+        use sloppod_github::GitHubApp;
 
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         let credentials =
-            Credentials::new(db.clone(), crate::vault::Vault::from_base64(&key).unwrap())
+            Credentials::new(db.clone(), sloppod_base::vault::Vault::from_base64(&key).unwrap())
                 .await
                 .unwrap();
-        let (fake, app) = crate::github::tests::serve(fake).await;
+        let (fake, app) = sloppod_github::tests::serve(fake).await;
         credentials
             .add_github_client("dev", GITHUB_APP, serde_json::json!({}), app)
             .await;
         let mut users = Vec::new();
         for (n, (repositories, more)) in reaches.iter().enumerate() {
             let client = GitHubApp::for_user_with_api(
-                crate::github::API,
+                sloppod_github::API,
                 format!("github_pat_{n}"),
                 "octo".into(),
             )
@@ -990,11 +990,11 @@ mod tests {
     }
 
     /// What the last App token minted was scoped to.
-    fn last_minted(fake: &crate::github::tests::Fake) -> serde_json::Value {
+    fn last_minted(fake: &sloppod_github::tests::Fake) -> serde_json::Value {
         fake.minted.lock().unwrap().last().unwrap().1.clone()
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn graphql_reads_with_the_owners_token_only_on_its_grants(db: sqlx::PgPool) {
         use serde_json::json;
 
@@ -1109,7 +1109,7 @@ mod tests {
         ));
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_sub_session_reads_and_pushes_its_own_branches_with_an_inherited_token(
         db: sqlx::PgPool,
     ) {
@@ -1194,7 +1194,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_session_with_no_app_repository_reads_public_data_as_the_app(db: sqlx::PgPool) {
         use serde_json::json;
 
@@ -1345,7 +1345,7 @@ mod tests {
         );
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn reading_one_file_from_github_is_refused_and_the_rest_is_left_alone(db: sqlx::PgPool) {
         let (policy, _, _) = reads_policy(db, Default::default(), &[(&["o/r"], false)]).await;
         let session = reading(&[("o/r", None)]);

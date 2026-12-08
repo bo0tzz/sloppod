@@ -89,7 +89,7 @@ async fn session(db: &PgPool, title: &str, grants: &[Grant]) -> db::SessionRow {
 }
 
 fn hub(db: &PgPool) -> Arc<Hub> {
-    Arc::new(Hub::new(Arc::new(crate::store::PgStore(db.clone()))))
+    Arc::new(Hub::new(Arc::new(sloppod_db::store::PgStore(db.clone()))))
 }
 
 /// What's waiting for the session's agent, which has none here, as text.
@@ -109,7 +109,7 @@ fn files(names: &[&str]) -> Vec<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn posts_go_away_with_their_work(db: PgPool) {
     let a = session(&db, "a", &[]).await;
     let b = session(&db, "b", &[]).await;
@@ -194,7 +194,7 @@ async fn posts_go_away_with_their_work(db: PgPool) {
     assert!(db::board_repos(&db, "dev").await.unwrap().is_empty());
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_push_that_shares_files_with_another_branch_is_told_once(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let theirs = session(&db, "theirs", &[]).await;
@@ -289,7 +289,7 @@ async fn a_push_that_shares_files_with_another_branch_is_told_once(db: PgPool) {
     assert!(!notices[0].contains(&theirs.id.to_string()));
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn sessions_in_one_tree_are_no_overlap(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let parent = session(&db, "parent", &[]).await;
@@ -315,7 +315,7 @@ async fn sessions_in_one_tree_are_no_overlap(db: PgPool) {
     assert!(told(&db, parent.id).await.is_empty());
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_pull_request_is_compared_against_its_base(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let ours = session(&db, "ours", &[]).await;
@@ -357,32 +357,32 @@ async fn a_pull_request_is_compared_against_its_base(db: PgPool) {
     );
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_session_on_an_item_next_to_an_active_one_is_told(db: PgPool) {
     let hub = hub(&db);
-    let actor = crate::work::Actor {
+    let actor = sloppod_work::Actor {
         user: "dev",
         session: None,
     };
-    let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap();
-    let item = |title: &str, parent_id: Option<Uuid>| crate::work::NewItem {
+    let graph = sloppod_work::create_graph(&db, "dev", "g").await.unwrap();
+    let item = |title: &str, parent_id: Option<Uuid>| sloppod_work::NewItem {
         title: title.into(),
         description: String::new(),
         parent_id,
         after: None,
     };
-    let parent = crate::work::create_item(&db, actor, graph.id, &item("feature", None))
+    let parent = sloppod_work::create_item(&db, actor, graph.id, &item("feature", None))
         .await
         .unwrap();
     let first =
-        crate::work::create_item(&db, actor, graph.id, &item("first step", Some(parent.id)))
+        sloppod_work::create_item(&db, actor, graph.id, &item("first step", Some(parent.id)))
             .await
             .unwrap();
     let second =
-        crate::work::create_item(&db, actor, graph.id, &item("second step", Some(parent.id)))
+        sloppod_work::create_item(&db, actor, graph.id, &item("second step", Some(parent.id)))
             .await
             .unwrap();
-    let elsewhere = crate::work::create_item(&db, actor, graph.id, &item("elsewhere", None))
+    let elsewhere = sloppod_work::create_item(&db, actor, graph.id, &item("elsewhere", None))
         .await
         .unwrap();
     let grant = Grant::new(
@@ -391,7 +391,7 @@ async fn a_session_on_an_item_next_to_an_active_one_is_told(db: PgPool) {
     );
 
     let theirs = session(&db, "theirs", std::slice::from_ref(&grant)).await;
-    crate::work::claim(&db, actor, first.id, theirs.id)
+    sloppod_work::claim(&db, actor, first.id, theirs.id)
         .await
         .unwrap();
     session_started(&db, &hub, &theirs, Some(first.id))
@@ -401,7 +401,7 @@ async fn a_session_on_an_item_next_to_an_active_one_is_told(db: PgPool) {
 
     // On an unrelated item: nothing.
     let apart = session(&db, "apart", std::slice::from_ref(&grant)).await;
-    crate::work::claim(&db, actor, elsewhere.id, apart.id)
+    sloppod_work::claim(&db, actor, elsewhere.id, apart.id)
         .await
         .unwrap();
     session_started(&db, &hub, &apart, Some(elsewhere.id))
@@ -418,7 +418,7 @@ async fn a_session_on_an_item_next_to_an_active_one_is_told(db: PgPool) {
 
     // On a sibling, with one: told of the session on the first step.
     let ours = session(&db, "ours", std::slice::from_ref(&grant)).await;
-    crate::work::claim(&db, actor, second.id, ours.id)
+    sloppod_work::claim(&db, actor, second.id, ours.id)
         .await
         .unwrap();
     session_started(&db, &hub, &ours, Some(second.id))
@@ -447,10 +447,10 @@ async fn a_session_on_an_item_next_to_an_active_one_is_told(db: PgPool) {
     assert_eq!(told(&db, ours.id).await.len(), 1);
 
     // An item blocked by the active one is next to it too.
-    let blocked = crate::work::create_item(&db, actor, graph.id, &item("after", None))
+    let blocked = sloppod_work::create_item(&db, actor, graph.id, &item("after", None))
         .await
         .unwrap();
-    crate::work::add_block(&db, actor, first.id, blocked.id, None)
+    sloppod_work::add_block(&db, actor, first.id, blocked.id, None)
         .await
         .unwrap();
     let after = session(&db, "after", std::slice::from_ref(&grant)).await;
@@ -515,7 +515,7 @@ fn proposals_name_the_branches_they_would_open_from() {
     assert!(proposed_branches("github.issue.create", &json!({})).is_empty());
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_pull_requests_branch_is_read_again_until_reading_it_works(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let ours = session(&db, "ours", &[]).await;
@@ -550,7 +550,7 @@ async fn a_pull_requests_branch_is_read_again_until_reading_it_works(db: PgPool)
     assert_eq!(branch.files, ["f"]);
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_deleted_branch_goes_only_once_github_says_it_is_gone(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let ours = session(&db, "ours", &[]).await;
@@ -609,19 +609,19 @@ async fn a_deleted_branch_goes_only_once_github_says_it_is_gone(db: PgPool) {
     assert_eq!(db::board_posts(&db, "dev", "o/r").await.unwrap().len(), 1);
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn an_item_handed_back_leaves_the_board(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
-    let actor = crate::work::Actor {
+    let actor = sloppod_work::Actor {
         user: "dev",
         session: None,
     };
-    let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap();
-    let item = crate::work::create_item(
+    let graph = sloppod_work::create_graph(&db, "dev", "g").await.unwrap();
+    let item = sloppod_work::create_item(
         &db,
         actor,
         graph.id,
-        &crate::work::NewItem {
+        &sloppod_work::NewItem {
             title: "the feature".into(),
             description: String::new(),
             parent_id: None,
@@ -635,7 +635,7 @@ async fn an_item_handed_back_leaves_the_board(db: PgPool) {
         json!({"graph": graph.id, "name": "g", "level": "track"}),
     );
     let theirs = session(&db, "theirs", std::slice::from_ref(&grant)).await;
-    let link = crate::work::claim(&db, actor, item.id, theirs.id)
+    let link = sloppod_work::claim(&db, actor, item.id, theirs.id)
         .await
         .unwrap();
     session_started(&db, &hub, &theirs, Some(item.id))
@@ -651,7 +651,7 @@ async fn an_item_handed_back_leaves_the_board(db: PgPool) {
         Some(item.id)
     );
 
-    crate::work::remove_link(&db, actor, link.id).await.unwrap();
+    sloppod_work::remove_link(&db, actor, link.id).await.unwrap();
     assert_eq!(
         item_on_board(db::board_posts(&db, "dev", "o/r").await.unwrap()),
         None
@@ -708,7 +708,7 @@ fn plan_id(answer: &str) -> String {
         .to_owned()
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_plan_reaches_the_sessions_whose_files_it_touches(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
@@ -840,7 +840,7 @@ async fn a_plan_reaches_the_sessions_whose_files_it_touches(db: PgPool) {
     assert!(!search(json!({})).await.contains(&id));
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_plan_goes_away_with_its_work(db: PgPool) {
     let hub = hub(&db);
     let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
@@ -903,32 +903,32 @@ async fn a_plan_goes_away_with_its_work(db: PgPool) {
     assert!(plans().await.is_empty());
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_plan_reaches_sessions_on_neighbouring_items_with_the_graphs_grant(db: PgPool) {
     let hub = hub(&db);
-    let actor = crate::work::Actor {
+    let actor = sloppod_work::Actor {
         user: "dev",
         session: None,
     };
-    let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap();
-    let item = |title: &str, parent_id: Option<Uuid>| crate::work::NewItem {
+    let graph = sloppod_work::create_graph(&db, "dev", "g").await.unwrap();
+    let item = |title: &str, parent_id: Option<Uuid>| sloppod_work::NewItem {
         title: title.into(),
         description: String::new(),
         parent_id,
         after: None,
     };
-    let parent = crate::work::create_item(&db, actor, graph.id, &item("feature", None))
+    let parent = sloppod_work::create_item(&db, actor, graph.id, &item("feature", None))
         .await
         .unwrap();
     let mut steps = Vec::new();
     for title in ["first", "second", "third"] {
         steps.push(
-            crate::work::create_item(&db, actor, graph.id, &item(title, Some(parent.id)))
+            sloppod_work::create_item(&db, actor, graph.id, &item(title, Some(parent.id)))
                 .await
                 .unwrap(),
         );
     }
-    let elsewhere = crate::work::create_item(&db, actor, graph.id, &item("elsewhere", None))
+    let elsewhere = sloppod_work::create_item(&db, actor, graph.id, &item("elsewhere", None))
         .await
         .unwrap();
     let work = Grant::new(
@@ -937,7 +937,7 @@ async fn a_plan_reaches_sessions_on_neighbouring_items_with_the_graphs_grant(db:
     );
     let on = async |title: &str, item: Uuid, grants: &[Grant]| {
         let s = session(&db, title, grants).await;
-        crate::work::claim(&db, actor, item, s.id).await.unwrap();
+        sloppod_work::claim(&db, actor, item, s.id).await.unwrap();
         session_started(&db, &hub, &s, Some(item)).await.unwrap();
         s
     };
@@ -972,17 +972,17 @@ async fn a_plan_reaches_sessions_on_neighbouring_items_with_the_graphs_grant(db:
     );
 
     // A session starting on a neighbouring item later hears of it as it starts.
-    let blocked = crate::work::create_item(&db, actor, graph.id, &item("after", None))
+    let blocked = sloppod_work::create_item(&db, actor, graph.id, &item("after", None))
         .await
         .unwrap();
-    crate::work::add_block(&db, actor, blocked.id, steps[0].id, None)
+    sloppod_work::add_block(&db, actor, blocked.id, steps[0].id, None)
         .await
         .unwrap();
     let blocker = on("blocker", blocked.id, std::slice::from_ref(&work)).await;
     assert_eq!(plans_told(&db, blocker.id).await.len(), 1);
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_change_that_takes_a_plan_off_a_sessions_work_tells_it(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
@@ -1038,7 +1038,7 @@ async fn a_change_that_takes_a_plan_off_a_sessions_work_tells_it(db: PgPool) {
     assert!(told[2].contains("changed its plan"), "{}", told[2]);
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_change_delivered_meanwhile_is_not_taken_back(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let poster = session(&db, "poster", &[repo_grant("sloppod/poster")]).await;
@@ -1090,7 +1090,7 @@ async fn told_merged(db: &PgPool, id: Uuid) -> Vec<String> {
         .collect()
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let merging = session(&db, "merging", &[]).await;
@@ -1142,7 +1142,7 @@ async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
     assert!(told_merged(&db, child.id).await.is_empty(), "one tree");
 }
 
-#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn a_merge_into_another_branch_is_not_told(db: PgPool) {
     let (hub, fake) = (hub(&db), Fake::default());
     let merging = session(&db, "merging", &[]).await;

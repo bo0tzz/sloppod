@@ -5,7 +5,7 @@ use sloppod_contracts::{
     Decision, Error, HttpRequest, Manifest, RequestPolicy, Result, SessionContext,
 };
 
-use crate::credentials::Credentials;
+use sloppod_accounts::credentials::Credentials;
 
 /// Name of the session secret holding the session's own memini key (ADR 22).
 pub const SESSION_KEY: &str = "memini-key";
@@ -63,7 +63,7 @@ impl RequestPolicy for MeminiPolicy {
             )));
         }
         let Some(namespace) =
-            crate::capabilities::grant_with(session, &crate::capabilities::Part::Memory)
+            sloppod_base::capabilities::grant_with(session, &sloppod_base::capabilities::Part::Memory)
                 .and_then(|g| g.param("namespace"))
         else {
             return Ok(Decision::deny(

@@ -5,8 +5,8 @@ use sloppod_contracts::{
     Decision, Error, HttpRequest, Manifest, RequestPolicy, Result, SessionContext,
 };
 
-use crate::capabilities::{Part, Provider, holds};
-use crate::credentials::{Account, CLAUDE, Credentials};
+use sloppod_base::capabilities::{Part, Provider, holds};
+use sloppod_accounts::credentials::{Account, CLAUDE, Credentials};
 
 const INFERENCE: &[&str] = &["/v1/messages", "/v1/messages/count_tokens"];
 
@@ -106,14 +106,14 @@ mod tests {
         }
     }
 
-    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn attaches_the_account_the_grant_names_and_refuses_one_deleted(db: sqlx::PgPool) {
         use base64::Engine;
         use sloppod_contracts::Grant;
         use sloppod_protocol::api::NewCredential;
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         let credentials = Arc::new(
-            Credentials::new(db, crate::vault::Vault::from_base64(&key).unwrap())
+            Credentials::new(db, sloppod_base::vault::Vault::from_base64(&key).unwrap())
                 .await
                 .unwrap(),
         );

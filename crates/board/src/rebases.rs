@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
-use crate::AppState;
-use crate::github::GitHubApp;
+use sloppod_state::AppState;
+use sloppod_github::GitHubApp;
 
 pub use sloppod_state::rebases::{Recheck, Rechecks};
 
@@ -160,7 +160,7 @@ pub async fn run(state: AppState, mut rechecks: mpsc::UnboundedReceiver<Recheck>
     while let Some(recheck) = rechecks.recv().await {
         let state = state.clone();
         tokio::spawn(async move {
-            let span = crate::github::acting_span(
+            let span = sloppod_github::acting_span(
                 &recheck.session.to_string(),
                 recheck.credential.as_deref(),
             );

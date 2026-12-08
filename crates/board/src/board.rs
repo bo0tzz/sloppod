@@ -20,11 +20,12 @@ use tokio::sync::mpsc;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::api::ApiResult;
-use crate::github::GitHubApp;
-use crate::session::Hub;
-use crate::users::User;
-use crate::{AppState, db};
+use sloppod_base::api_error::ApiResult;
+use sloppod_github::GitHubApp;
+use sloppod_session::session::Hub;
+use sloppod_state::users::User;
+use sloppod_db::db;
+use sloppod_state::AppState;
 
 mod plans;
 pub use plans::{
@@ -115,7 +116,7 @@ impl Source for GitHubApp {
 pub async fn run(state: AppState, mut pushes: mpsc::UnboundedReceiver<Pushed>) {
     while let Some(pushed) = pushes.recv().await {
         let state = state.clone();
-        let span = crate::github::acting_span(&pushed.session.to_string(), None);
+        let span = sloppod_github::acting_span(&pushed.session.to_string(), None);
         tokio::spawn(
             async move {
                 if let Err(e) = after_push(&state, &pushed).await {
@@ -128,7 +129,7 @@ pub async fn run(state: AppState, mut pushes: mpsc::UnboundedReceiver<Pushed>) {
 }
 
 async fn after_push(state: &AppState, pushed: &Pushed) -> anyhow::Result<()> {
-    crate::github::record_credential(pushed.credential.as_deref());
+    sloppod_github::record_credential(pushed.credential.as_deref());
     let app = state
         .credentials
         .github_as(&pushed.owner, pushed.credential.as_deref())
@@ -277,7 +278,7 @@ async fn neighbours(
 }
 
 fn granted_graphs(session: &db::SessionRow) -> BTreeSet<Uuid> {
-    crate::work::agent::granted(&session.context())
+    sloppod_work::agent::granted(&session.context())
         .into_iter()
         .map(|(graph, _)| graph)
         .collect()
@@ -408,7 +409,7 @@ pub async fn proposed(state: &AppState, session: &db::SessionRow, kind: &str, pa
         return;
     };
     let credential = session.context().repo_credential(repo).map(str::to_owned);
-    crate::github::record_credential(credential.as_deref());
+    sloppod_github::record_credential(credential.as_deref());
     let app = match state
         .credentials
         .github_as(&session.owner, credential.as_deref())

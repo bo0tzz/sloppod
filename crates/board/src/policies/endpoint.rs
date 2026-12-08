@@ -5,8 +5,8 @@ use sloppod_contracts::{
     Decision, Error, HttpRequest, Manifest, RequestPolicy, Result, SessionContext,
 };
 
-use crate::capabilities::{Part, Provider, holds};
-use crate::endpoint::Providers;
+use sloppod_base::capabilities::{Part, Provider, holds};
+use sloppod_state::endpoint::Providers;
 
 /// An Anthropic-compatible endpoint (#461): inference only, with the key of the endpoint the session's grant names,
 /// as its model provider gives it. Sessions reach it through the runtime's `/inference` route, not the egress

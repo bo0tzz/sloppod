@@ -3,7 +3,6 @@ mod adapter;
 mod api;
 mod authz;
 mod autopilot;
-mod board;
 mod checkouts;
 mod costs;
 #[cfg(test)]
@@ -33,11 +32,8 @@ mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
 mod origin;
-mod policies;
 mod proposals;
-mod pulls;
 mod quota;
-mod rebases;
 mod reconcile;
 mod reviews;
 mod room;
@@ -55,7 +51,6 @@ mod texts;
 mod waits;
 mod webhooks;
 mod work;
-mod work_done;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -76,6 +71,7 @@ use sloppod_github as github;
 use sloppod_observe::{config, events, traces};
 use sloppod_protocol::api::Phase;
 use sloppod_session::session;
+use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_state::{identity, users};
 
 pub use sloppod_state::{AppState, Inner};
