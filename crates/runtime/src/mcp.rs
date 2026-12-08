@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::proposals::ProposalKinds;
 use crate::tags::AgentTagging;
 use crate::{AppState, db, history, proposals, reviews, subsessions, work};
-use sloppod_base::api_error::failure_message;
+use sloppod_base::api_error::{ApiError, failure_message};
 
 /// Every protocol version the endpoint serves, newest first. The first is the stateless era (2026-07-28: every request
 /// carries its version and client capabilities in `_meta`); the others are the era of `initialize`.
@@ -53,7 +53,7 @@ pub trait Session: Sync {
     /// The build, for `serverInfo`.
     fn version(&self) -> &str;
     /// The tools the session has now; an error says why it has none.
-    fn tools(&self) -> impl Future<Output = Result<Vec<Value>, String>> + Send;
+    fn tools(&self) -> impl Future<Output = Result<Vec<Value>, ApiError>> + Send;
     /// Runs a `tools/call`'s params and returns its result.
     fn call(&self, params: &Value) -> impl Future<Output = Value> + Send;
     /// Notes the list the client was given.
@@ -79,7 +79,7 @@ impl Session for RuntimeSession<'_> {
             .unwrap_or(env!("CARGO_PKG_VERSION"))
     }
 
-    async fn tools(&self) -> Result<Vec<Value>, String> {
+    async fn tools(&self) -> Result<Vec<Value>, ApiError> {
         let row = session_kind(self.state, self.id).await?;
         Ok(tools(self.state, &row).await)
     }
@@ -267,7 +267,7 @@ async fn list_tools(session: &impl Session) -> Result<Value, Value> {
             session.listed(&tools);
             Ok(json!({"tools": tools}))
         }
-        Err(e) => Err(error(-32603, e)),
+        Err(e) => Err(e.rpc()),
     }
 }
 
@@ -526,14 +526,15 @@ pub async fn stream(State(state): State<AppState>, headers: axum::http::HeaderMa
 }
 
 /// Which tools a session gets depends on its kind, so a session that can't be loaded gets none.
-async fn session_kind(state: &AppState, session: Uuid) -> Result<db::SessionRow, String> {
-    match db::get_session(&state.db, session).await {
-        Ok(Some(row)) => match row.not_acting() {
-            None => Ok(row),
-            Some(why) => Err(format!("this session is {why}, so it has no tools")),
-        },
-        Ok(None) => Err("this session no longer exists".into()),
-        Err(e) => Err(format!("couldn't load the session: {}", failure_message(e))),
+async fn session_kind(state: &AppState, session: Uuid) -> Result<db::SessionRow, ApiError> {
+    let row = db::get_session(&state.db, session)
+        .await?
+        .ok_or_else(|| ApiError::not_found("this session no longer exists"))?;
+    match row.not_acting() {
+        None => Ok(row),
+        Some(why) => Err(ApiError::conflict(format!(
+            "this session is {why}, so it has no tools"
+        ))),
     }
 }
 
@@ -999,7 +1000,7 @@ async fn call(
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     let row = match session_kind(state, session).await {
         Ok(row) => row,
-        Err(e) => return text(e, true),
+        Err(e) => return text(e.message, true),
     };
     if !tools(state, &row).await.iter().any(|t| t["name"] == name) {
         return text(format!("{name} isn't one of this session's tools"), true);
@@ -1466,6 +1467,7 @@ fn grant_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sloppod_base::api_error::ErrorKind;
 
     /// Reviewers never read histories (#506); a work session always has the tools, for its own.
     #[test]
@@ -1674,6 +1676,8 @@ mod tests {
         id: Uuid,
         streams: ToolStreams,
         tools: StdMutex<Vec<Value>>,
+        /// Set, `tools/list` fails with it.
+        failing: StdMutex<Option<ErrorKind>>,
     }
 
     impl Fake {
@@ -1682,6 +1686,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 streams: ToolStreams::default(),
                 tools: StdMutex::new(vec![json!({"name": "ask_user"})]),
+                failing: StdMutex::default(),
             }
         }
 
@@ -1698,7 +1703,10 @@ mod tests {
             "test"
         }
 
-        async fn tools(&self) -> Result<Vec<Value>, String> {
+        async fn tools(&self) -> Result<Vec<Value>, ApiError> {
+            if let Some(kind) = *self.failing.lock().unwrap() {
+                return Err(ApiError::new(kind, "this session no longer exists"));
+            }
             Ok(self.tools.lock().unwrap().clone())
         }
 
@@ -1792,6 +1800,13 @@ mod tests {
         assert_eq!(body["result"], json!({}));
         let (_, body) = post(&session, request(3, "tools/list", json!({})), None).await;
         assert_eq!(body["result"], json!({"tools": [{"name": "ask_user"}]}));
+        // A session that can't list its tools says why, as its kind.
+        *session.failing.lock().unwrap() = Some(ErrorKind::NotFound);
+        let (_, body) = post(&session, request(30, "tools/list", json!({})), None).await;
+        assert_eq!(body["error"]["code"], -32002, "{body}");
+        assert_eq!(body["error"]["data"]["code"], "not_found", "{body}");
+        assert_eq!(body["error"]["message"], "this session no longer exists");
+        *session.failing.lock().unwrap() = None;
         let (_, body) = post(
             &session,
             request(4, "tools/call", json!({"name": "ask_user"})),

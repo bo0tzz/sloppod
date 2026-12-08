@@ -113,6 +113,9 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::board::routes())
         .merge(crate::tags::routes())
         .merge(crate::skills::routes())
+        .layer(axum::middleware::map_response(
+            sloppod_base::api_error::typed_rejections,
+        ))
 }
 
 /// Edits that don't apply are the request's fault, a decided proposal is a conflict, and the rest is ours.

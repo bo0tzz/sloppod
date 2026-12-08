@@ -201,6 +201,33 @@ impl From<kube::Error> for ApiError {
     }
 }
 
+/// Gives the API's answers that axum made rather than a handler (an extractor's rejection of a body that isn't JSON or
+/// a path that isn't a UUID, a method a route doesn't take) the typed shape, as `map_response` on the API's router.
+pub async fn typed_rejections(response: Response) -> Response {
+    let status = response.status();
+    let json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if json || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&body).trim().to_owned();
+    let kind = ErrorKind::of_status(status);
+    if kind == ErrorKind::Internal {
+        return ApiError::internal(text).into_response();
+    }
+    let message = match text.is_empty() {
+        true => status.canonical_reason().unwrap_or("error").to_lowercase(),
+        false => text,
+    };
+    ApiError::new(kind, message).into_response()
+}
+
 /// What an agent's tool call (MCP) hears of a failure, answered with `isError` like its other refusals: an `ApiError`'s
 /// message, and for the runtime's own failure, which is logged, only that it failed.
 pub fn failure_message(error: impl Into<ApiError>) -> String {
@@ -274,6 +301,76 @@ mod tests {
         assert_eq!(
             error,
             json!({"code": -32004, "message": "already decided", "data": {"code": "conflict"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extractors_rejection_has_the_typed_shape() {
+        use axum::Router;
+        use axum::extract::Path;
+        use axum::routing::post;
+
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[allow(dead_code)]
+            url: String,
+        }
+        let app = Router::new()
+            .route("/image-link", post(|_: Json<Body>| async { "ok" }))
+            .route(
+                "/sessions/{id}",
+                post(|Path(_): Path<uuid::Uuid>| async { "ok" }),
+            )
+            .route(
+                "/decided",
+                post(|| async { ApiError::conflict("the proposal was already decided") }),
+            )
+            .layer(axum::middleware::map_response(typed_rejections));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let answer = |request: reqwest::RequestBuilder| async move {
+            let response = request.send().await.unwrap();
+            (
+                response.status().as_u16(),
+                response.json::<Value>().await.unwrap(),
+            )
+        };
+
+        let (status, body) = answer(
+            client
+                .post(format!("{at}/image-link"))
+                .header("content-type", "application/json")
+                .body("{not json"),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], "invalid", "{body}");
+        assert!(!body["error"]["message"].as_str().unwrap().is_empty());
+        // A missing field is axum's 422; it's the request's fault, so invalid.
+        let (status, body) = answer(
+            client
+                .post(format!("{at}/image-link"))
+                .header("content-type", "application/json")
+                .body("{}"),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], "invalid", "{body}");
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains("url"),
+            "{body}"
+        );
+        let (status, body) = answer(client.post(format!("{at}/sessions/not-a-uuid"))).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], "invalid", "{body}");
+        // A handler's own error passes as it is.
+        let (status, body) = answer(client.post(format!("{at}/decided"))).await;
+        assert_eq!(status, 409);
+        assert_eq!(
+            body,
+            json!({"error": {"code": "conflict", "message": "the proposal was already decided"}})
         );
     }
 

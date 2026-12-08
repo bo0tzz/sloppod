@@ -23,7 +23,7 @@ The runtime's errors come in a few kinds ([#67](https://github.com/bo0tzz/sloppo
 | `upstream` | 502 | -32005 | something the runtime depends on (GitHub, a server it fetches from) failed or refused |
 | `internal` | 500 | -32603 | the runtime failed |
 
-An internal error's detail (a database, Kubernetes or GitHub failure) is logged, not sent: its message only says it was an internal error. The codes for `unauthenticated` and `not_found` are ACP's own; JSON-RPC's protocol errors (parse error, method not found) keep their codes. An answer that doesn't come from the runtime (a proxy in front of it, say) may not have this shape, so a client falls back to the status.
+An internal error's detail (a database, Kubernetes or GitHub failure) is logged, not sent: its message only says it was an internal error. A request the API can't take as it is (a body that isn't the JSON the route reads, a path parameter that isn't a UUID) is `invalid` with the reason, like any other. The codes for `unauthenticated` and `not_found` are ACP's own; JSON-RPC's protocol errors (parse error, method not found) keep their codes. An answer that doesn't come from the runtime (a proxy in front of it, say) may not have this shape, so a client falls back to the status.
 
 ### Sessions
 
