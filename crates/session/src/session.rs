@@ -3116,8 +3116,8 @@ impl Hub {
     /// Tells the agent news it has to act on, as [`Hub::notify`] does, that must land once however many times it's sent
     /// (ADR 38): it's queued only if its producer still has the claim `receipt` names and the session's queue hasn't
     /// taken it before, in one transaction with keeping the queue. A copy that fails either is dropped, as if it had been
-    /// told. Says whether the session has it: `false` only when keeping the queue failed, which leaves nothing behind,
-    /// for the producer to try again.
+    /// told. Says whether the session has it, in its queue and its log: `false` when keeping the queue failed, which leaves
+    /// nothing behind, or the log couldn't be made to have it; either way for the producer to try again.
     pub async fn notify_once(self: &Arc<Self>, id: Uuid, text: String, receipt: &Receipt) -> bool {
         self.tell_once(id, text, None, true, Some(receipt)).await
     }
@@ -3169,11 +3169,13 @@ impl Hub {
                 .await
             {
                 // Recorded under the state lock, so a copy that comes meanwhile finds it in the log.
+                // It goes to the agent either way; until it's in the log too, the producer is told to try again, and its
+                // next copy, a duplicate, logs it.
                 Ok(Saved::Kept) => {
-                    let notice_id = receipt.notice_id();
-                    self.record_notice(id, &blocks[0], summary.as_deref(), Some(&notice_id))
+                    let logged = self
+                        .ensure_logged(id, &blocks[0], summary.as_deref(), receipt)
                         .await;
-                    (delivery, true, true)
+                    (delivery, logged, true)
                 }
                 // Nothing was kept, so nothing goes: a copy is dropped, and a failure leaves it to the producer.
                 dropped => {
@@ -3190,10 +3192,8 @@ impl Hub {
                     return match dropped {
                         Ok(saved) => {
                             tracing::info!(session = %id, notice = %receipt.notice_id(), ?saved, "dropped a copy of a notice");
-                            if saved == Saved::Duplicate {
-                                self.log_missed_notice(id, &blocks[0], receipt).await;
-                            }
-                            true
+                            saved == Saved::Stale
+                                || self.ensure_logged(id, &blocks[0], None, receipt).await
                         }
                         Err(e) => {
                             tracing::warn!(session = %id, error = %e, "keeping the session's queue");
@@ -3210,18 +3210,33 @@ impl Hub {
         self.deliver(id, delivery, blocks, kept).await
     }
 
-    /// Records a notice the session's queue took under an earlier copy whose sender stopped before recording it in the
-    /// log: the queue gets it to the agent, and this gets it to the transcript. Under the state lock, as the copy that
-    /// was kept records it.
-    async fn log_missed_notice(&self, id: Uuid, block: &Value, receipt: &Receipt) {
+    /// Makes sure the session's log has a notice that must land once, recording it if it hasn't: the copy that was kept
+    /// records it, and a later copy records it if that one's sender stopped or failed before it did. Under the state
+    /// lock, so two copies don't both record it. Says whether the log has it.
+    async fn ensure_logged(
+        &self,
+        id: Uuid,
+        block: &Value,
+        summary: Option<&str>,
+        receipt: &Receipt,
+    ) -> bool {
         let notice_id = receipt.notice_id();
-        match self.store.notice_logged(id, &notice_id).await {
-            Ok(true) => {}
-            Ok(false) => self.record_notice(id, block, None, Some(&notice_id)).await,
-            Err(e) => {
-                tracing::warn!(session = %id, notice = %notice_id, error = %e, "reading whether a notice was logged")
+        for recorded in [false, true] {
+            match self.store.notice_logged(id, &notice_id).await {
+                Ok(true) => return true,
+                Ok(false) if !recorded => {
+                    self.record_notice(id, block, summary, Some(&notice_id))
+                        .await
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    tracing::warn!(session = %id, notice = %notice_id, error = %e, "reading whether a notice was logged");
+                    return false;
+                }
             }
         }
+        tracing::warn!(session = %id, notice = %notice_id, "a notice wasn't logged; trying again later");
+        false
     }
 
     /// Sends a notice that was queued or held for the agent, and recorded, on its way.

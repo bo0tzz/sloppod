@@ -318,6 +318,8 @@ pub mod memory {
         pub queues: Mutex<HashMap<Uuid, Vec<Value>>>,
         /// The notices sessions' queues have taken, by session and notice id, for notices that must land once.
         pub receipts: Mutex<HashSet<(Uuid, String)>>,
+        /// Makes reading whether a notice was logged fail, as a lost database would.
+        pub fail_notice_lookups: std::sync::atomic::AtomicBool,
         /// The MCP servers sessions' agents were restarted for and haven't had yet.
         pub tools_due: Mutex<HashMap<Uuid, Vec<String>>>,
         /// Messages taken back out of sessions' queues.
@@ -594,6 +596,12 @@ pub mod memory {
         }
 
         async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
+            if self
+                .fail_notice_lookups
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
             Ok(self
                 .events
                 .lock()
