@@ -2300,15 +2300,6 @@ pub async fn proposals_with_status(
     .await
 }
 
-/// Proposals that were approved but not carried out, e.g. because the runtime restarted in between.
-pub async fn approved_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "select {PROPOSAL_COLUMNS} from proposals where status = 'approved' order by decided_at"
-    )))
-    .fetch_all(db)
-    .await
-}
-
 /// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
 pub async fn pull_fingerprint(
     db: &PgPool,

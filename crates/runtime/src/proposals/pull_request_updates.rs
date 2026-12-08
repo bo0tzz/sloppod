@@ -11,7 +11,7 @@ use sloppod_contracts::{
 };
 
 use super::updates::{self, MAX_UPDATES};
-use super::{err, target_repo};
+use super::{Attempt, err, target_repo};
 use crate::credentials::Credentials;
 
 pub struct PullRequestUpdates {
@@ -178,13 +178,36 @@ impl ProposalKind for PullRequestUpdates {
         proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::First)
+            .await
+    }
+
+    async fn reconcile(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+    ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::AfterUncertain)
+            .await
+    }
+}
+
+impl PullRequestUpdates {
+    async fn carry_out(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+        attempt: Attempt,
+    ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let list = update_list(&payload["updates"])?;
         let app = super::github_for(&self.credentials, session, repo).await?;
         updates::execute_all(&list, "pull requests", describe, |item, number, update| {
             let (app, repo) = (app.clone(), repo.to_owned());
             let marker = super::marker(proposal, item);
-            async move { apply(&app, &repo, number, &update, &marker).await }
+            async move { apply(&app, &repo, number, &update, &marker, attempt).await }
         })
         .await
     }
@@ -193,17 +216,18 @@ impl ProposalKind for PullRequestUpdates {
 /// Makes one update. The pull request is looked up first, so a number that is only an issue is refused before anything
 /// is written (comments, labels and edits all go through the issues API, which would take it). Then the comment and
 /// labels as for any update, reopening, marking a draft ready (GitHub refuses that for a closed one), and the
-/// remaining fields. Carrying out an approved proposal again (after a restart) repeats only what's harmless to repeat:
-/// a pull request that's no longer a draft isn't marked again.
+/// remaining fields. Carrying out an approved proposal again (after an uncertain attempt) repeats only what's harmless
+/// to repeat: a pull request that's no longer a draft isn't marked again.
 async fn apply(
     app: &crate::github::GitHubApp,
     repo: &str,
     number: u64,
     update: &Value,
     marker: &str,
+    attempt: Attempt,
 ) -> anyhow::Result<()> {
     let pull = app.pull(repo, number).await?;
-    updates::comment_and_label(app, repo, number, update, marker).await?;
+    updates::comment_and_label(app, repo, number, update, marker, attempt).await?;
     if update.get("reopen").is_some() {
         app.update_issue(repo, number, &json!({"state": "open"}))
             .await?;
@@ -362,7 +386,9 @@ mod tests {
             json!({"number": 9, "ready": true, "comment": "Hello"}),
         ] {
             assert!(
-                apply(&app, "o/r", 9, &update, MARK).await.is_err(),
+                apply(&app, "o/r", 9, &update, MARK, Attempt::First)
+                    .await
+                    .is_err(),
                 "{update}"
             );
         }
@@ -373,7 +399,9 @@ mod tests {
     async fn a_closed_draft_is_reopened_before_it_is_marked_ready() {
         let (fake, app) = github().await;
         let update = json!({"number": 6, "reopen": true, "ready": true, "title": "Ready"});
-        apply(&app, "o/r", 6, &update, MARK).await.unwrap();
+        apply(&app, "o/r", 6, &update, MARK, Attempt::First)
+            .await
+            .unwrap();
         assert_eq!(
             *fake.writes.lock().unwrap(),
             [
@@ -385,24 +413,35 @@ mod tests {
         // Closed and not reopened, it can't be marked ready.
         let (_, app) = github().await;
         assert!(
-            apply(&app, "o/r", 6, &json!({"number": 6, "ready": true}), MARK)
-                .await
-                .is_err()
+            apply(
+                &app,
+                "o/r",
+                6,
+                &json!({"number": 6, "ready": true}),
+                MARK,
+                Attempt::First
+            )
+            .await
+            .is_err()
         );
     }
 
     #[tokio::test]
-    async fn carrying_an_update_out_again_repeats_nothing() {
+    async fn carrying_an_update_out_again_after_an_uncertain_attempt_repeats_nothing() {
         let (fake, app) = github().await;
         let update = json!({"number": 5, "ready": true});
-        apply(&app, "o/r", 5, &update, MARK).await.unwrap();
-        apply(&app, "o/r", 5, &update, MARK).await.unwrap();
+        apply(&app, "o/r", 5, &update, MARK, Attempt::First)
+            .await
+            .unwrap();
+        apply(&app, "o/r", 5, &update, MARK, Attempt::AfterUncertain)
+            .await
+            .unwrap();
         // Marked ready once: the second time it isn't a draft any more.
         assert_eq!(*fake.writes.lock().unwrap(), ["ready PR5"]);
     }
 
     #[tokio::test]
-    async fn a_comment_is_known_by_its_mark_not_by_what_it_says() {
+    async fn after_an_uncertain_attempt_a_comment_is_known_by_its_mark_and_not_posted_again() {
         let (fake, app) = github().await;
         // Someone else said the same already; this update's comment is still its own.
         fake.comments
@@ -410,8 +449,21 @@ mod tests {
             .unwrap()
             .insert(5, vec!["Replaced by #9".into()]);
         let update = json!({"number": 5, "comment": "Replaced by #9"});
-        apply(&app, "o/r", 5, &update, MARK).await.unwrap();
-        apply(&app, "o/r", 5, &update, MARK).await.unwrap();
+        let uncertain = apply(&app, "o/r", 5, &update, MARK, Attempt::AfterUncertain)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            uncertain.starts_with("its comment may have been posted already"),
+            "{uncertain}"
+        );
+        assert_eq!(*fake.writes.lock().unwrap(), Vec::<String>::new());
+        apply(&app, "o/r", 5, &update, MARK, Attempt::First)
+            .await
+            .unwrap();
+        apply(&app, "o/r", 5, &update, MARK, Attempt::AfterUncertain)
+            .await
+            .unwrap();
         assert_eq!(
             *fake.writes.lock().unwrap(),
             [format!("comment #5: Replaced by #9\n\n{MARK}")]
