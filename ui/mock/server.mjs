@@ -1945,9 +1945,13 @@ const waitingList = (session) => (session.waiting ??= []);
 /** What a waiting message holds: its text, unless a test queued more. */
 const waitingPrompt = ({ text, prompt }) => prompt ?? [{ type: 'text', text }];
 
+/** Steers the agent hasn't taken yet, `{ id, text, deliver }`, while a test holds them (`/_mock/hold-steers`). */
+const steeringList = (session) => (session.steering ??= []);
+
 function broadcastQueue(session, conns = session.subscribers) {
   const messages = waitingList(session).map((message) => ({ id: message.id, prompt: waitingPrompt(message) }));
-  for (const conn of conns ?? []) conn.notify('_sloppod/queue', { sessionId: session.data.id, messages });
+  const steering = steeringList(session).map((message) => ({ id: message.id, prompt: waitingPrompt(message) }));
+  for (const conn of conns ?? []) conn.notify('_sloppod/queue', { sessionId: session.data.id, messages, steering });
   session.push();
 }
 
@@ -2252,10 +2256,19 @@ function handleCall(conn, message) {
       const message = takeWaiting();
       if (!message) return;
       if (session.turn) {
-        echoUser(session, message.text, { steering: true });
-        session.turn.steers.push({ text: message.text });
-        conn.respond(id, { outcome: 'injected' });
-        message.resolve('end_turn');
+        const deliver = () => {
+          echoUser(session, message.text, { steering: true, messageId: message.id });
+          session.turn?.steers.push({ text: message.text });
+          conn.respond(id, { outcome: 'injected' });
+          message.resolve('end_turn');
+        };
+        // Like an agent too busy to take it: on its way, shown as steered in, until the test lets it through.
+        if (session.holdSteers) {
+          steeringList(session).push({ id: message.id, text: message.text, deliver });
+          broadcastQueue(session);
+          return;
+        }
+        deliver();
       } else {
         runTurn(session, message.text).then(message.resolve, message.reject);
         conn.respond(id, { outcome: 'startedNewTurn' });
@@ -3760,6 +3773,21 @@ const server = http.createServer(async (req, res) => {
       if (!session) return json(res, 404, { error: 'no such session' });
       session.data.history_unverified = true;
       session.broadcast();
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/hold-steers' && req.method === 'POST') {
+      // The agent doesn't take steers until `/_mock/take-steers`, as one that's stuck or starved.
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'no such session' });
+      session.holdSteers = true;
+      return json(res, 200, {});
+    }
+    if (url.pathname === '/_mock/take-steers' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'no such session' });
+      session.holdSteers = false;
+      for (const message of steeringList(session).splice(0)) message.deliver();
+      broadcastQueue(session);
       return json(res, 200, {});
     }
     if (url.pathname === '/_mock/queue-image' && req.method === 'POST') {

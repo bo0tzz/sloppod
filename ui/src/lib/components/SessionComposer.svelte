@@ -245,6 +245,19 @@
   </div>
 {/if}
 
+{#if view.steering.length > 0}
+  <div class="border-light-200 shrink-0 border-t px-3 pt-2" data-testid="steering-messages">
+    <ul class="mx-auto flex w-full max-w-3xl flex-col gap-1">
+      {#each view.steering as message (message.id)}
+        <li class="bg-light-100 flex items-center gap-2 rounded-xl px-3 py-1.5 text-sm" data-testid="steering-message">
+          <span class="text-muted shrink-0 text-xs">Steered in, waiting for the agent</span>
+          <span class="min-w-0 grow truncate" title={queuedText(message)}>{queuedText(message) || 'An image'}</span>
+        </li>
+      {/each}
+    </ul>
+  </div>
+{/if}
+
 {#if view.queue.length > 0}
   <div class="border-light-200 shrink-0 border-t px-3 pt-2" data-testid="queued-messages">
     <ul class="mx-auto flex w-full max-w-3xl flex-col gap-1">

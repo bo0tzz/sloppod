@@ -555,6 +555,30 @@ test('steers a queued message into the running turn', async ({ page }) => {
   await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
 });
 
+test('a steer the agent has not taken yet shows as waiting for it, also after a reload', async ({ page }) => {
+  const sessionId = await createSession(page, 'Steer me in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  await page.request.post(`/_mock/hold-steers?session=${sessionId}`);
+
+  const steer = 'Stop and use the other approach';
+  await page.getByRole('textbox', { name: 'Prompt' }).fill(steer);
+  await page.getByRole('button', { name: 'Send' }).click();
+  await page.getByTestId('queued-message').filter({ hasText: steer }).getByRole('button', { name: 'Steer' }).click();
+
+  // Out of the queue and not in the chat yet, but not gone: it waits for the agent, where the user can see it.
+  const steering = page.getByTestId('steering-message').filter({ hasText: steer });
+  await expect(steering).toBeVisible();
+  await expect(steering).toContainText('waiting for the agent');
+  await expect(page.getByTestId('queued-messages')).toBeHidden();
+  await expect(userMessages(page).filter({ hasText: steer })).toHaveCount(0);
+  await page.reload();
+  await expect(steering).toBeVisible();
+
+  await page.request.post(`/_mock/take-steers?session=${sessionId}`);
+  await expect(page.getByTestId('steering-messages')).toBeHidden();
+  await expect(userMessages(page).filter({ hasText: steer })).toHaveCount(1);
+});
+
 test('takes queued messages back to edit or remove', async ({ page }) => {
   await createSession(page, 'Edit my queue in sloppod');
   await expect(permissionCard(page)).toBeVisible();
