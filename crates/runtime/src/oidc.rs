@@ -121,8 +121,7 @@ impl Verifier {
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
-        Ok(self
-            .http
+        self.http
             .get(url)
             .timeout(Duration::from_secs(10))
             .send()
@@ -130,7 +129,7 @@ impl Verifier {
             .error_for_status()?
             .json()
             .await
-            .with_context(|| format!("reading {url}"))?)
+            .with_context(|| format!("reading {url}"))
     }
 
     /// The user a token names, once it passes every check.

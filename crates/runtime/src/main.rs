@@ -26,11 +26,11 @@ mod limits;
 mod link;
 mod litellm;
 mod mcp;
-mod oidc;
 mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
+mod oidc;
 mod origin;
 mod policies;
 mod proposals;
