@@ -25,8 +25,8 @@ fn cases() -> Vec<Value> {
         .iter()
         .flat_map(|path| {
             let text = std::fs::read_to_string(path).unwrap();
-            let cases: Vec<Value> = serde_json::from_str(&text)
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let cases: Vec<Value> =
+                serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             cases
         })
         .collect()
@@ -110,7 +110,10 @@ async fn writes_the_texts_for_the_evals() {
     let out = std::env::var("SLOPPOD_EVAL_TEXTS").expect("SLOPPOD_EVAL_TEXTS names the file");
     let mut judge = serde_json::Map::new();
     for case in cases().iter().filter(|c| c["message"].is_string()) {
-        judge.insert(case["id"].as_str().unwrap().to_owned(), judge_prompt(case).into());
+        judge.insert(
+            case["id"].as_str().unwrap().to_owned(),
+            judge_prompt(case).into(),
+        );
     }
     let texts = json!({
         "session": session_prompt(),
@@ -135,7 +138,10 @@ fn each_case_is_well_formed() {
             assert!(expect["ok"].is_boolean(), "judge case {id} expects ok");
             judge_prompt(case);
         } else {
-            assert!(case["messages"].is_array(), "case {id} has messages or a message");
+            assert!(
+                case["messages"].is_array(),
+                "case {id} has messages or a message"
+            );
             assert!(
                 expect["calls"].is_array() || expect["not_calls"].is_array(),
                 "agent case {id} expects calls or not_calls"

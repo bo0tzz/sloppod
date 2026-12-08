@@ -165,7 +165,36 @@
         "content": [
           {
             "type": "text",
-            "text": "The handler now checks `X-Hub-Signature-256` against the `webhook-secret` key of the `sloppod-github` Secret, and rejects deliveries without a valid one. Running the tests."
+            "text": "I'll check `X-Hub-Signature-256` against the `webhook-secret` key of the `sloppod-github` Secret, and reject deliveries without a valid one."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_00",
+            "name": "Edit",
+            "input": {
+              "file_path": "/workspace/repo/crates/runtime/src/webhooks.rs",
+              "old_string": "    let event: Event = serde_json::from_slice(&body)?;",
+              "new_string": "    verify_signature(&secret, headers.get(\"x-hub-signature-256\"), &body)?;\n    let event: Event = serde_json::from_slice(&body)?;"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_00",
+            "content": "The file /workspace/repo/crates/runtime/src/webhooks.rs has been updated successfully."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "`verify_signature` compares the HMAC in constant time; tests for a missing, a wrong and a right signature are added. Running them."
           },
           {
             "type": "tool_use",
