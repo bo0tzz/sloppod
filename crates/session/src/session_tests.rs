@@ -513,6 +513,33 @@ async fn steering_a_message_while_the_agent_is_down_leaves_it_queued() {
 }
 
 #[tokio::test]
+async fn the_uis_hear_the_queue_empty_when_an_agent_coming_up_runs_it() {
+    let mut h = Harness::ready().await;
+    let _first = h.prompt("First");
+    h.next().await;
+    let second = h.prompt("Queued");
+    wait_for_queue(&h, 1).await;
+    // Its agent restarts, for new MCP servers say, with the message still shown as queued.
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let mut events = h.hub.subscribe(h.id);
+
+    h.replace_agent().await;
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["First", "Queued"]);
+    let mut told = None;
+    while let Ok(event) = events.try_recv() {
+        if let UiEvent::Notification { message, .. } = event
+            && message["method"] == "_sloppod/queue"
+        {
+            told = Some(message["params"]["messages"].clone());
+        }
+    }
+    assert_eq!(told, Some(json!([])), "the UIs are told it ran");
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    second.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_queued_message_can_be_taken_back() {
     let mut h = Harness::ready().await;
     let first = h.prompt("First");
@@ -4969,4 +4996,16 @@ async fn a_new_agent_link_forgets_background_tasks() {
     let (tx, _to_agent) = mpsc::unbounded_channel();
     h.hub.attach_agent(h.id, Arc::new(AgentConn::new(tx))).await;
     assert_eq!(h.hub.background_tasks(h.id).await, 0);
+}
+
+#[tokio::test]
+async fn a_container_end_is_news_once() {
+    let h = Harness::ready().await;
+    let at = START.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    assert!(h.hub.first_told_of_container_end(h.id, at));
+    assert!(!h.hub.first_told_of_container_end(h.id, at));
+    assert!(
+        h.hub
+            .first_told_of_container_end(h.id, at + chrono::TimeDelta::minutes(30))
+    );
 }
