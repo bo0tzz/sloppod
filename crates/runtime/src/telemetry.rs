@@ -142,7 +142,7 @@ async fn forward(
             set: Vec::new(),
             // The pod's own token, which the supervisor attached, isn't the collector's business.
             remove: vec!["authorization".to_owned()],
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         },
     )
     .await

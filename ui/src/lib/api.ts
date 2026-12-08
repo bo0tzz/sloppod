@@ -852,8 +852,20 @@ export class ApiError extends Error {
   }
 }
 
+const RELOADED_AT = 'sloppod.reloaded-for-sign-in';
+
+/** On a 401, the token the gateway forwards has lapsed (ADR 23): reloading the page once sends the browser through
+ * its login. A second 401 straight after is shown as an error rather than reloading again. */
+function signInAgain() {
+  const last = Number(sessionStorage.getItem(RELOADED_AT) ?? 0);
+  if (Date.now() - last < 60_000) return;
+  sessionStorage.setItem(RELOADED_AT, String(Date.now()));
+  location.reload();
+}
+
 /** A failed answer as an error, with the runtime's message where it gave one. */
 async function failure(response: Response): Promise<ApiError> {
+  if (response.status === 401) signInAgain();
   let message = `${response.status} ${response.statusText}`;
   try {
     const error = await response.json();

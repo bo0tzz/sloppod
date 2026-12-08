@@ -136,7 +136,7 @@ async fn forward(state: &AppState, request: Request) -> anyhow::Result<Response>
             body,
             set: set_headers,
             remove: remove_headers,
-            user_header: &state.config.user_header,
+            identity: &state.config.identity_headers(),
         },
     )
     .await

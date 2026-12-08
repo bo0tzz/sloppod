@@ -30,6 +30,7 @@ mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
+mod oidc;
 mod origin;
 mod policies;
 mod proposals;
@@ -89,6 +90,8 @@ use crate::session::Hub;
 
 pub struct Inner {
     pub config: Config,
+    /// Who a request to the user API is from (ADR 23).
+    pub auth: users::Auth,
     pub db: PgPool,
     pub kube: kube::Client,
     pub pods: PodIndex,
@@ -186,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
         .install_default()
         .map_err(|_| anyhow::anyhow!("installing the rustls crypto provider"))?;
     let config = Config::parse().without_an_empty_build();
+    let auth = users::Auth::start(&config)?;
 
     let db = db::connect(&config.database_url)
         .await
@@ -319,6 +323,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
+        auth,
         db,
         kube,
         pods,

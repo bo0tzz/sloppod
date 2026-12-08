@@ -2,7 +2,7 @@
 
 The runtime serves everything on one HTTP port (default 8080): the REST API under `/api/v1`, ACP over WebSocket at `/acp`, GitHub's webhook at `/webhooks/github` (below), and the UI's static files at `/`.
 
-It has no authentication of its own; deploy it behind an authenticating proxy that sets the user's name in a header (default `X-Forwarded-User`). Every request acts as that user, and users only see their own sessions, proposals and credentials. Without the header, requests act as the configured default user, or are refused if there is none.
+Deploy it behind an authenticating proxy that forwards the user's OIDC ID token (`Authorization: Bearer`, or a configured header or cookie); with an issuer configured, the runtime checks the token and takes the user from a configured claim (ADR 23). A request without a valid token is `401` with `{"error": "not signed in: <the check that failed>"}`, and `503` when the identity provider's keys can't be fetched. Without an issuer (dev clusters), requests act as the user in a header (default `X-Forwarded-User`), or as the configured default user, or are refused if there is none. Every request acts as that user, and users only see their own sessions, proposals and credentials.
 
 ## REST
 

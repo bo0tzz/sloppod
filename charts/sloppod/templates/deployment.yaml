@@ -107,6 +107,32 @@ spec:
             - name: SLOPPOD_DEFAULT_USER
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.auth.oidc }}
+            {{- with .issuer }}
+            - name: SLOPPOD_OIDC_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .audience }}
+            - name: SLOPPOD_OIDC_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .userClaim }}
+            - name: SLOPPOD_OIDC_USER_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .jwksUrl }}
+            - name: SLOPPOD_OIDC_JWKS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .tokenHeader }}
+            - name: SLOPPOD_OIDC_TOKEN_HEADER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .tokenCookie }}
+            - name: SLOPPOD_OIDC_TOKEN_COOKIE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.auth.allowedOrigins }}
             - name: SLOPPOD_ALLOWED_ORIGINS
               value: {{ join "," . | quote }}

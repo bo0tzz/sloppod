@@ -391,7 +391,49 @@ The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: 
 
 ## Exposing the UI
 
-The runtime has **no authentication of its own**. Every request acts as the user named in the `X-Forwarded-User` header (`auth.userHeader`), so put sloppod behind an authenticating proxy that sets it and strips it from client requests; with Envoy Gateway, an OIDC `SecurityPolicy` whose `jwt.claimToHeaders` maps `preferred_username` to that header. Users only see their own sessions and credentials ([ADR 23](adr/0023-users-and-ownership.md)). The UI needs WebSockets (`/acp`). From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
+Put sloppod behind an authenticating proxy that logs users in and forwards their OIDC ID token; the runtime checks the token itself ([ADR 23](adr/0023-users-and-ownership.md)): its signature against the issuer's published keys (asymmetric algorithms only), its issuer, that its audience contains `auth.oidc.audience`, and its expiry, with 60 seconds of leeway. The user is the claim `auth.oidc.userClaim` (`preferred_username` by default). A request without a valid token is `401` with the check that failed ("expired", "audience mismatch"), which the runtime also logs at `info` with the values it expected; one whose key it can't fetch from the provider is `503`. Users only see their own sessions and credentials. With Envoy Gateway, an OIDC `SecurityPolicy` on the route to the runtime forwards the ID token and renews it before it lapses:
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: sloppod
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sloppod
+  oidc:
+    provider:
+      issuer: https://id.example.com/realms/main
+    clientID: sloppod
+    clientSecret:
+      name: sloppod-oidc
+    redirectURL: https://sloppod.example.com/oauth2/callback
+    refreshToken: true
+    forwardIDToken:
+      header: Authorization
+```
+
+```yaml
+auth:
+  oidc:
+    issuer: https://id.example.com/realms/main
+    audience: sloppod # the SecurityPolicy's clientID
+```
+
+On a gateway without `forwardIDToken`, pin the cookie names (`cookieNames.suffix: sloppod`) and set `auth.oidc.tokenCookie: IdToken-sloppod` instead. The runtime finds the keys at `{issuer}/.well-known/openid-configuration` (or `auth.oidc.jwksUrl`), fetches them again for a key id it doesn't know (at most every 30 seconds) and every hour, and keeps using the ones it has while the provider is down; it starts without them, and only the user API answers `503` until they arrive. `auth.oidc.issuer` without `audience`, or with `auth.defaultUser`, stops the runtime at startup. With an issuer set, `X-Forwarded-User` counts for nothing, and requests the runtime sends on for sessions drop the token's header or cookie with the other forwarding headers. A `401` in the UI reloads the page once, which takes the browser through the gateway's login. `sloppodctl` sends `SLOPPOD_TOKEN` as `Bearer`.
+
+Without an issuer, requests aren't authenticated, and the runtime says so at startup: they act as the user named in the `X-Forwarded-User` header (`auth.userHeader`), or as `auth.defaultUser`, which is for dev clusters (`dev/`). The header lasts one more release, while deployments move over:
+
+1. Upgrade. With no issuer set, nothing changes but the startup warning.
+2. Add `forwardIDToken` to the `SecurityPolicy`, keeping its `jwt.claimToHeaders` for now, so requests carry both.
+3. Set `auth.oidc.issuer` and `audience` (and `userClaim`, if the header came from another claim) and `helm upgrade`. If the UI shows your sessions, the names match; if it shows none, the claim gives another name than the header did (the runtime logs, once per name, a user it has no sessions or credentials for), and setting `userClaim` right brings them back; if it's `401`, the log says which check failed.
+4. Remove `claimToHeaders`.
+
+To get back in when the gateway is broken: first remove every other route to port 8080 (the `HTTPRoute`), since what follows makes every request that reaches the runtime you. Then set `auth.oidc.issuer` empty and `auth.defaultUser` to your name, `helm upgrade`, and use `kubectl port-forward svc/sloppod`. When it's fixed, set the issuer again and clear `auth.defaultUser` before the route goes back.
+
+The UI needs WebSockets (`/acp`), whose upgrade is checked like any other request. From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
 
 The runtime serves the UI with a `Content-Security-Policy`: `default-src 'self'`, scripts only from itself and by hash (the page's inline scripts are hashed from the built `index.html` at startup, so there is no `'unsafe-inline'` for scripts), images only from itself and `data:`/`blob:`, `connect-src 'self'` (the `/acp` WebSocket), `form-action 'self'`, `frame-ancestors 'none'`, `base-uri 'self'` and `object-src 'none'`; styles allow `'unsafe-inline'`, which the component library needs. Markdown from agents and users is rendered as Markdown only: raw HTML shows as text, and an image that isn't inline (`data:`, `blob:`) is a link, not an image (even in the user's own message, and even on the runtime's origin; the policy would block another origin anyway, [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)). On top of Markdown, fenced code with a language hint is highlighted (highlight.js), `$…$`, `$$…$$`, `\(…\)` and `\[…\]` are maths (KaTeX, with `trust` off) and `mermaid` fences are diagrams (Mermaid, `securityLevel: 'strict'`), each loaded from its own chunk on first use. Mermaid draws into a document while it renders, before anything is sanitized, so it runs in a hidden frame whose own policy (`default-src 'none'`, its script from `'self'`, `img-src data:`) lets nothing a diagram contains, such as an image node or a style's `url()`, make a request, even to this site. The diagram then shows as a `data:` image of its SVG, sanitized again, so it fits `img-src` and nothing in it can run, load or style the page; the sanitizer keeps only the highlighter's classes, and other classes and inline styles only on KaTeX's own spans. A proxy in front must not replace or drop the header.
 

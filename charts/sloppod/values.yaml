@@ -46,11 +46,27 @@ masterKey:
   existingSecret: ""
   secretKey: master-key
 
-# Users come from the authenticating proxy in front of sloppod (ADR 23).
+# Who a request is from (ADR 23): the ID token the gateway forwards, checked against the identity provider's keys.
 auth:
-  # Header carrying the user's name.
+  oidc:
+    # The issuer, e.g. https://id.example.com/realms/main. Set, only a valid token counts: the user header is
+    # ignored, and a request without one is refused.
+    issuer: ""
+    # What the token's audience must contain: the gateway's OIDC client id. Needed with an issuer.
+    audience: ""
+    # The claim that names the user.
+    userClaim: preferred_username
+    # The key set's URL, to skip discovery at {issuer}/.well-known/openid-configuration.
+    jwksUrl: ""
+    # The header the token comes in, as Bearer (Envoy Gateway's oidc.forwardIDToken).
+    tokenHeader: Authorization
+    # The cookie it comes in instead, for a gateway that can't forward it as a header, e.g. IdToken-sloppod.
+    tokenCookie: ""
+  # Without an issuer: the header carrying the user's name. Ignored once an issuer is set; it stops counting
+  # without one in a coming release.
   userHeader: x-forwarded-user
-  # User for requests without that header; leave empty to refuse them.
+  # For dev clusters only: the user for requests without that header; leave empty to refuse them. It can't be set
+  # with an issuer.
   defaultUser: ""
   # Origins besides sloppod's own a browser may open /acp from, e.g. https://ui.example.com.
   allowedOrigins: []

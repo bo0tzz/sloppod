@@ -225,8 +225,8 @@ pub struct Forward<'a> {
     pub set: Vec<(String, String)>,
     /// The request's headers to drop.
     pub remove: Vec<String>,
-    /// The deployment's user header (ADR 23), dropped with the other forwarding headers.
-    pub user_header: &'a str,
+    /// The deployment's headers that say who a request is from (ADR 23), dropped with the other forwarding headers.
+    pub identity: &'a [String],
 }
 
 /// Sends the request on with `client`: its headers, less hop-by-hop and forwarding ones and those `set` replaces or
@@ -239,7 +239,7 @@ pub async fn forward(client: &reqwest::Client, request: Forward<'_>) -> anyhow::
         body,
         set,
         remove,
-        user_header,
+        identity,
     } = request;
     let mut upstream = client.request(method, url);
     for (name, value) in headers {
@@ -248,7 +248,7 @@ pub async fn forward(client: &reqwest::Client, request: Forward<'_>) -> anyhow::
             .any(|(n, _)| n.eq_ignore_ascii_case(name.as_str()));
         let removed = remove.iter().any(|n| n.eq_ignore_ascii_case(name.as_str()));
         if hop_by_hop(name)
-            || sloppod_contracts::forwarding_header(name.as_str(), user_header)
+            || sloppod_contracts::forwarding_header(name.as_str(), identity)
             || name == header::HOST
             || name == header::CONTENT_LENGTH
             || replaced
@@ -358,7 +358,7 @@ mod tests {
             body: Bytes::new(),
             set: Vec::new(),
             remove: Vec::new(),
-            user_header: "x-sloppod-user",
+            identity: &[],
         }
     }
 
@@ -387,10 +387,12 @@ mod tests {
     #[tokio::test]
     async fn who_a_request_is_from_is_never_passed_on() {
         let (port, _) = echo().await;
+        let identity = ["x-sloppod-user".to_owned(), "x-id-token".to_owned()];
         let mut headers = HeaderMap::new();
         for name in [
             "x-forwarded-user",
             "x-sloppod-user",
+            "x-id-token",
             "x-forwarded-for",
             "x-forwarded-email",
             "forwarded",
@@ -400,7 +402,15 @@ mod tests {
             headers.insert(HeaderName::from_static(name), "admin".parse().unwrap());
         }
         let url = format!("http://127.0.0.1:{port}/");
-        let response = forward(&HTTP, request(&headers, &url)).await.unwrap();
+        let response = forward(
+            &HTTP,
+            Forward {
+                identity: &identity,
+                ..request(&headers, &url)
+            },
+        )
+        .await
+        .unwrap();
         let body = axum::body::to_bytes(response.into_body(), 1 << 16)
             .await
             .unwrap();
@@ -408,7 +418,7 @@ mod tests {
         assert!(got.contains(&"x-kept".to_owned()), "{got:?}");
         for name in &got {
             assert!(
-                !sloppod_contracts::forwarding_header(name, "x-sloppod-user"),
+                !sloppod_contracts::forwarding_header(name, &identity),
                 "{name} reached the server"
             );
         }
