@@ -3454,3 +3454,36 @@ async fn a_rejection_keeps_the_payload_the_proposal_followed_to(db: PgPool) {
     assert_eq!(rejected.status, ProposalStatus::Rejected);
     assert_eq!(rejected.payload, pushed);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_verdict_on_what_moved_meanwhile_goes_back_to_the_author_with_it(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let id = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({"head_sha": "aaa"}),
+    )
+    .await
+    .unwrap()
+    .id;
+    db::start_review_round(&db, id, "aaa", None).await.unwrap();
+    let (review, row) =
+        db::finish_review_round_held(&db, id, "pass", "fine", &json!([]), &json!([]))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(review.verdict.as_deref(), Some("pass"));
+    assert_eq!(row.status, ProposalStatus::ChangesRequested);
+    assert!(
+        db::finish_review_round_held(&db, id, "pass", "again", &json!([]), &json!([]))
+            .await
+            .unwrap()
+            .is_none(),
+        "no round runs, and it isn't in review"
+    );
+    let rounds = db::reviews(&db, id).await.unwrap();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].summary.as_deref(), Some("fine"));
+}

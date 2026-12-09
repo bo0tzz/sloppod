@@ -173,6 +173,7 @@ impl ProposalKind for PullRequest {
             note: followed.note,
             same_change,
             conflict: followed.conflict,
+            held: None,
         }))
     }
 
@@ -327,6 +328,58 @@ async fn touched(
     crate::rebases::paths(&diff)
         .map(Some)
         .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
+}
+
+/// What's wrong with a stack whose layers, `{head, head_sha}` bottom first, don't each have the commit of the one below:
+/// a stack is reviewed at its top, which covers the layers below only if it has their commits.
+async fn unstacked(app: &GitHubApp, repo: &str, layers: &[Value]) -> Result<Option<String>> {
+    let pin = |layer: &Value, key: &str| layer[key].as_str().unwrap_or_default().to_owned();
+    for pair in layers.windows(2) {
+        let (lower, upper) = (&pair[0], &pair[1]);
+        if !app
+            .contains(repo, &pin(upper, "head_sha"), &pin(lower, "head_sha"))
+            .await
+            .map_err(err)?
+        {
+            return Ok(Some(format!(
+                "`{}` doesn't have the latest commit of `{}`, the branch below it, so a review of the stack's top \
+                 wouldn't cover it; rebase the stack (`gh stack rebase`) and push it",
+                pin(upper, "head"),
+                pin(lower, "head")
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// A stack whose branches moved out of step, a lower one before the ones above it were restacked on it: preparing it
+/// again would fail, and approving it as it was would too, so it's held for its author. `None` while its branches are
+/// where it pins them, or in step, for following them to prepare it again.
+async fn held_mid_restack(
+    app: &GitHubApp,
+    repo: &str,
+    payload: &Value,
+) -> Result<Option<Followed>> {
+    let mut now = Vec::new();
+    for layer in stack_layers(payload) {
+        let head = layer["head"].as_str().unwrap_or_default();
+        let sha = app.branch_sha(repo, head).await.map_err(err)?;
+        now.push(json!({"head": head, "head_sha": sha}));
+    }
+    let moved = stack_layers(payload)
+        .iter()
+        .zip(&now)
+        .any(|(was, now)| was["head_sha"] != now["head_sha"]);
+    if !moved {
+        return Ok(None);
+    }
+    Ok(unstacked(app, repo, &now).await?.map(|why| Followed {
+        payload: payload.clone(),
+        note: format!("its branches moved out of step: {why}"),
+        same_change: false,
+        conflict: None,
+        held: Some(why),
+    }))
 }
 
 pub(super) fn stack_layers(payload: &Value) -> &[Value] {
@@ -510,22 +563,8 @@ impl ProposalKind for Stack {
             base = head;
             layers.push(layer);
         }
-        // A stack is reviewed at its top, which covers the layers below only if it has their commits.
-        for pair in layers.windows(2) {
-            let pin = |layer: &Value, key: &str| layer[key].as_str().unwrap_or_default().to_owned();
-            let (lower, upper) = (&pair[0], &pair[1]);
-            if !app
-                .contains(repo, &pin(upper, "head_sha"), &pin(lower, "head_sha"))
-                .await
-                .map_err(err)?
-            {
-                return Err(Error::new(format!(
-                    "`{}` doesn't have the latest commit of `{}`, the branch below it, so a review of the stack's top \
-                     wouldn't cover it; rebase the stack (`gh stack rebase`) and push it",
-                    pin(upper, "head"),
-                    pin(lower, "head")
-                )));
-            }
+        if let Some(why) = unstacked(&app, repo, &layers).await? {
+            return Err(Error::new(why));
         }
         let payload = json!({
             "repo": repo,
@@ -576,7 +615,7 @@ impl ProposalKind for Stack {
         )
         .await?
         else {
-            return Ok(None);
+            return held_mid_restack(&app, repo, payload).await;
         };
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
@@ -587,6 +626,7 @@ impl ProposalKind for Stack {
             note: followed.note,
             same_change,
             conflict: followed.conflict,
+            held: None,
         }))
     }
 

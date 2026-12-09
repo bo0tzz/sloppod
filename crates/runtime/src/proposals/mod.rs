@@ -243,6 +243,22 @@ pub(crate) async fn followed(
     Ok(Some((payload, followed)))
 }
 
+/// What moved under a proposal in review while its round ran, for a verdict that would send it on: its base merged
+/// (followed as an undecided proposal's is, which can merge the new base into its branch), its branches moved out of
+/// step, or its author pushed. `None` while it's still what was reviewed.
+pub(crate) async fn moved_during_round(
+    kind: &dyn ProposalKind,
+    session: &SessionContext,
+    payload: &Value,
+) -> Result<Option<String>> {
+    if let Some((_, followed)) = followed(kind, session, payload).await? {
+        return Ok(Some(followed.held.unwrap_or(followed.note)));
+    }
+    Ok(pushed_to(kind, session, payload)
+        .await?
+        .map(|(_, followed)| followed.note))
+}
+
 /// A proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as it was,
 /// it would fail to open. Asked of one that's pending, and of one in review as its verdict comes in; one with changes
 /// requested is left to its author's `request_review`, which pins it again anyway.
@@ -274,6 +290,7 @@ pub(crate) async fn pushed_to(
             note,
             same_change: false,
             conflict: None,
+            held: None,
         },
     )))
 }
@@ -360,6 +377,16 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
             *conflict_ref.lock().unwrap() = Some((base, found));
             return Ok(None);
         }
+        // Held for its author, as changes requested are: one they're already on is left to their `request_review`.
+        if followed.held.is_some() {
+            return Ok((current.status == ProposalStatus::Pending).then(|| {
+                (
+                    ProposalStatus::ChangesRequested,
+                    current.payload.clone(),
+                    (followed, None),
+                )
+            }));
+        }
         let subject = kind_ref.review_subject(&payload);
         let reviewed = !db::reviews(&state.db, current.id).await?.is_empty();
         let again = subject.is_some()
@@ -384,6 +411,16 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         return Ok(());
     };
     state.hub.broadcast_proposal(&row.to_api());
+    if let Some(why) = &followed.held {
+        let notice = format!(
+            "sloppod: your proposal {} ({}) can't follow its branches: {why}. It's held from the user, with changes \
+             requested, until you do, then call `request_review` with its id.",
+            row.id,
+            kind.summary(&row.payload)
+        );
+        state.hub.notify(proposal.session_id, notice).await;
+        return Ok(());
+    }
     // Read later, maybe after the session withdrew it: it says what happened, not what the proposal is now.
     let next = if again.is_some() {
         " Its change isn't the one that was reviewed any more, so it went back to review; you'll be told how that goes."
