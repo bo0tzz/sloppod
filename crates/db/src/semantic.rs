@@ -605,17 +605,19 @@ pub mod tests {
     /// vector is zero.
     pub struct Topics;
 
-    pub const TOPICS: [&[&str]; 3] = [
+    pub const TOPICS: [&[&str]; 4] = [
         &[
             "authentication",
             "login",
             "logging",
             "password",
             "sign",
+            "signing",
             "credentials",
         ],
         &["database", "postgres", "sql", "table", "migration"],
         &["helm", "chart", "deploy", "kubernetes", "values"],
+        &["costs", "cheaper", "spend"],
     ];
 
     #[async_trait::async_trait]
