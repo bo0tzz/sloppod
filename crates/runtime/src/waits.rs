@@ -15,6 +15,7 @@ use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{SessionRole, same_repo};
+use sloppod_db::notices::Receipt;
 use sloppod_db::waits::{self, WaitRow};
 use sloppod_protocol::api::WaitEvent;
 use sqlx::PgPool;
@@ -483,24 +484,40 @@ fn trace(state: &AppState, wait: &WaitRow) {
 async fn fired(state: &AppState, wait: &WaitRow) {
     trace(state, wait);
     tracing::info!(session = %wait.session_id, wait = %wait.id, how = ?wait.ended_how, "a wait fired");
-    tell(state, wait).await;
+    match waits::claim_notice(&state.db, wait.id, state.replica).await {
+        Ok(Some(claimed)) => tell(state, &claimed).await,
+        // Another replica tells it, or already has.
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(wait = %wait.id, error = %e, "claiming a wait's notice; trying again later")
+        }
+    }
 }
 
-/// Tells a wait's session that it fired, as news it has to act on, which wakes it if it's parked (as news does, so not
-/// a deleted session, a sub-session at its tree's limit, one waiting on a usage limit or one an autopilot run holds:
-/// the notice waits for its next wake), and counts the wake once the session's queue has kept it. Until then the
-/// notice stays with the wait, for [`tell_untold`] to try again, through a restart too.
+/// Tells a wait's session that it fired, under the claim on the wait's notice it was taken with (ADR 38), as news it
+/// has to act on, which wakes it if it's parked (as news does, so not a deleted session, a sub-session at its tree's
+/// limit, one waiting on a usage limit or one an autopilot run holds: the notice waits for its next wake), then marks it
+/// told under that claim and counts the wake. The notice is queued only while the claim is current and its session's
+/// queue hasn't taken it before, so a copy from a stale or second teller is dropped. Until it's marked told it stays
+/// with the wait, for [`tell_untold`] to try again, through a restart too.
 async fn tell(state: &AppState, wait: &WaitRow) {
     let Some(notice) = wait.notice.clone() else {
         return;
     };
-    if !state.hub.notify(wait.session_id, notice).await {
+    let receipt = Receipt::wait(wait.id, wait.claim);
+    if !state
+        .hub
+        .notify_once(wait.session_id, notice, &receipt)
+        .await
+    {
         tracing::warn!(session = %wait.session_id, wait = %wait.id, "a wait's notice wasn't kept; trying again later");
         return;
     }
-    match waits::told(&state.db, wait.id).await {
-        Ok(_) => state.hub.broadcast_session(wait.session_id).await,
-        // Told again at the next try: a notice twice is better than none.
+    match waits::told(&state.db, wait.id, wait.claim).await {
+        Ok(true) => state.hub.broadcast_session(wait.session_id).await,
+        // A newer claim took it over; its teller marks it.
+        Ok(false) => {}
+        // Tried again under a new claim, whose copy the receipt drops.
         Err(e) => tracing::warn!(wait = %wait.id, error = %e, "noting a wait's notice was told"),
     }
 }
@@ -508,16 +525,17 @@ async fn tell(state: &AppState, wait: &WaitRow) {
 /// How long a fired wait's notice is left to the path that fired it before [`tell_untold`] tries it.
 const UNTOLD_AFTER: chrono::Duration = chrono::Duration::minutes(1);
 
-/// Tells the sessions of waits that fired but whose notice wasn't kept: the runtime stopped in between, or keeping
-/// the session's queue failed.
+/// Tells the sessions of waits that fired but whose notice wasn't marked told: the runtime stopped in between, or
+/// keeping the session's queue failed. Each is claimed first, so another replica doing the same tells others.
 async fn tell_untold(state: &AppState) {
-    let untold = match waits::untold(&state.db, Utc::now() - UNTOLD_AFTER).await {
-        Ok(untold) => untold,
-        Err(e) => {
-            tracing::warn!(error = %e, "listing fired waits whose sessions weren't told");
-            return;
-        }
-    };
+    let untold =
+        match waits::claim_untold(&state.db, Utc::now() - UNTOLD_AFTER, state.replica).await {
+            Ok(untold) => untold,
+            Err(e) => {
+                tracing::warn!(error = %e, "claiming fired waits whose sessions weren't told");
+                return;
+            }
+        };
     for wait in untold {
         tell(state, &wait).await;
     }

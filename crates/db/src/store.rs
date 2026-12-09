@@ -41,6 +41,17 @@ pub trait SessionStore: Send + Sync {
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool>;
     /// Keeps how far along the session's agent's latest plan is (ADR 35); says whether that changed what was kept.
     async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool>;
+    /// Stores what only the session's owner, `replica`, knows live (ADR 38), for every replica's reads of it, as the
+    /// owner's store numbered `version`.
+    async fn set_live(
+        &self,
+        id: Uuid,
+        replica: Option<Uuid>,
+        version: i64,
+        fields: &db::LiveFields,
+    ) -> sqlx::Result<()>;
+    /// Clears what `replica` stored of the session's live fields, unless it stored more after `version`.
+    async fn clear_live(&self, id: Uuid, replica: Option<Uuid>, version: i64) -> sqlx::Result<()>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
     /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
     async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)>;
@@ -77,6 +88,16 @@ pub trait SessionStore: Send + Sync {
     ) -> sqlx::Result<Vec<(i64, DateTime<Utc>, Value)>>;
     /// Keeps a session's queued messages, `{id, blocks}` each, replacing what was kept; none clears them.
     async fn save_queue(&self, id: Uuid, queue: &[Value]) -> sqlx::Result<()>;
+    /// Keeps a session's queue with a notice that must land once (ADR 38), if its producer still has the claim the
+    /// notice was produced under and the queue hasn't taken it before; says whether it was kept. `false` keeps nothing.
+    async fn save_queue_once(
+        &self,
+        id: Uuid,
+        queue: &[Value],
+        receipt: &crate::notices::Receipt,
+    ) -> sqlx::Result<crate::notices::Saved>;
+    /// Whether the session's log has the notice `notice_id`, as the hub records one that must land once.
+    async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool>;
     /// Every session's kept queue, for after a restart.
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>>;
     /// Keeps questions the session's agent asked with `ask_user`, until they're answered.
@@ -164,6 +185,20 @@ impl SessionStore for PgStore {
         db::set_plan(&self.0, id, plan).await
     }
 
+    async fn set_live(
+        &self,
+        id: Uuid,
+        replica: Option<Uuid>,
+        version: i64,
+        fields: &db::LiveFields,
+    ) -> sqlx::Result<()> {
+        db::set_live(&self.0, id, replica, version, fields).await
+    }
+
+    async fn clear_live(&self, id: Uuid, replica: Option<Uuid>, version: i64) -> sqlx::Result<()> {
+        db::clear_live(&self.0, id, replica, version).await
+    }
+
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()> {
         db::set_session_model(&self.0, id, model).await
     }
@@ -221,6 +256,19 @@ impl SessionStore for PgStore {
 
     async fn save_queue(&self, id: Uuid, queue: &[Value]) -> sqlx::Result<()> {
         db::save_queue(&self.0, id, queue).await
+    }
+
+    async fn save_queue_once(
+        &self,
+        id: Uuid,
+        queue: &[Value],
+        receipt: &crate::notices::Receipt,
+    ) -> sqlx::Result<crate::notices::Saved> {
+        crate::notices::save_queue_once(&self.0, id, queue, receipt).await
+    }
+
+    async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
+        crate::notices::logged(&self.0, id, notice_id).await
     }
 
     async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {
@@ -290,9 +338,17 @@ pub mod memory {
         /// The waits for a usage limit ended, and when, for tests.
         pub limits_ended: Mutex<Vec<(Uuid, DateTime<Utc>)>>,
         sessions: Mutex<HashMap<Uuid, SessionRow>>,
+        /// The version of each session's live fields that's stored.
+        live_versions: Mutex<HashMap<Uuid, i64>>,
+        /// Makes clearing a session's live fields fail, as a lost database would.
+        pub fail_clearing_live: std::sync::atomic::AtomicBool,
         events: Mutex<Vec<(Uuid, i64, Value)>>,
         /// Sessions' kept queues.
         pub queues: Mutex<HashMap<Uuid, Vec<Value>>>,
+        /// The notices sessions' queues have taken, by session and notice id, for notices that must land once.
+        pub receipts: Mutex<HashSet<(Uuid, String)>>,
+        /// Makes reading whether a notice was logged fail, as a lost database would.
+        pub fail_notice_lookups: std::sync::atomic::AtomicBool,
         /// The MCP servers sessions' agents were restarted for and haven't had yet.
         pub tools_due: Mutex<HashMap<Uuid, Vec<String>>>,
         /// Messages taken back out of sessions' queues.
@@ -405,6 +461,45 @@ pub mod memory {
                 row.title = title.to_owned();
                 changed
             }))
+        }
+
+        async fn set_live(
+            &self,
+            id: Uuid,
+            _replica: Option<Uuid>,
+            version: i64,
+            fields: &db::LiveFields,
+        ) -> sqlx::Result<()> {
+            let fields = serde_json::to_value(fields).expect("live fields serialize");
+            if let Some(row) = self.sessions.lock().unwrap().get_mut(&id) {
+                row.live = Some(fields);
+                self.live_versions.lock().unwrap().insert(id, version);
+            }
+            Ok(())
+        }
+
+        async fn clear_live(
+            &self,
+            id: Uuid,
+            _replica: Option<Uuid>,
+            version: i64,
+        ) -> sqlx::Result<()> {
+            if self
+                .fail_clearing_live
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            // In `set_live`'s order: sessions, then versions.
+            let mut sessions = self.sessions.lock().unwrap();
+            let mut versions = self.live_versions.lock().unwrap();
+            if versions.get(&id).is_some_and(|stored| *stored <= version) {
+                versions.remove(&id);
+                if let Some(row) = sessions.get_mut(&id) {
+                    row.live = None;
+                }
+            }
+            Ok(())
         }
 
         async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool> {
@@ -542,6 +637,47 @@ pub mod memory {
                 queues.insert(id, queue.to_vec());
             }
             Ok(())
+        }
+
+        async fn save_queue_once(
+            &self,
+            id: Uuid,
+            queue: &[Value],
+            receipt: &crate::notices::Receipt,
+        ) -> sqlx::Result<crate::notices::Saved> {
+            if self
+                .fail_saving_queues
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            if !self
+                .receipts
+                .lock()
+                .unwrap()
+                .insert((id, receipt.notice_id()))
+            {
+                return Ok(crate::notices::Saved::Duplicate);
+            }
+            self.save_queue(id, queue).await?;
+            Ok(crate::notices::Saved::Kept)
+        }
+
+        async fn notice_logged(&self, id: Uuid, notice_id: &str) -> sqlx::Result<bool> {
+            if self
+                .fail_notice_lookups
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            Ok(self
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(session, _, payload)| {
+                    *session == id && payload["_meta"]["sloppod"]["noticeId"] == notice_id
+                }))
         }
 
         async fn queues(&self) -> sqlx::Result<Vec<(Uuid, Vec<Value>)>> {

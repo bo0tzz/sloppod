@@ -8,7 +8,7 @@ use sloppod_contracts::{
     Error, Manifest, ProposalKind, RepoGrant, Result, SessionContext, ToolSpec,
 };
 
-use super::{err, target_repo};
+use super::{Attempt, err, target_repo};
 use crate::credentials::Credentials;
 use crate::github::GitHubApp;
 
@@ -150,58 +150,90 @@ impl ProposalKind for Issues {
         proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value> {
-        let repo = payload["repo"].as_str().unwrap_or_default();
-        let issues = issue_list(&payload["issues"])?;
-        let app = super::github_for(&self.credentials, session, repo).await?;
-        file(&app, repo, proposal, &issues).await
+        self.carry_out(session, proposal, payload, Attempt::First)
+            .await
+    }
+
+    async fn reconcile(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+    ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::AfterUncertain)
+            .await
     }
 }
 
-/// Files a proposal's issues, each marked as its own. Carrying the proposal out again (a restart before its outcome
-/// was recorded) finds the ones it filed by their marks, however long ago and whatever else has the same title, and
-/// files only the rest.
+impl Issues {
+    async fn carry_out(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+        attempt: Attempt,
+    ) -> Result<Value> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let issues = issue_list(&payload["issues"])?;
+        let app = super::github_for(&self.credentials, session, repo).await?;
+        file(&app, repo, proposal, &issues, attempt).await
+    }
+}
+
+/// Files a proposal's issues, each marked as its own. After an uncertain attempt (ADR 38) it files nothing, since
+/// GitHub would file an issue twice: it finds the ones that attempt filed by their marks, however long ago and whatever
+/// else has the same title, and fails the rest for the user to check.
 async fn file(
     app: &GitHubApp,
     repo: &str,
     proposal: uuid::Uuid,
     issues: &[Value],
+    attempt: Attempt,
 ) -> Result<Value> {
-    let mut labels: Vec<&str> = issues
-        .iter()
-        .flat_map(|i| i["labels"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .collect();
-    labels.sort_unstable();
-    labels.dedup();
-    app.ensure_labels(repo, &labels).await.map_err(err)?;
-
     let (mut filed, mut failed) = (Vec::new(), Vec::new());
-    let earlier = app
-        .issues_since(repo, super::made_since(proposal))
-        .await
-        .map_err(err)?;
-    for (item, issue) in issues.iter().enumerate() {
-        let marker = super::marker(proposal, item);
-        if let Some(existing) = earlier.iter().find(|i| {
-            i["body"]
-                .as_str()
-                .is_some_and(|body| body.contains(&marker))
-        }) {
-            filed.push(json!({"title": issue["title"], "url": existing["url"], "number": existing["number"]}));
-            continue;
+    if attempt == Attempt::AfterUncertain {
+        let earlier = app
+            .issues_since(repo, super::made_since(proposal))
+            .await
+            .map_err(err)?;
+        for (item, issue) in issues.iter().enumerate() {
+            let marker = super::marker(proposal, item);
+            match earlier.iter().find(|i| {
+                i["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(&marker))
+            }) {
+                Some(existing) => filed.push(
+                    json!({"title": issue["title"], "url": existing["url"], "number": existing["number"]}),
+                ),
+                None => failed.push(
+                    json!({"title": issue["title"], "error": super::may_have_been("it may have been filed")}),
+                ),
+            }
         }
-        let mut marked = issue.clone();
-        marked["body"] = json!(super::marked(
-            issue["body"].as_str().unwrap_or_default(),
-            &marker
-        ));
-        match app.create_issue(repo, &marked).await {
-            Ok(result) => filed.push(json!({
-                "title": issue["title"],
-                "url": result["url"],
-                "number": result["number"],
-            })),
-            Err(e) => failed.push(json!({"title": issue["title"], "error": e.to_string()})),
+    } else {
+        let mut labels: Vec<&str> = issues
+            .iter()
+            .flat_map(|i| i["labels"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        app.ensure_labels(repo, &labels).await.map_err(err)?;
+        for (item, issue) in issues.iter().enumerate() {
+            let mut marked = issue.clone();
+            marked["body"] = json!(super::marked(
+                issue["body"].as_str().unwrap_or_default(),
+                &super::marker(proposal, item)
+            ));
+            match app.create_issue(repo, &marked).await {
+                Ok(result) => filed.push(json!({
+                    "title": issue["title"],
+                    "url": result["url"],
+                    "number": result["number"],
+                })),
+                Err(e) => failed.push(json!({"title": issue["title"], "error": e.to_string()})),
+            }
         }
     }
     if filed.is_empty() {
@@ -231,6 +263,7 @@ async fn file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sloppod_protocol::api::ProposalStatus;
 
     #[test]
     fn checks_issue_lists() {
@@ -355,33 +388,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn someone_else_s_issue_with_the_same_title_isn_t_taken_for_ours() {
+    async fn issues_are_filed_marked_as_the_proposal_s() {
         let (fake, app) = github().await;
-        let now = chrono::Utc::now();
-        fake.add("Flaky test", "Someone else's report", now);
         let issues = issue_list(&json!([{"title": "Flaky test", "body": "Ours"}])).unwrap();
-        let filed = file(&app, "o/r", proposal_at(now), &issues).await.unwrap();
-        assert_eq!(numbers(&filed), [2]);
-        let ours = fake.issues.lock().unwrap()[1]["body"].clone();
-        assert!(
-            ours.as_str()
-                .unwrap()
-                .starts_with("Ours\n\n<!-- sloppod:proposal/")
+        let proposal = proposal_at(chrono::Utc::now());
+        let filed = file(&app, "o/r", proposal, &issues, Attempt::First)
+            .await
+            .unwrap();
+        assert_eq!(numbers(&filed), [1]);
+        let ours = fake.issues.lock().unwrap()[0]["body"].clone();
+        assert_eq!(
+            ours.as_str().unwrap(),
+            format!("Ours\n\n{}", super::super::marker(proposal, 0))
         );
     }
 
+    /// After an attempt cut off days ago, which filed only the first before it went away: that one is found by its
+    /// mark, not someone else's with the same title, and the second isn't filed again but failed for the user to check,
+    /// since the old attempt's request may still land.
     #[tokio::test]
-    async fn carrying_it_out_again_days_later_files_nothing_twice() {
+    async fn after_an_uncertain_attempt_nothing_is_filed_again() {
         let (fake, app) = github().await;
         let then = chrono::Utc::now() - chrono::Duration::days(3);
         let proposal = proposal_at(then);
         let issues = issue_list(&json!([{"title": "One"}, {"title": "Two"}])).unwrap();
-        // The first time, only the first was filed before the runtime went away.
+        fake.add("Two", "Someone else's report", then);
         fake.add("One", &super::super::marker(proposal, 0), then);
-        let filed = file(&app, "o/r", proposal, &issues).await.unwrap();
-        assert_eq!(numbers(&filed), [1, 2]);
-        let again = file(&app, "o/r", proposal, &issues).await.unwrap();
-        assert_eq!(numbers(&again), [1, 2]);
+        let again = file(&app, "o/r", proposal, &issues, Attempt::AfterUncertain)
+            .await
+            .unwrap();
+        assert_eq!(numbers(&again), [2]);
+        assert_eq!(again["failed"][0]["title"], "Two");
+        assert!(
+            again["failed"][0]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("it may have been filed already")
+        );
         assert_eq!(fake.issues.lock().unwrap().len(), 2);
+
+        let none = issue_list(&json!([{"title": "Three"}])).unwrap();
+        let failed = file(
+            &app,
+            "o/r",
+            proposal_at(then),
+            &none,
+            Attempt::AfterUncertain,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            failed.0.contains("may have been filed already"),
+            "{}",
+            failed.0
+        );
+        assert_eq!(fake.issues.lock().unwrap().len(), 2);
+    }
+
+    /// The replica filing an issue died mid-way: the next carries the proposal out, finds nothing carrying its mark,
+    /// and fails it for the user rather than filing it again, since the dead one's request may still land.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn an_issue_cut_off_mid_way_fails_for_the_user_instead_of_being_filed_again(
+        db: sqlx::PgPool,
+    ) {
+        use super::super::tests::{approved, lapse, replica};
+        use sloppod_accounts::credentials::GITHUB_APP;
+
+        let (fake, app) = github().await;
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
+        let credentials = Credentials::new(
+            db.clone(),
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        credentials
+            .add_github_client("dev", GITHUB_APP, json!({}), app)
+            .await;
+        let issues = Issues::new(Arc::new(credentials));
+        let payload =
+            json!({"repo": "o/r", "issues": issue_list(&json!([{"title": "One"}])).unwrap()});
+        let id = approved(&db, "github.issue.create", payload).await;
+
+        let (dead, alive) = (replica(&db).await, replica(&db).await);
+        let cut_off = sloppod_db::executions::take(&db, id, dead)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(cut_off);
+        lapse(&db, dead).await;
+
+        let mut carried = None;
+        for _ in 0..100 {
+            carried = super::super::execute_claimed(&db, alive, id, &issues)
+                .await
+                .unwrap();
+            if carried.is_some() {
+                break;
+            }
+            // The dead replica's connection, and with it the proposal's lock, goes shortly after.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let finished = carried.expect("carried out").finished;
+        assert_eq!(finished.status, ProposalStatus::Failed);
+        let error = finished.error.unwrap();
+        assert!(error.contains("it may have been filed already"), "{error}");
+        assert!(fake.issues.lock().unwrap().is_empty(), "nothing was filed");
     }
 }

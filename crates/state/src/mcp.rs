@@ -63,6 +63,16 @@ impl ToolStreams {
             .is_none_or(|given| given != digest(tools))
     }
 
+    /// The sessions it keeps a list or a stream for.
+    pub fn sessions(&self) -> Vec<Uuid> {
+        self.0.lock().unwrap().keys().copied().collect()
+    }
+
+    /// Whether it keeps a list or a stream for the session.
+    pub fn knows(&self, session: Uuid) -> bool {
+        self.0.lock().unwrap().contains_key(&session)
+    }
+
     /// Forgets a session that's gone.
     pub fn forget(&self, session: Uuid) {
         self.0.lock().unwrap().remove(&session);
