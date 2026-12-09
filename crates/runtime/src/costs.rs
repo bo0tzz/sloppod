@@ -89,7 +89,7 @@ async fn estimate(state: AppState) {
             });
         if let Some(embeddings) = &embeddings
             && let Err(e) =
-                estimates::embed(&state.db, embeddings, Utc::now(), EMBEDDED_AT_ONCE, window).await
+                estimates::embed(&state.db, embeddings, &Utc::now, EMBEDDED_AT_ONCE, window).await
         {
             tracing::warn!(error = ?e, "embedding work items");
         }
@@ -117,25 +117,25 @@ async fn estimate(state: AppState) {
                     continue;
                 }
             };
-            // The rate is counted as questions are sent, after any wait for the owner's turn.
-            match estimates::send(&state.db, ask.item, Utc::now(), ASKED_AT_ONCE, window).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    tracing::warn!(error = ?e, item = %ask.item, "taking a turn to ask the model");
-                    continue;
+            let reply = async {
+                let ready = crate::inference::ready(&state, &turn, &ask.owner).await?;
+                // The rate is counted as questions are sent: once the session is ready, right before the model runs.
+                if !estimates::send(&state.db, ask.item, Utc::now(), ASKED_AT_ONCE, window).await? {
+                    return Ok(None);
                 }
+                ready
+                    .judge(&state, "cost-estimate", estimates::MODEL, &ask.prompt)
+                    .await
+                    .map(Some)
             }
-            let reply = crate::inference::judge_in_turn(
-                &state,
-                &turn,
-                &ask.owner,
-                "cost-estimate",
-                estimates::MODEL,
-                &ask.prompt,
-            )
             .await;
             drop(turn);
+            let reply = match reply {
+                // No room left this minute: it's been let go, for the next pass to take on.
+                Ok(None) => continue,
+                Ok(Some(reply)) => Ok(reply),
+                Err(e) => Err(e),
+            };
             let kept = match reply.as_ref().ok().and_then(estimates::answer) {
                 Some(usd) => estimates::keep(&state.db, &ask, usd).await,
                 None => {

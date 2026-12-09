@@ -52,6 +52,12 @@ async fn costed(db: &PgPool, item: Uuid, dollars: f64) {
         .execute(db)
         .await
         .unwrap();
+    // Its work's start noted, as the costs pass does once its session is linked, with no estimate.
+    sqlx::query("insert into work_item_costs (item_id) values ($1) on conflict do nothing")
+        .bind(item)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 fn plain(id: Uuid, parent: Option<Uuid>, title: &str, description: &str) -> Item {
@@ -287,22 +293,43 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         role: Role::Related,
     };
     crate::add_link(&db, DEV, open, &new).await.unwrap();
-    // Another asked about before its first session is linked, whose answer comes back after: it isn't the estimate its
-    // work started with.
     let late = item(&db, graph, None, "late", "to do").await;
-    assert!(claim(&db, late, Utc::now()).await.unwrap());
-    let session = sloppod_db::test_util::session(&db, "dev").await;
-    let new = NewLink {
-        kind: LinkKind::Session,
-        target: session.to_string(),
-        role: Role::Related,
-    };
-    crate::add_link(&db, DEV, late, &new).await.unwrap();
-    sqlx::query("update work_item_estimates set usd = 16, hash = 'h', answered_at = now() where item_id = $1")
-        .bind(late)
+    // Two more, each asked about before its first session is linked, whose answers come back after: neither answer is
+    // the estimate its work started with. One had an estimate from before, which stays the one it started with.
+    let refreshed = item(&db, graph, None, "refreshed", "to do").await;
+    assert!(
+        claim(&db, refreshed, now - Duration::hours(2))
+            .await
+            .unwrap()
+    );
+    sqlx::query("update work_item_estimates set usd = 12, hash = 'h', answered_at = now() where item_id = $1")
+        .bind(refreshed)
         .execute(&db)
         .await
         .unwrap();
+    let mut asked = Vec::new();
+    for item in [late, refreshed] {
+        assert!(claim(&db, item, now).await.unwrap());
+        asked.push(Ask {
+            owner: "dev".into(),
+            item,
+            prompt: String::new(),
+            hash: "h2".into(),
+            done: false,
+        });
+    }
+    for item in [late, refreshed] {
+        let session = sloppod_db::test_util::session(&db, "dev").await;
+        let new = NewLink {
+            kind: LinkKind::Session,
+            target: session.to_string(),
+            role: Role::Related,
+        };
+        crate::add_link(&db, DEV, item, &new).await.unwrap();
+    }
+    for ask in &asked {
+        keep(&db, ask, 16.0).await.unwrap();
+    }
     costs::note_started(&db, now - Duration::hours(1))
         .await
         .unwrap();
@@ -319,6 +346,16 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     assert_eq!(model, Some(16.0));
     // The late one started with the graph's alone.
     assert_eq!(started_with(&db, late).await, (Some(4.0), None));
+    // $12 corrected by a half to $6, with the graph's $4.
+    let (started, model) = started_with(&db, refreshed).await;
+    assert!((started.unwrap() - (4.0f64 * 6.0).sqrt()).abs() < 1e-9);
+    assert_eq!(model, Some(12.0));
+    // Once noted, answers are kept again.
+    keep(&db, &asked[1], 16.0).await.unwrap();
+    assert_eq!(
+        costs::load(&db, graph).await.unwrap().model(refreshed),
+        Some(16.0)
+    );
 }
 
 async fn started_with(db: &PgPool, item: Uuid) -> (Option<f64>, Option<f64>) {
@@ -345,17 +382,19 @@ async fn once_ten_items_had_an_estimate_before_their_work_started_done_ones_aren
     }
     let now = Utc::now();
     for id in &done[..9] {
-        sqlx::query("insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, 4, 8)")
-            .bind(id)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "update work_item_costs set started_usd = 4, started_model_usd = 8 where item_id = $1",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
     }
     // Nine: the other three are still asked about.
     let due = super::due(&db, now, 100, None).await.unwrap();
     assert_eq!(due.iter().filter(|a| a.done).count(), 3);
     sqlx::query(
-        "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, 4, 8)",
+        "update work_item_costs set started_usd = 4, started_model_usd = 8 where item_id = $1",
     )
     .bind(done[9])
     .execute(&db)
@@ -524,7 +563,10 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     let endpoint = meanings.endpoint(2);
     assert_eq!(endpoint.identity(), "m/2");
     // The twelve costed items, the open one and its parent.
-    assert_eq!(embed(&db, &endpoint, now, 100, minute).await.unwrap(), 14);
+    assert_eq!(
+        embed(&db, &endpoint, &|| now, 100, minute).await.unwrap(),
+        14
+    );
     let chosen = closest(super::due(&db, now, 100, Some("m/2")).await.unwrap());
     assert!(chosen.contains("Authentication 0") && chosen.contains("Authentication 1"));
     // Vectors of another model, or of another size, aren't used.
@@ -536,26 +578,44 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     }
 
     // Embedded once; again only once its text changes.
-    assert_eq!(embed(&db, &endpoint, now, 100, minute).await.unwrap(), 0);
+    assert_eq!(
+        embed(&db, &endpoint, &|| now, 100, minute).await.unwrap(),
+        0
+    );
     sqlx::query("update work_items set description = 'and the token' where id = $1")
         .bind(open)
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(embed(&db, &endpoint, now, 100, minute).await.unwrap(), 1);
+    assert_eq!(
+        embed(&db, &endpoint, &|| now, 100, minute).await.unwrap(),
+        1
+    );
     assert_eq!(*meanings.calls.lock().unwrap(), 2);
 
     // The endpoint's vectors grow: everything is embedded again, at the size configured, and checked against it.
     meanings.size.store(3, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        embed(&db, &meanings.endpoint(4), now + minute * 2, 100, minute)
-            .await
-            .is_err()
+        embed(
+            &db,
+            &meanings.endpoint(4),
+            &|| now + minute * 2,
+            100,
+            minute
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
-        embed(&db, &meanings.endpoint(3), now + minute * 4, 100, minute)
-            .await
-            .unwrap(),
+        embed(
+            &db,
+            &meanings.endpoint(3),
+            &|| now + minute * 4,
+            100,
+            minute
+        )
+        .await
+        .unwrap(),
         14
     );
     let chosen = closest(super::due(&db, now, 100, Some("m/3")).await.unwrap());
@@ -579,7 +639,7 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
     let now = Utc::now();
     let minute = Duration::minutes(1);
     // Five a minute: the refused one is kept empty, the other four of its call embedded each on their own.
-    assert_eq!(embed(&db, &endpoint, now, 5, minute).await.unwrap(), 5);
+    assert_eq!(embed(&db, &endpoint, &|| now, 5, minute).await.unwrap(), 5);
     let (empty, full): (i64, i64) = sqlx::query_as(
         "select count(*) filter (where cardinality(vector) = 0), count(*) filter (where cardinality(vector) = 2) \
          from work_item_embeddings",
@@ -590,25 +650,25 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
     assert_eq!((empty, full), (1, 4));
     // Another replica within the minute has no room; the refused text isn't sent again.
     assert_eq!(
-        embed(&db, &endpoint, now + Duration::seconds(30), 5, minute)
+        embed(&db, &endpoint, &|| now + Duration::seconds(30), 5, minute)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        embed(&db, &endpoint, now + Duration::seconds(61), 5, minute)
+        embed(&db, &endpoint, &|| now + Duration::seconds(61), 5, minute)
             .await
             .unwrap(),
         5
     );
     assert_eq!(
-        embed(&db, &endpoint, now + Duration::seconds(122), 5, minute)
+        embed(&db, &endpoint, &|| now + Duration::seconds(122), 5, minute)
             .await
             .unwrap(),
         2
     );
     assert_eq!(
-        embed(&db, &endpoint, now + Duration::seconds(183), 5, minute)
+        embed(&db, &endpoint, &|| now + Duration::seconds(183), 5, minute)
             .await
             .unwrap(),
         0

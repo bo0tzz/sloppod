@@ -299,27 +299,32 @@ impl Embeddings {
 }
 
 /// Embeds the items of the estimated graphs whose text, or the endpoint's model or dimensions, changed since they were
-/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` in any `every` across replicas: one replica embeds
-/// at a time, and those any replica embedded within `every` count against it. A text the endpoint refuses is kept as
-/// an empty vector, so it isn't sent again until it changes, and the item's candidates are ranked by their words.
-/// Returns how many it embedded.
+/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts in any `every` across replicas: one replica
+/// embeds at a time, and each call first counts the texts any replica sent within `every` before it, by `clock` (the
+/// time each was sent is kept with its vector). A call refused for one of its texts is made again a text at a time,
+/// each counted, and a text refused on its own is kept as an empty vector, so it isn't sent again until it changes;
+/// its item's candidates are ranked by their words. Returns how many it embedded.
 pub async fn embed(
     db: &PgPool,
     embeddings: &Embeddings,
-    now: DateTime<Utc>,
+    clock: &(dyn Fn() -> DateTime<Utc> + Sync),
     at_most: usize,
     every: chrono::Duration,
 ) -> anyhow::Result<usize> {
     let _held = sloppod_base::locks::LOCKS
         .lock(db, "sloppod.work-embeddings")
         .await?;
-    let lately: i64 =
-        sqlx::query_scalar("select count(*) from work_item_embeddings where embedded_at > $1")
-            .bind(now - every)
-            .fetch_one(db)
-            .await?;
-    let room = at_most.saturating_sub(lately as usize);
-    if room == 0 {
+    // How many more texts may be sent now, and the time they're sent at.
+    let capacity = async || -> sqlx::Result<(usize, DateTime<Utc>)> {
+        let at = clock();
+        let lately: i64 =
+            sqlx::query_scalar("select count(*) from work_item_embeddings where embedded_at > $1")
+                .bind(at - every)
+                .fetch_one(db)
+                .await?;
+        Ok((at_most.saturating_sub(lately as usize), at))
+    };
+    if capacity().await?.0 == 0 {
         return Ok(0);
     }
     let identity = embeddings.identity();
@@ -329,20 +334,24 @@ pub async fn embed(
             .await?
             .into_iter()
             .collect();
-    let mut pending = Vec::new();
+    let mut pending = std::collections::VecDeque::new();
     'graphs: for (_, _, costs, items) in estimated(db).await? {
         for item in items.iter().filter(|i| embeddable(&costs, i)) {
             let text = embedded_text(item);
             let hash = embedding_hash(&identity, &text);
             if kept.get(&item.id) != Some(&hash) {
-                if pending.len() == room {
+                if pending.len() == at_most {
                     break 'graphs;
                 }
-                pending.push((item.id, text, hash));
+                pending.push_back((item.id, text, hash));
             }
         }
     }
-    let keep = async |item: Uuid, hash: &str, vector: Vec<f32>| -> anyhow::Result<()> {
+    let keep = async |item: Uuid,
+                      hash: &str,
+                      vector: Vec<f32>,
+                      at: DateTime<Utc>|
+           -> anyhow::Result<()> {
         if !vector.is_empty() && vector.len() != embeddings.dimensions {
             anyhow::bail!(
                 "the endpoint's vectors have {} dimensions, not the {} configured",
@@ -358,38 +367,52 @@ pub async fn embed(
         .bind(item)
         .bind(hash)
         .bind(vector)
-        .bind(now)
+        .bind(at)
         .execute(db)
         .await?;
         Ok(())
     };
-    for batch in pending.chunks(EMBEDDED_AT_ONCE) {
+    let mut embedded = 0;
+    while !pending.is_empty() {
+        let (room, at) = capacity().await?;
+        if room == 0 {
+            break;
+        }
+        let batch: Vec<_> = pending
+            .drain(..room.min(EMBEDDED_AT_ONCE).min(pending.len()))
+            .collect();
         let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
         match embeddings.embedder.embed(&texts).await {
             Ok(vectors) => {
                 for ((item, _, hash), vector) in batch.iter().zip(vectors) {
-                    keep(*item, hash, vector).await?;
+                    keep(*item, hash, vector, at).await?;
+                    embedded += 1;
                 }
             }
             // One of them refused: each on its own, so the others still get theirs.
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
                 for (item, text, hash) in batch {
-                    match embeddings.embedder.embed(std::slice::from_ref(text)).await {
-                        Ok(mut vectors) => {
-                            keep(*item, hash, vectors.pop().unwrap_or_default()).await?
-                        }
+                    let (room, at) = capacity().await?;
+                    if room == 0 {
+                        return Ok(embedded);
+                    }
+                    let vector = match embeddings.embedder.embed(std::slice::from_ref(&text)).await
+                    {
+                        Ok(mut vectors) => vectors.pop().unwrap_or_default(),
                         Err(e) if e.downcast_ref::<Refused>().is_some() => {
                             tracing::info!(%item, error = %e, "the embeddings endpoint refused a work item");
-                            keep(*item, hash, Vec::new()).await?
+                            Vec::new()
                         }
                         Err(e) => return Err(e),
-                    }
+                    };
+                    keep(item, &hash, vector, at).await?;
+                    embedded += 1;
                 }
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(pending.len())
+    Ok(embedded)
 }
 
 /// How many items were taken on to be asked about since `since`, by any replica.
@@ -469,11 +492,13 @@ pub async fn claim(db: &PgPool, item: Uuid, now: DateTime<Utc>) -> sqlx::Result<
     Ok(claimed.is_some())
 }
 
-/// Keeps the model's answer to `ask`.
+/// Keeps the model's answer to `ask`, unless the item's work has started and the estimate it started with isn't noted
+/// yet (`costs::note_started`): that one stays until it is, and this answer is dropped.
 pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
     sqlx::query(
         "update work_item_estimates set usd = $2, hash = $3, done = $4, answered_at = now() \
-         where item_id = $1",
+         where item_id = $1 and (exists (select 1 from work_item_costs c where c.item_id = $1) \
+           or not exists (select 1 from work_session_items w where w.item_id = $1))",
     )
     .bind(ask.item)
     .bind(usd)
@@ -485,11 +510,13 @@ pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
 }
 
 /// Notes that asking about `ask` failed: the item has no model's estimate until it's asked again, after the hour, so
-/// the graph's stands alone rather than an answer to what it was asked before.
+/// the graph's stands alone rather than an answer to what it was asked before. As with [`keep`], not while the estimate
+/// the item's work started with is still to be noted.
 pub async fn failed(db: &PgPool, ask: &Ask) -> sqlx::Result<()> {
     sqlx::query(
         "update work_item_estimates set usd = null, hash = null, done = false, answered_at = null \
-         where item_id = $1",
+         where item_id = $1 and (exists (select 1 from work_item_costs c where c.item_id = $1) \
+           or not exists (select 1 from work_session_items w where w.item_id = $1))",
     )
     .bind(ask.item)
     .execute(db)

@@ -375,23 +375,25 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
 /// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
 /// is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
-    // With whether the model's estimate it has came back before its first session was linked: one that came since
-    // about the item as its work goes, not as it started.
-    let starting: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(
+    // With the model's estimate it had if that came back before its first session was linked, read with the time it
+    // came back: one that came since is about the item as its work goes, not as it started. Until this notes the item,
+    // `estimates::keep` doesn't replace that estimate.
+    let starting: Vec<(Uuid, Uuid, bool, Option<f64>)> = sqlx::query_as(
         "with starting as ( \
              select i.graph_id, i.id, min(w.linked_at) as linked_at from work_items i \
              join work_session_items w on w.item_id = i.id \
              where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
              group by i.graph_id, i.id \
          ) \
-         select s.graph_id, s.id, s.linked_at >= $1, coalesce(e.answered_at <= s.linked_at, false) from starting s \
-         left join work_item_estimates e on e.item_id = s.id and e.usd is not null",
+         select s.graph_id, s.id, s.linked_at >= $1, e.usd from starting s \
+         left join work_item_estimates e on e.item_id = s.id and e.usd is not null \
+           and e.answered_at <= s.linked_at",
     )
     .bind(since)
     .fetch_all(db)
     .await?;
     let mut graphs: HashMap<Uuid, Costs> = HashMap::new();
-    for (graph, item, recent, asked_before) in starting {
+    for (graph, item, recent, model) in starting {
         let (usd, model) = if recent {
             let costs = match graphs.entry(graph) {
                 std::collections::hash_map::Entry::Occupied(costs) => costs.into_mut(),
@@ -399,7 +401,6 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
                     entry.insert(load(db, graph).await?)
                 }
             };
-            let model = costs.model(item).filter(|_| asked_before);
             (costs.estimate_with(item, model).map(|e| e.usd), model)
         } else {
             (None, None)
