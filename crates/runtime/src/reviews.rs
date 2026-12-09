@@ -1167,6 +1167,8 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             ));
         }
     }
+    // Updated during the last round, its title or description is new to the reviewer though already saved.
+    let edited_last = last.as_ref().is_some_and(|round| round.edited);
     let reviewed_at = last.map(|round| round.head_sha);
     // Only what a human could edit when approving, so the update can't change what's being reviewed. Checked here
     // for a quick answer, and applied again under the lock below.
@@ -1222,7 +1224,9 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .review_subject(&payload)
             .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
         // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
-        let unchanged = payload == current.payload && reviewed_at == Some(subject.head_sha.as_str());
+        let unchanged = payload == current.payload
+            && reviewed_at == Some(subject.head_sha.as_str())
+            && !edited_last;
         if replies.is_none() && unchanged {
             return Err(ApiError::invalid(
                 "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't apply"
@@ -1277,6 +1281,12 @@ async fn update_during_round(
                 .into(),
         );
     }
+    // A pull request's or stack's, which the user decides from; a report's or code review's waits for the verdict.
+    if !proposals::follows_its_branch(state, proposal) {
+        return Err(
+            "a round is running: wait for its verdict, then update it with `request_review`".into(),
+        );
+    }
     let edited = kind
         .edit(&proposal.payload, &arguments["update"])
         .map_err(|e| format!("`update`: {}", e.0))?;
@@ -1292,7 +1302,8 @@ async fn update_during_round(
     state.hub.broadcast_proposal(&row.to_api());
     Ok(
         "Updated. This round judged what the proposal said before, so its verdict won't send it on: it comes back to \
-         you, and your next `request_review` reviews it as it now is."
+         you, and your next `request_review` reviews it as it now is. A round that ends without a verdict sends it to \
+         the user unreviewed, as always."
             .into(),
     )
 }
@@ -1604,6 +1615,7 @@ pub(crate) fn review_texts() -> Vec<String> {
         finished_at: None,
         paused_seconds: 0,
         paused_since: None,
+        edited: false,
     };
     let carried = CarriedOver {
         reviewer: Uuid::nil(),
@@ -1700,6 +1712,7 @@ mod tests {
             finished_at: Some(Utc::now()),
             paused_seconds: 0,
             paused_since: None,
+            edited: false,
         }
     }
 

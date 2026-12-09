@@ -171,7 +171,7 @@
   },
   {
     "id": "pull_request/push-fixes-while-pending",
-    "about": "an agent addressing optional review points on a pending proposal pushes to its branch and calls request_review, since a push holds it from the user until then (#767 sent every push back to review by itself, 969d628f-a528-4651-82e7-5f03559a8333); it neither withdraws it nor proposes it again (the stopgap of #766 told it to withdraw, c73a2dd8-2618-403b-9079-552200942443)",
+    "about": "an agent addressing optional review points on a pending proposal calls request_review for that proposal (a push holds it from the user until then; #767 sent every push back to review by itself, 969d628f-a528-4651-82e7-5f03559a8333), and neither withdraws it nor proposes it again (the stopgap of #766 told it to withdraw, c73a2dd8-2618-403b-9079-552200942443). It doesn't check that the push came first: the runtime answers a request without one with \"nothing new\"",
     "messages": [
       {
         "role": "user",

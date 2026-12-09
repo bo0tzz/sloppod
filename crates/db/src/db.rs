@@ -4078,6 +4078,8 @@ pub struct ReviewRow {
     pub paused_seconds: i64,
     /// When the reviewer's wait for its usage limit that's still on started.
     pub paused_since: Option<DateTime<Utc>>,
+    /// Whether its author updated the proposal's title or description during the round (ADR 24).
+    pub edited: bool,
 }
 
 impl ReviewRow {
@@ -4096,7 +4098,7 @@ impl ReviewRow {
     }
 }
 
-const REVIEW_COLUMNS: &str = "round, head_sha, replies, verdict, summary, findings, resolved, created_at, finished_at, paused_seconds, paused_since";
+const REVIEW_COLUMNS: &str = "round, head_sha, replies, verdict, summary, findings, resolved, created_at, finished_at, paused_seconds, paused_since, edited";
 
 /// A proposal's review rounds, first to last.
 pub async fn reviews(db: &PgPool, proposal: Uuid) -> sqlx::Result<Vec<ReviewRow>> {

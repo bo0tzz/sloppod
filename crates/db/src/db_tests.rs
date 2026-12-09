@@ -3730,5 +3730,7 @@ async fn an_update_during_a_round_replaces_only_what_it_read(db: PgPool) {
         .unwrap()
         .unwrap();
     assert!(edit("b", "c").await.is_none(), "the round has its verdict");
+    // Its next round takes the saved update as new.
+    assert!(db::reviews(&db, p).await.unwrap()[0].edited);
     assert!(!db::running_round_edited(&db, p).await.unwrap());
 }
