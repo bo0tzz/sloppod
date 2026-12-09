@@ -164,8 +164,9 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   if (existsSync(failed)) throw new Error(`the simulated workspace failed: ${readFileSync(failed, 'utf8').slice(0, 300)}`);
   // Every call of Claude Code's own tools went through the hook, which records each one it pointed at the copy. One it
   // didn't record ran unsimulated, or was refused for want of the hook's permission (it failed to start, or timed out),
-  // and the run says nothing about the agent. Claude Code turns down a malformed call (an edit of a file not read yet)
-  // before any hook runs: that one is the agent's.
+  // and the run says nothing about the agent. Claude Code turns down a malformed edit or write (of a file not read yet,
+  // or with text the file doesn't have) before any hook runs: that one is the agent's. A read it doesn't check first, so
+  // a failed read without a record is one that ran on the real workspace.
   const refused = new Map();
   for (const e of events) {
     if (e.type !== 'user' || !Array.isArray(e.message?.content)) continue;
@@ -174,9 +175,9 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
       refused.set(b.tool_use_id, typeof b.content === 'string' ? b.content : JSON.stringify(b.content));
     }
   }
-  const turnedDown = (id) => refused.has(id) && !/permission/i.test(refused.get(id));
+  const turnedDown = (c) => (c.tool === 'Edit' || c.tool === 'Write') && refused.has(c.id) && !/permission/i.test(refused.get(c.id));
   const unsimulated = calls.filter(
-    (c) => !passesThrough(c.tool) && !turnedDown(c.id) && !existsSync(join(mirror, '.simulated', c.id)),
+    (c) => !passesThrough(c.tool) && !turnedDown(c) && !existsSync(join(mirror, '.simulated', c.id)),
   );
   if (unsimulated.length) throw new Error(`calls the simulated workspace didn't answer: ${unsimulated.map((c) => c.name).join(', ')}`);
   const init = events.find((e) => e.type === 'system' && e.subtype === 'init');
