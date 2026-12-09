@@ -38,6 +38,8 @@ pub struct Connections {
     pub acp: Counter,
     /// Sessions' `/mcp` streams of changes to their tools.
     pub mcp_streams: Counter,
+    /// Streams from session pods to their ports and files (ADR 34).
+    pub pod_streams: Counter,
 }
 
 #[cfg(test)]
