@@ -1665,7 +1665,12 @@ impl Hub {
                 }
             }
         }
-        let unschedulable = self.unschedulable.lock().expect("hub lock");
+        let unschedulable: HashMap<Uuid, String> = {
+            let reasons = self.unschedulable.lock().expect("hub lock");
+            rows.iter()
+                .filter_map(|r| Some((r.id, reasons.get(&r.id)?.clone())))
+                .collect()
+        };
         rows.iter()
             .map(|row| {
                 let mut session = row.to_api();

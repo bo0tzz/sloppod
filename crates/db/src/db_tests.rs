@@ -3328,11 +3328,16 @@ async fn a_sessions_work_item_counts_its_parts(db: PgPool) {
     .execute(&db)
     .await
     .unwrap();
+    let unlinked = session(&db, "dev").await;
     let work_item = |db: PgPool| async move {
-        db::session_extras(&db, &[s], "dev").await.unwrap()[&s]
-            .work_item
-            .clone()
-            .unwrap()
+        let extras = db::session_extras(&db, &[unlinked, s], "dev")
+            .await
+            .unwrap();
+        assert_eq!(
+            extras[&unlinked].work_item, None,
+            "only the linked session's"
+        );
+        extras[&s].work_item.clone().unwrap()
     };
     assert_eq!(work_item(db.clone()).await.parts, None, "no parts");
 
