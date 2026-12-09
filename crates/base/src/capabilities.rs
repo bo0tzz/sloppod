@@ -163,6 +163,17 @@ pub const BUILTINS: &[Builtin] = &[
         parts: &[],
     },
     Builtin {
+        name: capability::BRANCH,
+        // With its repository and branch, asked for by the session (`request_grant`) or given from the API.
+        grantable: true,
+        start: Start::Not,
+        // Not passed on unless the parent names it: a child pushes branches named after its parent's.
+        always_inherited: false,
+        needs: None,
+        // No parts, like `repo`: it widens what a repository grant pushes, and reaches nothing without one.
+        parts: &[],
+    },
+    Builtin {
         name: capability::MEMORY,
         grantable: false,
         start: Start::Not,
@@ -258,7 +269,7 @@ pub fn describe(grant: &Grant) -> String {
     match grant.capability.as_str() {
         capability::MODEL => "Claude's API, with the first of the owner's Claude accounts this grant names.".into(),
         capability::GITHUB => "GitHub's API and git: reads of public repositories and the ones granted below, pushes to \
-                     granted session branches. Other writes go through proposals."
+                     the session's branches and the branches granted it. Other writes go through proposals."
             .into(),
         capability::PACKAGES => "Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, \
                        public container and chart registries and others)."
@@ -299,6 +310,27 @@ pub fn describe(grant: &Grant) -> String {
                 Some(login) => format!("{access}, as {login} (the user's own GitHub token)."),
                 None => format!("{access}."),
             }
+        }
+        capability::BRANCH => {
+            let (repo, branch) = (
+                grant.param("repo").unwrap_or("?"),
+                grant.param("branch").unwrap_or("?"),
+            );
+            let pull = match grant.params["pull"].as_u64() {
+                Some(number) => format!(
+                    ", the head of pull request {repo}#{number} \"{}\" by {} ({})",
+                    grant.param("title").unwrap_or_default(),
+                    grant.param("author").unwrap_or("?"),
+                    grant.param("url").unwrap_or_default(),
+                ),
+                None => String::new(),
+            };
+            let force = if grant.params["force"].as_bool() == Some(true) {
+                "including force-pushes: it can rewrite this branch's history"
+            } else {
+                "fast-forwards only: a push that would rewrite its history is refused"
+            };
+            format!("{repo}: push the branch `{branch}`{pull}, {force}.")
         }
         capability::WORK => format!(
             "The work graph {} ({}): {}.",

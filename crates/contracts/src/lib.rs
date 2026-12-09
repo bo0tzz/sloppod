@@ -242,6 +242,10 @@ pub mod capability {
     /// reading session itself holds. A session's own history needs no grant. Work sessions have it by default; a
     /// sub-session only when its parent passed it on; reviewers and the runtime's own model calls never.
     pub const HISTORY: &str = "history";
+    /// A branch the session may push besides its own (ADR 2, 2026-12-09), on a repository it can push to:
+    /// `{repo, branch, force}`, and `{pull, title, author}` when it was asked for as an open pull request's head.
+    /// `force` allows pushes that rewrite the branch's history; without it only fast-forwards go through.
+    pub const BRANCH: &str = "branch";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of

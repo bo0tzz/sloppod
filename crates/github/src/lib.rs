@@ -1036,6 +1036,31 @@ impl GitHubApp {
         }))
     }
 
+    /// Whether `commit` is `ancestor` or has it in its history; `None` when either isn't on GitHub.
+    pub async fn descends_from(
+        &self,
+        repo: &str,
+        ancestor: &str,
+        commit: &str,
+    ) -> anyhow::Result<Option<bool>> {
+        let range = format!(
+            "/compare/{}...{}",
+            branch_in_path(ancestor),
+            branch_in_path(commit)
+        );
+        let response = self
+            .repo_get(repo, &range, "application/vnd.github+json")
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let info: Value = response.error_for_status()?.json().await?;
+        Ok(Some(matches!(
+            info["status"].as_str(),
+            Some("ahead" | "identical")
+        )))
+    }
+
     /// The files `head` changes against `base` (both sides of a rename), from the one comparison call
     /// [`GitHubApp::compare_if_found`] starts with; `None` when either isn't on GitHub. GitHub lists at most 300.
     pub async fn changed_paths(
@@ -2191,6 +2216,57 @@ pub mod tests {
         pub all_private: bool,
         /// How many more private repositories, `p<n>`, come between `o/r2` and `o/site`.
         pub more_private: usize,
+        /// Commits on GitHub, each with its parents, which comparisons walk; any other commit isn't there.
+        pub commits: Mutex<HashMap<String, Vec<String>>>,
+    }
+
+    impl Fake {
+        /// Adds an open pull request of `o/r` from `head`.
+        pub fn open_pull(&self, number: u64, head: &'static str) {
+            self.pulls.lock().unwrap().push((number, head, false));
+        }
+
+        /// Points a branch of `o/r` at `sha`.
+        pub fn set_head(&self, branch: &str, sha: &str) {
+            self.heads
+                .lock()
+                .unwrap()
+                .insert(branch.to_owned(), sha.to_owned());
+        }
+
+        /// Adds commits to GitHub, each child after its parent.
+        pub fn add_commits(&self, commits: &[(&str, &[&str])]) {
+            let mut known = self.commits.lock().unwrap();
+            for (sha, parents) in commits {
+                known.insert(
+                    (*sha).to_owned(),
+                    parents.iter().map(|p| (*p).to_owned()).collect(),
+                );
+            }
+        }
+    }
+
+    async fn compare(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, range)): Path<(String, String, String)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let (base, head) = range.split_once("...").ok_or(StatusCode::NOT_FOUND)?;
+        let known = fake.commits.lock().unwrap();
+        if !known.contains_key(base) || !known.contains_key(head) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let mut walk = vec![head.to_owned()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(sha) = walk.pop() {
+            if sha == base {
+                let status = if head == base { "identical" } else { "ahead" };
+                return Ok(Json(json!({"status": status})));
+            }
+            if seen.insert(sha.clone()) {
+                walk.extend(known.get(&sha).into_iter().flatten().cloned());
+            }
+        }
+        Ok(Json(json!({"status": "diverged"})))
     }
 
     async fn installations(
@@ -2246,7 +2322,10 @@ pub mod tests {
             "number": number,
             "state": "open",
             "node_id": format!("PR{number}"),
-            "head": {"ref": head},
+            "head": {"ref": head, "repo": {"full_name": "o/r"}},
+            "title": format!("Pull request {number}"),
+            "user": {"login": "renovate[bot]"},
+            "html_url": format!("https://github.com/o/r/pull/{number}"),
             "auto_merge": if auto_merge { json!({"merge_method": "squash"}) } else { Value::Null },
         })
     }
@@ -2476,8 +2555,9 @@ pub mod tests {
             .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
             .route("/repos/{owner}/{name}/stacks", get(stacks))
             .route("/repos/{owner}/{name}/stacks/{number}", get(stack))
-            .route("/repos/{owner}/{name}/commits/{reference}", get(commit))
+            .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
+            .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
             .route("/graphql", post(graphql))
             .route("/user", get(user))
             .route("/app", get(app))

@@ -3,6 +3,7 @@ mod endpoint;
 mod github;
 mod memini;
 mod model;
+pub(crate) mod pack;
 
 pub use codex::CodexPolicy;
 pub use endpoint::EndpointPolicy;

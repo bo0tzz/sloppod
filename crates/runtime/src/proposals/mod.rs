@@ -25,7 +25,7 @@ use sloppod_protocol::api::{Proposal, ProposalStatus, ReviewPolicy};
 use tracing::Instrument;
 use uuid::Uuid;
 
-pub use crate::github::names::{is_session_branch, session_branch};
+pub use crate::github::names::session_branch;
 use crate::github::{GitHubApp, StackWatch};
 use crate::{AppState, db, events, lifecycle, reviews};
 use sloppod_db::executions;
@@ -66,7 +66,7 @@ pub fn builtin(
     proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
-    proposals.register(Arc::new(GrantRequest::new(db.clone())));
+    proposals.register(Arc::new(GrantRequest::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(SessionTag::adding(db.clone())));
     proposals.register(Arc::new(SessionTag::removing(db.clone())));
     proposals.register(Arc::new(NewTag::new(db.clone())));
@@ -75,18 +75,27 @@ pub fn builtin(
     proposals
 }
 
-/// The branch a pull request or report is from: the session branch unless one named after it is named.
-pub(crate) fn head_branch<'a>(session_branch: &'a str, named: Option<&'a str>) -> Result<&'a str> {
+/// The branch a pull request or report is from: the session branch `session_branch` of `repo` unless another branch the
+/// session may push there is named ([`crate::github::names::may_push`]).
+pub(crate) fn head_branch<'a>(
+    session: &SessionContext,
+    repo: &str,
+    session_branch: &'a str,
+    named: Option<&'a str>,
+) -> Result<&'a str> {
     let Some(head) = named.map(str::trim).filter(|h| !h.is_empty()) else {
         return Ok(session_branch);
     };
+    // No branch a session may push is named under `refs/` (`names::is_branch_name`), so a name under `refs/heads/` is
+    // one named as a full ref, never a branch of that literal name.
     let head = head.strip_prefix("refs/heads/").unwrap_or(head);
-    if is_session_branch(session_branch, head) {
+    if crate::github::names::may_push(session, repo, head).is_some() {
         Ok(head)
     } else {
         Err(Error::new(format!(
-            "the branch has to be your session branch `{session_branch}` or one named after it, like \
-             `{session_branch}-<name>`, where the name has only letters, digits, `.`, `_` and `-`"
+            "the branch has to be your session branch `{session_branch}`, one named after it, like \
+             `{session_branch}-<name>` where the name has only letters, digits, `.`, `_` and `-`, or a branch granted \
+             to this session"
         )))
     }
 }
@@ -1955,26 +1964,73 @@ mod tests {
     #[test]
     fn picks_the_head_branch() {
         let branch = "sloppod/00000000";
-        assert_eq!(head_branch(branch, None).unwrap(), branch);
-        assert_eq!(head_branch(branch, Some(" ")).unwrap(), branch);
-        assert_eq!(head_branch(branch, Some(branch)).unwrap(), branch);
+        let s = SessionContext {
+            session_id: "s".into(),
+            owner: "dev".into(),
+            grants: vec![
+                sloppod_contracts::Grant::new(
+                    "repo",
+                    serde_json::json!({"repo": "a/b", "access": "rw", "branch": branch}),
+                ),
+                sloppod_contracts::Grant::new(
+                    "branch",
+                    serde_json::json!({"repo": "a/b", "branch": "renovate/x", "force": false}),
+                ),
+                sloppod_contracts::Grant::new(
+                    "branch",
+                    serde_json::json!({"repo": "a/b", "branch": "refs/heads/example", "force": false}),
+                ),
+                sloppod_contracts::Grant::new(
+                    "branch",
+                    serde_json::json!({"repo": "a/b", "branch": "example", "force": false}),
+                ),
+            ],
+            role: Default::default(),
+        };
+        // A branch granted to the session counts as its own; on another repository it doesn't.
         assert_eq!(
-            head_branch(branch, Some("sloppod/00000000-issues")).unwrap(),
+            head_branch(&s, "a/b", branch, Some("renovate/x")).unwrap(),
+            "renovate/x"
+        );
+        assert!(head_branch(&s, "a/c", branch, Some("renovate/x")).is_err());
+        // A grant of a name under `refs/` stands for nothing: the name means the branch it's a full ref of.
+        assert_eq!(
+            head_branch(&s, "a/b", branch, Some("refs/heads/example")).unwrap(),
+            "example"
+        );
+        assert_eq!(
+            head_branch(&s, "a/b", branch, Some("example")).unwrap(),
+            "example"
+        );
+        assert_eq!(head_branch(&s, "a/b", branch, None).unwrap(), branch);
+        assert_eq!(head_branch(&s, "a/b", branch, Some(" ")).unwrap(), branch);
+        assert_eq!(
+            head_branch(&s, "a/b", branch, Some(branch)).unwrap(),
+            branch
+        );
+        assert_eq!(
+            head_branch(&s, "a/b", branch, Some("sloppod/00000000-issues")).unwrap(),
             "sloppod/00000000-issues"
         );
         assert_eq!(
-            head_branch(branch, Some("refs/heads/sloppod/00000000-issues")).unwrap(),
+            head_branch(
+                &s,
+                "a/b",
+                branch,
+                Some("refs/heads/sloppod/00000000-issues")
+            )
+            .unwrap(),
             "sloppod/00000000-issues"
         );
-        assert!(head_branch(branch, Some("sloppod/00000000-")).is_err());
-        assert!(head_branch(branch, Some("sloppod/00000000/issues")).is_err());
-        assert!(head_branch(branch, Some("sloppod/000000001")).is_err());
-        assert!(head_branch(branch, Some("main")).is_err());
-        assert!(head_branch(branch, Some("sloppod/00000000-fix+1")).is_err());
-        assert!(head_branch(branch, Some("sloppod/00000000-a#b")).is_err());
-        assert!(head_branch(branch, Some("sloppod/00000000-a b")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000/issues")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("sloppod/000000001")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("main")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-fix+1")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-a#b")).is_err());
+        assert!(head_branch(&s, "a/b", branch, Some("sloppod/00000000-a b")).is_err());
         assert_eq!(
-            head_branch(branch, Some("sloppod/00000000-v1.2_x")).unwrap(),
+            head_branch(&s, "a/b", branch, Some("sloppod/00000000-v1.2_x")).unwrap(),
             "sloppod/00000000-v1.2_x"
         );
     }

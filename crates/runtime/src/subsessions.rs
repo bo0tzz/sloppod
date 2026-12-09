@@ -75,7 +75,8 @@ fn child_grants(
         }
         // Reading other sessions' histories reaches what the user pasted and what was read in their repositories, so
         // only a parent that names it passes it on (#506), and only if it holds it itself.
-        if capability == capability::HISTORY {
+        // A branch granted to the parent, say someone else's pull request, is the parent's to push unless it passes it on.
+        if capability == capability::HISTORY || capability == capability::BRANCH {
             return keep.is_some_and(|keep| keep.iter().any(|k| k == capability));
         }
         crate::capabilities::always_inherited(capability)

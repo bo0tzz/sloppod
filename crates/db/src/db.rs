@@ -53,6 +53,140 @@ mod migration_tests {
             }
         }
     }
+
+    /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
+    /// moves its grants, the grant requests for it and their standing approvals with it. It's run again here on rows
+    /// made the way they were before it.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn an_owners_branch_capability_is_renamed_to_a_free_name(db: sqlx::PgPool) {
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261209143429)
+            .expect("the branch grants migration");
+        let session = crate::test_util::session(&db, "dev").await;
+        let id = Uuid::parse_str("0123abcd-ef01-7000-8000-000000000000").unwrap();
+        for (definition, name) in [(id, "branch"), (Uuid::now_v7(), "branch-0123abcd")] {
+            sqlx::query(
+                "insert into capability_definitions (id, owner, name, description, mcp_url) \
+                 values ($1, 'dev', $2, 'mine', 'http://mcp.example/')",
+            )
+            .bind(definition)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let params = json!({"definition": id, "description": "mine"});
+        crate::db::add_grant(
+            &db,
+            session,
+            &sloppod_contracts::Grant::new("branch", params.clone()),
+        )
+        .await
+        .unwrap();
+        crate::db::insert_proposal(
+            &db,
+            session,
+            "sloppod.grant.request",
+            sloppod_protocol::api::ProposalStatus::Pending,
+            &json!({"capability": "branch", "params": params}),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into standing_approvals (id, owner, kind, target) \
+             values ($1, 'dev', 'sloppod.grant.request', 'branch')",
+        )
+        .bind(Uuid::now_v7())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        // A name a standing approval of the owner's names already isn't free: it would approve requests for this one.
+        sqlx::query(
+            "insert into standing_approvals (id, owner, kind, target) \
+             values ($1, 'dev', 'sloppod.grant.request', 'branch-0123abcde')",
+        )
+        .bind(Uuid::now_v7())
+        .execute(&db)
+        .await
+        .unwrap();
+        let graph = Uuid::now_v7();
+        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
+            .bind(graph)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("insert into autopilot_settings (graph_id, grants) values ($1, $2)")
+            .bind(graph)
+            .bind(json!([{"capability": "github"}, {"capability": "branch"}]))
+            .execute(&db)
+            .await
+            .unwrap();
+
+        // Another owner, with every start of its id taken already: a count follows the first 8.
+        let crowded = Uuid::parse_str("0123abcd-ef01-7000-8000-000000000001").unwrap();
+        let hex = crowded.simple().to_string();
+        let mut names = vec![(crowded, "branch".to_owned())];
+        names.extend((8..=25).map(|n| (Uuid::now_v7(), format!("branch-{}", &hex[..n]))));
+        for (definition, name) in names {
+            sqlx::query(
+                "insert into capability_definitions (id, owner, name, description, mcp_url) \
+                 values ($1, 'crowded', $2, 'theirs', 'http://mcp.example/')",
+            )
+            .bind(definition)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
+        sqlx::raw_sql(migration.sql.clone())
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let renamed = "branch-0123abcdef";
+        let scalar = |query: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(query)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            scalar("select name from capability_definitions where id = '0123abcd-ef01-7000-8000-000000000000'").await,
+            renamed
+        );
+        assert_eq!(
+            scalar("select capability from session_grants").await,
+            renamed
+        );
+        assert_eq!(
+            scalar("select payload->>'capability' from proposals").await,
+            renamed
+        );
+        assert_eq!(
+            scalar("select string_agg(target, ',' order by target) from standing_approvals").await,
+            "branch-0123abcde,branch-0123abcdef"
+        );
+        assert_eq!(
+            scalar("select name from capability_definitions where id = '0123abcd-ef01-7000-8000-000000000001'").await,
+            "branch-0123abcd-1"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, serde_json::Value>("select grants from autopilot_settings")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            json!([{"capability": "github"}, {"capability": renamed}])
+        );
+    }
 }
 
 /// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
@@ -2896,6 +3030,82 @@ pub async fn replace_work_grant(
     .await?
     .rows_affected()
         > 0)
+}
+
+/// The row and params of the session's live grant of `branch` on `repo`, if it holds one: what a request for that
+/// branch is told apart by, and the row a raise to force-push names (ADR 2, 2026-12-09).
+pub async fn live_branch_grant(
+    db: &PgPool,
+    session: Uuid,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<Option<(Uuid, Value)>> {
+    sqlx::query_as(
+        "select id, params from session_grants where session_id = $1 and capability = 'branch' \
+         and lower(params->>'repo') = lower($2) and params->>'branch' = $3 \
+         and (expires_at is null or expires_at > now())",
+    )
+    .bind(session)
+    .bind(repo)
+    .bind(branch)
+    .fetch_optional(db)
+    .await
+}
+
+/// Replaces the session's grant `held` of a branch, still live and without force-push, with `grant`, of the same branch
+/// with force-push (ADR 2, 2026-12-09). False if that grant is gone, e.g. revoked meanwhile, even if the branch was
+/// granted again since.
+pub async fn replace_branch_grant(
+    db: &PgPool,
+    session: Uuid,
+    held: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update session_grants set params = $5, expires_at = $6 \
+         where id = $2 and session_id = $1 and capability = 'branch' and lower(params->>'repo') = lower($3) \
+         and params->>'branch' = $4 and (params->>'force') is distinct from 'true' \
+         and (expires_at is null or expires_at > now())",
+    )
+    .bind(session)
+    .bind(held)
+    .bind(grant.param("repo"))
+    .bind(grant.param("branch"))
+    .bind(&grant.params)
+    .bind(expires_at)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Grants the session a branch (ADR 2, 2026-12-09), once: false if it holds that branch already, however the requests
+/// for it raced. A grant of it that has run out but wasn't swept yet makes way.
+pub async fn grant_branch(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "delete from session_grants where session_id = $1 and capability = 'branch' \
+         and lower(params->>'repo') = lower($2) and params->>'branch' = $3 and expires_at <= now()",
+    )
+    .bind(session)
+    .bind(grant.param("repo"))
+    .bind(grant.param("branch"))
+    .execute(&mut *tx)
+    .await?;
+    let expires_at = expires_at.map(|at| at.to_rfc3339());
+    match insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn add_grant(db: &PgPool, session: Uuid, grant: &Grant) -> sqlx::Result<()> {

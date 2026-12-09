@@ -1,28 +1,33 @@
 //! A session's request for a capability it lacks (ADR 2's grant requests, ADR 3): whatever its owner could grant it
 //! from its grants list, checked the same way, and granted as asked once approved.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    Error, Grant, Manifest, ProposalKind, Result, SessionContext, ToolSpec, capability,
+    Error, Grant, Manifest, ProposalKind, Result, SessionContext, ToolSpec, capability, same_repo,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::err;
+use crate::credentials::Credentials;
 use crate::db;
+use crate::github::names::{pull_ref, pull_url};
 use crate::grants::{self, Giving, Refusal};
 
 pub const GRANT_REQUEST: &str = "sloppod.grant.request";
 
 pub struct GrantRequest {
     db: PgPool,
+    credentials: Arc<Credentials>,
 }
 
 impl GrantRequest {
-    pub fn new(db: PgPool) -> Self {
-        Self { db }
+    pub fn new(db: PgPool, credentials: Arc<Credentials>) -> Self {
+        Self { db, credentials }
     }
 
     /// The grant a request asks for, checked against the session as it is now.
@@ -43,6 +48,73 @@ impl GrantRequest {
             Err(Refusal::Invalid(why)) => Err(Error::new(why)),
             Err(Refusal::Held(why)) => Err(Error::new(why)),
         }
+    }
+
+    /// What a request for a `branch` grant asks for, from what the session gave: a branch by name, or an open pull
+    /// request whose head is on the repository itself, resolved to that branch with the pull request's title, author
+    /// and link for whoever approves it. Nothing else the session passes is kept.
+    async fn branch_asked(&self, session: &SessionContext, params: &Value) -> Result<Value> {
+        let wanted = params["repo"].as_str().unwrap_or_default();
+        let mut asked = json!({"repo": wanted, "force": params["force"]});
+        match (&params["pull"], params["branch"].as_str()) {
+            // A full ref is the branch it names; only here, where the session names one, never once it's stored.
+            (Value::Null, Some(branch)) => {
+                asked["branch"] = json!(branch.strip_prefix("refs/heads/").unwrap_or(branch))
+            }
+            (Value::Null, None) => {
+                return Err(Error::new(
+                    "name the `branch`, or an open pull request's number as `pull`",
+                ));
+            }
+            (pull, None) => {
+                let number = pull
+                    .as_u64()
+                    .ok_or_else(|| Error::new("`pull` is a pull request's number"))?;
+                let Some(own) = session.writable_repo_for(wanted) else {
+                    return Err(Error::new(format!(
+                        "`repo` is a repository this session can push to, and it can't push to {wanted:?}"
+                    )));
+                };
+                let app = super::github_for(&self.credentials, session, own.repo).await?;
+                let pull = app.pull(own.repo, number).await.map_err(|e| {
+                    Error::new(format!(
+                        "couldn't read pull request {}: {e}",
+                        pull_ref(own.repo, number)
+                    ))
+                })?;
+                if pull["state"] != "open" {
+                    return Err(Error::new(format!(
+                        "{} isn't open",
+                        pull_ref(own.repo, number)
+                    )));
+                }
+                let head = pull["head"]["repo"]["full_name"]
+                    .as_str()
+                    .unwrap_or_default();
+                if !same_repo(head, own.repo) {
+                    return Err(Error::new(format!(
+                        "the head of {} is on {}, which this session can't push to",
+                        pull_ref(own.repo, number),
+                        if head.is_empty() {
+                            "a repository that's gone"
+                        } else {
+                            head
+                        }
+                    )));
+                }
+                asked["branch"] = pull["head"]["ref"].clone();
+                asked["pull"] = json!(number);
+                asked["title"] = pull["title"].clone();
+                asked["author"] = pull["user"]["login"].clone();
+                asked["url"] = json!(pull_url(own.repo, number));
+            }
+            (_, Some(_)) => {
+                return Err(Error::new(
+                    "name the `branch` or the `pull` request, not both",
+                ));
+            }
+        }
+        Ok(asked)
     }
 }
 
@@ -74,17 +146,41 @@ impl ProposalKind for GrantRequest {
             None => Err(Error::new(
                 "a standing approval of grant requests names the capability it approves as its target",
             )),
+            Some(capability::BRANCH) => Err(Error::new(
+                "a branch is granted only by a person, request by request: no standing approval covers `branch`",
+            )),
             Some(_) => Ok(()),
         }
     }
 
+    /// A branch, and with it the right to push to it or rewrite it, is granted by a person only (ADR 2, 2026-12-09),
+    /// whatever standing approval there is.
+    fn standing_approves(&self, payload: &Value) -> bool {
+        payload["capability"] != capability::BRANCH
+    }
+
     fn summary(&self, payload: &Value) -> String {
         let capability = payload["capability"].as_str().unwrap_or_default();
+        let params = &payload["params"];
         let on = match (
-            payload["params"]["name"].as_str(),
-            payload["params"]["level"].as_str(),
+            params["name"].as_str(),
+            params["level"].as_str(),
+            params["branch"].as_str(),
         ) {
-            (Some(graph), Some(level)) => format!(" on {graph} at {level}"),
+            (Some(graph), Some(level), _) => format!(" on {graph} at {level}"),
+            (_, _, Some(branch)) => {
+                let repo = params["repo"].as_str().unwrap_or_default();
+                let pull = match params["pull"].as_u64() {
+                    Some(number) => format!(", the head of {}", pull_ref(repo, number)),
+                    None => String::new(),
+                };
+                let force = if params["force"].as_bool() == Some(true) {
+                    ", with force-push"
+                } else {
+                    ""
+                };
+                format!(" `{branch}` on {repo}{pull}{force}")
+            }
             _ => String::new(),
         };
         let until = match expires_at(payload) {
@@ -98,9 +194,10 @@ impl ProposalKind for GrantRequest {
         ToolSpec {
             name: "request_grant".into(),
             description: "Ask for a capability this session lacks, e.g. `packages` when a package registry's host \
-                          doesn't resolve (a host that doesn't resolve is blocked). `list_grants` lists what you \
-                          can ask for. A human reviews the request; you're told when it's decided, and once granted \
-                          it works at once. For write access to a repository, use `request_repository`."
+                          doesn't resolve (a host that doesn't resolve is blocked), or `branch` to push to a branch \
+                          that isn't yours, such as an open pull request's head. `list_grants` lists what you can \
+                          ask for. A human reviews the request; you're told when it's decided, and once granted it \
+                          works at once. For write access to a repository, use `request_repository`."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -108,7 +205,7 @@ impl ProposalKind for GrantRequest {
                     "capability": {"type": "string", "description": "The capability's name, as `list_grants` gives it"},
                     "params": {
                         "type": "object",
-                        "description": "What the capability needs: for `work`, `{\"graph\": id, \"level\": \"read\" | \"track\" | \"plan\"}`",
+                        "description": "What the capability needs: for `work`, `{\"graph\": id, \"level\": \"read\" | \"track\" | \"plan\"}`; for `branch`, `{\"repo\", \"branch\"}` or `{\"repo\", \"pull\": N}` for an open pull request's head, with `\"force\": true` only to rewrite its history",
                     },
                     "reason": {"type": "string", "description": "What you need it for, shown to the reviewer"},
                     "expires_in": {
@@ -153,7 +250,39 @@ impl ProposalKind for GrantRequest {
             params @ Value::Object(_) => params.clone(),
             _ => return Err(Error::new("`params` is an object")),
         };
-        let giving = self.giving(session, wanted, &params).await?;
+        let params = if wanted == capability::BRANCH {
+            self.branch_asked(session, &params).await?
+        } else {
+            params
+        };
+        // A branch is told apart by the grant of it the session holds now, read with its row, not by the session as
+        // it was read: a raise to force-push names the very grant it was told apart by, so approving it can't raise
+        // one granted since.
+        let (giving, raises) = if wanted == capability::BRANCH {
+            let id: Uuid = session.session_id.parse().map_err(err)?;
+            let (repo, branch) = (
+                params["repo"].as_str().unwrap_or_default(),
+                params["branch"].as_str().unwrap_or_default(),
+            );
+            let live = db::live_branch_grant(&self.db, id, repo, branch)
+                .await
+                .map_err(err)?;
+            let mut now = session.clone();
+            now.grants.retain(|g| {
+                !(g.capability == capability::BRANCH
+                    && g.param("repo").is_some_and(|r| same_repo(r, repo))
+                    && g.param("branch") == Some(branch))
+            });
+            if let Some((_, held)) = &live {
+                now.grants
+                    .push(Grant::new(capability::BRANCH, held.clone()));
+            }
+            let giving = self.giving(&now, wanted, &params).await?;
+            let raises = live.filter(|_| giving.raises).map(|(row, _)| row);
+            (giving, raises)
+        } else {
+            (self.giving(session, wanted, &params).await?, None)
+        };
         let expires_at = match &arguments["expires_in"] {
             Value::Null => None,
             hours => match hours.as_f64() {
@@ -173,6 +302,7 @@ impl ProposalKind for GrantRequest {
             "description": grants::describe(&giving.grant),
             "reason": arguments["reason"].as_str().unwrap_or_default(),
             "expires_at": expires_at.map(|at| at.to_rfc3339()),
+            "raises": raises,
         }))
     }
 
@@ -236,7 +366,28 @@ impl ProposalKind for GrantRequest {
         let mut giving = self.giving(session, capability, &payload["params"]).await?;
         giving.grant.params[PROPOSAL] = json!(marker);
         let id: Uuid = session.session_id.parse().map_err(err)?;
-        if giving.raises {
+        if capability == capability::BRANCH {
+            // A raise is of the very grant it was asked against, so one revoked, run out or replaced meanwhile isn't
+            // raised, nor granted afresh with force-push in its place.
+            let held: Option<Uuid> = payload[RAISES].as_str().and_then(|held| held.parse().ok());
+            let made = match (held, giving.raises) {
+                (None, false) if payload[RAISES].is_null() => {
+                    db::grant_branch(&self.db, id, &giving.grant, expires_at).await
+                }
+                (Some(held), true) => {
+                    db::replace_branch_grant(&self.db, id, held, &giving.grant, expires_at).await
+                }
+                _ => Ok(false),
+            }
+            .map_err(err)?;
+            if !made {
+                return Err(Error::new(if payload[RAISES].is_null() {
+                    "the session was granted that branch meanwhile; it can ask again for what it needs now"
+                } else {
+                    "the grant of the branch it was to raise was revoked, ran out or changed meanwhile"
+                }));
+            }
+        } else if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
                 .await
                 .map_err(err)?;
@@ -251,6 +402,10 @@ impl ProposalKind for GrantRequest {
 
 /// The param a grant made by a request names it by, so carrying the request out again finds it made.
 const PROPOSAL: &str = "proposal";
+
+/// The payload's field naming the grant a `branch` request raises to force-push, by its row's id; null for a request
+/// for a new grant.
+const RAISES: &str = "raises";
 
 /// A carried-out request's result: what the session now has, for its agent, and that its grants changed.
 fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
