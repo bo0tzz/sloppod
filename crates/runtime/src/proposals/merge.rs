@@ -404,18 +404,26 @@ pub(crate) async fn set_to_merge(
             .map_err(err)?;
         match held {
             Held::Enabled => {
-                // GitHub pins the head it merges, not the base: one retargeted meanwhile has it turned off again.
-                let after = app.pull(repo, number).await.map_err(err)?;
-                if after["base"]["ref"].as_str() != Some(base) {
+                // GitHub pins the head it merges, not the base: one retargeted meanwhile, or whose base can't be read
+                // again, has it turned off again.
+                let doubt = match app.pull(repo, number).await {
+                    Ok(after) if after["base"]["ref"].as_str() == Some(base) => None,
+                    Ok(_) => Some("it was retargeted while it was being set to merge".to_owned()),
+                    Err(e) => Some(format!(
+                        "its base couldn't be read again once it was set to merge ({e:#})"
+                    )),
+                };
+                if let Some(doubt) = doubt {
                     let node_id = pull["node_id"].as_str().unwrap_or_default();
                     if let Err(e) = app.disable_pull_auto_merge_in(repo, node_id).await {
                         return Err(Error::new(format!(
-                            "#{number} was retargeted while it was being set to merge, and auto-merge couldn't be \
-                             turned off again ({e}): turn it off by hand"
+                            "#{number}: {doubt}, and auto-merge couldn't be turned off again ({e:#}), so it may still \
+                             be on: turn it off by hand at {}",
+                            pull["html_url"].as_str().unwrap_or_default()
                         )));
                     }
                     return Err(Error::new(format!(
-                        "#{number} was retargeted while it was being set to merge, so it isn't"
+                        "#{number}: {doubt}, so auto-merge was turned off again"
                     )));
                 }
                 result["auto_merge"] = json!(true);
@@ -626,6 +634,8 @@ index 1111111..2222222 100644
         base: String,
         draft: bool,
         writes: Mutex<Vec<String>>,
+        /// GitHub fails to read the pull request once auto-merge is on.
+        unreadable_once_enabled: bool,
     }
 
     type Shared = State<Arc<Fake>>;
@@ -650,14 +660,23 @@ index 1111111..2222222 100644
     async fn pull(
         State(fake): Shared,
         Path((_, _, number)): Path<(String, String, u64)>,
-    ) -> Json<Value> {
-        Json(json!({
+    ) -> std::result::Result<Json<Value>, axum::http::StatusCode> {
+        let enabled = fake
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| w.starts_with("enable"));
+        if fake.unreadable_once_enabled && enabled {
+            return Err(axum::http::StatusCode::BAD_GATEWAY);
+        }
+        Ok(Json(json!({
             "number": number, "state": "open", "draft": fake.draft, "node_id": "PR12",
             "html_url": "https://github.com/o/r/pull/12", "title": "Update x", "body": "Bumps x.",
             "user": {"login": "renovate[bot]"},
             "head": {"ref": "renovate/x", "sha": fake.head(), "repo": {"full_name": fake.from}},
             "base": {"ref": fake.base},
-        }))
+        })))
     }
 
     async fn commit(State(fake): Shared) -> Json<Value> {
@@ -670,11 +689,17 @@ index 1111111..2222222 100644
 
     async fn graphql(State(fake): Shared, Json(body): Json<Value>) -> Json<Value> {
         let variables = &body["variables"];
-        fake.writes.lock().unwrap().push(format!(
-            "enable {} at {}",
-            variables["id"].as_str().unwrap(),
-            variables["head"].as_str().unwrap()
-        ));
+        let id = variables["id"].as_str().unwrap();
+        let write = if body["query"]
+            .as_str()
+            .unwrap()
+            .contains("disablePullRequestAutoMerge")
+        {
+            format!("disable {id}")
+        } else {
+            format!("enable {id} at {}", variables["head"].as_str().unwrap())
+        };
+        fake.writes.lock().unwrap().push(write);
         Json(json!({"data": {}}))
     }
 
@@ -790,6 +815,23 @@ index 1111111..2222222 100644
         assert_eq!(*fake.writes.lock().unwrap(), ["enable PR12 at a1"]);
     }
 
+    #[tokio::test]
+    async fn auto_merge_that_cant_be_checked_once_on_is_turned_off_again() {
+        let (fake, app) = github(Fake {
+            unreadable_once_enabled: true,
+            ..fake(&["a1"])
+        })
+        .await;
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let failed = set_to_merge(&app, &LocalPushes::default(), &payload, QUICK)
+            .await
+            .unwrap_err();
+        assert!(failed.0.contains("turned off again"), "{}", failed.0);
+        assert_eq!(
+            *fake.writes.lock().unwrap(),
+            ["enable PR12 at a1", "disable PR12"]
+        );
+    }
     #[tokio::test]
     async fn a_head_that_moved_is_not_set_to_merge() {
         let (fake, app) = github(fake(&["b2"])).await;
