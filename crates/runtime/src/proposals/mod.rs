@@ -51,7 +51,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 pub fn builtin(
     db: &sqlx::PgPool,
     credentials: &Arc<crate::credentials::Credentials>,
-    pushes: &Arc<crate::github::PushLog>,
+    pushes: &Arc<dyn crate::github::PushLog>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
@@ -1345,7 +1345,7 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
                     number,
                     &payload,
                     reviewed.as_deref(),
-                    &state.pushes,
+                    &*state.pushes,
                 )
                 .instrument(span)
                 .await

@@ -48,9 +48,13 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_NAMESPACE", default_value = "sloppod")]
     pub namespace: String,
 
-    /// The runtime's Service, used by session pods and by Envoy.
+    /// The runtime's Service, used by session pods.
     #[arg(long, env = "SLOPPOD_SERVICE", default_value = "sloppod")]
     pub service: String,
+
+    /// The runtime's headless Service, whose ready replicas Envoy spreads authorizer calls over (ADR 38).
+    #[arg(long, env = "SLOPPOD_PEERS_SERVICE", default_value = "sloppod-peers")]
+    pub peers_service: String,
 
     /// The runtime pod's own IP, which servers an owner names can't be (the chart sets it from the downward API).
     #[arg(long, env = "SLOPPOD_POD_IP")]
