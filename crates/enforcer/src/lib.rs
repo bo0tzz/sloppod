@@ -32,9 +32,10 @@ fn shared(namespace: &str, name: &str) -> String {
     format!("{namespace}/{SHARED}/{name}")
 }
 
-/// Where Envoy reaches the authorizer: every ready replica behind the runtime's headless Service `service`, at its
-/// port `port`, spread over by Envoy itself (ADR 38). Through a ClusterIP, each listener's long-lived gRPC connection
-/// would stick to one replica.
+/// Where Envoy reaches the authorizer: every ready replica behind the Service `service`, at its port `port`, spread
+/// over by Envoy itself (ADR 38). Through the Service's ClusterIP, each listener's long-lived gRPC connection would
+/// stick to one replica. The Service mustn't be headless: Cilium doesn't watch those Services' endpoints unless its
+/// Gateway API or Ingress controller is on, and then gives Envoy none.
 #[derive(Debug, Clone)]
 pub struct Authz {
     pub service: String,
@@ -274,7 +275,7 @@ fn certificate_secret(cert: &str, key: &str) -> Value {
 
 /// The shared CiliumEnvoyConfig: the listeners' certificate and the clusters they send to.
 fn shared_config(namespace: &str, cert: &str, key: &str, authz: &Authz, trusted_ca: &str) -> Value {
-    // Cilium gives the authorizer's EDS cluster the ready endpoints of the headless Service's port, by this name.
+    // Cilium gives the authorizer's EDS cluster the ready endpoints of the Service's port, by this name.
     let endpoints = format!("{namespace}/{}:{}", authz.service, authz.port);
     json!({
         "apiVersion": "cilium.io/v2",
@@ -754,17 +755,17 @@ mod tests {
 
     fn authz() -> Authz {
         Authz {
-            service: "sloppod-peers".into(),
+            service: "sloppod-authz".into(),
             port: 9001,
         }
     }
 
     #[test]
-    fn envoy_reaches_every_replica_s_authorizer_through_the_headless_service() {
+    fn envoy_reaches_every_replica_s_authorizer_through_its_service_s_endpoints() {
         let config = shared_config("slop", "cert", "key", &authz(), "/ca.crt");
         assert_eq!(
             config["spec"]["backendServices"],
-            json!([{"name": "sloppod-peers", "namespace": "slop", "number": ["9001"]}])
+            json!([{"name": "sloppod-authz", "namespace": "slop", "number": ["9001"]}])
         );
         let cluster = config["spec"]["resources"]
             .as_array()
@@ -776,7 +777,7 @@ mod tests {
         // The name Cilium gives the Service port's endpoints.
         assert_eq!(
             cluster["eds_cluster_config"]["service_name"],
-            "slop/sloppod-peers:9001"
+            "slop/sloppod-authz:9001"
         );
         assert!(cluster.get("load_assignment").is_none());
     }

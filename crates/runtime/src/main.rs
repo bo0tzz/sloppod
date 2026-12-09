@@ -192,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
     let authz = sloppod_enforcer::Authz {
-        service: config.peers_service.clone(),
+        service: config.authz_service.clone(),
         port: config.authz_listen.port(),
     };
 

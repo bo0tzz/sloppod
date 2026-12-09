@@ -57,8 +57,8 @@ export function questionKey(question: ElicitationRequest): { key: string; stable
 
 /** How long a question shown while reconnecting waits to be sent again before it's taken down. */
 const STALE_QUESTION_GRACE_MS = 10_000;
-/** A message waiting for the running turn to end (`_sloppod/queue`). */
-export type QueuedMessage = { id: string; prompt: ContentBlock[] };
+/** A message waiting for the running turn to end (`_sloppod/queue`). `edits`: an edit of the message with that id (#47), which runs once the turn it stopped ends: it can't be steered in. */
+export type QueuedMessage = { id: string; prompt: ContentBlock[]; edits?: string };
 
 /**
  * Where the reader was in a session's chat, for showing it to them again where they left it (#93): the rows at the top
@@ -187,6 +187,8 @@ export class SessionView {
   queue = $state<QueuedMessage[]>([]);
   /** The user's steers the agent hasn't taken yet: sent, but not in the chat until it does (`_sloppod/queue`). */
   steering = $state<QueuedMessage[]>([]);
+  /** The message the user is editing in the box (#47), with what it said: sending the box replaces it. */
+  editing = $state<{ messageId: string; text: string } | null>(null);
 
   turnRunning = $derived(
     this.promptsInFlight > 0 || this.session?.phase === 'working' || this.session?.phase === 'waiting',
@@ -743,6 +745,27 @@ export class SessionView {
         if (error instanceof ConnectionClosedError || this.received(message.id)) return;
         this.undelivered.push(message);
       });
+    }
+  }
+
+  /**
+   * Replaces the user's latest message, `edits`, with `message` (#47): the runtime stops the reply to it if one is
+   * running and sends this as a correction. Settles with the stop reason when its turn ends. Not kept for sending
+   * again after a dropped connection: an edit only applies to the transcript it was made on, so one that didn't arrive
+   * goes back in the box.
+   */
+  async editMessage(edits: string, message: Outgoing): Promise<StopReason | undefined> {
+    this.promptsInFlight++;
+    try {
+      const result = await app.request<{ stopReason: StopReason }>('_sloppod/edit_message', {
+        sessionId: this.id,
+        messageId: edits,
+        prompt: promptBlocks(message),
+        _meta: { sloppod: { messageId: message.id } },
+      });
+      return result?.stopReason;
+    } finally {
+      this.promptsInFlight--;
     }
   }
 

@@ -142,7 +142,7 @@ Why not the others:
   - A notification missed while the listener reconnects counts as "everything changed" for the replica's UIs, which then read again, as they do on reconnecting.
   - `work_session_moved` already works this way.
 - **The authorizer ([ADR 11](0011-enforcement-at-the-pod-boundary.md))** serves from every replica, unchanged in what it decides.
-  - Envoy's `sloppod-authz` cluster points at the headless Service's addresses, balanced by Envoy, instead of the ClusterIP. The gRPC connection is long-lived, so through the ClusterIP each session's listener would stick to one replica.
+  - Envoy's `sloppod-authz` cluster points at the addresses behind the authorizer's Service (`<release>-authz`, not headless: see More Information), balanced by Envoy, instead of its ClusterIP. The gRPC connection is long-lived, so through the ClusterIP each session's listener would stick to one replica.
   - Its side effects that other loops read move to Postgres: push admissions for rebases and the board (`Rechecks`, `PushLog`) become rows plus a NOTIFY.
   - Writes of a session's egress are serialized by the session's advisory lock, not its `Live` mutex, because a grant can change on any replica.
 - **Model answers** (`/inference`) and **`/servers`** stay stateless proxies, served wherever they arrive.
@@ -256,7 +256,7 @@ The grace period of 75 s stays. Handing off a session is a few statements and a 
   - It says `redirect` in its hello.
   - `OpenStream` names where to dial.
 - **ADR 34:** the stream comes back to the replica that holds the browser's request, named in `OpenStream`, which replaces the single-replica assumption.
-- **ADR 11:** the authorizer gains redundancy. The "no redundancy of its own" in Decision Outcome no longer holds: losing a replica costs a reconnect, not all egress. Envoy reaches it through the headless Service.
+- **ADR 11:** the authorizer gains redundancy. The "no redundancy of its own" in Decision Outcome no longer holds: losing a replica costs a reconnect, not all egress. Envoy reaches every replica through the endpoints of the authorizer's Service.
 - **ADR 10:** nothing changes about pods. A session's pod is unaffected by which replica owns it, and a handoff doesn't touch it.
 - **ADR 14:** the runtime stays one binary, now made for running as several replicas. The "one process" assumptions in code comments (`crates/github`'s push log among them) go with the steps that remove them.
 - **ADR 15:** Postgres also holds who owns what: replicas, session leases, job leases, row claims. It carries the cross-replica pushes (`LISTEN/NOTIFY`).
@@ -264,7 +264,7 @@ The grace period of 75 s stays. Handing off a session is a few statements and a 
   - a `replicas` value (default 2), `RollingUpdate`;
   - a `PodDisruptionBudget` with `maxUnavailable: 1`, when there is more than one replica;
   - preferred anti-affinity across nodes;
-  - a headless Service (`<release>-peers`) for the peer port and the authorizer;
+  - a headless Service (`<release>-peers`) for the peer port, and a Service of its own for the authorizer (`<release>-authz`), not headless (More Information);
   - a NetworkPolicy rule letting only runtime pods reach the peer port.
 
   The main Service and the Ingress are unchanged. Nothing needs sticky sessions. One replica stays a supported setup: it owns every session and every job, and nothing is forwarded.
@@ -289,7 +289,7 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
 3. **Serve reads and pushes from anywhere.**
    - Live fields move into Postgres.
    - `LISTEN/NOTIFY` for touched sessions, quotas, spend, webhook hints, grant changes and the push admissions.
-   - The authorizer reaches Envoy through a headless Service.
+   - Envoy reaches the authorizer on every replica, through the endpoints of its Service.
 
    With one replica, the gain is decoupling: the hub no longer serves reads.
 4. **Session leases and the peer link.**
@@ -326,3 +326,4 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
 - The inventory of background work and process-local state above was made against `349f8a3`. A step that changes a loop should check that loop's current code, not this list.
 - Considered and set aside for the lease: a session-level `pg_advisory_lock` per owned session, on one long-lived connection per replica. Liveness would come free with the connection, and the lock would go the moment it dropped. But Postgres doesn't say which replica holds a lock without joining `pg_locks` on backend pids. A lock lingers until Postgres notices a half-open connection, which can take minutes without TCP keepalives tuned. And every owned session takes a slot in the shared lock table. Rows with a heartbeat are visible, can be queried, and lapse on a timer we choose.
 - 2026-12-09: quota resets kept as rows (step 2e). Announcing quota resets moved out of class 3. A lease can't promise an announcement: the replica holding the lease may not have planned the reset, the lease may move at the boundary, and a later poll may replace the window with its next period before anyone looks. Instead, each credential's resets are kept in `quota_resets` as its quota is stored, one row per reset of a window or end of a limit. A reset that has passed stays for two days, announced or not, while the next period gets a row of its own. A report that moves a passed reset a little later gets a row that tells the UIs at the new time but isn't announced again. Every replica looks once a minute, and at the next reset. The first replica whose `update … set announced_at` takes a passed reset announces it. So each reset is announced once, by any replica that is alive at the boundary or starts within a day of it. The announcement is an event, and events are best effort: a replica that dies between taking a reset and emitting its event loses that one, as an event in its exporter's buffer is lost. Every replica pushes the new quota to its own UIs, reading which resets passed since it last looked. The class 3 jobs that remain are the shared listener, the leftovers sweep, `room::check`, the ChatGPT and LiteLLM polls, and the quota and autopilot gauges. Their runs record under a fence: the lease's row is locked `for share` in the transaction that writes, so a takeover waits for the write to finish. The listener's Kubernetes write is made while that lock is held, and is conditional on the config's `resourceVersion` as read just before (or is a create when there is none). So a write that lingers on the API server after its lock went, through a timeout or a lost connection, can't land over a newer holder's. A replica that stops waits for its job runs instead of cancelling them. If a run outlasts the wait, the replica doesn't deregister, and its leases lapse after it exits.
+- 2026-12-09: the authorizer's Service isn't headless. Step 3 ([#755](https://github.com/bo0tzz/sloppod/pull/755)) put it on the headless `<release>-peers`, and every authorized request failed with a 503 from Envoy. Cilium's agent only watches headless Services' EndpointSlices when its own Gateway API or Ingress controller is on (`EnableHeadlessServiceWatch`, [cilium/cilium#40763](https://github.com/cilium/cilium/pull/40763)), so it gave Envoy's EDS cluster no endpoints. The authorizer now has a ClusterIP Service, `<release>-authz`, used only for the endpoints Cilium hands Envoy; nothing sends to the ClusterIP. A new name, because a Service's `clusterIP` can't change, so making `-peers` a ClusterIP Service would have left it headless on upgrade. `dev/e2e.sh` didn't catch it because none of its requests went through the authorizer; one does now.

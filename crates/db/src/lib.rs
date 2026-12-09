@@ -2,6 +2,7 @@
 //! search, the session store, tags, sessions' waits, carrying proposals out once across replicas (`executions`) and
 //! the leases of jobs that run once across them (`jobs`).
 
+pub mod claims;
 pub mod dashboard;
 #[cfg(test)]
 mod dashboard_tests;
