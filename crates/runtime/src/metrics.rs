@@ -695,10 +695,10 @@ pub(crate) mod tests {
             last_turn_started,
         );
         provider.force_flush().unwrap();
-        let attributes = |kvs: std::slice::Iter<'_, KeyValue>| -> HashMap<String, String> {
+        fn attributes<'a>(kvs: impl Iterator<Item = &'a KeyValue>) -> HashMap<String, String> {
             kvs.map(|kv| (kv.key.to_string(), kv.value.to_string()))
                 .collect()
-        };
+        }
         let mut metrics = HashMap::new();
         for resource in exporter.get_finished_metrics().unwrap() {
             for scope in resource.scope_metrics() {
