@@ -1353,7 +1353,8 @@ test('a running turn with no word from its agent for minutes says so, unless its
   await expect(quiet).toBeHidden();
   await expect(phase(page)).toHaveAttribute('data-phase', 'working');
   // Its prompt failed as the link dropped, but the message is kept for the agent's return: not a failed send.
-  await expect(page.getByText("Couldn't send the prompt")).toHaveCount(0);
+  // Counted once, as a toast that did show would be gone again soon.
+  expect(await page.getByText("Couldn't send the prompt").count()).toBe(0);
 });
 
 test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {
