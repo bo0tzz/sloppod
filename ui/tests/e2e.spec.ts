@@ -8227,7 +8227,7 @@ test('starting a session for an item shows its estimate, as the graph does', asy
   // The ready items offered start a session at once, so they show their estimates before one is clicked.
   await page.goto('/new');
   const ready = page.getByTestId('new-ready');
-  const offered = (title: string) => ready.getByRole('button').filter({ hasText: new RegExp(`^${title}`) });
+  const offered = (title: string) => ready.getByRole('button', { name: new RegExp(`^${title}`) });
   await expect(offered('Estimated').getByTestId('new-ready-cost')).toHaveText('≈ $4.80');
   await expect(offered('Estimated').getByTestId('new-ready-cost')).toHaveAttribute('title', sentence);
   await expect(offered('Unestimated').getByTestId('new-ready-cost')).toHaveCount(0);
