@@ -676,13 +676,13 @@ pub(crate) fn listed(
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
-        "description": "After a review asked for changes to your proposal or to a branch you asked `request_code_review` for, ask for the next round once you've pushed fixes. The proposal is re-pinned to your branch's new head.",
+        "description": "After a review asked for changes to your proposal or to a branch you asked `request_code_review` for, ask for the next round once you've met its findings, by a fix, by narrowing the change or its claims, or by a reply. The proposal is re-pinned to your branch's new head.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "update": {"type": "object", "description": "A new title or description when they no longer describe the change: {title?, body?} for a pull request, {pull_requests: [{title?, body?}]} by position for a stack, {title?, summary?} for a report, {focus} for a code review. What's proposed (repository, branches) can't change; withdraw and propose again for that"},
-                "replies": {"type": "string", "description": "Your replies to findings you think don't apply, or that you addressed differently"},
+                "replies": {"type": "string", "description": "By finding id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
             },
             "required": ["id"],
         },

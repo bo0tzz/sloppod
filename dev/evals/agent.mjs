@@ -93,7 +93,9 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
 
   const agentModel = c.model ?? model;
   const before = c.messages.slice(0, -1);
-  const last = c.messages[c.messages.length - 1];
+  // A case that ends with a review's notice has it rendered from the live code (`changes_requested`).
+  const notice = texts.notices?.[c.id];
+  const last = notice ? { role: 'user', content: notice } : c.messages[c.messages.length - 1];
   const args = [
     '-p',
     '--model', agentModel,
