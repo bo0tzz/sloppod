@@ -36,8 +36,6 @@ pub struct Recheck {
 pub struct Rechecks {
     db: PgPool,
     tx: mpsc::UnboundedSender<Recheck>,
-    /// This replica, whose rechecks turn auto-merge back on for what waits on them.
-    replica: Uuid,
     /// Each branch held, or waited for, holds a connection: these keep them from taking the whole pool.
     holding: Arc<Semaphore>,
 }
@@ -50,7 +48,6 @@ const HOLDING: usize = 4;
 pub struct Admission {
     tx: Transaction<'static, Postgres>,
     _holding: OwnedSemaphorePermit,
-    replica: Uuid,
     repo: String,
     branch: String,
     waiting: Waiting,
@@ -76,34 +73,20 @@ impl Admission {
         Ok(Some(reviewed))
     }
 
-    /// Has the push recheck `pulls` and those already waiting once it lands, on this replica; returns them all.
+    /// Has the push recheck `pulls` and those already waiting once it lands; returns them all.
     pub async fn recheck(
         mut self,
         pulls: Vec<(u64, String)>,
     ) -> anyhow::Result<Vec<(u64, String)>> {
         self.waiting.extend(pulls);
-        pushes::set_waiting(
-            &mut self.tx,
-            &self.repo,
-            &self.branch,
-            &self.waiting,
-            self.replica,
-        )
-        .await?;
+        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &self.waiting).await?;
         self.tx.commit().await?;
         Ok(self.waiting.into_iter().collect())
     }
 
     /// Leaves the branch's pull requests to be merged by hand: the push couldn't be rechecked.
     pub async fn forget(mut self) -> anyhow::Result<()> {
-        pushes::set_waiting(
-            &mut self.tx,
-            &self.repo,
-            &self.branch,
-            &Waiting::new(),
-            self.replica,
-        )
-        .await?;
+        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
         Ok(self.tx.commit().await?)
     }
 
@@ -117,7 +100,6 @@ impl Admission {
 pub struct Held {
     tx: Transaction<'static, Postgres>,
     _holding: OwnedSemaphorePermit,
-    replica: Uuid,
     repo: String,
     branch: String,
     /// The branch's latest admission.
@@ -127,26 +109,17 @@ pub struct Held {
 impl Held {
     /// Done with the pull requests that were waiting.
     pub async fn clear(mut self) -> anyhow::Result<()> {
-        pushes::set_waiting(
-            &mut self.tx,
-            &self.repo,
-            &self.branch,
-            &Waiting::new(),
-            self.replica,
-        )
-        .await?;
+        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
         Ok(self.tx.commit().await?)
     }
 }
 
 impl Rechecks {
-    /// Rechecks on replica `replica`, whose heartbeat says whether they're still to come.
-    pub fn new(db: PgPool, replica: Uuid) -> (Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
+    pub fn new(db: PgPool) -> (Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let rechecks = Self {
             db,
             tx,
-            replica,
             holding: Arc::new(Semaphore::new(HOLDING)),
         };
         (Arc::new(rechecks), rx)
@@ -161,7 +134,6 @@ impl Rechecks {
         Ok(Admission {
             tx,
             _holding: holding,
-            replica: self.replica,
             repo: repo.to_owned(),
             branch: branch.to_owned(),
             waiting,
@@ -177,7 +149,6 @@ impl Rechecks {
         Ok(Held {
             tx,
             _holding: holding,
-            replica: self.replica,
             repo: repo.to_owned(),
             branch: branch.to_owned(),
             latest,

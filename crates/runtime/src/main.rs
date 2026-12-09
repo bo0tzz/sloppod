@@ -150,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
     let pushes: Arc<dyn github::PushLog> = Arc::new(rebases::PushLog(db.clone()));
     // This process as one of the runtime's replicas (ADR 38), new each time it starts.
     let replica = uuid::Uuid::now_v7();
-    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone(), replica);
+    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone());
     let (board_pushes, pushes_to_board) = board::Pushes::new();
     policies.register(
         Part::Github,

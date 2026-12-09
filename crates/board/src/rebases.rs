@@ -501,13 +501,9 @@ index 3333333..4444444 100644
         }
     }
 
-    /// Rechecks on a replica of their own, alive.
+    /// One replica's rechecks.
     async fn rechecks(db: &PgPool) -> Arc<Rechecks> {
-        let replica = Uuid::now_v7();
-        sloppod_db::replicas::register(db, replica, None)
-            .await
-            .unwrap();
-        Rechecks::new(db.clone(), replica).0
+        Rechecks::new(db.clone()).0
     }
 
     /// Admits a push of `sha` to `s-1`, the head of #7, as the guard does, and returns its recheck.
@@ -637,20 +633,32 @@ index 3333333..4444444 100644
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-    async fn a_push_after_its_recheck_died_inherits_nothing(db: PgPool) {
-        let gone = Uuid::now_v7();
-        sloppod_db::replicas::register(&db, gone, None)
-            .await
-            .unwrap();
-        let (dying, _) = Rechecks::new(db.clone(), gone);
-        push(&dying, "b").await;
-        // Its replica dies before rechecking: what waited on it goes nowhere.
-        sloppod_db::replicas::deregister(&db, gone).await.unwrap();
-        let next = rechecks(&db).await.admit("o/r", "s-1").await.unwrap();
-        assert!(
-            next.waiting().is_empty(),
-            "a later push doesn't turn auto-merge back on for what it didn't turn off"
+    async fn a_push_after_its_recheck_died_rechecks_what_waited_on_it(db: PgPool) {
+        // A replica admits a push and dies before its recheck, its heartbeat still fresh.
+        let dying = rechecks(&db).await;
+        let lost = push(&dying, "b").await;
+        drop(dying);
+        // The next push, on another replica, rechecks #7 itself, though GitHub had nothing left to turn off.
+        let other = rechecks(&db).await;
+        let next = other.admit("o/r", "s-1").await.unwrap();
+        assert_eq!(next.waiting(), [7]);
+        let next = Recheck {
+            admission: next.number,
+            pulls: next.recheck(Vec::new()).await.unwrap(),
+            sha: "c".into(),
+            ..lost.clone()
+        };
+        assert_eq!(
+            next.pulls, lost.pulls,
+            "against the change that was reviewed"
         );
+        // Auto-merge goes back on only if the change is still the one reviewed.
+        let changed = Fake::new(&["c"], &REVIEWED.replace("let c = 4", "let c = 5"));
+        assert!(matches!(
+            recheck_push(&other, &changed, &next, QUICK * 100, QUICK).await[..],
+            [(7, Outcome::Off(_))]
+        ));
+        assert!(changed.calls().iter().all(|c| !c.starts_with("enable")));
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

@@ -7,10 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
-use uuid::Uuid;
-
-use crate::replicas::{DEAD_AFTER, lapsed};
+use sqlx::{PgConnection, PgPool};
 
 /// Records that a push to `branch` is let through now.
 pub async fn admit_push(db: &PgPool, repo: &str, branch: &str) -> sqlx::Result<()> {
@@ -60,24 +57,20 @@ pub async fn pushed_since(
 pub type Waiting = BTreeMap<u64, String>;
 
 /// Admits a push to `branch` in `tx`, which holds the branch's row until it ends: a new admission number, the latest
-/// from now on, and the pull requests already waiting.
+/// from now on, and the pull requests already waiting. Those are the push's to recheck from now on, whether the recheck
+/// they waited on is still to come or died with its replica: either way, auto-merge only goes back on for a pull request
+/// whose change is still the one that was reviewed.
 pub async fn admit_recheck(
     tx: &mut PgConnection,
     repo: &str,
     branch: &str,
 ) -> sqlx::Result<(i64, Waiting)> {
-    // Pull requests whose recheck died with its replica aren't inherited: nothing would turn auto-merge back on for
-    // them but this push's recheck, after GitHub found nothing to turn off, which a later push can't vouch for.
-    let (latest, Json(pulls)): (i64, Json<Waiting>) = sqlx::query_as(AssertSqlSafe(format!(
+    let (latest, Json(pulls)): (i64, Json<Waiting>) = sqlx::query_as(
         "insert into push_rechecks (repo, branch, latest) values ($1, $2, nextval('push_admissions')) \
-         on conflict (repo, branch) do update set latest = excluded.latest, \
-         pulls = case when {} then '{{}}'::jsonb else push_rechecks.pulls end \
-         returning latest, pulls",
-        lapsed("push_rechecks.recheck_by", "$3")
-    )))
+         on conflict (repo, branch) do update set latest = excluded.latest returning latest, pulls",
+    )
     .bind(repo.to_lowercase())
     .bind(branch)
-    .bind(DEAD_AFTER.as_secs_f64())
     .fetch_one(tx)
     .await?;
     Ok((latest, pulls))
@@ -106,24 +99,18 @@ pub async fn latest_admission(db: &PgPool, repo: &str, branch: &str) -> sqlx::Re
     Ok(latest.unwrap_or_default())
 }
 
-/// Sets the pull requests waiting on `branch`, whose row `tx` holds, for `recheck_by`'s recheck to turn auto-merge back
-/// on for.
+/// Sets the pull requests waiting on `branch`, whose row `tx` holds.
 pub async fn set_waiting(
     tx: &mut PgConnection,
     repo: &str,
     branch: &str,
     pulls: &Waiting,
-    recheck_by: Uuid,
 ) -> sqlx::Result<()> {
-    sqlx::query(
-        "update push_rechecks set pulls = $3, recheck_by = case when $3 = '{}'::jsonb then null else $4 end \
-         where repo = $1 and branch = $2",
-    )
-    .bind(repo.to_lowercase())
-    .bind(branch)
-    .bind(Json(pulls))
-    .bind(recheck_by)
-    .execute(tx)
-    .await?;
+    sqlx::query("update push_rechecks set pulls = $3 where repo = $1 and branch = $2")
+        .bind(repo.to_lowercase())
+        .bind(branch)
+        .bind(Json(pulls))
+        .execute(tx)
+        .await?;
     Ok(())
 }

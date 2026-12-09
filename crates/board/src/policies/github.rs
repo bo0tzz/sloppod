@@ -853,7 +853,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
+        let (rechecks, _) = Rechecks::new(db);
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),
@@ -925,7 +925,7 @@ mod tests {
                 .await;
             users.push(id.to_string());
         }
-        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
+        let (rechecks, _) = Rechecks::new(db);
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),
