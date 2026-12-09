@@ -46,9 +46,11 @@ test('an expected call given with its input passes only on a call whose input ma
   });
 });
 
-test("expected words pass a run only in a text block, wherever the turn ends", () => {
-  const expect = { says: 'seven days|7 days' };
-  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, ['They stay for 7 days.']), { pass: true });
-  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, ['I marked this session done.']), { pass: false });
-  assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false, []), { undecided: true });
+test("expected words pass a run only after its last call, in a turn it ended, with the expected calls", () => {
+  const expect = { says: 'seven days|7 days', calls: ['finish_session'] };
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, 'They stay for 7 days.'), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, 'I marked this session done.'), { pass: false });
+  assert.deepEqual(scoreAgent(expect, [], true, 'They stay for 7 days.'), { pass: false });
+  assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false, 'They stay for 7 days.'), { undecided: true });
+  assert.deepEqual(scoreAgent({ says: '7 days' }, [], true, 'They stay for 7 days.'), { pass: true });
 });

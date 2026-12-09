@@ -42,12 +42,12 @@ const cases = readdirSync(join(here, 'cases'))
   .filter((c) => !args.only || c.id.includes(args.only));
 
 // One run of an agent case, scored: it passes if it calls one of `expect.calls`, or none of `expect.not_calls`, or
-// writes `expect.says` in a text block. A run still looking around at the step limit is undecided (`scoreAgent`).
+// ends its turn writing `expect.says` after its last call. A run still looking around at the step limit is undecided (`scoreAgent`).
 async function agentCase(c) {
   const run = await runAgent(c, { texts, textsPath: args.texts, model: args.model, simModel: args['sim-model'] });
   const shown = run.calls.map((c) => (c.input?.command ? `${c.name}(${c.input.command.slice(0, 80)})` : c.name));
-  const said = (run.texts.at(-1) ?? '').trim().slice(0, 300);
-  return { ...scoreAgent(c.expect, run.calls, run.ended, run.texts), detail: `calls [${shown.join(', ')}]; said: ${said}` };
+  const said = run.final.trim().slice(0, 300);
+  return { ...scoreAgent(c.expect, run.calls, run.ended, run.final), detail: `calls [${shown.join(', ')}]; said: ${said}` };
 }
 
 // Where judgements run: as in the runtime's utility session, Claude Code has a config of its own, apart from the

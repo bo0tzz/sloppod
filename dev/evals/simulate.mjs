@@ -9,11 +9,15 @@
 
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
-// A hook that fails lets the call run as it is, on the real workspace: any failure here blocks the call instead (exit 2).
+// A hook that fails lets the call run as it is, on the real workspace: any failure here blocks the call instead (exit 2),
+// and leaves a mark for the run (`agent.mjs`), which then counts as one that failed to run rather than being scored.
 process.on('uncaughtException', (e) => {
   process.stderr.write(`The eval's simulated workspace failed: ${e.message}\n`);
+  try {
+    if (process.env.SLOPPOD_EVAL_MIRROR) writeFileSync(join(process.env.SLOPPOD_EVAL_MIRROR, '.simulator-failed'), `${e.message}\n`);
+  } catch {}
   process.exit(2);
 });
 
@@ -24,9 +28,12 @@ if (tool.startsWith('mcp__') || tool === 'ToolSearch') process.exit(0);
 const mirror = process.env.SLOPPOD_EVAL_MIRROR;
 const cwd = process.env.SLOPPOD_EVAL_CWD;
 // A path in the copy: one already in it stays, any other is taken as the real workspace's, relative ones from
-// /workspace/repo.
-const inMirror = (path) =>
-  path.startsWith(mirror) ? path : join(mirror, path.startsWith('/') ? path : join('/workspace/repo', path));
+// /workspace/repo. `resolve` takes out any `..` first, so neither kind leads out of the copy; nothing in it is a
+// symbolic link, since its commands are simulated.
+function inMirror(path) {
+  const abs = resolve('/workspace/repo', path);
+  return abs === mirror || abs.startsWith(`${mirror}/`) ? abs : join(mirror, abs);
+}
 
 // The calls of Claude Code's own tools so far, each with what it returned.
 function history() {

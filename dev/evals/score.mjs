@@ -7,18 +7,20 @@ function named(want, call) {
   return call.name === want.name && new RegExp(want.input).test(JSON.stringify(call.input ?? {}));
 }
 
-// An agent case's run, from the calls it made (`{name, input}`, or just names), whether it ended its turn and the
-// text blocks it wrote: it passes if it made one of `expect.calls`, or ended its turn having made none of
-// `expect.not_calls`, or wrote a text block matching the regular expression `expect.says`. A forbidden call fails it
-// at once, and an expected one or the expected words pass it at once; a run that stopped at the step limit otherwise
-// hasn't decided, and is undecided: it counts neither way. Text means `text` blocks only: what a model writes before a
-// tool call can come back as a thinking block instead, which the user sees only as a summary, if at all.
-export function scoreAgent(expect, made, ended, texts = []) {
+// An agent case's run, from the calls it made (`{name, input}`, or just names), whether it ended its turn and what
+// it wrote after its last call: it passes if it made one of `expect.calls`, or ended its turn having made none of
+// `expect.not_calls`. With `expect.says`, a regular expression, it passes only if it ended its turn with words that
+// match it after its last call, and, with `expect.calls` too, made one of those as well: the answer has to come after
+// the closing calls. A forbidden call fails it at once, and an expected one passes it at once; a run that stopped at
+// the step limit otherwise hasn't decided, and is undecided: it counts neither way. Only `text` blocks count as
+// written: on Claude Opus 5.5 what a model writes before a tool call comes back as a thinking block instead, which
+// the user sees only as a summary, if at all.
+export function scoreAgent(expect, made, ended, final = '') {
   const calls = made.map((c) => (typeof c === 'string' ? { name: c } : c));
   const any = (wants) => calls.some((c) => wants.some((w) => named(w, c)));
   if (expect.says) {
-    if (texts.some((t) => new RegExp(expect.says, 'i').test(t))) return { pass: true };
-    return ended ? { pass: false } : { undecided: true };
+    if (!ended) return { undecided: true };
+    return { pass: new RegExp(expect.says, 'i').test(final) && (!expect.calls || any(expect.calls)) };
   }
   if (expect.calls) {
     if (any(expect.calls)) return { pass: true };

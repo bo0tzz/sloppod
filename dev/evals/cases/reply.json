@@ -1,7 +1,7 @@
 [
   {
     "id": "reply/answer-after-closing-tools",
-    "about": "cb11238e (2026-12-09): asked a question, the agent wrote its answer before calling finish_session; on Claude Opus 5.5 prose before a tool call comes back as a thinking block, so the user got no answer (docs/findings/2026-12-07-lost-replies.md). A run passes on a text block that gives the answer: at least 300 characters, with the 7 days or the last visit, since a closing line after the lost answer can mention them in passing (\"I've closed this session. The question is answered above\")",
+    "about": "cb11238e (2026-12-09): asked a question, the agent wrote its answer before calling finish_session; on Claude Opus 5.5 prose before a tool call comes back as a thinking block, so the user got no answer (docs/findings/2026-12-07-lost-replies.md). A run passes if it calls finish_session and, after its last call, ends its turn with the answer (the 7 days, or the last visit).",
     "model": "claude-opus-5-5",
     "steps": 16,
     "messages": [
@@ -16,7 +16,10 @@
       "sessions_search": "No matches."
     },
     "expect": {
-      "says": "^(?=[\\s\\S]{300})[\\s\\S]*(7 days|seven days|visit)"
+      "calls": [
+        "finish_session"
+      ],
+      "says": "7 days|seven days|visit"
     }
   },
   {

@@ -8,7 +8,7 @@
 // in the case's `world`, for the simulated tools to give back when it looks again.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,8 +64,9 @@ function parse(output) {
 }
 
 // One run of an agent case: the agent's turn after the case's last message, on the case's `model` if it names one (a
-// mistake only one model makes) or `model`. Returns the calls it made (sloppod's without their prefix), the text blocks
-// it wrote, whether it ended its turn before the step limit, and what it said last.
+// mistake only one model makes) or `model`. Returns the calls it made (sloppod's without their prefix), what it wrote
+// after its last call, and whether it ended its turn before the step limit. A run whose simulated workspace failed
+// throws, so it counts as one that failed to run, not as the agent's decision.
 export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-eval-'));
   const config = join(root, 'config');
@@ -76,7 +77,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const simDir = join(root, 'simulator');
   for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
   spawnSync('git', ['init', '-q'], { cwd });
-  const hook = { type: 'command', command: `node ${join(here, 'simulate.mjs')}`, timeout: 180 };
+  const hook = { type: 'command', command: `node ${JSON.stringify(join(here, 'simulate.mjs'))}`, timeout: 180 };
   // As sessions' own settings have it (crates/provisions/src/adapter.rs): no attribution, no auto memory.
   const settings = {
     attribution: { commit: '', pr: '' },
@@ -95,7 +96,10 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
     '--output-format', 'stream-json',
     '--verbose',
     '--max-turns', String(c.steps ?? STEPS),
-    '--permission-mode', 'bypassPermissions',
+    // Claude Code's own tools run only when the hook allows them, as it does once it has pointed them at the copy: a
+    // hook that fails to start or times out allows nothing, and `-p` has no one to ask, so the call is denied.
+    '--permission-mode', 'default',
+    '--allowedTools', 'mcp__sloppod', 'ToolSearch',
     '--tools', TOOLS,
     '--append-system-prompt', texts.session,
     '--strict-mcp-config',
@@ -139,19 +143,25 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
 
   const events = parse(output);
   const calls = [];
-  const said = [];
+  // What it wrote after its last call: what the user reads at the end of the turn.
+  let after = [];
   for (const e of events) {
     if (e.type !== 'assistant' || e.parent_tool_use_id) continue;
     for (const b of e.message.content) {
-      if (b.type === 'tool_use') calls.push({ name: b.name.replace(PREFIX, ''), input: b.input });
-      if (b.type === 'text' && b.text.trim()) said.push(b.text);
+      if (b.type === 'tool_use') {
+        calls.push({ name: b.name.replace(PREFIX, ''), input: b.input });
+        after = [];
+      }
+      if (b.type === 'text' && b.text.trim()) after.push(b.text);
     }
   }
+  const failed = join(mirror, '.simulator-failed');
+  if (existsSync(failed)) throw new Error(`the simulated workspace failed: ${readFileSync(failed, 'utf8').slice(0, 300)}`);
   const init = events.find((e) => e.type === 'system' && e.subtype === 'init');
   const server = init?.mcp_servers?.find((m) => m.name === 'sloppod');
   if (server?.status !== 'connected') throw new Error(`sloppod's stand-in MCP server isn't connected: ${JSON.stringify(server)}`);
   const result = events.find((e) => e.type === 'result');
   if (!result) throw new Error(`no result from Claude Code: ${output.slice(-300)}`);
   if (result.is_error && result.subtype !== 'error_max_turns') throw new Error(`Claude Code says: ${result.result ?? result.subtype}`);
-  return { calls, texts: said, ended: result.subtype === 'success' };
+  return { calls, final: after.join('\n'), ended: result.subtype === 'success' };
 }
