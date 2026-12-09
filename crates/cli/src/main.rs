@@ -64,7 +64,13 @@ enum Cmd {
         session: Option<Uuid>,
     },
     /// Approve a proposal, executing it.
-    Approve { proposal: Uuid },
+    Approve {
+        proposal: Uuid,
+        /// The `version` you looked at (`proposals` lists it): needed for a proposal of a branch, which follows the
+        /// branch while it waits, so the approval applies only to what you saw.
+        #[arg(long)]
+        seen: Option<String>,
+    },
     /// Reject a proposal.
     Reject {
         proposal: Uuid,
@@ -248,23 +254,21 @@ async fn main() -> anyhow::Result<()> {
                 serde_json::from_value(check(http().get(url).send().await?).await?)?;
             for p in proposals {
                 println!(
-                    "{}  {:<9}  {}  {}",
+                    "{}  {:<9}  {}  {}  {}",
                     p.id,
                     p.status,
+                    p.version.as_deref().unwrap_or("-"),
                     p.kind,
                     p.payload["title"].as_str().unwrap_or_default()
                 );
             }
         }
-        Cmd::Approve { proposal } => {
-            let result = check(
-                http()
-                    .post(format!("{api}/proposals/{proposal}/approve"))
-                    .json(&json!({}))
-                    .send()
-                    .await?,
-            )
-            .await?;
+        Cmd::Approve { proposal, seen } => {
+            let mut url = format!("{api}/proposals/{proposal}/approve");
+            if let Some(seen) = seen {
+                url = format!("{url}?seen={seen}");
+            }
+            let result = check(http().post(url).json(&json!({})).send().await?).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Cmd::Reject { proposal, reason } => {

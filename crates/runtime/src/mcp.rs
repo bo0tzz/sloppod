@@ -1588,6 +1588,7 @@ mod tests {
             decided_by: Some("dev".into()),
             review_session_id: None,
             summary: Some("Open a pull request on o/r".into()),
+            version: None,
         };
         assert_eq!(
             proposal_text(&proposal),

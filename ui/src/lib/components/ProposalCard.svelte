@@ -61,7 +61,7 @@
           : grantRequest && forGood && payload.expires_at
             ? { expires_at: null }
             : {};
-      onChange(verdict === 'approve' ? await api.approveProposal(proposal.id, edits) : await api.rejectProposal(proposal.id));
+      onChange(verdict === 'approve' ? await api.approveProposal(proposal.id, edits, proposal.version) : await api.rejectProposal(proposal.id));
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     } finally {
