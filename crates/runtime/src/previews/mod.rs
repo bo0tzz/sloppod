@@ -413,7 +413,7 @@ impl Pods for LivePods {
         if session.archive_requested_at.is_some() {
             return Err("it's being archived; resume it from sloppod".into());
         }
-        match crate::lifecycle::wake_from_preview(state, &session).await {
+        match crate::lifecycle::wake_from_preview(state, &session, login).await {
             Ok(true) => {
                 // Woken by hand, it stays up while it waits (#72).
                 sloppod_db::waits::set_parks(&state.db, session.id, false)

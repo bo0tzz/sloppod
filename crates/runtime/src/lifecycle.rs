@@ -1014,7 +1014,9 @@ pub async fn ask_about_commands(state: &AppState) {
 /// left as they are, and a deleted one stays parked until it's restored. `why` is logged, so a wake can be traced to
 /// what asked for it.
 pub async fn wake(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
-    wake_as(state, session, why, By::Hand).await.map(|_| ())
+    wake_as(state, session, why, By::Hand, None)
+        .await
+        .map(|_| ())
 }
 
 /// Wakes a parked session like [`wake`], for news it has to act on (#539): once it has dealt with it and gone quiet,
@@ -1024,12 +1026,15 @@ pub async fn wake_for_news(
     session: &db::SessionRow,
     why: &str,
 ) -> anyhow::Result<()> {
-    wake_as(state, session, why, By::News).await.map(|_| ())
+    wake_as(state, session, why, By::News, None)
+        .await
+        .map(|_| ())
 }
 
 /// Wakes a parked session for its owner's press of Wake on a preview's parked page (ADR 34), unless, by the row read under
-/// the transition lock, it's deleted or archived or being archived: a preview never resumes an archive, which ends its
-/// logins. Whether it woke it.
+/// the transition lock, it's deleted or archived or being archived, or, checked under that lock too, `login` no
+/// longer holds: a preview never resumes an archive, which ends its logins, nor wakes for a login ended while it waited
+/// for the lock. Whether it woke it.
 pub async fn wake_from_preview(state: &AppState, session: &db::SessionRow) -> anyhow::Result<bool> {
     wake_as(
         state,
@@ -1052,6 +1057,7 @@ async fn wake_as(
     session: &db::SessionRow,
     why: &str,
     by: By,
+    login: Option<&crate::previews::Login>,
 ) -> anyhow::Result<bool> {
     let news = by == By::News;
     let requested = chrono::Utc::now();
@@ -1076,12 +1082,19 @@ async fn wake_as(
         if !may {
             tracing::info!(session = %current.id, why, "not waking an archived session");
         }
-        woke.store(may, std::sync::atomic::Ordering::Relaxed);
         may
+    };
+    let check = || async {
+        let holds = match login {
+            Some(login) => crate::previews::holds(&state.db, login).await?,
+            None => true,
+        };
+        woke.store(holds, std::sync::atomic::Ordering::Relaxed);
+        Ok(holds)
     };
     state
         .hub
-        .wake_if(session.id, may, || async {
+        .wake_if_checked(session.id, may, check, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
             state.traces.start_requested(session.id, why, requested);
             // Under the session's transition lock, which deleting parks it under too.

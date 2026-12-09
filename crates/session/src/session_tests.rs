@@ -5872,3 +5872,44 @@ async fn a_dropped_entry_takes_what_it_stored_with_it() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(shown(&h).await.doing, None);
 }
+
+#[tokio::test]
+async fn a_wake_checked_under_the_lock_after_waiting_for_it_turns_down_what_changed_meanwhile() {
+    let h = Harness::ready().await;
+    // Parking holds the session's transition lock until it's let go.
+    let (let_go, gone) = tokio::sync::oneshot::channel::<()>();
+    let parking = tokio::spawn({
+        let hub = h.hub.clone();
+        let id = h.id;
+        async move {
+            hub.park(id, || async {
+                let _ = gone.await;
+                Ok(())
+            })
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A wake that asks for the lock meanwhile, as a preview's does, whose login ends before it gets it (ADR 34).
+    let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waking = tokio::spawn({
+        let hub = h.hub.clone();
+        let id = h.id;
+        let revoked = revoked.clone();
+        async move {
+            hub.wake_if_checked(
+                id,
+                |_| true,
+                || async move { Ok(!revoked.load(std::sync::atomic::Ordering::SeqCst)) },
+                || async { panic!("placed a session whose check turned it down") },
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let_go.send(()).unwrap();
+    parking.await.unwrap().unwrap();
+    waking.await.unwrap().unwrap();
+    assert_eq!(h.phase().await, "parked");
+}
