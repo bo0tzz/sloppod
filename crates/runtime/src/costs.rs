@@ -40,7 +40,8 @@ const STARTED_WITHIN: chrono::Duration = chrono::Duration::hours(1);
 /// How old an account's fit may be for an estimate to be shown as a share of its window.
 const FIT_SHOWN: chrono::Duration = chrono::Duration::hours(24);
 
-/// The most items the model is asked to estimate each [`EVERY`], so the first estimates of a graph come spread out.
+/// The most items the model is asked to estimate each [`EVERY`], across replicas, so the first estimates of a graph come
+/// spread out.
 const ASKED_AT_ONCE: usize = 3;
 
 /// The agent whose cost counter is in dollars.
@@ -71,24 +72,17 @@ pub async fn run(state: AppState) {
 async fn estimate(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let window = chrono::Duration::from_std(EVERY).expect("a minute fits");
     loop {
         every.tick().await;
-        let due = match estimates::due(&state.db, Utc::now(), ASKED_AT_ONCE).await {
-            Ok(due) => due,
+        let taken = match estimates::take(&state.db, Utc::now(), ASKED_AT_ONCE, window).await {
+            Ok(taken) => taken,
             Err(e) => {
-                tracing::warn!(error = ?e, "looking for items to estimate");
+                tracing::warn!(error = ?e, "taking on items to estimate");
                 continue;
             }
         };
-        for ask in due {
-            match estimates::claim(&state.db, ask.item, Utc::now()).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    tracing::warn!(error = ?e, item = %ask.item, "taking an item on to estimate");
-                    continue;
-                }
-            }
+        for ask in taken {
             let reply = crate::inference::judge(
                 &state,
                 &ask.owner,
@@ -97,14 +91,16 @@ async fn estimate(state: AppState) {
                 &ask.prompt,
             )
             .await;
-            let Ok(reply) = reply else {
-                continue;
+            let kept = match reply.as_ref().ok().and_then(estimates::answer) {
+                Some(usd) => estimates::keep(&state.db, &ask, usd).await,
+                None => {
+                    if let Ok(reply) = &reply {
+                        tracing::warn!(item = %ask.item, %reply, "a cost estimate with no figure");
+                    }
+                    estimates::failed(&state.db, &ask).await
+                }
             };
-            let Some(usd) = estimates::answer(&reply) else {
-                tracing::warn!(item = %ask.item, %reply, "a cost estimate with no figure");
-                continue;
-            };
-            if let Err(e) = estimates::keep(&state.db, &ask, usd).await {
+            if let Err(e) = kept {
                 tracing::warn!(error = ?e, item = %ask.item, "keeping an item's estimate");
             }
         }

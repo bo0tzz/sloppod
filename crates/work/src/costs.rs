@@ -99,9 +99,11 @@ impl Costs {
         self.model.get(&item).copied()
     }
 
-    /// How many costed items have a model's estimate to compare with.
-    pub fn judged(&self) -> usize {
-        self.judged.len()
+    /// How many costed items have a model's estimate to compare with, and how many of those had it before their work
+    /// started.
+    pub fn judged(&self) -> (usize, usize) {
+        let started = self.judged.values().filter(|(_, started)| *started).count();
+        (self.judged.len(), started)
     }
 
     /// Whether a costed item has a model's estimate to compare with.
@@ -144,12 +146,21 @@ impl Costs {
         self.costed() >= ENOUGH
     }
 
-    /// The graph's estimate of an item, leaving the item's own cost out; `None` until the graph has [`ENOUGH`].
+    /// An item's estimate, leaving its own cost out, with the model's latest; `None` until the graph has [`ENOUGH`].
     pub fn estimate(&self, item: Uuid) -> Option<Estimate> {
         if !self.enough() {
             return None;
         }
         self.combined(item, self.model(item))
+    }
+
+    /// An item's estimate with `model` as the model's estimate of it, as it answered; `None` until the graph has
+    /// [`ENOUGH`].
+    pub fn estimate_with(&self, item: Uuid, model: Option<f64>) -> Option<Estimate> {
+        if !self.enough() {
+            return None;
+        }
+        self.combined(item, model)
     }
 
     /// The graph's estimate of `item` averaged with the model's estimate `model` (as it answered), corrected by the
@@ -364,17 +375,23 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
 /// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
 /// is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
-    let starting: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "select i.graph_id, i.id, min(w.linked_at) >= $1 from work_items i \
-         join work_session_items w on w.item_id = i.id \
-         where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
-         group by i.graph_id, i.id",
+    // With whether the model's estimate it has was asked before its first session was linked: one asked since is
+    // about the item as its work goes, not as it started.
+    let starting: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(
+        "with starting as ( \
+             select i.graph_id, i.id, min(w.linked_at) as linked_at from work_items i \
+             join work_session_items w on w.item_id = i.id \
+             where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
+             group by i.graph_id, i.id \
+         ) \
+         select s.graph_id, s.id, s.linked_at >= $1, coalesce(e.asked_at <= s.linked_at, false) from starting s \
+         left join work_item_estimates e on e.item_id = s.id and e.usd is not null",
     )
     .bind(since)
     .fetch_all(db)
     .await?;
     let mut graphs: HashMap<Uuid, Costs> = HashMap::new();
-    for (graph, item, recent) in starting {
+    for (graph, item, recent, asked_before) in starting {
         let (usd, model) = if recent {
             let costs = match graphs.entry(graph) {
                 std::collections::hash_map::Entry::Occupied(costs) => costs.into_mut(),
@@ -382,7 +399,8 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
                     entry.insert(load(db, graph).await?)
                 }
             };
-            (costs.estimate(item).map(|e| e.usd), costs.model(item))
+            let model = costs.model(item).filter(|_| asked_before);
+            (costs.estimate_with(item, model).map(|e| e.usd), model)
         } else {
             (None, None)
         };

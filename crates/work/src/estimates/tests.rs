@@ -177,6 +177,12 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
     }
     let open = item(&db, graph, None, "open", "to do").await;
     let now = Utc::now();
+    // Ranked the other way round from when they were made: the newest still go first.
+    sqlx::query("update work_items set rank = -rank where graph_id = $1")
+        .bind(graph)
+        .execute(&db)
+        .await
+        .unwrap();
 
     // The done items first, newest first, for the correction factor; then the open one.
     let due = super::due(&db, now, 100).await.unwrap();
@@ -223,12 +229,20 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
         keep(&db, ask, 2.0 * (1.0 + n as f64)).await.unwrap();
     }
     let costs = costs::load(&db, graph).await.unwrap();
-    assert_eq!(costs.judged(), 12);
+    assert_eq!(costs.judged(), (12, 0));
     assert_eq!(costs.factor(None), Some(0.5));
     let estimate = costs.estimate(open).unwrap();
     assert_eq!(estimate.graph_usd, 6.5);
     assert_eq!(estimate.model_usd, Some(3.0));
     assert!((estimate.usd - (6.5f64 * 3.0).sqrt()).abs() < 1e-9);
+    // Asking again fails: the graph's estimate stands alone, not the answer to what was asked before.
+    failed(&db, again).await.unwrap();
+    let estimate = costs::load(&db, graph)
+        .await
+        .unwrap()
+        .estimate(open)
+        .unwrap();
+    assert_eq!((estimate.usd, estimate.model_usd), (6.5, None));
     // No more done items are asked about while they have estimates.
     assert!(
         super::due(&db, now + Duration::hours(2), 100)
@@ -273,6 +287,21 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         role: Role::Related,
     };
     crate::add_link(&db, DEV, open, &new).await.unwrap();
+    // Another whose estimate comes back only after its first session is linked: it isn't the one its work started with.
+    let late = item(&db, graph, None, "late", "to do").await;
+    let session = sloppod_db::test_util::session(&db, "dev").await;
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Related,
+    };
+    crate::add_link(&db, DEV, late, &new).await.unwrap();
+    assert!(claim(&db, late, Utc::now()).await.unwrap());
+    sqlx::query("update work_item_estimates set usd = 16, hash = 'h' where item_id = $1")
+        .bind(late)
+        .execute(&db)
+        .await
+        .unwrap();
     costs::note_started(&db, now - Duration::hours(1))
         .await
         .unwrap();
@@ -287,4 +316,115 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     // The graph's $4 and the model's $16 corrected by a half to $8: about $5.66.
     assert!((started.unwrap() - (4.0f64 * 8.0).sqrt()).abs() < 1e-9);
     assert_eq!(model, Some(16.0));
+    // The late one started with the graph's alone.
+    assert_eq!(started_with(&db, late).await, (Some(4.0), None));
+}
+
+async fn started_with(db: &PgPool, item: Uuid) -> (Option<f64>, Option<f64>) {
+    sqlx::query_as("select started_usd, started_model_usd from work_item_costs where item_id = $1")
+        .bind(item)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn once_ten_items_had_an_estimate_before_their_work_started_done_ones_arent_asked_about(
+    db: PgPool,
+) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let mut done = Vec::new();
+    for n in 0..12 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        costed(&db, id, 4.0).await;
+        done.push(id);
+    }
+    let now = Utc::now();
+    for id in &done[..9] {
+        sqlx::query("insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, 4, 8)")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    // Nine: the other three are still asked about.
+    let due = super::due(&db, now, 100).await.unwrap();
+    assert_eq!(due.iter().filter(|a| a.done).count(), 3);
+    sqlx::query(
+        "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, 4, 8)",
+    )
+    .bind(done[9])
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(
+        super::due(&db, now, 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| !a.done)
+    );
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn replicas_ask_about_no_more_items_a_minute_between_them_than_one_would(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    for n in 0..12 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        costed(&db, id, 4.0).await;
+    }
+    let now = Utc::now();
+    let minute = Duration::minutes(1);
+    let first = take(&db, now, 3, minute).await.unwrap();
+    assert_eq!(first.len(), 3);
+    // Another replica, half a minute later, has no room left; a minute on, there is.
+    assert!(
+        take(&db, now + Duration::seconds(30), 3, minute)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let next = take(&db, now + Duration::seconds(61), 3, minute)
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 3);
+    assert!(next.iter().all(|a| first.iter().all(|f| f.item != a.item)));
+}
+
+#[test]
+fn the_same_graph_gives_the_same_prompt_each_time() {
+    // Candidates that tie on their text, more than there's room for.
+    let part = Uuid::now_v7();
+    let item = Uuid::now_v7();
+    let mut items = vec![
+        plain(part, None, "Part", ""),
+        plain(
+            item,
+            Some(part),
+            "Alpha beta gamma delta",
+            "epsilon zeta eta theta",
+        ),
+    ];
+    let mut actual = HashMap::new();
+    for n in 0..30 {
+        let id = Uuid::now_v7();
+        items.push(plain(
+            id,
+            Some(part),
+            "Alpha beta gamma delta",
+            &format!("epsilon zeta eta theta iota {n}"),
+        ));
+        actual.insert(id, 1.0 + n as f64);
+    }
+    let costs = Costs::new(items.iter().map(|i| (i.id, i.parent_id)), actual);
+    let prompt = Anchors::new(&costs, &items).prompt(&items[1]);
+    for _ in 0..20 {
+        assert_eq!(Anchors::new(&costs, &items).prompt(&items[1]), prompt);
+    }
 }

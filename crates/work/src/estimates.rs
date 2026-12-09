@@ -10,7 +10,7 @@
 //! spread across the range of costs: one from each doubling of dollars in turn, the oldest first, so that another
 //! item getting its cost seldom changes which they are.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -54,26 +54,73 @@ struct Kept {
     asked_at: DateTime<Utc>,
 }
 
+/// A graph whose items may be estimated, with what's needed to choose them and say what to ask.
+struct Graph {
+    owner: String,
+    costs: Costs,
+    items: Vec<Item>,
+    kept: HashMap<Uuid, Kept>,
+    /// Items whose first session is linked, but whose estimate when their work started isn't noted yet: an estimate
+    /// asked about them now would be taken for that one.
+    starting: HashSet<Uuid>,
+}
+
+impl Graph {
+    fn may_ask(&self, item: Uuid, now: DateTime<Utc>) -> bool {
+        self.kept
+            .get(&item)
+            .is_none_or(|k| k.asked_at <= now - AGAIN_AFTER)
+    }
+
+    fn ask(&self, anchors: &Anchors, item: &Item, done: bool) -> Ask {
+        let prompt = anchors.prompt(item);
+        Ask {
+            owner: self.owner.clone(),
+            item: item.id,
+            hash: hash(&prompt),
+            prompt,
+            done,
+        }
+    }
+
+    fn anchors(&self) -> Anchors<'_> {
+        Anchors::new(&self.costs, &self.items)
+    }
+
+    /// Its open and active items that may be asked about now.
+    fn open(&self, now: DateTime<Utc>) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(move |i| {
+            matches!(i.state.as_str(), "open" | "active")
+                && !self.starting.contains(&i.id)
+                && self.may_ask(i.id, now)
+        })
+    }
+}
+
 /// Up to `at_most` items due to be estimated, of every graph with enough costed items: done ones for the correction
-/// factor first, then those never estimated, then those whose estimate was asked about something else.
+/// factor first, then those never estimated (or whose last ask failed), then those whose estimate was asked about
+/// something else. Prompts are made only for the items returned, and for stale ones while there's room.
 pub async fn due(db: &PgPool, now: DateTime<Utc>, at_most: usize) -> sqlx::Result<Vec<Ask>> {
-    let graphs: Vec<(Uuid, String)> = sqlx::query_as(
+    if at_most == 0 {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<(Uuid, String)> = sqlx::query_as(
         "select g.id, g.owner from work_graphs g where exists ( \
            select 1 from work_items i join work_session_items w on w.item_id = i.id where i.graph_id = g.id) \
          order by g.id",
     )
     .fetch_all(db)
     .await?;
-    let mut backfill = Vec::new();
-    let mut fresh = Vec::new();
-    let mut stale = Vec::new();
-    for (graph, owner) in graphs {
+    let mut graphs = Vec::new();
+    for (graph, owner) in ids {
         let costs = costs::load(db, graph).await?;
         if !costs.enough() {
             continue;
         }
-        let items = crate::items(db, graph, None).await?;
-        let kept: HashMap<Uuid, Kept> = sqlx::query_as::<_, (Uuid, Option<String>, DateTime<Utc>)>(
+        let mut items = crate::items(db, graph, None).await?;
+        // The newest first: the backfill takes the items closest to how the graph's work goes now.
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        let kept = sqlx::query_as::<_, (Uuid, Option<String>, DateTime<Utc>)>(
             "select e.item_id, e.hash, e.asked_at from work_item_estimates e \
              join work_items i on i.id = e.item_id where i.graph_id = $1",
         )
@@ -83,52 +130,112 @@ pub async fn due(db: &PgPool, now: DateTime<Utc>, at_most: usize) -> sqlx::Resul
         .into_iter()
         .map(|(item, hash, asked_at)| (item, Kept { hash, asked_at }))
         .collect();
-        let may_ask = |item: Uuid| {
-            kept.get(&item)
-                .is_none_or(|k| k.asked_at <= now - AGAIN_AFTER)
-        };
-        let anchors = Anchors::new(&costs, &items);
-        let ask = |item: &Item, done: bool| {
-            let prompt = anchors.prompt(item);
-            Ask {
-                owner: owner.clone(),
-                item: item.id,
-                hash: hash(&prompt),
-                prompt,
-                done,
-            }
-        };
-        // The newest first: they're the closest to how the graph's work goes now.
-        let wanted = BACKFILL.saturating_sub(costs.judged());
-        backfill.extend(
-            items
-                .iter()
-                .rev()
-                .filter(|i| costs.actual(i.id).is_some() && !costs.is_judged(i.id) && may_ask(i.id))
-                .take(wanted)
-                .map(|i| ask(i, true)),
-        );
-        for item in items
+        let starting = sqlx::query_scalar(
+            "select distinct w.item_id from work_session_items w join work_items i on i.id = w.item_id \
+             where i.graph_id = $1 \
+               and not exists (select 1 from work_item_costs c where c.item_id = w.item_id)",
+        )
+        .bind(graph)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect();
+        graphs.push(Graph {
+            owner,
+            costs,
+            items,
+            kept,
+            starting,
+        });
+    }
+    let mut due = Vec::new();
+    for graph in &graphs {
+        let mut anchors = None;
+        let (judged, started) = graph.costs.judged();
+        // Once enough items had an estimate before their work started, the factor goes by those alone.
+        if started >= costs::FACTOR_FROM {
+            continue;
+        }
+        let wanted = BACKFILL.saturating_sub(judged);
+        let backfill = graph
+            .items
             .iter()
-            .filter(|i| matches!(i.state.as_str(), "open" | "active"))
-        {
-            if !may_ask(item.id) {
+            .filter(|i| {
+                graph.costs.actual(i.id).is_some()
+                    && !graph.costs.is_judged(i.id)
+                    && graph.may_ask(i.id, now)
+            })
+            .take(wanted);
+        for item in backfill {
+            if due.len() == at_most {
+                return Ok(due);
+            }
+            due.push(graph.ask(anchors.get_or_insert_with(|| graph.anchors()), item, true));
+        }
+    }
+    for graph in &graphs {
+        let mut anchors = None;
+        for item in graph.open(now) {
+            if graph
+                .kept
+                .get(&item.id)
+                .and_then(|k| k.hash.as_ref())
+                .is_some()
+            {
                 continue;
             }
-            let asking = ask(item, false);
-            match kept.get(&item.id).and_then(|k| k.hash.as_deref()) {
-                None => fresh.push(asking),
-                Some(hash) if hash != asking.hash => stale.push(asking),
-                Some(_) => {}
+            if due.len() == at_most {
+                return Ok(due);
+            }
+            due.push(graph.ask(anchors.get_or_insert_with(|| graph.anchors()), item, false));
+        }
+    }
+    for graph in &graphs {
+        let mut anchors = None;
+        for item in graph.open(now) {
+            let Some(kept) = graph.kept.get(&item.id).and_then(|k| k.hash.as_ref()) else {
+                continue;
+            };
+            if due.len() == at_most {
+                return Ok(due);
+            }
+            let asking = graph.ask(anchors.get_or_insert_with(|| graph.anchors()), item, false);
+            if *kept != asking.hash {
+                due.push(asking);
             }
         }
     }
-    Ok(backfill
-        .into_iter()
-        .chain(fresh)
-        .chain(stale)
-        .take(at_most)
-        .collect())
+    Ok(due)
+}
+
+/// How many items were taken on to be asked about since `since`, by any replica.
+async fn asked_since(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<usize> {
+    let n: i64 = sqlx::query_scalar("select count(*) from work_item_estimates where asked_at > $1")
+        .bind(since)
+        .fetch_one(db)
+        .await?;
+    Ok(n as usize)
+}
+
+/// Takes on the items to ask about now, up to `at_most` in any `every`, across replicas: they're chosen and claimed
+/// under a lock, and those any replica took on within `every` count against it.
+pub async fn take(
+    db: &PgPool,
+    now: DateTime<Utc>,
+    at_most: usize,
+    every: chrono::Duration,
+) -> sqlx::Result<Vec<Ask>> {
+    let _held = sloppod_base::locks::LOCKS
+        .lock(db, "sloppod.cost-estimates")
+        .await?;
+    let room = at_most.saturating_sub(asked_since(db, now - every).await?);
+    let mut taken = Vec::new();
+    for ask in due(db, now, room).await? {
+        if claim(db, ask.item, now).await? {
+            taken.push(ask);
+        }
+    }
+    Ok(taken)
 }
 
 /// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another.
@@ -159,6 +266,18 @@ pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Notes that asking about `ask` failed: the item has no model's estimate until it's asked again, after the hour, so
+/// the graph's stands alone rather than an answer to what it was asked before.
+pub async fn failed(db: &PgPool, ask: &Ask) -> sqlx::Result<()> {
+    sqlx::query(
+        "update work_item_estimates set usd = null, hash = null, done = false where item_id = $1",
+    )
+    .bind(ask.item)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// The figure in the model's reply, `{"estimate_usd": …}`, if it's a sensible one.
 pub fn answer(reply: &serde_json::Value) -> Option<f64> {
     reply["estimate_usd"]
@@ -178,16 +297,17 @@ fn hash(prompt: &str) -> String {
 /// A costed item given as an anchor, with its cost.
 type Anchor = (Uuid, f64);
 
-/// What anchors are chosen from: a graph's items, their costs, and their text as TF-IDF vectors.
+/// What anchors are chosen from: a graph's items, their costs, and their text as TF-IDF vectors. The vectors are
+/// summed in the order of their words, so the same text scores the same each time and its prompt keeps its hash.
 pub struct Anchors<'a> {
     costs: &'a Costs,
     items: HashMap<Uuid, &'a Item>,
-    vectors: HashMap<Uuid, HashMap<String, f64>>,
+    vectors: HashMap<Uuid, BTreeMap<String, f64>>,
 }
 
 impl<'a> Anchors<'a> {
     pub fn new(costs: &'a Costs, items: &'a [Item]) -> Self {
-        let words: HashMap<Uuid, HashMap<String, f64>> = items
+        let words: HashMap<Uuid, BTreeMap<String, f64>> = items
             .iter()
             .map(|item| {
                 (
@@ -210,7 +330,7 @@ impl<'a> Anchors<'a> {
         let vectors = words
             .iter()
             .map(|(id, counts)| {
-                let mut vector: HashMap<String, f64> = counts
+                let mut vector: BTreeMap<String, f64> = counts
                     .iter()
                     .map(|(word, tf)| (word.clone(), tf * idf[word]))
                     .filter(|(_, w)| *w > 0.0)
@@ -361,8 +481,8 @@ fn bin(cost: f64) -> usize {
 }
 
 /// How often each word comes in a text: lowercase runs of letters and digits, of two characters or more.
-fn counts(text: &str) -> HashMap<String, f64> {
-    let mut counts = HashMap::new();
+fn counts(text: &str) -> BTreeMap<String, f64> {
+    let mut counts = BTreeMap::new();
     for word in text
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 2)
