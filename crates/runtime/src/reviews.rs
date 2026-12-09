@@ -950,7 +950,8 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     } else if verdict == "pass" {
         format!(
             "sloppod: your proposal ({about}) passed review: {summary} {next}, with these optional points \
-             attached:\n\n{}",
+             attached. If you'll address any of them, withdraw it now and propose again once they're addressed: \
+             new commits make an approved pull request fail to open.\n\n{}",
             findings_text(&findings)
         )
     } else {
