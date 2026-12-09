@@ -105,6 +105,19 @@ mod migration_tests {
         .await
         .unwrap();
 
+        let graph = Uuid::now_v7();
+        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
+            .bind(graph)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("insert into autopilot_settings (graph_id, grants) values ($1, $2)")
+            .bind(graph)
+            .bind(json!([{"capability": "github"}, {"capability": "branch"}]))
+            .execute(&db)
+            .await
+            .unwrap();
+
         // Another owner, with every start of its id taken already: a count follows the first 8.
         let crowded = Uuid::parse_str("0123abcd-ef01-7000-8000-000000000001").unwrap();
         let hex = crowded.simple().to_string();
@@ -156,6 +169,13 @@ mod migration_tests {
         assert_eq!(
             scalar("select name from capability_definitions where id = '0123abcd-ef01-7000-8000-000000000001'").await,
             "branch-0123abcd-1"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, serde_json::Value>("select grants from autopilot_settings")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            json!([{"capability": "github"}, {"capability": renamed}])
         );
     }
 }

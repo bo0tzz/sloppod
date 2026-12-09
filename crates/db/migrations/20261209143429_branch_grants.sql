@@ -1,7 +1,8 @@
 -- `branch` becomes a built-in capability (ADR 2, 2026-12-09). An owner's own capability already named `branch` keeps
 -- working under a name of its own that's free for them: `branch-` and the shortest start of its id's hex digits (8
 -- to 25) that's free, or else `branch-<first 8>-<n>` for the first n that is. Its sessions' grants of it, the grant
--- requests for it and the standing approvals of those move with it, so none of them comes to mean the built-in.
+-- requests for it, the standing approvals of those and autopilot's starting grants move with it, so none of them
+-- comes to mean the built-in.
 do $$
 declare
     d record;
@@ -30,6 +31,14 @@ begin
               and payload->'params'->>'definition' = d.id::text;
         update standing_approvals set target = renamed
             where kind = 'sloppod.grant.request' and target = 'branch' and owner = d.owner;
+        -- The starting grants autopilot gives the sessions of this owner's graphs name it too.
+        update autopilot_settings s set grants = (
+            select jsonb_agg(
+                case when e->>'capability' = 'branch' then jsonb_set(e, '{capability}', to_jsonb(renamed)) else e end
+                order by i)
+            from jsonb_array_elements(s.grants) with ordinality as t(e, i))
+        from work_graphs w
+        where w.id = s.graph_id and w.owner = d.owner and s.grants @> '[{"capability": "branch"}]';
         update capability_definitions set name = renamed where id = d.id;
     end loop;
 end $$;
