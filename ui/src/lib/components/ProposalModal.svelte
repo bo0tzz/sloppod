@@ -25,6 +25,7 @@
     type IssuesPayload,
     type IssueUpdate,
     type IssueUpdatesPayload,
+    type MergePayload,
     type Proposal,
     type ProposalDetail,
     type ProposalEdits,
@@ -103,6 +104,7 @@
   let drafts = $state<(IssueDraft & { file: boolean })[]>([]);
 
   const pr = $derived(shown.kind === 'github.pr.create' ? (shown.payload as PullRequestPayload) : null);
+  const merge = $derived(shown.kind === 'github.pr.merge' ? (shown.payload as MergePayload) : null);
   const grant = $derived(shown.kind === 'sloppod.repo.grant' ? (shown.payload as RepoGrantPayload) : null);
   const issues = $derived(shown.kind === 'github.issue.create' ? (shown.payload as IssuesPayload) : null);
   // Updates to pull requests are shown like updates to issues: the same fields, and a draft can be marked ready.
@@ -321,7 +323,7 @@
 <Dialog
   title={proposalKinds[kind]?.title ?? 'Proposal'}
   icon={summary.icon}
-  size={pr || stack ? 'giant' : issues || skill ? 'large' : 'medium'}
+  size={pr || stack || merge ? 'giant' : issues || skill ? 'large' : 'medium'}
   onClose={requestClose}
   onEscapeKeydown={onEscape}
 >
@@ -432,6 +434,8 @@
           {@render pullRequest(detail, pr)}
         {:else if stack}
           {@render stackedPullRequests(detail, stack)}
+        {:else if merge}
+          {@render mergeProposal(detail, merge)}
         {:else if issues}
           {@render issueList()}
         {:else if issueUpdates}
@@ -769,6 +773,54 @@
   {/if}
 
   {#if detail}
+    <PullRequestChanges diff={detail.diff ?? ''} commits={detail.commits ?? []} bind:wrap={wrapLines} />
+  {:else}
+    {@render loadingChanges()}
+  {/if}
+{/snippet}
+
+{#snippet mergeProposal(detail: ProposalDetail | null, merge: MergePayload)}
+  <div class="flex flex-col gap-2" data-testid="merge-proposal">
+    <Heading tag="h2" size="tiny" data-testid="proposal-title">
+      <a href={merge.url} target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 underline">
+        #{merge.number} {merge.title}
+        <Icon icon={mdiOpenInNew} aria-hidden />
+      </a>
+    </Heading>
+    <Text size="small">
+      Sets it to merge once its required checks pass, at <code class="font-mono">{merge.head_sha.slice(0, 7)}</code>{#if merge.author}, by {merge.author}{/if}.
+      {#if merge.reviewed_sha}
+        Its change moved since it was approved at <code class="font-mono">{merge.reviewed_sha.slice(0, 7)}</code>.
+      {/if}
+    </Text>
+    {#if merge.body.trim()}
+      <div class="bg-light-100 rounded-xl p-3 text-sm">
+        <Markdown text={merge.body} />
+      </div>
+    {/if}
+  </div>
+
+  {#if detail}
+    {#if merge.reviewed_sha}
+      <section class="flex flex-col gap-2" data-testid="interdiff">
+        <Heading tag="h3" size="tiny">What changed since it was approved</Heading>
+        {#if detail.interdiff_error !== undefined}
+          <Text color="muted" size="small">The change approved before couldn't be read ({detail.interdiff_error}); the whole change is below.</Text>
+        {:else if !detail.interdiff?.trim()}
+          <Text color="muted" size="small">Nothing in the change itself: only what it's based on moved.</Text>
+        {:else}
+          {@const files = parseUnifiedDiff(detail.interdiff)}
+          {#if files === null}
+            <pre class="bg-light-100 max-h-[60dvh] overflow-auto rounded-lg p-3 font-mono text-xs">{detail.interdiff}</pre>
+          {:else}
+            <Text color="muted" size="small">Lines of the change added (+) or dropped (−) since then, file by file.</Text>
+            {#each files as file, index (index)}
+              <DiffView diff={file} wrap={wrapLines} />
+            {/each}
+          {/if}
+        {/if}
+      </section>
+    {/if}
     <PullRequestChanges diff={detail.diff ?? ''} commits={detail.commits ?? []} bind:wrap={wrapLines} />
   {:else}
     {@render loadingChanges()}

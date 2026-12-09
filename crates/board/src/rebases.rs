@@ -1,7 +1,8 @@
 //! Keeps auto-merge on through a push that only brings a pull request up to date (#106). A push to the head of a
 //! pull request set to merge itself turns that off, since new commits haven't been reviewed (ADR 3). Once the push
 //! has landed, the change the pull request makes is compared with the one that was reviewed: if it's the same, as
-//! after a rebase or a merge of the base, auto-merge goes back on, pinned to the new head.
+//! after a rebase or a merge of the base, auto-merge goes back on, pinned to the new head. If it isn't, the runtime
+//! proposes it to merge again at the new head (`Reapprove`), for a person to approve what changed.
 //!
 //! Pushes to a branch are admitted one at a time, each numbered as it is, and auto-merge only goes back on for the
 //! latest, with the branch held so no push is admitted meanwhile. A push still landing never merges unreviewed.
@@ -156,9 +157,25 @@ impl Pulls for GitHubApp {
     }
 }
 
-pub async fn run(state: AppState, mut rechecks: mpsc::UnboundedReceiver<Recheck>) {
+/// Has a person approve again a pull request whose change a push changed: the runtime proposes it to merge at the new
+/// head. Returns what to tell the session.
+#[async_trait]
+pub trait Reapprove: Send + Sync {
+    async fn reapprove(
+        &self,
+        state: &AppState,
+        recheck: &Recheck,
+        pull: u64,
+    ) -> anyhow::Result<String>;
+}
+
+pub async fn run(
+    state: AppState,
+    mut rechecks: mpsc::UnboundedReceiver<Recheck>,
+    reapprove: std::sync::Arc<dyn Reapprove>,
+) {
     while let Some(recheck) = rechecks.recv().await {
-        let state = state.clone();
+        let (state, reapprove) = (state.clone(), reapprove.clone());
         tokio::spawn(async move {
             let span = sloppod_github::acting_span(
                 &recheck.session.to_string(),
@@ -197,7 +214,22 @@ pub async fn run(state: AppState, mut rechecks: mpsc::UnboundedReceiver<Recheck>
             let outcomes = recheck_push(&state.rechecks, app.as_ref(), &recheck, LANDING, POLL)
                 .instrument(span)
                 .await;
-            for (pull, outcome) in outcomes {
+            for (pull, mut outcome) in outcomes {
+                if outcome == Outcome::Changed {
+                    match reapprove.reapprove(&state, &recheck, pull).await {
+                        Ok(text) => {
+                            state.hub.notify(recheck.session, text).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(repo = %recheck.repo, pull, error = %e, "proposing a changed pull request to merge again");
+                            outcome = Outcome::Off(format!(
+                                "the change it makes isn't the one that was reviewed, and it couldn't be proposed to merge \
+                                 again ({e:#})"
+                            ));
+                        }
+                    }
+                }
                 if let Some(text) = notice(&recheck.repo, &recheck.branch, pull, &outcome) {
                     state.hub.notify(recheck.session, text).await;
                 }
@@ -210,6 +242,8 @@ pub async fn run(state: AppState, mut rechecks: mpsc::UnboundedReceiver<Recheck>
 enum Outcome {
     /// The change is the one that was reviewed; auto-merge is on again.
     Kept,
+    /// The change isn't the one that was reviewed: auto-merge stays off, and it's proposed to merge again.
+    Changed,
     /// Auto-merge stays off, for this reason.
     Off(String),
     /// A later push to the branch was admitted; its own recheck says what happened.
@@ -221,6 +255,8 @@ fn notice(repo: &str, branch: &str, pull: u64, outcome: &Outcome) -> Option<Stri
     match outcome {
         // What was expected: nothing for the agent to do, and a notice would cost an idle session a turn.
         Outcome::Kept => None,
+        // Told by what proposes it again.
+        Outcome::Changed => None,
         Outcome::Off(why) => Some(format!(
             "sloppod: `{branch}` is the head of {pull_ref}, which was set to merge once its checks pass. After \
              your push {why}, so auto-merge is off and it needs merging by hand. {} It's at {}.",
@@ -235,6 +271,7 @@ fn notice(repo: &str, branch: &str, pull: u64, outcome: &Outcome) -> Option<Stri
 enum Checked {
     /// Its change is the one reviewed; auto-merge can go back on for this node id.
     Matches(String),
+    Changed,
     Off(String),
     Superseded,
 }
@@ -295,6 +332,7 @@ async fn recheck_push(
                     Err(e) => Outcome::Off(format!("it couldn't be set to merge again ({e:#})")),
                 }
             }
+            Checked::Changed => Outcome::Changed,
             Checked::Off(why) => Outcome::Off(why),
             Checked::Superseded => Outcome::Superseded,
         };
@@ -335,9 +373,7 @@ async fn check_pull(
     let base = pull["base"]["ref"].as_str().unwrap_or_default();
     let diff = github.diff(&recheck.repo, base, &recheck.sha).await?;
     if fingerprint(&diff).as_deref() != Some(reviewed) {
-        return Ok(Checked::Off(
-            "the change it makes isn't the one that was reviewed".into(),
-        ));
+        return Ok(Checked::Changed);
     }
     Ok(Checked::Matches(
         pull["node_id"].as_str().unwrap_or_default().to_owned(),
@@ -443,6 +479,8 @@ index 3333333..4444444 100644
                 .contains("After your push it's no longer open, so auto-merge is off")
         );
         assert_eq!(notice("o/r", "s", 7, &Outcome::Superseded), None);
+        // What proposes it to merge again tells the session.
+        assert_eq!(notice("o/r", "s", 7, &Outcome::Changed), None);
     }
 
     /// A fake GitHub with one pull request, #7, whose head moves to whatever `heads` says next on each lookup.
@@ -547,12 +585,12 @@ index 3333333..4444444 100644
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-    async fn any_other_change_leaves_it_off(db: PgPool) {
+    async fn any_other_change_leaves_it_off_to_be_approved_again(db: PgPool) {
         let rechecks = rechecks(&db).await;
         let recheck = push(&rechecks, "b").await;
         let github = Fake::new(&["b"], &REVIEWED.replace("let c = 4", "let c = 5"));
         let outcomes = recheck_push(&rechecks, &github, &recheck, QUICK * 100, QUICK).await;
-        assert!(matches!(outcomes[..], [(7, Outcome::Off(_))]));
+        assert_eq!(outcomes, [(7, Outcome::Changed)]);
         assert_eq!(github.calls(), ["diff b"]);
     }
 
@@ -654,10 +692,10 @@ index 3333333..4444444 100644
         );
         // Auto-merge goes back on only if the change is still the one reviewed.
         let changed = Fake::new(&["c"], &REVIEWED.replace("let c = 4", "let c = 5"));
-        assert!(matches!(
-            recheck_push(&other, &changed, &next, QUICK * 100, QUICK).await[..],
-            [(7, Outcome::Off(_))]
-        ));
+        assert_eq!(
+            recheck_push(&other, &changed, &next, QUICK * 100, QUICK).await,
+            [(7, Outcome::Changed)]
+        );
         assert!(changed.calls().iter().all(|c| !c.starts_with("enable")));
     }
 

@@ -133,6 +133,7 @@ export const proposalKinds: Record<string, { title: string; plural: string; exec
   'github.issue.create': { title: 'Issues proposal', plural: 'Issues', executed: 'Filed' },
   'github.issue.update': { title: 'Issue updates', plural: 'Issue updates', executed: 'Updated' },
   'github.pr.update': { title: 'Pull request updates', plural: 'Pull request updates', executed: 'Updated' },
+  'github.pr.merge': { title: 'Set to merge', plural: 'Merges', executed: 'Set to merge' },
   'sloppod.repo.grant': { title: 'Repository access', plural: 'Repository access', executed: 'Granted' },
   'sloppod.repo.act_as_owner': { title: 'Acting as you', plural: 'Acting as you', executed: 'Granted' },
   'sloppod.grant.request': { title: 'Grant request', plural: 'Grant requests', executed: 'Granted' },
@@ -209,6 +210,13 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
         label: 'Pull request',
         title: payloadText(payload.title),
         detail: `${payloadText(payload.repo)}: ${payloadText(payload.head)} → ${payloadText(payload.base)}`,
+        icon: mdiSourcePull,
+      };
+    case 'github.pr.merge':
+      return {
+        label: payload.reviewed_sha ? 'Merge again' : 'Merge',
+        title: `#${String(payload.number)} ${payloadText(payload.title)}`,
+        detail: `${payloadText(payload.repo)}: ${payloadText(payload.head)} at ${payloadText(payload.head_sha).slice(0, 7)} → ${payloadText(payload.base)}`,
         icon: mdiSourcePull,
       };
     case 'github.stack.create': {

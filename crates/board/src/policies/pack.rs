@@ -385,7 +385,6 @@ pub(crate) mod tests {
         (data, sha)
     }
 
-
     #[test]
     fn a_delta_builds_no_more_than_it_declares_or_is_allowed() {
         let base = b"0123456789".to_vec();

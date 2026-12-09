@@ -5,6 +5,7 @@ mod code_review;
 mod grant_request;
 mod issue_updates;
 mod issues;
+mod merge;
 mod pull_request;
 mod pull_request_updates;
 mod repo_access;
@@ -34,6 +35,7 @@ pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
 pub use grant_request::GrantRequest;
 pub use issue_updates::IssueUpdates;
 pub use issues::Issues;
+pub use merge::{MERGE, Merge, Reapproving};
 use pull_request::{Landing, stack_layers};
 pub use pull_request::{PullRequest, Stack};
 pub use pull_request_updates::PullRequestUpdates;
@@ -59,6 +61,7 @@ pub fn builtin(
     proposals.register(Arc::new(Issues::new(credentials.clone())));
     proposals.register(Arc::new(IssueUpdates::new(credentials.clone())));
     proposals.register(Arc::new(PullRequestUpdates::new(credentials.clone())));
+    proposals.register(Arc::new(Merge::new(credentials.clone(), pushes.clone())));
     proposals.register(Arc::new(CodeReview::new(credentials.clone())));
     proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
@@ -1403,19 +1406,35 @@ async fn watch_client(
 
 /// Watches a stack that's set to merge itself until it has: if a layer moves from the commit that was proposed,
 /// however it got there, its auto-merge goes off and the session hears why. Checking at each delivery about a layer and
-/// polling narrow the time a moved layer could merge; they don't rule it out. Other proposals are left alone.
+/// polling narrow the time a moved layer could merge; they don't rule it out. A pull request set to merge by a
+/// `github.pr.merge` whose head isn't a branch of the session's (`watch_head`), so pushes to it don't go through the
+/// push guard, is watched as a stack of one, and once it moves it's proposed to merge again. Other proposals are left
+/// alone.
 pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
     let result = proposal.result.clone().unwrap_or_default();
-    if proposal.kind != "github.stack.create" || result["auto_merge"] != true {
+    let single = proposal.kind == MERGE;
+    let watched = if single {
+        result["watch_head"] == true
+    } else {
+        proposal.kind == "github.stack.create"
+    };
+    if !watched || result["auto_merge"] != true {
         return;
     }
-    let pulls = result["pull_requests"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let (pulls, heads): (Vec<Value>, Vec<&Value>) = if single {
+        (vec![result.clone()], vec![&proposal.payload])
+    } else {
+        (
+            result["pull_requests"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            stack_layers(&proposal.payload).iter().collect(),
+        )
+    };
     let layers: Vec<(u64, String)> = pulls
         .iter()
-        .zip(stack_layers(&proposal.payload))
+        .zip(heads)
         .filter_map(|(pull, layer)| {
             Some((
                 pull["number"].as_u64()?,
@@ -1453,6 +1472,21 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
             match checked {
                 Ok(StackWatch::Done) => return,
                 Ok(StackWatch::Holding) => {}
+                Ok(StackWatch::Moved(number)) if single => {
+                    let text = match moved_head(&state, session_id, &repo, number).await {
+                        Ok(text) => text,
+                        Err(e) => format!(
+                            "sloppod: {} has new commits since it was approved to merge, so its auto-merge is now \
+                             off, and it couldn't be proposed to merge again ({e:#}), so it needs merging by hand. {} \
+                             It's at {}.",
+                            crate::pulls::pull_ref(&repo, number),
+                            crate::pulls::TELL_THE_USER,
+                            crate::pulls::pull_url(&repo, number)
+                        ),
+                    };
+                    state.hub.notify(session_id, text).await;
+                    return;
+                }
                 Ok(StackWatch::Moved(number)) => {
                     state
                         .hub
@@ -1475,6 +1509,22 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
             }
         }
     });
+}
+
+/// Proposes a pull request set to merge by a `github.pr.merge` to merge again at its head now, which moved by a push the
+/// push guard didn't see.
+async fn moved_head(
+    state: &AppState,
+    session_id: Uuid,
+    repo: &str,
+    number: u64,
+) -> anyhow::Result<String> {
+    let Some((app, span)) = watch_client(state, session_id, repo).await? else {
+        anyhow::bail!("its session is gone");
+    };
+    let pull = app.pull(repo, number).instrument(span).await?;
+    let sha = pull["head"]["sha"].as_str().unwrap_or_default();
+    merge::reapprove(state, session_id, repo, number, sha, merge::Why::Moved).await
 }
 
 /// Watches a pull request that was approved to merge itself but opened onto another branch, until GitHub has moved

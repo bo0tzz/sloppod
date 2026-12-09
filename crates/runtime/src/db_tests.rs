@@ -1947,6 +1947,47 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
             .contains("already has")
     );
 
+    // Only a person grants a branch: no standing approval covers it.
+    assert!(kind.standing_target(Some("branch")).is_err());
+    assert!(!kind.standing_approves(&pull) && !kind.standing_approves(&forced));
+    // Granted once, however approvals race; a raise whose grant is gone fails rather than granting force.
+    let other = Grant::new(
+        "branch",
+        json!({"repo": "o/r", "branch": "feat/y", "force": false}),
+    );
+    assert!(db::grant_branch(&db, id, &other, None).await.unwrap());
+    assert!(!db::grant_branch(&db, id, &other, None).await.unwrap());
+    let raise = ask(json!({"repo": "o/r", "branch": "feat/y", "force": true}))
+        .await
+        .unwrap();
+    let before = context().await;
+    sqlx::query(
+        "delete from session_grants where session_id = $1 and params->>'branch' = 'feat/y'",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let gone = kind
+        .execute(&before, Uuid::now_v7(), &raise)
+        .await
+        .unwrap_err();
+    assert!(gone.0.contains("is gone"), "{}", gone.0);
+    assert_eq!(may_push(&context().await, "o/r", "feat/y"), None);
+    // An owner's own capability named `branch`, from before it was built in, doesn't stand in for it.
+    sqlx::query(
+        "insert into capability_definitions (id, owner, name, description, mcp_url) \
+         values ($1, 'dev', 'branch', 'mine', 'http://mcp.example/')",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&db)
+    .await
+    .unwrap();
+    let builtin = ask(json!({"repo": "o/r", "branch": "feat/z"}))
+        .await
+        .unwrap();
+    assert_eq!(builtin["params"]["branch"], "feat/z");
+
     // What can't be asked for.
     for (params, why) in [
         (

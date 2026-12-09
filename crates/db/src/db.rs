@@ -727,11 +727,19 @@ const OPENED_PULLS: &str = "\
     from proposals p, jsonb_array_elements(p.result->'pull_requests') pull \
     where p.kind = 'github.stack.create' and p.status = 'executed' and pull ? 'number'";
 
-/// The open pull requests the runtime opened, from executed pull request and stack proposals, of sessions that
-/// aren't stopped or deleted. One last seen merged or closed isn't watched any more.
+/// The pull requests the runtime set to merge for a session (`github.pr.merge`), in [`OPENED_PULLS`]'s shape and ending in
+/// `union` to go before it: watched like those it opened, but not counted as the session's work landing.
+const SET_TO_MERGE: &str = "\
+    select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number, \
+      p.created_at as proposed_at \
+    from proposals p where p.kind = 'github.pr.merge' and p.status = 'executed' and p.result ? 'number' \
+    union ";
+
+/// The open pull requests the runtime opened or set to merge ([`SET_TO_MERGE`]), of sessions that aren't stopped or
+/// deleted. One last seen merged or closed isn't watched any more.
 pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "with opened as ({OPENED_PULLS}) \
+        "with opened as ({SET_TO_MERGE}{OPENED_PULLS}) \
          select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed, w.updated_at as observed_at \
          from opened o \
          join sessions s on s.id = o.session_id \
@@ -2476,28 +2484,74 @@ pub async fn proposals_with_status(
     .await
 }
 
-/// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
+/// The executions that set pull request `$2` of repository `$1` to merge, the one in effect first: opened with
+/// auto-merge, or set to merge later (`github.pr.merge`).
+const APPROVED_TO_MERGE: &str = "from proposals where status = 'executed' and lower(payload->>'repo') = lower($1) \
+     and (result->>'number')::bigint = $2 \
+     and (kind = 'github.pr.merge' or (kind = 'github.pr.create' and (payload->>'auto_merge')::boolean)) \
+     order by decided_at desc nulls last, created_at desc limit 1";
+
+/// The fingerprint of the change a pull request made when it was last approved to merge itself, if it was and that
+/// approval has one: one without (a binary change, a diff that couldn't be read) leaves none, not an older one.
 pub async fn pull_fingerprint(
     db: impl sqlx::PgExecutor<'_>,
     repo: &str,
     number: u64,
 ) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar(
-        "select result->>'fingerprint' from proposals where kind = 'github.pr.create' and status = 'executed' \
-         and lower(payload->>'repo') = lower($1) and (result->>'number')::bigint = $2 \
-         and result ? 'fingerprint' order by created_at desc limit 1",
-    )
+    let found: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select result->>'fingerprint' {APPROVED_TO_MERGE}"
+    )))
+    .bind(repo)
+    .bind(number as i64)
+    .fetch_optional(db)
+    .await?;
+    Ok(found.flatten())
+}
+
+/// The head commit a pull request was last approved to merge itself at, if it was, from the approval
+/// [`pull_fingerprint`] reads.
+pub async fn pull_approved_head(
+    db: impl sqlx::PgExecutor<'_>,
+    repo: &str,
+    number: u64,
+) -> sqlx::Result<Option<String>> {
+    let found: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select payload->>'head_sha' {APPROVED_TO_MERGE}"
+    )))
+    .bind(repo)
+    .bind(number as i64)
+    .fetch_optional(db)
+    .await?;
+    Ok(found.flatten())
+}
+
+/// An undecided proposal to set pull request `number` of `repo` to merge, if there is one.
+pub async fn undecided_merge_proposal(
+    db: &PgPool,
+    repo: &str,
+    number: u64,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals where kind = 'github.pr.merge' \
+         and status in ('pending', 'in_review', 'changes_requested') and lower(payload->>'repo') = lower($1) \
+         and (payload->>'number')::bigint = $2 order by created_at desc limit 1"
+    )))
     .bind(repo)
     .bind(number as i64)
     .fetch_optional(db)
     .await
 }
 
-/// Stacks that were set to merge themselves; the watch on each ends at its first check once it has merged.
+/// Stacks that were set to merge themselves, and pull requests set to merge by the latest `github.pr.merge` of each whose
+/// head the push guard doesn't see (`watch_head`); the watch on each ends at its first check once it has merged.
 pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {PROPOSAL_COLUMNS} from proposals where kind = 'github.stack.create' and status = 'executed' \
-         and (result->>'auto_merge')::boolean"
+        "select {PROPOSAL_COLUMNS} from proposals p where status = 'executed' and (result->>'auto_merge')::boolean \
+         and (kind = 'github.stack.create' or (kind = 'github.pr.merge' and (result->>'watch_head')::boolean \
+           and not exists (select 1 from proposals later where later.kind = 'github.pr.merge' \
+             and later.status = 'executed' and later.created_at > p.created_at \
+             and lower(later.payload->>'repo') = lower(p.payload->>'repo') \
+             and later.payload->'number' = p.payload->'number')))"
     )))
     .fetch_all(db)
     .await
