@@ -48,10 +48,20 @@ fn builder(config: &BlobsS3) -> anyhow::Result<AmazonS3Builder> {
             )?)
             .with_allow_http(endpoint.starts_with("http://"));
     }
-    if let (Some(id), Some(secret)) = (&config.access_key_id, &config.secret_access_key) {
-        builder = builder
-            .with_access_key_id(id)
-            .with_secret_access_key(secret);
+    let given = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
+    match (
+        given(&config.access_key_id),
+        given(&config.secret_access_key),
+    ) {
+        (Some(id), Some(secret)) => {
+            builder = builder
+                .with_access_key_id(id)
+                .with_secret_access_key(secret);
+        }
+        (None, None) => {}
+        _ => anyhow::bail!(
+            "the bucket's access key id and secret access key go together: one is set without the other"
+        ),
     }
     Ok(builder)
 }
@@ -136,13 +146,18 @@ impl BlobStore for S3 {
 }
 
 /// Writes, reads back and deletes a blob of its own, so a runtime whose bucket is missing, unreachable or read-only
-/// says so as it starts rather than when a session first shows a file. Once the write has gone through, the blob is
-/// deleted whatever the read did, so a runtime that restarts on a failed check doesn't leave one behind each time.
+/// says so as it starts rather than when a session first shows a file. The blob is deleted whatever the write and the read
+/// did, so a runtime that restarts on a failed check doesn't leave one behind each time.
 pub async fn check(store: &dyn BlobStore) -> anyhow::Result<()> {
     let key = BlobKey::parse(&format!("health/{}", Uuid::new_v4()))?;
     let written = b"sloppod".to_vec();
     let read = async {
-        within(WRITE_TIMEOUT, "writing", store.put(&key, written.clone())).await?;
+        // A write that failed or timed out may still have gone through, so it's cleaned up after too.
+        if let Err(error) = within(WRITE_TIMEOUT, "writing", store.put(&key, written.clone())).await
+        {
+            let _ = within(DELETE_TIMEOUT, "deleting", store.delete(&key)).await;
+            return Err(error);
+        }
         let read = within(READ_TIMEOUT, "reading back", store.get(&key)).await;
         let deleted = within(DELETE_TIMEOUT, "deleting", store.delete(&key)).await;
         let read = read?;
@@ -344,6 +359,57 @@ mod tests {
                 .unwrap(),
             [],
             "the check's blob is gone"
+        );
+    }
+
+    #[test]
+    fn an_access_key_needs_both_halves() {
+        let mut id_only = config(None, true);
+        id_only.secret_access_key = None;
+        let mut secret_only = config(None, true);
+        secret_only.access_key_id = Some(String::new());
+        for half in [id_only, secret_only] {
+            let error = builder(&half).unwrap_err().to_string();
+            assert!(error.contains("go together"), "{error}");
+        }
+        let mut neither = config(None, true);
+        (neither.access_key_id, neither.secret_access_key) = (None, None);
+        assert!(builder(&neither).is_ok(), "the provider's own credentials");
+    }
+
+    #[tokio::test]
+    async fn a_write_that_failed_after_going_through_is_cleaned_up() {
+        #[derive(Default)]
+        struct LateWrites(sloppod_contracts::blob::Memory);
+        #[async_trait]
+        impl BlobStore for LateWrites {
+            fn manifest(&self) -> Manifest {
+                Manifest::builtin("late")
+            }
+            async fn put(&self, key: &BlobKey, bytes: Vec<u8>) -> Result<()> {
+                self.0.put(key, bytes).await?;
+                Err(Error::new("connection reset"))
+            }
+            async fn get(&self, key: &BlobKey) -> Result<Option<Vec<u8>>> {
+                self.0.get(key).await
+            }
+            async fn delete(&self, key: &BlobKey) -> Result<()> {
+                self.0.delete(key).await
+            }
+            async fn list(&self, prefix: &BlobKey) -> Result<Vec<BlobEntry>> {
+                self.0.list(prefix).await
+            }
+        }
+        let store = LateWrites::default();
+        let error = format!("{:#}", check(&store).await.unwrap_err());
+        assert!(error.contains("connection reset"), "{error}");
+        assert_eq!(
+            store
+                .0
+                .list(&BlobKey::parse("health").unwrap())
+                .await
+                .unwrap(),
+            []
         );
     }
 }
