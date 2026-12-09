@@ -857,6 +857,36 @@ pub async fn save_pull_watch(
     Ok(())
 }
 
+/// The owner's highlights of stuck pull requests (#706) that nothing watches any more, as `(repo, number, highlight)`:
+/// the watch's last session that isn't stopped or deleted went, so no check will take them back.
+pub async fn unwatched_owner_highlights(db: &PgPool) -> sqlx::Result<Vec<(String, i64, Value)>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with opened as ({OPENED_PULLS}) \
+         select w.repo, w.number, w.observed->'owner_highlight' from pull_watches w \
+         where jsonb_typeof(w.observed->'owner_highlight') = 'object' and not exists ( \
+           select 1 from opened o join sessions s on s.id = o.session_id \
+           where o.repo = w.repo and o.number = w.number and s.phase <> 'stopped' and s.deleted_at is null)"
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// Forgets a watched pull request's owner highlight, once it's taken back.
+pub async fn forget_owner_highlight(
+    db: impl sqlx::PgExecutor<'_>,
+    repo: &str,
+    number: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "update pull_watches set observed = observed - 'owner_highlight' where repo = $1 and number = $2",
+    )
+    .bind(repo)
+    .bind(number)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn active_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where phase not in ('stopped', 'parked')"

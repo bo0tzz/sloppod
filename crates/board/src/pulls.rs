@@ -515,6 +515,24 @@ impl Failures {
     }
 }
 
+/// Takes back the owner's highlights of stuck pull requests that nothing watches any more (#706), since no check will:
+/// the watch's last session was deleted or stopped. Taking one back and forgetting it are the same however often
+/// they're done, so replicas doing it at once need no claim.
+async fn retract_unwatched(state: &AppState) -> anyhow::Result<()> {
+    for (repo, number, shown) in db::unwatched_owner_highlights(&state.db).await? {
+        let shown: OwnerHighlight = serde_json::from_value(shown)?;
+        let why = "nothing watches the pull request any more";
+        let mut tx = state.db.begin().await?;
+        let row = db::retract_open_highlight(&mut *tx, shown.on, shown.id, why).await?;
+        db::forget_owner_highlight(&mut *tx, &repo, number).await?;
+        tx.commit().await?;
+        if let Some(row) = row {
+            state.hub.broadcast_highlight(&row.to_api());
+        }
+    }
+    Ok(())
+}
+
 async fn poll(
     state: &AppState,
     failures: &mut Failures,
@@ -528,6 +546,9 @@ async fn poll(
             return;
         }
     };
+    if let Err(e) = retract_unwatched(state).await {
+        tracing::warn!(error = ?e, "taking back highlights of pull requests nothing watches");
+    }
     checked.retain(|(repo, number), _| {
         watched
             .iter()
@@ -702,6 +723,7 @@ async fn save(
     let archived = (owner.make.is_some() || seen.owner_highlight.is_some())
         && db::archived_for_news(&mut *tx, pull.session_id).await?;
     let make = owner.make.filter(|_| archived);
+    let pointed = seen.owner_highlight.clone();
     // Stale, replaced, or its session resumed, so it's told itself.
     if (owner.retract || make.is_some() || !archived)
         && let Some(old) = seen.owner_highlight.take()
@@ -727,7 +749,8 @@ async fn save(
         });
         rows.push(row);
     }
-    if changed || !rows.is_empty() {
+    // Saved whenever the pointer moved, even when what it pointed at was seen already and so not taken back.
+    if changed || seen.owner_highlight != pointed {
         db::save_pull_watch(
             &mut *tx,
             &pull.repo,
@@ -1747,5 +1770,102 @@ mod tests {
         // Another session's watch took the pull request over: the old one is stale, and its owner offered one.
         let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::now_v7());
         assert!(retract && make.is_some());
+    }
+
+    /// A highlight the owner saw before the session was resumed is forgotten all the same, so archiving it again gives
+    /// a new one; and one whose watch lost its last session is listed for taking back, since no check will.
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn the_owners_highlight_is_forgotten_once_seen_and_when_nothing_watches(
+        db: sqlx::PgPool,
+    ) {
+        let session = opened(&db, 7).await;
+        let pull = db::watched_pulls(&db).await.unwrap().remove(0);
+        let replica = uuid::Uuid::now_v7();
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+        let key = [watch_key(&pull)];
+        let claim = claims::take(&db, kinds::PULL_WATCH, &key, replica)
+            .await
+            .unwrap()[&key[0]];
+        let archive = |archived: bool| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "update sessions set archive_started_at = case when $2 then now() end where id = $1",
+                )
+                .bind(session)
+                .bind(archived)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        };
+        let observed = || async {
+            let observed: Value = sqlx::query_scalar(
+                "select observed from pull_watches where repo = 'o/r' and number = 7",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            serde_json::from_value::<Seen>(observed).unwrap()
+        };
+        let stuck = OwnerAlert {
+            on: session,
+            make: Some("o/r#7 looks stuck"),
+            retract: false,
+        };
+        let seen = observe(None, &blocked_without_checks());
+        archive(true).await;
+        let made = save(&db, &pull, claim, &seen, true, &stuck).await.unwrap();
+        db::mark_highlight_seen(&db, session, made[0].id)
+            .await
+            .unwrap();
+        archive(false).await;
+        let none = OwnerAlert {
+            on: session,
+            ..OwnerAlert::default()
+        };
+        let taken = save(&db, &pull, claim, &observed().await, false, &none)
+            .await
+            .unwrap();
+        assert!(taken.is_empty(), "seen, so nothing to take back");
+        assert_eq!(observed().await.owner_highlight, None, "but forgotten");
+        archive(true).await;
+        let kept = observed().await;
+        let (make, _) = owner_plan(
+            "o/r",
+            7,
+            &kept,
+            at("2026-12-09T00:00:00Z"),
+            Some(chrono::Duration::minutes(15)),
+            session,
+        );
+        assert!(make.is_some(), "archived again, the owner is told again");
+        let again = save(&db, &pull, claim, &kept, false, &stuck).await.unwrap();
+        assert_eq!(again.len(), 1);
+
+        assert!(
+            db::unwatched_owner_highlights(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sqlx::query("update sessions set deleted_at = now() where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        let unwatched = db::unwatched_owner_highlights(&db).await.unwrap();
+        assert_eq!(unwatched.len(), 1);
+        let shown: OwnerHighlight = serde_json::from_value(unwatched[0].2.clone()).unwrap();
+        assert_eq!(shown.id, again[0].id);
+        db::forget_owner_highlight(&db, "o/r", 7).await.unwrap();
+        assert!(
+            db::unwatched_owner_highlights(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
