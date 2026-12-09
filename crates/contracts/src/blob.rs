@@ -12,14 +12,15 @@ use uuid::Uuid;
 use crate::{Error, Manifest, Result};
 
 /// Where a blob lives in the store: segments joined by `/`. Each segment is letters, digits, `.`, `_` and `-`, and
-/// isn't `.` or `..`, so a key means the same in every store (an S3 key, a file path) and can't climb out of a prefix.
+/// isn't `.` or `..`, so a key means the same in every store (an S3 key, a file path) and can't climb out of a prefix. At
+/// most [`MAX_KEY_BYTES`] long.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct BlobKey(String);
 
 impl BlobKey {
     pub fn parse(key: &str) -> Result<Self> {
-        if key.split('/').all(segment) {
+        if key.len() <= MAX_KEY_BYTES && key.split('/').all(segment) {
             Ok(Self(key.to_owned()))
         } else {
             Err(Error::new(format!("not a blob key: {key:?}")))
@@ -48,6 +49,9 @@ impl BlobKey {
             .is_some_and(|rest| rest.starts_with('/'))
     }
 }
+
+/// The longest key S3 takes, in bytes; keys are ASCII, so that's characters, separators included.
+pub const MAX_KEY_BYTES: usize = 1024;
 
 fn segment(part: &str) -> bool {
     !part.is_empty()
@@ -245,6 +249,13 @@ mod tests {
             assert!(BlobKey::parse(bad).is_err(), "{bad:?}");
         }
         assert!(serde_json::from_str::<BlobKey>(r#""shown/../x""#).is_err());
+        let longest = format!("{}/{}", "a".repeat(500), "b".repeat(MAX_KEY_BYTES - 501));
+        assert_eq!(longest.len(), MAX_KEY_BYTES);
+        assert!(BlobKey::parse(&longest).is_ok());
+        assert!(
+            BlobKey::parse(&format!("{longest}c")).is_err(),
+            "longer than S3 takes"
+        );
         let session = Uuid::new_v4();
         let shown = BlobKey::shown(session, Uuid::new_v4());
         assert!(BlobKey::parse(shown.as_str()).is_ok());
