@@ -242,16 +242,23 @@ async fn send(sink: &mut Sink, message: &FromSupervisor) -> anyhow::Result<()> {
 }
 
 /// Reads the link while the supervisor is busy preparing the pod, until the runtime asks for a fresh launch
-/// (`RetryLaunch`); fails once it closes, or is silent for [`LINK_TIMEOUT`] since `heard`, which it keeps.
+/// (`RetryLaunch`); fails once it closes. With `heard`, which it keeps, also once it's silent for [`LINK_TIMEOUT`]
+/// since then: while waiting to try again, when nothing would be cut off.
 async fn listen(
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-    heard: &mut tokio::time::Instant,
+    mut heard: Option<&mut tokio::time::Instant>,
 ) -> anyhow::Result<()> {
     loop {
-        let message = tokio::time::timeout_at(*heard + LINK_TIMEOUT, stream.next())
-            .await
-            .context("no word from the runtime")?;
-        *heard = tokio::time::Instant::now();
+        let message = match heard.as_deref_mut() {
+            Some(heard) => {
+                let message = tokio::time::timeout_at(*heard + LINK_TIMEOUT, stream.next())
+                    .await
+                    .context("no word from the runtime")?;
+                *heard = tokio::time::Instant::now();
+                message
+            }
+            None => stream.next().await,
+        };
         heartbeat();
         match message {
             Some(Ok(Message::Text(text))) => {
@@ -270,14 +277,13 @@ async fn listen(
 async fn listening<T>(
     work: impl std::future::Future<Output = T>,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-    heard: &mut tokio::time::Instant,
     relaunch: &mut bool,
 ) -> anyhow::Result<T> {
     tokio::pin!(work);
     loop {
         tokio::select! {
             done = &mut work => return Ok(done),
-            asked = listen(stream, heard) => {
+            asked = listen(stream, None) => {
                 asked?;
                 *relaunch = true;
             }
@@ -720,10 +726,9 @@ async fn launch_agent(
 ) -> anyhow::Result<Agent> {
     // Asked for a fresh launch before or while an attempt ran: if it fails, the next comes from the next link's
     // launch, at once.
-    let mut heard = tokio::time::Instant::now();
     let (mut child, mut stages, missing, agent_env, client) = loop {
         if let Some(due) = retries.due() {
-            if relaunch || wait_to_retry(due, sink, stream, &mut heard).await? {
+            if relaunch || wait_to_retry(due, sink, stream).await? {
                 // The next link's launch has what changed, e.g. the grants, and is tried at once.
                 retries.now();
                 return Err(Relaunch.into());
@@ -741,7 +746,6 @@ async fn launch_agent(
         let prepared = listening(
             prepare(args, launch, sink, &mut stages),
             stream,
-            &mut heard,
             &mut relaunch,
         )
         .await
@@ -751,7 +755,6 @@ async fn launch_agent(
             let missing = listening(
                 wait_for_endpoints(&client, &launch.wait_for, sink),
                 stream,
-                &mut heard,
                 &mut relaunch,
             )
             .await
@@ -848,13 +851,13 @@ impl std::error::Error for Relaunch {}
 
 /// Waits until `due` to prepare the pod again, saying how long in the session's status; whether the runtime asked for
 /// a fresh launch sooner (`RetryLaunch`), as the user sent a message or the grants changed. Fails if the link closes or
-/// is silent for [`LINK_TIMEOUT`] since `heard`.
+/// is silent for [`LINK_TIMEOUT`] meanwhile.
 async fn wait_to_retry(
     due: tokio::time::Instant,
     sink: &mut Sink,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-    heard: &mut tokio::time::Instant,
 ) -> anyhow::Result<bool> {
+    let mut heard = tokio::time::Instant::now();
     loop {
         let remaining = due.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -869,7 +872,7 @@ async fn wait_to_retry(
         .await?;
         tokio::select! {
             _ = tokio::time::sleep(retries::until_told(remaining)) => {}
-            asked = listen(stream, heard) => {
+            asked = listen(stream, Some(&mut heard)) => {
                 asked.context("the link failed while waiting to prepare the pod again")?;
                 tracing::info!("asked to prepare the pod again now");
                 return Ok(true);
@@ -1242,7 +1245,7 @@ async fn prepare(
 
     if let Some(repo) = &launch.repo {
         let dir = Path::new(&repo.path);
-        if !dir.join(".git").exists() || cloning_marker(repo).exists() {
+        if !dir.join(".git").exists() {
             let _ = send(
                 sink,
                 &FromSupervisor::Status {
@@ -1338,29 +1341,10 @@ async fn prepare(
     Ok(env)
 }
 
-/// Clones the session's repository into its path and puts it on the session's branch. A clone that was cut off (its
-/// link dropped while preparing the pod, say) is started over: it's marked as under way until it's done.
+/// Clones the session's repository into its path and puts it on the session's branch.
 async fn clone_checkout(env: &[(String, String)], home: &str, repo: &Repo) -> anyhow::Result<()> {
-    let marker = cloning_marker(repo);
-    // Only with the .git our clone made: git refuses to clone into a directory with files, which are left alone.
-    if marker.exists() && Path::new(&repo.path).join(".git").exists() {
-        tracing::warn!(path = %repo.path, "starting over a clone that was cut off");
-        std::fs::remove_dir_all(&repo.path)
-            .with_context(|| format!("removing the clone cut off at {}", repo.path))?;
-    }
-    write_file(&marker, b"")?;
     run_cmd(env, home, "git", &["clone", &repo.clone_url, &repo.path]).await?;
-    check_out_session_branch(env, repo, false).await?;
-    std::fs::remove_file(&marker)?;
-    Ok(())
-}
-
-/// Marks a clone of `repo` as under way, beside its checkout.
-fn cloning_marker(repo: &Repo) -> PathBuf {
-    PathBuf::from(format!(
-        "{}.sloppod-cloning",
-        repo.path.trim_end_matches('/')
-    ))
+    check_out_session_branch(env, repo, false).await
 }
 
 /// What taking over a copied checkout took.
@@ -1467,7 +1451,6 @@ async fn check_out_session_branch(
             &remote_branch,
         ])
         .stdout(Stdio::null())
-        .kill_on_drop(true)
         .status()
         .await?
         .success();
@@ -1613,7 +1596,6 @@ async fn git_output(env: &[(String, String)], cwd: &str, args: &[&str]) -> anyho
         .envs(env.iter().cloned())
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .kill_on_drop(true)
         .output()
         .await
         .context("running git")?;
@@ -1784,7 +1766,6 @@ async fn run_cmd(
         .envs(env.iter().cloned())
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("running {program}"))?;
@@ -2119,48 +2100,6 @@ mod copied_workspace_tests {
 
     async fn out(env: &[(String, String)], repo: &Path, args: &[&str]) -> String {
         git_output(env, repo.to_str().unwrap(), args).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn files_where_the_clone_goes_are_left_alone() {
-        let root = scratch("populated-clone");
-        let (origin, _, env) = parent_checkout(&root).await;
-        let path = root.join("child");
-        let repo = repo_for(&origin, &path, "sloppod/child", None);
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("work"), "x").unwrap();
-
-        // Git refuses, and refuses again on the next attempt, which finds the marker of the first.
-        for _ in 0..2 {
-            assert!(
-                clone_checkout(&env, root.to_str().unwrap(), &repo)
-                    .await
-                    .is_err()
-            );
-            assert!(path.join("work").exists());
-        }
-    }
-
-    #[tokio::test]
-    async fn a_clone_cut_off_is_started_over() {
-        let root = scratch("cut-off-clone");
-        let (origin, _, env) = parent_checkout(&root).await;
-        let path = root.join("child");
-        let repo = repo_for(&origin, &path, "sloppod/child", None);
-        // What a clone left as its future was dropped: a .git, marked as under way.
-        std::fs::create_dir_all(path.join(".git")).unwrap();
-        std::fs::write(path.join("half"), "x").unwrap();
-        std::fs::write(cloning_marker(&repo), "").unwrap();
-
-        clone_checkout(&env, root.to_str().unwrap(), &repo)
-            .await
-            .unwrap();
-        assert!(!path.join("half").exists());
-        assert!(!cloning_marker(&repo).exists());
-        assert_eq!(
-            out(&env, &path, &["branch", "--show-current"]).await.trim(),
-            "sloppod/child"
-        );
     }
 
     #[tokio::test]
@@ -2596,19 +2535,11 @@ mod retry_tests {
     #[tokio::test]
     async fn waiting_says_when_and_ends_when_due_or_asked() {
         let (mut sink, mut stream, mut runtime) = link().await;
-        let mut heard = tokio::time::Instant::now();
         let past = tokio::time::Instant::now();
-        assert!(
-            !wait_to_retry(past, &mut sink, &mut stream, &mut heard)
-                .await
-                .unwrap()
-        );
+        assert!(!wait_to_retry(past, &mut sink, &mut stream).await.unwrap());
 
         let due = tokio::time::Instant::now() + Duration::from_secs(300);
-        let waiting =
-            tokio::spawn(
-                async move { wait_to_retry(due, &mut sink, &mut stream, &mut heard).await },
-            );
+        let waiting = tokio::spawn(async move { wait_to_retry(due, &mut sink, &mut stream).await });
         assert_eq!(
             status(&mut runtime).await,
             "preparing the pod failed; trying again in 5 min"
@@ -2623,7 +2554,7 @@ mod retry_tests {
     #[tokio::test]
     async fn a_fresh_launch_asked_for_during_an_attempt_is_kept_for_after_it() {
         let (_sink, mut stream, mut runtime) = link().await;
-        let (mut heard, mut relaunch) = (tokio::time::Instant::now(), false);
+        let mut relaunch = false;
         let (told_tx, told) = tokio::sync::oneshot::channel::<()>();
         let attempt = async move {
             tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
@@ -2632,7 +2563,7 @@ mod retry_tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             runtime
         };
-        let mut runtime = listening(attempt, &mut stream, &mut heard, &mut relaunch)
+        let mut runtime = listening(attempt, &mut stream, &mut relaunch)
             .await
             .unwrap();
         told.await.unwrap();
@@ -2640,13 +2571,7 @@ mod retry_tests {
 
         // Closing the link fails what's being done.
         runtime.close(None).await.unwrap();
-        let failed = listening(
-            std::future::pending::<()>(),
-            &mut stream,
-            &mut heard,
-            &mut relaunch,
-        )
-        .await;
+        let failed = listening(std::future::pending::<()>(), &mut stream, &mut relaunch).await;
         assert!(failed.is_err());
     }
 
@@ -2654,8 +2579,11 @@ mod retry_tests {
     async fn a_silent_link_counts_as_dead() {
         let (_sink, mut stream, _runtime) = link().await;
         let mut heard = tokio::time::Instant::now() - LINK_TIMEOUT;
-        let silent =
-            tokio::time::timeout(Duration::from_secs(5), listen(&mut stream, &mut heard)).await;
+        let silent = tokio::time::timeout(
+            Duration::from_secs(5),
+            listen(&mut stream, Some(&mut heard)),
+        )
+        .await;
         assert!(silent.unwrap().is_err());
     }
 }
