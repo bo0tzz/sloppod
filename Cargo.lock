@@ -4457,7 +4457,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
- "diffy",
  "extism",
  "flate2",
  "futures",
