@@ -15,6 +15,7 @@ use sloppod_protocol::api::{
 };
 use uuid::Uuid;
 
+pub(crate) use crate::starting::{accessible_repos, default_title, derive_repo, refusal};
 pub use sloppod_base::api_error::{ApiError, ApiResult, bad_request, not_found};
 
 use crate::proposals::{self, DecideError, Verdict};
@@ -767,64 +768,8 @@ async fn revoke_grant(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
-pub(crate) async fn accessible_repos(state: &AppState, user: &str) -> Vec<String> {
-    let Ok(app) = state.credentials.github(user).await else {
-        return Vec::new();
-    };
-    app.repos().await.unwrap_or_else(|e| {
-        tracing::warn!(%user, error = %e, "listing the GitHub App's repositories");
-        Vec::new()
-    })
-}
-
 async fn repos(State(state): State<AppState>, User(user): User) -> impl IntoResponse {
     Json(accessible_repos(&state, &user).await)
-}
-
-pub(crate) fn default_title(prompt: &str) -> String {
-    let line = prompt
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("New session")
-        .trim();
-    match line.char_indices().nth(80) {
-        Some((i, _)) => format!("{}…", &line[..i]),
-        None => line.to_owned(),
-    }
-}
-
-/// The repository a first message is about: one named as `owner/name`, or a bare name that matches exactly
-/// one accessible repository. Sessions don't need one (ADR 1).
-pub(crate) fn derive_repo(prompt: &str, repos: &[String]) -> Option<String> {
-    let text = prompt.to_lowercase();
-    let words: Vec<&str> = text
-        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')))
-        .map(|w| w.trim_matches(|c: char| matches!(c, '.' | '/')))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let named = |repo: &&String| {
-        let repo = repo.to_lowercase();
-        words.iter().any(|w| {
-            w.trim_end_matches(".git") == repo
-                || w.contains(&format!("/{repo}/"))
-                || w.ends_with(&format!("/{repo}"))
-        })
-    };
-    let full: Vec<&String> = repos.iter().filter(named).collect();
-    if let [repo] = full.as_slice() {
-        return Some((*repo).clone());
-    }
-    let bare: Vec<&String> = repos
-        .iter()
-        .filter(|repo| {
-            let name = repo.rsplit('/').next().unwrap_or_default().to_lowercase();
-            words.iter().any(|w| w.trim_end_matches("'s") == name)
-        })
-        .collect();
-    match bare.as_slice() {
-        [repo] => Some((*repo).clone()),
-        _ => None,
-    }
 }
 
 /// The most images a first message carries, as the UI allows for any message.
@@ -1520,18 +1465,6 @@ fn added(
     match result {
         crate::definitions::Added::Done(definition) => Ok(definition),
         refused => Err(refusal(refused, name, reference)),
-    }
-}
-
-/// Why an offered server wasn't added, or can't be granted as `name`.
-pub(crate) fn refusal(refused: crate::definitions::Added, name: &str, reference: &str) -> ApiError {
-    use crate::definitions::Added;
-    match refused {
-        Added::NotOffered => ApiError::not_found(format!("no source offers {reference}")),
-        Added::Taken | Added::Done(_) => {
-            ApiError::conflict(format!("you have a capability called {name} already"))
-        }
-        Added::Invalid(why) => bad_request(why),
     }
 }
 

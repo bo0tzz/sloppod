@@ -4305,6 +4305,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-lifecycle"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "k8s-openapi",
+ "kube",
+ "opentelemetry",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-board",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sloppod-provisions",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-observe"
 version = "0.1.1"
 dependencies = [
@@ -4325,6 +4362,40 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "sloppod-proposals"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "diffy",
+ "futures",
+ "opentelemetry",
+ "serde_json",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-board",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-lifecycle",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sloppod-provisions",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -4419,7 +4490,9 @@ dependencies = [
  "sloppod-db",
  "sloppod-enforcer",
  "sloppod-github",
+ "sloppod-lifecycle",
  "sloppod-observe",
+ "sloppod-proposals",
  "sloppod-protocol",
  "sloppod-provisions",
  "sloppod-session",

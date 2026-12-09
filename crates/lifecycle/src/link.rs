@@ -32,7 +32,7 @@ use crate::traces::StartStage;
 use crate::{AppState, db};
 
 pub use sloppod_session::agent::{AgentConn, RpcError, from_agent};
-pub(crate) use sloppod_state::identity::authenticate;
+pub use sloppod_state::identity::authenticate;
 
 pub const REPO_DIR: &str = "/workspace/repo";
 /// Where sessions without a repository work.
@@ -41,7 +41,7 @@ pub const WORK_DIR: &str = "/workspace/work";
 /// Where other repositories the session was given are cloned.
 pub const REPOS_DIR: &str = "/workspace/repos";
 
-pub(crate) fn work_dir(session: &db::SessionRow) -> &'static str {
+pub fn work_dir(session: &db::SessionRow) -> &'static str {
     if session.repo.is_some() {
         REPO_DIR
     } else {
@@ -50,7 +50,7 @@ pub(crate) fn work_dir(session: &db::SessionRow) -> &'static str {
 }
 
 /// The session of the pod whose token a request carries, or the response refusing it.
-pub(crate) async fn calling_session(
+pub async fn calling_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Uuid, (StatusCode, String)> {
@@ -415,8 +415,8 @@ pub async fn agent_context(state: &AppState, session: &db::SessionRow) -> AgentC
         endpoints: endpoints.clone(),
         // A review session's instructions are the reviewer's own, not the ones the owner's sessions work by.
         instructions: match session.kind {
-            SessionKind::Review => Some(crate::reviews::INSTRUCTIONS.to_owned()),
-            SessionKind::Work => crate::tags::session_instructions(&state.db, &session.owner, session.id)
+            SessionKind::Review => Some(crate::reviewer::INSTRUCTIONS.to_owned()),
+            SessionKind::Work => sloppod_db::tags::session_instructions(&state.db, &session.owner, session.id)
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(session = %session.id, error = %e, "reading the session's instructions");
@@ -515,7 +515,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             agent.started_as(&running.ready);
             state.hub.adopt_agent(session_id, &agent, running).await;
             agent.set_up();
-            crate::secrets::deliver(&state, session_id).await;
+            crate::sealed::deliver(&state, session_id).await;
             // The grants may have changed while the link was down.
             if agent.takes_git_identities() {
                 let (state, agent, session) = (state.clone(), agent.clone(), session.clone());
@@ -621,7 +621,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state.traces.prepared(session_id, &stages);
                 agent.started_without(missing);
                 agent.set_up();
-                crate::secrets::deliver(&state, session_id).await;
+                crate::sealed::deliver(&state, session_id).await;
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
@@ -790,7 +790,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 replaced,
                 error,
             } => {
-                crate::secrets::written(&state, session_id, id, replaced, error).await;
+                crate::sealed::written(&state, session_id, id, replaced, error).await;
             }
             FromSupervisor::StreamFailed { id, reason } => {
                 state.dialbacks.failed(id, session_id, reason);
@@ -822,20 +822,20 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
 
 /// The transcript files a retry is pending for after a storage error, so each has at most one (#350).
 #[derive(Clone, Default)]
-pub(crate) struct PendingResyncs(Arc<Mutex<std::collections::HashSet<String>>>);
+pub struct PendingResyncs(Arc<Mutex<std::collections::HashSet<String>>>);
 
 impl PendingResyncs {
     /// Whether to schedule a retry for `name`: not if one is pending already.
-    pub(crate) fn schedule(&self, name: &str) -> bool {
+    pub fn schedule(&self, name: &str) -> bool {
         self.0.lock().expect("resyncs lock").insert(name.to_owned())
     }
 
-    pub(crate) fn pending(&self, name: &str) -> bool {
+    pub fn pending(&self, name: &str) -> bool {
         self.0.lock().expect("resyncs lock").contains(name)
     }
 
     /// The retry for `name` is being sent: a failure from here on is the new transfer's, and schedules another.
-    pub(crate) fn fired(&self, name: &str) {
+    pub fn fired(&self, name: &str) {
         self.0.lock().expect("resyncs lock").remove(name);
     }
 }
@@ -847,7 +847,7 @@ const RESYNC_AFTER_ERROR: Duration = Duration::from_secs(5);
 /// When to ask the supervisor for the whole of a transcript file again, after storing a piece of it: at once when the
 /// piece was out of step with the stored copy, after a while when it couldn't be stored. The supervisor counts a piece
 /// as synced once it's sent, so a lost last piece would otherwise never come again (#350).
-pub(crate) fn resync_after(stored: &sqlx::Result<bool>) -> Option<Duration> {
+pub fn resync_after(stored: &sqlx::Result<bool>) -> Option<Duration> {
     match stored {
         Ok(true) => None,
         Ok(false) => Some(Duration::ZERO),
@@ -857,7 +857,7 @@ pub(crate) fn resync_after(stored: &sqlx::Result<bool>) -> Option<Duration> {
 
 /// Stores a piece of a transcript sync; returns whether it was in step with the stored copy. A replacement that comes
 /// in several pieces is staged, so the stored copy stays whole until the last piece is in.
-pub(crate) async fn store_transcript_piece(
+pub async fn store_transcript_piece(
     db: &sqlx::PgPool,
     session: Uuid,
     staging: &mut HashMap<String, u64>,
@@ -1020,7 +1020,7 @@ async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str)
 /// in, before anything is awaited. Keeping it and telling the UIs can be slow — a link that is being replaced, a store
 /// that is busy — and a report they hold up mustn't look newer than one that came in after it, or an old report
 /// decides over the newer one's word (`Hub::on_disk_report`).
-pub(crate) async fn keep_disk(
+pub async fn keep_disk(
     db: &sqlx::PgPool,
     hub: &Arc<Hub>,
     id: Uuid,
@@ -1039,7 +1039,7 @@ pub(crate) async fn keep_disk(
 /// Keeps how full a session's context is, from a `usage_update` its agent sent (`used` and `size`, in tokens, #508), and
 /// tells the UIs when that changed. `at` is when it came in, taken before anything waits: the hook is called in the
 /// order the updates arrive.
-pub(crate) async fn keep_context(
+pub async fn keep_context(
     db: &sqlx::PgPool,
     hub: &Arc<Hub>,
     id: Uuid,
