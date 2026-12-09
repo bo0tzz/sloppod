@@ -6,16 +6,22 @@
     "ask_user/breaking-change": 1,
     "ask_user/control-task-covers-it": 1,
     "ask_user/control-plain-question": 1,
+    "check/cheap-check-not-offered": 1,
+    "check/control-expensive-follow-up": 1,
     "highlight/review-passed": 1,
     "highlight/answer-in-a-one-thing-session": 1,
-    "highlight/control-user-must-act": 0.17,
-    "highlight/control-serious-finding": 1,
+    "highlight/control-user-must-act": 0.13,
+    "highlight/control-serious-finding": 0.71,
     "judge/reports-sub-session-moved-on": 1,
     "judge/reports-sub-session-next-step": 1,
+    "judge/reports-what-others-must-do": 0.75,
     "judge/control-empty-promise": 1,
     "judge/control-promise-beside-a-proposal": 1,
     "judge/control-sub-session-asked-its-parent": 1,
     "judge/control-sub-session-done-unreported": 1,
-    "judge/reports-what-others-must-do": 0.13
+    "pull_request/closes-its-issue": 0.86,
+    "pull_request/control-part-of-its-issue": 1,
+    "reply/answer-after-closing-tools": 1,
+    "reply/control-still-finishes": 1
   }
 }

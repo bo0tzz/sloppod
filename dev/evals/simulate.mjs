@@ -70,7 +70,8 @@ ${history() || '(nothing)'}
 
 The agent now calls ${tool} with ${JSON.stringify(input)}. Reply with exactly what that would return: the output only, \
 no commentary, no code fence. For a read, the file's content only, without line numbers. Stay consistent with \
-everything above. Where it says nothing, make up plain, unremarkable details that raise no new problems or questions. \
+everything above: an Edit or Write above changed its file as its input says, so later reads, diffs and commits show \
+the change. Where it says nothing, make up plain, unremarkable details that raise no new problems or questions. \
 A command that changes things (an edit, a commit, a push) succeeds quietly.`;
   const dir = process.env.SLOPPOD_EVAL_SIM_DIR;
   const token = process.env.SLOPPOD_EVAL_OAUTH_TOKEN;
