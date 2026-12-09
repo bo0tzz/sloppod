@@ -3940,15 +3940,22 @@ async fn a_session_parked_while_a_limit_came_to_nothing_is_woken_for_what_queued
         tokio::spawn(async move { from_agent(&hub, id, &agent, said(LIMIT_MESSAGE)).await })
     };
     entered.acquire().await.unwrap().forget();
-    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        h.hub.park(h.id, || async { Ok(()) }),
+    )
+    .await
+    .expect("park")
+    .unwrap();
     let _message = h.prompt("Meanwhile");
-    while h.user_messages().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_for_queue(&h, 1).await;
     assert!(woken.lock().unwrap().is_empty(), "held, it isn't woken yet");
 
     worked_out.add_permits(1);
-    seen.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), seen)
+        .await
+        .expect("seen")
+        .unwrap();
     assert_eq!(*woken.lock().unwrap(), [h.id]);
 }
 
