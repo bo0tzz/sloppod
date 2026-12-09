@@ -6470,3 +6470,38 @@ async fn when_the_agent_was_last_heard_from_is_shown_to_half_a_minute() {
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn the_owner_restarts_an_agent_in_its_turn_and_it_is_told_why_at_its_next_start() {
+    let mut h = Harness::ready().await;
+    assert_eq!(
+        h.hub.restart_turn(h.id, "restarted".into()).await,
+        Err("no turn is running")
+    );
+    let restarted = |h: &mut Harness| {
+        let mut asked = false;
+        while let Ok(message) = h.to_agent.try_recv() {
+            asked |= matches!(message, ToSupervisor::Restart);
+        }
+        asked
+    };
+    let turn = h.prompt("Build it");
+    h.next().await;
+    assert!(
+        h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
+        "a supervisor that can't restart its agent isn't asked to"
+    );
+    assert!(!restarted(&mut h));
+    h.agent.allow_restart();
+
+    assert_eq!(h.hub.restart_turn(h.id, "restarted".into()).await, Ok(()));
+    assert!(
+        restarted(&mut h),
+        "the supervisor wasn't asked to restart the agent"
+    );
+    assert_eq!(
+        h.hub.take_restart_notice(h.id).await.as_deref(),
+        Some("restarted")
+    );
+    drop(turn);
+}

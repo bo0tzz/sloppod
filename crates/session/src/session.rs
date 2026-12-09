@@ -4813,6 +4813,30 @@ impl Hub {
         .await
     }
 
+    /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
+    /// stopped answering may not take a cancel either. Its commands end with it. The agent loads the session again
+    /// and is told `notice`; the turn's messages go to it again, as after a runtime restart, since it may not have
+    /// taken them. Refused, with why, without a running turn or an agent whose supervisor restarts it.
+    pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        if !state.turn_running {
+            return Err("no turn is running");
+        }
+        let Some(agent) = state.agent.clone() else {
+            return Err("the session's agent isn't linked");
+        };
+        if !agent.restarts() {
+            return Err(
+                "the session's pod is too old to restart its agent; it gets a newer one when it's next recreated",
+            );
+        }
+        tracing::info!(session = %id, "restarting the agent in its turn, as its owner asked");
+        state.restart_notice = Some(notice);
+        agent.restart();
+        Ok(())
+    }
+
     /// Restarts a quiet session's agent like [`Hub::restart_agent`] if it's out of date for `servers`, the MCP servers
     /// its grants serve it now (`AgentConn::restart_due`), and says whether it did. When that brings it servers it
     /// didn't have, it gets a turn once it's back, to use them: a session asks for a server to use it now.

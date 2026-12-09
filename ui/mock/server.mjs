@@ -2758,6 +2758,18 @@ async function handleApi(req, res, url) {
       session.setPhase('parked');
       return json(res, 200, session.data);
     }
+    // The agent restarts in its turn: its link goes, and the agent comes back and carries on, as the runtime tells it.
+    if (parts.length === 3 && parts[2] === 'restart' && method === 'POST') {
+      if (session.data.phase !== 'working' && session.data.phase !== 'waiting') {
+        return json(res, 409, { error: 'no turn is running' });
+      }
+      session.setPhase('disconnected');
+      setTimeout(() => {
+        session.data.heard_at = now();
+        session.setPhase('working');
+      }, 200);
+      return json(res, 200, session.data);
+    }
     if (parts.length === 3 && parts[2] === 'archive' && method === 'POST') {
       if (session.data.phase === 'working' || session.data.phase === 'waiting') {
         return json(res, 409, { error: 'the session is in a turn; stop it or let it finish before parking' });

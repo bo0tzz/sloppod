@@ -50,6 +50,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/restore", post(restore_session))
         .route("/sessions/{id}/park", post(park_session))
         .route("/sessions/{id}/wake", post(wake_session))
+        .route("/sessions/{id}/restart", post(restart_session))
         .route("/sessions/{id}/previews", post(crate::previews::mint))
         .route("/previews/logins", delete(crate::previews::end_logins))
         .route("/sessions/{id}/archive", post(archive_session))
@@ -1198,6 +1199,36 @@ async fn park_session(
         .ok_or_else(not_found)?;
     Ok(Json(state.hub.session_api(&session).await))
 }
+
+/// The owner restarts the agent in its running turn, which has gone quiet (`Session::heard_at`): it may not take a
+/// cancel either.
+async fn restart_session(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    let session = db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    state
+        .hub
+        .restart_turn(session.id, RESTARTED_BY_USER.to_owned())
+        .await
+        .map_err(ApiError::conflict)?;
+    state
+        .events
+        .emit(id, crate::events::restarted("agent", "user"));
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
+}
+
+/// What an agent its owner restarted in its turn is told, so it can carry on.
+const RESTARTED_BY_USER: &str = "sloppod: the user restarted you in the middle of your turn, which had gone without \
+    word from you for minutes. The tool call that was running, any background tasks you started and any commands \
+    still running are gone; your working tree and files are intact. Check what had finished, then carry on where you \
+    left off.";
 
 async fn wake_session(
     State(state): State<AppState>,

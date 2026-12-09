@@ -595,7 +595,8 @@ async fn run(
             let _ = send(&mut sink, &report).await;
             Ending::Terminate
         }
-        // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.
+        // The runtime asks when the agent is quiet, or when its owner restarts it mid-turn, having gone quiet. The next
+        // link launches it again.
         Event::Restart => {
             tracing::info!("restarting the agent");
             let mut a = agent.take().expect("an agent is running");

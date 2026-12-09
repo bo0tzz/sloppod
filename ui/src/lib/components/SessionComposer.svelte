@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Button, Icon, IconButton, Select, toastManager } from '@immich/ui';
-  import { mdiClose, mdiPencilOutline, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
+  import { mdiClose, mdiPencilOutline, mdiRestart, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
   import { configSelectOptions } from '#lib/presentation.ts';
   import { CONTEXT_FULL, tokens } from '#lib/format.ts';
   import { api } from '#lib/api.ts';
@@ -105,6 +105,18 @@
 
   function errorMessage(error: unknown) {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  let restarting = $state(false);
+  async function restartAgent() {
+    restarting = true;
+    try {
+      await api.restartAgent(view.id);
+    } catch (error) {
+      toastManager.danger({ title: "Couldn't restart the agent", description: errorMessage(error) });
+    } finally {
+      restarting = false;
+    }
   }
 
   /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
@@ -310,6 +322,17 @@
       </span>
       <Button size="tiny" shape="round" variant="outline" color="danger" leadingIcon={mdiStop} onclick={() => view.cancel()}>
         Stop
+      </Button>
+      <Button
+        size="tiny"
+        shape="round"
+        variant="outline"
+        leadingIcon={mdiRestart}
+        loading={restarting}
+        title="Restart the agent in its pod: it's told, and carries on where it left off"
+        onclick={restartAgent}
+      >
+        Restart the agent
       </Button>
     </div>
   </div>

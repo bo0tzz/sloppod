@@ -1337,6 +1337,13 @@ test('a running turn with no word from its agent for minutes says so, unless its
   await expect(activity.getByTestId('activity-commands')).toBeVisible();
   await expect(quiet).toBeHidden();
   await expect(activity.getByTestId('activity-quiet')).toBeHidden();
+
+  // An agent that has stopped answering may not take a Stop either: restarting it gets the turn going again.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=12`);
+  await expect(quiet).toContainText('No word from the agent for 12 minutes');
+  await quiet.getByRole('button', { name: 'Restart the agent' }).click();
+  await expect(quiet).toBeHidden();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'working');
 });
 
 test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {

@@ -184,6 +184,11 @@ impl AgentConn {
         self.restarts.store(true, Ordering::Relaxed);
     }
 
+    /// Whether its supervisor restarts the agent when asked (`restart`).
+    pub fn restarts(&self) -> bool {
+        self.restarts.load(Ordering::Relaxed)
+    }
+
     /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
     pub fn started_with(&self, servers: Option<Vec<String>>) {
         *self.servers.lock().expect("servers lock") = servers;
