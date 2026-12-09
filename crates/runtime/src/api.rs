@@ -50,6 +50,8 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/restore", post(restore_session))
         .route("/sessions/{id}/park", post(park_session))
         .route("/sessions/{id}/wake", post(wake_session))
+        .route("/sessions/{id}/previews", post(crate::previews::mint))
+        .route("/previews/logins", delete(crate::previews::end_logins))
         .route("/sessions/{id}/archive", post(archive_session))
         .route("/sessions/{id}/review", put(set_review))
         .route("/sessions/{id}/volume", put(set_volume))
@@ -141,7 +143,12 @@ fn park_error(e: ParkError) -> ApiError {
 }
 
 async fn me(State(state): State<AppState>, User(user): User) -> impl IntoResponse {
-    Json(json!({"user": user, "version": state.config.version, "build": state.config.build}))
+    Json(json!({
+        "user": user,
+        "version": state.config.version,
+        "build": state.config.build,
+        "previews": state.config.preview_domain.is_some(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1197,18 +1204,24 @@ async fn wake_session(
     let session = db::owned_session(&state.db, id, &user)
         .await?
         .ok_or_else(not_found)?;
+    wake_by_hand(&state, &session).await?;
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
+}
+
+/// Wakes a session as its owner asks: from the session menu, or a preview's parked page (ADR 34).
+pub(crate) async fn wake_by_hand(state: &AppState, session: &db::SessionRow) -> ApiResult<()> {
     if session.deleted_at.is_some() {
         return Err(ApiError::conflict(
             "the session is deleted; restore it first",
         ));
     }
-    lifecycle::wake(&state, &session, "the user woke it").await?;
+    lifecycle::wake(state, session, "the user woke it").await?;
     // Woken by hand, it stays up while it waits (#72).
-    sloppod_db::waits::set_parks(&state.db, id, false).await?;
-    let session = db::get_session(&state.db, id)
-        .await?
-        .ok_or_else(not_found)?;
-    Ok(Json(state.hub.session_api(&session).await))
+    sloppod_db::waits::set_parks(&state.db, session.id, false).await?;
+    Ok(())
 }
 
 /// The owner archives a session (ADR 25): it's parked, if it isn't, and archived once its pod is gone, pinned or with

@@ -182,6 +182,10 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- with .Values.previews.domain }}
+            - name: SLOPPOD_PREVIEW_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.publicUrl }}
             - name: SLOPPOD_PUBLIC_URL
               value: {{ . | quote }}
@@ -241,6 +245,10 @@ spec:
               containerPort: 8081
             - name: authz
               containerPort: 9001
+            {{- if .Values.previews.domain }}
+            - name: previews
+              containerPort: 8082
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
