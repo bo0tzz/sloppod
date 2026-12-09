@@ -161,7 +161,7 @@ impl ProposalKind for PullRequest {
         };
         let app = self.app(session, repo).await?;
         let Some(followed) = follow_base(&app, repo, base, head, head_sha).await? else {
-            return emptied(&app, repo, payload, base, head).await;
+            return emptied(&app, repo, payload, base, &[head]).await;
         };
         if let Some(conflict) = followed.conflict {
             return Ok(Some(conflicting(
@@ -170,6 +170,10 @@ impl ProposalKind for PullRequest {
                 followed.note,
                 conflict,
             )));
+        }
+        if let Some(mut held) = emptied(&app, repo, payload, &followed.base, &[head]).await? {
+            held.note = format!("{}; {}", followed.note, held.note);
+            return Ok(Some(held));
         }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
@@ -374,28 +378,37 @@ fn conflicting(payload: &Value, base: String, note: String, conflict: String) ->
     }
 }
 
-/// A proposal from `head` onto `base` that has nothing left to propose, everything in it being on `base` already: held
-/// for its author to withdraw, rather than failing to prepare again at every look.
+/// A proposal of `heads` (a stack's, bottom first, each onto the one below and the first onto `base`) where one has
+/// nothing left that isn't on what it's onto: preparing it again would fail at every look, so it's held for its author,
+/// told which branch it is.
 async fn emptied(
     app: &GitHubApp,
     repo: &str,
     payload: &Value,
     base: &str,
-    head: &str,
+    heads: &[&str],
 ) -> Result<Option<Followed>> {
-    if app.compare(repo, base, head).await.map_err(err)?.ahead_by > 0 {
-        return Ok(None);
+    let mut onto = base;
+    for &head in heads {
+        if app.compare(repo, onto, head).await.map_err(err)?.ahead_by == 0 {
+            let what = if heads.len() == 1 {
+                "there's nothing left to propose; withdraw it"
+            } else {
+                "it has nothing to add to the stack; take it out (withdraw and propose the stack again) or commit to it"
+            };
+            let why =
+                format!("`{head}` has no commits that aren't on `{onto}` any more, so {what}");
+            return Ok(Some(Followed {
+                payload: payload.clone(),
+                note: why.clone(),
+                same_change: false,
+                conflict: None,
+                held: Some(why),
+            }));
+        }
+        onto = head;
     }
-    let why = format!(
-        "`{head}` has no commits that aren't on `{base}` any more, so there's nothing left to propose; withdraw it"
-    );
-    Ok(Some(Followed {
-        payload: payload.clone(),
-        note: why.clone(),
-        same_change: false,
-        conflict: None,
-        held: Some(why),
-    }))
+    Ok(None)
 }
 
 /// A stack whose branches moved out of step, a lower one before the ones above it were restacked on it: preparing it
@@ -433,6 +446,14 @@ pub(super) fn stack_layers(payload: &Value) -> &[Value] {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+/// A stack's branches, bottom first.
+fn stack_heads(payload: &Value) -> Vec<&str> {
+    stack_layers(payload)
+        .iter()
+        .map(|layer| layer["head"].as_str().unwrap_or_default())
+        .collect()
 }
 
 /// The whole stack at once: from its base to the top branch, with every layer's title and description.
@@ -664,8 +685,7 @@ impl ProposalKind for Stack {
             if let Some(held) = held_mid_restack(&app, repo, payload).await? {
                 return Ok(Some(held));
             }
-            let bottom = bottom["head"].as_str().unwrap_or_default();
-            return emptied(&app, repo, payload, base, bottom).await;
+            return emptied(&app, repo, payload, base, &stack_heads(payload)).await;
         };
         if let Some(conflict) = followed.conflict {
             return Ok(Some(conflicting(
@@ -677,6 +697,12 @@ impl ProposalKind for Stack {
         }
         // After a squash the new base is merged into the bottom branch, which the ones above it don't have yet.
         if let Some(mut held) = held_mid_restack(&app, repo, payload).await? {
+            held.note = format!("{}; {}", followed.note, held.note);
+            return Ok(Some(held));
+        }
+        if let Some(mut held) =
+            emptied(&app, repo, payload, &followed.base, &stack_heads(payload)).await?
+        {
             held.note = format!("{}; {}", followed.note, held.note);
             return Ok(Some(held));
         }
