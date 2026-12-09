@@ -117,7 +117,7 @@ impl ProposalKind for PullRequestUpdates {
                                 "reopen": {"type": "boolean"},
                                 "ready": {"type": "boolean", "description": "Mark a draft ready for review"},
                                 "title": {"type": "string"},
-                                "body": {"type": "string", "description": "Markdown; replaces the description"},
+                                "body": {"type": "string", "description": format!("{}; replaces the current one", super::pull_request::BODY)},
                                 "add_labels": {"type": "array", "items": {"type": "string"}},
                                 "remove_labels": {"type": "array", "items": {"type": "string"}},
                             },
