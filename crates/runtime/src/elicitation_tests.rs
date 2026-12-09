@@ -181,8 +181,7 @@ async fn an_mcp_servers_question_reaches_the_user_and_its_answer_goes_back(db: s
 
     // The user is asked, in the same place an `ask_user` question puts them, and told which server is asking — which
     // the runtime works out from the call that is running.
-    let row = store.get_session(id).await.unwrap().unwrap();
-    assert_eq!(hub.session_api(&row).await.waiting.questions, 1);
+    assert!(shows_questions(&hub, &store, id, 1).await);
     let replay = hub.replay(id).await.unwrap();
     let (pid, method, params) = replay
         .permissions
@@ -203,7 +202,7 @@ async fn an_mcp_servers_question_reaches_the_user_and_its_answer_goes_back(db: s
     let answer = json!({"action": "accept", "content": {"environment": "production"}});
     hub.answer_permission(id, pid, Ok(answer.clone()), "a test")
         .await;
-    assert_eq!(hub.session_api(&row).await.waiting.questions, 0);
+    assert!(shows_questions(&hub, &store, id, 0).await);
     let response = loop {
         match sent.recv().await.expect("the link closed") {
             sloppod_protocol::link::ToSupervisor::Acp { message } => {
@@ -299,8 +298,7 @@ async fn a_url_elicitation_the_server_finishes_closes_the_card_and_answers_it() 
         }}),
     )
     .await;
-    let row = store.get_session(id).await.unwrap().unwrap();
-    assert_eq!(hub.session_api(&row).await.waiting.questions, 1);
+    assert!(shows_questions(&hub, &store, id, 1).await);
 
     // The user opens the link and finishes there; the server says so, and the agent passes it on as it heard it.
     from_agent(
@@ -316,7 +314,7 @@ async fn a_url_elicitation_the_server_finishes_closes_the_card_and_answers_it() 
 
     // Nothing waits on the user any more, and the request the agent is holding is answered as accepted: the user did
     // complete the flow, through the link.
-    assert_eq!(hub.session_api(&row).await.waiting.questions, 0);
+    assert!(shows_questions(&hub, &store, id, 0).await);
     assert!(hub.replay(id).await.unwrap().permissions.is_empty());
     let response = loop {
         match sent.recv().await.expect("the link closed") {
@@ -408,4 +406,17 @@ async fn an_elicitation_completed_that_isnt_open_is_left_alone() {
     .await;
     assert!(hub.replay(id).await.unwrap().permissions.is_empty());
     assert!(store.updates(id).is_empty(), "{:?}", store.updates(id));
+}
+
+/// Waits for the session's row to show this many questions open, as the hub stores them within a second of a change
+/// (ADR 38), and says whether it came to.
+async fn shows_questions(hub: &Hub, store: &MemoryStore, id: Uuid, questions: usize) -> bool {
+    for _ in 0..30 {
+        let row = store.get_session(id).await.unwrap().unwrap();
+        if hub.session_api(&row).await.waiting.questions == questions {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
 }
