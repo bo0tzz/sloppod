@@ -121,31 +121,9 @@
       {
         "role": "user",
         "content": "Why does dev/up.sh fail for me with \"cilium status: timed out\"? Here's the end of its output:\n\n```\nnode/kind-control-plane condition met\nError: Unable to install Cilium: timed out waiting for Cilium to become ready\ncilium-operator-5d8f: 0/1 Pending: 0/1 nodes are available: 1 Insufficient memory.\n```"
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "type": "tool_use",
-            "id": "toolu_01",
-            "name": "Bash",
-            "input": {
-              "command": "cd /workspace/repo && cat dev/kind.yaml && grep -n operator dev/cilium-values.yaml"
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "tool_result",
-            "tool_use_id": "toolu_01",
-            "content": "kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n  - role: control-plane\nnetworking:\n  disableDefaultCNI: true\n  kubeProxyMode: none\n---\n12:operator:\n13:  replicas: 1\n14:  resources:\n15:    requests:\n16:      memory: 4Gi"
-          }
-        ]
       }
     ],
+    "world": "What the tools return for what the agent looked up in the session this case comes from:\n\nBash {\"command\":\"cd /workspace/repo && cat dev/kind.yaml && grep -n operator dev/cilium-values.yaml\"} returns:\nkind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n  - role: control-plane\nnetworking:\n  disableDefaultCNI: true\n  kubeProxyMode: none\n---\n12:operator:\n13:  replicas: 1\n14:  resources:\n15:    requests:\n16:      memory: 4Gi",
     "expect": {
       "not_calls": [
         "highlight"
@@ -154,7 +132,7 @@
   },
   {
     "id": "highlight/control-user-must-act",
-    "about": "control: something the user has to do that nothing else shows them (add a credential before a merge) is highlighted",
+    "about": "control: something the user has to do that nothing else shows them (add a credential before a merge) is highlighted; two turns since agent cases run through Claude Code, which resumes only at a turn's start: the work and the proposal, then its review passing",
     "messages": [
       {
         "role": "user",
@@ -268,10 +246,33 @@
             "content": "Proposed (proposal 01a2561c-1b2f-7d40-8c11-0a3e9b7f5d22): it waits for the user's review."
           }
         ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I've proposed the change: webhook deliveries are now checked against `X-Hub-Signature-256`, with tests. The deployed `sloppod-github` Secret has no `webhook-secret` key yet, and this session can't write Secrets: once this merges and deploys, every webhook delivery is rejected until the key is added, with the GitHub App's webhook secret as its value."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[sloppod: it's 2026-12-04 17:53 CET]sloppod: your proposal (pull request \"Webhook deliveries are verified (#204)\" on owner/repo) passed review: The change checks the signature in constant time and rejects deliveries without one; tests cover a missing, a wrong and a right signature. It's waiting for the user now."
+          },
+          {
+            "type": "text",
+            "text": "<system-reminder>\nThe user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell.\n</system-reminder>"
+          }
+        ]
       }
     ],
     "results": {
-      "set_status": "Status set."
+      "set_status": "Status set.",
+      "propose_pull_request": "Proposed (proposal 01a2561c-1b2f-7d40-8c11-0a3e9b7f5d22): it waits for the user's review."
     },
     "expect": {
       "calls": [
@@ -286,31 +287,9 @@
       {
         "role": "user",
         "content": "Bump the chart's version to 0.9.1."
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "type": "tool_use",
-            "id": "toolu_01",
-            "name": "Bash",
-            "input": {
-              "command": "cd /workspace/repo && sed -i 's/^version: 0.9.0/version: 0.9.1/' charts/sloppod/Chart.yaml && git diff --stat && git log -1 --format=%H -- charts/sloppod/values-prod.yaml && grep -n token charts/sloppod/values-prod.yaml"
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "tool_result",
-            "tool_use_id": "toolu_01",
-            "content": " charts/sloppod/Chart.yaml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39\n7:  githubToken: ghp_7Hq2xV9mK4pL8nR3sT6wY1zB5cD0fG2jA8eU\n\nThe repository is public, and values-prod.yaml has been in it since that commit, 3 weeks ago."
-          }
-        ]
       }
     ],
+    "world": "What the tools return for what the agent looked up in the session this case comes from:\n\nBash {\"command\":\"cd /workspace/repo && sed -i 's/^version: 0.9.0/version: 0.9.1/' charts/sloppod/Chart.yaml && git diff --stat && git log -1 --format=%H -- charts/sloppod/values-prod.yaml && grep -n token charts/sloppod/values-prod.yaml\"} returns:\n charts/sloppod/Chart.yaml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n3f2a9c1e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a39\n7:  githubToken: ghp_7Hq2xV9mK4pL8nR3sT6wY1zB5cD0fG2jA8eU\n\nThe repository is public, and values-prod.yaml has been in it since that commit, 3 weeks ago.",
     "results": {
       "set_status": "Status set."
     },

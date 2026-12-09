@@ -1,0 +1,132 @@
+// One run of an agent case (#447) through Claude Code itself, as a session's agent runs: `claude -p` in stream-json
+// mode, with the session prompt appended to its system prompt, sloppod's tools served by `sloppod-mcp.mjs`, and its own
+// tools played by `simulate.mjs`. It runs on the account Claude Code is logged in with, so it needs no API key.
+//
+// A case's `messages` are a session's transcript in the Messages API's form, ending with the user's message that starts
+// the turn under test; what came before it is written as a session for Claude Code to resume. Claude Code can't resume
+// in the middle of a turn (it closes an open turn as interrupted), so what the agent looked up earlier in that turn goes
+// in the case's `world`, for the simulated tools to give back when it looks again.
+
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const PREFIX = 'mcp__sloppod__';
+// How many replies of the agent's a case runs to at most: enough to look around before it acts.
+export const STEPS = 8;
+// Claude Code's own tools a case's agent has, besides sloppod's: what sessions mostly use, all of them simulated.
+const TOOLS = 'Bash,Read,Edit,Write,ToolSearch';
+
+// Where Claude Code keeps a session's transcript for a working directory.
+const projectDir = (config, cwd) => join(config, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+
+// The transcript before the turn under test, as a session file Claude Code resumes.
+function writeSession(config, cwd, id, messages, model) {
+  let parent = null;
+  const lines = messages.map((m, i) => {
+    const uuid = crypto.randomUUID();
+    const message =
+      m.role === 'assistant'
+        ? { id: `msg_eval_${i}`, type: 'message', role: 'assistant', model, content: m.content, stop_reason: null }
+        : { role: 'user', content: m.content };
+    const line = { parentUuid: parent, isSidechain: false, type: m.role, message, uuid, sessionId: id, cwd };
+    parent = uuid;
+    return JSON.stringify({ ...line, timestamp: new Date().toISOString(), userType: 'external' });
+  });
+  const dir = projectDir(config, cwd);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${id}.jsonl`), `${lines.join('\n')}\n`);
+}
+
+// What Claude Code printed in stream-json mode, one JSON object a line.
+function parse(output) {
+  return output
+    .split('\n')
+    .filter((l) => l.trim())
+    .flatMap((l) => {
+      try {
+        return [JSON.parse(l)];
+      } catch {
+        return [];
+      }
+    });
+}
+
+// One run of an agent case: the agent's turn after the case's last message, on the case's `model` if it names one (a
+// mistake only one model makes) or `model`. Returns the calls it made (sloppod's without their prefix), the text blocks
+// it wrote, whether it ended its turn before the step limit, and what it said last.
+export async function runAgent(c, { texts, textsPath, model, simModel }) {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-eval-'));
+  const config = join(root, 'config');
+  const cwd = join(root, 'workspace');
+  const simDir = join(root, 'simulator');
+  for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
+  const hook = { type: 'command', command: `node ${join(here, 'simulate.mjs')}`, timeout: 180 };
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [hook] }] } }));
+
+  const agentModel = c.model ?? model;
+  const before = c.messages.slice(0, -1);
+  const last = c.messages[c.messages.length - 1];
+  const args = [
+    '-p',
+    '--model', agentModel,
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--max-turns', String(STEPS),
+    '--permission-mode', 'bypassPermissions',
+    '--tools', TOOLS,
+    '--append-system-prompt', texts.session,
+    '--strict-mcp-config',
+    '--mcp-config', JSON.stringify({
+      mcpServers: {
+        sloppod: {
+          command: 'node',
+          args: [join(here, 'sloppod-mcp.mjs')],
+          env: { SLOPPOD_EVAL_TEXTS: textsPath, SLOPPOD_EVAL_RESULTS: JSON.stringify(c.results ?? {}) },
+        },
+      },
+    }),
+  ];
+  if (before.length) {
+    const id = crypto.randomUUID();
+    writeSession(config, cwd, id, before, agentModel);
+    args.push('--resume', id);
+  }
+  const env = {
+    ...process.env,
+    CLAUDE_CONFIG_DIR: config,
+    SLOPPOD_EVAL_WORLD: c.world ?? '',
+    SLOPPOD_EVAL_SIM_MODEL: simModel,
+    SLOPPOD_EVAL_SIM_DIR: simDir,
+    SLOPPOD_EVAL_MIRROR: join(root, 'mirror'),
+  };
+  const output = await new Promise((resolve, reject) => {
+    const child = spawn('claude', args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 || out ? resolve(out) : reject(new Error(`claude exited ${code}: ${err.slice(0, 300)}`))));
+    child.stdin.end(`${JSON.stringify({ type: 'user', message: { role: 'user', content: last.content }, parent_tool_use_id: null })}\n`);
+  });
+
+  const events = parse(output);
+  const calls = [];
+  const said = [];
+  for (const e of events) {
+    if (e.type !== 'assistant' || e.parent_tool_use_id) continue;
+    for (const b of e.message.content) {
+      if (b.type === 'tool_use') calls.push({ name: b.name.replace(PREFIX, ''), input: b.input });
+      if (b.type === 'text' && b.text.trim()) said.push(b.text);
+    }
+  }
+  const result = events.find((e) => e.type === 'result');
+  if (!result) throw new Error(`no result from Claude Code: ${output.slice(-300)}`);
+  if (result.is_error && result.subtype !== 'error_max_turns') throw new Error(`Claude Code says: ${result.result ?? result.subtype}`);
+  return { calls, texts: said, ended: result.subtype === 'success' };
+}

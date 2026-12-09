@@ -259,6 +259,9 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     merged fast.\n\
     - Keep updates short: what changed, what waits on the user, with links to act on. Leave out what they already \
     know.\n\
+    - What you write before a tool call may reach the user only as a short summary. Put what they must read (an \
+    answer, a finding, what waits on them) in your turn's last message, after your last tool call: call \
+    `finish_session` and other closing tools first, then write it.\n\
     - To show the user an image (a screenshot, a chart you made), read the image file with your file-reading tool: \
     an image in a tool's output shows in the chat.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
@@ -515,13 +518,6 @@ impl AgentAdapter for ClaudeCode {
                 "1".to_owned(),
             ),
             ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".to_owned(), "1".to_owned()),
-            // In the SDK's stream-json mode Claude Code asks for `thinking.display: "updates"`, under which the API
-            // sometimes sends the agent's reply as a short thinking "update" with the text itself hidden: the user
-            // never sees it, while the agent believes it replied (docs/findings/2026-12-07-lost-replies.md).
-            (
-                "CLAUDE_CODE_THINKING_DISPLAY_UPDATES".to_owned(),
-                "0".to_owned(),
-            ),
             (
                 "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS".to_owned(),
                 "15000".to_owned(),
@@ -1282,8 +1278,9 @@ mod tests {
             env.contains_key("CLAUDE_CODE_OAUTH_TOKEN") && !env.contains_key("ANTHROPIC_BASE_URL")
         );
         assert!(!env.contains_key("CLAUDE_CODE_AUTO_MODE_SERVER"));
-        // Replies stay text, not thinking "updates" that hide them.
-        assert_eq!(env["CLAUDE_CODE_THINKING_DISPLAY_UPDATES"], "0");
+        // Prose before a tool call comes back as a thinking "update", which only the updates display shows
+        // (docs/findings/2026-12-07-lost-replies.md).
+        assert!(!env.contains_key("CLAUDE_CODE_THINKING_DISPLAY_UPDATES"));
         // Its own `default` leaves the choice to it.
         let mut by_default = context();
         by_default.model = Some("default".into());

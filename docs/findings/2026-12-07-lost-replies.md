@@ -43,3 +43,23 @@ rename it: a session whose requests carry the updates beta again has lost the se
 
 Not checked without a real model: what thoughts look like now, and that no reply goes missing again (the failure is
 occasional, so only use will tell).
+
+## Correction (2026-12-09)
+
+The fix above made it worse. A reply went missing again in session `cb11238e`: the request that should have carried the
+answer (`req_011Chqxiucd…`) spent 733 output tokens, ended in a tool call and had no text block (Claude Code's telemetry
+has no `assistant_response` for it). This time not even a thought showed: under the default display the API returns
+thinking blocks with empty text.
+
+What decides it is documented behaviour of Claude Opus 5.5 (as of Claude Fable 5.1), not chance: prose the model writes
+*before a tool call*, longer than a sentence or two, comes back as a progress-update `thinking` block, not a `text`
+block. Under `display: "updates"` that block carries a short summary of the prose; under the default `"omitted"` it is
+empty. Only text after a turn's last tool call comes back as `text`. So "updates" wasn't hiding replies: it was the only
+thing showing any of them.
+
+What changed:
+- The runtime no longer sets `CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0`, so Claude Code asks for updates again and prose
+  before a tool call shows at least as a summary in a thought.
+- The session prompt tells the agent to put what the user must read in its turn's last message, after its last tool call
+  (`finish_session` included), and an eval case (`reply/answer-after-closing-tools`) checks it on Claude Opus 5.5 with
+  thinking as sessions run it.

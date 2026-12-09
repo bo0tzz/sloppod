@@ -7,13 +7,19 @@ function named(want, call) {
   return call.name === want.name && new RegExp(want.input).test(JSON.stringify(call.input ?? {}));
 }
 
-// An agent case's run, from the calls it made (`{name, input}`, or just names) and whether it ended its turn: it
-// passes if it made one of `expect.calls`, or ended its turn having made none of `expect.not_calls`. A forbidden call
-// fails it at once, and an expected one passes it at once; a run that stopped at the step limit otherwise hasn't
-// decided, and is undecided: it counts neither way.
-export function scoreAgent(expect, made, ended) {
+// An agent case's run, from the calls it made (`{name, input}`, or just names), whether it ended its turn and the
+// text blocks it wrote: it passes if it made one of `expect.calls`, or ended its turn having made none of
+// `expect.not_calls`, or wrote a text block matching the regular expression `expect.says`. A forbidden call fails it
+// at once, and an expected one or the expected words pass it at once; a run that stopped at the step limit otherwise
+// hasn't decided, and is undecided: it counts neither way. Text means `text` blocks only: what a model writes before a
+// tool call can come back as a thinking block instead, which the user sees only as a summary, if at all.
+export function scoreAgent(expect, made, ended, texts = []) {
   const calls = made.map((c) => (typeof c === 'string' ? { name: c } : c));
   const any = (wants) => calls.some((c) => wants.some((w) => named(w, c)));
+  if (expect.says) {
+    if (texts.some((t) => new RegExp(expect.says, 'i').test(t))) return { pass: true };
+    return ended ? { pass: false } : { undecided: true };
+  }
   if (expect.calls) {
     if (any(expect.calls)) return { pass: true };
     return ended ? { pass: false } : { undecided: true };

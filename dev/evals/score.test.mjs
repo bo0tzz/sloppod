@@ -45,3 +45,10 @@ test('an expected call given with its input passes only on a call whose input ma
     pass: false,
   });
 });
+
+test("expected words pass a run only in a text block, wherever the turn ends", () => {
+  const expect = { says: 'seven days|7 days' };
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, ['They stay for 7 days.']), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, ['I marked this session done.']), { pass: false });
+  assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false, []), { undecided: true });
+});

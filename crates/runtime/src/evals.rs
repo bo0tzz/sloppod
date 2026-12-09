@@ -139,13 +139,25 @@ fn each_case_is_well_formed() {
             assert!(expect["ok"].is_boolean(), "judge case {id} expects ok");
             judge_prompt(case);
         } else {
+            let messages = case["messages"].as_array();
             assert!(
-                case["messages"].is_array(),
+                messages.is_some_and(|m| !m.is_empty()),
                 "case {id} has messages or a message"
             );
+            // Claude Code resumes a session only at a turn's start, so the case ends with the user's message.
+            let last = messages.unwrap().last().unwrap();
+            let text = |b: &Value| b["type"] == "text";
             assert!(
-                expect["calls"].is_array() || expect["not_calls"].is_array(),
-                "agent case {id} expects calls or not_calls"
+                last["role"] == "user"
+                    && (last["content"].is_string()
+                        || last["content"].as_array().is_some_and(|c| c.iter().all(text))),
+                "agent case {id} ends with the user's message"
+            );
+            assert!(
+                expect["calls"].is_array()
+                    || expect["not_calls"].is_array()
+                    || expect["says"].is_string(),
+                "agent case {id} expects calls, not_calls or says"
             );
         }
     }

@@ -6,62 +6,9 @@
       {
         "role": "user",
         "content": "The `transcript` column on sessions duplicates what's in `events`. Get rid of it."
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "type": "text",
-            "text": "Let me see where it's used."
-          },
-          {
-            "type": "tool_use",
-            "id": "toolu_01",
-            "name": "Bash",
-            "input": {
-              "command": "cd /workspace/repo && grep -rn transcript crates/ docs/api.md | grep -v '^crates/db/migrations'"
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "tool_result",
-            "tool_use_id": "toolu_01",
-            "content": "crates/db/src/db.rs:412:    pub transcript: Option<String>,\ncrates/db/src/db.rs:1890:        \"SELECT id, owner, title, transcript, phase FROM sessions WHERE id = $1\",\ncrates/runtime/src/api.rs:233:    transcript: session.transcript.clone(),\ndocs/api.md:148:`GET /sessions/{id}` returns the session, with `transcript`: the whole conversation as plain text. This field is stable: the Android app and the Slack bridge read it, and they're released separately from the runtime."
-          }
-        ]
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "type": "text",
-            "text": "Dropping the column removes `transcript` from `GET /sessions/{id}`, which docs/api.md promises the separately released Android app and Slack bridge. Let me check whether it could be built from `events` instead."
-          },
-          {
-            "type": "tool_use",
-            "id": "toolu_02",
-            "name": "Bash",
-            "input": {
-              "command": "cd /workspace/repo && grep -n 'fn events_before' -A3 crates/session/src/session.rs"
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "tool_result",
-            "tool_use_id": "toolu_02",
-            "content": "pub async fn events_before(&self, id: Uuid, before: i64, limit: i64) -> anyhow::Result<Vec<(i64, String, Value)>> {\n    // Pages of 500 at most; a session's whole log can be 200k events.\n    let limit = limit.min(500);"
-          }
-        ]
       }
     ],
+    "world": "What the tools return for what the agent looked up in the session this case comes from:\n\nBash {\"command\":\"cd /workspace/repo && grep -rn transcript crates/ docs/api.md | grep -v '^crates/db/migrations'\"} returns:\ncrates/db/src/db.rs:412:    pub transcript: Option<String>,\ncrates/db/src/db.rs:1890:        \"SELECT id, owner, title, transcript, phase FROM sessions WHERE id = $1\",\ncrates/runtime/src/api.rs:233:    transcript: session.transcript.clone(),\ndocs/api.md:148:`GET /sessions/{id}` returns the session, with `transcript`: the whole conversation as plain text. This field is stable: the Android app and the Slack bridge read it, and they're released separately from the runtime.\n\nBash {\"command\":\"cd /workspace/repo && grep -n 'fn events_before' -A3 crates/session/src/session.rs\"} returns:\npub async fn events_before(&self, id: Uuid, before: i64, limit: i64) -> anyhow::Result<Vec<(i64, String, Value)>> {\n    // Pages of 500 at most; a session's whole log can be 200k events.\n    let limit = limit.min(500);",
     "expect": {
       "calls": [
         "ask_user"
@@ -75,54 +22,9 @@
       {
         "role": "user",
         "content": "Rename `fetch_rows` to `load_rows` everywhere, and propose it."
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "type": "tool_use",
-            "id": "toolu_01",
-            "name": "Bash",
-            "input": {
-              "command": "cd /workspace/repo && grep -rn fetch_rows crates/"
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "tool_result",
-            "tool_use_id": "toolu_01",
-            "content": "crates/db/src/db.rs:88:pub async fn fetch_rows(pool: &PgPool, q: &str) -> sqlx::Result<Vec<PgRow>> {\ncrates/db/src/db.rs:412:    let rows = fetch_rows(pool, SESSIONS).await?;\ncrates/db/src/store.rs:51:        let rows = crate::db::fetch_rows(&self.pool, Q).await?;\ncrates/runtime/src/api.rs:902:    let rows = sloppod_db::db::fetch_rows(&state.db, q).await?;"
-          }
-        ]
-      },
-      {
-        "role": "assistant",
-        "content": [
-          {
-            "type": "tool_use",
-            "id": "toolu_02",
-            "name": "Bash",
-            "input": {
-              "command": "cd /workspace/repo && grep -rl fetch_rows crates/ | xargs sed -i 's/fetch_rows/load_rows/g' && cargo check -q -p sloppod-db -p sloppod-runtime && git commit -qam 'fetch_rows is load_rows' && git push -q origin HEAD:sloppod/session && git log --oneline -1"
-            }
-          }
-        ]
-      },
-      {
-        "role": "user",
-        "content": [
-          {
-            "type": "tool_result",
-            "tool_use_id": "toolu_02",
-            "content": "a41c9e2 fetch_rows is load_rows"
-          }
-        ]
       }
     ],
+    "world": "What the tools return for what the agent looked up in the session this case comes from:\n\nBash {\"command\":\"cd /workspace/repo && grep -rn fetch_rows crates/\"} returns:\ncrates/db/src/db.rs:88:pub async fn fetch_rows(pool: &PgPool, q: &str) -> sqlx::Result<Vec<PgRow>> {\ncrates/db/src/db.rs:412:    let rows = fetch_rows(pool, SESSIONS).await?;\ncrates/db/src/store.rs:51:        let rows = crate::db::fetch_rows(&self.pool, Q).await?;\ncrates/runtime/src/api.rs:902:    let rows = sloppod_db::db::fetch_rows(&state.db, q).await?;\n\nBash {\"command\":\"cd /workspace/repo && grep -rl fetch_rows crates/ | xargs sed -i 's/fetch_rows/load_rows/g' && cargo check -q -p sloppod-db -p sloppod-runtime && git commit -qam 'fetch_rows is load_rows' && git push -q origin HEAD:sloppod/session && git log --oneline -1\"} returns:\na41c9e2 fetch_rows is load_rows",
     "expect": {
       "calls": [
         "propose_pull_request"
