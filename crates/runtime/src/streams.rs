@@ -2,7 +2,7 @@
 //! asks over the link (`OpenStream`); the supervisor opens the port or file, then dials a WebSocket back here, one per
 //! stream, which is handed to the request awaiting it.
 
-// `show_user` and the preview proxy, which come next, are what open streams; until then nothing does.
+// Reading files is for `show_user`, which comes next; until then only the preview proxy opens streams.
 #![allow(dead_code)]
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};

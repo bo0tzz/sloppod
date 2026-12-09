@@ -15,6 +15,12 @@ spec:
     - name: sessions
       port: 8081
       targetPort: sessions
+    {{- if .Values.previews.domain }}
+    # What sessions serve, on the preview domain's hosts (ADR 34): never the API or the UI.
+    - name: previews
+      port: 8082
+      targetPort: previews
+    {{- end }}
     # Envoy's ext_authz calls the authorizer here (ADR 11).
     - name: authz
       port: 9001

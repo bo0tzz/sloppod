@@ -28,6 +28,15 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SESSIONS_LISTEN", default_value = "0.0.0.0:8081")]
     pub sessions_listen: SocketAddr,
 
+    /// What sessions serve, on hosts under `preview_domain` (ADR 34). Never the API or the UI, which stay on `listen`.
+    #[arg(long, env = "SLOPPOD_PREVIEWS_LISTEN", default_value = "0.0.0.0:8082")]
+    pub previews_listen: SocketAddr,
+
+    /// The domain whose hosts serve what sessions serve (ADR 34), e.g. `preview.sloppod.example`: a port's host is
+    /// `<first 12 hex digits of the session id>-<port>.<domain>`. Unset, previews are off.
+    #[arg(long, env = "SLOPPOD_PREVIEW_DOMAIN", value_parser = preview_domain)]
+    pub preview_domain: Option<String>,
+
     /// Envoy `ext_authz` gRPC listener.
     #[arg(long, env = "SLOPPOD_AUTHZ_LISTEN", default_value = "0.0.0.0:9001")]
     pub authz_listen: SocketAddr,
@@ -445,6 +454,24 @@ fn public_url(given: &str) -> Result<String, String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+/// A preview domain: a DNS name of at least two labels, without a scheme, port or trailing dot, lowercased.
+fn preview_domain(given: &str) -> Result<String, String> {
+    let domain = given.trim().to_ascii_lowercase();
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if domain.len() > 200 || domain.split('.').count() < 2 || !domain.split('.').all(label) {
+        return Err(format!(
+            "the preview domain is a DNS name, e.g. preview.sloppod.example: {given}"
+        ));
+    }
+    Ok(domain)
+}
+
 fn fraction(given: &str) -> Result<f64, String> {
     match given.parse::<f64>() {
         Ok(fraction) if fraction > 0.0 => Ok(fraction),
@@ -512,6 +539,26 @@ fn litellm_namespaces(given: Option<&str>, own: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_preview_domain_is_a_bare_dns_name() {
+        use super::preview_domain;
+        assert_eq!(
+            preview_domain("Preview.Sloppod.Example").unwrap(),
+            "preview.sloppod.example"
+        );
+        for bad in [
+            "",
+            "localhost",
+            "https://preview.example",
+            "preview.example:443",
+            "preview.example.",
+            "*.preview.example",
+            "-a.example",
+        ] {
+            assert!(preview_domain(bad).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn litellm_is_watched_in_the_runtime_s_namespace_unless_told_otherwise() {
         use super::litellm_namespaces;

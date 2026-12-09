@@ -24,6 +24,10 @@ spec:
         - ports:
             - port: "8080"
               protocol: TCP
+            {{- if .Values.previews.domain }}
+            - port: "8082"
+              protocol: TCP
+            {{- end }}
     # Session pods, through their own egress policy, which only allows this port.
     - fromEntities: [cluster]
       toPorts:

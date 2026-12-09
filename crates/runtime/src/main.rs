@@ -34,6 +34,7 @@ mod metrics;
 mod monitoring_tests;
 mod oauth;
 mod origin;
+mod previews;
 mod proposals;
 mod quota;
 mod reconcile;
@@ -450,7 +451,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
     let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone()));
-    let ui = csp::ui(&config.ui_dir);
+    let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()
         .nest("/api/v1", api::routes())
         .route("/acp", get(acp::handler))
@@ -497,6 +498,21 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let sessions_listener = tokio::net::TcpListener::bind(config.sessions_listen).await?;
+    // Preview hosts on a port of their own (ADR 34), only when there's a domain for them.
+    let previews = match &config.preview_domain {
+        Some(domain) => {
+            let app = previews::Previews::new(
+                domain.clone(),
+                state.db.clone(),
+                Arc::new(previews::LivePods(state.clone())),
+            )
+            .router();
+            let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;
+            tracing::info!(listen = %config.previews_listen, %domain, "serving previews");
+            futures::future::Either::Left(async move { axum::serve(listener, app).await })
+        }
+        None => futures::future::Either::Right(std::future::pending()),
+    };
     tracing::info!(
         listen = %config.listen,
         sessions = %config.sessions_listen,
@@ -514,6 +530,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         result = http => result?,
         result = sessions => result?,
+        result = previews => result?,
         result = authz => result??,
         () = stopping(&state) => {}
     }

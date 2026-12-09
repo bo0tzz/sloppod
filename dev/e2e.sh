@@ -2,7 +2,7 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a proposal
-# decided, a sub-session's report, parking and waking, waits (#72) for a time, for news, for a signed webhook delivery
+# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34), waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
@@ -154,6 +154,31 @@ until_ok "get sessions/$id | jq -e '.phase == \"parked\"'" 120 || fail "the sess
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'awake after {prompts}')" --allow)
 echo "$out" | tail -3
 grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't wake with its conversation"
+
+step "a port the session serves opens through its preview host, after a login"
+ctl wait "$id" --timeout 120
+# The session image has node, not python: a server on localhost only, as dev servers bind by default.
+server="nohup node -e \"require('http').createServer((q, s) => s.end('e2e preview from ' + q.headers.host)).listen(8765, '127.0.0.1')\" >/dev/null 2>&1 & sleep 1; echo started"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'serving: {result}' "$(bash_tool "$server")")" --allow)
+echo "$out" | tail -2
+url=$(post "sessions/$id/previews" '{"port": 8765, "path": "/hello"}' | jq -r .url)
+host=${url#https://}
+host=${host%%/*}
+[[ $host == "$(tr -d - <<<"$id" | cut -c1-12)-8765.preview.sloppod.test" ]] || fail "unexpected preview host $host"
+k port-forward deploy/sloppod 18082:8082 >/dev/null 2>&1 &
+previews_forwarder=$!
+until_ok "curl -sS -o /dev/null http://localhost:18082/" 30 || fail "the previews port isn't answering"
+landed=$(curl -sS -o /dev/null -D - -H "Host: $host" "http://localhost:18082/${url#https://*/}")
+grep -qi '^location: /hello' <<<"$landed" || fail "the login didn't land: $landed"
+cookie=$(grep -i '^set-cookie: __Host-sloppod-preview=' <<<"$landed" | sed 's/^[^:]*: //; s/;.*//')
+[[ -n $cookie ]] || fail "no login cookie: $landed"
+until_ok "curl -fsS -H 'Host: $host' -H 'Cookie: $cookie' http://localhost:18082/hello | grep -q 'e2e preview from localhost:8765'" 60 \
+  || fail "the session's server wasn't reached: $(curl -sS -H "Host: $host" -H "Cookie: $cookie" http://localhost:18082/hello)"
+csp=$(curl -fsS -o /dev/null -D - -H "Host: $host" -H "Cookie: $cookie" http://localhost:18082/hello | grep -i '^content-security-policy:')
+grep -q "frame-ancestors http://localhost:$port" <<<"$csp" || fail "no preview policy: $csp"
+code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost:18082/hello)
+[[ $code == 403 ]] || fail "a request without the login got $code"
+kill "$previews_forwarder" 2>/dev/null || true
 
 
 # The id in a `wait_for` result, "Waiting (wait <id>) …".

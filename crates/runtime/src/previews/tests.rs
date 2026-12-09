@@ -1,0 +1,634 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::routing::get;
+use futures::{SinkExt, StreamExt};
+use sqlx::PgPool;
+use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use super::*;
+
+const DOMAIN: &str = "preview.test";
+const UI: &str = "https://sloppod.test";
+
+/// Stands in for session pods: every stream reaches the test's server, as a port in the pod would.
+struct FakePods {
+    server: SocketAddr,
+    opens: AtomicUsize,
+    woken: Mutex<Vec<Uuid>>,
+}
+
+#[async_trait]
+impl Pods for FakePods {
+    async fn open(&self, _session: Uuid, _port: u16) -> Result<Io, Unreachable> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let stream = tokio::net::TcpStream::connect(self.server)
+            .await
+            .map_err(|e| Unreachable::NotListening(e.to_string()))?;
+        Ok(Box::new(stream))
+    }
+
+    async fn wake(&self, session: &db::SessionRow) -> Result<(), String> {
+        self.woken.lock().unwrap().push(session.id);
+        Ok(())
+    }
+}
+
+/// What the session serves: an echo of what reached it, a WebSocket echo, and a script.
+async fn app_server() -> SocketAddr {
+    async fn echo(headers: HeaderMap) -> Response {
+        let get = |name: &str| {
+            headers
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default()
+        };
+        let body = json!({
+            "host": get("host"),
+            "forwarded_host": get("x-forwarded-host"),
+            "forwarded_proto": get("x-forwarded-proto"),
+            "cookie": get("cookie"),
+        });
+        let mut response = Json(body).into_response();
+        let headers = response.headers_mut();
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("__host-sloppod-preview=planted; Path=/"),
+        );
+        headers.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("app=1; Path=/"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("img-src 'none'"),
+        );
+        response
+    }
+    async fn ws(upgrade: WebSocketUpgrade) -> Response {
+        upgrade.on_upgrade(|mut socket| async move {
+            while let Some(Ok(message)) = socket.next().await {
+                if let Message::Text(text) = message {
+                    let _ = socket
+                        .send(Message::Text(format!("echo {text}").into()))
+                        .await;
+                }
+            }
+        })
+    }
+    let app = Router::new()
+        .route("/echo", get(echo))
+        .route("/ws", get(ws))
+        .route("/sw.js", get(|| async { "self.onfetch = () => {}" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    addr
+}
+
+struct Setup {
+    pool: PgPool,
+    pods: Arc<FakePods>,
+    previews: Previews,
+    addr: SocketAddr,
+    session: Uuid,
+}
+
+async fn setup(pool: PgPool) -> Setup {
+    let session = sloppod_db::test_util::session(&pool, "dev").await;
+    db::set_phase(&pool, session, Phase::Idle).await.unwrap();
+    let pods = Arc::new(FakePods {
+        server: app_server().await,
+        opens: AtomicUsize::new(0),
+        woken: Mutex::default(),
+    });
+    let previews = Previews::new(DOMAIN.into(), pool.clone(), pods.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = previews.clone().router();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Setup {
+        pool,
+        pods,
+        previews,
+        addr,
+        session,
+    }
+}
+
+impl Setup {
+    fn host(&self, port: u16) -> String {
+        host_for(DOMAIN, self.session, port)
+    }
+
+    /// A client that reaches the preview server for `host`, following no redirects.
+    fn client(&self, host: &str) -> reqwest::Client {
+        reqwest::Client::builder()
+            .resolve(host, self.addr)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.addr.port())
+    }
+
+    async fn mint(&self, owner: &str, host: &str, path: &str) -> String {
+        mint_token(
+            &self.pool,
+            Mint {
+                owner,
+                session: self.session,
+                host,
+                path,
+                ui_origin: UI,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn auth(&self, host: &str, token: &str) -> reqwest::Response {
+        self.client(host)
+            .get(self.url(host, &format!("{AUTH}?token={token}")))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Logs in on `host`, giving the cookie as a request sends it back.
+    async fn login(&self, host: &str) -> String {
+        let token = self.mint("dev", host, "/echo?x=1").await;
+        let response = self.auth(host, &token).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/echo?x=1");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        let set = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        for part in [
+            "Path=/",
+            "Max-Age=43200",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+        ] {
+            assert!(set.contains(part), "{set}");
+        }
+        assert!(!set.to_ascii_lowercase().contains("domain="), "{set}");
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    async fn get(&self, host: &str, path: &str, cookie: &str) -> reqwest::Response {
+        self.client(host)
+            .get(self.url(host, path))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_host_names_a_session_prefix_and_a_port() {
+    let session: Uuid = "705ea9ba-665f-4c1e-9f3b-0123456789ab".parse().unwrap();
+    let host = host_for("preview.sloppod.example", session, 5173);
+    assert_eq!(host, "705ea9ba665f-5173.preview.sloppod.example");
+    let named = Named {
+        prefix: "705ea9ba665f".into(),
+        port: 5173,
+    };
+    assert_eq!(
+        parse_host("preview.sloppod.example", &host),
+        Some(named.clone())
+    );
+    assert_eq!(
+        parse_host(
+            "preview.sloppod.example",
+            "705EA9BA665F-5173.Preview.Sloppod.Example:443"
+        ),
+        Some(named)
+    );
+    for bad in [
+        "preview.sloppod.example",
+        "705ea9ba665f-5173.preview.sloppod.example.evil",
+        "705ea9ba665f-5173.evilpreview.sloppod.example",
+        "x.705ea9ba665f-5173.preview.sloppod.example",
+        "705ea9ba665-5173.preview.sloppod.example",
+        "705ea9ba665g-5173.preview.sloppod.example",
+        "705ea9ba665f-0.preview.sloppod.example",
+        "705ea9ba665f-05173.preview.sloppod.example",
+        "705ea9ba665f-70000.preview.sloppod.example",
+        "705ea9ba665f-files.preview.sloppod.example",
+        "sloppod.example",
+    ] {
+        assert_eq!(parse_host("preview.sloppod.example", bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_login_lands_only_on_its_own_host() {
+    assert_eq!(landing("/"), Some("/".into()));
+    assert_eq!(landing("/a/b?c=d#e"), Some("/a/b?c=d#e".into()));
+    for bad in [
+        "",
+        "a",
+        "//evil.example",
+        "/\\evil.example",
+        "/a b",
+        "/a\nb",
+    ] {
+        assert_eq!(landing(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn only_same_origin_requests_get_through_but_navigations() {
+    let headers = |pairs: &[(&'static str, &'static str)]| {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, HeaderValue::from_static(v));
+        }
+        h
+    };
+    assert!(!cross_origin(&headers(&[])));
+    assert!(!cross_origin(&headers(&[
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "cors")
+    ])));
+    assert!(!cross_origin(&headers(&[
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "navigate")
+    ])));
+    assert!(cross_origin(&headers(&[
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "no-cors")
+    ])));
+    assert!(cross_origin(&headers(&[
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-mode", "websocket")
+    ])));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_token_logs_in_once_and_only_on_its_host_in_time(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+
+    // Once.
+    let cookie = s.login(&host).await;
+    assert!(cookie.starts_with("__Host-sloppod-preview="));
+    let token = s.mint("dev", &host, "/").await;
+    assert_eq!(s.auth(&host, &token).await.status(), StatusCode::SEE_OTHER);
+    let again = s.auth(&host, &token).await;
+    assert_eq!(again.status(), StatusCode::FORBIDDEN);
+    assert!(again.headers().get(header::SET_COOKIE).is_none());
+
+    // Not on another port's host, which uses it up.
+    let token = s.mint("dev", &host, "/").await;
+    assert_eq!(
+        s.auth(&s.host(5174), &token).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.auth(&host, &token).await.status(), StatusCode::FORBIDDEN);
+
+    // Not once expired.
+    let token = s.mint("dev", &host, "/").await;
+    sqlx::query("update preview_tokens set expires_at = now() - interval '1 second'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.auth(&host, &token).await.status(), StatusCode::FORBIDDEN);
+
+    // Not for someone who doesn't own the session.
+    let token = s.mint("mallory", &host, "/").await;
+    assert_eq!(s.auth(&host, &token).await.status(), StatusCode::FORBIDDEN);
+
+    // Nor a made-up one.
+    assert_eq!(
+        s.auth(&host, "nonsense").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.auth(&host, "").await.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_login_opens_only_its_own_host_while_its_owner_has_the_session(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::OK
+    );
+
+    // Another port's host, or another session's.
+    let other_port = s.host(5174);
+    let refused = s.get(&other_port, "/echo", &cookie).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .contains("Open this preview from sloppod")
+    );
+    let other = sloppod_db::test_util::session(&s.pool, "dev").await;
+    let other_host = host_for(DOMAIN, other, 5173);
+    assert_eq!(
+        s.get(&other_host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // No cookie at all.
+    assert_eq!(
+        s.get(&host, "/echo", "").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Once the session changes hands, the login opens nothing.
+    sqlx::query("update sessions set owner = 'mallory' where id = $1")
+        .bind(s.session)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("update sessions set owner = 'dev' where id = $1")
+        .bind(s.session)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::OK
+    );
+
+    // Ending the user's logins, from Settings.
+    end_all(&s.pool, "dev").await.unwrap();
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Deleting the session ends them too, and an expired one opens nothing.
+    let cookie = s.login(&host).await;
+    db::mark_deleted(&s.pool, s.session).await.unwrap();
+    let left: i64 = sqlx::query_scalar("select count(*) from preview_logins")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_expired_login_opens_nothing(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    sqlx::query("update preview_logins set expires_at = now() - interval '1 second'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn requests_reach_the_port_without_the_login_and_answers_carry_the_policy(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    let response = s
+        .get(&host, "/echo", &format!("theme=dark; {cookie}; app=1"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The login cookie doesn't come back set by the app, and the app's own cookies do.
+    let set: Vec<_> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(set, ["app=1; Path=/"]);
+    // Both policies: the preview's, framed only by the UI, and the app's own, which can only narrow it.
+    let policies: Vec<_> = response
+        .headers()
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        policies.contains(&"img-src 'none'".to_owned()),
+        "{policies:?}"
+    );
+    let ours = policies
+        .iter()
+        .find(|p| p.contains("default-src"))
+        .expect("the preview policy");
+    for part in [
+        "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'",
+        "connect-src 'self'",
+        "form-action 'self'",
+        "base-uri 'self'",
+        "webrtc 'block'",
+        "frame-ancestors https://sloppod.test",
+    ] {
+        assert!(ours.contains(part), "{ours}");
+    }
+
+    let seen: Value = response.json().await.unwrap();
+    assert_eq!(seen["host"], "localhost:5173");
+    assert_eq!(seen["forwarded_host"], host.as_str());
+    assert_eq!(seen["forwarded_proto"], "https");
+    assert_eq!(seen["cookie"], "theme=dark; app=1");
+
+    // The stream is kept for the next request.
+    for _ in 0..50 {
+        if s.previews.0.pool.idle(s.session, 5173) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(s.previews.0.pool.idle(s.session, 5173), 1);
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(s.pods.opens.load(Ordering::SeqCst), 1);
+
+    // The user's use of it is the session's activity.
+    let active: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("select active_at from sessions where id = $1")
+            .bind(s.session)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert!(chrono::Utc::now() - active < chrono::Duration::seconds(30));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_websocket_is_carried_both_ways(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    let mut request = format!("ws://{host}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    let tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    let (mut socket, response) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
+    assert!(
+        response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_some()
+    );
+    for word in ["hello", "again"] {
+        socket
+            .send(tungstenite::Message::Text(word.into()))
+            .await
+            .unwrap();
+        let Some(Ok(tungstenite::Message::Text(answer))) = socket.next().await else {
+            panic!("no answer");
+        };
+        assert_eq!(answer.as_str(), format!("echo {word}"));
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn no_service_worker_is_registered_and_the_runtime_s_paths_are_its_own(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    let script = s
+        .client(&host)
+        .get(s.url(&host, "/sw.js"))
+        .header(header::COOKIE, &cookie)
+        .header("service-worker", "script")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), StatusCode::FORBIDDEN);
+    // The same script as a plain fetch, or a worker's, is the app's.
+    assert_eq!(
+        s.get(&host, "/sw.js", &cookie).await.status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        s.get(&host, "/_sloppod/anything", &cookie).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // A host that isn't a preview host is refused before anything else.
+    let elsewhere = "sloppod.test";
+    assert_eq!(
+        s.get(elsewhere, "/echo", &cookie).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // And a sibling preview host's page can't make requests here.
+    let sibling = s
+        .client(&host)
+        .get(s.url(&host, "/echo"))
+        .header(header::COOKIE, &cookie)
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "cors")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sibling.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_parked_session_s_port_gets_a_page_with_a_wake_button_not_a_wake(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    db::set_phase(&s.pool, s.session, Phase::Parked)
+        .await
+        .unwrap();
+    let page = s.get(&host, "/app?x=\"1\"", &cookie).await;
+    assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(policy.contains("default-src 'none'"), "{policy}");
+    assert!(
+        policy.contains("frame-ancestors https://sloppod.test"),
+        "{policy}"
+    );
+    let html = page.text().await.unwrap();
+    assert!(html.contains("The session is parked"), "{html}");
+    assert!(html.contains("action=\"/_sloppod/wake\""), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert_eq!(s.pods.opens.load(Ordering::SeqCst), 0);
+    assert!(s.pods.woken.lock().unwrap().is_empty());
+
+    // The form wakes it only from the host's own page.
+    let wake = |origin: String| {
+        s.client(&host)
+            .post(s.url(&host, WAKE))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body("path=%2Fapp%3Fx%3D1")
+            .send()
+    };
+    assert_eq!(
+        wake("https://evil.example".into()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(s.pods.woken.lock().unwrap().is_empty());
+    let woke = wake(format!("https://{host}")).await.unwrap();
+    assert_eq!(woke.status(), StatusCode::SEE_OTHER);
+    assert_eq!(woke.headers()[header::LOCATION], "/app?x=1");
+    assert_eq!(*s.pods.woken.lock().unwrap(), [s.session]);
+
+    // A stopped one too.
+    db::set_phase(&s.pool, s.session, Phase::Stopped)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(&host, "/", &cookie).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_port_nothing_listens_on_gets_its_own_page(pool: PgPool) {
+    let mut s = setup(pool).await;
+    // Nothing listens where the fake pods connect.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    s.pods = Arc::new(FakePods {
+        server: addr,
+        opens: AtomicUsize::new(0),
+        woken: Mutex::default(),
+    });
+    let previews = Previews::new(DOMAIN.into(), s.pool.clone(), s.pods.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    s.addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, previews.router()).await });
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    let page = s.get(&host, "/", &cookie).await;
+    assert_eq!(page.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        page.text()
+            .await
+            .unwrap()
+            .contains("Nothing is listening on port 5173")
+    );
+}

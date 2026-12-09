@@ -1,0 +1,366 @@
+//! Passing a preview request to the port in the session's pod, over a stream (ADR 34, "How bytes reach the pod"):
+//! as HTTP/1.1 to `localhost:<port>`, without the login cookie, and back with the preview policy. Streams are kept
+//! alive and pooled per session and port, so a page's many requests don't each cost a round trip to the pod. A
+//! WebSocket upgrade gets a stream of its own, which carries the WebSocket's bytes both ways after the `101`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
+use axum::response::Response;
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
+use uuid::Uuid;
+
+use super::{COOKIE, Login, Previews, Unreachable};
+
+/// A stream to a port in a session's pod.
+pub type Io = Box<dyn ReadWrite>;
+
+pub trait ReadWrite: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> ReadWrite for T {}
+
+/// How long a stream waits in the pool for its next request.
+const IDLE: Duration = Duration::from_secs(60);
+/// How many idle streams the pool keeps for one port.
+const KEEP: usize = 8;
+
+type Key = (Uuid, u16);
+
+/// Idle connections to sessions' ports, by session and port.
+#[derive(Default)]
+pub struct Pool {
+    idle: Mutex<HashMap<Key, Vec<(u64, SendRequest<Body>)>>>,
+    next: AtomicU64,
+}
+
+impl Pool {
+    fn take(&self, key: Key) -> Option<SendRequest<Body>> {
+        let mut idle = self.idle.lock().expect("pool lock");
+        let senders = idle.get_mut(&key)?;
+        let found = loop {
+            let Some((_, sender)) = senders.pop() else {
+                break None;
+            };
+            if sender.is_ready() {
+                break Some(sender);
+            }
+        };
+        if senders.is_empty() {
+            idle.remove(&key);
+        }
+        found
+    }
+
+    /// Keeps a connection whose last answer is done, for the next request to its port, for a while.
+    fn put(previews: &Previews, key: Key, sender: SendRequest<Body>) {
+        let pool = &previews.0.pool;
+        let id = pool.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut idle = pool.idle.lock().expect("pool lock");
+            let senders = idle.entry(key).or_default();
+            if senders.len() >= KEEP {
+                return;
+            }
+            senders.push((id, sender));
+        }
+        let previews = previews.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE).await;
+            let mut idle = previews.0.pool.idle.lock().expect("pool lock");
+            if let Some(senders) = idle.get_mut(&key) {
+                senders.retain(|(i, _)| *i != id);
+                if senders.is_empty() {
+                    idle.remove(&key);
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub fn idle(&self, session: Uuid, port: u16) -> usize {
+        self.idle
+            .lock()
+            .unwrap()
+            .get(&(session, port))
+            .map_or(0, Vec::len)
+    }
+}
+
+/// The policy every response from a preview host carries: its fetches, loads and form posts stay on its own host,
+/// and only the login's UI may frame it. The app's own policy, which browsers enforce as well, can only narrow it.
+pub fn policy(ui_origin: &str) -> String {
+    format!(
+        "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self'; form-action 'self'; \
+         base-uri 'self'; webrtc 'block'; frame-ancestors {ui_origin}"
+    )
+}
+
+/// Headers that belong to one connection, not passed on (RFC 9110, 7.6.1).
+const HOP_BY_HOP: [&str; 8] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+fn is_upgrade(headers: &HeaderMap) -> bool {
+    let connection_upgrade = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    connection_upgrade && headers.contains_key(header::UPGRADE)
+}
+
+/// Drops the hop-by-hop headers, and those `Connection` names.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+    headers.remove(header::TRANSFER_ENCODING);
+}
+
+/// The request's cookies without the login's.
+fn strip_login_cookie(headers: &mut HeaderMap) {
+    let kept: Vec<String> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| pair.split_once('=').map_or(*pair, |(n, _)| n).trim() != COOKIE)
+        .map(str::to_owned)
+        .collect();
+    headers.remove(header::COOKIE);
+    if !kept.is_empty()
+        && let Ok(value) = HeaderValue::from_str(&kept.join("; "))
+    {
+        headers.insert(header::COOKIE, value);
+    }
+}
+
+/// Whether a `Set-Cookie` sets the login cookie, whose name browsers match without case for its prefix.
+fn sets_login_cookie(value: &HeaderValue) -> bool {
+    let value = String::from_utf8_lossy(value.as_bytes());
+    let name = value.split(';').next().unwrap_or_default();
+    let name = name.split_once('=').map_or(name, |(n, _)| n).trim();
+    name.eq_ignore_ascii_case(COOKIE)
+}
+
+/// What a response from the pod becomes: without hop-by-hop headers (but for a `101`'s), without anything setting the
+/// login cookie, and with the preview policy.
+pub fn answer(mut response: Response, ui_origin: &str) -> Response {
+    let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    if !switching {
+        strip_hop_by_hop(headers);
+    }
+    let cookies: Vec<HeaderValue> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter(|v| !sets_login_cookie(v))
+        .cloned()
+        .collect();
+    headers.remove(header::SET_COOKIE);
+    for cookie in cookies {
+        headers.append(header::SET_COOKIE, cookie);
+    }
+    if let Ok(policy) = HeaderValue::from_str(&policy(ui_origin)) {
+        headers.append(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    response
+}
+
+/// A request as it goes to the pod: to `localhost:<port>`, saying where it was made to, without the login.
+fn outgoing(
+    method: Method,
+    uri: &axum::http::Uri,
+    mut headers: HeaderMap,
+    body: Body,
+    port: u16,
+    host: &str,
+    upgrade: bool,
+) -> Request {
+    let upgrade_to = headers.get(header::UPGRADE).cloned();
+    strip_hop_by_hop(&mut headers);
+    strip_login_cookie(&mut headers);
+    if upgrade && let Some(to) = upgrade_to {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, to);
+    }
+    headers.insert(
+        header::HOST,
+        HeaderValue::from_str(&format!("localhost:{port}")).expect("an ASCII host"),
+    );
+    if let Ok(host) = HeaderValue::from_str(host) {
+        headers.insert("x-forwarded-host", host);
+    }
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    let mut request = Request::new(body);
+    *request.method_mut() = method;
+    *request.uri_mut() = path.parse().unwrap_or_else(|_| "/".parse().expect("a URI"));
+    *request.version_mut() = Version::HTTP_11;
+    *request.headers_mut() = headers;
+    request
+}
+
+async fn connect(
+    previews: &Previews,
+    session: Uuid,
+    port: u16,
+) -> Result<SendRequest<Body>, Unreachable> {
+    let io = previews.0.pods.open(session, port).await?;
+    let (sender, connection) = http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| Unreachable::Other(format!("talking to the port: {e}")))?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.with_upgrades().await {
+            tracing::debug!(%session, port, error = %e, "a preview connection ended");
+        }
+    });
+    Ok(sender)
+}
+
+/// Passes `request` to `port` in the login's session, and its answer back.
+pub async fn forward(
+    previews: &Previews,
+    login: &Login,
+    port: u16,
+    host: &str,
+    mut request: Request,
+) -> Result<Response, Unreachable> {
+    let session = login.session_id;
+    let key = (session, port);
+    let upgrade = is_upgrade(request.headers());
+    let downstream = upgrade.then(|| hyper::upgrade::on(&mut request));
+    let (parts, body) = request.into_parts();
+    // A request without a body can be sent again on a new stream if a pooled one turns out to have closed.
+    let again = (matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) && !upgrade)
+        .then(|| (parts.method.clone(), parts.headers.clone()));
+    let pooled = if upgrade {
+        None
+    } else {
+        previews.0.pool.take(key)
+    };
+    let was_pooled = pooled.is_some();
+    let mut sender = match pooled {
+        Some(sender) => sender,
+        None => connect(previews, session, port).await?,
+    };
+    let first = outgoing(
+        parts.method,
+        &parts.uri,
+        parts.headers,
+        body,
+        port,
+        host,
+        upgrade,
+    );
+    let mut response = match sender.send_request(first).await {
+        Ok(response) => response,
+        Err(e) => {
+            let Some((method, headers)) = again.filter(|_| was_pooled) else {
+                return Err(Unreachable::Other(format!("the port's answer: {e}")));
+            };
+            tracing::debug!(%session, port, error = %e, "a pooled preview connection had closed");
+            sender = connect(previews, session, port).await?;
+            let retry = outgoing(
+                method,
+                &parts.uri,
+                headers,
+                Body::empty(),
+                port,
+                host,
+                false,
+            );
+            sender
+                .send_request(retry)
+                .await
+                .map_err(|e| Unreachable::Other(format!("the port's answer: {e}")))?
+        }
+    };
+    if let Some(downstream) = downstream
+        && response.status() == StatusCode::SWITCHING_PROTOCOLS
+    {
+        let upstream = hyper::upgrade::on(&mut response);
+        tokio::spawn(async move {
+            let (Ok(down), Ok(up)) = (downstream.await, upstream.await) else {
+                return;
+            };
+            let _ =
+                tokio::io::copy_bidirectional(&mut TokioIo::new(down), &mut TokioIo::new(up)).await;
+        });
+    } else if !upgrade {
+        let previews = previews.clone();
+        tokio::spawn(async move {
+            // Ready again once this answer's body has been read through.
+            if sender.ready().await.is_ok() {
+                Pool::put(&previews, key, sender);
+            }
+        });
+    }
+    Ok(answer(response.map(Body::new), &login.ui_origin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_login_cookie_is_stripped_and_others_kept() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; __Host-sloppod-preview=secret"),
+        );
+        headers.append(header::COOKIE, HeaderValue::from_static("b=2"));
+        strip_login_cookie(&mut headers);
+        assert_eq!(headers.get(header::COOKIE).unwrap(), "a=1; b=2");
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-sloppod-preview=secret"),
+        );
+        strip_login_cookie(&mut headers);
+        assert!(headers.get(header::COOKIE).is_none());
+    }
+
+    #[test]
+    fn hop_by_hop_headers_and_those_connection_names_go() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-private"),
+        );
+        headers.insert("x-private", HeaderValue::from_static("1"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("x-kept", HeaderValue::from_static("1"));
+        strip_hop_by_hop(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("x-kept"));
+    }
+}

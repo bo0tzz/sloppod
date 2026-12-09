@@ -22,9 +22,10 @@ use sha2::{Digest, Sha256};
 use tower_http::services::{ServeDir, ServeFile};
 
 /// The UI's static files, every response carrying the policy.
-pub fn ui(dir: &Path) -> Router {
+pub fn ui(dir: &Path, preview_domain: Option<&str>) -> Router {
     let policy = HeaderValue::from_str(&policy(
         &std::fs::read_to_string(dir.join("index.html")).unwrap_or_default(),
+        preview_domain,
     ))
     .expect("the policy is ASCII");
     let files = ServeDir::new(dir)
@@ -43,14 +44,18 @@ pub fn ui(dir: &Path) -> Router {
         }))
 }
 
-fn policy(index_html: &str) -> String {
+fn policy(index_html: &str, preview_domain: Option<&str>) -> String {
     let hashes: String = inline_scripts(index_html)
         .map(|script| format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(script))))
         .collect();
+    // Previews are framed from their own hosts (ADR 34); `'self'` is for the Mermaid frame.
+    let frames = preview_domain
+        .map(|domain| format!("; frame-src 'self' https://*.{domain}"))
+        .unwrap_or_default();
     format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'{hashes}; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; \
-         base-uri 'self'; object-src 'none'"
+         base-uri 'self'; object-src 'none'{frames}"
     )
 }
 
@@ -72,11 +77,21 @@ mod tests {
     #[test]
     fn inline_scripts_are_allowed_by_hash() {
         let html = "<script>a()</script><script src=\"/x.js\"></script><script type=\"module\">b()</script>";
-        let policy = policy(html);
+        let policy = policy(html, None);
         let hash = |s: &str| format!("'sha256-{}'", STANDARD.encode(Sha256::digest(s)));
         assert!(policy.contains(&hash("a()")));
         assert!(policy.contains(&hash("b()")));
         assert_eq!(policy.matches("sha256-").count(), 2);
+        assert!(!policy.contains("frame-src"));
+    }
+
+    #[test]
+    fn previews_may_be_framed_only_when_they_are_on() {
+        let policy = policy("", Some("preview.sloppod.example"));
+        assert!(
+            policy.contains("frame-src 'self' https://*.preview.sloppod.example"),
+            "{policy}"
+        );
         assert!(!policy.contains("script-src 'self' 'unsafe-inline'"));
     }
 
@@ -88,7 +103,7 @@ mod tests {
         std::fs::write(dir.join("icon.svg"), "<svg/>").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = ui(&dir);
+        let app = ui(&dir, None);
         tokio::spawn(async move { axum::serve(listener, app).await });
         // A file, a route the single page app handles, and a missing file all fall to the same policy.
         for path in ["/icon.svg", "/sessions/abc", "/"] {
