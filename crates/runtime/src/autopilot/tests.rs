@@ -710,9 +710,18 @@ async fn a_runs_pace_counts_its_sessions_slot_time_and_goes_by_the_finished_ones
     assert!(pace::last_added(&db, run.id).await.unwrap().is_some());
     // Every session holding a slot, in a turn or not, on a run going, is counted.
     for _ in 0..10 {
-        pace::count_slots(&db, std::time::Duration::from_secs(60))
-            .await
-            .unwrap();
+        assert!(
+            pace::count_slots(&db, run.id, std::time::Duration::from_secs(60))
+                .await
+                .unwrap()
+        );
+        // A minute on.
+        sqlx::query(
+            "update autopilot_runs set slots_counted_at = slots_counted_at - interval '1 minute'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
     }
     let seconds = async |id: Uuid| -> i32 {
         sqlx::query_scalar("select slot_seconds from autopilot_run_sessions where session_id = $1")
@@ -1576,4 +1585,98 @@ async fn a_session_holding_a_slot_restarts_the_stuck_clock_before_anything_else_
         .await
         .unwrap();
     assert!(!nothing_ready(&db, &run, Utc::now()).await.unwrap().1);
+}
+
+/// Two replicas' passes (ADR 38): one at a time goes over a run, however long it takes (a pause doesn't lose its lock),
+/// and the owner's stop waits for it.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_pass_on_one_replica_holds_a_run_against_another_and_the_owners_stop(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    let (a, b) = (Locks::default(), Locks::default());
+    let passing = lock_run(&a, &db, run.id).await.unwrap();
+    let other = tokio::spawn({
+        let db = db.clone();
+        async move { lock_run(&b, &db, run.id).await.map(drop) }
+    });
+    let stopping = tokio::spawn({
+        let db = db.clone();
+        async move { wind_down(&db, run.id).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!other.is_finished(), "the other replica's pass waits");
+    assert!(!stopping.is_finished(), "the owner's stop waits");
+    assert!(reread(&db, &run).await.stop_requested_at.is_none());
+    drop(passing);
+    let wait = std::time::Duration::from_secs(5);
+    tokio::time::timeout(wait, other)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(wait, stopping)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+}
+
+/// Passes on two replicas in the same minute count it once (ADR 38).
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn passes_in_the_same_minute_count_it_once(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    let working = session(&db, "working").await;
+    adopt(&db, "dev", working, &start(&run), None)
+        .await
+        .unwrap();
+    let every = std::time::Duration::from_secs(60);
+    let (one, two) = tokio::join!(
+        pace::count_slots(&db, run.id, every),
+        pace::count_slots(&db, run.id, every)
+    );
+    assert!(one.unwrap() ^ two.unwrap(), "exactly one pass counts it");
+    assert!(!pace::count_slots(&db, run.id, every).await.unwrap());
+    // The next minute of the clock is counted, however soon after.
+    sqlx::query(
+        "update autopilot_runs set slots_counted_at = slots_counted_at - interval '1 minute'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(pace::count_slots(&db, run.id, every).await.unwrap());
+    let seconds: i32 =
+        sqlx::query_scalar("select slot_seconds from autopilot_run_sessions where session_id = $1")
+            .bind(working)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(seconds, 120);
+}
+
+/// Two passes that both find a run's digest due start one digest session, and one that failed isn't tried again
+/// (ADR 38).
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn two_passes_start_one_digest(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, true).await;
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    let (took_a, took_b) = tokio::join!(digest::take(&db, run.id, a), digest::take(&db, run.id, b));
+    let (took_a, took_b) = (took_a.unwrap(), took_b.unwrap());
+    assert!(took_a ^ took_b, "exactly one of them takes it");
+    let (taken, lost) = if took_a { (a, b) } else { (b, a) };
+    assert_eq!(reread(&db, &run).await.digest_session, Some(taken));
+    assert!(!digest::take(&db, run.id, Uuid::now_v7()).await.unwrap());
+
+    // The loser's failure, if it had one, doesn't touch the winner's.
+    digest::failed(&db, run.id, lost, "no").await.unwrap();
+    assert_eq!(reread(&db, &run).await.digest_session, Some(taken));
+    // The winner's failure lets it go and is recorded at once: it isn't taken again.
+    digest::failed(&db, run.id, taken, "no").await.unwrap();
+    let after = reread(&db, &run).await;
+    assert_eq!(after.digest_session, None);
+    assert_eq!(after.digest_error.as_deref(), Some("no"));
+    assert!(!digest::take(&db, run.id, Uuid::now_v7()).await.unwrap());
 }

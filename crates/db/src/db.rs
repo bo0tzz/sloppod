@@ -516,6 +516,19 @@ pub async fn descendant_of(db: &PgPool, session: Uuid, ancestor: Uuid) -> sqlx::
     .await
 }
 
+/// The root of `session`'s tree: the session at the top of its line of parents, itself if it has none (or isn't there).
+pub async fn root_of(db: &PgPool, session: Uuid) -> sqlx::Result<Uuid> {
+    let root: Option<Uuid> = sqlx::query_scalar(
+        "with recursive up as (select id, parent_id from sessions where id = $1 \
+           union all select s.id, s.parent_id from sessions s join up on s.id = up.parent_id) \
+         select id from up where parent_id is null",
+    )
+    .bind(session)
+    .fetch_optional(db)
+    .await?;
+    Ok(root.unwrap_or(session))
+}
+
 /// How many sub-sessions of `session`'s tree, its root's descendants, are running: what ADR 27's limit counts.
 pub async fn running_in_tree(db: &PgPool, session: Uuid) -> sqlx::Result<i64> {
     sqlx::query_scalar(

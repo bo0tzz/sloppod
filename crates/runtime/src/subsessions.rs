@@ -4,9 +4,10 @@
 use opentelemetry::KeyValue;
 use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
+use sloppod_base::locks::{Held, LOCKS, Locks};
 use sloppod_contracts::{Grant, READ_WRITE, capability, operation, same_repo};
 use sloppod_protocol::api::{Phase, ProposalStatus, Session, SessionKind};
-use tokio::sync::Mutex;
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::session::ParkError;
@@ -16,9 +17,15 @@ use sloppod_base::api_error::failure_message;
 /// The most sub-sessions a tree of sessions may have running at once.
 pub const MAX_RUNNING: i64 = 5;
 
-/// Held from counting a tree's running sub-sessions to starting one, so two spawns can't both pass the count, and
-/// while a deletion marks its root and lists the tree, so a spawn either lands in that list or sees the deletion.
-pub static SPAWNING: Mutex<()> = Mutex::const_new(());
+/// Holds the lock of `session`'s tree, keyed on its root, across replicas (ADR 38). It's held from counting a tree's
+/// running sub-sessions to starting or waking one, so two can't both pass the count, and while a deletion marks a
+/// session and lists the sessions below it, so a spawn either lands in that list or sees the deletion.
+pub async fn lock_tree(locks: &Locks, db: &PgPool, session: Uuid) -> sqlx::Result<Held> {
+    let root = db::root_of(db, session).await?;
+    locks
+        .lock(db, &format!("sloppod.session_tree:{root}"))
+        .await
+}
 
 /// A child's name in its branch: its id's first eight characters, like a session branch's.
 fn child_name(child: Uuid) -> String {
@@ -243,7 +250,9 @@ pub async fn spawn(
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| crate::api::default_title(task));
-    let _spawning = SPAWNING.lock().await;
+    let _tree = lock_tree(&LOCKS, &state.db, parent.id)
+        .await
+        .map_err(failure_message)?;
     if db::deleted_in_line(&state.db, parent.id)
         .await
         .map_err(failure_message)?
@@ -426,7 +435,9 @@ pub async fn message(state: &AppState, from: Uuid, arguments: &Value) -> Result<
     if target.deleted_at.is_some() || target.phase() == Phase::Stopped {
         return Err("that session is stopped".into());
     }
-    let _spawning = SPAWNING.lock().await;
+    let _tree = lock_tree(&LOCKS, &state.db, to)
+        .await
+        .map_err(failure_message)?;
     if target.phase() == Phase::Parked && target.parent_id.is_some() {
         let running = db::running_in_tree(&state.db, to)
             .await
