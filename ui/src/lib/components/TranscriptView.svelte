@@ -33,6 +33,7 @@
     awaiting = new Set<string>(),
     unreadAfter = null,
     onEdit,
+    foldEdits = true,
   }: {
     items: TranscriptItem[];
     running?: boolean;
@@ -53,6 +54,8 @@
     unreadAfter?: number | null;
     /** Edits the user's latest message (#47): offered on it while it can be edited. */
     onEdit?: (message: MessageItem) => void;
+    /** Folds edited messages' earlier versions under them; off under such a fold, which shows every version flat. */
+    foldEdits?: boolean;
   } = $props();
   const highlighted = $derived(matchHighlights(items, highlights));
   const clips = $derived(clipboardCards(items));
@@ -72,7 +75,7 @@
     /(^|__|\.)(highlight|retract_highlight|retract_clipboard|withdraw_secret_request)$/.test(item.title);
 
   /** Edited messages (#47): where each one's earlier versions begin, and the items those take, drawn only under it. */
-  const folds = $derived(editFolds(items));
+  const folds = $derived(foldEdits ? editFolds(items) : new Map<number, number>());
   const folded = $derived.by(() => {
     const folded = new Set<number>();
     for (const [edited, from] of folds) for (let index = from; index < edited; index++) folded.add(index);
@@ -201,7 +204,7 @@
               class="border-light-300 mt-2 ms-auto max-w-[85%] border-s-2 ps-3 opacity-75"
               data-testid="earlier-versions"
             >
-              <TranscriptView items={items.slice(folds.get(index), index)} {sessionId} />
+              <TranscriptView items={items.slice(folds.get(index), index)} {sessionId} foldEdits={false} />
             </div>
           {/if}
         {:else if item.type === 'thought'}
