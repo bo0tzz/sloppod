@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
-# it, and has the session go through what the mock scripts: answering, egress with and without a grant, a proposal
+# it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
+# authorizer decides (ext_authz, through the session's Envoy listener), a proposal
 # decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34), waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
@@ -122,6 +123,18 @@ retrying=${curl_npm/curl /curl --retry 10 --retry-delay 3 --retry-all-errors }
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'egress {result}' "$(bash_tool "$retrying")")" --allow)
 echo "$out" | tail -3
 grep -q 'status=200' <<<"$out" || fail "egress was refused with the grant"
+
+step "a policy's host is decided by the authorizer"
+# npm is a direct host, which never reaches Envoy's ext_authz. github.com, with the grant, goes through the listener,
+# so its refusal has to come from the authorizer; Envoy answers 503 when it can't reach one (no endpoints for it).
+ctl wait "$id" --timeout 120
+github=$(post "sessions/$id/grants" '{"capability": "github"}' | jq -r '.grants[] | select(.capability == "github") | .id')
+curl_github='host=github.com; curl -sS -X POST -w " status=%{http_code}" --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "https://$host/e2e/repo"; echo " exit=$?"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'authz {result}' "$(bash_tool "$curl_github")")" --allow)
+echo "$out" | tail -3
+grep -q 'POST /e2e/repo on github.com is refused' <<<"$out" && grep -q 'status=403' <<<"$out" ||
+  fail "the authorizer didn't decide a request to github.com"
+curl -fsS -X DELETE "$api/sessions/$id/grants/$github" >/dev/null
 
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120

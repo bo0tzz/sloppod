@@ -22,17 +22,17 @@ spec:
       targetPort: previews
     {{- end }}
 ---
-# Every ready replica by its own address (ADR 38). Envoy's ext_authz calls the authorizer here (ADR 11), spread over
-# the replicas by Envoy itself with the endpoints Cilium gives it from this Service: through a ClusterIP, each
-# listener's long-lived gRPC connection would stay on one replica.
+# Envoy's ext_authz calls the authorizer here (ADR 11), spread over every ready replica (ADR 38) by Envoy itself, with
+# this Service's endpoints that Cilium gives it, not through its ClusterIP: there, each listener's long-lived gRPC
+# connection would stay on one replica. Not headless: Cilium only watches a headless Service's endpoints when its own
+# Gateway API or Ingress controller is on, and without them Envoy gets none, so every authorized request fails.
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "sloppod.peersName" . }}
+  name: {{ include "sloppod.authzName" . }}
   labels:
     {{- include "sloppod.labels" . | nindent 4 }}
 spec:
-  clusterIP: None
   selector:
     {{- include "sloppod.selectorLabels" . | nindent 4 }}
   ports:

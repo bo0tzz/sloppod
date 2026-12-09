@@ -52,9 +52,9 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_SERVICE", default_value = "sloppod")]
     pub service: String,
 
-    /// The runtime's headless Service, whose ready replicas Envoy spreads authorizer calls over (ADR 38).
-    #[arg(long, env = "SLOPPOD_PEERS_SERVICE", default_value = "sloppod-peers")]
-    pub peers_service: String,
+    /// The authorizer's Service, whose endpoints (every ready replica) Envoy spreads its calls over (ADR 38).
+    #[arg(long, env = "SLOPPOD_AUTHZ_SERVICE", default_value = "sloppod-authz")]
+    pub authz_service: String,
 
     /// The runtime pod's own IP, which servers an owner names can't be (the chart sets it from the downward API).
     #[arg(long, env = "SLOPPOD_POD_IP")]
