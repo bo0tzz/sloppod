@@ -305,6 +305,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
     crate::link::refresh_git_identities(state, id).await;
+    state.hub.retry_launch(id).await;
     state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;

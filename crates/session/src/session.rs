@@ -1175,6 +1175,14 @@ impl Hub {
     }
 
     /// The session's agent, if it's up.
+    /// Asks the session's supervisor for a fresh launch now, if its agent isn't up and preparing the pod waits to try
+    /// again after it failed: e.g. as its grants changed, which the launch it has doesn't have.
+    pub async fn retry_launch(&self, id: Uuid) {
+        if let Some(agent) = &self.live(id).state.lock().await.agent {
+            agent.retry_launch();
+        }
+    }
+
     pub async fn agent(&self, id: Uuid) -> Option<Arc<AgentConn>> {
         self.agent_for(id).await.ok().map(|(agent, _)| agent)
     }

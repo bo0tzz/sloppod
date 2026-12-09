@@ -6452,3 +6452,17 @@ async fn a_message_while_the_pod_is_not_ready_asks_it_to_try_preparing_again_now
         assert!(!matches!(message, ToSupervisor::RetryLaunch));
     }
 }
+
+#[tokio::test]
+async fn a_supervisor_is_asked_for_a_fresh_launch_only_until_its_agent_is_up() {
+    let mut h = Harness::starting().await;
+    h.hub.retry_launch(h.id).await;
+    assert!(matches!(
+        h.to_agent.try_recv(),
+        Ok(ToSupervisor::RetryLaunch)
+    ));
+
+    h.agent.set_up();
+    h.hub.retry_launch(h.id).await;
+    assert!(h.to_agent.try_recv().is_err());
+}

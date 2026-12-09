@@ -1146,8 +1146,9 @@ pub mod link {
         Restart,
         /// Report the checkouts' state now (`Checkouts`, with `requested`), e.g. as a turn ends (ADR 25).
         ReportCheckouts,
-        /// Preparing the pod failed and the supervisor waits to try again (`Error::retry_in_secs`): try now, and from
-        /// the shortest wait again, e.g. as the user sent a message. Older supervisors ignore it.
+        /// Preparing the pod failed and the supervisor waits to try again (`Error::retry_in_secs`): relink now for a
+        /// fresh launch, tried at once and from the shortest wait again; e.g. as the user sent a message or the grants
+        /// changed. Older supervisors ignore it.
         RetryLaunch,
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.

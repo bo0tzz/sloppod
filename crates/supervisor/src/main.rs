@@ -60,6 +60,8 @@ struct Args {
 enum Ending {
     /// The link dropped or the agent exited; reconnect.
     Reconnect,
+    /// The runtime asked for a fresh launch (`RetryLaunch`) while preparing waited to try again: relink at once.
+    Relaunch,
     /// The pod is being terminated.
     Terminate,
 }
@@ -181,6 +183,10 @@ async fn main() -> anyhow::Result<()> {
         match run(&args, &mut agent, &mut retries, &mut terminate).await {
             Ok(Ending::Terminate) => return Ok(()),
             Ok(Ending::Reconnect) => tracing::info!("link ended; reconnecting"),
+            Ok(Ending::Relaunch) => {
+                tracing::info!("relinking for a fresh launch");
+                continue;
+            }
             Err(e) => tracing::warn!(error = format!("{e:#}"), "link failed"),
         }
         if started.elapsed() > Duration::from_secs(60) {
@@ -335,7 +341,11 @@ async fn run(
                 }
                 // Terminating ends preparing, or waiting to prepare again, as nothing else would hear the signal.
                 let launched = tokio::select! {
-                    launched = launch_agent(args, &launch, &mut sink, &mut stream, retries) => launched?,
+                    launched = launch_agent(args, &launch, &mut sink, &mut stream, retries) => match launched {
+                        Ok(agent) => agent,
+                        Err(e) if e.is::<Relaunch>() => return Ok(Ending::Relaunch),
+                        Err(e) => return Err(e),
+                    },
                     _ = terminate.recv() => {
                         tracing::info!("terminating before the agent started");
                         return Ok(Ending::Terminate);
@@ -672,7 +682,9 @@ async fn launch_agent(
     let (mut child, mut stages, missing, agent_env, client) = loop {
         if let Some(due) = retries.due() {
             if wait_to_retry(due, sink, stream).await? {
+                // The next link's launch has what changed, e.g. the grants, and is tried at once.
                 retries.now();
+                return Err(Relaunch.into());
             }
             // Not every stage says what it does, and the countdown no longer holds.
             send(
@@ -772,9 +784,20 @@ async fn launch_agent(
     })
 }
 
-/// Waits until `due` to prepare the pod again, saying how long in the session's status; whether the runtime asked to
-/// try sooner (`RetryLaunch`). Fails if the link closes, or if the grants change (`GitIdentities`), so the next link
-/// launches with them.
+/// The runtime asked for a fresh launch while preparing the pod waited to try again (`RetryLaunch`).
+#[derive(Debug)]
+struct Relaunch;
+
+impl std::fmt::Display for Relaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the runtime asked for a fresh launch")
+    }
+}
+
+impl std::error::Error for Relaunch {}
+
+/// Waits until `due` to prepare the pod again, saying how long in the session's status; whether the runtime asked for
+/// a fresh launch sooner (`RetryLaunch`), as the user sent a message or the grants changed. Fails if the link closes.
 async fn wait_to_retry(
     due: tokio::time::Instant,
     sink: &mut Sink,
@@ -800,17 +823,12 @@ async fn wait_to_retry(
                 message = stream.next() => {
                     heartbeat();
                     match message {
-                        Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                            Ok(ToSupervisor::RetryLaunch) => {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(ToSupervisor::RetryLaunch) = serde_json::from_str(&text) {
                                 tracing::info!("asked to prepare the pod again now");
                                 return Ok(true);
                             }
-                            // The launch is out of date: the next link's has them, and `retries` keeps the wait.
-                            Ok(ToSupervisor::GitIdentities(_)) => {
-                                bail!("the session's grants changed while waiting to prepare the pod again; relinking for a fresh launch")
-                            }
-                            _ => {}
-                        },
+                        }
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
                             bail!("link closed while waiting to prepare the pod again")
                         }
@@ -2439,7 +2457,6 @@ mod skills_tests {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
-    use sloppod_protocol::link::{GitIdentities, GitIdentity};
 
     /// A link to a fake runtime on loopback: the supervisor's ends, and the runtime's socket.
     async fn link() -> (Sink, SplitStream<Socket>, WebSocketStream<TcpStream>) {
@@ -2477,36 +2494,19 @@ mod retry_tests {
     #[tokio::test]
     async fn waiting_says_when_and_ends_when_due_or_asked() {
         let (mut sink, mut stream, mut runtime) = link().await;
-        // Long enough that a slow test machine still sees the countdown, which `status` waits for only so long.
-        let due = tokio::time::Instant::now() + Duration::from_secs(1);
-        assert!(!wait_to_retry(due, &mut sink, &mut stream).await.unwrap());
+        let past = tokio::time::Instant::now();
+        assert!(!wait_to_retry(past, &mut sink, &mut stream).await.unwrap());
+
+        let due = tokio::time::Instant::now() + Duration::from_secs(300);
+        let waiting = tokio::spawn(async move { wait_to_retry(due, &mut sink, &mut stream).await });
         assert_eq!(
             status(&mut runtime).await,
-            "preparing the pod failed; trying again in 1s"
+            "preparing the pod failed; trying again in 5 min"
         );
-
-        let due = tokio::time::Instant::now() + Duration::from_secs(300);
+        // Other messages don't end it; the runtime asking for a fresh launch does.
+        tell(&mut runtime, &ToSupervisor::ReportCheckouts).await;
         tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
-        assert!(wait_to_retry(due, &mut sink, &mut stream).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn grants_changing_while_waiting_end_the_link_for_a_fresh_launch() {
-        let (mut sink, mut stream, mut runtime) = link().await;
-        let due = tokio::time::Instant::now() + Duration::from_secs(300);
-        let identity = GitIdentity {
-            name: "someone".into(),
-            email: "someone@example.com".into(),
-        };
-        tell(
-            &mut runtime,
-            &ToSupervisor::GitIdentities(GitIdentities {
-                default: identity,
-                repos: Vec::new(),
-            }),
-        )
-        .await;
-        let waited = wait_to_retry(due, &mut sink, &mut stream).await;
-        assert!(waited.is_err(), "{waited:?}");
+        let asked = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(asked.unwrap().unwrap().unwrap());
     }
 }
