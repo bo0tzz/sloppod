@@ -6,6 +6,8 @@
 //!
 //! The graph's estimate of an item is the median cost of the costed items under its nearest ancestor that has at
 //! least [`NEIGHBOURS`] of them, or else of all the graph's. With fewer than [`ENOUGH`] costed items there is none.
+//! A model's estimate (`estimates`), corrected by the factor the costed items give, is averaged with it (the geometric
+//! mean); without one, or until there are [`FACTOR_FROM`] items to work out the factor from, the graph's stands alone.
 
 use std::collections::HashMap;
 
@@ -18,14 +20,21 @@ use uuid::Uuid;
 pub const ENOUGH: usize = 10;
 /// The fewest costed items under an ancestor for it to be the one an estimate goes by.
 pub const NEIGHBOURS: usize = 3;
+/// The fewest costed items with a model's estimate that the correction factor is worked out from.
+pub const FACTOR_FROM: usize = 10;
 /// The least a cost counts as, in dollars, so a session that spent nothing doesn't make a ratio infinite.
 const LEAST: f64 = 0.01;
 
-/// The graph's estimate of an item.
+/// An item's estimate: the graph's, averaged with the model's where there is one.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Estimate {
-    /// The neighbours' median, in dollars: the figure for one item.
+    /// The figure for one item, in dollars: the geometric mean of the graph's and the corrected model's, or the
+    /// graph's alone.
     pub usd: f64,
+    /// The neighbours' median, in dollars: the graph's estimate.
+    pub graph_usd: f64,
+    /// The model's estimate, corrected by the factor, in dollars.
+    pub model_usd: Option<f64>,
     /// The neighbours' mean, in dollars: the figure for adding items up, since cost is skewed.
     pub mean_usd: f64,
     /// The ancestor whose items it goes by; `None` for the whole graph's.
@@ -42,6 +51,11 @@ pub struct Costs {
     children: HashMap<Uuid, Vec<Uuid>>,
     /// What each costed item cost, in dollars: done, with sessions, every one of them read whole.
     actual: HashMap<Uuid, f64>,
+    /// The model's latest estimate of each item, as it answered.
+    model: HashMap<Uuid, f64>,
+    /// The model's estimate each costed item is compared with for the correction factor, as it answered: the one it
+    /// had when its work started (`true`), or else one made once it was done (a backfill).
+    judged: HashMap<Uuid, (f64, bool)>,
 }
 
 impl Costs {
@@ -61,7 +75,60 @@ impl Costs {
             parents,
             children,
             actual,
+            model: HashMap::new(),
+            judged: HashMap::new(),
         }
+    }
+
+    /// With the model's estimates: the latest of each item, and those costed items are compared with.
+    pub fn with_model(
+        mut self,
+        model: HashMap<Uuid, f64>,
+        judged: HashMap<Uuid, (f64, bool)>,
+    ) -> Self {
+        self.model = model;
+        self.judged = judged
+            .into_iter()
+            .filter(|(id, _)| self.actual.contains_key(id))
+            .collect();
+        self
+    }
+
+    /// The model's latest estimate of an item, as it answered.
+    pub fn model(&self, item: Uuid) -> Option<f64> {
+        self.model.get(&item).copied()
+    }
+
+    /// How many costed items have a model's estimate to compare with, and how many of those had it before their work
+    /// started.
+    pub fn judged(&self) -> (usize, usize) {
+        let started = self.judged.values().filter(|(_, started)| *started).count();
+        (self.judged.len(), started)
+    }
+
+    /// Whether a costed item has a model's estimate to compare with.
+    pub fn is_judged(&self, item: Uuid) -> bool {
+        self.judged.contains_key(&item)
+    }
+
+    /// What the model's estimates are multiplied by: the median ratio of actual cost to the model's estimate over the
+    /// costed items that had one before their work started, or, until [`FACTOR_FROM`] have, over those with any.
+    /// `except` is left out, for estimating it from the others. `None` with fewer than [`FACTOR_FROM`].
+    pub fn factor(&self, except: Option<Uuid>) -> Option<f64> {
+        let judged = || {
+            self.judged
+                .iter()
+                .filter(move |(id, _)| Some(**id) != except)
+        };
+        let started_only = judged().filter(|(_, (_, started))| *started).count() >= FACTOR_FROM;
+        let ratios: Vec<f64> = judged()
+            .filter(|(_, (_, started))| *started || !started_only)
+            .filter_map(|(id, (model, _))| Some(self.actual.get(id)?.max(LEAST) / model.max(LEAST)))
+            .collect();
+        if ratios.len() < FACTOR_FROM {
+            return None;
+        }
+        median(ratios)
     }
 
     /// What a done item cost, once it's costed.
@@ -79,15 +146,27 @@ impl Costs {
         self.costed() >= ENOUGH
     }
 
-    /// The graph's estimate of an item, leaving the item's own cost out; `None` until the graph has [`ENOUGH`].
+    /// An item's estimate, leaving its own cost out, with the model's latest; `None` until the graph has [`ENOUGH`].
     pub fn estimate(&self, item: Uuid) -> Option<Estimate> {
         if !self.enough() {
             return None;
         }
-        self.by_neighbours(item)
+        self.combined(item, self.model(item))
     }
 
-    fn by_neighbours(&self, item: Uuid) -> Option<Estimate> {
+    /// The graph's estimate of `item` averaged with the model's estimate `model` (as it answered), corrected by the
+    /// factor the other items give.
+    fn combined(&self, item: Uuid, model: Option<f64>) -> Option<Estimate> {
+        let mut estimate = self.by_neighbours(item)?;
+        if let Some(model) = model.and_then(|model| Some(model * self.factor(Some(item))?)) {
+            estimate.model_usd = Some(model);
+            estimate.usd = (estimate.graph_usd * model).sqrt();
+        }
+        Some(estimate)
+    }
+
+    /// The graph's estimate alone.
+    pub fn by_neighbours(&self, item: Uuid) -> Option<Estimate> {
         let mut ancestor = self.parents.get(&item).copied().flatten();
         while let Some(id) = ancestor {
             let costs = self.costs_under(id, item);
@@ -107,6 +186,22 @@ impl Costs {
 
     /// The costs of the costed items under `ancestor`, at any depth, but `except`.
     fn costs_under(&self, ancestor: Uuid, except: Uuid) -> Vec<f64> {
+        self.costed_under(Some(ancestor), except)
+            .into_iter()
+            .map(|(_, cost)| cost)
+            .collect()
+    }
+
+    /// The costed items under `ancestor` at any depth (in the whole graph, for `None`) but `except`, with their costs.
+    pub fn costed_under(&self, ancestor: Option<Uuid>, except: Uuid) -> Vec<(Uuid, f64)> {
+        let Some(ancestor) = ancestor else {
+            return self
+                .actual
+                .iter()
+                .filter(|(id, _)| **id != except)
+                .map(|(id, cost)| (*id, *cost))
+                .collect();
+        };
         let mut costs = Vec::new();
         let mut next = vec![ancestor];
         while let Some(id) = next.pop() {
@@ -114,7 +209,7 @@ impl Costs {
                 if *child != except
                     && let Some(cost) = self.actual.get(child)
                 {
-                    costs.push(*cost);
+                    costs.push((*child, *cost));
                 }
                 next.push(*child);
             }
@@ -122,8 +217,14 @@ impl Costs {
         costs
     }
 
-    /// The factor that held half of the costed items within it around their estimates, each estimated from the others:
-    /// an estimate's range is it divided and multiplied by this. `None` until the graph has more than [`ENOUGH`].
+    /// An item's parent.
+    pub fn parent(&self, item: Uuid) -> Option<Uuid> {
+        self.parents.get(&item).copied().flatten()
+    }
+
+    /// The factor that held half of the costed items within it around their estimates, each estimated from the others
+    /// (averaged with the model's estimate it's compared with, where it has one): an estimate's range is it divided
+    /// and multiplied by this. `None` until the graph has more than [`ENOUGH`].
     pub fn spread(&self) -> Option<f64> {
         if self.costed() <= ENOUGH {
             return None;
@@ -132,7 +233,8 @@ impl Costs {
             .actual
             .iter()
             .filter_map(|(id, cost)| {
-                let estimate = self.by_neighbours(*id)?.usd.max(LEAST);
+                let model = self.judged.get(id).map(|(model, _)| *model);
+                let estimate = self.combined(*id, model)?.usd.max(LEAST);
                 let cost = cost.max(LEAST);
                 Some((cost / estimate).max(estimate / cost))
             })
@@ -144,8 +246,11 @@ impl Costs {
 fn estimate(costs: Vec<f64>, ancestor: Option<Uuid>) -> Estimate {
     let neighbours = costs.len();
     let mean_usd = costs.iter().sum::<f64>() / neighbours as f64;
+    let usd = median(costs).unwrap_or(0.0);
     Estimate {
-        usd: median(costs).unwrap_or(0.0),
+        usd,
+        graph_usd: usd,
+        model_usd: None,
         mean_usd,
         ancestor,
         neighbours,
@@ -164,6 +269,10 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
         values[middle]
     })
 }
+
+/// An item's latest model estimate, whether it was made once the item was done, and the one it had when its work
+/// started.
+type ModelRow = (Uuid, Option<f64>, Option<bool>, Option<f64>);
 
 /// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
 pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
@@ -212,10 +321,38 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
             _ => None,
         })
         .collect();
+    // The model's latest estimate of each item, whether it was made once the item was done, and the one the item had
+    // when its work started.
+    let estimates: Vec<ModelRow> = sqlx::query_as(
+        "select i.id, e.usd, e.done, c.started_model_usd from work_items i \
+         left join work_item_estimates e on e.item_id = i.id and e.usd is not null \
+         left join work_item_costs c on c.item_id = i.id \
+         where i.graph_id = $1 and (e.usd is not null or c.started_model_usd is not null)",
+    )
+    .bind(graph)
+    .fetch_all(db)
+    .await?;
+    let mut model = HashMap::new();
+    let mut judged = HashMap::new();
+    for (id, usd, done, started) in estimates {
+        if let Some(usd) = usd {
+            model.insert(id, usd);
+        }
+        match (started, usd, done) {
+            (Some(started), _, _) => {
+                judged.insert(id, (started, true));
+            }
+            (None, Some(usd), Some(true)) => {
+                judged.insert(id, (usd, false));
+            }
+            _ => {}
+        }
+    }
     Ok(Costs::new(
         items.into_iter().map(|(id, parent, _)| (id, parent)),
         actual,
-    ))
+    )
+    .with_model(model, judged))
 }
 
 /// The estimate each of a graph's items had when its first session was linked, in dollars, for those that had one.
@@ -230,9 +367,12 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
     Ok(rows.into_iter().collect())
 }
 
-/// Keeps the estimate of each item whose work has started since `since` (its first session linked), for it to show
-/// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
-/// is noted with none, so it isn't looked at again.
+/// Keeps the estimate, and the model's as it answered, of each item whose work has started since `since` (its first
+/// session linked), for it to show next to the item's cost once it's done and for the correction factor. It runs
+/// every minute, and the model isn't asked about an item from its first link until this has kept its estimate
+/// (`estimates::due`), so what's kept is what the item showed then, but for an answer that was already on its way, or
+/// another item getting its cost in that minute. An item whose work started before then (from before estimates were
+/// kept) is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
     let starting: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
         "select i.graph_id, i.id, min(w.linked_at) >= $1 from work_items i \
@@ -245,22 +385,24 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
     .await?;
     let mut graphs: HashMap<Uuid, Costs> = HashMap::new();
     for (graph, item, recent) in starting {
-        let usd = if recent {
+        let (usd, model) = if recent {
             let costs = match graphs.entry(graph) {
                 std::collections::hash_map::Entry::Occupied(costs) => costs.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(load(db, graph).await?)
                 }
             };
-            costs.estimate(item).map(|e| e.usd)
+            (costs.estimate(item).map(|e| e.usd), costs.model(item))
         } else {
-            None
+            (None, None)
         };
         sqlx::query(
-            "insert into work_item_costs (item_id, started_usd) values ($1, $2) on conflict do nothing",
+            "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, $2, $3) \
+             on conflict do nothing",
         )
         .bind(item)
         .bind(usd)
+        .bind(model)
         .execute(db)
         .await?;
     }

@@ -8175,7 +8175,7 @@ test('a work graph shows what its items cost and are likely to cost, once it has
   await page.keyboard.press('Escape');
 
   // Enough, in dollars while the account's window isn't fitted.
-  const estimate = { usd: 4.8, low: 3.3, high: 7, mean_usd: 6, ancestor: null, neighbours: 12, model: false };
+  const estimate = { usd: 4.8, low: 3.3, high: 7, mean_usd: 6, ancestor: null, neighbours: 12, model: false, graph_usd: 4.8, model_usd: null };
   await page.request.post('/_mock/costs', {
     data: {
       graph,
@@ -8210,6 +8210,41 @@ test('a work graph shows what its items cost and are likely to cost, once it has
   await expect(page.getByTestId('work-tree').locator('[data-testid="work-item"][data-title="Finished"]').getByTestId('work-cost')).toHaveText('6.2%');
   detail = await openWorkItem(page, 'Finished');
   await expect(detail.getByTestId('work-item-cost')).toHaveText('Cost 6.2% of a window; estimated at ≈ 4.1% when its work started.');
+});
+
+test('starting a session for an item shows its estimate, as the graph does', async ({ page }) => {
+  const name = await workGraph(page, ['Estimated', 'Unestimated']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  const items = (await (await page.request.get(`/api/v1/work/graphs/${graph}`)).json()).items as { id: string; title: string }[];
+  const id = (title: string) => items.find((i) => i.title === title)!.id;
+  const estimate = { usd: 4.8, low: 3.3, high: 7, mean_usd: 6, ancestor: null, neighbours: 12, model: false };
+  await page.request.post('/_mock/costs', {
+    data: { graph, costed: 12, enough: true, spread: 1.46, items: { [id('Estimated')]: { actual: null, estimate, started: null } } },
+  });
+
+  const sentence = "≈ $4.80 ($3.30–$7.00), from all 12 costed items; no model's estimate yet";
+
+  // The ready items offered start a session at once, so they show their estimates before one is clicked.
+  await page.goto('/new');
+  const ready = page.getByTestId('new-ready');
+  const offered = (title: string) => ready.getByRole('button', { name: new RegExp(`^${title}`) });
+  await expect(offered('Estimated').getByTestId('new-ready-cost')).toHaveText('≈ $4.80');
+  await expect(offered('Estimated').getByTestId('new-ready-cost')).toHaveAttribute('title', sentence);
+  await expect(offered('Unestimated').getByTestId('new-ready-cost')).toHaveCount(0);
+
+  await page.goto(`/new?item=${id('Estimated')}`);
+  const cost = page.getByTestId('new-work-item').getByTestId('new-work-item-cost');
+  await expect(cost).toHaveText('≈ $4.80');
+  await expect(cost).toHaveAttribute('title', sentence);
+
+  // An item without an estimate shows none, once its graph's costs have come.
+  const loaded = Promise.all(
+    [`/work/graphs/${graph}/costs`, `/work/graphs/${graph}`].map((path) => page.waitForResponse((r) => r.url().endsWith(path))),
+  );
+  await page.goto(`/new?item=${id('Unestimated')}`);
+  await loaded;
+  await expect(page.getByTestId('new-work-item')).toContainText('Unestimated');
+  await expect(page.getByTestId('new-work-item-cost')).toHaveCount(0);
 });
 
 test('a run stopped to wrap up starts nothing more and ends 20 minutes on', async ({ page }) => {

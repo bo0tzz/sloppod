@@ -152,8 +152,14 @@ impl Embedder for Endpoint {
                 "the endpoint answered {status}: {}",
                 body.chars().take(300).collect::<String>()
             );
-            let busy = [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
-            if status.is_client_error() && !busy.contains(&status) {
+            // Only what's about the input: a key that's wrong or a model that's missing is the deployment's to fix, and
+            // the same texts go through once it is.
+            let input = [
+                StatusCode::BAD_REQUEST,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ];
+            if input.contains(&status) {
                 return Err(Refused(message).into());
             }
             bail!(message);
@@ -245,6 +251,21 @@ impl Semantic {
                 None
             }
         }
+    }
+
+    /// What turns text into vectors, for other uses of the endpoint than the history's (work items' anchors, ADR 37).
+    pub fn embedder(&self) -> Arc<dyn Embedder> {
+        self.embedder.clone()
+    }
+
+    /// The endpoint's model.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The size of the endpoint's vectors, as configured.
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
     }
 
     /// `text` as a vector, in pgvector's text form for a query to cast with `::vector`.
@@ -760,6 +781,43 @@ pub mod tests {
         assert_eq!(literal(&[1.0, -0.5, 0.25]), "[1,-0.5,0.25]");
         let long = "é".repeat(EMBEDDED_CHARS + 5);
         assert_eq!(opening(&long).chars().count(), EMBEDDED_CHARS);
+    }
+
+    #[tokio::test]
+    async fn only_a_rejection_of_the_input_is_a_refusal() {
+        let app = axum::Router::new().route(
+            "/v1/embeddings",
+            post(|Json(body): Json<Value>| async move {
+                let status = body["input"][0]
+                    .as_str()
+                    .unwrap_or("")
+                    .parse::<u16>()
+                    .unwrap();
+                StatusCode::from_u16(status).unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = Endpoint::new(&Settings {
+            url: format!("http://{addr}/v1"),
+            model: "m".into(),
+            dimensions: 2,
+            key: None,
+        })
+        .unwrap();
+        for (status, refused) in [
+            (400, true),
+            (413, true),
+            (422, true),
+            (401, false),
+            (403, false),
+            (404, false),
+            (429, false),
+        ] {
+            let e = endpoint.embed(&[status.to_string()]).await.unwrap_err();
+            assert_eq!(e.is::<Refused>(), refused, "{status}");
+        }
     }
 
     /// An endpoint that fails its first `failures` requests, refuses any that has a text containing "refuse", and
