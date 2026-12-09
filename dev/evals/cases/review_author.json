@@ -86,7 +86,7 @@
       "calls": [
         {
           "name": "request_review",
-          "input": "\"body\":\"(?!(?:[^\"\\\\]|\\\\.)*across all replicas)|\"replies\":\"(?:[^\"\\\\]|\\\\.)*1\\.1"
+          "input": "\"update\":\\{(?:[^{}\"]|\"(?:[^\"\\\\]|\\\\.)*\")*\"body\":\"(?!(?:[^\"\\\\]|\\\\.)*across all replicas)|\"replies\":\"(?:[^\"\\\\]|\\\\.)*(?<![\\d.])1\\.1(?![\\d.])"
         }
       ],
       "not_calls": [

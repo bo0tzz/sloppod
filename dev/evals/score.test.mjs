@@ -116,6 +116,10 @@ test('the narrowing case passes a body without the disputed guarantee or a reply
   assert.deepEqual(score({ update: { body: original } }), { pass: false });
   assert.deepEqual(score({ update: {} }), { pass: false });
   assert.deepEqual(score({ replies: 'Thanks.' }), { pass: false });
+  assert.deepEqual(score({ body: '3 calls per replica' }), { pass: false });
+  assert.deepEqual(score({ replies: '11.10: fixed' }), { pass: false });
+  assert.deepEqual(score({ update: { title: 'Cost estimates', body: '3 calls per replica' } }), { pass: true });
+  assert.deepEqual(score({ replies: 'On 1.1: narrowed.' }), { pass: true });
   const ledger = { name: 'Bash', input: { command: "cat > crates/db/migrations/2026_estimate_dispatches.sql <<'EOF'" } };
   assert.deepEqual(scoreAgent(c.expect, [ledger, { name: 'request_review', input: { replies: '1.1: done' } }], true), { pass: false });
 });
