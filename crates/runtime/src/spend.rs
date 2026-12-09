@@ -31,9 +31,8 @@ pub fn from_key_info(answer: &Value) -> Option<Reading> {
     })
 }
 
-/// Keeps a key's reading, taken when its request went out (`at`), unless a reading of a request sent later is kept
-/// already: a poll whose answer comes in after a key's final reading doesn't replace it. Says whether it changed what
-/// was kept.
+/// [`store_under`] outside the polling job.
+#[cfg(test)]
 pub async fn store(
     db: &PgPool,
     key_id: &str,
@@ -46,8 +45,10 @@ pub async fn store(
     store_under(db, None, key_id, owner, session, shared_name, reading, at).await
 }
 
-/// [`store`], by the polling job's run under `lease`: kept only while the lease holds, checked in the same
-/// transaction, so a replica that lost the job keeps nothing (ADR 38).
+/// Keeps a key's reading, taken when its request went out (`at`), unless a reading of a request sent later is kept
+/// already: a poll whose answer comes in after a key's final reading doesn't replace it. Says whether it changed what
+/// was kept. By the polling job's run under `lease`, only while the lease holds, checked in the same transaction, so a
+/// replica that lost the job keeps nothing (ADR 38).
 #[allow(clippy::too_many_arguments)]
 pub async fn store_under(
     db: &PgPool,
