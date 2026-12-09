@@ -24,10 +24,17 @@ pub fn is_usage_limit(error: &RpcError) -> bool {
     {
         return true;
     }
-    let text = error
-        .message
-        .strip_prefix("Internal error: ")
-        .unwrap_or(&error.message);
+    is_limit_text(
+        error
+            .message
+            .strip_prefix("Internal error: ")
+            .unwrap_or(&error.message),
+    )
+}
+
+/// Whether the agent's text is claude-agent-acp's message that the account is at its usage limit. A turn Claude Code
+/// starts on its own, taking in a background task's end, has no prompt to fail: the limit comes only as this text.
+pub fn is_limit_text(text: &str) -> bool {
     CLAUDE_LIMIT_PREFIXES.iter().any(|p| text.starts_with(p))
 }
 
@@ -86,6 +93,10 @@ mod tests {
             Some(json!({"errorKind": "overloaded"}))
         )));
         assert!(!is_usage_limit(&error("upstream 503", None)));
+        assert!(is_limit_text(
+            "You've hit your 5-hour limit · resets 7:30pm (Europe/Amsterdam)"
+        ));
+        assert!(!is_limit_text("The tests hit a limit; You've hit your"));
     }
 
     #[test]

@@ -2439,7 +2439,7 @@ impl Hub {
             return;
         }
         let update = message["params"]["update"].clone();
-        {
+        let own_turn_limited = {
             let mut state = live.state.lock().await;
             if state.loading || !state.runs_on(agent) {
                 return;
@@ -2498,7 +2498,14 @@ impl Hub {
                     _ => {}
                 }
             }
-        }
+            // A turn the hub didn't send, which Claude Code started on its own, stopped at the usage limit: it has no
+            // prompt to fail, so it waits for the reset as a sent one would.
+            !state.turn_running
+                && update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["text"]
+                    .as_str()
+                    .is_some_and(limits::is_limit_text)
+        };
         if update["sessionUpdate"] == "session_info_update"
             && let Some(title) = update["title"].as_str()
         {
@@ -2509,6 +2516,9 @@ impl Hub {
             }
         }
         self.record(id, update).await;
+        if own_turn_limited {
+            self.turn_finished(id, agent, TurnEnd::Limited).await;
+        }
     }
 
     /// Handles a request from the agent: permission requests and questions, which the UIs answer.

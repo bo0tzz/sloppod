@@ -3720,6 +3720,41 @@ async fn a_session_at_its_usage_limit_waits_then_carries_on_with_what_queued() {
 }
 
 #[tokio::test]
+async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
+    let mut h = Harness::ready().await;
+    let reset = chrono::Utc::now() + chrono::Duration::hours(2);
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        Box::pin(async move { limits::Next::Wait(Some(reset)) })
+    }));
+    let chunk = |text: &str| {
+        agent_update(
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+        )
+    };
+
+    // Inside a turn the hub sent, the text alone isn't the end: the prompt's error says whether it was the limit.
+    let turn = h.prompt("Work");
+    let request = h.next().await;
+    from_agent(&h.hub, h.id, &h.agent, chunk("You've hit your 5-hour limit · resets 3pm (UTC)")).await;
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    // Claude Code takes in a background task's end in a turn of its own, which stops at the limit with only its text.
+    from_agent(&h.hub, h.id, &h.agent, chunk("All done.")).await;
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    from_agent(&h.hub, h.id, &h.agent, chunk("You've hit your 5-hour limit · resets 3pm (UTC)")).await;
+    let until = limited(&h).await;
+    assert!(until > reset);
+
+    // At the reset, it's told to carry on.
+    h.hub.resume_after_limit(h.id, until).await;
+    let request = h.next().await;
+    assert!(prompt_text(&request)[0].contains("usage limit"));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+}
+
+#[tokio::test]
 async fn a_limited_session_tries_again_later_when_the_reset_is_unknown() {
     let mut h = Harness::ready().await;
     let before = START.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
