@@ -5,7 +5,6 @@
 pub mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 
 use async_trait::async_trait;
 use kube::api::{
@@ -31,6 +30,15 @@ pub fn listener_name(session_id: &str) -> String {
 /// `<namespace>/<config>/`, and leaves a name that already has slashes alone.
 fn shared(namespace: &str, name: &str) -> String {
     format!("{namespace}/{SHARED}/{name}")
+}
+
+/// Where Envoy reaches the authorizer: every ready replica behind the runtime's headless Service `service`, at its
+/// port `port`, spread over by Envoy itself (ADR 38). Through a ClusterIP, each listener's long-lived gRPC connection
+/// would stick to one replica.
+#[derive(Debug, Clone)]
+pub struct Authz {
+    pub service: String,
+    pub port: u16,
 }
 
 pub struct Cilium {
@@ -91,12 +99,12 @@ impl Cilium {
     pub async fn install_listener(
         &self,
         hosts: &[String],
-        authz: SocketAddr,
+        authz: &Authz,
         trusted_ca: &str,
     ) -> anyhow::Result<bool> {
         let current = self.envoy_configs.get_opt(SHARED).await?;
         let (cert, key) = self.ca.issue(hosts)?;
-        let mut config = shared_config(&cert, &key, authz, trusted_ca);
+        let mut config = shared_config(&self.namespace, &cert, &key, authz, trusted_ca);
         let written = match current.and_then(|c| c.metadata.resource_version) {
             Some(version) => {
                 config["metadata"]["resourceVersion"] = json!(version);
@@ -265,7 +273,9 @@ fn certificate_secret(cert: &str, key: &str) -> Value {
 }
 
 /// The shared CiliumEnvoyConfig: the listeners' certificate and the clusters they send to.
-fn shared_config(cert: &str, key: &str, authz: SocketAddr, trusted_ca: &str) -> Value {
+fn shared_config(namespace: &str, cert: &str, key: &str, authz: &Authz, trusted_ca: &str) -> Value {
+    // Cilium gives the authorizer's EDS cluster the ready endpoints of the headless Service's port, by this name.
+    let endpoints = format!("{namespace}/{}:{}", authz.service, authz.port);
     json!({
         "apiVersion": "cilium.io/v2",
         "kind": "CiliumEnvoyConfig",
@@ -273,7 +283,13 @@ fn shared_config(cert: &str, key: &str, authz: SocketAddr, trusted_ca: &str) -> 
             "name": SHARED,
             "annotations": {"cec.cilium.io/use-original-source-address": "false"},
         },
-        "spec": {"resources": [
+        "spec": {
+            "backendServices": [{
+                "name": authz.service,
+                "namespace": namespace,
+                "number": [authz.port.to_string()],
+            }],
+            "resources": [
             certificate_secret(cert, key),
             {
                 "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
@@ -302,20 +318,15 @@ fn shared_config(cert: &str, key: &str, authz: SocketAddr, trusted_ca: &str) -> 
             {
                 "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
                 "name": "sloppod-authz",
-                "type": "STATIC",
+                "type": "EDS",
+                "eds_cluster_config": {"service_name": endpoints},
+                "lb_policy": "ROUND_ROBIN",
                 "connect_timeout": "5s",
                 "typed_extension_protocol_options": {
                     "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
                         "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
                         "explicit_http_config": {"http2_protocol_options": {}},
                     },
-                },
-                "load_assignment": {
-                    "cluster_name": "sloppod-authz",
-                    "endpoints": [{"lb_endpoints": [{"endpoint": {"address": {"socket_address": {
-                        "address": authz.ip().to_string(),
-                        "port_value": authz.port(),
-                    }}}}]}],
                 },
             },
         ]},
@@ -731,7 +742,7 @@ mod tests {
 
     #[test]
     fn the_shared_config_has_no_listener_of_its_own() {
-        let config = shared_config("cert", "key", "127.0.0.1:9001".parse().unwrap(), "/ca.crt");
+        let config = shared_config("slop", "cert", "key", &authz(), "/ca.crt");
         let resources = config["spec"]["resources"].as_array().unwrap();
         assert!(
             resources
@@ -741,9 +752,38 @@ mod tests {
         assert!(resources.iter().any(|r| r["name"] == "sloppod-egress-cert"));
     }
 
+    fn authz() -> Authz {
+        Authz {
+            service: "sloppod-peers".into(),
+            port: 9001,
+        }
+    }
+
+    #[test]
+    fn envoy_reaches_every_replica_s_authorizer_through_the_headless_service() {
+        let config = shared_config("slop", "cert", "key", &authz(), "/ca.crt");
+        assert_eq!(
+            config["spec"]["backendServices"],
+            json!([{"name": "sloppod-peers", "namespace": "slop", "number": ["9001"]}])
+        );
+        let cluster = config["spec"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "sloppod-authz")
+            .unwrap();
+        assert_eq!(cluster["type"], "EDS");
+        // The name Cilium gives the Service port's endpoints.
+        assert_eq!(
+            cluster["eds_cluster_config"]["service_name"],
+            "slop/sloppod-peers:9001"
+        );
+        assert!(cluster.get("load_assignment").is_none());
+    }
+
     #[test]
     fn upstream_connections_never_resume_tls_sessions() {
-        let config = shared_config("cert", "key", "127.0.0.1:9001".parse().unwrap(), "/ca.crt");
+        let config = shared_config("slop", "cert", "key", &authz(), "/ca.crt");
         let upstream = config["spec"]["resources"]
             .as_array()
             .unwrap()

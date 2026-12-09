@@ -15,7 +15,21 @@ spec:
     - name: sessions
       port: 8081
       targetPort: sessions
-    # Envoy's ext_authz calls the authorizer here (ADR 11).
+---
+# Every ready replica by its own address (ADR 38). Envoy's ext_authz calls the authorizer here (ADR 11), spread over
+# the replicas by Envoy itself with the endpoints Cilium gives it from this Service: through a ClusterIP, each
+# listener's long-lived gRPC connection would stay on one replica.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sloppod.peersName" . }}
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "sloppod.selectorLabels" . | nindent 4 }}
+  ports:
     - name: authz
       port: 9001
       targetPort: authz

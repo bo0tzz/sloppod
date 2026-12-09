@@ -13,6 +13,7 @@ pub mod fanout;
 pub mod history;
 pub mod jobs;
 pub mod notices;
+pub mod pushes;
 pub mod replicas;
 pub mod secrets;
 pub mod semantic;
