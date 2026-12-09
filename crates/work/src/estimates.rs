@@ -289,7 +289,8 @@ impl Embeddings {
 /// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts sent in any `every` across replicas. One
 /// replica embeds at a time, and each call is entered in a ledger (`work_embedding_sends`) before it's made, refused
 /// and failed ones included, by the database's clock. A call refused for one of its texts is made again a text at a
-/// time, so a call takes at most half of what's left, to leave room for that. A text refused on its own is kept as an
+/// time, so a call of more than one text takes at most half of the room left in the window, to leave room for that
+/// (and one refused on its own isn't made again). A text refused on its own is kept as an
 /// empty vector, and sent again only once it changes or [`REFUSED_FOR`] has passed; its item's candidates are ranked
 /// by their words meanwhile. Returns how many it embedded.
 pub async fn embed(
@@ -301,9 +302,10 @@ pub async fn embed(
     let _held = sloppod_base::locks::LOCKS
         .lock(db, "sloppod.work-embeddings")
         .await?;
-    // Takes room for up to `wanted` texts from what may still be sent now: how many it took.
+    // Takes room for up to `wanted` texts from what may still be sent now, or for a call of more than one, up to half of
+    // it, so a refused one can be made again a text at a time: how many it took.
     let window = sqlx::postgres::types::PgInterval::try_from(every).expect("a window fits");
-    let take = async |wanted: usize| -> sqlx::Result<usize> {
+    let take = async |wanted: usize, batch: bool| -> sqlx::Result<usize> {
         sqlx::query(
             "delete from work_embedding_sends where at <= clock_timestamp() - $1::interval",
         )
@@ -314,7 +316,8 @@ pub async fn embed(
             sqlx::query_scalar("select coalesce(sum(texts), 0)::bigint from work_embedding_sends")
                 .fetch_one(db)
                 .await?;
-        let room = at_most.saturating_sub(sent as usize).min(wanted);
+        let left = at_most.saturating_sub(sent as usize);
+        let room = if batch && left > 1 { left / 2 } else { left }.min(wanted);
         if room > 0 {
             sqlx::query("insert into work_embedding_sends (texts) values ($1)")
                 .bind(room as i32)
@@ -369,8 +372,7 @@ pub async fn embed(
     };
     let mut embedded = 0;
     while !pending.is_empty() {
-        let half = at_most.div_ceil(2).max(1);
-        let size = take(EMBEDDED_AT_ONCE.min(half).min(pending.len())).await?;
+        let size = take(EMBEDDED_AT_ONCE.min(pending.len()), true).await?;
         if size == 0 {
             break;
         }
@@ -383,10 +385,16 @@ pub async fn embed(
                     embedded += 1;
                 }
             }
+            Err(e) if batch.len() == 1 && e.downcast_ref::<Refused>().is_some() => {
+                let (item, _, hash) = &batch[0];
+                tracing::info!(%item, error = %e, "the embeddings endpoint refused a work item");
+                keep(*item, hash, Vec::new()).await?;
+                embedded += 1;
+            }
             // One of them refused: each on its own, so the others still get theirs.
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
                 for (item, text, hash) in batch {
-                    if take(1).await? == 0 {
+                    if take(1, false).await? == 0 {
                         return Ok(embedded);
                     }
                     let vector = match embeddings.embedder.embed(std::slice::from_ref(&text)).await

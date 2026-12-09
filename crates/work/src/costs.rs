@@ -56,6 +56,8 @@ pub struct Costs {
     /// The model's estimate each costed item is compared with for the correction factor, as it answered: the one it
     /// had when its work started (`true`), or else one made once it was done (a backfill).
     judged: HashMap<Uuid, (f64, bool)>,
+    /// When each of `judged` was had: its work's start noted, or the backfill's answer back.
+    judged_at: HashMap<Uuid, DateTime<Utc>>,
 }
 
 impl Costs {
@@ -77,21 +79,35 @@ impl Costs {
             actual,
             model: HashMap::new(),
             judged: HashMap::new(),
+            judged_at: HashMap::new(),
         }
     }
 
-    /// With the model's estimates: the latest of each item, and those costed items are compared with.
+    /// With the model's estimates: the latest of each item, and those costed items are compared with, with when each
+    /// was had.
     pub fn with_model(
         mut self,
         model: HashMap<Uuid, f64>,
         judged: HashMap<Uuid, (f64, bool)>,
+        judged_at: HashMap<Uuid, DateTime<Utc>>,
     ) -> Self {
         self.model = model;
+        self.judged_at = judged_at;
         self.judged = judged
             .into_iter()
             .filter(|(id, _)| self.actual.contains_key(id))
             .collect();
         self
+    }
+
+    /// The graph as far as the correction factor goes at `at`: without the model's estimates to compare costs with
+    /// that came after it.
+    pub fn as_of(&self, at: DateTime<Utc>) -> Self {
+        let mut costs = self.clone();
+        costs
+            .judged
+            .retain(|id, _| self.judged_at.get(id).is_none_or(|had| *had <= at));
+        costs
     }
 
     /// The model's latest estimate of an item, as it answered.
@@ -280,7 +296,14 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
 }
 
 /// An item's model estimate, whether it was made once the item was done, and the one it had when its work started.
-type ModelRow = (Uuid, Option<f64>, Option<bool>, Option<f64>);
+type ModelRow = (
+    Uuid,
+    Option<f64>,
+    Option<bool>,
+    Option<f64>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
 
 /// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
 pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
@@ -330,9 +353,11 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
         })
         .collect();
     // The model's latest estimate of each item, whether it was made once the item was done, and the one the item had
-    // when its work started.
+    // when its work started, with when its start was noted and when the model last answered.
     let estimates: Vec<ModelRow> = sqlx::query_as(
-        "select i.id, e.usd, e.done, c.started_model_usd from work_items i \
+        "select i.id, e.usd, e.done, c.started_model_usd, c.started_at, \
+           (select max(a.answered_at) from work_item_estimate_answers a where a.item_id = i.id) \
+         from work_items i \
          left join work_item_estimates e on e.item_id = i.id and e.usd is not null \
          left join work_item_costs c on c.item_id = i.id \
          where i.graph_id = $1 and (e.usd is not null or c.started_model_usd is not null)",
@@ -342,21 +367,28 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
     .await?;
     let mut model = HashMap::new();
     let mut judged = HashMap::new();
-    for (id, usd, done, started) in estimates {
+    let mut judged_at = HashMap::new();
+    for (id, usd, done, started, started_at, answered_at) in estimates {
         if let Some(usd) = usd {
             model.insert(id, usd);
         }
         match (started, usd, done) {
-            (Some(started), _, _) => judged.insert(id, (started, true)),
-            (None, Some(usd), Some(true)) => judged.insert(id, (usd, false)),
-            _ => None,
-        };
+            (Some(started), _, _) => {
+                judged.insert(id, (started, true));
+                judged_at.extend(started_at.map(|at| (id, at)));
+            }
+            (None, Some(usd), Some(true)) => {
+                judged.insert(id, (usd, false));
+                judged_at.extend(answered_at.map(|at| (id, at)));
+            }
+            _ => {}
+        }
     }
     Ok(Costs::new(
         items.into_iter().map(|(id, parent, _)| (id, parent)),
         actual,
     )
-    .with_model(model, judged))
+    .with_model(model, judged, judged_at))
 }
 
 /// The estimate each of a graph's items had when its first session was linked, in dollars, for those that had one.
@@ -377,31 +409,32 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
     // With the last estimate of the model's that came back before its first session was linked: one that came since is
     // about the item as its work goes, not as it started.
-    let starting: Vec<(Uuid, Uuid, bool, Option<f64>)> = sqlx::query_as(
+    let starting: Vec<(Uuid, Uuid, DateTime<Utc>, Option<f64>)> = sqlx::query_as(
         "with starting as ( \
              select i.graph_id, i.id, min(w.linked_at) as linked_at from work_items i \
              join work_session_items w on w.item_id = i.id \
              where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
              group by i.graph_id, i.id \
          ) \
-         select s.graph_id, s.id, s.linked_at >= $1, \
+         select s.graph_id, s.id, s.linked_at, \
            (select a.usd from work_item_estimate_answers a where a.item_id = s.id and a.answered_at <= s.linked_at \
             order by a.answered_at desc limit 1) \
          from starting s",
     )
-    .bind(since)
     .fetch_all(db)
     .await?;
     let mut graphs: HashMap<Uuid, Costs> = HashMap::new();
-    for (graph, item, recent, model) in starting {
-        let (usd, model) = if recent {
+    for (graph, item, linked_at, model) in starting {
+        let (usd, model) = if linked_at >= since {
             let costs = match graphs.entry(graph) {
                 std::collections::hash_map::Entry::Occupied(costs) => costs.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(load(db, graph).await?)
                 }
             };
-            (costs.estimate_with(item, model).map(|e| e.usd), model)
+            // As the item showed when it was linked, though the factor may have come since.
+            let usd = costs.as_of(linked_at).estimate_with(item, model);
+            (usd.map(|e| e.usd), model)
         } else {
             (None, None)
         };

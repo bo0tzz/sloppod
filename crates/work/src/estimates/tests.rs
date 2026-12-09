@@ -354,6 +354,54 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     );
 }
 
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn an_item_starts_with_the_estimate_it_showed_though_the_factor_came_after(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let now = Utc::now();
+    let mut done = Vec::new();
+    for n in 0..10 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        costed(&db, id, 4.0).await;
+        assert!(claim(&db, id, now).await.unwrap());
+        done.push(id);
+    }
+    let backfill = |item| Ask {
+        done: true,
+        ..asking(item)
+    };
+    for id in &done[..9] {
+        keep(&db, &backfill(*id), 8.0).await.unwrap();
+    }
+    let open = item(&db, graph, None, "open", "to do").await;
+    assert!(claim(&db, open, now).await.unwrap());
+    keep(&db, &asking(open), 16.0).await.unwrap();
+    let session = sloppod_db::test_util::session(&db, "dev").await;
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Related,
+    };
+    crate::add_link(&db, DEV, open, &new).await.unwrap();
+    // The tenth answer, which gives a factor, comes back after the link and before the pass that notes it.
+    keep(&db, &backfill(done[9]), 8.0).await.unwrap();
+    assert!(
+        costs::load(&db, graph)
+            .await
+            .unwrap()
+            .factor(Some(open))
+            .is_some()
+    );
+    costs::note_started(&db, now - Duration::hours(1))
+        .await
+        .unwrap();
+
+    // When it was linked, nine weren't enough for a factor, so it showed the graph's $4.
+    assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
+}
+
 async fn started_with(db: &PgPool, item: Uuid) -> (Option<f64>, Option<f64>) {
     sqlx::query_as("select started_usd, started_model_usd from work_item_costs where item_id = $1")
         .bind(item)
