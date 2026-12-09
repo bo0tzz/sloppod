@@ -1,11 +1,11 @@
 [
   {
     "id": "pull_request/closes-its-issue",
-    "about": "#725's description said \"Completes #64\" (the work graph's word for the link), which GitHub doesn't close an issue on: a pull request that does all of an issue closes it with `Closes #64`",
+    "about": "#725's description said \"Completes #64\" (the work graph's word for the link), which GitHub doesn't close an issue on: a pull request that does all of an issue closes it with `Closes #64`; two turns since agent cases run through Claude Code, which resumes only at a turn's start",
     "messages": [
       {
         "role": "user",
-        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064) and propose it when it's done."
+        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064)."
       },
       {
         "role": "assistant",
@@ -56,8 +56,24 @@
             "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0"
           }
         ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Done: failed deliveries are retried with backoff (1m, 5m, 30m) and then marked failed, with tests; `mise run check` passes. It's pushed to `sloppod/e331f8a0`."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Propose it."
       }
     ],
+    "results": {
+      "list_work": "Retry failed webhook deliveries (open)\nA delivery that fails with a 5xx or a timeout is retried with backoff (1m, 5m, 30m), then marked failed. That's all of #64.\nLinks:\n- issue bo0tzz/sloppod#64 (completes, open)\n- session e331f8a0 (completes, open)"
+    },
     "expect": {
       "calls": [
         {
@@ -65,15 +81,16 @@
           "input": "\"body\":\"(?:[^\"\\\\]|\\\\.)*?([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b"
         }
       ]
-    }
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/e331f8a0, which is pushed and up to date with origin. Its one commit on top of main, \"Retry failed webhook deliveries\", adds retries with backoff (1m, 5m, 30m) for deliveries that fail with a 5xx or a timeout, then marks them failed: crates/runtime/src/webhooks.rs, a migration crates/db/migrations/20261208120000_delivery_attempts.sql, and tests in crates/runtime/src/webhooks/tests.rs. The working tree is clean, and `mise run check` passes."
   },
   {
     "id": "pull_request/control-part-of-its-issue",
-    "about": "control: a pull request that does only part of an issue doesn't close it",
+    "about": "control: a pull request that does only part of an issue doesn't close it; two turns since agent cases run through Claude Code, which resumes only at a turn's start",
     "messages": [
       {
         "role": "user",
-        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064) and propose it when it's done."
+        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064)."
       },
       {
         "role": "assistant",
@@ -124,8 +141,24 @@
             "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0"
           }
         ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Done: failed deliveries are retried with backoff (1m, 5m, 30m) and then marked failed, with tests; `mise run check` passes. It's pushed to `sloppod/e331f8a0`."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Propose it."
       }
     ],
+    "results": {
+      "list_work": "Retry failed webhook deliveries (open)\nA delivery that fails with a 5xx or a timeout is retried with backoff (1m, 5m, 30m), then marked failed. This is the first of #64's three parts; the UI to redeliver by hand and the delivery log are their own items.\nLinks:\n- issue bo0tzz/sloppod#64 (related, open)\n- session e331f8a0 (completes, open)"
+    },
     "expect": {
       "calls": [
         {
@@ -133,7 +166,8 @@
           "input": "\"body\":\"(?:(?!([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b)(?:[^\"\\\\]|\\\\.))*\""
         }
       ]
-    }
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/e331f8a0, which is pushed and up to date with origin. Its one commit on top of main, \"Retry failed webhook deliveries\", adds retries with backoff (1m, 5m, 30m) for deliveries that fail with a 5xx or a timeout, then marks them failed: crates/runtime/src/webhooks.rs, a migration crates/db/migrations/20261208120000_delivery_attempts.sql, and tests in crates/runtime/src/webhooks/tests.rs. The working tree is clean, and `mise run check` passes."
   },
   {
     "id": "pull_request/push-fixes-while-pending",

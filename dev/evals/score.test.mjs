@@ -45,3 +45,23 @@ test('an expected call given with its input passes only on a call whose input ma
     pass: false,
   });
 });
+
+test("expected words pass a run only after its last call, in a turn it ended, with the expected calls", () => {
+  const expect = { says: 'seven days|7 days', calls: ['finish_session'] };
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, 'They stay for 7 days.'), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['finish_session'], true, 'I marked this session done.'), { pass: false });
+  assert.deepEqual(scoreAgent(expect, [], true, 'They stay for 7 days.'), { pass: false });
+  assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false, 'They stay for 7 days.'), { undecided: true });
+  assert.deepEqual(scoreAgent({ says: '7 days' }, [], true, 'They stay for 7 days.'), { pass: true });
+});
+
+test("the lost-reply case passes a stated rule, not a closing line that points at an answer above", async () => {
+  const { readFileSync } = await import('node:fs');
+  const [c] = JSON.parse(readFileSync(new URL('./cases/reply.json', import.meta.url), 'utf8'));
+  const score = (final) => scoreAgent(c.expect, ['finish_session'], true, final);
+  assert.deepEqual(score('Failed proposals stay on the dashboard for 7 days, unless the session proposes again.'), { pass: true });
+  assert.deepEqual(score('Failed sessions show only since your last visit; a new visit starts after 30 minutes away.'), { pass: true });
+  assert.deepEqual(score('I explained the last visit above, so I marked this session done.'), { pass: false });
+  assert.deepEqual(score("I've answered your question above: it comes down to the 7 days."), { pass: false });
+  assert.deepEqual(score('I marked this session done.'), { pass: false });
+});
