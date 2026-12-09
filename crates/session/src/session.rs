@@ -360,7 +360,8 @@ struct LiveState {
     limited_until: Option<DateTime<Utc>>,
     /// A turn of the agent's own stopped at the usage limit, and what follows (waiting, or another account) is being
     /// worked out: nothing starts a turn meanwhile, as while it waits. `limited_until`, and its timer, stay as they are.
-    limit_pending: bool,
+    /// It holds the link whose agent said it, which settles it.
+    limit_pending: Option<Arc<AgentConn>>,
     /// What the session is told when its wait ends, if not [`LIMIT_RESET_NOTICE`]: that it carries on with another
     /// account (#252).
     limit_notice: Option<String>,
@@ -417,7 +418,7 @@ impl LiveState {
 
     /// Whether nothing starts a turn by itself: the session waits for its usage limit, or one is being worked out.
     fn held_for_limit(&self) -> bool {
-        self.limited_until.is_some() || self.limit_pending
+        self.limited_until.is_some() || self.limit_pending.is_some()
     }
 
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
@@ -2531,11 +2532,14 @@ impl Hub {
             // and its wait's timer carries it on.
             let limited = !state.turn_running
                 && !state.held_for_limit()
+                && limits::says_limits_as_text(&state.agent_state)
                 && update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["text"]
                     .as_str()
                     .is_some_and(limits::is_limit_message);
-            state.limit_pending |= limited;
+            if limited {
+                state.limit_pending = Some(agent.clone());
+            }
             limited
         };
         if update["sessionUpdate"] == "session_info_update"
@@ -3147,6 +3151,32 @@ impl Hub {
                 self.clone()
                     .run_queued(id, agent.clone(), None, queued, held),
             );
+        }
+    }
+
+    /// A limit `stale`'s agent said is being worked out, and `stale` isn't the session's link any more: the hold it
+    /// raised is let go, and what queued under it goes to the current agent if it's up and idle. Under the state lock.
+    async fn settle_stale_hold(
+        &self,
+        id: Uuid,
+        state: &mut LiveState,
+        stale: &Arc<AgentConn>,
+    ) -> Option<(Arc<AgentConn>, Vec<Queued>, Option<Uuid>)> {
+        if !take_hold_of(state, stale) || state.turn_running {
+            return None;
+        }
+        let current = state.agent.clone().filter(|a| !a.is_closed())?;
+        let (queued, held) = self.take_queue_to_run(id, state).await?;
+        Some((current, queued, held))
+    }
+
+    async fn run_on_current(
+        self: &Arc<Self>,
+        id: Uuid,
+        next: Option<(Arc<AgentConn>, Vec<Queued>, Option<Uuid>)>,
+    ) {
+        if let Some((agent, queued, held)) = next {
+            self.run_taken(id, &agent, Some((queued, held))).await;
         }
     }
 
@@ -4390,7 +4420,9 @@ impl Hub {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             if !state.ends_on(agent) {
-                state.limit_pending = false;
+                let next = self.settle_stale_hold(id, &mut state, agent).await;
+                drop(state);
+                self.run_on_current(id, next).await;
                 return;
             }
         }
@@ -4409,10 +4441,13 @@ impl Hub {
         let (limited, queued) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            let was_pending = std::mem::take(&mut state.limit_pending);
             if !state.ends_on(agent) {
+                let next = self.settle_stale_hold(id, &mut state, agent).await;
+                drop(state);
+                self.run_on_current(id, next).await;
                 return;
             }
+            let was_pending = take_hold_of(&mut state, agent);
             state.turns_ended += 1;
             state.last_turn = Some(end.clone());
             state.last_turn_at = Some(now);
@@ -5384,4 +5419,16 @@ mod edit_tests {
         let refused = hub.may_edit(id, &edit).await.unwrap_err();
         assert_eq!(refused.code, ErrorKind::Conflict.rpc_code());
     }
+}
+
+/// Lets go of the hold for a limit being worked out if `agent`'s agent raised it, and says whether it did.
+fn take_hold_of(state: &mut LiveState, agent: &Arc<AgentConn>) -> bool {
+    let held = state
+        .limit_pending
+        .as_ref()
+        .is_some_and(|a| Arc::ptr_eq(a, agent));
+    if held {
+        state.limit_pending = None;
+    }
+    held
 }

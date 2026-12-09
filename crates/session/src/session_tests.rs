@@ -88,7 +88,7 @@ impl Harness {
                 self.id,
                 &self.agent,
                 "agent-session".into(),
-                json!({}),
+                json!({"agentInfo": {"name": "@agentclientprotocol/claude-agent-acp"}}),
                 None,
             )
             .await;
@@ -3825,6 +3825,72 @@ async fn what_queued_while_a_limit_came_to_nothing_goes_then() {
     wait_for_queue(&h, 1).await;
     h.agent_sent_nothing();
 
+    worked_out.add_permits(1);
+    seen.await.unwrap();
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Meanwhile"]);
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    message.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn another_adapter_s_text_that_reads_like_the_limit_is_not_one() {
+    let mut h = Harness::starting().await;
+    h.hub
+        .agent_ready(
+            h.id,
+            &h.agent,
+            "agent-session".into(),
+            json!({"agentInfo": {"name": "codex-acp"}}),
+            None,
+        )
+        .await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { limits::Next::Wait(None) })
+    }));
+    from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    // A message goes at once.
+    let message = h.prompt("Next");
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Next"]);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    message.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_limit_worked_out_after_its_link_was_replaced_lets_the_new_agent_run_what_queued() {
+    let mut h = Harness::ready().await;
+    let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = worked_out.clone();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let entering = entered.clone();
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        let (gate, entering) = (gate.clone(), entering.clone());
+        Box::pin(async move {
+            entering.add_permits(1);
+            gate.acquire().await.unwrap().forget();
+            limits::Next::Wait(None)
+        })
+    }));
+    let seen = {
+        let (hub, id, agent) = (h.hub.clone(), h.id, h.agent.clone());
+        tokio::spawn(async move { from_agent(&hub, id, &agent, said(LIMIT_MESSAGE)).await })
+    };
+    entered.acquire().await.unwrap().forget();
+    let message = h.prompt("Meanwhile");
+    wait_for_queue(&h, 1).await;
+
+    // A new agent comes up while the limit is worked out: it waits for that too.
+    h.replace_agent().await;
+    h.agent_sent_nothing();
+
+    // The old link's limit settles nothing for the session; its hold goes, and the new agent takes what queued.
     worked_out.add_permits(1);
     seen.await.unwrap();
     let request = h.next().await;

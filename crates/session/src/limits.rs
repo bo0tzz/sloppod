@@ -77,6 +77,15 @@ pub fn is_limit_message(text: &str) -> bool {
     !text.contains('\n') && CLAUDE_LIMITS.contains(&what) && is_reset_time(reset)
 }
 
+/// Whether the agent whose `agent_state` this is says a usage limit only as text in a turn of its own:
+/// claude-agent-acp, by the name it gives itself when it starts. Another adapter's text that reads the same is the
+/// agent's, not a limit.
+pub fn says_limits_as_text(agent_state: &serde_json::Value) -> bool {
+    agent_state["agentInfo"]["name"]
+        .as_str()
+        .is_some_and(|name| name.rsplit('/').next() == Some("claude-agent-acp"))
+}
+
 /// Whether `reset` is when Claude Code says a limit resets: a clock time, after a date when it's more than a day
 /// off, then the timezone in brackets ("7:30pm (Europe/Amsterdam)", "Dec 12, 9am (UTC)", "Jan 3, 2027, 9am (UTC)").
 fn is_reset_time(reset: &str) -> bool {
