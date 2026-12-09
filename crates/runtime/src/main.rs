@@ -18,6 +18,7 @@ mod evals;
 mod fanout;
 mod highlights;
 mod inference;
+mod jobs;
 mod lifecycle;
 mod link;
 mod litellm;
@@ -47,6 +48,7 @@ mod work;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
@@ -318,10 +320,53 @@ async fn main() -> anyhow::Result<()> {
             inference::check_turn_end(&state, id).await
         })
     }));
-    state
-        .install_listener()
-        .await
-        .context("installing the egress listener")?;
+    // The shared listener is written by the replica that holds its job (ADR 38), as it takes it: at startup, or later
+    // once the replica that held it is gone. At startup the replica waits until the listener is there, written by
+    // itself if it takes the job (a failure to write it fails the start, as before) or by the replica that holds it,
+    // so it isn't ready without it. A later write is tried again until it works.
+    let written = loop {
+        match jobs::Lease::try_take(&state.db, state.replica, jobs::Job::Listener).await {
+            Ok(Some(lease)) => {
+                if install_listener(&state, &lease)
+                    .await
+                    .context("installing the egress listener")?
+                {
+                    break Some(lease.epoch);
+                }
+            }
+            Ok(None) => match state.cilium.has_listener().await {
+                Ok(true) => break None,
+                Ok(false) => tracing::info!(
+                    "waiting for the replica that holds the listener's job to write it"
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "looking for the egress listener")
+                }
+            },
+            Err(e) => tracing::warn!(error = %e, "taking the egress listener's job; trying again"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    {
+        let state = state.clone();
+        let schedule = match written {
+            Some(epoch) => jobs::Schedule::ran(jobs::Job::Listener, None, epoch),
+            None => jobs::Schedule::new(jobs::Job::Listener, None),
+        };
+        jobs::RUNS.spawn(state.db.clone(), state.replica, schedule, move |lease| {
+            let state = state.clone();
+            async move {
+                // Not written under it, or failed: tried again if it still holds it, and taken by another if not.
+                match install_listener(&state, &lease).await {
+                    Ok(written) => written,
+                    Err(e) => {
+                        tracing::error!(error = %format!("{e:#}"), "installing the egress listener; trying again");
+                        false
+                    }
+                }
+            }
+        });
+    }
 
     reconcile(&state).await;
     {
@@ -366,7 +411,6 @@ async fn main() -> anyhow::Result<()> {
                 every.tick().await;
                 lifecycle::purge_deleted(&state).await;
                 storage::purge_stopped(&state).await;
-                storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
                 replicas::forget_dead(&state.db).await;
@@ -388,16 +432,30 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
-            loop {
-                every.tick().await;
-                room::check(&state).await;
-            }
-        });
-    }
+    jobs::every(
+        &state,
+        jobs::Job::Room,
+        Duration::from_secs(30),
+        |state, lease| async move { room::check(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::ChatgptQuota,
+        Duration::from_secs(300),
+        |state, lease| async move { quota::read_chatgpt(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::LitellmSpend,
+        Duration::from_secs(300),
+        |state, lease| async move { spend::poll(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::Leftovers,
+        Duration::from_secs(3600),
+        |state, lease| async move { storage::sweep_leftovers(&state, &lease).await },
+    );
 
     tokio::spawn(rebases::run(state.clone(), pushes_to_recheck));
     tokio::spawn(board::run(state.clone(), pushes_to_board));
@@ -414,17 +472,6 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(semantic.run(state.db.clone()));
     }
     metrics::start(&state, meters);
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
-            loop {
-                every.tick().await;
-                quota::read_chatgpt(&state).await;
-                spend::poll(&state).await;
-            }
-        });
-    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -511,41 +558,92 @@ async fn main() -> anyhow::Result<()> {
         sessions_listener,
         sessions.into_make_service_with_connect_info::<SocketAddr>(),
     );
+    let mut runs_stopped = true;
     tokio::select! {
         result = http => result?,
         result = sessions => result?,
         result = authz => result??,
-        () = stopping(&state) => {}
+        stopped = stopping(&state) => runs_stopped = stopped,
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
     heartbeat.abort();
     let _ = heartbeat.await;
-    replicas::deregister(&state.db, state.replica).await;
+    if runs_stopped {
+        replicas::deregister(&state.db, state.replica).await;
+    } else {
+        // Deregistering would free the leases of the job runs still going; the row lapses once the process is gone.
+        tracing::warn!(
+            "job runs still going; leaving the replica's row to lapse rather than deregistering"
+        );
+    }
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
 }
 
+/// Writes the shared egress listener under the listener job's `lease` (ADR 38); says whether it did, which it doesn't
+/// once the lease is gone, or when another write came in between. The lease's row is held for the write, so no other
+/// replica can take the job over meanwhile. That lasts only as long as the connection and the timeout do, so the write
+/// itself is also conditional on the version it read: one that lingered on the API server past them can't land over a
+/// newer holder's, and the newer holder's, if it read before that one landed, is refused and tried again.
+async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Result<bool> {
+    let mut held = state.db.begin().await?;
+    if !lease.fence(&mut held).await? {
+        return Ok(false);
+    }
+    let written = tokio::time::timeout(LISTENER_WRITE, state.install_listener())
+        .await
+        .context("writing the egress listener timed out")??;
+    held.commit().await?;
+    if !written {
+        tracing::info!(
+            epoch = lease.epoch,
+            "the egress listener changed while writing it; trying again"
+        );
+        return Ok(false);
+    }
+    tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+    Ok(true)
+}
+
+/// How long writing the shared listener may hold its job's lease against a takeover.
+const LISTENER_WRITE: Duration = Duration::from_secs(30);
+
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState) {
+async fn stopping(state: &AppState) -> bool {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
         Ok(signal) => signal,
         Err(e) => {
             tracing::warn!(error = %e, "listening for SIGTERM; a stop won't wait for model answers");
-            std::future::pending::<()>().await;
-            return;
+            return std::future::pending::<bool>().await;
         }
     };
     tokio::select! {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    // Alongside, so a slow database doesn't eat into the time model answers have to finish.
-    tokio::spawn(replicas::drain(state.db.clone(), state.replica));
+    // Alongside, so a slow database doesn't eat into the time model answers have to finish. Draining first, so the
+    // replica takes no job back; its job runs stop before their leases go, so the next holder's don't overlap them.
+    let (db, replica) = (state.db.clone(), state.replica);
+    let handoff = tokio::spawn(async move {
+        replicas::drain(db.clone(), replica).await;
+        // Before any lease goes: the replica that takes the gauges over reports them from then on.
+        let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
+        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end.
+        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await && gauges;
+        if stopped {
+            jobs::release(&db, replica).await;
+        } else {
+            tracing::warn!(
+                "job runs didn't finish in time; their leases lapse once the process is gone"
+            );
+        }
+        stopped
+    });
     let open = state.inference_streams.open();
     tracing::info!(open, "stopping; letting model answers in flight finish");
     let left = state.inference_streams.drain(endpoint::DRAIN).await;
@@ -555,6 +653,8 @@ async fn stopping(state: &AppState) {
             "stopping with model answers still in flight; their agents try them again"
         );
     }
+    // Before the replica deregisters, which frees its leases too.
+    handoff.await.unwrap_or(false)
 }
 
 /// How long nothing needs a session before the hub drops its live state (ADR 38).
