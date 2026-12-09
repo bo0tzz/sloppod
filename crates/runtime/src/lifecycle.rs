@@ -1086,7 +1086,7 @@ async fn wake_as(
     // on the row under the transition lock, so an archive that begins after `session` was read holds it back too.
     let woke = std::sync::atomic::AtomicBool::new(false);
     let may = |current: &db::SessionRow| {
-        let archived = current.archived_at.is_some() || current.archive_started_at.is_some();
+        let archived = current.archived_for_news();
         let may = match by {
             By::Hand => true,
             By::News => !archived,
