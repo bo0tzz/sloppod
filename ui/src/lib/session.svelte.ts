@@ -99,6 +99,20 @@ export function sessionView(id: string): SessionView {
   return view;
 }
 
+/** How long a running turn goes without word from its agent before UIs say so. A healthy agent streams its model calls
+ * as they go, and a long command counts as word, so five quiet minutes is well past what one takes. */
+export const QUIET_AFTER_MS = 5 * 60_000;
+
+/** How many whole minutes `session`'s running turn has had no word from its agent, once that's past `QUIET_AFTER_MS`;
+ * otherwise null, as while the turn waits on the user or the agent's commands run. */
+export function quietMinutes(session: Session | undefined, now: number): number | null {
+  if (session?.phase !== 'working' || !session.heard_at || (session.commands ?? 0) > 0) return null;
+  const quiet = now - Date.parse(session.heard_at);
+  return quiet >= QUIET_AFTER_MS ? Math.floor(quiet / 60_000) : null;
+}
+
+export const quietText = (minutes: number) => `No word from the agent for ${minutes} minutes`;
+
 export const queuedText = (message: QueuedMessage) =>
   message.prompt.map((block) => (block.type === 'text' ? block.text : '')).join('');
 

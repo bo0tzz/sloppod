@@ -3490,6 +3490,7 @@ async fn a_sessions_live_fields_are_served_from_its_row_while_the_replica_that_s
             at: "2026-12-09T10:00:00Z".into(),
         }),
         queued: 4,
+        heard_at: Some("2026-12-09T10:01:00Z".into()),
     };
     db::set_live(&db, id, Some(replica), 1, &fields)
         .await
@@ -3506,6 +3507,7 @@ async fn a_sessions_live_fields_are_served_from_its_row_while_the_replica_that_s
     );
     assert_eq!(live.command_lines, ["cargo test"]);
     assert_eq!(live.doing, fields.doing);
+    assert_eq!(live.heard_at, fields.heard_at);
 
     // What a replica that's gone stored is no longer what's live.
     sqlx::query(

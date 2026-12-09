@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::agent::{AgentConn, RpcError, from_agent};
 use crate::db::SessionRow;
 use crate::limits;
-use crate::session::{CONTAINER_END_NEWS_FOR, Hub, TurnEnd, UiEvent, WakeFor};
+use crate::session::{CONTAINER_END_NEWS_FOR, Hub, TurnEnd, UiEvent, WakeFor, event_time};
 use crate::store::SessionStore;
 use crate::store::memory::MemoryStore;
 
@@ -6427,4 +6427,46 @@ async fn a_cancel_before_sending_stops_only_the_turn_it_was_for_after_a_new_link
     assert!(!all_text(&request).contains(&"Deploy to production".to_owned()));
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     edit.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_the_agent_was_last_heard_from_is_shown_to_half_a_minute() {
+    let mut h = Harness::ready().await;
+    let start: chrono::DateTime<chrono::Utc> = START.parse().unwrap();
+    let heard = |h: &Harness| h.hub.live_fields(h.id).heard_at;
+    let at = |seconds: i64| Some(event_time(start + chrono::TimeDelta::seconds(seconds)));
+    let thought = agent_update(
+        json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Hmm."}}),
+    );
+
+    // A turn starts its quiet afresh, however long ago the agent was last heard from.
+    h.hub.set_now(start + chrono::TimeDelta::hours(2));
+    let turn = h.prompt("Build it");
+    let request = h.next().await;
+    assert_eq!(heard(&h), at(7200));
+
+    // Word from the agent moves it on, but only once what was shown is half a minute old.
+    h.hub.set_now(start + chrono::TimeDelta::seconds(7210));
+    from_agent(&h.hub, h.id, &h.agent, thought.clone()).await;
+    assert_eq!(heard(&h), at(7200));
+    h.hub.set_now(start + chrono::TimeDelta::seconds(7240));
+    from_agent(&h.hub, h.id, &h.agent, thought.clone()).await;
+    assert_eq!(heard(&h), at(7240));
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(shown(&h).await.heard_at, at(7240), "stored as it's pushed");
+
+    // A command the agent runs is word from it too: it waits on the command.
+    h.hub.set_now(start + chrono::TimeDelta::seconds(7600));
+    h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
+    assert_eq!(heard(&h), at(7600));
+    h.hub.set_now(start + chrono::TimeDelta::seconds(8000));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert_eq!(heard(&h), at(8000));
+
+    // Silence isn't: it stays where the agent was last heard from.
+    h.hub.set_now(start + chrono::TimeDelta::seconds(9000));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert_eq!(heard(&h), at(8000));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
 }
