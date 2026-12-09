@@ -3456,7 +3456,7 @@ async fn a_rejection_keeps_the_payload_the_proposal_followed_to(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
-async fn a_verdict_on_what_moved_meanwhile_goes_back_to_the_author_with_it(db: PgPool) {
+async fn a_verdict_is_recorded_with_what_its_check_found_or_not_at_all(db: PgPool) {
     let s = session(&db, "dev").await;
     let id = db::insert_proposal(
         &db,
@@ -3469,21 +3469,84 @@ async fn a_verdict_on_what_moved_meanwhile_goes_back_to_the_author_with_it(db: P
     .unwrap()
     .id;
     db::start_review_round(&db, id, "aaa", None).await.unwrap();
-    let (review, row) =
-        db::finish_review_round_held(&db, id, "pass", "fine", &json!([]), &json!([]))
-            .await
-            .unwrap()
-            .unwrap();
+    let failed = db::finish_review_round_checked(
+        &db,
+        id,
+        "pass",
+        "fine",
+        &json!([]),
+        &json!([]),
+        |_| async {
+            Err::<(Option<Value>, Option<ProposalStatus>, ()), _>(anyhow::anyhow!("GitHub is down"))
+        },
+    )
+    .await;
+    assert!(failed.is_err());
+    assert_eq!(
+        db::reviews(&db, id).await.unwrap()[0].verdict,
+        None,
+        "a failed check records nothing, to submit again"
+    );
+
+    let (review, row, note) = db::finish_review_round_checked(
+        &db,
+        id,
+        "pass",
+        "fine",
+        &json!([]),
+        &json!([]),
+        |current| async move {
+            assert_eq!(current.payload["head_sha"], "aaa");
+            Ok((None, Some(ProposalStatus::ChangesRequested), "pushed"))
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(review.verdict.as_deref(), Some("pass"));
     assert_eq!(row.status, ProposalStatus::ChangesRequested);
+    assert_eq!(note, "pushed");
     assert!(
-        db::finish_review_round_held(&db, id, "pass", "again", &json!([]), &json!([]))
-            .await
-            .unwrap()
-            .is_none(),
+        db::finish_review_round_checked(
+            &db,
+            id,
+            "pass",
+            "again",
+            &json!([]),
+            &json!([]),
+            |_| async { Ok((None, None, ())) },
+        )
+        .await
+        .unwrap()
+        .is_none(),
         "no round runs, and it isn't in review"
     );
-    let rounds = db::reviews(&db, id).await.unwrap();
-    assert_eq!(rounds.len(), 1);
-    assert_eq!(rounds[0].summary.as_deref(), Some("fine"));
+
+    // A base that merged with the change intact keeps the verdict, on the new pins.
+    let id = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({"base": "a", "head_sha": "aaa"}),
+    )
+    .await
+    .unwrap()
+    .id;
+    db::start_review_round(&db, id, "aaa", None).await.unwrap();
+    let followed = json!({"base": "main", "head_sha": "bbb"});
+    let (_, row, ()) =
+        db::finish_review_round_checked(&db, id, "pass", "fine", &json!([]), &json!([]), |_| {
+            let followed = followed.clone();
+            async move { Ok((Some(followed), None, ())) }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.status,
+        ProposalStatus::InReview,
+        "the caller moves it on"
+    );
+    assert_eq!(row.payload, followed);
 }

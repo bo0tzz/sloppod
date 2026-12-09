@@ -243,20 +243,43 @@ pub(crate) async fn followed(
     Ok(Some((payload, followed)))
 }
 
-/// What moved under a proposal in review while its round ran, for a verdict that would send it on: its base merged
-/// (followed as an undecided proposal's is, which can merge the new base into its branch), its branches moved out of
-/// step, or its author pushed. `None` while it's still what was reviewed.
+/// What moved under a proposal in review while its round ran, as a verdict that would send it on comes in.
+pub(crate) enum MovedDuringRound {
+    /// Nothing: it's still what was reviewed.
+    No,
+    /// Its base merged and it was followed onto where that went, with its change, by fingerprint, still the one
+    /// reviewed: the verdict holds, on this payload (ADR 24).
+    SameChange(Value),
+    /// Something the verdict didn't see: a base that merged with the change now different, branches out of step, or a
+    /// push. What happened, for its author.
+    Moved(String),
+}
+
+/// Looks for what moved under a proposal in review while its round ran: its base merged (followed as an undecided
+/// proposal's is, which can merge the new base into its branch, so it's asked under the proposal's lock), its branches
+/// moved out of step, or its author pushed.
 pub(crate) async fn moved_during_round(
     kind: &dyn ProposalKind,
     session: &SessionContext,
     payload: &Value,
-) -> Result<Option<String>> {
-    if let Some((_, followed)) = followed(kind, session, payload).await? {
-        return Ok(Some(followed.held.unwrap_or(followed.note)));
+) -> Result<MovedDuringRound> {
+    if let Some((followed_payload, followed)) = followed(kind, session, payload).await? {
+        return Ok(match followed {
+            Followed {
+                held: Some(why), ..
+            } => MovedDuringRound::Moved(why),
+            Followed {
+                same_change: true,
+                conflict: None,
+                ..
+            } => MovedDuringRound::SameChange(followed_payload),
+            Followed { note, .. } => MovedDuringRound::Moved(note),
+        });
     }
-    Ok(pushed_to(kind, session, payload)
-        .await?
-        .map(|(_, followed)| followed.note))
+    Ok(match pushed_to(kind, session, payload).await? {
+        Some((_, followed)) => MovedDuringRound::Moved(followed.note),
+        None => MovedDuringRound::No,
+    })
 }
 
 /// A proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as it was,

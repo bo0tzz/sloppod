@@ -3713,21 +3713,28 @@ pub async fn finish_review_round(
     .await
 }
 
-/// Records the running round's verdict and sends its proposal back to its author with changes requested, in one
-/// transaction: what it was proposed on moved during the round, so the verdict doesn't pass it on, and a restart
-/// between the two can't leave it in review with no round running.
-pub async fn finish_review_round_held(
+/// Records the running round's verdict under its proposal's row lock, while the proposal is still in review, after
+/// `check` has looked at what it was proposed on: a withdrawal meanwhile waits, so nothing `check` writes to GitHub
+/// reaches a proposal that's gone. `check` returns the payload to pin it to instead, the status to move it to instead
+/// of leaving that to the caller, and what to hand back; it runs only while a round is running, and an error from it
+/// records nothing.
+pub async fn finish_review_round_checked<T, F, Fut>(
     db: &PgPool,
     proposal: Uuid,
     verdict: &str,
     summary: &str,
     findings: &Value,
     resolved: &Value,
-) -> sqlx::Result<Option<(ReviewRow, ProposalRow)>> {
+    check: F,
+) -> anyhow::Result<Option<(ReviewRow, ProposalRow, T)>>
+where
+    F: FnOnce(ProposalRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Option<Value>, Option<ProposalStatus>, T)>>,
+{
     let mut tx = db.begin().await?;
     let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = 'changes_requested' where id = $1 and status = 'in_review' \
-         returning {PROPOSAL_COLUMNS}"
+        "select {PROPOSAL_COLUMNS} from proposals where id = $1 and status = 'in_review' and exists \
+         (select 1 from reviews where proposal_id = $1 and verdict is null) for update"
     )))
     .bind(proposal)
     .fetch_optional(&mut *tx)
@@ -3735,7 +3742,8 @@ pub async fn finish_review_round_held(
     let Some(row) = row else {
         return Ok(None);
     };
-    let review: Option<ReviewRow> = sqlx::query_as(AssertSqlSafe(format!(
+    let (payload, to, done) = check(row).await?;
+    let review: ReviewRow = sqlx::query_as(AssertSqlSafe(format!(
         "update reviews set verdict = $2, summary = $3, findings = $4, resolved = $5, finished_at = now() \
          where proposal_id = $1 and verdict is null returning {REVIEW_COLUMNS}"
     )))
@@ -3744,13 +3752,19 @@ pub async fn finish_review_round_held(
     .bind(summary)
     .bind(findings)
     .bind(resolved)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    let Some(review) = review else {
-        return Ok(None);
-    };
+    let row: ProposalRow = sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set payload = coalesce($2, payload), status = coalesce($3, status) where id = $1 \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(proposal)
+    .bind(payload)
+    .bind(to.map(|to| to.as_str()))
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(Some((review, row)))
+    Ok(Some((review, row, done)))
 }
 
 /// Notes links the user sent a session (#507), as (host, path and query), each open until `expires_at`; one sent

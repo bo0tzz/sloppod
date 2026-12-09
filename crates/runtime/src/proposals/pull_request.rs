@@ -617,6 +617,13 @@ impl ProposalKind for Stack {
         else {
             return held_mid_restack(&app, repo, payload).await;
         };
+        // After a squash the new base is merged into the bottom branch, which the ones above it don't have yet.
+        if followed.conflict.is_none()
+            && let Some(mut held) = held_mid_restack(&app, repo, payload).await?
+        {
+            held.note = format!("{}; {}", followed.note, held.note);
+            return Ok(Some(held));
+        }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
         let prepared = self.prepare(session, arguments).await?;
