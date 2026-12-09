@@ -106,7 +106,7 @@ is. Instead of calling \`submit_review\`, answer with the JSON object you'd give
 async function runReview(c) {
   const prompt = texts.review?.[c.id];
   if (!prompt) throw new Error(`no review prompt for ${c.id}: render the texts again`);
-  const output = await claude(args.model, prompt + REVIEW_RUN + c.review.code, ['--system-prompt', texts.review_instructions, '--tools', '']);
+  const output = await claude(c.model ?? args.model, prompt + REVIEW_RUN + c.review.code, ['--system-prompt', texts.review_instructions, '--tools', '']);
   let review;
   try {
     review = reviewReply(output);

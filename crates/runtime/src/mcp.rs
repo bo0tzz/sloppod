@@ -494,7 +494,7 @@ fn review_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "verdict": {"type": "string", "enum": ["pass", "changes"], "description": "`changes` when the author should fix something before a human looks, `pass` otherwise; never `pass` with a p0"},
+                    "verdict": {"type": "string", "enum": ["pass", "changes"], "description": "`changes` when a p0 or p1 should be fixed before a human looks, `pass` otherwise (p2s alone are a pass); never `pass` with a p0"},
                     "summary": {"type": "string", "description": "Two to four sentences on what the change does and how, and what merging it sets off where you read evidence of it. No verdict, and not a list of the findings"},
                     "findings": {
                         "type": "array",
@@ -502,7 +502,7 @@ fn review_tools() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "severity": {"type": "string", "enum": ["p0", "p1", "p2"], "description": "p0: must be fixed before this merges. p1: should be fixed. p2: optional polish"},
+                                "severity": {"type": "string", "enum": ["p0", "p1", "p2"], "description": "By what it costs whom it reaches, as your instructions say. p0: users will hit it, and it loses data, opens a hole or breaks what the change is for. p1: a defect plausible in normal use. p2: optional, including rare edge cases that cost little"},
                                 "category": {"type": "string", "enum": ["correctness", "security", "performance", "reliability", "maintainability", "tests"], "description": "What the fix is really about. correctness: wrong behaviour or a broken contract. security: exposure, injection, secrets, unsafe defaults, data loss. performance: cost in time, memory or calls. reliability: error handling, retries, timeouts, concurrency, leaks. maintainability: structure, naming, clarity, stale docs. tests: a test the change needs or one that's wrong"},
                                 "title": {"type": "string", "description": "One line, under 80 characters"},
                                 "explanation": {"type": "string", "description": "Under what inputs or state it bites, and why it matters"},
