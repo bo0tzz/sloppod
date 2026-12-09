@@ -3914,6 +3914,44 @@ async fn a_limit_worked_out_after_its_link_was_replaced_still_holds_the_session(
     message.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn a_session_parked_while_a_limit_came_to_nothing_is_woken_for_what_queued() {
+    let h = Harness::ready().await;
+    let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = worked_out.clone();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let entering = entered.clone();
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        let (gate, entering) = (gate.clone(), entering.clone());
+        Box::pin(async move {
+            entering.add_permits(1);
+            gate.acquire().await.unwrap().forget();
+            limits::Next::Failed("the endpoint's budget".into())
+        })
+    }));
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_wakes = woken.clone();
+    h.hub.set_waker(Arc::new(move |id, _| {
+        seen_wakes.lock().unwrap().push(id);
+        Box::pin(async { Ok(()) })
+    }));
+    let seen = {
+        let (hub, id, agent) = (h.hub.clone(), h.id, h.agent.clone());
+        tokio::spawn(async move { from_agent(&hub, id, &agent, said(LIMIT_MESSAGE)).await })
+    };
+    entered.acquire().await.unwrap().forget();
+    h.hub.park(h.id, || async { Ok(()) }).await.unwrap();
+    let _message = h.prompt("Meanwhile");
+    while h.user_messages().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(woken.lock().unwrap().is_empty(), "held, it isn't woken yet");
+
+    worked_out.add_permits(1);
+    seen.await.unwrap();
+    assert_eq!(*woken.lock().unwrap(), [h.id]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_limit_said_again_keeps_the_wait_s_timer() {
     let mut h = Harness::ready().await;

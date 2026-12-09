@@ -4415,7 +4415,7 @@ impl Hub {
             (TurnEnd::Limited, limits::Next::Failed(error)) => TurnEnd::Failed(error.clone()),
             (end, _) => end,
         };
-        let (limited, queued, stale) = {
+        let (limited, queued, stale, wake) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             let was_pending = take_hold_of(&mut state, agent);
@@ -4456,15 +4456,21 @@ impl Hub {
             // ordinary failure): what queued meanwhile goes now, to the session's agent of now, taken before anything
             // else can start a turn.
             let current = state.agent.clone().filter(|a| !a.is_closed());
+            let released = was_pending && until.is_none() && !state.turn_running;
+            // Parked meanwhile, with a message the hold kept from waking it: it's woken for that now.
+            let wake = released && current.is_none() && asks_for_agent(&state.queue);
             let queued = match current {
-                Some(current) if was_pending && until.is_none() && !state.turn_running => self
+                Some(current) if released => self
                     .take_queue_to_run(id, &mut state)
                     .await
                     .map(|next| (current, next)),
                 _ => None,
             };
-            (until.filter(|_| changed), queued, stale)
+            (until.filter(|_| changed), queued, stale, wake)
         };
+        if wake && let Err(e) = self.wake_for_message(id).await {
+            tracing::warn!(session = %id, error = %e.message, "waking a session whose limit came to nothing");
+        }
         if let Some(until) = limited {
             tracing::info!(session = %id, %until, "the session hit its usage limit; it carries on then");
             self.resume_at(id, until);
