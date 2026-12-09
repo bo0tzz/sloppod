@@ -6,7 +6,8 @@
 //! ([`crate::costs::FACTOR_FROM`]).
 //!
 //! The anchors are up to [`SIMILAR`] costed items under the ancestor the graph's estimate goes by (or the whole graph),
-//! those whose text is closest to the item's (TF-IDF over title and description) first, then up to [`SCALE`] others
+//! those closest to the item first (in meaning, by the deployment's embeddings endpoint where it has one, or else by
+//! TF-IDF over title and description), then up to [`SCALE`] others
 //! spread across the range of costs: one from each doubling of dollars in turn, the oldest first, so that another
 //! item getting its cost seldom changes which they are.
 
@@ -16,6 +17,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use sloppod_db::semantic::Embedder;
 
 use crate::Item;
 use crate::costs::{self, Costs};
@@ -34,6 +37,10 @@ const AGAIN_AFTER: chrono::Duration = chrono::Duration::hours(1);
 const ANCHOR_DESCRIPTION: usize = 300;
 /// How much of the item's own description it's given.
 const ITEM_DESCRIPTION: usize = 4000;
+/// How much of an item's title and description is embedded.
+const EMBEDDED_CHARS: usize = 2000;
+/// The most items embedded in one call of the endpoint.
+const EMBEDDED_AT_ONCE: usize = 64;
 /// The bins of dollars scale anchors are spread across: under $1, then each doubling, up to $64 and over.
 const BINS: i64 = 8;
 
@@ -63,6 +70,8 @@ struct Graph {
     /// Items whose first session is linked, but whose estimate when their work started isn't noted yet: an estimate
     /// asked about them now would be taken for that one.
     starting: HashSet<Uuid>,
+    /// Its items' embeddings, normalized, where they're up to date.
+    embeddings: HashMap<Uuid, Vec<f64>>,
 }
 
 impl Graph {
@@ -84,7 +93,7 @@ impl Graph {
     }
 
     fn anchors(&self) -> Anchors<'_> {
-        Anchors::new(&self.costs, &self.items)
+        Anchors::new(&self.costs, &self.items).with_embeddings(&self.embeddings)
     }
 
     /// Its open and active items that may be asked about now.
@@ -100,26 +109,25 @@ impl Graph {
 /// Up to `at_most` items due to be estimated, of every graph with enough costed items: done ones for the correction
 /// factor first, then those never estimated (or whose last ask failed), then those whose estimate was asked about
 /// something else. Prompts are made only for the items returned, and for stale ones while there's room.
-pub async fn due(db: &PgPool, now: DateTime<Utc>, at_most: usize) -> sqlx::Result<Vec<Ask>> {
+/// `embedding_model` is the embeddings endpoint's model, if the deployment has one: the anchors closest to an item are
+/// then those closest in meaning, where every one of them is embedded.
+pub async fn due(
+    db: &PgPool,
+    now: DateTime<Utc>,
+    at_most: usize,
+    embedding_model: Option<&str>,
+) -> sqlx::Result<Vec<Ask>> {
     if at_most == 0 {
         return Ok(Vec::new());
     }
-    let ids: Vec<(Uuid, String)> = sqlx::query_as(
-        "select g.id, g.owner from work_graphs g where exists ( \
-           select 1 from work_items i join work_session_items w on w.item_id = i.id where i.graph_id = g.id) \
-         order by g.id",
-    )
-    .fetch_all(db)
-    .await?;
     let mut graphs = Vec::new();
-    for (graph, owner) in ids {
-        let costs = costs::load(db, graph).await?;
-        if !costs.enough() {
-            continue;
-        }
-        let mut items = crate::items(db, graph, None).await?;
+    for (graph, owner, costs, mut items) in estimated(db).await? {
         // The newest first: the backfill takes the items closest to how the graph's work goes now.
         items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        let embeddings = match embedding_model {
+            Some(model) => embeddings(db, graph, model, &items).await?,
+            None => HashMap::new(),
+        };
         let kept = sqlx::query_as::<_, (Uuid, Option<String>, DateTime<Utc>)>(
             "select e.item_id, e.hash, e.asked_at from work_item_estimates e \
              join work_items i on i.id = e.item_id where i.graph_id = $1",
@@ -146,6 +154,7 @@ pub async fn due(db: &PgPool, now: DateTime<Utc>, at_most: usize) -> sqlx::Resul
             items,
             kept,
             starting,
+            embeddings,
         });
     }
     let mut due = Vec::new();
@@ -208,6 +217,117 @@ pub async fn due(db: &PgPool, now: DateTime<Utc>, at_most: usize) -> sqlx::Resul
     Ok(due)
 }
 
+/// The graphs whose items are estimated: those with enough costed items, with their owner, costs and items.
+async fn estimated(db: &PgPool) -> sqlx::Result<Vec<(Uuid, String, Costs, Vec<Item>)>> {
+    let ids: Vec<(Uuid, String)> = sqlx::query_as(
+        "select g.id, g.owner from work_graphs g where exists ( \
+           select 1 from work_items i join work_session_items w on w.item_id = i.id where i.graph_id = g.id) \
+         order by g.id",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut graphs = Vec::new();
+    for (graph, owner) in ids {
+        let costs = costs::load(db, graph).await?;
+        if costs.enough() {
+            let items = crate::items(db, graph, None).await?;
+            graphs.push((graph, owner, costs, items));
+        }
+    }
+    Ok(graphs)
+}
+
+/// What of an item is embedded: its title and the start of its description.
+fn embedded_text(item: &Item) -> String {
+    truncate(
+        &format!("{}\n\n{}", item.title.trim(), item.description.trim()),
+        EMBEDDED_CHARS,
+    )
+}
+
+fn embedding_hash(model: &str, text: &str) -> String {
+    digest(&[model, text])
+}
+
+/// The items worth embedding: those that may be estimated, and those that may be anchors.
+fn embeddable(costs: &Costs, item: &Item) -> bool {
+    costs.actual(item.id).is_some() || matches!(item.state.as_str(), "open" | "active")
+}
+
+/// A graph's items' embeddings by `model`, normalized, for those whose text hasn't changed since.
+async fn embeddings(
+    db: &PgPool,
+    graph: Uuid,
+    model: &str,
+    items: &[Item],
+) -> sqlx::Result<HashMap<Uuid, Vec<f64>>> {
+    let rows: Vec<(Uuid, String, Vec<f32>)> = sqlx::query_as(
+        "select e.item_id, e.hash, e.vector from work_item_embeddings e \
+         join work_items i on i.id = e.item_id where i.graph_id = $1",
+    )
+    .bind(graph)
+    .fetch_all(db)
+    .await?;
+    let hashes: HashMap<Uuid, String> = items
+        .iter()
+        .map(|i| (i.id, embedding_hash(model, &embedded_text(i))))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .filter(|(id, hash, _)| hashes.get(id) == Some(hash))
+        .filter_map(|(id, _, vector)| {
+            let vector: Vec<f64> = vector.into_iter().map(f64::from).collect();
+            let norm = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+            (norm > 0.0).then(|| (id, vector.iter().map(|x| x / norm).collect()))
+        })
+        .collect())
+}
+
+/// Embeds up to `at_most` items of the estimated graphs whose text, or the endpoint's model, changed since they were
+/// last embedded, [`EMBEDDED_AT_ONCE`] to a call. Returns how many it embedded.
+pub async fn embed(
+    db: &PgPool,
+    embedder: &dyn Embedder,
+    model: &str,
+    at_most: usize,
+) -> anyhow::Result<usize> {
+    let kept: HashMap<Uuid, String> =
+        sqlx::query_as::<_, (Uuid, String)>("select item_id, hash from work_item_embeddings")
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect();
+    let mut pending = Vec::new();
+    'graphs: for (_, _, costs, items) in estimated(db).await? {
+        for item in items.iter().filter(|i| embeddable(&costs, i)) {
+            let text = embedded_text(item);
+            let hash = embedding_hash(model, &text);
+            if kept.get(&item.id) != Some(&hash) {
+                if pending.len() == at_most {
+                    break 'graphs;
+                }
+                pending.push((item.id, text, hash));
+            }
+        }
+    }
+    for batch in pending.chunks(EMBEDDED_AT_ONCE) {
+        let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
+        let vectors = embedder.embed(&texts).await?;
+        for ((item, _, hash), vector) in batch.iter().zip(vectors) {
+            sqlx::query(
+                "insert into work_item_embeddings (item_id, hash, vector) values ($1, $2, $3) \
+                 on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector",
+            )
+            .bind(item)
+            .bind(hash)
+            .bind(vector)
+            .execute(db)
+            .await?;
+        }
+    }
+    Ok(pending.len())
+}
+
 /// How many items were taken on to be asked about since `since`, by any replica.
 async fn asked_since(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<usize> {
     let n: i64 = sqlx::query_scalar("select count(*) from work_item_estimates where asked_at > $1")
@@ -224,13 +344,14 @@ pub async fn take(
     now: DateTime<Utc>,
     at_most: usize,
     every: chrono::Duration,
+    embedding_model: Option<&str>,
 ) -> sqlx::Result<Vec<Ask>> {
     let _held = sloppod_base::locks::LOCKS
         .lock(db, "sloppod.cost-estimates")
         .await?;
     let room = at_most.saturating_sub(asked_since(db, now - every).await?);
     let mut taken = Vec::new();
-    for ask in due(db, now, room).await? {
+    for ask in due(db, now, room, embedding_model).await? {
         if claim(db, ask.item, now).await? {
             taken.push(ask);
         }
@@ -286,12 +407,21 @@ pub fn answer(reply: &serde_json::Value) -> Option<f64> {
 }
 
 fn hash(prompt: &str) -> String {
-    let digest = Sha256::new()
-        .chain_update(MODEL)
-        .chain_update("\n")
-        .chain_update(prompt)
-        .finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    digest(&[MODEL, prompt])
+}
+
+/// A sha256 of `parts`, each followed by a newline, in hex.
+fn digest(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+        hasher.update("\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A costed item given as an anchor, with its cost.
@@ -303,6 +433,8 @@ pub struct Anchors<'a> {
     costs: &'a Costs,
     items: HashMap<Uuid, &'a Item>,
     vectors: HashMap<Uuid, BTreeMap<String, f64>>,
+    /// Items' embeddings, normalized, where the deployment has an embeddings endpoint.
+    embeddings: Option<&'a HashMap<Uuid, Vec<f64>>>,
 }
 
 impl<'a> Anchors<'a> {
@@ -346,7 +478,21 @@ impl<'a> Anchors<'a> {
             costs,
             items: items.iter().map(|item| (item.id, item)).collect(),
             vectors,
+            embeddings: None,
         }
+    }
+
+    /// With items' embeddings: an item that has one, as all its candidates do, gets those closest in meaning.
+    pub fn with_embeddings(mut self, embeddings: &'a HashMap<Uuid, Vec<f64>>) -> Self {
+        self.embeddings = Some(embeddings);
+        self
+    }
+
+    /// How close two items' embeddings are, if both have one of the same size.
+    fn closeness(&self, a: Uuid, b: Uuid) -> Option<f64> {
+        let embeddings = self.embeddings?;
+        let (a, b) = (embeddings.get(&a)?, embeddings.get(&b)?);
+        (a.len() == b.len()).then(|| a.iter().zip(b).map(|(x, y)| x * y).sum())
     }
 
     fn similarity(&self, a: Uuid, b: Uuid) -> f64 {
@@ -362,9 +508,21 @@ impl<'a> Anchors<'a> {
     pub fn anchors(&self, item: Uuid) -> (Vec<Anchor>, Vec<Anchor>) {
         let ancestor = self.costs.by_neighbours(item).and_then(|e| e.ancestor);
         let mut similar = self.costs.costed_under(ancestor, item);
-        let mut scored: Vec<(f64, Uuid, f64)> = similar
-            .drain(..)
-            .map(|(id, cost)| (self.similarity(item, id), id, cost))
+        // By meaning where every candidate is embedded, so they're all ranked the same way; else by their words.
+        let closeness: Option<Vec<f64>> = similar
+            .iter()
+            .map(|(id, _)| self.closeness(item, *id))
+            .collect();
+        let scores = closeness.unwrap_or_else(|| {
+            similar
+                .iter()
+                .map(|(id, _)| self.similarity(item, *id))
+                .collect()
+        });
+        let mut scored: Vec<(f64, Uuid, f64)> = scores
+            .into_iter()
+            .zip(similar.drain(..))
+            .map(|(score, (id, cost))| (score, id, cost))
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let mut similar: Vec<(Uuid, f64)> = scored

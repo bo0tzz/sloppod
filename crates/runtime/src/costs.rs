@@ -44,6 +44,9 @@ const FIT_SHOWN: chrono::Duration = chrono::Duration::hours(24);
 /// spread out.
 const ASKED_AT_ONCE: usize = 3;
 
+/// The most work items embedded each [`EVERY`].
+const EMBEDDED_AT_ONCE: usize = 256;
+
 /// The agent whose cost counter is in dollars.
 const CLAUDE_CODE: &str = "claude-code";
 
@@ -75,7 +78,31 @@ async fn estimate(state: AppState) {
     let window = chrono::Duration::from_std(EVERY).expect("a minute fits");
     loop {
         every.tick().await;
-        let taken = match estimates::take(&state.db, Utc::now(), ASKED_AT_ONCE, window).await {
+        // Embedded first, so an item's first estimate already has the anchors closest in meaning.
+        if let Some(semantic) = &state.semantic
+            && let Err(e) = estimates::embed(
+                &state.db,
+                &*semantic.embedder(),
+                semantic.model(),
+                EMBEDDED_AT_ONCE,
+            )
+            .await
+        {
+            tracing::warn!(error = ?e, "embedding work items");
+        }
+        let model = state
+            .semantic
+            .as_ref()
+            .map(|semantic| semantic.model().to_owned());
+        let taken = match estimates::take(
+            &state.db,
+            Utc::now(),
+            ASKED_AT_ONCE,
+            window,
+            model.as_deref(),
+        )
+        .await
+        {
             Ok(taken) => taken,
             Err(e) => {
                 tracing::warn!(error = ?e, "taking on items to estimate");

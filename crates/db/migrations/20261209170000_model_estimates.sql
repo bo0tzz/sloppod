@@ -13,3 +13,12 @@ create table work_item_estimates (
 -- The model's estimate, as it answered, that an item had when its work started: what the correction factor compares
 -- its cost with once it's done.
 alter table work_item_costs add column started_model_usd double precision;
+
+-- Each item's title and description as a vector, from the deployment's embeddings endpoint, when it has one: the
+-- anchors closest in meaning to an item are chosen by them. `hash` is of the model and the text embedded, so an item
+-- is embedded again when either changes. Plain arrays, so this needs no pgvector.
+create table work_item_embeddings (
+    item_id uuid primary key references work_items on delete cascade,
+    hash text not null,
+    vector real[] not null
+);

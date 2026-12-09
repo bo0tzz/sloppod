@@ -247,6 +247,16 @@ impl Semantic {
         }
     }
 
+    /// What turns text into vectors, for other uses of the endpoint than the history's (work items' anchors, ADR 37).
+    pub fn embedder(&self) -> Arc<dyn Embedder> {
+        self.embedder.clone()
+    }
+
+    /// The endpoint's model.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// `text` as a vector, in pgvector's text form for a query to cast with `::vector`.
     pub async fn embed_query(&self, text: &str) -> anyhow::Result<String> {
         let mut vectors = self.embedder.embed(&[opening(text).to_owned()]).await?;

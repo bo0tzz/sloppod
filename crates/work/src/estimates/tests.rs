@@ -185,12 +185,12 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
         .unwrap();
 
     // The done items first, newest first, for the correction factor; then the open one.
-    let due = super::due(&db, now, 100).await.unwrap();
+    let due = super::due(&db, now, 100, None).await.unwrap();
     assert_eq!(due.len(), 13);
     assert!(due[..12].iter().all(|a| a.done && a.owner == "dev"));
     assert_eq!(due[0].item, done[11]);
     assert_eq!((due[12].item, due[12].done), (open, false));
-    assert_eq!(super::due(&db, now, 2).await.unwrap().len(), 2);
+    assert_eq!(super::due(&db, now, 2, None).await.unwrap().len(), 2);
 
     // Taken on once within the hour, by whichever replica gets there first.
     assert!(claim(&db, open, now).await.unwrap());
@@ -198,7 +198,7 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
     let asked = &due[12];
     keep(&db, asked, 6.0).await.unwrap();
     assert!(
-        super::due(&db, now + Duration::hours(2), 100)
+        super::due(&db, now + Duration::hours(2), 100, None)
             .await
             .unwrap()
             .iter()
@@ -211,11 +211,11 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
         .execute(&db)
         .await
         .unwrap();
-    let in_a_while = super::due(&db, now + Duration::minutes(30), 100)
+    let in_a_while = super::due(&db, now + Duration::minutes(30), 100, None)
         .await
         .unwrap();
     assert!(in_a_while.iter().all(|a| a.item != open));
-    let later = super::due(&db, now + Duration::hours(2), 100)
+    let later = super::due(&db, now + Duration::hours(2), 100, None)
         .await
         .unwrap();
     let again = later.iter().find(|a| a.item == open).unwrap();
@@ -245,7 +245,7 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
     assert_eq!((estimate.usd, estimate.model_usd), (6.5, None));
     // No more done items are asked about while they have estimates.
     assert!(
-        super::due(&db, now + Duration::hours(2), 100)
+        super::due(&db, now + Duration::hours(2), 100, None)
             .await
             .unwrap()
             .iter()
@@ -351,7 +351,7 @@ async fn once_ten_items_had_an_estimate_before_their_work_started_done_ones_aren
             .unwrap();
     }
     // Nine: the other three are still asked about.
-    let due = super::due(&db, now, 100).await.unwrap();
+    let due = super::due(&db, now, 100, None).await.unwrap();
     assert_eq!(due.iter().filter(|a| a.done).count(), 3);
     sqlx::query(
         "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, 4, 8)",
@@ -361,7 +361,7 @@ async fn once_ten_items_had_an_estimate_before_their_work_started_done_ones_aren
     .await
     .unwrap();
     assert!(
-        super::due(&db, now, 100)
+        super::due(&db, now, 100, None)
             .await
             .unwrap()
             .iter()
@@ -381,16 +381,16 @@ async fn replicas_ask_about_no_more_items_a_minute_between_them_than_one_would(d
     }
     let now = Utc::now();
     let minute = Duration::minutes(1);
-    let first = take(&db, now, 3, minute).await.unwrap();
+    let first = take(&db, now, 3, minute, None).await.unwrap();
     assert_eq!(first.len(), 3);
     // Another replica, half a minute later, has no room left; a minute on, there is.
     assert!(
-        take(&db, now + Duration::seconds(30), 3, minute)
+        take(&db, now + Duration::seconds(30), 3, minute, None)
             .await
             .unwrap()
             .is_empty()
     );
-    let next = take(&db, now + Duration::seconds(61), 3, minute)
+    let next = take(&db, now + Duration::seconds(61), 3, minute, None)
         .await
         .unwrap();
     assert_eq!(next.len(), 3);
@@ -427,4 +427,99 @@ fn the_same_graph_gives_the_same_prompt_each_time() {
     for _ in 0..20 {
         assert_eq!(Anchors::new(&costs, &items).prompt(&items[1]), prompt);
     }
+}
+
+/// Puts what's about logging in on one axis and everything else on another, and counts its calls.
+#[derive(Default)]
+struct Meanings {
+    calls: std::sync::Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl Embedder for Meanings {
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        *self.calls.lock().unwrap() += 1;
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let text = text.to_lowercase();
+                if text.contains("log") || text.contains("auth") {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                }
+            })
+            .collect())
+    }
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_meaning(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let part = item(&db, graph, None, "Part", "").await;
+    // Ten that share the item's words, and two that share its meaning and none of its words.
+    let mut wordy = Vec::new();
+    for n in 0..10 {
+        let id = item(
+            &db,
+            graph,
+            Some(part),
+            &format!("Make the page work again {n}"),
+            "",
+        )
+        .await;
+        costed(&db, id, 4.0).await;
+        wordy.push(id);
+    }
+    let mut meant = Vec::new();
+    for n in 0..2 {
+        let id = item(
+            &db,
+            graph,
+            Some(part),
+            &format!("Authentication {n}"),
+            "Session tokens expire.",
+        )
+        .await;
+        costed(&db, id, 8.0).await;
+        meant.push(id);
+    }
+    let open = item(&db, graph, Some(part), "Make logging in work again", "").await;
+    let now = Utc::now();
+    // The anchors chosen as the closest, before those for scale.
+    let closest = |due: Vec<Ask>| {
+        let prompt = due.into_iter().find(|a| a.item == open).unwrap().prompt;
+        prompt
+            .split("Other finished items")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Without embeddings, by the words they share.
+    assert!(!closest(super::due(&db, now, 100, None).await.unwrap()).contains("Authentication"));
+
+    let meanings = Meanings::default();
+    // The twelve costed items, the open one and its parent.
+    assert_eq!(embed(&db, &meanings, "m", 100).await.unwrap(), 14);
+    let chosen = closest(super::due(&db, now, 100, Some("m")).await.unwrap());
+    assert!(chosen.contains("Authentication 0") && chosen.contains("Authentication 1"));
+    // An embedding of another model isn't used.
+    assert!(
+        !closest(super::due(&db, now, 100, Some("other")).await.unwrap())
+            .contains("Authentication")
+    );
+
+    // Embedded once; again only once its text changes.
+    assert_eq!(embed(&db, &meanings, "m", 100).await.unwrap(), 0);
+    sqlx::query("update work_items set description = 'and the token' where id = $1")
+        .bind(open)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(embed(&db, &meanings, "m", 100).await.unwrap(), 1);
+    assert_eq!(*meanings.calls.lock().unwrap(), 2);
 }

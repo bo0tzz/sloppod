@@ -13,6 +13,7 @@ sloppod-base.workspace = true
 sloppod-contracts.workspace = true
 sloppod-db.workspace = true
 sloppod-github.workspace = true
+anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
