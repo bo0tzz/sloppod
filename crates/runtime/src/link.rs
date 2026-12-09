@@ -19,7 +19,7 @@ use sloppod_contracts::{AgentContext, InferenceContext, MemoryContext};
 use sloppod_protocol::api::SessionKind;
 use sloppod_protocol::link::{
     AgentReady, Endpoint, FromSupervisor, GitIdentities, GitIdentity, Launch, Repo, RepoIdentity,
-    RunningAgent, ToSupervisor, TranscriptFile, TranscriptRef,
+    ToSupervisor, TranscriptFile, TranscriptRef,
 };
 use tokio::sync::mpsc;
 use tracing::Instrument;
@@ -41,7 +41,7 @@ pub const WORK_DIR: &str = "/workspace/work";
 /// Where other repositories the session was given are cloned.
 pub const REPOS_DIR: &str = "/workspace/repos";
 
-fn work_dir(session: &db::SessionRow) -> &'static str {
+pub(crate) fn work_dir(session: &db::SessionRow) -> &'static str {
     if session.repo.is_some() {
         REPO_DIR
     } else {
@@ -50,7 +50,7 @@ fn work_dir(session: &db::SessionRow) -> &'static str {
 }
 
 /// The session of the pod whose token a request carries, or the response refusing it.
-async fn calling_session(
+pub(crate) async fn calling_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Uuid, (StatusCode, String)> {
@@ -462,15 +462,16 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
         }
     });
-    let Some((
+    let Some(FromSupervisor::Hello {
         version,
-        running,
+        agent: running,
         local_proxy,
         fetch_transcript,
         restart,
-        takes_identities,
-        writes_files,
-    )) = hello(&mut stream).await
+        git_identities: takes_identities,
+        write_files: writes_files,
+        streams,
+    }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
         writer.abort();
@@ -498,6 +499,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     if writes_files {
         agent.allow_write_files();
+    }
+    if streams {
+        agent.allow_streams();
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
@@ -787,6 +791,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 error,
             } => {
                 crate::secrets::written(&state, session_id, id, replaced, error).await;
+            }
+            FromSupervisor::StreamFailed { id, reason } => {
+                state.dialbacks.failed(id, session_id, reason);
             }
             FromSupervisor::EndpointsUp => {
                 tracing::info!(session = %session_id, "endpoints the agent started without answer now");
@@ -1195,9 +1202,7 @@ async fn set_mode(
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The supervisor's first message: its version, and the agent it kept running if there is one.
-async fn hello(
-    stream: &mut futures::stream::SplitStream<WebSocket>,
-) -> Option<(String, Option<RunningAgent>, bool, bool, bool, bool, bool)> {
+async fn hello(stream: &mut futures::stream::SplitStream<WebSocket>) -> Option<FromSupervisor> {
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -1206,23 +1211,7 @@ async fn hello(
         match message {
             Message::Text(text) => {
                 return match serde_json::from_str(&text).ok()? {
-                    FromSupervisor::Hello {
-                        version,
-                        agent,
-                        local_proxy,
-                        fetch_transcript,
-                        restart,
-                        git_identities,
-                        write_files,
-                    } => Some((
-                        version,
-                        agent,
-                        local_proxy,
-                        fetch_transcript,
-                        restart,
-                        git_identities,
-                        write_files,
-                    )),
+                    hello @ FromSupervisor::Hello { .. } => Some(hello),
                     _ => None,
                 };
             }

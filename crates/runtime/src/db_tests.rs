@@ -1387,7 +1387,9 @@ async fn a_long_parked_session_without_a_final_report_is_checked_once(db: PgPool
         ids(db::due_for_archive_check(&db, quiet_since).await.unwrap())
     };
     let due = |db: PgPool, quiet_since: DateTime<Utc>| async move {
-        ids(db::due_for_archive(&db, Some(quiet_since)).await.unwrap())
+        ids(db::due_for_archive(&db, Some(quiet_since), None)
+            .await
+            .unwrap())
     };
     let clean = || Checkout {
         path: "repo".to_owned(),

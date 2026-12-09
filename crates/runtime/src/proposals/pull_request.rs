@@ -13,6 +13,11 @@ use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
 use crate::github::{GitHubApp, Held, PushLog, StackMerge};
 
+/// A pull request's description, wherever a tool writes one. Agents wrote "Completes #64" (the work graph's word, #725), which
+/// GitHub doesn't close an issue on.
+pub(super) const BODY: &str = "Description (Markdown). To close an issue when it merges into the default branch, write \
+                               `Closes #N` (or `Fixes`, `Resolves`); GitHub ignores other words, such as `Completes`";
+
 pub struct PullRequest {
     credentials: Arc<Credentials>,
 }
@@ -44,7 +49,8 @@ impl ProposalKind for PullRequest {
             description: "Propose opening a pull request from your session branch, or from a branch named after it \
                           (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
                           commits first, and don't push more to the branch before it's approved: new commits \
-                          make the approved proposal fail to open, and you'd propose it again. A human reviews \
+                          make the approved proposal fail to open. To address review points while it's pending, \
+                          withdraw it first and propose again after pushing. A human reviews \
                           the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
                           other go through propose_stack instead. If `base` is another branch whose pull request \
                           merges meanwhile, this one follows it by itself, and you're told: don't withdraw it for \
@@ -55,7 +61,7 @@ impl ProposalKind for PullRequest {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Pull request title"},
-                    "body": {"type": "string", "description": "Pull request description (Markdown)"},
+                    "body": {"type": "string", "description": BODY},
                     "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
                     "head": {"type": "string", "description": "Branch to open it from: the session branch (the default) or `<session branch>-<name>`"},
@@ -292,11 +298,11 @@ impl ProposalKind for PullRequest {
 /// Several pull requests that build on each other, opened together and linked as a stack on GitHub.
 pub struct Stack {
     credentials: Arc<Credentials>,
-    pushes: Arc<PushLog>,
+    pushes: Arc<dyn PushLog>,
 }
 
 impl Stack {
-    pub fn new(credentials: Arc<Credentials>, pushes: Arc<PushLog>) -> Self {
+    pub fn new(credentials: Arc<Credentials>, pushes: Arc<dyn PushLog>) -> Self {
         Self {
             credentials,
             pushes,
@@ -430,7 +436,7 @@ impl ProposalKind for Stack {
                             "properties": {
                                 "head": {"type": "string", "description": "Branch: the session branch or `<session branch>-<name>`"},
                                 "title": {"type": "string"},
-                                "body": {"type": "string", "description": "Description (Markdown)"},
+                                "body": {"type": "string", "description": BODY},
                                 "draft": {"type": "boolean", "default": false},
                             },
                             "required": ["head", "title", "body"],
@@ -606,7 +612,7 @@ impl ProposalKind for Stack {
         _proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value> {
-        let started = std::time::Instant::now();
+        let started = self.pushes.mark().await.map_err(err)?;
         let repo = payload["repo"].as_str().unwrap_or_default();
         let app = self.app(session, repo).await?;
         let layers = stack_layers(payload);
@@ -683,7 +689,7 @@ impl ProposalKind for Stack {
                             top_node_id: top["node_id"].as_str().unwrap_or_default(),
                             layers: &pinned,
                         },
-                        &self.pushes,
+                        &*self.pushes,
                         started,
                     )
                     .await
@@ -901,9 +907,9 @@ pub(crate) async fn land(
     number: u64,
     payload: &Value,
     reviewed: Option<&str>,
-    pushes: &PushLog,
+    pushes: &dyn PushLog,
 ) -> Result<Landing> {
-    let since = std::time::Instant::now();
+    let since = pushes.mark().await.map_err(err)?;
     let pull = app.pull(repo, number).await.map_err(err)?;
     if pull["state"] != "open" || !pull["auto_merge"].is_null() {
         return Ok(Landing::Gone);
@@ -1089,6 +1095,7 @@ mod tests {
         use axum::{Json, Router};
 
         use super::*;
+        use crate::github::LocalPushes;
 
         const ONE: &str = "diff --git a/one b/one\n+one\n";
         const TWO: &str = "diff --git a/two b/two\n+two\n";
@@ -1387,10 +1394,10 @@ mod tests {
         }
 
         async fn landing(fake: Fake) -> (Arc<Fake>, Landing) {
-            landing_after(fake, &PushLog::default()).await
+            landing_after(fake, &LocalPushes::default()).await
         }
 
-        async fn landing_after(fake: Fake, pushes: &PushLog) -> (Arc<Fake>, Landing) {
+        async fn landing_after(fake: Fake, pushes: &dyn PushLog) -> (Arc<Fake>, Landing) {
             let payload = json!({"repo": "o/r", "base": "sloppod/a-one", "head": "sloppod/a-two", "head_sha": "b1"});
             let reviewed = crate::rebases::fingerprint(TWO).unwrap();
             let (fake, app) = github(fake).await;
@@ -1495,9 +1502,9 @@ mod tests {
 
         #[tokio::test]
         async fn a_push_that_may_still_land_holds_it_back() {
-            let pushes = PushLog::default();
+            let pushes = LocalPushes::default();
             // Let through before the check, with auto-merge off, so the guard had nothing to turn off.
-            pushes.admit("o/r", "sloppod/a-two");
+            pushes.admit("o/r", "sloppod/a-two").await.unwrap();
             let (seen, landed) = landing_after(
                 Fake {
                     open: opened("main"),

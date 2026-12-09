@@ -1583,8 +1583,10 @@ async fn search(
     }
     let mut incomplete = String::new();
     if let Some(semantic) = semantic {
-        match related(db, semantic, query, &ids, &narrowing, limit).await {
-            Ok(near) => hits = fuse(hits, near, limit),
+        let level = !identifier(query);
+        let text = if level { found(&hits) } else { Vec::new() };
+        match related(db, semantic, query, &ids, &narrowing, limit, &text).await {
+            Ok(near) => hits = fuse(hits, near, level, limit),
             Err(e) => {
                 tracing::warn!(error = %e, "matching related wording");
                 incomplete.push_str(&format!(
@@ -1794,8 +1796,18 @@ fn related_terms(query: &str) -> (String, String) {
     (about.join(" "), loosen_up_to(query, usize::MAX).strict)
 }
 
+/// What related matching found: the messages nearest the query in meaning, nearest first, and how near the text
+/// matches are, which says how near a related match has to be to stand level with them.
+struct Near {
+    hits: Vec<Hit>,
+    /// How many of `hits`, from the first, are nearer the query than the text matches typically are: nearer than the
+    /// median cosine distance of the text matches that are embedded. None when none is, which says nothing of them.
+    nearer: usize,
+}
+
 /// The messages nearest the query in meaning, from their embeddings, nearest first, among those that keep to its
-/// phrases and what it leaves out. Each one's snippet is its opening words, which is what was embedded.
+/// phrases and what it leaves out, and how many of them are nearer than the text matches `text` (their seqs; empty
+/// where that can't change the order). Each one's snippet is its opening words, which is what was embedded.
 async fn related(
     db: &PgPool,
     semantic: &Semantic,
@@ -1803,10 +1815,14 @@ async fn related(
     ids: &[Uuid],
     narrowing: &Narrowing,
     limit: usize,
-) -> Result<Vec<Hit>, String> {
+    text: &[i64],
+) -> Result<Near, String> {
     let (about, strict) = related_terms(query);
     if about.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Near {
+            hits: Vec::new(),
+            nearer: 0,
+        });
     }
     let vector = semantic
         .embed_query(&about)
@@ -1817,7 +1833,7 @@ async fn related(
     semantic.tune(&mut tx).await.map_err(failed)?;
     // The query's own terms are checked as the index is scanned, before the limit, so they can't leave it short.
     let rows = sqlx::query(
-        "select x.session_id, x.seq, x.role, x.at, x.body \
+        "select x.session_id, x.seq, x.role, x.at, x.body, x.distance \
          from (select v.session_id, v.seq, v.role, v.at, t.body, v.embedding <=> $1::vector as distance \
                from session_text_vectors v \
                join session_text t on t.session_id = v.session_id and t.seq = v.seq \
@@ -1827,7 +1843,7 @@ async fn related(
                order by v.embedding <=> $1::vector limit $3) x \
          order by x.distance, x.seq desc",
     )
-    .bind(vector)
+    .bind(&vector)
     .bind(ids)
     .bind(limit as i64)
     .bind(narrowing.role)
@@ -1837,11 +1853,32 @@ async fn related(
     .fetch_all(&mut *tx)
     .await
     .map_err(failed)?;
+    let typical: Option<f64> = if text.is_empty() || rows.is_empty() {
+        None
+    } else {
+        sqlx::query_scalar(
+            "select percentile_cont(0.5) within group (order by v.embedding <=> $1::vector) \
+             from session_text_vectors v where v.session_id = any($2) and v.seq = any($3)",
+        )
+        .bind(&vector)
+        .bind(ids)
+        .bind(text)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?
+    };
     tx.commit().await.map_err(failed)?;
-    Ok(rows
+    let nearer = rows
         .iter()
-        .map(|row| Hit::of(row, opening_words(row.get(4))))
-        .collect())
+        .take_while(|row| typical.is_some_and(|t| row.get::<f64, _>(5) < t))
+        .count();
+    Ok(Near {
+        hits: rows
+            .iter()
+            .map(|row| Hit::of(row, opening_words(row.get(4))))
+            .collect(),
+        nearer,
+    })
 }
 
 /// The first words of a message, as many as a text match's snippet has.
@@ -1856,24 +1893,40 @@ fn opening_words(body: &str) -> String {
 
 /// Reciprocal rank fusion's constant: how little the first few places count for more than the next.
 const FUSION_K: f64 = 60.0;
-/// What a place among the related matches counts for against the same place among the text matches. Below 1, so exact
-/// matches lead: the nearest message in meaning comes after the seventh text match, unless it matched the text too.
-/// Nearest neighbours are always found, however distant, so they mustn't crowd the text matches out.
+/// What a place among the related matches counts for against the same place among the text matches, for a related
+/// match nearer the query than the text matches typically are: level with them, so the two alternate, a text match
+/// first. A stem in common ("signs" for "signing in") or a common word makes a weak text match, which a message about
+/// the same thing in other words shouldn't wait behind.
+const NEARER_WEIGHT: f64 = 1.0;
+/// The same for the other related matches, and for all of them when the query is an identifier: below 1, so text
+/// matches lead and the first of them comes after the seventh text match. Nearest neighbours are always found, however
+/// distant, so those no nearer than the text matches mustn't crowd them out.
 const RELATED_WEIGHT: f64 = 0.9;
 
 /// The text matches and the related ones as one list, by reciprocal rank fusion: each counts `1 / (FUSION_K + place)`
-/// in each list it's in, related ones `RELATED_WEIGHT` times that, best first, a text match first of equals. A match in
-/// both keeps its text snippet, which marks what matched.
-fn fuse(text: Vec<Hit>, related: Vec<Hit>, limit: usize) -> Vec<Hit> {
+/// in each list it's in, related ones `NEARER_WEIGHT` times that while they're nearer than the text matches (and
+/// `level` allows it: not for an identifier, which is asked for as it's written) and `RELATED_WEIGHT` times it after,
+/// best first, a text match first of equals. So a text match rises above the others for being near in meaning, but not
+/// for being no further than the rest. A match in both keeps its text snippet, which marks what matched.
+fn fuse(text: Vec<Hit>, related: Near, level: bool, limit: usize) -> Vec<Hit> {
     let place = |i: usize| 1.0 / (FUSION_K + (i + 1) as f64);
     let mut scored: Vec<(f64, Hit)> = text
         .into_iter()
         .enumerate()
         .map(|(i, hit)| (place(i), hit))
         .collect();
-    for (i, hit) in related.into_iter().enumerate() {
-        let score = RELATED_WEIGHT * place(i);
+    for (i, hit) in related.hits.into_iter().enumerate() {
+        let nearer = i < related.nearer;
+        let weight = if level && nearer {
+            NEARER_WEIGHT
+        } else {
+            RELATED_WEIGHT
+        };
+        let score = weight * place(i);
         match scored.iter_mut().find(|(_, h)| h.seq == hit.seq) {
+            // A text match no nearer than text matches typically are is only among the nearest because they always
+            // come `limit` strong: being there says nothing more of it.
+            Some(_) if level && !nearer => {}
             Some((both, _)) => *both += score,
             None => scored.push((score, hit)),
         }
@@ -1951,21 +2004,50 @@ mod tests {
             .collect()
     }
 
+    fn near(seqs: &[i64], nearer: usize) -> Near {
+        Near {
+            hits: hits(seqs, "near"),
+            nearer,
+        }
+    }
+
     #[test]
     fn fusion_keeps_exact_matches_ahead_and_lifts_what_both_found() {
         let order = |fused: &[Hit]| fused.iter().map(|h| h.seq).collect::<Vec<_>>();
         let text: Vec<i64> = (1..=10).collect();
         let related: Vec<i64> = (101..=110).collect();
-        // The nearest in meaning comes after the seventh text match, then they alternate.
-        let fused = fuse(hits(&text, "text"), hits(&related, "near"), 10);
+        // No nearer than the text matches: the nearest in meaning comes after the seventh text match, then they
+        // alternate.
+        let fused = fuse(hits(&text, "text"), near(&related, 0), true, 10);
         assert_eq!(order(&fused), [1, 2, 3, 4, 5, 6, 7, 101, 8, 102]);
-        // Found by both: first, with the text snippet that marks what matched.
-        let fused = fuse(hits(&[1, 2, 3], "text"), hits(&[3, 101], "near"), 10);
+        // Found by both and nearer than the text matches typically are: first, with the text snippet that marks what
+        // matched. No nearer than they are, it stays where the text put it, as it does for an identifier.
+        let fused = fuse(hits(&[1, 2, 3], "text"), near(&[3, 101], 2), true, 10);
         assert_eq!(order(&fused), [3, 1, 2, 101]);
         assert_eq!(fused[0].snippet, "text");
+        let fused = fuse(hits(&[1, 2, 3], "text"), near(&[3, 101], 0), true, 10);
+        assert_eq!(order(&fused), [1, 2, 3, 101]);
+        let fused = fuse(hits(&[1, 2, 3], "text"), near(&[3, 101], 0), false, 10);
+        assert_eq!(order(&fused), [3, 1, 2, 101]);
         // Without text matches, the related ones in their order; without related ones, the text matches as they were.
-        assert_eq!(order(&fuse(Vec::new(), hits(&[5, 4], "near"), 10)), [5, 4]);
-        assert_eq!(order(&fuse(hits(&[2, 1], "text"), Vec::new(), 1)), [2]);
+        assert_eq!(order(&fuse(Vec::new(), near(&[5, 4], 0), true, 10)), [5, 4]);
+        assert_eq!(
+            order(&fuse(hits(&[2, 1], "text"), near(&[], 0), true, 1)),
+            [2]
+        );
+    }
+
+    #[test]
+    fn related_matches_nearer_than_the_text_matches_stand_level_with_them() {
+        let order = |fused: &[Hit]| fused.iter().map(|h| h.seq).collect::<Vec<_>>();
+        let text: Vec<i64> = (1..=10).collect();
+        let related: Vec<i64> = (101..=110).collect();
+        // The three nearer than the text matches alternate with them, a text match first; the rest fall behind.
+        let fused = fuse(hits(&text, "text"), near(&related, 3), true, 10);
+        assert_eq!(order(&fused), [1, 101, 2, 102, 3, 103, 4, 5, 6, 7]);
+        // Not for an identifier, which is asked for as it's written.
+        let fused = fuse(hits(&text, "text"), near(&related, 3), false, 10);
+        assert_eq!(order(&fused), [1, 2, 3, 4, 5, 6, 7, 101, 8, 102]);
     }
 
     #[test]
@@ -2357,22 +2439,29 @@ mod db_tests {
         let Some(semantic) = crate::semantic::tests::on_topics(&db).await else {
             return;
         };
-        let me = make(&db, "alice", "me", None, vec![]).await;
-        let login = say(&db, &me, "user", "the login page rejects my password again").await;
+        let me = make(&db, "alice", "me", Some("a/one"), vec![history()]).await;
+        let writer = make(&db, "alice", "writer", Some("a/one"), vec![]).await;
+        let login = say(
+            &db,
+            &writer,
+            "user",
+            "the login page rejects my password again",
+        )
+        .await;
         let helm = say(
             &db,
-            &me,
+            &writer,
             "agent",
             "The helm chart deploys the runtime with its values",
         )
         .await;
-        let settled = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        let settled = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
         date(&db, login, &settled).await;
         date(&db, helm, &settled).await;
-        let search = |query: &'static str| {
-            let (db, semantic, me) = (db.clone(), semantic.clone(), me.clone());
+        let search_as = |reader: &SessionRow, query: &'static str| {
+            let (db, semantic, reader) = (db.clone(), semantic.clone(), reader.clone());
             async move {
-                let fresh = db::get_session(&db, me.id).await.unwrap().unwrap();
+                let fresh = db::get_session(&db, reader.id).await.unwrap().unwrap();
                 call(
                     &db,
                     Some(&semantic),
@@ -2384,13 +2473,20 @@ mod db_tests {
                 .unwrap()
             }
         };
+        let search = |query: &'static str| search_as(&me, query);
 
         let before = search("authentication").await;
         assert!(
-            before.contains("1 of the 1 sessions searched aren't embedded yet"),
+            before.contains("1 of the 2 sessions searched aren't embedded yet"),
             "{before}"
         );
         assert!(!before.contains(&format!("#{login} ")), "{before}");
+        // A backlog in the searching session's own history is said too.
+        let own = search_as(&writer, "authentication").await;
+        assert!(
+            own.contains("1 of the 1 sessions searched aren't embedded yet"),
+            "{own}"
+        );
 
         let mut backoff = crate::semantic::Backoff::new(
             std::time::Duration::from_millis(1),
@@ -2400,21 +2496,26 @@ mod db_tests {
         // A message that's still coming in waits, and isn't counted as behind.
         let tool = db::append_event(
             &db,
-            me.id,
+            writer.id,
             &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
         )
         .await
         .unwrap()
         .0;
         assert!(tool > helm);
-        say(
+        let recent = say(
             &db,
-            &me,
+            &writer,
             "agent",
             "and the postgres table for the sign in credentials",
         )
         .await;
         assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 0);
+        // Nor is one that has settled but is within the worker's normal lag.
+        let lag = (Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+        date(&db, recent, &lag).await;
+        let own = search_as(&writer, "authentication").await;
+        assert!(!own.contains("aren't embedded yet"), "{own}");
 
         let found = search("authentication").await;
         let [Some(near), far] = places(&found, &[login, helm])[..] else {
@@ -2438,6 +2539,101 @@ mod db_tests {
             panic!("{found}");
         };
         assert!(related.is_none_or(|related| exact < related), "{found}");
+    }
+
+    /// The weak text matches of the three searches that found them on the live runtime (2026-12-06): the query's
+    /// words, or only their stems, in messages about something else.
+    #[sqlx::test(migrator = "db::MIGRATOR")]
+    async fn close_related_wording_isnt_crowded_out_by_weak_text_matches(db: PgPool) {
+        let Some(semantic) = crate::semantic::tests::on_topics(&db).await else {
+            return;
+        };
+        let me = make(&db, "alice", "me", None, vec![]).await;
+        let settled = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        let mut said = Vec::new();
+        for i in 0..8 {
+            said.push(format!(
+                "the authenticated preview origin {i} comes with the helm chart"
+            ));
+            said.push(format!("two dollar signs in table {i} of the database"));
+            said.push(format!(
+                "keep the model usage costs down in the postgres table {i}"
+            ));
+        }
+        said.push("the ToSupervisor enum gains a variant for files".into());
+        said.push("each ToSupervisor message goes over the link".into());
+        for text in &said {
+            let seq = say(&db, &me, "agent", text).await;
+            date(&db, seq, &settled).await;
+            // Each a message of its own.
+            db::append_event(
+                &db,
+                me.id,
+                &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
+            )
+            .await
+            .unwrap();
+        }
+        let login = say(&db, &me, "user", "the login page rejects my password again").await;
+        let cheaper = say(
+            &db,
+            &me,
+            "agent",
+            "sub-sessions default to a cheaper model, to cut spend",
+        )
+        .await;
+        date(&db, login, &settled).await;
+        date(&db, cheaper, &settled).await;
+        let mut backoff = crate::semantic::Backoff::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(1),
+        );
+        semantic.embed_pending(&db, &mut backoff).await.unwrap();
+        let fresh = db::get_session(&db, me.id).await.unwrap().unwrap();
+        let search = async |query: &str| {
+            call(
+                &db,
+                Some(&semantic),
+                &fresh,
+                SEARCH,
+                &json!({"query": query}),
+            )
+            .await
+            .unwrap()
+        };
+        let in_top_three = |found: &str, seq: i64| {
+            let place = found
+                .split("\n\n")
+                .skip(1)
+                .position(|hit| hit.contains(&format!(", #{seq} ")));
+            assert!(place.is_some_and(|p| p < 3), "#{seq} in {found}");
+        };
+
+        // Text matches that aren't embedded (too short to be) say nothing of how near the text matches are, so the
+        // related matches stay behind them.
+        for i in 0..8 {
+            db::append_event(
+                &db,
+                me.id,
+                &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
+            )
+            .await
+            .unwrap();
+            say(&db, &me, "agent", &format!("helm zebra {i}")).await;
+        }
+        let found = search("zebra").await;
+        let leading: Vec<&str> = found.split("\n\n").skip(1).take(7).collect();
+        assert!(leading.iter().all(|hit| hit.contains("zebra")), "{found}");
+
+        in_top_three(&search("authentication").await, login);
+        in_top_three(&search("signing in").await, login);
+        in_top_three(&search("keeping costs down on model usage").await, cheaper);
+        // An identifier is asked for as it's written: its mentions lead.
+        let found = search("ToSupervisor").await;
+        let first = found.split("\n\n").nth(1).unwrap();
+        assert!(first.contains("ToSupervisor"), "{found}");
+        let second = found.split("\n\n").nth(2).unwrap();
+        assert!(second.contains("ToSupervisor"), "{found}");
     }
 
     #[test]

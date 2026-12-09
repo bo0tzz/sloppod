@@ -5,6 +5,7 @@
 pub mod adapter;
 pub mod connections;
 pub mod endpoint;
+pub mod fanout;
 pub mod identity;
 pub mod inference;
 pub mod mcp;
@@ -15,10 +16,10 @@ pub mod rebases;
 pub mod secrets;
 pub mod sources;
 pub mod spend;
+pub mod streams;
 pub mod users;
 pub mod webhooks;
 
-use std::net::SocketAddr;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -65,14 +66,15 @@ pub struct Inner {
     /// Model answers streaming through the runtime, which a stopping runtime lets finish.
     pub inference_streams: Arc<endpoint::Streams>,
     pub ca: Arc<tls::Ca>,
-    pub authz_addr: SocketAddr,
+    /// Where Envoy reaches the authorizer.
+    pub authz: sloppod_enforcer::Authz,
     pub agents: adapter::Agents,
     /// The runtime's own small model calls (ADR 26).
     pub inference: inference::Inference,
     /// Pushes to heads of pull requests set to merge themselves, waiting to be rechecked (#106).
     pub rechecks: Arc<rebases::Rechecks>,
     /// When the authorizer let pushes through, for work that needs branches to hold still.
-    pub pushes: Arc<github::PushLog>,
+    pub pushes: Arc<dyn github::PushLog>,
     /// What's left of each inference credential's usage limits (#140).
     pub quotas: quota::Quotas,
     /// What sessions on endpoint models spend changes for each owner (#461).
@@ -93,8 +95,12 @@ pub struct Inner {
     pub sealers: secrets::Sealers,
     /// This process as one of the runtime's replicas (ADR 38), new each time it starts.
     pub replica: uuid::Uuid,
+    /// What this replica tells the other replicas of, and hears went unheard from them (ADR 38).
+    pub fanout: fanout::Fanout,
     /// The connections this replica holds open, for its gauges.
     pub connections: connections::Connections,
+    /// Streams asked of session pods (ADR 34), awaiting their dial-backs.
+    pub dialbacks: streams::Dialbacks<axum::extract::ws::WebSocket>,
 }
 
 #[derive(Clone)]
@@ -124,7 +130,7 @@ impl Inner {
         self.cilium
             .install_listener(
                 &self.policies.hosts(),
-                self.authz_addr,
+                &self.authz,
                 &self.config.envoy_trusted_ca,
             )
             .await

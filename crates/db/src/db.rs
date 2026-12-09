@@ -149,6 +149,23 @@ pub struct SessionRow {
     pub condition_wakes: i32,
     /// How many of its waits are open (#72).
     pub open_waits: i64,
+    /// What only its owner knows live, a [`LiveFields`], as the owner last stored it (ADR 38); null when none is
+    /// stored or the replica that stored it is gone.
+    pub(crate) live: Option<Value>,
+}
+
+/// What only a session's owner knows live (ADR 38), stored for every replica's reads of the session
+/// (`session_live`): its open questions and permission requests, its agent's running commands, what the agent did
+/// last and how many messages wait behind its turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LiveFields {
+    pub questions: usize,
+    pub permissions: usize,
+    /// `None` until the session's supervisor says, and from supervisors that don't.
+    pub commands: Option<usize>,
+    pub command_lines: Vec<String>,
+    pub doing: Option<api::Doing>,
+    pub queued: usize,
 }
 
 impl SessionRow {
@@ -205,6 +222,7 @@ impl SessionRow {
             tags: Value::Array(Vec::new()),
             condition_wakes: 0,
             open_waits: 0,
+            live: None,
         }
     }
 
@@ -238,8 +256,17 @@ impl SessionRow {
         }
     }
 
+    /// What its owner last stored of what only it knows live (ADR 38); all empty when nothing current is.
+    pub fn live(&self) -> LiveFields {
+        self.live
+            .clone()
+            .and_then(|live| serde_json::from_value(live).ok())
+            .unwrap_or_default()
+    }
+
     pub fn to_api(&self) -> Session {
         let context = self.context();
+        let live = self.live();
         let repo = match &self.repo {
             Some(repo) => context.writable_repo_for(repo),
             None => context.writable_repo(),
@@ -281,9 +308,13 @@ impl SessionRow {
             agent_error: self.agent_error.clone(),
             parent_id: self.parent_id,
             limited_until: self.limited_until.map(|d| d.to_rfc3339()),
-            commands: None,
-            command_lines: Vec::new(),
-            waiting: Default::default(),
+            commands: live.commands,
+            command_lines: live.command_lines,
+            waiting: api::Waiting {
+                questions: live.questions,
+                permissions: live.permissions,
+                ..Default::default()
+            },
             unschedulable: None,
             disk: match (self.disk_used, self.disk_size, self.disk_seen_at) {
                 (Some(used), Some(size), Some(seen_at)) => Some(api::Disk {
@@ -314,8 +345,8 @@ impl SessionRow {
             tags: serde_json::from_value(self.tags.clone()).unwrap_or_default(),
             read_seq: None,
             reply_seq: self.reply_seq,
-            doing: None,
-            queued: 0,
+            doing: live.doing,
+            queued: live.queued,
             work_item: None,
             status: self
                 .status
@@ -371,7 +402,10 @@ pub(crate) const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase,
      '[]'::jsonb) as grants, \
      exists(select 1 from history_unverified h where h.session_id = sessions.id) as history_unverified, \
      coalesce((select jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name) order by st.added_at, t.name) \
-     from session_tags st join tags t on t.id = st.tag_id where st.session_id = sessions.id), '[]'::jsonb) as tags";
+     from session_tags st join tags t on t.id = st.tag_id where st.session_id = sessions.id), '[]'::jsonb) as tags, \
+     (select l.fields from session_live l where l.session_id = sessions.id and (l.replica is null or exists \
+     (select 1 from runtime_replicas r where r.id = l.replica and r.heartbeat_at > now() - interval '20 seconds'))) \
+     as live";
 
 pub struct NewSessionRow<'a> {
     pub id: Uuid,
@@ -602,12 +636,17 @@ pub async fn restore(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
 
 /// Claims the sessions deleted longer than `age` ago for purging, including ones an earlier purge didn't finish.
 /// A claimed session can no longer be restored.
-pub async fn claim_purges(db: &PgPool, age: chrono::Duration) -> sqlx::Result<Vec<SessionRow>> {
+pub async fn claim_purges(
+    db: &PgPool,
+    age: chrono::Duration,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set purge_started_at = coalesce(purge_started_at, now()) \
-         where deleted_at < $1 and purged_at is null returning {SESSION_COLUMNS}"
+         where deleted_at < $1 and purged_at is null and ($2::uuid is null or id = $2) returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -957,6 +996,48 @@ pub async fn set_plan(
     Ok(changed.rows_affected() > 0)
 }
 
+/// Stores what only the session's owner, `replica`, knows live (ADR 38), replacing what was stored.
+pub async fn set_live(
+    db: &PgPool,
+    session: Uuid,
+    replica: Option<Uuid>,
+    version: i64,
+    fields: &LiveFields,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into session_live (session_id, replica, version, fields) select $1, $2, $3, $4 \
+         where exists (select 1 from sessions where id = $1) \
+         on conflict (session_id) do update set replica = excluded.replica, version = excluded.version, \
+         fields = excluded.fields, written_at = now()",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(version)
+    .bind(serde_json::to_value(fields).expect("live fields serialize"))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Clears what `replica` stored of the session's live fields (ADR 38) as it dropped its live state, unless it has
+/// stored more since `version`.
+pub async fn clear_live(
+    db: &PgPool,
+    session: Uuid,
+    replica: Option<Uuid>,
+    version: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "delete from session_live where session_id = $1 and replica is not distinct from $2 and version <= $3",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(version)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where phase = 'parked'"
@@ -965,7 +1046,10 @@ pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     .await
 }
 
-pub async fn get_session(db: &PgPool, id: Uuid) -> sqlx::Result<Option<SessionRow>> {
+pub async fn get_session(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+) -> sqlx::Result<Option<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where id = $1"
     )))
@@ -1186,12 +1270,14 @@ pub async fn end_archive_quiet(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 pub async fn due_for_archive(
     db: &PgPool,
     quiet_since: Option<DateTime<Utc>>,
+    only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {SESSION_COLUMNS} from sessions where {}",
+        "select {SESSION_COLUMNS} from sessions where {} and ($2::uuid is null or id = $2)",
         archive_due()
     )))
     .bind(quiet_since)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1441,11 +1527,13 @@ pub async fn set_released(db: &PgPool, id: Uuid, released: bool) -> sqlx::Result
 /// Sessions whose pod-side objects (egress policy, keys) are still there though they have no use for them: parked
 /// ones, which only need them back when they wake, and stopped ones, which never start again. Not deleted ones,
 /// which the purge removes, nor any purged.
-pub async fn unreleased(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
+pub async fn unreleased(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where phase in ('parked', 'stopped') and released_at is null \
-         and deleted_at is null and purged_at is null and volume_removed_at is null"
+         and deleted_at is null and purged_at is null and volume_removed_at is null \
+         and ($1::uuid is null or id = $1)"
     )))
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1469,14 +1557,17 @@ pub async fn not_acting(db: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<(Uuid, bo
 pub async fn claim_stopped_purges(
     db: &PgPool,
     age: chrono::Duration,
+    only: Option<Uuid>,
 ) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update sessions set volume_removal_started_at = coalesce(volume_removal_started_at, now()) \
          where phase = 'stopped' and (stopped_at < $1 or volume_removal_started_at is not null) and not volume_kept \
          and volume_removed_at is null and deleted_at is null and purged_at is null \
+         and ($2::uuid is null or id = $2) \
          returning {SESSION_COLUMNS}"
     )))
     .bind(Utc::now() - age)
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1552,11 +1643,15 @@ pub async fn finish_workspace_fresh(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 
 /// The sessions whose workspace copy was given up on and where that stands (#478), for a sweep to carry each on
 /// until the session is placed fresh.
-pub async fn copies_awaiting_fresh(db: &PgPool) -> sqlx::Result<Vec<(Uuid, String)>> {
+pub async fn copies_awaiting_fresh(
+    db: &PgPool,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<(Uuid, String)>> {
     sqlx::query_as(
         "select id, workspace_copy_stage from sessions where workspace_copy_stage is not null \
-         and deleted_at is null order by created_at",
+         and deleted_at is null and ($1::uuid is null or id = $1) order by created_at",
     )
+    .bind(only)
     .fetch_all(db)
     .await
 }
@@ -1573,11 +1668,12 @@ pub async fn clear_workspace_copied_from(db: &PgPool, id: Uuid) -> sqlx::Result<
 
 /// The sessions whose workspace was placed as a copy of another's, for a sweep to check that it provisioned: their
 /// id and the session each was copied from (#478).
-pub async fn copied_workspaces(db: &PgPool) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+pub async fn copied_workspaces(db: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select id, workspace_copied_from from sessions where workspace_copied_from is not null \
-         and deleted_at is null",
+         and deleted_at is null and ($1::uuid is null or id = $1)",
     )
+    .bind(only)
     .fetch_all(db)
     .await?;
     Ok(rows)
@@ -2313,18 +2409,9 @@ pub async fn proposals_with_status(
     .await
 }
 
-/// Proposals that were approved but not carried out, e.g. because the runtime restarted in between.
-pub async fn approved_proposals(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "select {PROPOSAL_COLUMNS} from proposals where status = 'approved' order by decided_at"
-    )))
-    .fetch_all(db)
-    .await
-}
-
 /// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
 pub async fn pull_fingerprint(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repo: &str,
     number: u64,
 ) -> sqlx::Result<Option<String>> {

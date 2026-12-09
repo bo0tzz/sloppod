@@ -467,7 +467,7 @@ async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db:
         .await
         .unwrap();
     let archivable = |db: PgPool| async move {
-        db::due_for_archive(&db, Some(Utc::now() + Span::minutes(1)))
+        db::due_for_archive(&db, Some(Utc::now() + Span::minutes(1)), None)
             .await
             .unwrap()
             .iter()
@@ -479,7 +479,7 @@ async fn a_waiting_session_parks_once_quiet_and_neither_settles_nor_archives(db:
         .unwrap();
     assert!(archivable(db.clone()).await);
     assert!(
-        !db::due_for_archive(&db, Some(Utc::now() - Span::seconds(30)))
+        !db::due_for_archive(&db, Some(Utc::now() - Span::seconds(30)), None)
             .await
             .unwrap()
             .iter()

@@ -42,3 +42,8 @@ own when it's unset. An empty list turns it off.
 {{- .Values.litellm.namespaces | toJson -}}
 {{- end -}}
 {{- end }}
+
+{{/* The authorizer's Service: the full name, cut to leave room for its suffix within 63. */}}
+{{- define "sloppod.authzName" -}}
+{{- printf "%s-authz" (include "sloppod.fullname" . | trunc 57 | trimSuffix "-") -}}
+{{- end -}}

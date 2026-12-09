@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Icon, IconButton } from '@immich/ui';
-  import { mdiAlertCircleOutline, mdiBugOutline, mdiCheck, mdiContentCopy, mdiLinkVariant, mdiSteering } from '@mdi/js';
+  import { mdiAlertCircleOutline, mdiBugOutline, mdiCheck, mdiContentCopy, mdiLinkVariant, mdiPencilOutline, mdiSteering } from '@mdi/js';
   import { messageMarkdown, type MessageItem } from '#lib/acp/transcript.svelte.ts';
   import { MediaQuery } from 'svelte/reactivity';
   import { timeWithDay } from '#lib/format.ts';
@@ -9,8 +9,25 @@
 
   /** `bundleUrl`: where the debug bundle of the message's turn downloads from (#378). `streaming`: the message is still
    * coming in. */
-  let { message, bundleUrl, streaming = false }: { message: MessageItem; bundleUrl?: string; streaming?: boolean } =
-    $props();
+  let {
+    message,
+    bundleUrl,
+    streaming = false,
+    edited = false,
+    earlierShown = false,
+    onToggleEarlier,
+    onEdit,
+  }: {
+    message: MessageItem;
+    bundleUrl?: string;
+    streaming?: boolean;
+    /** The user edited it (#47): it says so, and the earlier version unfolds under it. */
+    edited?: boolean;
+    earlierShown?: boolean;
+    onToggleEarlier?: () => void;
+    /** Edits the message: given only while it can be edited. */
+    onEdit?: () => void;
+  } = $props();
 
   const user = $derived(message.type === 'user');
   /** When it was made, as the user's setting has it; their messages have no toolbar to put it in. */
@@ -43,7 +60,12 @@
   $effect(() => () => clearTimeout(copyTimer));
 </script>
 
-<div class="flex {user ? 'justify-end' : ''}" data-testid="message-{message.type}" data-steering={message.steering || undefined}>
+<div
+  class="group/message flex {user ? 'flex-col items-end' : ''}"
+  data-testid="message-{message.type}"
+  data-steering={message.steering || undefined}
+  data-edited={edited || undefined}
+>
   <div
     class={user
       ? `group relative max-w-[85%] rounded-2xl rounded-ee-md px-4 py-2.5 ${message.steering ? 'bg-warning-500/15' : 'bg-primary/10'}`
@@ -126,4 +148,35 @@
       </div>
     {/if}
   </div>
+  {#if user && (edited || onEdit)}
+    <div class="mt-0.5 flex items-center gap-1" data-testid="message-edit-row">
+      {#if edited}
+        <!-- The earlier version, and what the agent made of it, unfold under the message (#47). -->
+        <button
+          type="button"
+          class="text-muted hover:text-dark rounded px-1 text-xs"
+          aria-expanded={earlierShown}
+          data-testid="message-edited"
+          title={earlierShown ? 'Hide the earlier version' : 'Show the earlier version and the reply to it'}
+          onclick={onToggleEarlier}
+        >
+          edited
+        </button>
+      {/if}
+      {#if onEdit}
+        <!-- With a pointer, shown on hover or keyboard focus, as the other messages' actions are; on touch, always. -->
+        <IconButton
+          icon={mdiPencilOutline}
+          aria-label="Edit message"
+          title="Edit: replaces this message, and stops the reply to it if one is running"
+          variant="ghost"
+          shape="round"
+          color="secondary"
+          size={actionSize}
+          class="transition-opacity pointer-fine:opacity-0 pointer-fine:group-hover/message:opacity-100 pointer-fine:focus-visible:opacity-100"
+          onclick={onEdit}
+        />
+      {/if}
+    </div>
+  {/if}
 </div>

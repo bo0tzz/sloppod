@@ -27,6 +27,7 @@ use uuid::Uuid;
 pub use crate::github::names::{is_session_branch, session_branch};
 use crate::github::{GitHubApp, StackWatch};
 use crate::{AppState, db, events, lifecycle, reviews};
+use sloppod_db::executions;
 
 pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
@@ -50,7 +51,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 pub fn builtin(
     db: &sqlx::PgPool,
     credentials: &Arc<crate::credentials::Credentials>,
-    pushes: &Arc<crate::github::PushLog>,
+    pushes: &Arc<dyn crate::github::PushLog>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
@@ -162,6 +163,23 @@ pub(crate) async fn github_for(
 /// same, which could be anyone's (#346).
 pub(crate) fn marker(proposal: Uuid, item: usize) -> String {
     format!("<!-- sloppod:proposal/{proposal}/{item} -->")
+}
+
+/// Whether a proposal is being carried out for the first time, or after an attempt whose outcome isn't known
+/// (ADR 38): then a kind whose creates GitHub would repeat looks for what its marks say it made, and creates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    AfterUncertain,
+}
+
+/// Why something GitHub would create twice wasn't created after an uncertain attempt, and nothing carrying its mark
+/// was found: `what` may have been done, e.g. "it may have been filed".
+pub(crate) fn may_have_been(what: &str) -> String {
+    format!(
+        "{what} already, by an attempt that was cut off before its outcome was recorded, so it isn't tried again; \
+         check, and propose it again if it's missing"
+    )
 }
 
 /// `text` with `marker` under it, out of sight in rendered Markdown.
@@ -888,46 +906,65 @@ pub async fn decide(
     }
     // Carrying it out can take a while (GitHub calls), so the approval returns now and the outcome follows as a
     // proposal update.
-    let (state, kind, session_id) = (state.clone(), kind.clone(), row.session_id);
+    let (state, kind) = (state.clone(), kind.clone());
     tokio::spawn(async move {
-        if let Err(e) = carry_out(&state, id, session_id, kind.as_ref(), &payload, &summary).await {
+        if let Err(e) = carry_out(&state, id, kind.as_ref()).await {
             tracing::error!(proposal = %id, error = %e, "carrying out a proposal");
         }
     });
     Ok(Some(row.to_api()))
 }
 
-/// Carries out proposals that were approved but never finished, e.g. when the runtime restarted in between.
+/// Carries out the approved proposals nobody is carrying out: their runtime restarted, or died, before they were done
+/// (ADR 38). Every replica runs this at its start and then every so often; each proposal is carried out by one.
 pub async fn resume_approved(state: &AppState) {
-    let rows = match db::approved_proposals(&state.db).await {
+    let announcing = state.clone();
+    resume(
+        &state.db,
+        state.replica,
+        &state.proposals,
+        move |kind, carried| {
+            let state = announcing.clone();
+            async move { announce(&state, kind.as_ref(), carried).await }
+        },
+    )
+    .await;
+}
+
+/// `resume_approved` without the hub: carries out on `replica` each approved proposal it can take, and gives what each
+/// came to to `then`. Answers the tasks it started.
+async fn resume<F, Fut>(
+    db: &sqlx::PgPool,
+    replica: Uuid,
+    kinds: &ProposalKinds,
+    then: F,
+) -> Vec<tokio::task::JoinHandle<()>>
+where
+    F: Fn(Arc<dyn ProposalKind>, Carried) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let rows = match executions::claimable(db).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "listing approved proposals");
-            return;
+            return Vec::new();
         }
     };
-    for row in rows {
-        let Some(kind) = state.proposals.get(&row.kind).cloned() else {
-            continue;
-        };
-        tracing::info!(proposal = %row.id, kind = %row.kind, "resuming an approved proposal");
-        let summary = kind.summary(&row.payload);
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = carry_out(
-                &state,
-                row.id,
-                row.session_id,
-                kind.as_ref(),
-                &row.payload,
-                &summary,
-            )
-            .await
-            {
-                tracing::error!(proposal = %row.id, error = %e, "carrying out a resumed proposal");
-            }
-        });
-    }
+    rows.into_iter()
+        .filter_map(|row| {
+            let kind = kinds.get(&row.kind)?.clone();
+            let (db, then) = (db.clone(), then.clone());
+            Some(tokio::spawn(async move {
+                match execute_claimed(&db, replica, row.id, kind.as_ref()).await {
+                    Ok(Some(carried)) => then(kind, carried).await,
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!(proposal = %row.id, error = %e, "carrying out a resumed proposal");
+                    }
+                }
+            }))
+        })
+        .collect()
 }
 
 /// The longest wait between tries to record a proposal's outcome.
@@ -983,48 +1020,103 @@ fn outcome_wakes(proposal: &Proposal) -> bool {
     proposal.error.is_some() || changed_grants(proposal)
 }
 
-async fn carry_out(
-    state: &AppState,
+/// What carrying out a proposal came to, recorded: the proposal as it ended, and its session.
+struct Carried {
+    finished: db::ProposalRow,
+    session: db::SessionRow,
+}
+
+/// Carries out approved proposal `id`, then tells whoever needs to hear.
+async fn carry_out(state: &AppState, id: Uuid, kind: &dyn ProposalKind) -> anyhow::Result<()> {
+    if let Some(carried) = execute_claimed(&state.db, state.replica, id, kind).await? {
+        announce(state, kind, carried).await;
+    }
+    Ok(())
+}
+
+/// How many proposals a replica carries out at once. Each holds a pooled connection for its lock while it runs (of the
+/// 16 `db::connect` gives) and needs another now and then, so most stay free for everything else, the heartbeat too.
+const CARRIED_AT_ONCE: usize = 4;
+static CARRYING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CARRIED_AT_ONCE);
+
+/// Carries out approved proposal `id` on `replica`, once however many replicas try (ADR 38): under its lock and a claim
+/// on it, with its outcome recorded only under that claim. After an attempt whose outcome isn't known, the kind
+/// reconciles instead of executing. `None` if it wasn't this replica's to carry out, or a newer claim records it.
+async fn execute_claimed(
+    db: &sqlx::PgPool,
+    replica: Uuid,
     id: Uuid,
-    session_id: Uuid,
     kind: &dyn ProposalKind,
-    payload: &Value,
-    summary: &str,
-) -> anyhow::Result<()> {
-    let session = db::get_session(&state.db, session_id)
+) -> anyhow::Result<Option<Carried>> {
+    let _slot = CARRYING.acquire().await?;
+    // Read before it's claimed: a claim this replica took and then gave up on, its heartbeat still going, would keep
+    // the proposal from everyone until it stopped.
+    let Some(row) = db::get_proposal(db, id).await? else {
+        return Ok(None);
+    };
+    let session = db::get_session(db, row.session_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("session gone"))?;
+    let Some(execution) = executions::take(db, id, replica).await? else {
+        return Ok(None);
+    };
+    let (claim, uncertain) = (execution.claim, execution.uncertain);
+    let proposal = &execution.proposal;
+    if uncertain {
+        tracing::info!(proposal = %id, kind = %proposal.kind, claim, "carrying out a proposal after an attempt that was cut off");
+    }
     let context = session.context();
+    let payload = &proposal.payload;
     let target = kind.target(payload);
     let span = crate::github::acting_span(
-        &session_id.to_string(),
+        &proposal.session_id.to_string(),
         target
             .as_deref()
             .and_then(|repo| context.repo_credential(repo)),
     );
     let execute = async {
-        match same_identity(&context, target.as_deref(), payload)
-            .and_then(|()| may_propose(&context, kind, target.as_deref()))
-        {
-            Ok(()) => kind.execute(&context, id, payload).instrument(span).await,
-            Err(e) => Err(e),
+        same_identity(&context, target.as_deref(), payload)
+            .and_then(|()| may_propose(&context, kind, target.as_deref()))?;
+        if uncertain {
+            kind.reconcile(&context, id, payload).instrument(span).await
+        } else {
+            kind.execute(&context, id, payload).instrument(span).await
         }
     };
     let finished = execute_then_record(id, execute, |executed| {
-        let db = state.db.clone();
+        let db = db.clone();
         async move {
             match executed {
                 Ok(result) => {
-                    db::finish_proposal(&db, id, ProposalStatus::Executed, Some(&result), None)
-                        .await
+                    executions::finish(
+                        &db,
+                        id,
+                        claim,
+                        ProposalStatus::Executed,
+                        Some(&result),
+                        None,
+                    )
+                    .await
                 }
                 Err(e) => {
-                    db::finish_proposal(&db, id, ProposalStatus::Failed, None, Some(&e)).await
+                    executions::finish(&db, id, claim, ProposalStatus::Failed, None, Some(&e)).await
                 }
             }
         }
     })
     .await;
+    execution.release().await;
+    if finished.is_none() {
+        tracing::warn!(proposal = %id, claim, "a newer claim on the proposal records its outcome");
+    }
+    Ok(finished.map(|finished| Carried { finished, session }))
+}
+
+/// Tells the proposal's session, its UIs and whatever follows it what carrying it out came to.
+async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
+    let Carried { finished, session } = carried;
+    let (id, session_id) = (finished.id, finished.session_id);
+    let summary = kind.summary(&finished.payload);
     let proposal = finished.to_api();
     state.hub.broadcast_proposal(&proposal);
     let executed = proposal.status == ProposalStatus::Executed;
@@ -1100,7 +1192,7 @@ async fn carry_out(
     state.hub.broadcast_session(session_id).await;
     // The session heard how its review ended already, and there was nothing else to do.
     if kind.is_review() && proposal.error.is_none() {
-        return Ok(());
+        return;
     }
     let outcome = match (&proposal.result, &proposal.error) {
         (Some(result), _) => match (result["message"].as_str(), result["url"].as_str()) {
@@ -1119,7 +1211,6 @@ async fn carry_out(
     }
     watch_stack(state, &finished);
     watch_landing(state, &finished);
-    Ok(())
 }
 
 /// How often a pull request that waits on something to merge itself is polled (a stack set to merge, or a pull request
@@ -1254,7 +1345,7 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
                     number,
                     &payload,
                     reviewed.as_deref(),
-                    &state.pushes,
+                    &*state.pushes,
                 )
                 .instrument(span)
                 .await
@@ -1784,5 +1875,210 @@ mod tests {
         );
         assert!(clean_excluded_paths(&["/etc".into()]).is_err());
         assert!(clean_excluded_paths(&["docs/../src".into()]).is_err());
+    }
+
+    /// A kind that takes a while over each run, long enough for two replicas carrying it out to overlap, and counts its
+    /// runs.
+    #[derive(Default)]
+    struct Slow {
+        executed: std::sync::atomic::AtomicUsize,
+        reconciled: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProposalKind for Slow {
+        fn manifest(&self) -> sloppod_contracts::Manifest {
+            sloppod_contracts::Manifest::builtin("test")
+        }
+        fn kind(&self) -> String {
+            "test.slow".into()
+        }
+        fn summary(&self, _: &Value) -> String {
+            "something slow".into()
+        }
+        fn tool(&self) -> ToolSpec {
+            OnRepo.tool()
+        }
+        async fn prepare(&self, _: &SessionContext, arguments: Value) -> Result<Value> {
+            Ok(arguments)
+        }
+        async fn detail(&self, _: &SessionContext, _: &Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn execute(&self, _: &SessionContext, _: Uuid, _: &Value) -> Result<Value> {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.executed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({"message": "done"}))
+        }
+        async fn reconcile(&self, _: &SessionContext, _: Uuid, _: &Value) -> Result<Value> {
+            self.reconciled
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Error::new("reconciled"))
+        }
+    }
+
+    /// An approved proposal of `kind` on a new session of `dev`'s.
+    pub(super) async fn approved(db: &sqlx::PgPool, kind: &str, payload: Value) -> Uuid {
+        let session = sloppod_db::test_util::session(db, "dev").await;
+        let row = db::insert_proposal(db, session, kind, ProposalStatus::Pending, &payload)
+            .await
+            .unwrap();
+        db::decide_proposal(db, row.id, ProposalStatus::Approved, &payload, None, "dev")
+            .await
+            .unwrap()
+            .unwrap();
+        row.id
+    }
+
+    /// A replica, alive.
+    pub(super) async fn replica(db: &sqlx::PgPool) -> Uuid {
+        let id = Uuid::now_v7();
+        sloppod_db::replicas::register(db, id, None).await.unwrap();
+        id
+    }
+
+    /// Two replicas starting together, each resuming the approved proposals it finds: one carries the proposal out,
+    /// and the other leaves it, whether it finds it locked or finished.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn two_replicas_resuming_together_carry_a_proposal_out_once(db: sqlx::PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let id = approved(&db, "test.slow", json!({})).await;
+        let slow = Arc::new(Slow::default());
+        let mut kinds = ProposalKinds::default();
+        kinds.register(slow.clone());
+        let carried = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let then = {
+            let carried = carried.clone();
+            move |_: Arc<dyn ProposalKind>, done: Carried| {
+                let carried = carried.clone();
+                async move { carried.lock().unwrap().push(done.finished) }
+            }
+        };
+        let (on_a, on_b) = tokio::join!(
+            resume(&db, a, &kinds, then.clone()),
+            resume(&db, b, &kinds, then.clone())
+        );
+        assert!(!on_a.is_empty() || !on_b.is_empty());
+        for task in on_a.into_iter().chain(on_b) {
+            task.await.unwrap();
+        }
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(slow.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let carried = carried.lock().unwrap().clone();
+        assert_eq!(carried.len(), 1, "one outcome is announced");
+        assert_eq!(carried[0].id, id);
+        assert_eq!(carried[0].status, ProposalStatus::Executed);
+        // Nothing is left to resume.
+        assert!(resume(&db, a, &kinds, then).await.is_empty());
+
+        // Two taking the same proposal at the same moment: one carries it out, the other finds it locked or done.
+        let id = approved(&db, "test.slow", json!({})).await;
+        let (on_a, on_b) = tokio::join!(
+            execute_claimed(&db, a, id, slow.as_ref()),
+            execute_claimed(&db, b, id, slow.as_ref())
+        );
+        assert_eq!(
+            [on_a.unwrap().is_some(), on_b.unwrap().is_some()]
+                .iter()
+                .filter(|carried| **carried)
+                .count(),
+            1
+        );
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A proposal whose replica died after claiming it is carried out by another, which reconciles rather than
+    /// executing; one whose replica is alive is left to it.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_proposal_its_dead_replica_claimed_is_reconciled(db: sqlx::PgPool) {
+        let (dead, alive) = (replica(&db).await, replica(&db).await);
+        let id = approved(&db, "test.slow", json!({})).await;
+        executions::take(&db, id, dead)
+            .await
+            .unwrap()
+            .unwrap()
+            .release()
+            .await;
+        let slow = Slow::default();
+        assert!(
+            execute_claimed(&db, alive, id, &slow)
+                .await
+                .unwrap()
+                .is_none(),
+            "its replica is alive"
+        );
+        lapse(&db, dead).await;
+        let carried = execute_claimed(&db, alive, id, &slow)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(carried.finished.status, ProposalStatus::Failed);
+        assert_eq!(carried.finished.error.as_deref(), Some("reconciled"));
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A database that fails before anything is done leaves the proposal for the next sweep, while the replica that
+    /// tried is still alive, and that sweep carries it out as a first attempt.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_failure_before_carrying_out_leaves_the_proposal_to_try_again(db: sqlx::PgPool) {
+        let a = replica(&db).await;
+        let id = approved(&db, "test.slow", json!({})).await;
+        let slow = Slow::default();
+        sqlx::query("alter table sessions rename to sessions_away")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(execute_claimed(&db, a, id, &slow).await.is_err());
+        sqlx::query("alter table sessions_away rename to sessions")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(executions::claimable(&db).await.unwrap().len(), 1);
+        let carried = execute_claimed(&db, a, id, &slow).await.unwrap().unwrap();
+        assert_eq!(carried.finished.status, ProposalStatus::Executed);
+        assert_eq!(slow.reconciled.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// More approved proposals than the pool has connections: each holds one for its lock while it runs and needs
+    /// another to record what it did, so only a few run at once, and all are carried out.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_backlog_larger_than_the_pool_is_carried_out(db: sqlx::PgPool) {
+        let small = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(CARRIED_AT_ONCE as u32 + 2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(db.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let a = replica(&small).await;
+        for _ in 0..12 {
+            approved(&small, "test.slow", json!({})).await;
+        }
+        let slow = Arc::new(Slow::default());
+        let mut kinds = ProposalKinds::default();
+        kinds.register(slow.clone());
+        let tasks = resume(&small, a, &kinds, |_, _| async {}).await;
+        assert_eq!(tasks.len(), 12);
+        // Without a bound, every connection holds a lock and waits for another to record its outcome: it hangs.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        })
+        .await
+        .expect("carried out without running out of connections");
+        assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 12);
+        assert!(executions::claimable(&small).await.unwrap().is_empty());
+    }
+
+    /// Ages a replica's heartbeat past the point where it counts as dead.
+    pub(super) async fn lapse(db: &sqlx::PgPool, replica: Uuid) {
+        sqlx::query(
+            "update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1",
+        )
+        .bind(replica)
+        .execute(db)
+        .await
+        .unwrap();
     }
 }

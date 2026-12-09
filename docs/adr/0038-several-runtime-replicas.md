@@ -142,7 +142,7 @@ Why not the others:
   - A notification missed while the listener reconnects counts as "everything changed" for the replica's UIs, which then read again, as they do on reconnecting.
   - `work_session_moved` already works this way.
 - **The authorizer ([ADR 11](0011-enforcement-at-the-pod-boundary.md))** serves from every replica, unchanged in what it decides.
-  - Envoy's `sloppod-authz` cluster points at the headless Service's addresses, balanced by Envoy, instead of the ClusterIP. The gRPC connection is long-lived, so through the ClusterIP each session's listener would stick to one replica.
+  - Envoy's `sloppod-authz` cluster points at the addresses behind the authorizer's Service (`<release>-authz`, not headless: see More Information), balanced by Envoy, instead of its ClusterIP. The gRPC connection is long-lived, so through the ClusterIP each session's listener would stick to one replica.
   - Its side effects that other loops read move to Postgres: push admissions for rebases and the board (`Rechecks`, `PushLog`) become rows plus a NOTIFY.
   - Writes of a session's egress are serialized by the session's advisory lock, not its `Live` mutex, because a grant can change on any replica.
 - **Model answers** (`/inference`) and **`/servers`** stay stateless proxies, served wherever they arrive.
@@ -257,7 +257,7 @@ The grace period of 75 s stays. Handing off a session is a few statements and a 
   - It says `redirect` in its hello.
   - `OpenStream` names where to dial.
 - **ADR 34:** the stream comes back to the replica that holds the browser's request, named in `OpenStream`, which replaces the single-replica assumption.
-- **ADR 11:** the authorizer gains redundancy. The "no redundancy of its own" in Decision Outcome no longer holds: losing a replica costs a reconnect, not all egress. Envoy reaches it through the headless Service.
+- **ADR 11:** the authorizer gains redundancy. The "no redundancy of its own" in Decision Outcome no longer holds: losing a replica costs a reconnect, not all egress. Envoy reaches every replica through the endpoints of the authorizer's Service.
 - **ADR 10:** nothing changes about pods. A session's pod is unaffected by which replica owns it, and a handoff doesn't touch it.
 - **ADR 14:** the runtime stays one binary, now made for running as several replicas. The "one process" assumptions in code comments (`crates/github`'s push log among them) go with the steps that remove them.
 - **ADR 15:** Postgres also holds who owns what: replicas, session leases, job leases, row claims. It carries the cross-replica pushes (`LISTEN/NOTIFY`).
@@ -265,7 +265,7 @@ The grace period of 75 s stays. Handing off a session is a few statements and a 
   - a `replicas` value (default 2), `RollingUpdate`;
   - a `PodDisruptionBudget` with `maxUnavailable: 1`, when there is more than one replica;
   - preferred anti-affinity across nodes;
-  - a headless Service (`<release>-peers`) for the peer port and the authorizer;
+  - a headless Service (`<release>-peers`) for the peer port, and a Service of its own for the authorizer (`<release>-authz`), not headless (More Information);
   - a NetworkPolicy rule letting only runtime pods reach the peer port.
 
   The main Service and the Ingress are unchanged. Nothing needs sticky sessions. One replica stays a supported setup: it owns every session and every job, and nothing is forwarded.
@@ -290,7 +290,7 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
 3. **Serve reads and pushes from anywhere.**
    - Live fields move into Postgres.
    - `LISTEN/NOTIFY` for touched sessions, quotas, spend, webhook hints, grant changes and the push admissions.
-   - The authorizer reaches Envoy through a headless Service.
+   - Envoy reaches the authorizer on every replica, through the endpoints of its Service.
 
    With one replica, the gain is decoupling: the hub no longer serves reads.
 4. **Session leases and the peer link.**
@@ -327,3 +327,4 @@ Each step is worth shipping on its own, and the runtime keeps running as one rep
 - The inventory of background work and process-local state above was made against `349f8a3`. A step that changes a loop should check that loop's current code, not this list.
 - Considered and set aside for the lease: a session-level `pg_advisory_lock` per owned session, on one long-lived connection per replica. Liveness would come free with the connection, and the lock would go the moment it dropped. But Postgres doesn't say which replica holds a lock without joining `pg_locks` on backend pids. A lock lingers until Postgres notices a half-open connection, which can take minutes without TCP keepalives tuned. And every owned session takes a slot in the shared lock table. Rows with a heartbeat are visible, can be queried, and lapse on a timer we choose.
 - 2026-12-09: Autopilot runs take an advisory lock per pass, not a row claim as first written. What a pass does (starting and waking sessions, standing approvals, placing pods) can't all be fenced by a claim number. A claim that lapses on a heartbeat would let a paused pass carry on while another replica passes over the same run, so both could fill the last free slot. That is the case "effects outside sloppod run under a lock that a pause can't lose" covers, as for proposals. The owner's stop takes the same lock, so it waits for a pass that is starting sessions, as it waited for `PASS`. Lock connections are opened outside the pool, so waiters can't use up the pool that holders need, and capped per replica, so they can't use up Postgres either.
+- 2026-12-09: the authorizer's Service isn't headless. Step 3 ([#755](https://github.com/bo0tzz/sloppod/pull/755)) put it on the headless `<release>-peers`, and every authorized request failed with a 503 from Envoy. Cilium's agent only watches headless Services' EndpointSlices when its own Gateway API or Ingress controller is on (`EnableHeadlessServiceWatch`, [cilium/cilium#40763](https://github.com/cilium/cilium/pull/40763)), so it gave Envoy's EDS cluster no endpoints. The authorizer now has a ClusterIP Service, `<release>-authz`, used only for the endpoints Cilium hands Envoy; nothing sends to the ClusterIP. A new name, because a Service's `clusterIP` can't change, so making `-peers` a ClusterIP Service would have left it headless on upgrade. `dev/e2e.sh` didn't catch it because none of its requests went through the authorizer; one does now.

@@ -119,7 +119,7 @@ async fn only_approved_proposals_are_resumed(db: PgPool) {
         .is_none()
     );
 
-    let resumed: Vec<Uuid> = db::approved_proposals(&db)
+    let resumed: Vec<Uuid> = crate::executions::claimable(&db)
         .await
         .unwrap()
         .iter()
@@ -395,7 +395,7 @@ async fn deleted_sessions_stay_restorable_until_purged(db: PgPool) {
         [deleted]
     );
     assert!(
-        db::claim_purges(&db, chrono::Duration::days(7))
+        db::claim_purges(&db, chrono::Duration::days(7), None)
             .await
             .unwrap()
             .is_empty()
@@ -405,7 +405,7 @@ async fn deleted_sessions_stay_restorable_until_purged(db: PgPool) {
     assert!(db::restore(&db, deleted).await.unwrap());
     assert!(!db::restore(&db, deleted).await.unwrap());
     assert!(
-        db::claim_purges(&db, chrono::Duration::zero())
+        db::claim_purges(&db, chrono::Duration::zero(), None)
             .await
             .unwrap()
             .is_empty()
@@ -423,7 +423,7 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
     let claimed = |rows: Vec<db::SessionRow>| rows.iter().map(|s| s.id).collect::<Vec<_>>();
     assert_eq!(
         claimed(
-            db::claim_purges(&db, chrono::Duration::zero())
+            db::claim_purges(&db, chrono::Duration::zero(), None)
                 .await
                 .unwrap()
         ),
@@ -437,7 +437,7 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
     // Cleanup failed, so the next sweep claims it again; once done, never again.
     assert_eq!(
         claimed(
-            db::claim_purges(&db, chrono::Duration::zero())
+            db::claim_purges(&db, chrono::Duration::zero(), None)
                 .await
                 .unwrap()
         ),
@@ -445,7 +445,7 @@ async fn a_purge_claim_wins_over_restoring_and_is_retried_until_done(db: PgPool)
     );
     db::finish_purge(&db, s).await.unwrap();
     assert!(
-        db::claim_purges(&db, chrono::Duration::zero())
+        db::claim_purges(&db, chrono::Duration::zero(), None)
             .await
             .unwrap()
             .is_empty()
@@ -1653,15 +1653,15 @@ async fn what_parked_and_stopped_sessions_keep_is_found_to_release(db: PgPool) {
     db::mark_deleted(&db, deleted).await.unwrap();
 
     let ids = |rows: Vec<db::SessionRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    let found = ids(db::unreleased(&db).await.unwrap());
+    let found = ids(db::unreleased(&db, None).await.unwrap());
     assert!(found.contains(&parked) && found.contains(&stopped));
     assert!(!found.contains(&running) && !found.contains(&deleted));
 
     // Released once; placed again, it has its objects back and is released again when it next parks.
     db::set_released(&db, parked, true).await.unwrap();
-    assert!(!ids(db::unreleased(&db).await.unwrap()).contains(&parked));
+    assert!(!ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
     db::set_released(&db, parked, false).await.unwrap();
-    assert!(ids(db::unreleased(&db).await.unwrap()).contains(&parked));
+    assert!(ids(db::unreleased(&db, None).await.unwrap()).contains(&parked));
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -1686,7 +1686,7 @@ async fn a_stopped_sessions_volume_goes_after_a_week_unless_kept(db: PgPool) {
     let old = stopped(8, false).await;
     let kept = stopped(8, true).await;
     let recent = stopped(2, false).await;
-    let claimed: Vec<Uuid> = db::claim_stopped_purges(&db, Duration::days(7))
+    let claimed: Vec<Uuid> = db::claim_stopped_purges(&db, Duration::days(7), None)
         .await
         .unwrap()
         .into_iter()
@@ -1852,7 +1852,7 @@ async fn a_claimed_volume_removal_cant_be_kept_and_is_retried_at_once(db: PgPool
             .unwrap()
     };
     let first = stopped_at(db.clone()).await;
-    let claimed = db::claim_stopped_purges(&db, Duration::days(7))
+    let claimed = db::claim_stopped_purges(&db, Duration::days(7), None)
         .await
         .unwrap();
     assert_eq!(claimed.len(), 1);
@@ -1870,7 +1870,7 @@ async fn a_claimed_volume_removal_cant_be_kept_and_is_retried_at_once(db: PgPool
         .await
         .unwrap();
     assert_eq!(
-        db::claim_stopped_purges(&db, Duration::days(7))
+        db::claim_stopped_purges(&db, Duration::days(7), None)
             .await
             .unwrap()
             .len(),
@@ -1891,7 +1891,7 @@ async fn a_claimed_volume_removal_cant_be_kept_and_is_retried_at_once(db: PgPool
     );
     assert!(!db::set_volume_kept(&db, id, true).await.unwrap());
     assert!(
-        db::claim_stopped_purges(&db, Duration::days(7))
+        db::claim_stopped_purges(&db, Duration::days(7), None)
             .await
             .unwrap()
             .is_empty()
@@ -1926,7 +1926,7 @@ async fn a_claimed_volume_removal_cant_be_kept_and_is_retried_at_once(db: PgPool
         .unwrap();
     assert!(db::set_volume_kept(&db, kept, true).await.unwrap());
     assert!(
-        db::claim_stopped_purges(&db, Duration::days(7))
+        db::claim_stopped_purges(&db, Duration::days(7), None)
             .await
             .unwrap()
             .iter()
@@ -2991,7 +2991,7 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
 async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pushed(db: PgPool) {
     use sloppod_protocol::link::Checkout;
     let due = |db: PgPool, quiet_since: Option<DateTime<Utc>>| async move {
-        db::due_for_archive(&db, quiet_since)
+        db::due_for_archive(&db, quiet_since, None)
             .await
             .unwrap()
             .into_iter()
@@ -3275,5 +3275,94 @@ async fn proposals_sent_back_to_archived_sessions_are_withdrawn(db: PgPool) {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sessions_live_fields_are_served_from_its_row_while_the_replica_that_stored_them_lives(
+    db: PgPool,
+) {
+    let id = session(&db, "dev").await;
+    let shown =
+        |db: PgPool| async move { db::get_session(&db, id).await.unwrap().unwrap().to_api() };
+    let nothing = shown(db.clone()).await;
+    assert_eq!(
+        (
+            nothing.commands,
+            nothing.doing,
+            nothing.queued,
+            nothing.waiting.questions
+        ),
+        (None, None, 0, 0)
+    );
+
+    let replica = Uuid::now_v7();
+    crate::replicas::register(&db, replica, None).await.unwrap();
+    let fields = db::LiveFields {
+        questions: 1,
+        permissions: 2,
+        commands: Some(3),
+        command_lines: vec!["cargo test".into()],
+        doing: Some(api::Doing {
+            kind: api::DoingKind::Tool,
+            text: "Terminal".into(),
+            at: "2026-12-09T10:00:00Z".into(),
+        }),
+        queued: 4,
+    };
+    db::set_live(&db, id, Some(replica), 1, &fields)
+        .await
+        .unwrap();
+    let live = shown(db.clone()).await;
+    assert_eq!(
+        (
+            live.waiting.questions,
+            live.waiting.permissions,
+            live.commands,
+            live.queued
+        ),
+        (1, 2, Some(3), 4)
+    );
+    assert_eq!(live.command_lines, ["cargo test"]);
+    assert_eq!(live.doing, fields.doing);
+
+    // What a replica that's gone stored is no longer what's live.
+    sqlx::query(
+        "update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1",
+    )
+    .bind(replica)
+    .execute(&db)
+    .await
+    .unwrap();
+    let gone = shown(db.clone()).await;
+    assert_eq!((gone.commands, gone.doing, gone.queued), (None, None, 0));
+
+    // Stored again, it replaces what was there.
+    db::set_live(&db, id, None, 2, &db::LiveFields::default())
+        .await
+        .unwrap();
+    assert_eq!(shown(db.clone()).await.commands, None);
+    db::set_live(&db, id, None, 3, &fields).await.unwrap();
+    assert_eq!(shown(db.clone()).await.commands, Some(3));
+
+    // Clearing what an older store wrote leaves what a newer one did; clearing the newest takes it.
+    db::clear_live(&db, id, None, 2).await.unwrap();
+    assert_eq!(shown(db.clone()).await.commands, Some(3));
+    db::clear_live(&db, id, Some(replica), 3).await.unwrap();
+    assert_eq!(
+        shown(db.clone()).await.commands,
+        Some(3),
+        "another replica's"
+    );
+    db::clear_live(&db, id, None, 3).await.unwrap();
+    assert_eq!(shown(db).await.commands, None);
+}
+
+#[test]
+fn the_live_fields_count_for_as_long_as_a_replica_lives() {
+    let dead = crate::replicas::DEAD_AFTER.as_secs();
+    assert!(
+        db::SESSION_COLUMNS.contains(&format!("interval '{dead} seconds'")),
+        "SESSION_COLUMNS takes a replica for dead after {dead} seconds, as `replicas::DEAD_AFTER` does"
     );
 }
