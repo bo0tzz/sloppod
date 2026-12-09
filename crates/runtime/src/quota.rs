@@ -90,7 +90,9 @@ pub fn announce_resets(state: &AppState) {
             match passed_since(&state.db, since, now).await {
                 Ok(passed) => {
                     since = now;
-                    for (owner, credential) in announce(&state, &mut pending, passed, now).await {
+                    for (owner, credential) in
+                        announce_passed(&state, &mut pending, passed, now).await
+                    {
                         if let Ok(fresh) = for_credential(&state.db, credential, now).await {
                             state.quotas.send(&owner, credential, fresh);
                         }
@@ -107,7 +109,7 @@ pub fn announce_resets(state: &AppState) {
 }
 
 /// Adds the resets that passed to those pending, and announces what it can; says whose quotas changed.
-async fn announce(
+async fn announce_passed(
     state: &AppState,
     pending: &mut Vec<Reset>,
     passed: Vec<(String, Reset)>,

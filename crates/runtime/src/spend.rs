@@ -505,7 +505,9 @@ mod tests {
             shared: None,
         };
         assert_eq!(
-            record(&db, &reach, &own, "dev", Some(id)).await.unwrap(),
+            record(&db, None, &reach, &own, "dev", Some(id))
+                .await
+                .unwrap(),
             Some(true)
         );
         let spend = list(&db, "dev").await.unwrap();
@@ -518,7 +520,9 @@ mod tests {
             key_id: "credential:1".into(),
             shared: Some("litellm".into()),
         };
-        record(&db, &reach, &shared, "dev", Some(id)).await.unwrap();
+        record(&db, None, &reach, &shared, "dev", Some(id))
+            .await
+            .unwrap();
         let spend = list(&db, "dev").await.unwrap();
         let line = spend
             .keys
