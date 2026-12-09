@@ -150,7 +150,9 @@ fn each_case_is_well_formed() {
             assert!(
                 last["role"] == "user"
                     && (last["content"].is_string()
-                        || last["content"].as_array().is_some_and(|c| c.iter().all(text))),
+                        || last["content"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().all(text))),
                 "agent case {id} ends with the user's message"
             );
             assert!(
