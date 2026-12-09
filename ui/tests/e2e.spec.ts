@@ -151,7 +151,7 @@ test("a message shows when it was made on hover, in the user's timezone", async 
   await page.mouse.move(0, 0);
   await expect(mineTime).toHaveCSS('opacity', '0');
   // The bubble is at the right of a full-width row, so it's the bubble that's hovered.
-  await mine.locator('> div').hover();
+  await mine.locator('> div').first().hover();
   await expect(mineTime).toHaveCSS('opacity', '1');
   await expect(mineTime).toHaveText(/^\d{2}:\d{2}$/);
   // The full date and time are in its tooltip.
@@ -1478,11 +1478,14 @@ test('replays the history once after a page reload', async ({ page }) => {
   await expect(page.getByTestId('proposal-card')).toHaveCount(1);
 });
 
+/** A message's text with its runs of white space as one: the actions under a message (an Edit offered or not yet) add only white space. */
+const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
+
 /** The chat as it reads, message for message, for comparing what one load's transcript shows with another's. */
 async function chatText(page: Page) {
   return {
-    user: await userMessages(page).allTextContents(),
-    agent: await agentMessages(page).allTextContents(),
+    user: (await userMessages(page).allTextContents()).map(squash),
+    agent: (await agentMessages(page).allTextContents()).map(squash),
     tools: await toolCallsInTranscript(page),
   };
 }
