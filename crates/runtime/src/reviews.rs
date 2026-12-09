@@ -945,7 +945,10 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     } else {
         ("It's being carried out now", "it's being carried out")
     };
-    let withdraw = if matches!(proposal.kind.as_str(), "github.pr.create" | "github.stack.create") {
+    let withdraw = if matches!(
+        proposal.kind.as_str(),
+        "github.pr.create" | "github.stack.create"
+    ) {
         " If you'll address any of them and it's still pending, withdraw it first, then propose again: new commits \
          make an approved pull request fail to open. If it's already approved, check how it went before pushing."
     } else {
