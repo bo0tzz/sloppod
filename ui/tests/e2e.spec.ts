@@ -5850,6 +5850,23 @@ test('reviews and approves updates to open pull requests', async ({ page }) => {
   expect(made.payload.updates).toEqual([expect.objectContaining({ number: 97, ready: true })]);
 });
 
+test('a pull request whose change moved since it was approved shows what changed, and is set to merge again', async ({ page }) => {
+  await createSession(page, 'Merge it again in sloppod');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'github.pr.merge');
+  await expect(card).toContainText('Merge again');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const merge = page.getByTestId('merge-proposal');
+  await expect(merge.getByRole('link')).toHaveText('#588 Retry with backoff');
+  await expect(merge).toContainText('Its change moved since it was approved');
+  // The interdiff: the line of the change that was approved, and the one that replaced it.
+  const interdiff = page.getByTestId('interdiff');
+  await expect(interdiff.getByText('retry_with_backoff();', { exact: false })).toBeVisible();
+  await expect(page.getByTestId('changes')).toBeVisible();
+  await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(page.getByTestId('system-notice').last()).toContainText('merges once its required checks pass');
+});
+
 test('a draft survives a page reload', async ({ page }) => {
   await createSession(page, 'Keep my draft in sloppod');
   await finishTurn(page);
