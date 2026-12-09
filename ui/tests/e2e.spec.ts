@@ -614,7 +614,7 @@ test('a message taken back is not sent again when the connection drops before th
   await expect(queued).toBeVisible();
 
   await page.request.post('/_mock/drop-next-remove');
-  await queued.getByRole('button', { name: 'Edit' }).click();
+  await queued.getByRole('button', { name: 'Edit', exact: true }).click();
   await expect(box).toHaveValue('Take me back');
   await expect(page.getByTestId('reconnecting')).toBeHidden();
   await expect(page.getByTestId('queued-messages')).toBeHidden();
@@ -707,7 +707,7 @@ test('a queued message with more than text can be removed but not edited', async
   await page.request.post(`/_mock/queue-image?session=${sessionId}`);
   const queued = page.getByTestId('queued-message');
   await expect(queued).toHaveCount(1);
-  await expect(queued.getByRole('button', { name: 'Edit' })).toHaveCount(0);
+  await expect(queued.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
   await page.getByRole('textbox', { name: 'Prompt' }).press('ArrowUp');
   await expect(queued).toHaveCount(1);
   await queued.getByRole('button', { name: 'Remove' }).click();
@@ -936,7 +936,7 @@ test('approves a proposal with an edited title', async ({ page }) => {
   // The agent asked for auto-merge; the reviewer turns it off.
   await expect(detail.getByTestId('proposal-auto-merge')).toBeVisible();
   await page.getByRole('checkbox', { name: 'Merge when checks pass' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByRole('textbox', { name: 'Title' }).fill('Back off when reconnecting the ACP socket');
   await page.getByRole('button', { name: 'Approve with edits' }).click();
 
@@ -983,7 +983,7 @@ test('Esc in the review modal undoes one step, and unsaved edits are asked about
   await expect(detail).toBeVisible();
 
   // With edits, Esc asks before leaving editing; keeping them stays put.
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   const title = page.getByRole('textbox', { name: 'Title' });
   await title.fill('Back off when reconnecting');
   await page.keyboard.press('Escape');
@@ -1008,7 +1008,7 @@ test('Esc in the review modal undoes one step, and unsaved edits are asked about
 
   // Without edits, editing is left and the modal closed without asking.
   await card.getByRole('button', { name: 'Review' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('textbox', { name: 'Title' })).toBeHidden();
   await page.keyboard.press('Escape');
@@ -1191,7 +1191,7 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
   // Labels are the agent's until the reviewer edits, which is when they become changeable (#108).
   await expect(drafts.nth(1).getByTestId('issue-labels')).toHaveCount(0);
   await drafts.nth(2).getByRole('checkbox', { name: 'File this issue' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await drafts.nth(0).getByRole('textbox', { name: 'Issue title' }).fill('Steer at the next tool boundary');
   const labels = drafts.nth(1).getByTestId('issue-labels');
   await labels.getByRole('button', { name: 'Remove label enforcement' }).click();
@@ -5758,7 +5758,7 @@ test('reviews and approves updates to existing issues', async ({ page }) => {
 
   // Drop the duplicate close, and reword the first comment.
   await updates.nth(1).getByRole('checkbox', { name: 'Make this update' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await updates.nth(0).getByRole('textbox', { name: 'Comment' }).fill('Fixed by #148, closing.');
   await page.getByRole('button', { name: 'Make 2 updates' }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('Your issue updates were approved and made');
@@ -6889,7 +6889,7 @@ test('an item marked to run unattended says so in the ready list, and editing ca
 
   // Editing, the box starts ticked: unticked, the save clears it.
   const again = await openWorkItem(page, 'Bump deps');
-  await again.getByRole('button', { name: 'Edit' }).click();
+  await again.getByRole('button', { name: 'Edit', exact: true }).click();
   await again.getByRole('textbox', { name: 'Description' }).fill('Which major versions?');
   await again.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
   await again.getByRole('button', { name: 'Save' }).click();
@@ -6945,7 +6945,7 @@ test("an item's detail links, changes and undoes from its history", async ({ pag
   await expect(detail.getByRole('combobox', { name: 'State' })).toContainText('active');
 
   // Edited, then undone from the history.
-  await detail.getByRole('button', { name: 'Edit' }).click();
+  await detail.getByRole('button', { name: 'Edit', exact: true }).click();
   await detail.getByRole('textbox', { name: 'Title' }).fill('Fix the flaky build');
   await detail.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByRole('dialog').getByRole('paragraph').first()).toHaveText('Fix the flaky build');
