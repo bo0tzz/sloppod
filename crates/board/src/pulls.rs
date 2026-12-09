@@ -86,14 +86,18 @@ pub struct Seen {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnerHighlight {
     pub id: Uuid,
+    /// The session it's on, where it's taken back.
+    pub on: Uuid,
+    /// The session whose watch it was made for: another session's watch taking the pull request over makes it stale.
+    pub watcher: Uuid,
     pub head: String,
     pub state: String,
 }
 
 impl OwnerHighlight {
-    /// Whether it says what `now` is.
-    fn says(&self, now: &Seen) -> bool {
-        self.head == now.head && self.state == now.merge_state
+    /// Whether it says what `now` is, for `watcher`'s watch.
+    fn says(&self, now: &Seen, watcher: Uuid) -> bool {
+        self.watcher == watcher && self.head == now.head && self.state == now.merge_state
     }
 }
 
@@ -637,20 +641,22 @@ async fn current(
 
 /// What the owner's highlight is to do with what's seen `now`, as `(make, retract)`: it says the state the pull request
 /// is stuck in now, one at a time, so a highlight that doesn't say that (it isn't stuck, or is stuck at another head or
-/// in another state) is taken back, and one is offered for the state it's stuck in if none says it yet.
+/// in another state, or was made for another session's watch) is taken back, and one is offered for the state it's stuck
+/// in if none says it yet. Whether its session is archived is decided as it's saved ([`save`]).
 fn owner_plan(
     repo: &str,
     number: u64,
     now: &Seen,
     at: DateTime<Utc>,
     after: Option<chrono::Duration>,
+    watcher: Uuid,
 ) -> (Option<String>, bool) {
     let stuck_now = after.is_some_and(|after| is_stuck(now, at, after));
     let current = stuck_now
         && now
             .owner_highlight
             .as_ref()
-            .is_some_and(|shown| shown.says(now));
+            .is_some_and(|shown| shown.says(now, watcher));
     let make = after
         .filter(|_| stuck_now && !current)
         .map(|after| stuck_text(repo, number, now, after));
@@ -684,7 +690,7 @@ async fn save(
     changed: bool,
     owner: &OwnerAlert<'_>,
 ) -> anyhow::Result<Vec<db::HighlightRow>> {
-    if !changed && owner.make.is_none() && !owner.retract {
+    if !changed && owner.make.is_none() && !owner.retract && seen.owner_highlight.is_none() {
         return Ok(Vec::new());
     }
     let mut tx = db.begin().await?;
@@ -693,15 +699,16 @@ async fn save(
     }
     let mut seen = seen.clone();
     let mut rows = Vec::new();
-    let make = match owner.make {
-        Some(text) if db::archived_for_news(&mut *tx, pull.session_id).await? => Some(text),
-        _ => None,
-    };
-    if (owner.retract || make.is_some())
+    let archived = (owner.make.is_some() || seen.owner_highlight.is_some())
+        && db::archived_for_news(&mut *tx, pull.session_id).await?;
+    let make = owner.make.filter(|_| archived);
+    // Stale, replaced, or its session resumed, so it's told itself.
+    if (owner.retract || make.is_some() || !archived)
         && let Some(old) = seen.owner_highlight.take()
     {
-        let why = "the pull request isn't stuck as it said any more";
-        rows.extend(db::retract_open_highlight(&mut *tx, owner.on, old.id, why).await?);
+        let why =
+            "the pull request isn't stuck as it said any more, or its session is back to act on it";
+        rows.extend(db::retract_open_highlight(&mut *tx, old.on, old.id, why).await?);
     }
     if let Some(text) = make {
         let pull_ref = pull_ref(&pull.repo, pull.number as u64);
@@ -713,6 +720,8 @@ async fn save(
         let row = db::insert_highlight(&mut *tx, owner.on, &text).await?;
         seen.owner_highlight = Some(OwnerHighlight {
             id: row.id,
+            on: owner.on,
+            watcher: pull.session_id,
             head: seen.head.clone(),
             state: seen.merge_state.clone(),
         });
@@ -867,7 +876,14 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             now = told;
         }
     }
-    let (make, retract) = owner_plan(&pull.repo, pull.number as u64, &now, at, after);
+    let (make, retract) = owner_plan(
+        &pull.repo,
+        pull.number as u64,
+        &now,
+        at,
+        after,
+        pull.session_id,
+    );
     let on = if make.is_some() || retract {
         db::root_of(&state.db, pull.session_id).await?
     } else {
@@ -1653,6 +1669,33 @@ mod tests {
         assert_eq!(taken[0].id, made[0].id);
         assert!(taken[0].retracted_at.is_some());
         assert_eq!(observed().await.owner_highlight, None);
+
+        // Stuck again while archived, then the owner resumes the session: it's told itself, so the owner's highlight,
+        // which says it's archived, is taken back, where it was made.
+        let again = save(&db, &pull, claim, &kept, true, &stuck).await.unwrap();
+        assert_eq!(again.len(), 1);
+        sqlx::query("update sessions set archive_started_at = null where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        let kept = observed().await;
+        let taken = save(
+            &db,
+            &pull,
+            claim,
+            &kept,
+            false,
+            &OwnerAlert {
+                on: uuid::Uuid::now_v7(),
+                ..OwnerAlert::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(taken.len(), 1, "taken back from the session it's on");
+        assert_eq!(taken[0].id, again[0].id);
+        assert_eq!(observed().await.owner_highlight, None);
     }
 
     /// The owner's highlight says the state it's stuck in now: one that alternates on the same head has the stale one
@@ -1664,40 +1707,45 @@ mod tests {
         let shown = |now: &Seen| Seen {
             owner_highlight: Some(OwnerHighlight {
                 id: Uuid::nil(),
+                on: Uuid::nil(),
+                watcher: Uuid::nil(),
                 head: now.head.clone(),
                 state: now.merge_state.clone(),
             }),
             ..now.clone()
         };
         let blocked = observe(None, &blocked_without_checks());
-        let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter);
+        let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::nil());
         assert!(
             make.is_some() && !retract,
             "offered, with none to take back"
         );
         let blocked = shown(&blocked);
         assert_eq!(
-            owner_plan("o/r", 7, &blocked, long_after, quarter),
+            owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::nil()),
             (None, false),
             "the one shown says it"
         );
         let mut behind = blocked_without_checks();
         behind["mergeStateStatus"] = json!("BEHIND");
         let behind = observe(Some(&blocked), &behind);
-        let (make, retract) = owner_plan("o/r", 7, &behind, long_after, quarter);
+        let (make, retract) = owner_plan("o/r", 7, &behind, long_after, quarter, Uuid::nil());
         assert!(retract, "BLOCKED is stale");
         assert!(make.unwrap().contains("merge the base into it"));
         // Back to BLOCKED: the BEHIND one is stale in turn, and BLOCKED is offered again.
         let back = observe(Some(&shown(&behind)), &blocked_without_checks());
-        let (make, retract) = owner_plan("o/r", 7, &back, long_after, quarter);
+        let (make, retract) = owner_plan("o/r", 7, &back, long_after, quarter, Uuid::nil());
         assert!(retract && make.is_some());
         // Not stuck: taken back, nothing offered.
         let mut clean = blocked_without_checks();
         clean["mergeStateStatus"] = json!("CLEAN");
         let clean = observe(Some(&blocked), &clean);
         assert_eq!(
-            owner_plan("o/r", 7, &clean, long_after, quarter),
+            owner_plan("o/r", 7, &clean, long_after, quarter, Uuid::nil()),
             (None, true)
         );
+        // Another session's watch took the pull request over: the old one is stale, and its owner offered one.
+        let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::now_v7());
+        assert!(retract && make.is_some());
     }
 }
