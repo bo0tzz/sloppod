@@ -89,9 +89,11 @@ impl GitHubPolicy {
         push: &Push,
     ) -> Result<Option<String>> {
         let mut pushed: Option<pack::Commits> = None;
-        // Envoy waits 10 seconds for the whole decision (ADR 11), which also reads tokens and auto-merge: asking
-        // GitHub about ancestry gets at most this long across the push's refs, and what's unanswered is unknown.
+        // Envoy waits 10 seconds for the whole decision (ADR 11), which also reads tokens and auto-merge: questions to
+        // GitHub about ancestry get at most this long, and at most `pack::ASKED` of them, across the push's refs; what's
+        // unanswered is unknown.
         let deadline = tokio::time::Instant::now() + ASK_ANCESTRY_FOR;
+        let mut asked = 0;
         for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new) {
             let Some((granted, right)) = name
                 .strip_prefix("refs/heads/")
@@ -121,7 +123,7 @@ impl GitHubPolicy {
             });
             let descends =
                 |commit: String| async move { app.descends_from(repo, old, &commit).await };
-            match pack::fast_forward(pushed, old, new, descends, deadline)
+            match pack::fast_forward(pushed, old, new, descends, deadline, &mut asked)
                 .await
                 .map_err(err)?
             {

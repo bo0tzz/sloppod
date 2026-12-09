@@ -414,18 +414,34 @@ pub async fn call(
         "wrap_up" => {
             let item = in_graph(db, owner, graph, item()?).await?;
             let session_id = actor.session.ok_or("only a session wraps an item up")?;
-            let pushed = session.writable_repo();
-            let branch = match (text("branch"), pushed.as_ref()) {
-                (Some(branch), Some(pushed))
-                    if sloppod_github::names::may_push(session, pushed.repo, &branch).is_none() =>
-                {
-                    return Err(format!(
-                        "`branch` is your session branch, {}, one named after it or a branch granted to you",
-                        pushed.branch
-                    ));
+            let first = session.writable_repo();
+            let (pushed, branch) = match text("branch") {
+                None => (first.clone(), first.as_ref().map(|p| p.branch.to_owned())),
+                Some(branch) => {
+                    let Some(own) = first.as_ref() else {
+                        return Err("this session can't push to a repository".into());
+                    };
+                    // A granted branch is the repository's it's granted on; the session's own names are the same in
+                    // every repository, so those stay with the first.
+                    let on = session
+                        .writable_repos()
+                        .find(|r| {
+                            sloppod_github::names::granted_branch(session, r.repo, &branch)
+                                .is_some()
+                        })
+                        .or_else(|| {
+                            session.writable_repos().find(|r| {
+                                sloppod_github::names::may_push(session, r.repo, &branch).is_some()
+                            })
+                        });
+                    let Some(on) = on else {
+                        return Err(format!(
+                            "`branch` is your session branch, {}, one named after it or a branch granted to you",
+                            own.branch
+                        ));
+                    };
+                    (Some(on), Some(branch))
                 }
-                (Some(_), None) => return Err("this session can't push to a repository".into()),
-                (branch, _) => branch.or_else(|| pushed.as_ref().map(|p| p.branch.to_owned())),
             };
             let run_id: Option<Uuid> =
                 sqlx::query_scalar("select autopilot_run from sessions where id = $1")

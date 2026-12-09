@@ -25,7 +25,7 @@ const LARGEST: usize = 4 << 20;
 /// At most this many bytes, inflated or rebuilt from deltas, are read from one push in all: what's past it is left
 /// unread, so its commits count as unknown and the push is refused.
 const READ_AT_MOST: usize = 16 << 20;
-/// At most this many commits the pushed ones build on are asked about, this many at a time.
+/// At most this many commits the pushed ones build on are asked about in a push, this many at a time.
 const ASKED: usize = 20;
 const AT_ONCE: usize = 5;
 
@@ -111,13 +111,15 @@ pub fn commits(after_commands: &[u8]) -> Commits {
 /// Whether moving a branch from `old` to `new` only adds to its history: `Some(true)` if `old` is in `new`'s history,
 /// `Some(false)` if it isn't, `None` if that can't be told. `descends(ancestor, commit)` asks GitHub whether `commit`
 /// has `ancestor` in its history, `None` when either isn't there. What isn't answered by `deadline` is unknown: the
-/// proxy has to decide before Envoy gives up on it (ADR 11).
+/// proxy has to decide before Envoy gives up on it (ADR 11). `asked` counts the questions across a push's refs: at most
+/// [`ASKED`] in all.
 pub async fn fast_forward<F, Fut>(
     pushed: &Commits,
     old: &str,
     new: &str,
     descends: F,
     deadline: tokio::time::Instant,
+    asked: &mut usize,
 ) -> anyhow::Result<Option<bool>>
 where
     F: Fn(String) -> Fut,
@@ -139,8 +141,10 @@ where
             None => built_on.push(sha),
         }
     }
-    let mut unknown = built_on.len() > ASKED;
-    let mut answers = futures::stream::iter(built_on.into_iter().take(ASKED))
+    let left = ASKED.saturating_sub(*asked);
+    let mut unknown = built_on.len() > left;
+    *asked += built_on.len().min(left);
+    let mut answers = futures::stream::iter(built_on.into_iter().take(left))
         .map(descends)
         .buffer_unordered(AT_ONCE);
     loop {
@@ -514,7 +518,7 @@ pub(crate) mod tests {
             let pushed = &pushed;
             let old = old.clone();
             async move {
-                fast_forward(pushed, &old, &new, github, later())
+                fast_forward(pushed, &old, &new, github, later(), &mut 0)
                     .await
                     .unwrap()
             }
@@ -528,7 +532,7 @@ pub(crate) mod tests {
         let (c, c_sha) = commit(&[&other], "c\n");
         let pushed = commits(&pack(&[Entry::Whole(COMMIT, c)]));
         assert_eq!(
-            fast_forward(&pushed, &old, &c_sha, github, later())
+            fast_forward(&pushed, &old, &c_sha, github, later(), &mut 0)
                 .await
                 .unwrap(),
             Some(false)
@@ -540,7 +544,22 @@ pub(crate) mod tests {
         };
         let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
         assert_eq!(
-            fast_forward(&pushed, &old, &c_sha, slow, soon)
+            fast_forward(&pushed, &old, &c_sha, slow, soon, &mut 0)
+                .await
+                .unwrap(),
+            None
+        );
+        // The questions are counted across the push's refs: once they've all been asked, another ref can't be told.
+        let mut asked = ASKED - 1;
+        assert_eq!(
+            fast_forward(&pushed, &old, &c_sha, github, later(), &mut asked)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(asked, ASKED);
+        assert_eq!(
+            fast_forward(&pushed, &old, &c_sha, github, later(), &mut asked)
                 .await
                 .unwrap(),
             None

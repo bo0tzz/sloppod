@@ -39,7 +39,7 @@ pub fn tools(session: &sloppod_contracts::SessionContext) -> Vec<Value> {
                     "what": {"type": "string", "description": "What you're about to change and how it affects others' work, in a few sentences. Required for a new plan; when changing one, give `what`, `paths` or both"},
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "The files or directories it touches, relative to the repository's root. Required for a new plan"},
                     "repo": {"type": "string", "description": "owner/name; the repository you can push to, if only one"},
-                    "branch": {"type": "string", "description": "The branch the work is on, whose pull request ends the plan: your session branch (the default) or one named after it"},
+                    "branch": {"type": "string", "description": "The branch the work is on, whose pull request ends the plan: your session branch (the default), one named after it or one granted to you"},
                     "id": {"type": "string", "description": "A plan of yours to change instead of posting a new one"},
                 },
             },

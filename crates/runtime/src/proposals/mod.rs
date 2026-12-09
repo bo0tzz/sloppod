@@ -86,8 +86,12 @@ pub(crate) fn head_branch<'a>(
     let Some(head) = named.map(str::trim).filter(|h| !h.is_empty()) else {
         return Ok(session_branch);
     };
-    let head = head.strip_prefix("refs/heads/").unwrap_or(head);
-    if crate::github::names::may_push(session, repo, head).is_some() {
+    // A branch a proposal names, kept as it was named; else one the session gave as a full ref.
+    let may = |head: &str| crate::github::names::may_push(session, repo, head).is_some();
+    let stripped = head.strip_prefix("refs/heads/").filter(|h| may(h));
+    if may(head) {
+        Ok(head)
+    } else if let Some(head) = stripped {
         Ok(head)
     } else {
         Err(Error::new(format!(
@@ -1974,6 +1978,14 @@ mod tests {
                     "branch",
                     serde_json::json!({"repo": "a/b", "branch": "renovate/x", "force": false}),
                 ),
+                sloppod_contracts::Grant::new(
+                    "branch",
+                    serde_json::json!({"repo": "a/b", "branch": "refs/heads/example", "force": false}),
+                ),
+                sloppod_contracts::Grant::new(
+                    "branch",
+                    serde_json::json!({"repo": "a/b", "branch": "example", "force": false}),
+                ),
             ],
             role: Default::default(),
         };
@@ -1983,6 +1995,16 @@ mod tests {
             "renovate/x"
         );
         assert!(head_branch(&s, "a/c", branch, Some("renovate/x")).is_err());
+        // A name kept in a proposal is the branch it names, even one that looks like a full ref, as when its base is
+        // followed and it's prepared again.
+        assert_eq!(
+            head_branch(&s, "a/b", branch, Some("refs/heads/example")).unwrap(),
+            "refs/heads/example"
+        );
+        assert_eq!(
+            head_branch(&s, "a/b", branch, Some("example")).unwrap(),
+            "example"
+        );
         assert_eq!(head_branch(&s, "a/b", branch, None).unwrap(), branch);
         assert_eq!(head_branch(&s, "a/b", branch, Some(" ")).unwrap(), branch);
         assert_eq!(
