@@ -22,7 +22,11 @@ const { tool_name: tool, tool_input: input, tool_use_id: useId, transcript_path:
 if (tool.startsWith('mcp__') || tool === 'ToolSearch') process.exit(0);
 
 const mirror = process.env.SLOPPOD_EVAL_MIRROR;
-const inMirror = (path) => join(mirror, path.startsWith('/') ? path : join('/workspace/repo', path));
+const cwd = process.env.SLOPPOD_EVAL_CWD;
+// A path in the copy: one already in it stays, any other is taken as the real workspace's, relative ones from
+// /workspace/repo.
+const inMirror = (path) =>
+  path.startsWith(mirror) ? path : join(mirror, path.startsWith('/') ? path : join('/workspace/repo', path));
 
 // The calls of Claude Code's own tools so far, each with what it returned.
 function history() {
@@ -57,7 +61,8 @@ function history() {
 function simulate() {
   const world = process.env.SLOPPOD_EVAL_WORLD || 'only what the tools have shown.';
   const prompt = `You stand in for the tools of a coding agent's sandbox, in an evaluation of how the agent decides. \
-Facts about the workspace: ${world}
+The agent's working directory, ${cwd}, stands for /workspace/repo: treat paths in it as the same files. Facts about \
+the workspace: ${world}
 
 What the tools have returned so far:
 

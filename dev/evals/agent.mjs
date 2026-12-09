@@ -7,7 +7,7 @@
 // in the middle of a turn (it closes an open turn as interrupted), so what the agent looked up earlier in that turn goes
 // in the case's `world`, for the simulated tools to give back when it looks again.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -69,9 +69,13 @@ function parse(output) {
 export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-eval-'));
   const config = join(root, 'config');
-  const cwd = join(root, 'workspace');
+  // The agent works in the mirror's /workspace/repo, as a session's agent works in /workspace/repo: what it reads, edits
+  // and writes there goes to the copy the simulator keeps (`simulate.mjs`).
+  const mirror = join(root, 'mirror');
+  const cwd = join(mirror, 'workspace', 'repo');
   const simDir = join(root, 'simulator');
   for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
+  spawnSync('git', ['init', '-q'], { cwd });
   const hook = { type: 'command', command: `node ${join(here, 'simulate.mjs')}`, timeout: 180 };
   // As sessions' own settings have it (crates/provisions/src/adapter.rs): no attribution, no auto memory.
   const settings = {
@@ -117,7 +121,8 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
     SLOPPOD_EVAL_WORLD: c.world ?? '',
     SLOPPOD_EVAL_SIM_MODEL: simModel,
     SLOPPOD_EVAL_SIM_DIR: simDir,
-    SLOPPOD_EVAL_MIRROR: join(root, 'mirror'),
+    SLOPPOD_EVAL_MIRROR: mirror,
+    SLOPPOD_EVAL_CWD: cwd,
     // Claude Code takes its login out of what its hooks get, and the simulator is Claude Code too.
     ...(process.env.CLAUDE_CODE_OAUTH_TOKEN && { SLOPPOD_EVAL_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }),
   };
