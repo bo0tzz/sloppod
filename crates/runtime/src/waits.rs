@@ -176,8 +176,12 @@ async fn wait_for(
         format!(", or until {}", describe_events(&events))
     };
     let check = check.map(|c| c.describe()).unwrap_or_default();
+    let quiet = match state.config.wait_park_after {
+        d if d == chrono::Duration::minutes(1) => "a minute".to_owned(),
+        d => period(d),
+    };
     Ok(format!(
-        "Waiting (wait {}) until {} at the latest{events}{}.{check} The session parks once you've been quiet for a minute, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
+        "Waiting (wait {}) until {} at the latest{events}{}.{check} The session parks once you've been quiet for {quiet}, and the first condition to fire wakes it with a notice. `stop_waiting` ends the wait; `list_waits` lists your open ones.",
         wait.id,
         time(until),
         if check.is_empty() {

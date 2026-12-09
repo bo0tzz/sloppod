@@ -272,7 +272,7 @@ else
   [[ -n $event_wait ]] || fail "wait_for didn't set an event wait"
   until_ok "phase_is parked" 240 || fail "the waiting session didn't park"
   deliver issues reopened
-  sleep 5
+  sleep 10
   phase_is parked || fail "a delivery the filter doesn't match woke the session"
   [[ $(open_waits) == 1 ]] || fail "a delivery the filter doesn't match ended the wait"
   deliver issues closed
