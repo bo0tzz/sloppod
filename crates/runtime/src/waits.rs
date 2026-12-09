@@ -223,15 +223,11 @@ impl Limits {
 
 /// A period as people write it: `10 minutes`, `7 days`.
 fn period(d: chrono::Duration) -> String {
-    let (n, unit) = if d.num_days() > 0 && d.num_hours() % 24 == 0 {
-        (d.num_days(), "day")
-    } else if d.num_hours() > 0 && d.num_minutes() % 60 == 0 {
-        (d.num_hours(), "hour")
-    } else if d.num_minutes() > 0 && d.num_seconds() % 60 == 0 {
-        (d.num_minutes(), "minute")
-    } else {
-        (d.num_seconds(), "second")
-    };
+    let s = d.num_seconds();
+    let (n, unit) = [(86_400, "day"), (3_600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(size, _)| s >= *size && s % size == 0)
+        .map_or((s, "second"), |(size, unit)| (s / size, unit));
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 

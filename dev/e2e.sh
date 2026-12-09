@@ -72,15 +72,21 @@ k rollout status deploy/mock-oauth --timeout 3m
 # fetched here: the script plays the browser, and dev/mock-oauth.js is a plain-http authorization server.
 public=https://sloppod.e2e.invalid
 oauth=http://mock-oauth:8000
-min_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_MIN")].value}')
-every_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_CHECK_EVERY_MIN")].value}')
+env_before() { k get deploy sloppod -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$1\")].value}"; }
+min_before=$(env_before SLOPPOD_WAIT_MIN)
+every_before=$(env_before SLOPPOD_WAIT_CHECK_EVERY_MIN)
+park_before=$(env_before SLOPPOD_WAIT_PARK_AFTER)
+tick_before=$(env_before SLOPPOD_WAIT_TICK)
+# `NAME=value` to put it back, `NAME-` to remove one that wasn't set.
+env_back() { if [[ -n $2 ]]; then echo "$1=$2"; else echo "$1-"; fi; }
 restore_env() {
-  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- SLOPPOD_WAIT_PARK_AFTER- \
-    SLOPPOD_WAIT_TICK- "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
-    >/dev/null 2>&1 || true
+  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- \
+    "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" \
+    "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" >/dev/null 2>&1 || true
 }
+# Checks every 15 seconds at the most often, longer than a run's 10s timeout, so one check's runs never overlap.
 k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=10s \
-  SLOPPOD_WAIT_CHECK_EVERY_MIN=5s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
+  SLOPPOD_WAIT_CHECK_EVERY_MIN=15s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
   "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward

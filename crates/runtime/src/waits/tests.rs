@@ -45,6 +45,9 @@ fn a_timer_is_between_the_deployments_limits() {
     assert_eq!(period(Span::hours(1)), "1 hour");
     assert_eq!(period(Span::seconds(30)), "30 seconds");
     assert_eq!(period(Span::seconds(90)), "90 seconds");
+    assert_eq!(period(Span::seconds(3601)), "3601 seconds");
+    assert_eq!(period(Span::seconds(86_401)), "86401 seconds");
+    assert_eq!(period(Span::days(7)), "7 days");
 }
 
 #[test]
