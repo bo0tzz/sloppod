@@ -126,7 +126,7 @@ impl ProposalKind for CodeReview {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "head": {"type": "string", "description": "The branch to review: the session branch (the default) or `<session branch>-<name>`"},
+                    "head": {"type": "string", "description": "The branch to review: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "base": {"type": "string", "description": "The branch to compare it with; defaults to the repository's default branch"},
                     "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
                     "focus": {"type": "string", "description": "What to look at in particular, e.g. a design question or a part you're unsure of"},

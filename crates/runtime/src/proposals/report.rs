@@ -97,7 +97,7 @@ impl ProposalKind for Report {
             name: "report_done".into(),
             description: "For a sub-session: report to your parent session that your task is done. Push your \
                           commits first, to your session branch or, for a later task, a branch named after it \
-                          (`<session branch>-<name>`). Under your review policy your branch is reviewed first, and \
+                          (`<session branch>-<name>`) or granted to you. Under your review policy your branch is reviewed first, and \
                           findings come back to you like a pull request's; your parent hears once the review is \
                           over, with your summary, your branch and the review's verdict."
                 .into(),
@@ -106,7 +106,7 @@ impl ProposalKind for Report {
                 "properties": {
                     "summary": {"type": "string", "description": "What was done, what's left, and what needs your parent or the user: the user's dashboard shows it too"},
                     "title": {"type": "string", "description": "What the task was; defaults to the session's title"},
-                    "head": {"type": "string", "description": "The branch your work is on: the session branch (the default) or `<session branch>-<name>`"},
+                    "head": {"type": "string", "description": "The branch your work is on: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "review": {"type": "boolean", "description": "Have another model review your branch first, whatever your policy", "default": false},
                 },
                 "required": ["summary"],

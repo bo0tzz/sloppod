@@ -47,7 +47,7 @@ impl ProposalKind for PullRequest {
         ToolSpec {
             name: "propose_pull_request".into(),
             description: "Propose opening a pull request from your session branch, or from a branch named after it \
-                          (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
+                          (`<session branch>-<name>`) or granted to you, so several pull requests can be open at once. Push your \
                           commits first. Pushing more while it's pending moves it to the new commits, back \
                           through review if it was reviewed: don't withdraw it for that. A human reviews \
                           the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
@@ -63,7 +63,7 @@ impl ProposalKind for PullRequest {
                     "body": {"type": "string", "description": BODY},
                     "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
-                    "head": {"type": "string", "description": "Branch to open it from: the session branch (the default) or `<session branch>-<name>`"},
+                    "head": {"type": "string", "description": "Branch to open it from: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "draft": {"type": "boolean", "description": "Open as a draft", "default": false},
                     "auto_merge": {"type": "boolean", "description": "Ask for the PR to merge by itself once its required checks pass; the reviewer decides. Not for a draft", "default": false},
                     "from_sub_session": {"type": "string", "description": "The id of the sub-session whose passed report this work comes from: its reviewer, who knows the work, reviews what changed since it passed instead of the whole change. Needs review"},
@@ -535,7 +535,7 @@ impl ProposalKind for Stack {
                           `gh stack`: each one merges into the branch below it, the bottom one into the base. \
                           Push every branch first. Pushing more while it's pending moves it to the new commits, \
                           back through review if it was reviewed: don't withdraw it for that. They come \
-                          from your session branch or branches named after it. A human reviews them together; \
+                          from your session branch, branches named after it or branches granted to you. A human reviews them together; \
                           once approved, sloppod opens them and links them as a stack on GitHub. If `base` is \
                           another branch whose pull request merges meanwhile, the stack follows it by itself, and \
                           you're told: don't withdraw it for that. Returns the proposal's id; check it with \
