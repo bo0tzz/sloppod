@@ -256,11 +256,11 @@ impl InFlight {
             background: state.hub.background_tasks(session.id).await,
             ..Self::default()
         };
-        for child in db::children(&state.db, session.id)
+        let children = db::children(&state.db, session.id)
             .await
-            .unwrap_or_default()
-        {
-            let shown = state.hub.session_api(&child).await;
+            .unwrap_or_default();
+        let shown_children = state.hub.sessions_api(&children).await;
+        for (child, shown) in children.into_iter().zip(shown_children) {
             if matches!(shown.phase, Phase::Stopped) || child.deleted_at.is_some() {
                 continue;
             }
