@@ -375,7 +375,7 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
 /// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
 /// is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
-    // With whether the model's estimate it has was asked before its first session was linked: one asked since is
+    // With whether the model's estimate it has came back before its first session was linked: one that came since
     // about the item as its work goes, not as it started.
     let starting: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(
         "with starting as ( \
@@ -384,7 +384,7 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
              where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
              group by i.graph_id, i.id \
          ) \
-         select s.graph_id, s.id, s.linked_at >= $1, coalesce(e.asked_at <= s.linked_at, false) from starting s \
+         select s.graph_id, s.id, s.linked_at >= $1, coalesce(e.answered_at <= s.linked_at, false) from starting s \
          left join work_item_estimates e on e.item_id = s.id and e.usd is not null",
     )
     .bind(since)

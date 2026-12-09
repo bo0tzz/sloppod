@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use sloppod_db::semantic::Embedder;
+use sloppod_db::semantic::{Embedder, Refused};
 
 use crate::Item;
 use crate::costs::{self, Costs};
@@ -283,14 +283,46 @@ async fn embeddings(
         .collect())
 }
 
-/// Embeds up to `at_most` items of the estimated graphs whose text, or the endpoint's model, changed since they were
-/// last embedded, [`EMBEDDED_AT_ONCE`] to a call. Returns how many it embedded.
+/// The deployment's embeddings endpoint, as work items are embedded by it.
+pub struct Embeddings {
+    pub embedder: std::sync::Arc<dyn Embedder>,
+    pub model: String,
+    /// The size of its vectors, as configured.
+    pub dimensions: usize,
+}
+
+impl Embeddings {
+    /// What its vectors are kept by: a vector of another model, or of another size, isn't compared with its own.
+    pub fn identity(&self) -> String {
+        format!("{}/{}", self.model, self.dimensions)
+    }
+}
+
+/// Embeds the items of the estimated graphs whose text, or the endpoint's model or dimensions, changed since they were
+/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` in any `every` across replicas: one replica embeds
+/// at a time, and those any replica embedded within `every` count against it. A text the endpoint refuses is kept as
+/// an empty vector, so it isn't sent again until it changes, and the item's candidates are ranked by their words.
+/// Returns how many it embedded.
 pub async fn embed(
     db: &PgPool,
-    embedder: &dyn Embedder,
-    model: &str,
+    embeddings: &Embeddings,
+    now: DateTime<Utc>,
     at_most: usize,
+    every: chrono::Duration,
 ) -> anyhow::Result<usize> {
+    let _held = sloppod_base::locks::LOCKS
+        .lock(db, "sloppod.work-embeddings")
+        .await?;
+    let lately: i64 =
+        sqlx::query_scalar("select count(*) from work_item_embeddings where embedded_at > $1")
+            .bind(now - every)
+            .fetch_one(db)
+            .await?;
+    let room = at_most.saturating_sub(lately as usize);
+    if room == 0 {
+        return Ok(0);
+    }
+    let identity = embeddings.identity();
     let kept: HashMap<Uuid, String> =
         sqlx::query_as::<_, (Uuid, String)>("select item_id, hash from work_item_embeddings")
             .fetch_all(db)
@@ -301,28 +333,60 @@ pub async fn embed(
     'graphs: for (_, _, costs, items) in estimated(db).await? {
         for item in items.iter().filter(|i| embeddable(&costs, i)) {
             let text = embedded_text(item);
-            let hash = embedding_hash(model, &text);
+            let hash = embedding_hash(&identity, &text);
             if kept.get(&item.id) != Some(&hash) {
-                if pending.len() == at_most {
+                if pending.len() == room {
                     break 'graphs;
                 }
                 pending.push((item.id, text, hash));
             }
         }
     }
+    let keep = async |item: Uuid, hash: &str, vector: Vec<f32>| -> anyhow::Result<()> {
+        if !vector.is_empty() && vector.len() != embeddings.dimensions {
+            anyhow::bail!(
+                "the endpoint's vectors have {} dimensions, not the {} configured",
+                vector.len(),
+                embeddings.dimensions
+            );
+        }
+        sqlx::query(
+            "insert into work_item_embeddings (item_id, hash, vector, embedded_at) values ($1, $2, $3, $4) \
+             on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector, \
+               embedded_at = excluded.embedded_at",
+        )
+        .bind(item)
+        .bind(hash)
+        .bind(vector)
+        .bind(now)
+        .execute(db)
+        .await?;
+        Ok(())
+    };
     for batch in pending.chunks(EMBEDDED_AT_ONCE) {
         let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
-        let vectors = embedder.embed(&texts).await?;
-        for ((item, _, hash), vector) in batch.iter().zip(vectors) {
-            sqlx::query(
-                "insert into work_item_embeddings (item_id, hash, vector) values ($1, $2, $3) \
-                 on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector",
-            )
-            .bind(item)
-            .bind(hash)
-            .bind(vector)
-            .execute(db)
-            .await?;
+        match embeddings.embedder.embed(&texts).await {
+            Ok(vectors) => {
+                for ((item, _, hash), vector) in batch.iter().zip(vectors) {
+                    keep(*item, hash, vector).await?;
+                }
+            }
+            // One of them refused: each on its own, so the others still get theirs.
+            Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                for (item, text, hash) in batch {
+                    match embeddings.embedder.embed(std::slice::from_ref(text)).await {
+                        Ok(mut vectors) => {
+                            keep(*item, hash, vectors.pop().unwrap_or_default()).await?
+                        }
+                        Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                            tracing::info!(%item, error = %e, "the embeddings endpoint refused a work item");
+                            keep(*item, hash, Vec::new()).await?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(pending.len())
@@ -359,6 +423,36 @@ pub async fn take(
     Ok(taken)
 }
 
+/// Takes one of the `at_most` questions all replicas together may send the model in any `every`, for `item`, just
+/// before it's sent. With none left, the item is let go, to be taken on again by the next pass.
+pub async fn send(
+    db: &PgPool,
+    item: Uuid,
+    now: DateTime<Utc>,
+    at_most: usize,
+    every: chrono::Duration,
+) -> sqlx::Result<bool> {
+    let _held = sloppod_base::locks::LOCKS
+        .lock(db, "sloppod.cost-estimates.sent")
+        .await?;
+    let sent: i64 =
+        sqlx::query_scalar("select count(*) from work_item_estimates where sent_at > $1")
+            .bind(now - every)
+            .fetch_one(db)
+            .await?;
+    let room = (sent as usize) < at_most;
+    sqlx::query(if room {
+        "update work_item_estimates set sent_at = $2 where item_id = $1"
+    } else {
+        "update work_item_estimates set asked_at = $2 - interval '1 hour' where item_id = $1"
+    })
+    .bind(item)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(room)
+}
+
 /// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another.
 pub async fn claim(db: &PgPool, item: Uuid, now: DateTime<Utc>) -> sqlx::Result<bool> {
     let claimed: Option<Uuid> = sqlx::query_scalar(
@@ -377,13 +471,16 @@ pub async fn claim(db: &PgPool, item: Uuid, now: DateTime<Utc>) -> sqlx::Result<
 
 /// Keeps the model's answer to `ask`.
 pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
-    sqlx::query("update work_item_estimates set usd = $2, hash = $3, done = $4 where item_id = $1")
-        .bind(ask.item)
-        .bind(usd)
-        .bind(&ask.hash)
-        .bind(ask.done)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "update work_item_estimates set usd = $2, hash = $3, done = $4, answered_at = now() \
+         where item_id = $1",
+    )
+    .bind(ask.item)
+    .bind(usd)
+    .bind(&ask.hash)
+    .bind(ask.done)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -391,7 +488,8 @@ pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
 /// the graph's stands alone rather than an answer to what it was asked before.
 pub async fn failed(db: &PgPool, ask: &Ask) -> sqlx::Result<()> {
     sqlx::query(
-        "update work_item_estimates set usd = null, hash = null, done = false where item_id = $1",
+        "update work_item_estimates set usd = null, hash = null, done = false, answered_at = null \
+         where item_id = $1",
     )
     .bind(ask.item)
     .execute(db)

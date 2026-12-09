@@ -35,10 +35,26 @@ pub async fn judge(
     model: &str,
     prompt: &str,
 ) -> anyhow::Result<Value> {
-    // One judgement at a time per owner, across replicas.
-    let _turn = sloppod_base::locks::LOCKS
+    let turn = turn(state, owner).await?;
+    judge_in_turn(state, &turn, owner, purpose, model, prompt).await
+}
+
+/// The owner's turn for a judgement: one at a time per owner, across replicas.
+pub async fn turn(state: &AppState, owner: &str) -> sqlx::Result<sloppod_base::locks::Held> {
+    sloppod_base::locks::LOCKS
         .lock(&state.db, &format!("sloppod.judgement:{owner}"))
-        .await?;
+        .await
+}
+
+/// [`judge`], in the owner's turn, taken already.
+pub async fn judge_in_turn(
+    state: &AppState,
+    _turn: &sloppod_base::locks::Held,
+    owner: &str,
+    purpose: &str,
+    model: &str,
+    prompt: &str,
+) -> anyhow::Result<Value> {
     let session = utility_session(state, owner).await?;
     state.inference.used(session);
     let agent = agent_up(state, session).await?;

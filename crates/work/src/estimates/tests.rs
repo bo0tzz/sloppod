@@ -275,7 +275,7 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     }
     let open = item(&db, graph, None, "open", "to do").await;
     assert!(claim(&db, open, now).await.unwrap());
-    sqlx::query("update work_item_estimates set usd = 16, hash = 'h' where item_id = $1")
+    sqlx::query("update work_item_estimates set usd = 16, hash = 'h', answered_at = now() where item_id = $1")
         .bind(open)
         .execute(&db)
         .await
@@ -287,8 +287,10 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         role: Role::Related,
     };
     crate::add_link(&db, DEV, open, &new).await.unwrap();
-    // Another whose estimate comes back only after its first session is linked: it isn't the one its work started with.
+    // Another asked about before its first session is linked, whose answer comes back after: it isn't the estimate its
+    // work started with.
     let late = item(&db, graph, None, "late", "to do").await;
+    assert!(claim(&db, late, Utc::now()).await.unwrap());
     let session = sloppod_db::test_util::session(&db, "dev").await;
     let new = NewLink {
         kind: LinkKind::Session,
@@ -296,8 +298,7 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         role: Role::Related,
     };
     crate::add_link(&db, DEV, late, &new).await.unwrap();
-    assert!(claim(&db, late, Utc::now()).await.unwrap());
-    sqlx::query("update work_item_estimates set usd = 16, hash = 'h' where item_id = $1")
+    sqlx::query("update work_item_estimates set usd = 16, hash = 'h', answered_at = now() where item_id = $1")
         .bind(late)
         .execute(&db)
         .await
@@ -429,25 +430,45 @@ fn the_same_graph_gives_the_same_prompt_each_time() {
     }
 }
 
-/// Puts what's about logging in on one axis and everything else on another, and counts its calls.
-#[derive(Default)]
+/// Puts what's about logging in on one axis and everything else on another, in vectors of `size`, refuses texts that
+/// ask it to (and any call with one of them), and counts its calls.
 struct Meanings {
+    size: std::sync::atomic::AtomicUsize,
     calls: std::sync::Mutex<usize>,
+}
+
+impl Meanings {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            size: 2.into(),
+            calls: Default::default(),
+        })
+    }
+
+    fn endpoint(self: &std::sync::Arc<Self>, dimensions: usize) -> Embeddings {
+        Embeddings {
+            embedder: self.clone(),
+            model: "m".into(),
+            dimensions,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Embedder for Meanings {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         *self.calls.lock().unwrap() += 1;
+        if texts.iter().any(|text| text.contains("refuse")) {
+            return Err(Refused("too long".into()).into());
+        }
+        let size = self.size.load(std::sync::atomic::Ordering::Relaxed);
         Ok(texts
             .iter()
             .map(|text| {
                 let text = text.to_lowercase();
-                if text.contains("log") || text.contains("auth") {
-                    vec![1.0, 0.0]
-                } else {
-                    vec![0.0, 1.0]
-                }
+                let mut vector = vec![0.0; size];
+                vector[usize::from(!(text.contains("log") || text.contains("auth")))] = 1.0;
+                vector
             })
             .collect())
     }
@@ -461,7 +482,6 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
         .id;
     let part = item(&db, graph, None, "Part", "").await;
     // Ten that share the item's words, and two that share its meaning and none of its words.
-    let mut wordy = Vec::new();
     for n in 0..10 {
         let id = item(
             &db,
@@ -472,9 +492,7 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
         )
         .await;
         costed(&db, id, 4.0).await;
-        wordy.push(id);
     }
-    let mut meant = Vec::new();
     for n in 0..2 {
         let id = item(
             &db,
@@ -485,10 +503,10 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
         )
         .await;
         costed(&db, id, 8.0).await;
-        meant.push(id);
     }
     let open = item(&db, graph, Some(part), "Make logging in work again", "").await;
     let now = Utc::now();
+    let minute = Duration::minutes(1);
     // The anchors chosen as the closest, before those for scale.
     let closest = |due: Vec<Ask>| {
         let prompt = due.into_iter().find(|a| a.item == open).unwrap().prompt;
@@ -502,24 +520,137 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     // Without embeddings, by the words they share.
     assert!(!closest(super::due(&db, now, 100, None).await.unwrap()).contains("Authentication"));
 
-    let meanings = Meanings::default();
+    let meanings = Meanings::new();
+    let endpoint = meanings.endpoint(2);
+    assert_eq!(endpoint.identity(), "m/2");
     // The twelve costed items, the open one and its parent.
-    assert_eq!(embed(&db, &meanings, "m", 100).await.unwrap(), 14);
-    let chosen = closest(super::due(&db, now, 100, Some("m")).await.unwrap());
+    assert_eq!(embed(&db, &endpoint, now, 100, minute).await.unwrap(), 14);
+    let chosen = closest(super::due(&db, now, 100, Some("m/2")).await.unwrap());
     assert!(chosen.contains("Authentication 0") && chosen.contains("Authentication 1"));
-    // An embedding of another model isn't used.
-    assert!(
-        !closest(super::due(&db, now, 100, Some("other")).await.unwrap())
-            .contains("Authentication")
-    );
+    // Vectors of another model, or of another size, aren't used.
+    for other in ["other/2", "m/3"] {
+        assert!(
+            !closest(super::due(&db, now, 100, Some(other)).await.unwrap())
+                .contains("Authentication")
+        );
+    }
 
     // Embedded once; again only once its text changes.
-    assert_eq!(embed(&db, &meanings, "m", 100).await.unwrap(), 0);
+    assert_eq!(embed(&db, &endpoint, now, 100, minute).await.unwrap(), 0);
     sqlx::query("update work_items set description = 'and the token' where id = $1")
         .bind(open)
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(embed(&db, &meanings, "m", 100).await.unwrap(), 1);
+    assert_eq!(embed(&db, &endpoint, now, 100, minute).await.unwrap(), 1);
     assert_eq!(*meanings.calls.lock().unwrap(), 2);
+
+    // The endpoint's vectors grow: everything is embedded again, at the size configured, and checked against it.
+    meanings.size.store(3, std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        embed(&db, &meanings.endpoint(4), now + minute * 2, 100, minute)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        embed(&db, &meanings.endpoint(3), now + minute * 4, 100, minute)
+            .await
+            .unwrap(),
+        14
+    );
+    let chosen = closest(super::due(&db, now, 100, Some("m/3")).await.unwrap());
+    assert!(chosen.contains("Authentication 0"));
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let refused = item(&db, graph, None, "Please refuse this", "").await;
+    costed(&db, refused, 4.0).await;
+    for n in 0..11 {
+        let id = item(&db, graph, None, &format!("done {n}"), "").await;
+        costed(&db, id, 4.0).await;
+    }
+    let meanings = Meanings::new();
+    let endpoint = meanings.endpoint(2);
+    let now = Utc::now();
+    let minute = Duration::minutes(1);
+    // Five a minute: the refused one is kept empty, the other four of its call embedded each on their own.
+    assert_eq!(embed(&db, &endpoint, now, 5, minute).await.unwrap(), 5);
+    let (empty, full): (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where cardinality(vector) = 0), count(*) filter (where cardinality(vector) = 2) \
+         from work_item_embeddings",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((empty, full), (1, 4));
+    // Another replica within the minute has no room; the refused text isn't sent again.
+    assert_eq!(
+        embed(&db, &endpoint, now + Duration::seconds(30), 5, minute)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        embed(&db, &endpoint, now + Duration::seconds(61), 5, minute)
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        embed(&db, &endpoint, now + Duration::seconds(122), 5, minute)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        embed(&db, &endpoint, now + Duration::seconds(183), 5, minute)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    for n in 0..12 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        costed(&db, id, 4.0).await;
+    }
+    let now = Utc::now();
+    let minute = Duration::minutes(1);
+    // One replica takes three on, and sends the first.
+    let slow = take(&db, now, 3, minute, None).await.unwrap();
+    assert!(send(&db, slow[0].item, now, 3, minute).await.unwrap());
+    // A minute on, its claims have aged out: another takes three more and sends them all.
+    let quick = take(&db, now + Duration::seconds(61), 3, minute, None)
+        .await
+        .unwrap();
+    assert_eq!(quick.len(), 3);
+    for ask in &quick {
+        assert!(
+            send(&db, ask.item, now + Duration::seconds(62), 3, minute)
+                .await
+                .unwrap()
+        );
+    }
+    // The slow one's second has no room left within that minute, and is let go to be taken on again.
+    assert!(
+        !send(&db, slow[1].item, now + Duration::seconds(63), 3, minute)
+            .await
+            .unwrap()
+    );
+    let again = super::due(&db, now + Duration::seconds(64), 100, None)
+        .await
+        .unwrap();
+    assert!(again.iter().any(|a| a.item == slow[1].item));
+    assert!(again.iter().all(|a| a.item != slow[2].item));
 }

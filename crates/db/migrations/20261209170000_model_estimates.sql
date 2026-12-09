@@ -7,7 +7,11 @@ create table work_item_estimates (
     usd double precision,
     hash text,
     done boolean not null default false,
-    asked_at timestamptz not null
+    asked_at timestamptz not null,
+    -- When the model was last sent the question, which the rate of asking across replicas is counted by.
+    sent_at timestamptz,
+    -- When `usd` came back: an item's work started with it only if that was before its first session was linked.
+    answered_at timestamptz
 );
 
 -- The model's estimate, as it answered, that an item had when its work started: what the correction factor compares
@@ -15,10 +19,12 @@ create table work_item_estimates (
 alter table work_item_costs add column started_model_usd double precision;
 
 -- Each item's title and description as a vector, from the deployment's embeddings endpoint, when it has one: the
--- anchors closest in meaning to an item are chosen by them. `hash` is of the model and the text embedded, so an item
--- is embedded again when either changes. Plain arrays, so this needs no pgvector.
+-- anchors closest in meaning to an item are chosen by them. `hash` is of the model, its dimensions and the text
+-- embedded, so an item is embedded again when any of them changes; an empty vector is a text the endpoint refused.
+-- Plain arrays, so this needs no pgvector. `embedded_at` counts how many were embedded lately, across replicas.
 create table work_item_embeddings (
     item_id uuid primary key references work_items on delete cascade,
     hash text not null,
-    vector real[] not null
+    vector real[] not null,
+    embedded_at timestamptz not null default now()
 );

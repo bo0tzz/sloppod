@@ -79,27 +79,27 @@ async fn estimate(state: AppState) {
     loop {
         every.tick().await;
         // Embedded first, so an item's first estimate already has the anchors closest in meaning.
-        if let Some(semantic) = &state.semantic
-            && let Err(e) = estimates::embed(
-                &state.db,
-                &*semantic.embedder(),
-                semantic.model(),
-                EMBEDDED_AT_ONCE,
-            )
-            .await
+        let embeddings = state
+            .semantic
+            .as_ref()
+            .map(|semantic| estimates::Embeddings {
+                embedder: semantic.embedder(),
+                model: semantic.model().to_owned(),
+                dimensions: semantic.dimensions(),
+            });
+        if let Some(embeddings) = &embeddings
+            && let Err(e) =
+                estimates::embed(&state.db, embeddings, Utc::now(), EMBEDDED_AT_ONCE, window).await
         {
             tracing::warn!(error = ?e, "embedding work items");
         }
-        let model = state
-            .semantic
-            .as_ref()
-            .map(|semantic| semantic.model().to_owned());
+        let identity = embeddings.as_ref().map(estimates::Embeddings::identity);
         let taken = match estimates::take(
             &state.db,
             Utc::now(),
             ASKED_AT_ONCE,
             window,
-            model.as_deref(),
+            identity.as_deref(),
         )
         .await
         {
@@ -110,14 +110,32 @@ async fn estimate(state: AppState) {
             }
         };
         for ask in taken {
-            let reply = crate::inference::judge(
+            let turn = match crate::inference::turn(&state, &ask.owner).await {
+                Ok(turn) => turn,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "waiting for a judgement's turn");
+                    continue;
+                }
+            };
+            // The rate is counted as questions are sent, after any wait for the owner's turn.
+            match estimates::send(&state.db, ask.item, Utc::now(), ASKED_AT_ONCE, window).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(error = ?e, item = %ask.item, "taking a turn to ask the model");
+                    continue;
+                }
+            }
+            let reply = crate::inference::judge_in_turn(
                 &state,
+                &turn,
                 &ask.owner,
                 "cost-estimate",
                 estimates::MODEL,
                 &ask.prompt,
             )
             .await;
+            drop(turn);
             let kept = match reply.as_ref().ok().and_then(estimates::answer) {
                 Some(usd) => estimates::keep(&state.db, &ask, usd).await,
                 None => {

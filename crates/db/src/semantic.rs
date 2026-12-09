@@ -257,6 +257,11 @@ impl Semantic {
         &self.model
     }
 
+    /// The size of the endpoint's vectors, as configured.
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
     /// `text` as a vector, in pgvector's text form for a query to cast with `::vector`.
     pub async fn embed_query(&self, text: &str) -> anyhow::Result<String> {
         let mut vectors = self.embedder.embed(&[opening(text).to_owned()]).await?;
