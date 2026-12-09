@@ -88,8 +88,7 @@ async fn estimate(state: AppState) {
                 dimensions: semantic.dimensions(),
             });
         if let Some(embeddings) = &embeddings
-            && let Err(e) =
-                estimates::embed(&state.db, embeddings, &Utc::now, EMBEDDED_AT_ONCE, window).await
+            && let Err(e) = estimates::embed(&state.db, embeddings, EMBEDDED_AT_ONCE, window).await
         {
             tracing::warn!(error = ?e, "embedding work items");
         }
@@ -120,7 +119,7 @@ async fn estimate(state: AppState) {
             let reply = async {
                 let ready = crate::inference::ready(&state, &turn, &ask.owner).await?;
                 // The rate is counted as questions are sent: once the session is ready, right before the model runs.
-                if !estimates::send(&state.db, ask.item, Utc::now(), ASKED_AT_ONCE, window).await? {
+                if !estimates::send(&state.db, ask.item, ASKED_AT_ONCE, window).await? {
                     return Ok(None);
                 }
                 ready

@@ -304,7 +304,17 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         assert!(claim(&db, item, now).await.unwrap());
         asked.push(asking(item));
     }
-    for item in [late, refreshed] {
+    // One whose estimate was withdrawn before its work started, when asking again failed: it starts with none.
+    let withdrawn = item(&db, graph, None, "withdrawn", "to do").await;
+    assert!(
+        claim(&db, withdrawn, now - Duration::hours(2))
+            .await
+            .unwrap()
+    );
+    keep(&db, &asking(withdrawn), 10.0).await.unwrap();
+    failed(&db, &asking(withdrawn)).await.unwrap();
+    asked.push(asking(withdrawn));
+    for item in [late, refreshed, withdrawn] {
         let session = sloppod_db::test_util::session(&db, "dev").await;
         let new = NewLink {
             kind: LinkKind::Session,
@@ -332,6 +342,7 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     assert_eq!(model, Some(16.0));
     // The late one started with the graph's alone.
     assert_eq!(started_with(&db, late).await, (Some(4.0), None));
+    assert_eq!(started_with(&db, withdrawn).await, (Some(4.0), None));
     // $12 corrected by a half to $6, with the graph's $4.
     let (started, model) = started_with(&db, refreshed).await;
     assert!((started.unwrap() - (4.0f64 * 6.0).sqrt()).abs() < 1e-9);
@@ -557,10 +568,7 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     let endpoint = meanings.endpoint(2);
     assert_eq!(endpoint.identity(), "m/2");
     // The twelve costed items, the open one and its parent.
-    assert_eq!(
-        embed(&db, &endpoint, &|| now, 100, minute).await.unwrap(),
-        14
-    );
+    assert_eq!(embed(&db, &endpoint, 100, minute).await.unwrap(), 14);
     let chosen = closest(super::due(&db, now, 100, Some("m/2")).await.unwrap());
     assert!(chosen.contains("Authentication 0") && chosen.contains("Authentication 1"));
     // Vectors of another model, or of another size, aren't used.
@@ -572,44 +580,26 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     }
 
     // Embedded once; again only once its text changes.
-    assert_eq!(
-        embed(&db, &endpoint, &|| now, 100, minute).await.unwrap(),
-        0
-    );
+    assert_eq!(embed(&db, &endpoint, 100, minute).await.unwrap(), 0);
     sqlx::query("update work_items set description = 'and the token' where id = $1")
         .bind(open)
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(
-        embed(&db, &endpoint, &|| now, 100, minute).await.unwrap(),
-        1
-    );
+    assert_eq!(embed(&db, &endpoint, 100, minute).await.unwrap(), 1);
     assert_eq!(*meanings.calls.lock().unwrap(), 2);
 
     // The endpoint's vectors grow: everything is embedded again, at the size configured, and checked against it.
     meanings.size.store(3, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        embed(
-            &db,
-            &meanings.endpoint(4),
-            &|| now + minute * 2,
-            100,
-            minute
-        )
-        .await
-        .is_err()
+        embed(&db, &meanings.endpoint(4), 100, minute)
+            .await
+            .is_err()
     );
     assert_eq!(
-        embed(
-            &db,
-            &meanings.endpoint(3),
-            &|| now + minute * 4,
-            100,
-            minute
-        )
-        .await
-        .unwrap(),
+        embed(&db, &meanings.endpoint(3), 100, minute)
+            .await
+            .unwrap(),
         14
     );
     let chosen = closest(super::due(&db, now, 100, Some("m/3")).await.unwrap());
@@ -630,7 +620,6 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
     }
     let meanings = Meanings::new();
     let endpoint = meanings.endpoint(2);
-    let now = Utc::now();
     let minute = Duration::minutes(1);
     let sent = || meanings.sent.load(std::sync::atomic::Ordering::Relaxed);
     let rows = async || -> (i64, i64) {
@@ -643,40 +632,31 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
         .unwrap()
     };
     // Five texts a minute, the refused call's included: it takes three, then two of them go on their own.
-    assert_eq!(embed(&db, &endpoint, &|| now, 5, minute).await.unwrap(), 2);
+    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 2);
     assert_eq!(sent(), 5);
     // Another replica within the minute sends nothing.
-    assert_eq!(
-        embed(&db, &endpoint, &|| now + Duration::seconds(30), 5, minute)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 0);
     assert_eq!(sent(), 5);
     // Minute by minute, no more than five texts each, until all are embedded but the refused one, kept empty.
-    let mut at = now;
     for _ in 0..10 {
-        at += Duration::seconds(61);
+        a_minute_passes(&db).await;
         let before = sent();
-        embed(&db, &endpoint, &|| at, 5, minute).await.unwrap();
+        embed(&db, &endpoint, 5, minute).await.unwrap();
         assert!(sent() - before <= 5);
     }
     assert_eq!(rows().await, (1, 11));
     // It isn't sent again while it's the same text, until a day has passed, in case the refusal wasn't about it.
     let before = sent();
-    embed(&db, &endpoint, &|| at + Duration::hours(1), 5, minute)
-        .await
-        .unwrap();
+    embed(&db, &endpoint, 5, minute).await.unwrap();
     assert_eq!(sent(), before);
     meanings
         .refusing
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(
-        embed(&db, &endpoint, &|| at + Duration::days(2), 5, minute)
-            .await
-            .unwrap(),
-        1
-    );
+    sqlx::query("update work_item_embeddings set embedded_at = embedded_at - interval '2 days'")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 1);
     assert_eq!(rows().await, (0, 12));
 }
 
@@ -694,31 +674,32 @@ async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
     let minute = Duration::minutes(1);
     // One replica takes three on, and sends the first.
     let slow = take(&db, now, 3, minute, None).await.unwrap();
-    assert!(send(&db, slow[0].item, now, 3, minute).await.unwrap());
+    assert!(send(&db, slow[0].item, 3, minute).await.unwrap());
     // A minute on, its claims have aged out: another takes three more and sends them all.
+    a_minute_passes(&db).await;
     let quick = take(&db, now + Duration::seconds(61), 3, minute, None)
         .await
         .unwrap();
     assert_eq!(quick.len(), 3);
     for ask in &quick {
-        assert!(
-            send(&db, ask.item, now + Duration::seconds(62), 3, minute)
-                .await
-                .unwrap()
-        );
+        assert!(send(&db, ask.item, 3, minute).await.unwrap());
     }
     // The slow one's second has no room left within that minute, and is let go to be taken on again.
-    assert!(
-        !send(&db, slow[1].item, now + Duration::seconds(63), 3, minute)
-            .await
-            .unwrap()
-    );
+    assert!(!send(&db, slow[1].item, 3, minute).await.unwrap());
     let again = super::due(&db, now + Duration::seconds(64), 100, None)
         .await
         .unwrap();
     assert!(again.iter().any(|a| a.item == slow[1].item));
     assert!(again.iter().all(|a| a.item != slow[2].item));
+    // Deleting an item whose question was sent doesn't give the question back.
+    sqlx::query("delete from work_items where id = $1")
+        .bind(quick[0].item)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!send(&db, slow[2].item, 3, minute).await.unwrap());
     // One deleted since it was taken on isn't sent, and takes no room.
+    a_minute_passes(&db).await;
     let later = take(&db, now + Duration::seconds(200), 3, minute, None)
         .await
         .unwrap();
@@ -727,10 +708,21 @@ async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    let at = now + Duration::seconds(201);
-    assert!(!send(&db, later[0].item, at, 3, minute).await.unwrap());
+    assert!(!send(&db, later[0].item, 3, minute).await.unwrap());
     for ask in &later[1..] {
-        assert!(send(&db, ask.item, at, 3, minute).await.unwrap());
+        assert!(send(&db, ask.item, 3, minute).await.unwrap());
+    }
+}
+
+/// A minute passes, as far as what was sent to the model and the embeddings endpoint goes.
+async fn a_minute_passes(db: &PgPool) {
+    for table in ["work_estimate_sends", "work_embedding_sends"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update {table} set at = at - interval '61 seconds'"
+        )))
+        .execute(db)
+        .await
+        .unwrap();
     }
 }
 

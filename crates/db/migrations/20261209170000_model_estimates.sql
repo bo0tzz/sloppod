@@ -7,16 +7,21 @@ create table work_item_estimates (
     usd double precision,
     hash text,
     done boolean not null default false,
-    asked_at timestamptz not null,
-    -- When the model was last sent the question, which the rate of asking across replicas is counted by.
-    sent_at timestamptz
+    asked_at timestamptz not null
 );
 
--- Every answer the model gave about an item, with when it came back: the estimate an item's work started with is the
--- last that came back before its first session was linked, whatever came since.
+-- When the model was sent a question, by the database's clock: what any replica may still send within the minute is
+-- counted from it. Not tied to items, so deleting one doesn't give its question back. Rows older than that are cleared
+-- as it goes.
+create table work_estimate_sends (
+    at timestamptz not null default clock_timestamp()
+);
+
+-- Every answer the model gave about an item, with when it came back, and a null when asking failed and the estimate was
+-- cleared: the estimate an item's work started with is the last of these before its first session was linked.
 create table work_item_estimate_answers (
     item_id uuid not null references work_items on delete cascade,
-    usd double precision not null,
+    usd double precision,
     answered_at timestamptz not null default now()
 );
 create index on work_item_estimate_answers (item_id, answered_at);
@@ -36,9 +41,9 @@ create table work_item_embeddings (
     embedded_at timestamptz not null default now()
 );
 
--- What was sent to the embeddings endpoint, as a count of texts, refused calls included: what any replica may still
--- send within the minute is counted from it. Rows older than that are cleared as it goes.
+-- What was sent to the embeddings endpoint, as a count of texts, refused calls included, by the database's clock: what
+-- any replica may still send within the minute is counted from it. Rows older than that are cleared as it goes.
 create table work_embedding_sends (
-    at timestamptz not null,
+    at timestamptz not null default clock_timestamp(),
     texts integer not null
 );

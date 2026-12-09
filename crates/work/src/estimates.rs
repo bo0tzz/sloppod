@@ -288,14 +288,13 @@ impl Embeddings {
 /// Embeds the items of the estimated graphs whose text, or the endpoint's model or dimensions, changed since they were
 /// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts sent in any `every` across replicas. One
 /// replica embeds at a time, and each call is entered in a ledger (`work_embedding_sends`) before it's made, refused
-/// and failed ones included; `clock` gives the time. A call refused for one of its texts is made again a text at a
+/// and failed ones included, by the database's clock. A call refused for one of its texts is made again a text at a
 /// time, so a call takes at most half of what's left, to leave room for that. A text refused on its own is kept as an
 /// empty vector, and sent again only once it changes or [`REFUSED_FOR`] has passed; its item's candidates are ranked
 /// by their words meanwhile. Returns how many it embedded.
 pub async fn embed(
     db: &PgPool,
     embeddings: &Embeddings,
-    clock: &(dyn Fn() -> DateTime<Utc> + Sync),
     at_most: usize,
     every: chrono::Duration,
 ) -> anyhow::Result<usize> {
@@ -303,22 +302,21 @@ pub async fn embed(
         .lock(db, "sloppod.work-embeddings")
         .await?;
     // Takes room for up to `wanted` texts from what may still be sent now: how many it took.
+    let window = sqlx::postgres::types::PgInterval::try_from(every).expect("a window fits");
     let take = async |wanted: usize| -> sqlx::Result<usize> {
-        let at = clock();
-        sqlx::query("delete from work_embedding_sends where at <= $1")
-            .bind(at - every)
-            .execute(db)
-            .await?;
-        let sent: i64 = sqlx::query_scalar(
-            "select coalesce(sum(texts), 0)::bigint from work_embedding_sends where at > $1",
+        sqlx::query(
+            "delete from work_embedding_sends where at <= clock_timestamp() - $1::interval",
         )
-        .bind(at - every)
-        .fetch_one(db)
+        .bind(window.clone())
+        .execute(db)
         .await?;
+        let sent: i64 =
+            sqlx::query_scalar("select coalesce(sum(texts), 0)::bigint from work_embedding_sends")
+                .fetch_one(db)
+                .await?;
         let room = at_most.saturating_sub(sent as usize).min(wanted);
         if room > 0 {
-            sqlx::query("insert into work_embedding_sends (at, texts) values ($1, $2)")
-                .bind(at)
+            sqlx::query("insert into work_embedding_sends (texts) values ($1)")
                 .bind(room as i32)
                 .execute(db)
                 .await?;
@@ -326,13 +324,12 @@ pub async fn embed(
         Ok(room)
     };
     let identity = embeddings.identity();
-    let now = clock();
     // Each item's hash, but for texts refused long enough ago to try again.
     let kept: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "select item_id, hash from work_item_embeddings \
-         where cardinality(vector) > 0 or embedded_at > $1",
+         where cardinality(vector) > 0 or embedded_at > now() - $1::interval",
     )
-    .bind(now - REFUSED_FOR)
+    .bind(sqlx::postgres::types::PgInterval::try_from(REFUSED_FOR).expect("a day fits"))
     .fetch_all(db)
     .await?
     .into_iter()
@@ -359,14 +356,13 @@ pub async fn embed(
             );
         }
         sqlx::query(
-            "insert into work_item_embeddings (item_id, hash, vector, embedded_at) values ($1, $2, $3, $4) \
+            "insert into work_item_embeddings (item_id, hash, vector) values ($1, $2, $3) \
              on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector, \
-               embedded_at = excluded.embedded_at",
+               embedded_at = now()",
         )
         .bind(item)
         .bind(hash)
         .bind(vector)
-        .bind(clock())
         .execute(db)
         .await?;
         Ok(())
@@ -443,36 +439,49 @@ pub async fn take(
     Ok(taken)
 }
 
-/// Takes one of the `at_most` questions all replicas together may send the model in any `every`, for `item`, just
-/// before it's sent: `false` with none left, when the item is let go to be taken on again by the next pass, or when
-/// it was deleted since.
+/// Takes one of the `at_most` questions all replicas together may send the model in any `every`, by the database's
+/// clock, for `item`, just before it's sent: `false` when the item was deleted since it was taken on, or when none is
+/// left, and the item is let go to be taken on again by the next pass. A question sent stays counted for `every`,
+/// whatever becomes of its item.
 pub async fn send(
     db: &PgPool,
     item: Uuid,
-    now: DateTime<Utc>,
     at_most: usize,
     every: chrono::Duration,
 ) -> sqlx::Result<bool> {
     let _held = sloppod_base::locks::LOCKS
         .lock(db, "sloppod.cost-estimates.sent")
         .await?;
-    let sent: i64 =
-        sqlx::query_scalar("select count(*) from work_item_estimates where sent_at > $1")
-            .bind(now - every)
+    let every = sqlx::postgres::types::PgInterval::try_from(every).expect("a window fits");
+    sqlx::query("delete from work_estimate_sends where at <= clock_timestamp() - $1::interval")
+        .bind(every.clone())
+        .execute(db)
+        .await?;
+    let sent: i64 = sqlx::query_scalar("select count(*) from work_estimate_sends")
+        .fetch_one(db)
+        .await?;
+    let exists: bool =
+        sqlx::query_scalar("select exists (select 1 from work_item_estimates where item_id = $1)")
+            .bind(item)
             .fetch_one(db)
             .await?;
-    let room = (sent as usize) < at_most;
-    let updated = sqlx::query(if room {
-        "update work_item_estimates set sent_at = $2 where item_id = $1"
-    } else {
-        "update work_item_estimates set asked_at = $2 - interval '1 hour' where item_id = $1"
-    })
-    .bind(item)
-    .bind(now)
-    .execute(db)
-    .await?;
-    // An item deleted since it was taken on has no row left: nothing to ask.
-    Ok(room && updated.rows_affected() == 1)
+    if !exists {
+        return Ok(false);
+    }
+    if sent as usize >= at_most {
+        sqlx::query(
+            "update work_item_estimates set asked_at = asked_at - $2::interval where item_id = $1",
+        )
+        .bind(item)
+        .bind(sqlx::postgres::types::PgInterval::try_from(AGAIN_AFTER).expect("an hour fits"))
+        .execute(db)
+        .await?;
+        return Ok(false);
+    }
+    sqlx::query("insert into work_estimate_sends default values")
+        .execute(db)
+        .await?;
+    Ok(true)
 }
 
 /// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another.
@@ -509,10 +518,15 @@ pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
 }
 
 /// Notes that asking about `ask` failed: the item has no model's estimate until it's asked again, after the hour, so
-/// the graph's stands alone rather than an answer to what it was asked before.
+/// the graph's stands alone rather than an answer to what it was asked before. The history has it too, so an item
+/// whose work starts now starts with none.
 pub async fn failed(db: &PgPool, ask: &Ask) -> sqlx::Result<()> {
     sqlx::query(
-        "update work_item_estimates set usd = null, hash = null, done = false where item_id = $1",
+        "with cleared as ( \
+             update work_item_estimates set usd = null, hash = null, done = false where item_id = $1 \
+             returning item_id \
+         ) \
+         insert into work_item_estimate_answers (item_id, usd) select item_id, null::float8 from cleared",
     )
     .bind(ask.item)
     .execute(db)
