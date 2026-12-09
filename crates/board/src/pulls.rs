@@ -57,10 +57,14 @@ pub struct Seen {
     /// Whether the head commit has more checks and statuses than were read, so their activity isn't all known.
     #[serde(default)]
     pub partial: bool,
-    /// When the latest check still running on the head commit started (or a pending status was set), if one is: activity
-    /// for as long as it runs, up to [`RUNNING_AT_MOST`].
+    /// Whether a check run on the head commit is in progress: activity for as long as it runs, since GitHub says so
+    /// itself and self-hosted runners and other apps' checks may run for days.
     #[serde(default)]
-    pub running_since: Option<DateTime<Utc>>,
+    pub running: bool,
+    /// When the latest pending status on the head commit was set, if one is: activity up to [`PENDING_AT_MOST`], since
+    /// nothing ends a status that its integration never finishes.
+    #[serde(default)]
+    pub pending_since: Option<DateTime<Utc>>,
     /// GitHub's `reviewDecision`: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty where no review is required.
     #[serde(default)]
     pub review: String,
@@ -68,9 +72,12 @@ pub struct Seen {
     /// head commit starting or finishing.
     #[serde(default)]
     pub active_at: Option<DateTime<Utc>>,
-    /// The merge states it was told to be stuck in at its head commit, so each is told once per head.
+    /// The merge states its session was told it's stuck in at its head commit, so each is told once per head.
     #[serde(default)]
     pub stuck: Vec<String>,
+    /// The merge states its owner was told it's stuck in at its head commit, because its session was archived.
+    #[serde(default)]
+    pub stuck_owner: Vec<String>,
 }
 
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
@@ -155,7 +162,11 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         head: commit.to_owned(),
         has_checks: contexts > 0,
         partial: contexts > read,
-        running_since: running_since(rollup),
+        running: contexts_of(rollup).any(|check| {
+            check["__typename"].as_str() == Some("CheckRun")
+                && check["status"].as_str() == Some("IN_PROGRESS")
+        }),
+        pending_since: pending_since(rollup),
         review: pull["reviewDecision"]
             .as_str()
             .unwrap_or_default()
@@ -164,6 +175,11 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         // Told afresh for a new head.
         stuck: if previous.head == commit {
             previous.stuck
+        } else {
+            Vec::new()
+        },
+        stuck_owner: if previous.head == commit {
+            previous.stuck_owner
         } else {
             Vec::new()
         },
@@ -193,26 +209,23 @@ fn settled(before: Option<&Seen>, now: &Seen) -> Option<&'static str> {
     })
 }
 
-/// How long a check still running counts as activity at most: GitHub-hosted runners end a job after 6 hours, so one
-/// running longer, or a pending status nobody finished, has been abandoned.
-const RUNNING_AT_MOST: chrono::Duration = chrono::Duration::hours(6);
+/// How long a pending status counts as activity at most: one its integration never finished would otherwise hold a
+/// stuck pull request off for ever. 6 hours is when GitHub ends a job on its own runners, the longest CI usually runs.
+const PENDING_AT_MOST: chrono::Duration = chrono::Duration::hours(6);
 
-/// When the latest check still running in `rollup` started, or a pending status in it was set. GitHub gives an
-/// in-progress run's `startedAt` and a status's `createdAt`.
-fn running_since(rollup: &Value) -> Option<DateTime<Utc>> {
-    rollup["contexts"]["nodes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|check| match check["__typename"].as_str() {
-            Some("CheckRun") if check["status"].as_str() == Some("IN_PROGRESS") => {
-                check["startedAt"].as_str()
-            }
-            Some("StatusContext") if check["state"].as_str() == Some("PENDING") => {
-                check["createdAt"].as_str()
-            }
-            _ => None,
+/// The checks and statuses `rollup` lists.
+fn contexts_of(rollup: &Value) -> impl Iterator<Item = &Value> {
+    rollup["contexts"]["nodes"].as_array().into_iter().flatten()
+}
+
+/// When the latest pending status in `rollup` was set.
+fn pending_since(rollup: &Value) -> Option<DateTime<Utc>> {
+    contexts_of(rollup)
+        .filter(|check| {
+            check["__typename"].as_str() == Some("StatusContext")
+                && check["state"].as_str() == Some("PENDING")
         })
+        .filter_map(|check| check["createdAt"].as_str())
         .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
         .map(|at| at.with_timezone(&Utc))
         .max()
@@ -254,9 +267,10 @@ fn is_stuck(now: &Seen, at: DateTime<Utc>, after: chrono::Duration) -> bool {
         )
         // With checks it didn't read, the latest of them may be recent.
         && !now.partial
+        && !now.running
         && now
-            .running_since
-            .is_none_or(|since| at - since >= RUNNING_AT_MOST)
+            .pending_since
+            .is_none_or(|since| at - since >= PENDING_AT_MOST)
         && now.active_at.is_some_and(|active| at - active >= after)
 }
 
@@ -581,31 +595,30 @@ async fn current(
 }
 
 /// Saves what was seen of a watched pull request under the claim it was checked under, so a stale worker doesn't set
-/// back what a newer one saw. With `stuck`, the text of a stuck notice told with it, the owner gets a highlight of it if
-/// the session is archived or being archived by now, so news doesn't wake it: made under the same claim as what was
-/// seen, so it's made once (ADR 38), and decided as it's saved, so an archive that began after the session was told
-/// still reaches the owner.
+/// back what a newer one saw; `changed` says whether it differs from what was saved before. With `owner`, the text of a
+/// stuck notice its owner wasn't given yet, the owner gets a highlight of it if the session is archived or being
+/// archived by now, so news doesn't wake it (#706). It's decided here, under the claim and with what was seen, so it's
+/// made once (ADR 38) and by the archive as it is when it's saved: one that began after the session was told reaches
+/// the owner at the next check, whatever became of the news.
 async fn save(
     db: &sqlx::PgPool,
     pull: &db::WatchedPull,
     claim: i64,
     seen: &Seen,
-    stuck: Option<&str>,
+    changed: bool,
+    owner: Option<&str>,
 ) -> anyhow::Result<Option<db::HighlightRow>> {
+    if !changed && owner.is_none() {
+        return Ok(None);
+    }
     let mut tx = db.begin().await?;
     if !claims::holds(&mut tx, kinds::PULL_WATCH, &watch_key(pull), claim).await? {
         anyhow::bail!("its claim lapsed before what it saw was saved");
     }
-    db::save_pull_watch(
-        &mut *tx,
-        &pull.repo,
-        pull.number,
-        pull.session_id,
-        &serde_json::to_value(seen)?,
-    )
-    .await?;
-    let made = match stuck {
+    let mut seen = seen.clone();
+    let made = match owner {
         Some(text) if db::archived_for_news(&mut *tx, pull.session_id).await? => {
+            seen.stuck_owner.push(seen.merge_state.clone());
             let text = format!(
                 "The session that opened it is archived, so news doesn't wake it: wake it to have it act, or act \
                  yourself. {text}"
@@ -614,6 +627,16 @@ async fn save(
         }
         _ => None,
     };
+    if changed || made.is_some() {
+        db::save_pull_watch(
+            &mut *tx,
+            &pull.repo,
+            pull.number,
+            pull.session_id,
+            &serde_json::to_value(&seen)?,
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(made)
 }
@@ -686,14 +709,6 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         }
     }
     let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
-    // Stuck (#706): told to its session below, or to the owner as it's saved.
-    let stuck = newly_stuck(
-        &pull.repo,
-        pull.number as u64,
-        &mut now,
-        Utc::now(),
-        state.config.pull_stuck_after.get(),
-    );
     // Items linked to it move with it (ADR 30).
     let target = pull_ref(&pull.repo, pull.number as u64);
     let status = sloppod_work::follow::pull_status(&now.state);
@@ -741,24 +756,31 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
         }
     }
-    // Read again after GitHub answered, by the test news's wake makes: an archived session isn't woken by it, and the
-    // owner hears of it instead, as it's saved. Under its own receipt, for the head and the state, so a worker that
-    // tells it again after one that died before saving has its copy dropped, whatever else changed in between.
-    if let Some(text) = &stuck
-        && !db::archived_for_news(&state.db, pull.session_id).await?
-    {
-        let text =
-            format!("sloppod: {text} If it's meant to wait, tell the user what it waits on.");
-        let receipt = stuck_receipt(pull, claim, &now);
-        if !state.hub.notify_once(pull.session_id, text, &receipt).await {
-            anyhow::bail!(
-                "its session's queue didn't keep that it's stuck; told at the next check"
-            );
+    // Stuck (#706): its session is told, once per head and state, unless it's archived or being archived, by the test
+    // news's wake makes, read after GitHub answered; then its owner is, as what was seen is saved. A state is marked
+    // told to the session only once the notice is queued, so a session resumed after that read is told at the next
+    // check. The notice has its own receipt, for the head and the state, so a worker that tells it again after one that
+    // died before saving has its copy dropped, whatever else changed in between.
+    let (at, after) = (Utc::now(), state.config.pull_stuck_after.get());
+    if !db::archived_for_news(&state.db, pull.session_id).await? {
+        let mut told = now.clone();
+        if let Some(text) = newly_stuck(&pull.repo, pull.number as u64, &mut told, at, after) {
+            let text =
+                format!("sloppod: {text} If it's meant to wait, tell the user what it waits on.");
+            let receipt = stuck_receipt(pull, claim, &told);
+            if !state.hub.notify_once(pull.session_id, text, &receipt).await {
+                anyhow::bail!(
+                    "its session's queue didn't keep that it's stuck; told at the next check"
+                );
+            }
+            now = told;
         }
     }
-    if before.as_ref() != Some(&now)
-        && let Some(row) = save(&state.db, pull, claim, &now, stuck.as_deref()).await?
-    {
+    let owner = after
+        .filter(|after| is_stuck(&now, at, *after) && !now.stuck_owner.contains(&now.merge_state))
+        .map(|after| stuck_text(&pull.repo, pull.number as u64, &now, after));
+    let changed = before.as_ref() != Some(&now);
+    if let Some(row) = save(&state.db, pull, claim, &now, changed, owner.as_deref()).await? {
         state.hub.broadcast_highlight(&row.to_api());
     }
     // Recorded once saved, so a restart doesn't record them twice.
@@ -1119,11 +1141,12 @@ mod tests {
             json!({"__typename": "CheckRun", "name": "images", "status": "IN_PROGRESS",
             "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}),
         );
-        assert_eq!(running.running_since, Some(at("2026-12-07T19:25:00Z")));
+        assert!(running.running);
         assert!(!is_stuck(&running, running_at, quarter));
         assert!(
-            is_stuck(&running, abandoned_at, quarter),
-            "running longer than a job may, it was abandoned"
+            !is_stuck(&running, at("2026-12-12T00:00:00Z"), quarter),
+            "a run GitHub says is in progress is, however long: self-hosted runners and other apps' checks may run \
+             for days"
         );
         let pending = with(
             json!({"__typename": "StatusContext", "context": "ci", "state": "PENDING", "createdAt": "2026-12-07T19:25:00Z"}),
@@ -1310,11 +1333,20 @@ mod tests {
             state: "MERGED".into(),
             ..seen("SUCCESS", "MERGEABLE", 0)
         };
-        save(&db, &pull, current, &merged, None).await.unwrap();
+        save(&db, &pull, current, &merged, true, None)
+            .await
+            .unwrap();
         assert!(
-            save(&db, &pull, stale, &seen("FAILURE", "MERGEABLE", 0), None)
-                .await
-                .is_err()
+            save(
+                &db,
+                &pull,
+                stale,
+                &seen("FAILURE", "MERGEABLE", 0),
+                true,
+                None
+            )
+            .await
+            .is_err()
         );
         let observed: serde_json::Value = sqlx::query_scalar(
             "select observed from pull_watches where repo = 'o/r' and number = 7",
@@ -1399,7 +1431,7 @@ mod tests {
             .unwrap()[&key[0]];
         let seen = observe(None, &blocked_without_checks());
         assert!(
-            save(&db, &pull, claim, &seen, Some("o/r#7 looks stuck"))
+            save(&db, &pull, claim, &seen, true, Some("o/r#7 looks stuck"))
                 .await
                 .unwrap()
                 .is_none(),
@@ -1410,13 +1442,21 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let made = save(&db, &pull, claim, &seen, Some("o/r#7 looks stuck"))
+        let made = save(&db, &pull, claim, &seen, false, Some("o/r#7 looks stuck"))
             .await
             .unwrap()
             .expect("a highlight for the owner");
         assert!(made.text.ends_with("o/r#7 looks stuck"), "{}", made.text);
+        // Kept with what was seen, so the next check doesn't make it again.
+        let observed: Value = sqlx::query_scalar(
+            "select observed from pull_watches where repo = 'o/r' and number = 7",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(observed["stuck_owner"], json!(["BLOCKED"]));
         assert!(
-            save(&db, &pull, claim, &seen, None)
+            save(&db, &pull, claim, &seen, false, None)
                 .await
                 .unwrap()
                 .is_none(),
