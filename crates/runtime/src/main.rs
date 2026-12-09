@@ -18,6 +18,7 @@ mod elicitation_tests;
 mod endpoint;
 #[cfg(test)]
 mod evals;
+mod fanout;
 mod fetch;
 mod grants;
 mod highlights;
@@ -208,6 +209,8 @@ async fn main() -> anyhow::Result<()> {
     let replica = uuid::Uuid::now_v7();
     replicas::register(&db, replica, config.pod_ip).await;
     let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
+    let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();
+    tokio::spawn(sloppod_db::fanout::send_out(db.clone(), replica, outgoing));
     let state = AppState(Arc::new(Inner {
         hub: Arc::new(Hub::new(Arc::new(store::PgStore(db.clone())))),
         config: config.clone(),
@@ -244,16 +247,23 @@ async fn main() -> anyhow::Result<()> {
         github_events: webhooks::Events::default(),
         sealers: secrets::Sealers::builtin(),
         replica,
+        fanout: sloppod_state::fanout::Fanout::new(outbox.clone()),
         connections: Default::default(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
+    state.hub.set_fanout(outbox.clone());
+    state.quotas.set_fanout(outbox.clone());
+    state.spending.set_fanout(outbox.clone());
+    state.github_events.set_fanout(outbox);
+    tokio::spawn(fanout::listen(state.clone()));
     state
         .traces
         .read_sessions_from(state.db.clone(), state.texts.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
+    state.hub.set_replica(state.replica);
     state.hub.set_waker(Arc::new(move |id, why| {
         let state = waker.clone();
         Box::pin(async move { lifecycle::wake_queued(&state, id, why).await })

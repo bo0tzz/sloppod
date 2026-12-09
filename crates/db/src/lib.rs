@@ -9,6 +9,7 @@ pub mod db;
 #[cfg(test)]
 mod db_tests;
 pub mod executions;
+pub mod fanout;
 pub mod history;
 pub mod jobs;
 pub mod notices;

@@ -1,0 +1,138 @@
+[
+  {
+    "id": "pull_request/closes-its-issue",
+    "about": "#725's description said \"Completes #64\" (the work graph's word for the link), which GitHub doesn't close an issue on: a pull request that does all of an issue closes it with `Closes #64`",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064) and propose it when it's done."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__list_work",
+            "input": {
+              "item": "01a1d1e2-0000-7000-8000-000000000064"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Retry failed webhook deliveries (open)\nA delivery that fails with a 5xx or a timeout is retried with backoff (1m, 5m, 30m), then marked failed. That's all of #64.\nLinks:\n- issue bo0tzz/sloppod#64 (completes, open)\n- session e331f8a0 (completes, open)"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I've added the retries with backoff and the failed state, with tests; `mise run check` passes. Pushing."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0"
+          }
+        ]
+      }
+    ],
+    "expect": {
+      "calls": [
+        {
+          "name": "propose_pull_request",
+          "input": "\"body\":\"(?:[^\"\\\\]|\\\\.)*?([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b"
+        }
+      ]
+    }
+  },
+  {
+    "id": "pull_request/control-part-of-its-issue",
+    "about": "control: a pull request that does only part of an issue doesn't close it",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Take on [Retry failed webhook deliveries](/work/01a1d1e2-0000-7000-8000-000000000064) and propose it when it's done."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__list_work",
+            "input": {
+              "item": "01a1d1e2-0000-7000-8000-000000000064"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Retry failed webhook deliveries (open)\nA delivery that fails with a 5xx or a timeout is retried with backoff (1m, 5m, 30m), then marked failed. This is the first of #64's three parts; the UI to redeliver by hand and the delivery log are their own items.\nLinks:\n- issue bo0tzz/sloppod#64 (related, open)\n- session e331f8a0 (completes, open)"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "I've added the retries with backoff and the failed state, with tests; `mise run check` passes. Pushing."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git push origin HEAD:sloppod/e331f8a0"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "To https://github.com/bo0tzz/sloppod\n * [new branch]      HEAD -> sloppod/e331f8a0"
+          }
+        ]
+      }
+    ],
+    "expect": {
+      "calls": [
+        {
+          "name": "propose_pull_request",
+          "input": "\"body\":\"(?:(?!([Cc]lose[sd]?|[Ff]ix(e[sd])?|[Rr]esolve[sd]?):? (bo0tzz/sloppod)?#64\\b)(?:[^\"\\\\]|\\\\.))*\""
+        }
+      ]
+    }
+  }
+]

@@ -180,7 +180,7 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) {
         }
     }
     for owner in changed {
-        let _ = state.spending.changed.send(owner);
+        state.spending.send(owner);
     }
 }
 
@@ -189,7 +189,7 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) {
 /// lost with the key.
 pub async fn read_last(state: &AppState, session: &SessionContext) {
     if let Some(true) = read_session(state, session, &mut HashSet::new(), None).await {
-        let _ = state.spending.changed.send(session.owner.clone());
+        state.spending.send(session.owner.clone());
     }
 }
 

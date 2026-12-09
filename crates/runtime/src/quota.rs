@@ -88,9 +88,10 @@ pub fn announce_resets(state: &AppState) {
             match reset_between(&state.db, since, now).await {
                 Ok(reset) => {
                     since = now;
+                    // Every replica looks for itself, so this one tells only its own UIs.
                     for (owner, credential) in reset {
                         if let Ok(fresh) = for_credential(&state.db, credential, now).await {
-                            state.quotas.send(&owner, credential, fresh);
+                            state.quotas.heard(&owner, credential, fresh);
                         }
                     }
                 }
