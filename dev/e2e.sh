@@ -8,7 +8,8 @@
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
-# waits it sets the runtime's `SLOPPOD_WAIT_MIN` and `SLOPPOD_WAIT_CHECK_EVERY_MIN` to a minute and points
+# waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_PARK_AFTER` and
+# `SLOPPOD_WAIT_TICK` to seconds and points
 # `SLOPPOD_GITHUB_API` at the mock's fake GitHub, and sets `SLOPPOD_PUBLIC_URL` and `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them
 # back at the end; the webhook step adds a GitHub App
 # `e2e-app`, and is skipped for a user who has an App of their own.
@@ -65,19 +66,22 @@ oauth_changed=$(k create configmap mock-oauth --from-file="$here/mock-oauth.js" 
 k apply -f "$here/mock-oauth.yaml" >/dev/null
 [[ $oauth_changed == *configured* ]] && k rollout restart deploy/mock-oauth >/dev/null
 k rollout status deploy/mock-oauth --timeout 3m
-# Waits (#72) need a timer of a minute rather than 10, checks that run every minute rather than 15, and GitHub's API
-# faked by the mock, all put back at the end. Signing in to OAuth-only servers (ADR 21) needs a public URL, which is never
+# Waits (#72) need timers and checks of seconds rather than 10 and 15 minutes, a waiting session parked after seconds
+# rather than a minute, the runtime looking for both every few seconds, and GitHub's API faked by the mock, all put
+# back at the end. Signing in to OAuth-only servers (ADR 21) needs a public URL, which is never
 # fetched here: the script plays the browser, and dev/mock-oauth.js is a plain-http authorization server.
 public=https://sloppod.e2e.invalid
 oauth=http://mock-oauth:8000
 min_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_MIN")].value}')
 every_before=$(k get deploy sloppod -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="SLOPPOD_WAIT_CHECK_EVERY_MIN")].value}')
 restore_env() {
-  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- "SLOPPOD_WAIT_MIN=${min_before:-10m}" \
-    "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" >/dev/null 2>&1 || true
+  k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- SLOPPOD_WAIT_PARK_AFTER- \
+    SLOPPOD_WAIT_TICK- "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
+    >/dev/null 2>&1 || true
 }
-k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=1m \
-  SLOPPOD_WAIT_CHECK_EVERY_MIN=1m "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
+k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=10s \
+  SLOPPOD_WAIT_CHECK_EVERY_MIN=5s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
+  "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
 credential=$(get credentials | jq -r '[.[] | select(.kind == "endpoint" and .name == "e2e-mock")][0].id // empty')
@@ -201,13 +205,13 @@ open_waits() { get "sessions/$id/waits" | jq length; }
 
 step "a time wait parks the session, and its timer wakes it"
 ctl wait "$id" --timeout 120
-tools=$(jq -nc '[["wait_for", {reason: "e2e: a few minutes", until: "3m"}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a few seconds", until: "30s"}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'waiting: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 timer=$(wait_id "$out")
 [[ -n $timer ]] || fail "wait_for didn't set a wait"
 until_ok "phase_is parked" 240 || fail "the waiting session didn't park"
-until_ok "ctl log $id | grep -q 'your wait $timer (\"e2e: a few minutes\") fired: its timer ran out'" 300 || fail "the timer didn't wake the session"
+until_ok "ctl log $id | grep -q 'your wait $timer (\"e2e: a few seconds\") fired: its timer ran out'" 300 || fail "the timer didn't wake the session"
 until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
 [[ $(open_waits) == 0 ]] || fail "the wait that fired is still open"
 get "sessions/$id" | jq -e '.condition_wakes >= 1' >/dev/null || fail "the wake wasn't counted"
@@ -262,7 +266,7 @@ else
   [[ -n $event_wait ]] || fail "wait_for didn't set an event wait"
   until_ok "phase_is parked" 240 || fail "the waiting session didn't park"
   deliver issues reopened
-  sleep 10
+  sleep 5
   phase_is parked || fail "a delivery the filter doesn't match woke the session"
   [[ $(open_waits) == 1 ]] || fail "a delivery the filter doesn't match ended the wait"
   deliver issues closed
@@ -289,11 +293,11 @@ grep -q 'its first run, just now, failed: GET https://example.com/ was refused (
   fail "the check's request to a host outside its grants wasn't refused"
 get "sessions/$id/waits" | jq -e --arg w "$denied" '.[] | select(.id == $w) | .check.failures == 1 and (.check.runs[0].error | test("no request policy"))' >/dev/null ||
   fail "the failed run wasn't kept on the wait"
-out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc --arg w "$denied" '[["stop_waiting", {id: $w}]]')")" --allow)
+out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc --arg w "$denied" '[["stop_waiting", {id: $w}]]')")" --allow)
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
 
 step "a check wakes a parked session once a run says so"
-tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "e2e-checks/wake.wasm", every: "2m"}}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "e2e-checks/wake.wasm", every: "30s"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 woke=$(wait_id "$out")
@@ -307,7 +311,7 @@ until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
 
 step "three failed runs in a row end a check's wait and wake the session with the error"
 ctl wait "$id" --timeout 120
-tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "e2e-checks/slow.wasm", every: "1m"}}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "e2e-checks/slow.wasm", every: "20s"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 slow=$(wait_id "$out")

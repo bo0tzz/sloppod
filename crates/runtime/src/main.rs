@@ -499,7 +499,12 @@ async fn main() -> anyhow::Result<()> {
         let state = state.clone();
         tokio::spawn(async move {
             // Often enough that a session that declared itself done parks soon after its minute of grace.
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut every = tokio::time::interval(
+                state
+                    .config
+                    .wait_tick
+                    .unwrap_or(std::time::Duration::from_secs(30)),
+            );
             loop {
                 every.tick().await;
                 lifecycle::park_settled(&state).await;

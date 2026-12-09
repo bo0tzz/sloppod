@@ -18,6 +18,7 @@ fn reads_until_as_a_time_or_a_duration() {
     assert_eq!(parse_until("3d", now).unwrap(), now + Span::days(3));
     assert_eq!(parse_until("1w", now).unwrap(), now + Span::weeks(1));
     assert_eq!(parse_until("4 hours", now).unwrap(), now + Span::hours(4));
+    assert_eq!(parse_until("45s", now).unwrap(), now + Span::seconds(45));
     assert_eq!(
         parse_until("2026-12-09T09:00:00+01:00", now).unwrap(),
         at("2026-12-09T08:00:00Z")
@@ -42,6 +43,8 @@ fn a_timer_is_between_the_deployments_limits() {
     assert!(far.contains("30 days"), "{far}");
     assert_eq!(period(Span::minutes(10)), "10 minutes");
     assert_eq!(period(Span::hours(1)), "1 hour");
+    assert_eq!(period(Span::seconds(30)), "30 seconds");
+    assert_eq!(period(Span::seconds(90)), "90 seconds");
 }
 
 #[test]

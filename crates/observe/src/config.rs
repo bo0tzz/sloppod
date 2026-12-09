@@ -192,6 +192,16 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_WAIT_CHECK_EVERY_MIN", default_value = "15m", value_parser = span)]
     pub wait_check_every_min: chrono::Duration,
 
+    /// How long a session with an open wait has to have been quiet before it parks (#72).
+    #[arg(long, env = "SLOPPOD_WAIT_PARK_AFTER", default_value = "1m", value_parser = span, hide = true)]
+    pub wait_park_after: chrono::Duration,
+
+    /// How often the runtime fires waits whose timers ran out, runs the checks that are due and parks waiting
+    /// sessions, for end-to-end tests: dev/e2e.sh sets it to seconds. Unset, every minute for timers and every half
+    /// minute for checks and parking.
+    #[arg(long, env = "SLOPPOD_WAIT_TICK", value_parser = tick, hide = true)]
+    pub wait_tick: Option<std::time::Duration>,
+
     /// How long one run of a wait's check may take, its requests included, e.g. `10s`.
     #[arg(long, env = "SLOPPOD_WAIT_CHECK_TIMEOUT", default_value = "10s", value_parser = span)]
     pub wait_check_timeout: chrono::Duration,
@@ -595,6 +605,11 @@ fn span(given: &str) -> Result<chrono::Duration, String> {
     period(given)?
         .get()
         .ok_or_else(|| format!("a period like 30m, 4h or 14d: {given}"))
+}
+
+/// A [`span`] as a `std` duration, for an interval.
+fn tick(given: &str) -> Result<std::time::Duration, String> {
+    span(given)?.to_std().map_err(|e| format!("{given}: {e}"))
 }
 
 fn litellm_namespaces(given: Option<&str>, own: &str) -> Vec<String> {

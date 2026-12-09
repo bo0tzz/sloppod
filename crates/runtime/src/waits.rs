@@ -45,10 +45,9 @@ const FILTER_TIME: Duration = Duration::from_millis(100);
 const PAYLOAD_LIMIT: usize = 4000;
 /// How much of each text in it, in characters.
 const TEXT_LIMIT: usize = 500;
-/// How often timers are checked: about when they run out, rather than at the minute.
+/// How often timers are checked, unless the deployment sets it (`wait_tick`): about when they run out, rather than at
+/// the minute.
 const EVERY: Duration = Duration::from_secs(60);
-/// How long a session with an open wait has to have been quiet before it parks.
-const PARK_AFTER: chrono::Duration = chrono::Duration::minutes(1);
 
 /// Whether a session has the wait tools: work sessions and sub-sessions, not reviewers.
 pub fn offered(role: &SessionRole) -> bool {
@@ -228,8 +227,10 @@ fn period(d: chrono::Duration) -> String {
         (d.num_days(), "day")
     } else if d.num_hours() > 0 && d.num_minutes() % 60 == 0 {
         (d.num_hours(), "hour")
-    } else {
+    } else if d.num_minutes() > 0 && d.num_seconds() % 60 == 0 {
         (d.num_minutes(), "minute")
+    } else {
+        (d.num_seconds(), "second")
     };
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
@@ -251,6 +252,7 @@ fn parse_span(given: &str) -> Result<chrono::Duration, ()> {
     let split = given.find(|c: char| !c.is_ascii_digit()).ok_or(())?;
     let amount: i64 = given[..split].parse().map_err(|_| ())?;
     match given[split..].trim() {
+        "s" | "sec" | "secs" | "seconds" => chrono::Duration::try_seconds(amount),
         "m" | "min" | "mins" | "minutes" => chrono::Duration::try_minutes(amount),
         "h" | "hours" => chrono::Duration::try_hours(amount),
         "d" | "days" => chrono::Duration::try_days(amount),
@@ -645,10 +647,10 @@ fn trimmed(payload: &Value) -> String {
     }
 }
 
-/// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] and
-/// at startup.
+/// Fires the waits whose timers have run out, and tells the sessions of those that fired untold, every [`EVERY`] (or
+/// `wait_tick`) and at startup.
 pub async fn run(state: AppState) {
-    let mut every = tokio::time::interval(EVERY);
+    let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
     loop {
         every.tick().await;
         tell_untold(&state).await;
@@ -757,11 +759,12 @@ async fn end_delivered(db: &PgPool, delivery: &Delivery) -> Vec<WaitRow> {
     ended
 }
 
-/// Parks the work sessions, sub-sessions included, that have an open wait and have been quiet for [`PARK_AFTER`],
+/// Parks the work sessions, sub-sessions included, that have an open wait and have been quiet for `wait_park_after`,
 /// unless the user woke them or wrote to them since they last set a wait or were woken for news. The hub's quiet check
 /// says whether something of the agent's (a turn, the queue, a permission request, a command) keeps one up.
 pub async fn park(state: &AppState) {
-    let sessions = match waits::to_park(&state.db, Utc::now() - PARK_AFTER).await {
+    let sessions = match waits::to_park(&state.db, Utc::now() - state.config.wait_park_after).await
+    {
         Ok(sessions) => sessions,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions to park for their waits");
