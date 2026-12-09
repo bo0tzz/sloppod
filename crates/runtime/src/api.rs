@@ -127,7 +127,7 @@ pub fn routes() -> Router<AppState> {
 fn decide_error(e: DecideError) -> ApiError {
     match e {
         DecideError::Invalid(message) => bad_request(message),
-        DecideError::Decided => ApiError::conflict(e.to_string()),
+        DecideError::Decided | DecideError::Moved => ApiError::conflict(e.to_string()),
         DecideError::Failed(e) => e.into(),
     }
 }
@@ -1813,14 +1813,22 @@ async fn list_reviews(
     Ok(Json(reviews))
 }
 
+/// `seen`: the proposal's `version` as the user saw it, so an approval applies only to that.
+#[derive(Deserialize)]
+struct Approval {
+    seen: Option<String>,
+}
+
 async fn approve(
     State(state): State<AppState>,
     User(user): User,
     Path(id): Path<Uuid>,
+    Query(approval): Query<Approval>,
     body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<impl IntoResponse> {
     let verdict = Verdict::Approve {
         edits: body.map(|Json(edits)| edits).unwrap_or_default(),
+        seen: approval.seen,
     };
     match proposals::decide(&state, id, verdict, &user, &user).await {
         Ok(Some(proposal)) => Ok(Json(state.proposals.summarized(proposal))),

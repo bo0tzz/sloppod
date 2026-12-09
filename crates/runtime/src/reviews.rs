@@ -949,8 +949,8 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         proposal.kind.as_str(),
         "github.pr.create" | "github.stack.create"
     ) {
-        " If you'll address any of them and it's still pending, withdraw it first, then propose again: new commits \
-         make an approved pull request fail to open. If it's already approved, check how it went before pushing."
+        " To address any of them, push to its branch: while it's pending, that sends it back to review at the new \
+         commits, with nothing to propose again. If it's already approved, check how it went before pushing."
     } else {
         ""
     };
@@ -979,6 +979,18 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         .await
         .map_err(failure_message)?
         .ok_or("the proposing session is gone")?;
+    // A push during the round goes back to review now, before the user or a standing approval sees what it replaced.
+    if kind.outward() {
+        if let Err(e) = proposals::follow(state, &row).await {
+            tracing::debug!(proposal = %row.id, error = %e, "following a proposal that passed review");
+        }
+        let now = db::get_proposal(&state.db, row.id)
+            .await
+            .map_err(failure_message)?;
+        if now.is_none_or(|now| now.status != row.status || now.payload != row.payload) {
+            return Ok("Review recorded. That's the end of this review.".into());
+        }
+    }
     let review =
         json!({"verdict": verdict, "summary": summary, "findings": findings_text(&findings)});
     proposals::settle(state, &author, kind.as_ref(), row.to_api(), Some(review))

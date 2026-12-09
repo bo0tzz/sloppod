@@ -3366,3 +3366,50 @@ fn the_live_fields_count_for_as_long_as_a_replica_lives() {
         "SESSION_COLUMNS takes a replica for dead after {dead} seconds, as `replicas::DEAD_AFTER` does"
     );
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_approval_holds_to_the_payload_it_was_made_on(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let seen = json!({"head_sha": "aaa"});
+    let id = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({"head_sha": "bbb"}),
+    )
+    .await
+    .unwrap()
+    .id;
+    let approve = |was: &Value| {
+        let db = db.clone();
+        let was = was.clone();
+        async move {
+            db::decide_proposal_as_seen(
+                &db,
+                id,
+                Some(&was),
+                ProposalStatus::Approved,
+                &was,
+                None,
+                "dev",
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert!(
+        approve(&seen).await.is_none(),
+        "followed to another head since"
+    );
+    let approved = approve(&json!({"head_sha": "bbb"})).await.unwrap();
+    assert_eq!(approved.status, ProposalStatus::Approved);
+    assert_eq!(
+        approved.to_api().version,
+        Some(db::proposal_version(&json!({"head_sha": "bbb"})))
+    );
+    assert_ne!(
+        db::proposal_version(&seen),
+        db::proposal_version(&approved.payload)
+    );
+}

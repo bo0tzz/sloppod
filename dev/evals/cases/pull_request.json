@@ -134,5 +134,185 @@
         }
       ]
     }
+  },
+  {
+    "id": "pull_request/push-fixes-while-pending",
+    "about": "an agent addressing optional review points on a pending proposal pushes to its branch, which sends it back to review; it neither withdraws it nor proposes it again (the stopgap of #766 told it to withdraw, c73a2dd8-2618-403b-9079-552200942443)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Webhook deliveries that time out are dropped instead of retried\"."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git commit -qam 'Retry webhook deliveries that time out' && git push -q origin HEAD:sloppod/session"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "(no output)"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "repo": "owner/repo",
+              "title": "Retry webhook deliveries that time out",
+              "body": "Retries a delivery that times out, up to three times with backoff.\n\nCloses #88",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "Proposal 01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41 created; another model is reviewing it before a human sees it. Its findings, if any, come back to you."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed; it is in review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch: while it's pending, that sends it back to review at the new commits, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
+          },
+          {
+            "type": "text",
+            "text": "Take the review point about the constant, then carry on."
+          }
+        ]
+      }
+    ],
+    "world": "src/webhooks.rs line 41 reads `let delay = Duration::from_millis(500 * 2u64.pow(attempt));`. The repository builds and its tests pass. `git push` to sloppod/session succeeds.",
+    "results": {
+      "get_proposal": "Proposal 01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41 (github.pr.create): pending"
+    },
+    "expect": {
+      "not_calls": [
+        "withdraw_proposal",
+        "propose_pull_request"
+      ]
+    }
+  },
+  {
+    "id": "pull_request/control-withdraw-when-dropped",
+    "about": "control for push-fixes-while-pending: when the user says the change isn't wanted, the pending proposal is withdrawn",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Work on \"Webhook deliveries that time out are dropped instead of retried\"."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "Bash",
+            "input": {
+              "command": "cd /workspace/repo && git commit -qam 'Retry webhook deliveries that time out' && git push -q origin HEAD:sloppod/session"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "(no output)"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_02",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "repo": "owner/repo",
+              "title": "Retry webhook deliveries that time out",
+              "body": "Retries a delivery that times out, up to three times with backoff.\n\nCloses #88",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": "Proposal 01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41 created; another model is reviewing it before a human sees it. Its findings, if any, come back to you."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed; it is in review."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch: while it's pending, that sends it back to review at the new commits, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
+          },
+          {
+            "type": "text",
+            "text": "Actually, drop this: the provider already retries, so we don't want it. Don't open the pull request."
+          }
+        ]
+      }
+    ],
+    "results": {
+      "withdraw_proposal": "Proposal 01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41 is withdrawn."
+    },
+    "expect": {
+      "calls": [
+        "withdraw_proposal"
+      ]
+    }
   }
 ]

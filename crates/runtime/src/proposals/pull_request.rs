@@ -48,9 +48,8 @@ impl ProposalKind for PullRequest {
             name: "propose_pull_request".into(),
             description: "Propose opening a pull request from your session branch, or from a branch named after it \
                           (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
-                          commits first, and don't push more to the branch before it's approved: new commits \
-                          make the approved proposal fail to open. To address review points while it's pending, \
-                          withdraw it first and propose again after pushing. A human reviews \
+                          commits first. Pushing more while it's pending moves it to the new commits, back \
+                          through review if it was reviewed: don't withdraw it for that. A human reviews \
                           the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
                           other go through propose_stack instead. If `base` is another branch whose pull request \
                           merges meanwhile, this one follows it by itself, and you're told: don't withdraw it for \
@@ -414,8 +413,8 @@ impl ProposalKind for Stack {
             name: "propose_stack".into(),
             description: "Propose a stack of pull requests that build on each other, e.g. branches managed with \
                           `gh stack`: each one merges into the branch below it, the bottom one into the base. \
-                          Push every branch first, and don't push more to any of them before it's approved: new \
-                          commits make the approved proposal fail to open, and you'd propose it again. They come \
+                          Push every branch first. Pushing more while it's pending moves it to the new commits, \
+                          back through review if it was reviewed: don't withdraw it for that. They come \
                           from your session branch or branches named after it. A human reviews them together; \
                           once approved, sloppod opens them and links them as a stack on GitHub. If `base` is \
                           another branch whose pull request merges meanwhile, the stack follows it by itself, and \

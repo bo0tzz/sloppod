@@ -771,6 +771,10 @@ pub mod api {
         /// What it does, in a line: its kind's own summary, for a UI that doesn't know the kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub summary: Option<String>,
+        /// A digest of `payload`, which changes as an undecided proposal follows its branch: approving with it as
+        /// `seen` applies only if the proposal is still what the user saw.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub version: Option<String>,
     }
 
     /// One round of a proposal's review by another model (ADR 24).

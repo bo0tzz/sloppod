@@ -2229,8 +2229,17 @@ impl ProposalRow {
             decided_by: self.decided_by.clone(),
             review_session_id: self.review_session_id,
             summary: None,
+            version: Some(proposal_version(&self.payload)),
         }
     }
+}
+
+/// A digest of a proposal's payload: what an approval names to apply only to the proposal as its user saw it, since
+/// an undecided one follows its branch.
+pub fn proposal_version(payload: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(payload.to_string());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -2515,15 +2524,30 @@ pub async fn decide_proposal(
     reason: Option<&str>,
     decided_by: &str,
 ) -> sqlx::Result<Option<ProposalRow>> {
+    decide_proposal_as_seen(db, id, None, status, payload, reason, decided_by).await
+}
+
+/// Decides a pending proposal, if its payload is still `was` when that's given, the one decided on: one that followed
+/// its branch meanwhile is left as it is.
+pub async fn decide_proposal_as_seen(
+    db: &PgPool,
+    id: Uuid,
+    was: Option<&Value>,
+    status: ProposalStatus,
+    payload: &Value,
+    reason: Option<&str>,
+    decided_by: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "update proposals set status = $2, payload = $3, reason = $4, decided_by = $5, decided_at = now() \
-         where id = $1 and status = 'pending' returning {PROPOSAL_COLUMNS}"
+         where id = $1 and status = 'pending' and ($6::jsonb is null or payload = $6) returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(status.as_str())
     .bind(payload)
     .bind(reason)
     .bind(decided_by)
+    .bind(was)
     .fetch_optional(db)
     .await
 }
