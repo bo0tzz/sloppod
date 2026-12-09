@@ -290,8 +290,9 @@ pub mod api {
         /// there's no `read_seq`, the user hasn't read its reply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reply_seq: Option<i64>,
-        /// What the agent did last: its latest tool call's title, or the start of its latest message. Kept live, not
-        /// stored, so a list of sessions can say what each is doing without loading it.
+        /// What the agent did last: its latest tool call's title, or the start of its latest message. Kept live, and
+        /// stored by the replica that holds the session (ADR 38), so a list of sessions can say what each is doing
+        /// without loading it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub doing: Option<Doing>,
         /// How many messages wait behind the running turn.

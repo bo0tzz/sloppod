@@ -41,6 +41,13 @@ pub trait SessionStore: Send + Sync {
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool>;
     /// Keeps how far along the session's agent's latest plan is (ADR 35); says whether that changed what was kept.
     async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool>;
+    /// Stores what only the session's owner, `replica`, knows live (ADR 38), for every replica's reads of it.
+    async fn set_live(
+        &self,
+        id: Uuid,
+        replica: Option<Uuid>,
+        fields: &db::LiveFields,
+    ) -> sqlx::Result<()>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
     /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
     async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)>;
@@ -172,6 +179,15 @@ impl SessionStore for PgStore {
 
     async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool> {
         db::set_plan(&self.0, id, plan).await
+    }
+
+    async fn set_live(
+        &self,
+        id: Uuid,
+        replica: Option<Uuid>,
+        fields: &db::LiveFields,
+    ) -> sqlx::Result<()> {
+        db::set_live(&self.0, id, replica, fields).await
     }
 
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()> {
@@ -432,6 +448,19 @@ pub mod memory {
                 row.title = title.to_owned();
                 changed
             }))
+        }
+
+        async fn set_live(
+            &self,
+            id: Uuid,
+            _replica: Option<Uuid>,
+            fields: &db::LiveFields,
+        ) -> sqlx::Result<()> {
+            let fields = serde_json::to_value(fields).expect("live fields serialize");
+            if let Some(row) = self.sessions.lock().unwrap().get_mut(&id) {
+                row.live = Some(fields);
+            }
+            Ok(())
         }
 
         async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool> {

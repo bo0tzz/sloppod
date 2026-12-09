@@ -252,6 +252,7 @@ async fn main() -> anyhow::Result<()> {
         .read_sessions_from(state.db.clone(), state.texts.clone());
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
+    state.hub.set_replica(state.replica);
     state.hub.set_waker(Arc::new(move |id, why| {
         let state = waker.clone();
         Box::pin(async move { lifecycle::wake_queued(&state, id, why).await })

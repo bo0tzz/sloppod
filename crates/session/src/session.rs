@@ -541,6 +541,9 @@ pub struct Live {
     queued: StdMutex<usize>,
     /// A push of the session to its owner's UIs is due, gathering the changes to what it's doing until then.
     push_due: std::sync::atomic::AtomicBool,
+    /// What of `asks`, `commands`, `doing` and `queued` was last stored for every replica's reads (ADR 38), and when;
+    /// held while they're stored, so stores land in the order they were gathered.
+    stored: Mutex<StoredLive>,
     /// When the pod's container last ended, as the agent was last told of it ([`Hub::first_told_of_container_end`]).
     container_end_told: StdMutex<Option<DateTime<Utc>>>,
 }
@@ -583,6 +586,79 @@ const DOING_MESSAGE_CHARS: usize = 200;
 /// How long changes to what a session is doing gather before its owner's UIs are told, so a stream of message chunks
 /// and tool calls is one push a second at most.
 const DOING_PUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a session's live fields may be stored (ADR 38): no more often than its pushes gather them.
+const LIVE_STORE_EVERY: std::time::Duration = DOING_PUSH_EVERY;
+
+/// What of a session's live fields was last stored, and when.
+#[derive(Default)]
+struct StoredLive {
+    fields: Option<crate::db::LiveFields>,
+    at: Option<tokio::time::Instant>,
+}
+
+/// What came of storing a session's live fields.
+enum Stored {
+    /// They're stored as they are now: they hadn't changed, or now they are.
+    Current,
+    /// They changed, but were stored too recently to store again for this long, or storing them failed.
+    Due(std::time::Duration),
+}
+
+impl Live {
+    /// What only this hub knows of the session, as every replica's reads of it serve it (ADR 38).
+    fn fields(&self) -> crate::db::LiveFields {
+        // The queue is taken in many places, not all of which tell the UIs; read it here when it's free, and
+        // otherwise go by what was last read.
+        if let Ok(state) = self.state.try_lock() {
+            *self.queued.lock().expect("hub lock") = waiting_behind(&state.queue);
+        }
+        let (questions, permissions) = *self.asks.lock().expect("hub lock");
+        let commands = self.commands.lock().expect("hub lock").clone();
+        crate::db::LiveFields {
+            questions,
+            permissions,
+            commands: commands.as_ref().map(|c| c.running),
+            command_lines: commands.map(|c| c.lines).unwrap_or_default(),
+            doing: self
+                .doing
+                .lock()
+                .expect("hub lock")
+                .as_ref()
+                .map(Doing::to_api),
+            queued: *self.queued.lock().expect("hub lock"),
+        }
+    }
+
+    /// Stores the session's live fields for every replica's reads (ADR 38) if they changed, at most once every
+    /// [`LIVE_STORE_EVERY`].
+    async fn store(&self, store: &dyn SessionStore, replica: Option<Uuid>) -> Stored {
+        let mut stored = self.stored.lock().await;
+        let fields = self.fields();
+        if stored.fields.as_ref() == Some(&fields) {
+            return Stored::Current;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some(next) = stored.at.map(|at| at + LIVE_STORE_EVERY)
+            && next > now
+        {
+            return Stored::Due(next - now);
+        }
+        match store.set_live(self.id, replica, &fields).await {
+            Ok(()) => {
+                *stored = StoredLive {
+                    fields: Some(fields),
+                    at: Some(now),
+                };
+                Stored::Current
+            }
+            Err(e) => {
+                tracing::warn!(session = %self.id, error = %e, "storing the session's live fields");
+                Stored::Due(LIVE_STORE_EVERY)
+            }
+        }
+    }
+}
 
 impl Doing {
     /// What the agent is doing after `update`, from what it was doing; `None` when the update changes nothing.
@@ -783,6 +859,9 @@ pub struct Hub {
     traces: StdMutex<crate::traces::Traces>,
     /// Sessions whose `waiting`, phase or the like changed, for the owner's UIs: each connection reads the session
     /// and pushes it (#368). Only the id travels, so it can be sent from anywhere, sync or not.
+    /// This process as one of the runtime's replicas (ADR 38), which the live fields it stores are good for as long
+    /// as it lives; `None` (tests) stores them with no replica, good for as long as they're there.
+    replica: StdMutex<Option<Uuid>>,
     touched: broadcast::Sender<Uuid>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
     /// meanwhile.
@@ -869,11 +948,36 @@ impl Hub {
             limit_hit: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
+            replica: StdMutex::default(),
             now: StdMutex::default(),
             #[cfg(test)]
             start_gate: Gate::default(),
             #[cfg(test)]
             send_gate: Gate::default(),
+        }
+    }
+
+    /// Says which of the runtime's replicas this hub is (ADR 38), for the live fields it stores.
+    pub fn set_replica(&self, replica: Uuid) {
+        *self.replica.lock().expect("hub lock") = Some(replica);
+    }
+
+    /// What only this hub knows of the session now, before it's stored.
+    #[cfg(test)]
+    pub fn live_fields(&self, id: Uuid) -> crate::db::LiveFields {
+        self.live(id).fields()
+    }
+
+    fn replica(&self) -> Option<Uuid> {
+        *self.replica.lock().expect("hub lock")
+    }
+
+    /// Stores the session's live fields for every replica's reads (ADR 38), or, when they were stored too recently,
+    /// has them stored and pushed in a moment.
+    async fn store_live(&self, id: Uuid) {
+        let live = self.live(id);
+        if let Stored::Due(_) = live.store(&*self.store, self.replica()).await {
+            self.push_soon(id);
         }
     }
 
@@ -1060,6 +1164,7 @@ impl Hub {
                     doing: StdMutex::default(),
                     queued: StdMutex::default(),
                     push_due: Default::default(),
+                    stored: Mutex::default(),
                     container_end_told: StdMutex::default(),
                 })
             })
@@ -1131,6 +1236,7 @@ impl Hub {
 
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
+        self.store_live(id).await;
         if let Some(row) = self.store.set_phase(id, phase).await? {
             let _ = self.touched.send(id);
             self.broadcast(
@@ -1175,6 +1281,7 @@ impl Hub {
     }
 
     pub async fn broadcast_session(&self, id: Uuid) {
+        self.store_live(id).await;
         let _ = self.touched.send(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(
@@ -1281,7 +1388,8 @@ impl Hub {
         self.push_soon(id);
     }
 
-    /// Has the owner's UIs told of the session in a moment, once for whatever changes meanwhile.
+    /// Has the session's live fields stored (ADR 38) and its owner's UIs told of it in a moment, once for whatever
+    /// changes meanwhile.
     fn push_soon(&self, id: Uuid) {
         let live = self.live(id);
         if !live
@@ -1289,10 +1397,19 @@ impl Hub {
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             let touched = self.touched.clone();
+            let store = self.store.clone();
+            let replica = self.replica();
             tokio::spawn(async move {
-                tokio::time::sleep(DOING_PUSH_EVERY).await;
-                live.push_due
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let mut wait = DOING_PUSH_EVERY;
+                loop {
+                    tokio::time::sleep(wait).await;
+                    live.push_due
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    match live.store(&*store, replica).await {
+                        Stored::Current => break,
+                        Stored::Due(more) => wait = more,
+                    }
+                }
                 let _ = touched.send(live.id);
             });
         }
@@ -1357,6 +1474,7 @@ impl Hub {
             resolved
         };
         self.resolve_permissions(id, resolved);
+        self.store_live(id).await;
     }
 
     /// Tells the UIs that these permission requests are no longer open.
@@ -1405,8 +1523,8 @@ impl Hub {
         }
     }
 
-    /// The session as the API and its UIs see it: its row, with what's only known live, the agent's running
-    /// commands (#413).
+    /// The session as the API and its UIs see it: its row, with what its owner stored of what only it knows live
+    /// (ADR 38), so any replica can serve it.
     pub async fn session_api(&self, row: &crate::db::SessionRow) -> sloppod_protocol::api::Session {
         let mut session = row.to_api();
         session.unschedulable = self
@@ -1435,33 +1553,6 @@ impl Hub {
             tracing::warn!(session = %row.id, error = %e, "counting the session's pending proposals");
             0
         });
-        let live = self
-            .sessions
-            .lock()
-            .expect("hub lock")
-            .get(&row.id)
-            .cloned();
-        if let Some(live) = live {
-            let (questions, permissions) = *live.asks.lock().expect("hub lock");
-            session.waiting.questions = questions;
-            session.waiting.permissions = permissions;
-            if let Some(commands) = live.commands.lock().expect("hub lock").clone() {
-                session.commands = Some(commands.running);
-                session.command_lines = commands.lines;
-            }
-            session.doing = live
-                .doing
-                .lock()
-                .expect("hub lock")
-                .as_ref()
-                .map(Doing::to_api);
-            // The queue is taken in many places, not all of which tell the UIs; read it here when it's free, and
-            // otherwise go by what was last read.
-            if let Ok(state) = live.state.try_lock() {
-                *live.queued.lock().expect("hub lock") = waiting_behind(&state.queue);
-            }
-            session.queued = *live.queued.lock().expect("hub lock");
-        }
         session.work_item = self
             .store
             .work_item(row.id, &row.owner)
@@ -2180,6 +2271,7 @@ impl Hub {
         };
         self.broadcast(id, UiEvent::Notification { seq: None, message });
         if changed {
+            self.store_live(id).await;
             let _ = self.touched.send(id);
         }
     }
@@ -2207,6 +2299,7 @@ impl Hub {
             resolved
         };
         self.resolve_permissions(id, resolved);
+        self.store_live(id).await;
     }
 
     /// Handles a notification from the agent on `agent`. One from a link since replaced is stale, from an agent the
