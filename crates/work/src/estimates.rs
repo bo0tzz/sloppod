@@ -291,7 +291,8 @@ impl Embeddings {
 /// and failed ones included, by the database's clock. A call refused for one of its texts is made again a text at a
 /// time, so a call of more than one text takes at most half of the room left in the window, to leave room for that
 /// (and one refused on its own isn't made again). A text refused on its own is kept as an
-/// empty vector, and sent again only once it changes or [`REFUSED_FOR`] has passed; its item's candidates are ranked
+/// empty vector, as is one answered with a vector without a direction (zero, or not finite), and sent again only once
+/// it changes or [`REFUSED_FOR`] has passed; its item's candidates are ranked
 /// by their words meanwhile. Returns how many it embedded.
 pub async fn embed(
     db: &PgPool,
@@ -361,11 +362,14 @@ pub async fn embed(
                 embeddings.dimensions
             );
         }
-        if let Some(vector) = &vector
-            && (vector.iter().any(|x| !x.is_finite()) || vector.iter().all(|x| *x == 0.0))
-        {
-            anyhow::bail!("the endpoint answered with a vector that has no direction");
-        }
+        // One without a direction can't be compared: kept as refused, so it's tried again in a day and others go on.
+        let vector = vector.filter(|v| {
+            let usable = v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0);
+            if !usable {
+                tracing::warn!(%item, "the embeddings endpoint answered a work item with a vector without a direction");
+            }
+            usable
+        });
         sqlx::query(
             "insert into work_item_embeddings (item_id, hash, vector) values ($1, $2, $3) \
              on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector, \

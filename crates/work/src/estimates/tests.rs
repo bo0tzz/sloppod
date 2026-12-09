@@ -499,7 +499,11 @@ async fn the_starting_estimate_is_what_the_linking_transaction_saw(db: PgPool) {
     assert!(claim(&db, open, now).await.unwrap());
     keep(&db, &asking(open), 16.0).await.unwrap();
     let session = sloppod_db::test_util::session(&db, "dev").await;
-    // The link's transaction notes the start, and while it's still open the tenth's cost and a fresh answer land.
+    // What it shows is read before the link's transaction, and while the link is made the tenth's cost and a fresh
+    // answer land.
+    let started = costs::starting(&db, open).await.unwrap().unwrap();
+    costed(&db, done[9], 4.0).await;
+    keep(&db, &asking(open), 32.0).await.unwrap();
     let mut tx = db.begin().await.unwrap();
     sqlx::query(
         "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'related')",
@@ -510,15 +514,99 @@ async fn the_starting_estimate_is_what_the_linking_transaction_saw(db: PgPool) {
     .execute(&mut *tx)
     .await
     .unwrap();
-    costs::note_start(&mut tx, open).await.unwrap();
-    costed(&db, done[9], 4.0).await;
-    keep(&db, &asking(open), 32.0).await.unwrap();
+    costs::note_start(&mut tx, open, started).await.unwrap();
     tx.commit().await.unwrap();
     costs::note_started(&db, now - Duration::hours(1))
         .await
         .unwrap();
 
     assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn the_starting_estimate_is_from_before_the_link_splits_a_sessions_spend(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let mut last = Uuid::nil();
+    for n in 1..=11 {
+        last = item(&db, graph, None, &format!("done {n}"), "work").await;
+        costed(&db, last, n as f64).await;
+    }
+    // The open item's first session is the one that did the $11 item, whose spend it now shares.
+    let session: Uuid =
+        sqlx::query_scalar("select session_id from work_session_items where item_id = $1")
+            .bind(last)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    let open = item(&db, graph, None, "open", "to do").await;
+    assert_eq!(
+        costs::load(&db, graph)
+            .await
+            .unwrap()
+            .estimate(open)
+            .unwrap()
+            .usd,
+        6.0
+    );
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Related,
+    };
+    crate::add_link(&db, DEV, open, &new).await.unwrap();
+    assert_eq!(
+        costs::load(&db, graph)
+            .await
+            .unwrap()
+            .estimate(open)
+            .unwrap()
+            .usd,
+        5.5
+    );
+
+    assert_eq!(started_with(&db, open).await, (Some(6.0), None));
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn a_vector_without_a_direction_is_kept_as_refused_and_the_others_go_on(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let nowhere = item(&db, graph, None, "Points nowhere", "").await;
+    costed(&db, nowhere, 4.0).await;
+    for n in 0..11 {
+        let id = item(&db, graph, None, &format!("done {n}"), "").await;
+        costed(&db, id, 4.0).await;
+    }
+    let meanings = Meanings::new();
+    assert_eq!(
+        embed(&db, &meanings.endpoint(2), 100, Duration::minutes(1))
+            .await
+            .unwrap(),
+        12
+    );
+    let (empty, full): (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where cardinality(vector) = 0), \
+           count(*) filter (where cardinality(vector) = 2) from work_item_embeddings",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!((empty, full), (1, 11));
+    // Not sent again within the day.
+    let before = meanings.sent.load(std::sync::atomic::Ordering::Relaxed);
+    a_minute_passes(&db).await;
+    embed(&db, &meanings.endpoint(2), 100, Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        meanings.sent.load(std::sync::atomic::Ordering::Relaxed),
+        before
+    );
 }
 
 async fn started_with(db: &PgPool, item: Uuid) -> (Option<f64>, Option<f64>) {
@@ -671,6 +759,9 @@ impl Embedder for Meanings {
             .map(|text| {
                 let text = text.to_lowercase();
                 let mut vector = vec![0.0; size];
+                if text.contains("nowhere") {
+                    return vector;
+                }
                 vector[usize::from(!(text.contains("log") || text.contains("auth")))] = 1.0;
                 vector
             })

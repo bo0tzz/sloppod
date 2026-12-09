@@ -408,29 +408,52 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
     Ok(rows.into_iter().collect())
 }
 
-/// Keeps `item`'s estimate as its work starts, in the transaction that links its first session: the graph and the
-/// model's figure as that transaction sees them, which is what the item showed. [`note_started`] notes those this missed.
-pub async fn note_start(db: &mut PgConnection, item: Uuid) -> sqlx::Result<()> {
-    let first: Option<(Uuid, i64)> = sqlx::query_as(
-        "select i.graph_id, (select count(*) from work_session_items w where w.item_id = i.id) from work_items i \
-         where i.id = $1 and not exists (select 1 from work_item_costs c where c.item_id = i.id)",
+/// What an item shows as its work is about to start: the combined estimate and the model's, read from one snapshot of
+/// the graph, before its first session is linked. `None` once it has had a session, or its start was noted.
+pub async fn starting(db: &PgPool, item: Uuid) -> sqlx::Result<Option<Started>> {
+    let mut snapshot = db.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read, read only")
+        .execute(&mut *snapshot)
+        .await?;
+    let graph: Option<Uuid> = sqlx::query_scalar(
+        "select i.graph_id from work_items i where i.id = $1 \
+         and not exists (select 1 from work_session_items w where w.item_id = i.id) \
+         and not exists (select 1 from work_item_costs c where c.item_id = i.id)",
     )
     .bind(item)
-    .fetch_optional(&mut *db)
+    .fetch_optional(&mut *snapshot)
     .await?;
-    let Some((graph, 1)) = first else {
-        return Ok(());
+    let Some(graph) = graph else {
+        return Ok(None);
     };
-    let costs = load_in(&mut *db, graph).await?;
+    let costs = load_in(&mut snapshot, graph).await?;
+    snapshot.commit().await?;
     let model = costs.model(item);
+    Ok(Some(Started {
+        usd: costs.estimate_with(item, model).map(|e| e.usd),
+        model,
+    }))
+}
+
+/// An item's estimates as its work started.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Started {
+    pub usd: Option<f64>,
+    pub model: Option<f64>,
+}
+
+/// Keeps what [`starting`] read as `item`'s estimate as its work starts, in the transaction that links its first
+/// session. [`note_started`] notes those this missed.
+pub async fn note_start(db: &mut PgConnection, item: Uuid, started: Started) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, $2, $3) \
+        "insert into work_item_costs (item_id, started_usd, started_model_usd) \
+         select $1, $2, $3 where (select count(*) from work_session_items w where w.item_id = $1) = 1 \
          on conflict do nothing",
     )
     .bind(item)
-    .bind(costs.estimate_with(item, model).map(|e| e.usd))
-    .bind(model)
-    .execute(&mut *db)
+    .bind(started.usd)
+    .bind(started.model)
+    .execute(db)
     .await?;
     Ok(())
 }
