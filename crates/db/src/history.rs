@@ -1592,7 +1592,10 @@ async fn search(
                 ));
             }
         }
-        let behind = semantic.behind(db, &ids).await?;
+        // The reader's own session is nearly always the one behind, by its last few messages, and `sessions_read`
+        // reads those anyway.
+        let others: Vec<Uuid> = ids.iter().copied().filter(|id| *id != reader.id).collect();
+        let behind = semantic.behind(db, &others).await?;
         if behind > 0 {
             incomplete.push_str(&format!(
                 "\n{behind} of the {} sessions searched aren't embedded yet, so related wording may miss some of their messages.\n",
@@ -2357,22 +2360,30 @@ mod db_tests {
         let Some(semantic) = crate::semantic::tests::on_topics(&db).await else {
             return;
         };
-        let me = make(&db, "alice", "me", None, vec![]).await;
-        let login = say(&db, &me, "user", "the login page rejects my password again").await;
+        // The messages are another session's: a search doesn't count its own session as behind.
+        let me = make(&db, "alice", "me", Some("a/one"), vec![history()]).await;
+        let writer = make(&db, "alice", "writer", Some("a/one"), vec![]).await;
+        let login = say(
+            &db,
+            &writer,
+            "user",
+            "the login page rejects my password again",
+        )
+        .await;
         let helm = say(
             &db,
-            &me,
+            &writer,
             "agent",
             "The helm chart deploys the runtime with its values",
         )
         .await;
-        let settled = (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        let settled = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
         date(&db, login, &settled).await;
         date(&db, helm, &settled).await;
-        let search = |query: &'static str| {
-            let (db, semantic, me) = (db.clone(), semantic.clone(), me.clone());
+        let search_as = |reader: &SessionRow, query: &'static str| {
+            let (db, semantic, reader) = (db.clone(), semantic.clone(), reader.clone());
             async move {
-                let fresh = db::get_session(&db, me.id).await.unwrap().unwrap();
+                let fresh = db::get_session(&db, reader.id).await.unwrap().unwrap();
                 call(
                     &db,
                     Some(&semantic),
@@ -2384,13 +2395,16 @@ mod db_tests {
                 .unwrap()
             }
         };
+        let search = |query: &'static str| search_as(&me, query);
 
         let before = search("authentication").await;
         assert!(
-            before.contains("1 of the 1 sessions searched aren't embedded yet"),
+            before.contains("1 of the 2 sessions searched aren't embedded yet"),
             "{before}"
         );
         assert!(!before.contains(&format!("#{login} ")), "{before}");
+        let own = search_as(&writer, "authentication").await;
+        assert!(!own.contains("aren't embedded yet"), "{own}");
 
         let mut backoff = crate::semantic::Backoff::new(
             std::time::Duration::from_millis(1),
@@ -2400,21 +2414,24 @@ mod db_tests {
         // A message that's still coming in waits, and isn't counted as behind.
         let tool = db::append_event(
             &db,
-            me.id,
+            writer.id,
             &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
         )
         .await
         .unwrap()
         .0;
         assert!(tool > helm);
-        say(
+        let recent = say(
             &db,
-            &me,
+            &writer,
             "agent",
             "and the postgres table for the sign in credentials",
         )
         .await;
         assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 0);
+        // Nor is one that has settled but is within the worker's normal lag.
+        let lag = (Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
+        date(&db, recent, &lag).await;
 
         let found = search("authentication").await;
         let [Some(near), far] = places(&found, &[login, helm])[..] else {
