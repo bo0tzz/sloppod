@@ -3400,6 +3400,17 @@ impl Hub {
         self.tell_once(id, text, None, true, Some(receipt)).await
     }
 
+    /// News the agent needn't act on, as [`Hub::notify_info`] tells it, that must land once, as [`Hub::notify_once`]
+    /// says.
+    pub async fn notify_info_once(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        receipt: &Receipt,
+    ) -> bool {
+        self.tell_once(id, text, None, false, Some(receipt)).await
+    }
+
     async fn tell_once(
         self: &Arc<Self>,
         id: Uuid,
