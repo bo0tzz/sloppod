@@ -541,16 +541,24 @@ async fn main() -> anyhow::Result<()> {
         sessions_listener,
         sessions.into_make_service_with_connect_info::<SocketAddr>(),
     );
+    let mut runs_stopped = true;
     tokio::select! {
         result = http => result?,
         result = sessions => result?,
         result = authz => result??,
-        () = stopping(&state) => {}
+        stopped = stopping(&state) => runs_stopped = stopped,
     }
     // The heartbeat stops first, or it would write the row again after it was deleted.
     heartbeat.abort();
     let _ = heartbeat.await;
-    replicas::deregister(&state.db, state.replica).await;
+    if runs_stopped {
+        replicas::deregister(&state.db, state.replica).await;
+    } else {
+        // Deregistering would free the leases of the job runs still going; the row lapses once the process is gone.
+        tracing::warn!(
+            "job runs still going; leaving the replica's row to lapse rather than deregistering"
+        );
+    }
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
@@ -559,15 +567,14 @@ async fn main() -> anyhow::Result<()> {
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones
 /// are refused meanwhile, and the agents try those again against the next runtime.
-async fn stopping(state: &AppState) {
+async fn stopping(state: &AppState) -> bool {
     let mut terminate = match tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::terminate(),
     ) {
         Ok(signal) => signal,
         Err(e) => {
             tracing::warn!(error = %e, "listening for SIGTERM; a stop won't wait for model answers");
-            std::future::pending::<()>().await;
-            return;
+            return std::future::pending::<bool>().await;
         }
     };
     tokio::select! {
@@ -579,14 +586,18 @@ async fn stopping(state: &AppState) {
     let (db, replica) = (state.db.clone(), state.replica);
     let handoff = tokio::spawn(async move {
         replicas::drain(db.clone(), replica).await;
-        // A run still going keeps its lease until the replica deregisters on its way out.
-        if jobs::RUNS.stop(Duration::from_secs(20)).await {
+        // Before any lease goes: the replica that takes the gauges over reports them from then on.
+        metrics::stop_reporting();
+        // A run still going keeps its lease until the process is gone.
+        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await;
+        if stopped {
             jobs::release(&db, replica).await;
         } else {
             tracing::warn!(
-                "job runs didn't finish in time; their leases go as the replica deregisters"
+                "job runs didn't finish in time; their leases lapse once the process is gone"
             );
         }
+        stopped
     });
     let open = state.inference_streams.open();
     tracing::info!(open, "stopping; letting model answers in flight finish");
@@ -598,7 +609,7 @@ async fn stopping(state: &AppState) {
         );
     }
     // Before the replica deregisters, which frees its leases too.
-    let _ = handoff.await;
+    handoff.await.unwrap_or(false)
 }
 
 /// How long nothing needs a session before the hub drops its live state (ADR 38).

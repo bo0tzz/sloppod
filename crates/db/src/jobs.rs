@@ -85,17 +85,30 @@ impl Lease {
             }
         }
     }
+
+    /// Whether the replica holds the lease and is sure to for at least `ahead` ([`holds_for`]). A failure to tell counts
+    /// as not.
+    pub async fn holds_for(&self, ahead: std::time::Duration) -> bool {
+        match holds_for(&self.db, self.job.name(), self.replica, self.epoch, ahead).await {
+            Ok(holds) => holds,
+            Err(e) => {
+                tracing::warn!(job = self.job.name(), error = %e, "checking a job's lease");
+                false
+            }
+        }
+    }
 }
 
 /// The epoch of the lease on `job` that `replica` holds: its own, or a free one it claims now. A lease is free when it
 /// was never taken, was released, or its replica is dead. The replica takes a free one only while it's alive, not
 /// draining, and holds no more leases than any other live replica that isn't draining, so the jobs are shared out.
 pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<i64>> {
-    // Its own only while it counts as alive: one whose heartbeat lapsed runs nothing, whether or not another has
-    // taken the lease yet.
+    // Its own only while it counts as alive and isn't draining: one whose heartbeat lapsed runs nothing, whether or not
+    // another has taken the lease yet; a draining one starts nothing new.
     let held: Option<i64> = sqlx::query_scalar(
         "select j.epoch from job_leases j join runtime_replicas r on r.id = j.replica_id
-         where j.name = $1 and j.replica_id = $2 and r.heartbeat_at > now() - make_interval(secs => $3)",
+         where j.name = $1 and j.replica_id = $2 and not r.draining
+           and r.heartbeat_at > now() - make_interval(secs => $3)",
     )
     .bind(job)
     .bind(replica)
@@ -140,6 +153,18 @@ pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<
 /// Whether `replica` still holds the lease on `job` it took at `epoch`: nobody claimed it since, it wasn't released,
 /// and the replica still counts as alive.
 pub async fn current(db: &PgPool, job: &str, replica: Uuid, epoch: i64) -> sqlx::Result<bool> {
+    holds_for(db, job, replica, epoch, std::time::Duration::ZERO).await
+}
+
+/// Whether `replica` holds the lease on `job` it took at `epoch` ([`current`]), and is sure to for at least `ahead`,
+/// whatever happens to its heartbeat meanwhile: nobody can take it before its heartbeat is [`DEAD_AFTER`] old.
+pub async fn holds_for(
+    db: &PgPool,
+    job: &str,
+    replica: Uuid,
+    epoch: i64,
+    ahead: std::time::Duration,
+) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "select exists (select 1 from job_leases j join runtime_replicas r on r.id = j.replica_id
          where j.name = $1 and j.replica_id = $2 and j.epoch = $3
@@ -148,7 +173,7 @@ pub async fn current(db: &PgPool, job: &str, replica: Uuid, epoch: i64) -> sqlx:
     .bind(job)
     .bind(replica)
     .bind(epoch)
-    .bind(DEAD_AFTER.as_secs_f64())
+    .bind(DEAD_AFTER.saturating_sub(ahead).as_secs_f64())
     .fetch_one(db)
     .await
 }
@@ -252,6 +277,11 @@ mod tests {
         let (a, b) = (replica(&db).await, replica(&db).await);
         take(&db, "j1", a).await.unwrap().unwrap();
         replicas::drain(&db, a).await.unwrap();
+        assert_eq!(
+            take(&db, "j1", a).await.unwrap(),
+            None,
+            "draining, it starts nothing new"
+        );
         assert_eq!(release(&db, a).await.unwrap(), 1);
         assert_eq!(take(&db, "j1", a).await.unwrap(), None);
         assert!(!current(&db, "j1", a, 1).await.unwrap());
@@ -331,5 +361,23 @@ mod tests {
             *held.entry(holder(&db, job).await.unwrap()).or_default() += 1;
         }
         assert_eq!((held[&a], held[&b]), (3, 3), "{held:?}");
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_lease_is_sure_for_as_long_as_the_heartbeat_has_left(db: PgPool) {
+        let a = replica(&db).await;
+        take(&db, "gauges", a).await.unwrap().unwrap();
+        let ahead = std::time::Duration::from_secs(10);
+        assert!(holds_for(&db, "gauges", a, 1, ahead).await.unwrap());
+        sqlx::query("update runtime_replicas set heartbeat_at = now() - interval '12 seconds' where id = $1")
+            .bind(a)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(current(&db, "gauges", a, 1).await.unwrap(), "still its own");
+        assert!(
+            !holds_for(&db, "gauges", a, 1, ahead).await.unwrap(),
+            "but another could take it within 10 s"
+        );
     }
 }

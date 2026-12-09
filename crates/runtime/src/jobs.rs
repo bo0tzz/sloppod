@@ -135,6 +135,10 @@ impl Runs {
                 let Some(lease) = schedule.due(&db, replica).await else {
                     continue;
                 };
+                // Asked again after the wait for the lease: a stop that came meanwhile starts nothing.
+                if *stop.borrow() {
+                    return;
+                }
                 // Not cancelled by a stop: a run part way through changing a session (a park) gets to finish it.
                 schedule.finished(run(lease).await);
             }
@@ -389,5 +393,40 @@ mod tests {
         });
         first.recv().await.unwrap();
         assert!(!runs.stop(Duration::from_millis(200)).await);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn a_stop_while_waiting_for_the_lease_starts_nothing(db: PgPool) {
+        let a = replica(&db).await;
+        // Holds back claims, so the run's schedule waits for its lease.
+        let mut claims = db.begin().await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('sloppod.job_leases', 0))")
+            .execute(&mut *claims)
+            .await
+            .unwrap();
+        let runs = std::sync::Arc::new(Runs::default());
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let started = started.clone();
+            let schedule = Schedule::new(Job::Room, Some(Duration::from_secs(1)));
+            runs.spawn(db.clone(), a, schedule, move |_| {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { true }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopping = {
+            let runs = runs.clone();
+            tokio::spawn(async move { runs.stop(Duration::from_secs(10)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        claims.commit().await.unwrap();
+        assert!(stopping.await.unwrap());
+        assert!(take(&db, a, Job::Room).await.is_some(), "it got the lease");
+        assert_eq!(
+            started.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "but ran nothing"
+        );
     }
 }
