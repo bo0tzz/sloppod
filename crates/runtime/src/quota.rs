@@ -2,6 +2,8 @@
 //! sessions' `usage_update`s; a ChatGPT login's are read from ChatGPT, since codex-acp doesn't report them. Reading
 //! and keeping the reports is `sloppod_accounts::quota`'s, re-exported here.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sloppod_protocol::api::Quota;
@@ -49,26 +51,30 @@ pub async fn forward(
 
 /// Announces quotas when a reset passes: a limit that ends, or a window that starts over, changes what the quota
 /// says without anything being reported. Sleeps until the earliest reset of any quota, and plans again on every
-/// change, which may bring an earlier one.
+/// change, which may bring an earlier one, and every minute, for resets another replica learned of (ADR 38).
+///
+/// Every replica does this, and tells its own UIs. Which resets passed is read from the quotas as they stood when it
+/// last looked, so a reset is found whichever replica's poll stored it; the first replica to record a reset as
+/// announced announces it, so it's announced once.
 pub fn announce_resets(state: &AppState) {
     let state = state.clone();
     let mut changes = state.quotas.subscribe();
     tokio::spawn(async move {
         let mut pending = Vec::new();
+        let mut since = Utc::now();
         loop {
             let now = Utc::now();
-            let planned = match all(&state.db, now).await {
-                Ok(quotas) => quotas,
+            let next = match all(&state.db, now).await {
+                Ok(quotas) => quotas.iter().filter_map(|(_, q)| next_reset(q)).min(),
                 Err(e) => {
                     tracing::warn!(error = %e, "listing quotas for their resets");
-                    Vec::new()
+                    None
                 }
             };
-            let next = planned.iter().filter_map(|(_, q)| next_reset(q)).min();
-            // Without a reset to wait for, a change still wakes it; once an hour it looks again regardless.
             let wait = next
                 .map(|at| (at - now).to_std().unwrap_or_default())
-                .unwrap_or(std::time::Duration::from_secs(3600))
+                .unwrap_or(REPLAN)
+                .min(REPLAN)
                 + std::time::Duration::from_secs(1);
             // Resets it couldn't record are tried again soon.
             let wait = if pending.is_empty() {
@@ -80,31 +86,18 @@ pub fn announce_resets(state: &AppState) {
                 _ = tokio::time::sleep(wait) => false,
                 change = changes.recv() => matches!(change, Err(broadcast::error::RecvError::Closed)),
             };
-            // However it woke: what's planned next is listed as it stands then, which no longer shows a reset that
-            // has passed, so a reset that passed meanwhile is taken now, and kept until it's recorded as announced.
-            // Every replica plans the resets and tells its own UIs; the first to record a reset announces it (ADR 38),
-            // so it's announced once, by whichever replica is alive to see it pass.
             let now = Utc::now();
-            for (owner, quota) in due(&planned, now) {
-                pending.extend(
-                    passed(owner, quota, now)
-                        .into_iter()
-                        .map(|(what, at, event)| Reset {
-                            credential: quota.credential_id,
-                            what,
-                            at,
-                            event,
-                        }),
-                );
-            }
-            announce_pending(&state.db, &mut pending, now, |event| {
-                state.events.emit_unattached(event)
-            })
-            .await;
-            for (owner, quota) in due(&planned, now) {
-                if let Ok(fresh) = for_credential(&state.db, quota.credential_id, now).await {
-                    state.quotas.send(owner, quota.credential_id, fresh);
+            match passed_since(&state.db, since, now).await {
+                Ok(passed) => {
+                    since = now;
+                    for (owner, credential) in announce(&state, &mut pending, passed, now).await {
+                        if let Ok(fresh) = for_credential(&state.db, credential, now).await {
+                            state.quotas.send(&owner, credential, fresh);
+                        }
+                    }
                 }
+                // Looked at again from the same time next round, so nothing that passed meanwhile is missed.
+                Err(e) => tracing::warn!(error = %e, "listing quotas for the resets that passed"),
             }
             if closed {
                 return;
@@ -112,6 +105,54 @@ pub fn announce_resets(state: &AppState) {
         }
     });
 }
+
+/// Adds the resets that passed to those pending, and announces what it can; says whose quotas changed.
+async fn announce(
+    state: &AppState,
+    pending: &mut Vec<Reset>,
+    passed: Vec<(String, Reset)>,
+    now: DateTime<Utc>,
+) -> BTreeSet<(String, Uuid)> {
+    let mut changed = BTreeSet::new();
+    for (owner, reset) in passed {
+        changed.insert((owner, reset.credential));
+        pending.push(reset);
+    }
+    announce_pending(&state.db, pending, now, |event| {
+        state.events.emit_unattached(event)
+    })
+    .await;
+    changed
+}
+
+/// The resets that passed after `since`, up to `now`, with whose quota each is: read from the quotas as they stood at
+/// `since`, so one stored meanwhile by any replica counts.
+async fn passed_since(
+    db: &sqlx::PgPool,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Vec<(String, Reset)>> {
+    let was = all(db, since).await?;
+    Ok(due(&was, now)
+        .flat_map(|(owner, quota)| {
+            passed(owner, quota, now)
+                .into_iter()
+                .map(|(what, at, event)| {
+                    let reset = Reset {
+                        credential: quota.credential_id,
+                        what,
+                        at,
+                        event,
+                    };
+                    (owner.clone(), reset)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
+/// How often it plans again regardless: another replica's poll may have stored a reset this one wasn't told of.
+const REPLAN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How soon resets it couldn't record as announced are tried again.
 const RETRY_RESETS: std::time::Duration = std::time::Duration::from_secs(30);
@@ -205,8 +246,14 @@ pub async fn announce(state: &AppState, credential: &CredentialRow) {
     }
 }
 
-async fn record(state: &AppState, credential: Uuid, owner: &str, observation: Observation) {
-    let changed = match store(&state.db, credential, &observation).await {
+async fn record(
+    state: &AppState,
+    lease: Option<&sloppod_db::jobs::Lease>,
+    credential: Uuid,
+    owner: &str,
+    observation: Observation,
+) {
+    let changed = match store_under(&state.db, lease, credential, &observation).await {
         Ok(changed) => changed,
         Err(e) => {
             tracing::warn!(%credential, error = %e, "keeping a credential's quota");
@@ -262,7 +309,9 @@ pub async fn seen(
         .used_as_of(&session, CLAUDE, attached)
         .await
     {
-        Ok(Some(credential)) => record(state, credential.id, &credential.owner, observation).await,
+        Ok(Some(credential)) => {
+            record(state, None, credential.id, &credential.owner, observation).await
+        }
         Ok(None) => {}
         Err(e) => {
             tracing::warn!(session = %session.session_id, error = %e, "finding the Claude credential a session used")
@@ -319,15 +368,8 @@ async fn read_chatgpt_of(
         .json()
         .await?;
     match from_codex(&usage, at) {
-        Ok(Some(observation)) => {
-            // A replica that lost the job while the request was out leaves keeping it to the one that took it.
-            if let Some(lease) = lease
-                && !lease.current().await
-            {
-                return Ok(());
-            }
-            record(state, login.id, &login.owner, observation).await
-        }
+        // A replica that lost the job while the request was out keeps nothing: the lease is checked where it's kept.
+        Ok(Some(observation)) => record(state, lease, login.id, &login.owner, observation).await,
         Ok(None) => {}
         Err(e) => anyhow::bail!("ChatGPT's report wasn't as expected, so it's ignored: {e}"),
     }
@@ -489,5 +531,40 @@ mod tests {
         let mut other = vec![reset()];
         announce_pending(&db, &mut other, now, |_| announced += 1).await;
         assert_eq!((announced, other.len()), (1, 0));
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn a_reset_another_replica_stored_is_found_after_it_passes(db: sqlx::PgPool) {
+        // This replica last looked at `since`; the poller, on another replica, stored a window resetting a minute later
+        // and stopped before it passed.
+        let since = Utc::now();
+        let credential = sloppod_db::test_util::credential(&db, "dev", "claude").await;
+        let observation = Observation {
+            observed_at: since + chrono::Duration::seconds(5),
+            limited: false,
+            resets_at: None,
+            windows: [(
+                "five_hour".to_owned(),
+                Window {
+                    utilization: Some(0.9),
+                    resets_at: Some(since + chrono::Duration::minutes(1)),
+                    status: QuotaStatus::Allowed,
+                },
+            )]
+            .into(),
+        };
+        store(&db, credential, &observation).await.unwrap();
+        let before = passed_since(&db, since, since + chrono::Duration::seconds(30))
+            .await
+            .unwrap();
+        assert!(before.is_empty(), "not yet");
+        let after = passed_since(&db, since, since + chrono::Duration::minutes(2))
+            .await
+            .unwrap();
+        let found: Vec<_> = after
+            .iter()
+            .map(|(owner, r)| (owner.as_str(), r.credential, r.what.as_str()))
+            .collect();
+        assert_eq!(found, [("dev", credential, "five_hour")]);
     }
 }

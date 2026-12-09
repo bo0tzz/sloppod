@@ -71,9 +71,17 @@ impl Schedule {
 
     /// Tries for the job's lease, and gives it if the job is due to run under it.
     pub async fn due(&mut self, db: &PgPool, replica: Uuid) -> Option<Lease> {
-        let Some(lease) = take(db, replica, self.job).await else {
-            self.held = None;
-            return None;
+        let lease = match Lease::try_take(db, replica, self.job).await {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                self.held = None;
+                return None;
+            }
+            // Not known either way: the epoch it last held is kept, so the same lease found again isn't taken anew.
+            Err(e) => {
+                tracing::warn!(job = self.job.name(), error = %e, "taking a job's lease");
+                return None;
+            }
         };
         let now = Instant::now();
         let taken = self.held != Some(lease.epoch);
@@ -427,6 +435,24 @@ mod tests {
             started.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "but ran nothing"
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn a_lookup_that_failed_doesnt_make_the_same_lease_new(db: PgPool) {
+        let a = replica(&db).await;
+        let mut listener = Schedule::new(Job::Listener, None);
+        assert!(listener.due(&db, a).await.is_some());
+        listener.finished(true);
+        let down = sqlx::postgres::PgPoolOptions::new()
+            .connect_with((*db.connect_options()).clone())
+            .await
+            .unwrap();
+        down.close().await;
+        assert!(listener.due(&down, a).await.is_none());
+        assert!(
+            listener.due(&db, a).await.is_none(),
+            "the lease it held all along, written already"
         );
     }
 }

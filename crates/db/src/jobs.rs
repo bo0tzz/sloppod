@@ -60,18 +60,23 @@ impl Lease {
     /// The lease on `job` that `replica` holds, its own or a free one it takes now ([`take`]). A failure is logged, and
     /// counts as not holding it.
     pub async fn take(db: &PgPool, replica: Uuid, job: Job) -> Option<Self> {
-        match take(db, job.name(), replica).await {
-            Ok(epoch) => epoch.map(|epoch| Self {
-                db: db.clone(),
-                job,
-                replica,
-                epoch,
-            }),
+        match Self::try_take(db, replica, job).await {
+            Ok(lease) => lease,
             Err(e) => {
                 tracing::warn!(job = job.name(), error = %e, "taking a job's lease");
                 None
             }
         }
+    }
+
+    /// [`Lease::take`], telling a failure from not holding it.
+    pub async fn try_take(db: &PgPool, replica: Uuid, job: Job) -> sqlx::Result<Option<Self>> {
+        Ok(take(db, job.name(), replica).await?.map(|epoch| Self {
+            db: db.clone(),
+            job,
+            replica,
+            epoch,
+        }))
     }
 
     /// Whether the replica still holds the lease it took: nobody took it over and it wasn't released. A run checks it
@@ -84,6 +89,24 @@ impl Lease {
                 false
             }
         }
+    }
+
+    /// Inside a transaction that records what a run did: whether the replica still holds the lease, holding it until
+    /// the transaction ends, so nobody can take it over or release it in between. The run records nothing if not.
+    pub async fn fence(&self, tx: &mut sqlx::PgConnection) -> sqlx::Result<bool> {
+        let held: Option<i32> = sqlx::query_scalar(
+            "select 1 from job_leases j join runtime_replicas r on r.id = j.replica_id
+             where j.name = $1 and j.replica_id = $2 and j.epoch = $3
+               and r.heartbeat_at > now() - make_interval(secs => $4)
+             for share of j",
+        )
+        .bind(self.job.name())
+        .bind(self.replica)
+        .bind(self.epoch)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .fetch_optional(tx)
+        .await?;
+        Ok(held.is_some())
     }
 
     /// Whether the replica holds the lease and is sure to for at least `ahead` ([`holds_for`]). A failure to tell counts

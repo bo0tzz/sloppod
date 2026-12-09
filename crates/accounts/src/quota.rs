@@ -235,7 +235,23 @@ pub async fn store(
     credential: Uuid,
     observation: &Observation,
 ) -> sqlx::Result<Option<bool>> {
+    store_under(db, None, credential, observation).await
+}
+
+/// [`store`], by a polling job's run under `lease`: kept only while the lease holds, checked in the same transaction, so
+/// a replica that lost the job keeps nothing (ADR 38).
+pub async fn store_under(
+    db: &PgPool,
+    lease: Option<&sloppod_db::jobs::Lease>,
+    credential: Uuid,
+    observation: &Observation,
+) -> sqlx::Result<Option<bool>> {
     let mut tx = db.begin().await?;
+    if let Some(lease) = lease
+        && !lease.fence(&mut tx).await?
+    {
+        return Ok(None);
+    }
     // An empty row older than any report, so a credential's first two reports lock the same row too.
     sqlx::query(
         "insert into credential_quotas (credential_id, limited, windows, observed_at) \

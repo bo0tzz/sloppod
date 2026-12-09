@@ -309,19 +309,15 @@ async fn main() -> anyhow::Result<()> {
         })
     }));
     // The shared listener is written by the replica that holds its job (ADR 38), as it takes it: at startup, or later
-    // once the replica that held it is gone. Writing it is tried again until it works, at startup too, rather than
-    // failing the runtime's start.
+    // once the replica that held it is gone. At startup a failure fails the start, as before, so the replica isn't ready
+    // without it; a later write is tried again until it works.
     let written = match jobs::take(&state.db, state.replica, jobs::Job::Listener).await {
-        Some(lease) => match state.install_listener().await {
-            Ok(()) => {
-                tracing::info!(epoch = lease.epoch, "wrote the egress listener");
-                Some(lease.epoch)
-            }
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "installing the egress listener; trying again");
-                None
-            }
-        },
+        Some(lease) => {
+            install_listener(&state, &lease)
+                .await
+                .context("installing the egress listener")?;
+            Some(lease.epoch)
+        }
         None => None,
     };
     {
@@ -337,11 +333,8 @@ async fn main() -> anyhow::Result<()> {
                 if !lease.current().await {
                     return false;
                 }
-                match state.install_listener().await {
-                    Ok(()) => {
-                        tracing::info!(epoch = lease.epoch, "wrote the egress listener");
-                        true
-                    }
+                match install_listener(&state, &lease).await {
+                    Ok(()) => true,
                     Err(e) => {
                         tracing::error!(error = %format!("{e:#}"), "installing the egress listener; trying again");
                         false
@@ -561,6 +554,20 @@ async fn main() -> anyhow::Result<()> {
     }
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
+    Ok(())
+}
+
+/// Writes the shared egress listener under the listener job's `lease` (ADR 38). One a newer lease wrote already is
+/// left as it is.
+async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Result<()> {
+    if state.install_listener(lease.epoch).await? {
+        tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+    } else {
+        tracing::info!(
+            epoch = lease.epoch,
+            "the egress listener was written under a newer lease; left as it is"
+        );
+    }
     Ok(())
 }
 
