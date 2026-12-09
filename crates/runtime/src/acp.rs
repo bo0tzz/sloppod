@@ -247,9 +247,9 @@ impl Conn {
                 -32601,
                 "create sessions with POST /api/v1/sessions",
             )),
-            ("session/prompt", Some(session)) => {
+            ("session/prompt" | "_sloppod/edit_message", Some(session)) => {
                 // A model the user picked that needs the agent started again is moved onto first (#461), for a new
-                // message: one sent again is answered as before, and moves nothing.
+                // message, an edited one too (#47): one sent again is answered as before, and moves nothing.
                 let moved = match hub.is_new_prompt(session, &params).await {
                     Ok(true) => {
                         crate::lifecycle::user_spoke(&self.state, session).await;
@@ -260,7 +260,8 @@ impl Conn {
                     Err(e) => Err(e),
                 };
                 match moved {
-                    Ok(()) => hub.prompt(session, params).await,
+                    Ok(()) if method == "session/prompt" => hub.prompt(session, params).await,
+                    Ok(()) => hub.edit_message(session, params).await,
                     Err(e) => Err(e),
                 }
             }

@@ -23,7 +23,7 @@
   } from '@mdi/js';
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
-  import type { PlanItem } from '#lib/acp/transcript.svelte.ts';
+  import { messageMarkdown, type MessageItem, type PlanItem } from '#lib/acp/transcript.svelte.ts';
   import { api, type Proposal } from '#lib/api.ts';
   import { absoluteTime, bytes, clockTime, CONTEXT_FULL, countdown, timeAgo, tokens } from '#lib/format.ts';
   import { finishing, toolTitle } from '#lib/presentation.ts';
@@ -661,6 +661,20 @@
     });
   }
 
+  /** Puts the user's latest message in the box to edit (#47): sending it replaces the message. */
+  function editMessage(message: MessageItem) {
+    if (message.messageId) view.editing = { messageId: message.messageId, text: messageMarkdown(message) };
+  }
+  // Offered while nothing waits to come after the message, and the session can take a message at all.
+  const canEdit = $derived(
+    view.connection === 'open' &&
+      view.queue.length === 0 &&
+      view.steering.length === 0 &&
+      view.unsent.length === 0 &&
+      !session?.archived_at &&
+      session?.phase !== 'stopped',
+  );
+
   async function toggleReview() {
     if (!session) return;
     try {
@@ -983,6 +997,7 @@
                   onResume={view.unsent.length > 0 ? undefined : resume}
                   awaiting={new Set(view.permissions.map((request) => request.toolCall.toolCallId))}
                   unreadAfter={atBottom && !holdBar && reading ? null : unreadAfter}
+                  onEdit={canEdit ? editMessage : undefined}
                 />
                 {#if activity}
                   <div class="text-muted flex items-center gap-2 py-1 text-sm" data-testid="activity">

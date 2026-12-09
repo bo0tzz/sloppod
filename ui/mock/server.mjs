@@ -399,10 +399,11 @@ function promptText(prompt) {
 function echoUser(
   session,
   text,
-  { steering = false, notice = false, summary = null, messageId = randomUUID(), images = [] } = {},
+  { steering = false, notice = false, summary = null, messageId = randomUUID(), images = [], edits = null } = {},
 ) {
   const sloppod = {
     ...(steering ? { steering: true } : {}),
+    ...(edits ? { edits } : {}),
     ...(notice ? { notice: true } : {}),
     ...(summary ? { summary } : {}),
   };
@@ -410,7 +411,7 @@ function echoUser(
     sessionUpdate: 'user_message_chunk',
     content: { type: 'text', text },
     messageId,
-    ...(steering || notice ? { _meta: { sloppod } } : {}),
+    ...(Object.keys(sloppod).length ? { _meta: { sloppod } } : {}),
   });
   for (const image of images) session.emit({ sessionUpdate: 'user_message_chunk', content: image, messageId });
 }
@@ -656,11 +657,11 @@ function resolvePending(session, pending, result) {
   pending.resolve(result);
 }
 
-async function runTurn(session, text, { echo = true, messageId, images = [] } = {}) {
+async function runTurn(session, text, { echo = true, messageId, images = [], edits = null } = {}) {
   const turn = { cancelled: false, steers: [] };
   session.turn = turn;
   session.setPhase('working');
-  if (echo) echoUser(session, text, { messageId, images });
+  if (echo) echoUser(session, text, { messageId, images, edits });
   if (!session.data.title) {
     const title = text.split('\n')[0].slice(0, 60);
     session.emit({ sessionUpdate: 'session_info_update', title, updatedAt: now() });
@@ -2235,6 +2236,35 @@ function handleCall(conn, message) {
     case 'session/cancel':
       if (session) cancelTurn(session);
       return;
+
+    // Like the runtime (#47): only the latest message of the user's own, with nothing but the agent's output after it
+    // and nothing waiting; a running turn is stopped first, then the edit runs marked as one.
+    case '_sloppod/edit_message': {
+      if (!needLoaded()) return;
+      const messageId = params._meta?.sloppod?.messageId ?? randomUUID();
+      const latest = session.log.findLast((entry) => entry.update.sessionUpdate === 'user_message_chunk')?.update;
+      const own = latest && !latest._meta?.sloppod?.steering && !latest._meta?.sloppod?.notice;
+      if (!own || latest.messageId !== params.messageId || waitingList(session).length > 0) {
+        conn.error(id, -32004, "only your latest message can be edited, and only while nothing but the agent's reply came after it");
+        return;
+      }
+      const run = () =>
+        runTurn(session, promptText(params.prompt), { messageId, edits: params.messageId }).then(
+          (stopReason) => conn.respond(id, { stopReason }),
+          (error) => conn.error(id, -32603, String(error)),
+        );
+      if (!session.turn) {
+        run();
+        return;
+      }
+      cancelTurn(session);
+      const waitForStop = setInterval(() => {
+        if (session.turn) return;
+        clearInterval(waitForStop);
+        run();
+      }, 10);
+      return;
+    }
 
     case '_sloppod/remove_queued': {
       if (!needLoaded()) return;

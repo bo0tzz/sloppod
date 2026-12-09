@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { MessageItem, ToolItem, TranscriptItem } from '#lib/acp/transcript.svelte.ts';
+  import { editableMessage, editFolds, type MessageItem, type ToolItem, type TranscriptItem } from '#lib/acp/transcript.svelte.ts';
+  import { SvelteSet } from 'svelte/reactivity';
   import type { Highlight, SecretRequest } from '#lib/api.ts';
   import { clipboardCards } from '#lib/clipboard.ts';
   import { matchHighlights } from '#lib/highlights.ts';
@@ -16,6 +17,7 @@
   import ThoughtView from './ThoughtView.svelte';
   import ToolCallView from './ToolCallView.svelte';
   import ToolFold from './ToolFold.svelte';
+  import TranscriptView from './TranscriptView.svelte';
 
   let {
     items,
@@ -30,6 +32,7 @@
     onResume,
     awaiting = new Set<string>(),
     unreadAfter = null,
+    onEdit,
   }: {
     items: TranscriptItem[];
     running?: boolean;
@@ -48,6 +51,8 @@
     awaiting?: Set<string>;
     /** The seq of the last event read (#48): an "Unread" bar goes above the first item after it. `null` for no bar. */
     unreadAfter?: number | null;
+    /** Edits the user's latest message (#47): offered on it while it can be edited. */
+    onEdit?: (message: MessageItem) => void;
   } = $props();
   const highlighted = $derived(matchHighlights(items, highlights));
   const clips = $derived(clipboardCards(items));
@@ -65,6 +70,17 @@
     ASKS.test(item.title) ||
     toolImages(item.content).length > 0 ||
     /(^|__|\.)(highlight|retract_highlight|retract_clipboard|withdraw_secret_request)$/.test(item.title);
+
+  /** Edited messages (#47): where each one's earlier versions begin, and the items those take, drawn only under it. */
+  const folds = $derived(editFolds(items));
+  const folded = $derived.by(() => {
+    const folded = new Set<number>();
+    for (const [edited, from] of folds) for (let index = from; index < edited; index++) folded.add(index);
+    return folded;
+  });
+  /** The edited messages whose earlier versions are shown, by key: folded again by default. */
+  const unfolded = new SvelteSet<string>();
+  const editable = $derived(onEdit ? editableMessage(items) : null);
 
   /**
    * What's drawn: each item as it is, except that a run with two or more tool calls folds into one block (#446). A run is
@@ -92,6 +108,7 @@
       run = [];
     };
     items.forEach((item, index) => {
+      if (folded.has(index)) return;
       if ((item.type === 'tool' && !needsUser(item)) || item.type === 'thought') {
         run.push({ item, index });
       } else {
@@ -173,7 +190,20 @@
             message={item}
             bundleUrl={item.type === 'agent' ? bundleUrl(index) : undefined}
             streaming={running && index === items.length - 1}
+            edited={folds.has(index)}
+            earlierShown={unfolded.has(item.key)}
+            onToggleEarlier={() => (unfolded.has(item.key) ? unfolded.delete(item.key) : unfolded.add(item.key))}
+            onEdit={index === editable && onEdit ? () => onEdit(item) : undefined}
           />
+          {#if folds.has(index) && unfolded.has(item.key)}
+            <!-- The earlier versions and the agent's replies to them, as they were, under the version that replaced them. -->
+            <div
+              class="border-light-300 mt-2 ms-auto max-w-[85%] border-s-2 ps-3 opacity-75"
+              data-testid="earlier-versions"
+            >
+              <TranscriptView items={items.slice(folds.get(index), index)} {sessionId} />
+            </div>
+          {/if}
         {:else if item.type === 'thought'}
           <ThoughtView thought={item} active={running && index === items.length - 1} />
         {:else if item.type === 'tool' && highlighted.has(item.toolCallId) && onSeen}

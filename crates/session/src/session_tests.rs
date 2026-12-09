@@ -2243,6 +2243,7 @@ fn batch(
         notice: false,
         ride_along: false,
         reply: Some(reply),
+        edits: None,
         seq: 0,
     };
     (vec![queued], receiver)
@@ -5871,4 +5872,141 @@ async fn a_dropped_entry_takes_what_it_stored_with_it() {
     );
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(shown(&h).await.doing, None);
+}
+
+impl Harness {
+    /// A message sent under the id `message`, as the web UI sends one.
+    fn prompt_as(&self, message: Uuid, text: &str) -> JoinHandle<Result<Value, RpcError>> {
+        let (hub, id) = (self.hub.clone(), self.id);
+        let params = json!({
+            "sessionId": id,
+            "prompt": [{"type": "text", "text": text}],
+            "_meta": {"sloppod": {"messageId": message}},
+        });
+        tokio::spawn(async move { hub.prompt(id, params).await })
+    }
+
+    /// An edit of the message `edits` (#47), sent under the id `message`.
+    fn edit(&self, edits: Uuid, message: Uuid, text: &str) -> JoinHandle<Result<Value, RpcError>> {
+        let (hub, id) = (self.hub.clone(), self.id);
+        let params = json!({
+            "sessionId": id,
+            "messageId": edits,
+            "prompt": [{"type": "text", "text": text}],
+            "_meta": {"sloppod": {"messageId": message}},
+        });
+        tokio::spawn(async move { hub.edit_message(id, params).await })
+    }
+
+    /// What the log says the message `message` edits, if it's an edit.
+    fn edits_of(&self, message: Uuid) -> Option<String> {
+        self.store
+            .updates(self.id)
+            .iter()
+            .find(|u| {
+                u["sessionUpdate"] == "user_message_chunk" && u["messageId"] == message.to_string()
+            })
+            .and_then(|u| u["_meta"]["sloppod"]["edits"].as_str().map(str::to_owned))
+    }
+}
+
+#[tokio::test]
+async fn an_edit_of_the_last_message_is_sent_as_a_correction() {
+    let mut h = Harness::ready().await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let turn = h.prompt_as(first, "Fix the biuld");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    let edit = h.edit(first, second, "Fix the build");
+    let request = h.next().await;
+    assert_eq!(request["method"], "session/prompt");
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::EDITED_LINE, "Fix the build"]
+    );
+    // The line is the agent's only: the log has the message as the user wrote it, marked as the edit it is.
+    assert_eq!(
+        h.user_messages(),
+        [
+            ("Fix the biuld".to_owned(), false),
+            ("Fix the build".to_owned(), false)
+        ]
+    );
+    assert_eq!(h.edits_of(second), Some(first.to_string()));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    edit.await.unwrap().unwrap();
+
+    // Sent again by a UI that didn't hear back, it's answered as received, not refused.
+    let again = h
+        .edit(first, second, "Fix the build")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again["_meta"]["sloppod"]["alreadyReceived"], true);
+}
+
+#[tokio::test]
+async fn an_edit_during_its_turn_stops_the_turn_first() {
+    let mut h = Harness::ready().await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let turn = h.prompt_as(first, "Delete the logs");
+    let request = h.next().await;
+    h.hub
+        .record(
+            h.id,
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Deleting"}}),
+        )
+        .await;
+
+    let edit = h.edit(first, second, "Keep the logs, delete the caches");
+    let cancel = h.next().await;
+    assert_eq!(cancel["method"], "session/cancel");
+    // It waits behind the stopped turn, and is recorded once it runs.
+    wait_for_queue(&h, 1).await;
+    h.respond(&request, json!({"stopReason": "cancelled"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [
+            crate::session::EDITED_LINE,
+            "Keep the logs, delete the caches"
+        ]
+    );
+    assert_eq!(h.edits_of(second), Some(first.to_string()));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    edit.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_is_refused_once_a_notice_or_another_message_came_after() {
+    let mut h = Harness::ready().await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let turn = h.prompt_as(first, "Open the pull request");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    h.hub
+        .notify(h.id, "sloppod: your proposal was approved.".into())
+        .await;
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+
+    let refused = h.edit(first, second, "Open it as a draft").await.unwrap();
+    assert!(
+        matches!(refused, Err(e) if e.code == sloppod_base::api_error::ErrorKind::Conflict.rpc_code())
+    );
+    assert_eq!(h.edits_of(second), None);
+
+    // Nor is any message but the latest editable.
+    let third = Uuid::new_v4();
+    let turn = h.prompt_as(third, "And merge it");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    let refused = h.edit(first, second, "Open it as a draft").await.unwrap();
+    assert!(refused.is_err());
 }

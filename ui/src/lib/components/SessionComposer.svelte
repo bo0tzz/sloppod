@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, IconButton, Select, toastManager } from '@immich/ui';
+  import { Button, Icon, IconButton, Select, toastManager } from '@immich/ui';
   import { mdiClose, mdiPencilOutline, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
   import { configSelectOptions } from '#lib/presentation.ts';
   import { CONTEXT_FULL, tokens } from '#lib/format.ts';
@@ -121,10 +121,56 @@
     textarea?.focus();
   }
 
+  // Editing the latest message (#47): its text goes in the box, and the draft there waits until the edit is sent or
+  // given up.
+  let stashed: string | null = null;
+  let editingId: string | null = null;
+  $effect(() => {
+    const editing = view.editing;
+    if (!editing || editing.messageId === editingId) return;
+    if (editingId === null) stashed = text;
+    editingId = editing.messageId;
+    text = editing.text;
+    textarea?.focus();
+  });
+
+  /** Leaves the edit: the draft from before it goes back in the box. */
+  function stopEditing(restore: boolean) {
+    if (restore || !text.trim()) text = stashed ?? '';
+    else if (stashed?.trim()) text = `${text.trimEnd()}\n\n${stashed}`;
+    stashed = null;
+    editingId = null;
+    view.editing = null;
+  }
+
+  /** Sends the box as the edit of the message (#47). On failure the edited text goes back in the box. */
+  function sendEdit(edits: string) {
+    const written = text.trim();
+    const message: Outgoing = { id: crypto.randomUUID(), text: written };
+    text = '';
+    stopEditing(false);
+    onSend?.();
+    view.editMessage(edits, message).then(
+      (stopReason) => {
+        if (stopReason && stopReason in unusualStops) {
+          toastManager.warning({ title: 'The turn ended early', description: unusualStops[stopReason] });
+        }
+      },
+      (error) => {
+        if (view.received(message.id)) return;
+        // Back in the box as the edit it was, for the user to send again or give up.
+        view.editing = { messageId: edits, text: written };
+        toastManager.danger({ title: "Couldn't edit the message", description: errorMessage(error) });
+      },
+    );
+    textarea?.focus();
+  }
+
   /** Sends the message and returns once it's on its way: its turn's outcome arrives later, as a toast if it went
    * wrong. */
   async function send() {
     if (!canSend) return;
+    if (view.editing) return sendEdit(view.editing.messageId);
     const written = text.trim();
     const attached = attachments.images;
     const embedded = attached.length || !view.imagesSupported ? [] : await attachments.embedLink(written);
@@ -309,12 +355,25 @@
   </div>
 {/if}
 
+{#if view.editing}
+  <div class="border-light-200 shrink-0 border-t px-3 pt-2" data-testid="editing-message">
+    <div class="bg-primary/10 mx-auto flex w-full max-w-3xl items-center gap-2 rounded-xl px-3 py-1.5 text-sm">
+      <Icon icon={mdiPencilOutline} aria-hidden class="text-primary shrink-0" />
+      <span class="min-w-0 grow">
+        Editing your last message. Sending replaces it{working ? ', and stops the reply to it' : ''}; the agent is told, and
+        keeps what it did.
+      </span>
+      <Button size="tiny" shape="round" variant="ghost" color="secondary" onclick={() => stopEditing(true)}>Cancel</Button>
+    </div>
+  </div>
+{/if}
+
 <Composer
   bind:text
   bind:ref={textarea}
   label="Prompt"
   placeholder={working ? 'Queue a message for when the agent is done…' : 'Message the agent…'}
-  sendLabel="Send"
+  sendLabel={view.editing ? 'Send edit' : 'Send'}
   sendIcon={mdiSend}
   sendColor="primary"
   {canSend}

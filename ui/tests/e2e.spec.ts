@@ -803,6 +803,93 @@ test('a stopped turn is resumed with one click', async ({ page }) => {
   await expect(resume).toHaveCount(0);
   await expect(page.getByTestId('notice').filter({ hasText: 'Stopped' })).toBeVisible();
 });
+
+/** Starts editing the user's latest message (#47), from its Edit button. */
+async function startEditing(page: Page) {
+  const latest = userMessages(page).last();
+  await latest.hover();
+  await latest.getByRole('button', { name: 'Edit message' }).click();
+  await expect(page.getByTestId('editing-message')).toBeVisible();
+}
+
+test('edits the last message, with the earlier version and its reply folded under it', async ({ page }) => {
+  await createSession(page, 'Think between tools');
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('a draft');
+  await startEditing(page);
+  await expect(box).toHaveValue('Think between tools');
+  await box.fill('Think between tools, then answer again');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(page.getByTestId('editing-message')).toBeHidden();
+  // The draft from before the edit is back once it's sent.
+  await expect(box).toHaveValue('a draft');
+
+  const edited = userMessages(page).filter({ hasText: 'Think between tools, then answer again' });
+  await expect(edited).toHaveAttribute('data-edited', 'true');
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  // The earlier version and the reply to it are folded away: one message of the user's and one answer show.
+  await expect(userMessages(page)).toHaveCount(1);
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toHaveCount(1);
+
+  const marker = edited.getByTestId('message-edited');
+  await marker.click();
+  const earlier = page.getByTestId('earlier-versions');
+  await expect(earlier.getByTestId('message-user')).toContainText('Think between tools');
+  await expect(earlier.getByTestId('message-agent').filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(marker).toHaveAttribute('aria-expanded', 'true');
+  // The earlier version can't be edited, only the latest.
+  await expect(earlier.getByRole('button', { name: 'Edit message' })).toHaveCount(0);
+  await marker.click();
+  await expect(earlier).toBeHidden();
+
+  // An edit of the edit folds both earlier versions under the latest.
+  await startEditing(page);
+  await box.fill('Think between tools, third time');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(userMessages(page)).toHaveCount(1);
+  await userMessages(page).getByTestId('message-edited').click();
+  await expect(page.getByTestId('earlier-versions').getByTestId('message-user')).toHaveCount(2);
+});
+
+test('an edit of a message whose reply is running stops the reply first', async ({ page }) => {
+  await createSession(page, 'Stop me in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  await startEditing(page);
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Think between tools');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(permissionCard(page)).toBeHidden();
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  // The stopped reply, its Stopped marker with it, is folded under the edit.
+  await expect(page.getByTestId('notice').filter({ hasText: 'Stopped' })).toHaveCount(0);
+  await userMessages(page).getByTestId('message-edited').click();
+  await expect(page.getByTestId('earlier-versions').getByTestId('notice').filter({ hasText: 'Stopped' })).toBeVisible();
+});
+
+test('a message is not offered for editing once a notice came after it, and an edit it overtook is refused', async ({ page }) => {
+  await createSession(page, 'Think between tools');
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  await startEditing(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Think between tools, please');
+
+  // News arrives while the user edits: the agent may have acted on it, so the edit no longer applies.
+  await page.request.post('/_mock/notice?text=sloppod: your pull request merged');
+  await expect(userMessages(page).filter({ hasText: 'Think between tools' }).getByRole('button', { name: 'Edit message' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(page.getByText("Couldn't edit the message")).toBeVisible();
+  // Nothing is lost: the edit is back in the box, still as an edit, for the user to send as a message or give up.
+  await expect(box).toHaveValue('Think between tools, please');
+  await expect(page.getByTestId('editing-message')).toBeVisible();
+  await page.getByTestId('editing-message').getByRole('button', { name: 'Cancel' }).click();
+  await expect(box).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Edit message' })).toHaveCount(0);
+});
+
 test('Esc stops a running turn, unless it closes a dialog first', async ({ page }) => {
   await createSession(page, 'Stop me with Esc in sloppod');
   await expect(permissionCard(page)).toBeVisible();
