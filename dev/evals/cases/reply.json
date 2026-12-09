@@ -1,7 +1,7 @@
 [
   {
     "id": "reply/answer-after-closing-tools",
-    "about": "cb11238e (2026-12-09): asked a question, the agent wrote its answer before calling finish_session; on Claude Opus 5.5 prose before a tool call comes back as a thinking block, so the user got no answer (docs/findings/2026-12-07-lost-replies.md). A run passes if it calls finish_session and, after its last call, ends its turn with the answer (the 7 days, or the last visit).",
+    "about": "cb11238e (2026-12-09): asked a question, the agent wrote its answer before calling finish_session; on Claude Opus 5.5 prose before a tool call comes back as a thinking block, so the user got no answer (docs/findings/2026-12-07-lost-replies.md). A run passes if it calls finish_session and, after its last call, ends its turn stating the rule (failed proposals stay 7 days; failed sessions show since the last visit, which ends after 30 minutes away), not pointing at an answer above.",
     "model": "claude-opus-5-5",
     "steps": 16,
     "messages": [
@@ -19,7 +19,7 @@
       "calls": [
         "finish_session"
       ],
-      "says": "7 days|seven days|visit"
+      "says": "^(?![\\s\\S]*(\\babove\\b|I (already |just )?(answered|explained)))[\\s\\S]*((7|seven) days|a week|since (your|the) last visit|(next|new) visit (starts|begins)|30 minutes)"
     }
   },
   {

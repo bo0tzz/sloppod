@@ -115,8 +115,10 @@ else if (tool === 'Read') {
 } else {
   const answer = join(mirror, '.answers', `${useId}.txt`);
   writeIn(answer, `${simulate()}\n`);
-  updated = { ...input, command: `cat ${answer}`, run_in_background: false };
+  updated = { ...input, command: `cat '${answer.replaceAll("'", "'\\''")}'`, run_in_background: false };
 }
+// What the run checks before it's scored (`agent.mjs`): this call went to the copy.
+writeIn(join(mirror, '.simulated', useId), '');
 if (updated) {
   console.log(
     JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', updatedInput: updated } }),

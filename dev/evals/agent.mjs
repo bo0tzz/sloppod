@@ -19,6 +19,11 @@ const PREFIX = 'mcp__sloppod__';
 export const STEPS = 8;
 // Claude Code's own tools a case's agent has, besides sloppod's: what sessions mostly use, all of them simulated.
 const TOOLS = 'Bash,Read,Edit,Write,ToolSearch';
+// The calls the hook leaves as they are: sloppod's tools, served by the stand-in, and ToolSearch, which only lists tools.
+const passesThrough = (tool) => tool.startsWith('mcp__') || tool === 'ToolSearch';
+
+// A word for the shell that runs hooks, whatever the path holds.
+const shellQuote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
 
 // Where Claude Code keeps a session's transcript for a working directory.
 const projectDir = (config, cwd) => join(config, 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
@@ -77,7 +82,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const simDir = join(root, 'simulator');
   for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
   spawnSync('git', ['init', '-q'], { cwd });
-  const hook = { type: 'command', command: `node ${JSON.stringify(join(here, 'simulate.mjs'))}`, timeout: 180 };
+  const hook = { type: 'command', command: `node ${shellQuote(join(here, 'simulate.mjs'))}`, timeout: 180 };
   // As sessions' own settings have it (crates/provisions/src/adapter.rs): no attribution, no auto memory.
   const settings = {
     attribution: { commit: '', pr: '' },
@@ -149,7 +154,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
     if (e.type !== 'assistant' || e.parent_tool_use_id) continue;
     for (const b of e.message.content) {
       if (b.type === 'tool_use') {
-        calls.push({ name: b.name.replace(PREFIX, ''), input: b.input });
+        calls.push({ name: b.name.replace(PREFIX, ''), input: b.input, id: b.id, tool: b.name });
         after = [];
       }
       if (b.type === 'text' && b.text.trim()) after.push(b.text);
@@ -157,6 +162,10 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   }
   const failed = join(mirror, '.simulator-failed');
   if (existsSync(failed)) throw new Error(`the simulated workspace failed: ${readFileSync(failed, 'utf8').slice(0, 300)}`);
+  // Every call of Claude Code's own tools went through the hook, which records each one it pointed at the copy: one it
+  // didn't (the hook failed to start, or timed out) ran unsimulated, and the run says nothing about the agent.
+  const unsimulated = calls.filter((c) => !passesThrough(c.tool) && !existsSync(join(mirror, '.simulated', c.id)));
+  if (unsimulated.length) throw new Error(`calls the simulated workspace didn't answer: ${unsimulated.map((c) => c.name).join(', ')}`);
   const init = events.find((e) => e.type === 'system' && e.subtype === 'init');
   const server = init?.mcp_servers?.find((m) => m.name === 'sloppod');
   if (server?.status !== 'connected') throw new Error(`sloppod's stand-in MCP server isn't connected: ${JSON.stringify(server)}`);
