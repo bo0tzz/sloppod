@@ -3,8 +3,9 @@
 // `writes_the_texts_for_the_evals` (crates/runtime/src/evals.rs) renders, and reports each case's pass rate against
 // the stored baseline. `mise run evals` renders the texts and runs this; see README.md.
 //
-// Both kinds of case run through Claude Code, on the account it's logged in with: judge cases as the runtime's
-// judgements do (ADR 26), a one-shot `claude -p`; agent cases as a session's agent runs (`agent.mjs`).
+// Every kind of case runs through Claude Code, on the account it's logged in with: judge cases as the runtime's
+// judgements do (ADR 26), a one-shot `claude -p`; review cases as a one-shot `claude -p` with the reviewer's
+// instructions; agent cases as a session's agent runs (`agent.mjs`).
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { runAgent } from './agent.mjs';
-import { baselineRefusal, judgeReply, scoreAgent } from './score.mjs';
+import { baselineRefusal, judgeReply, reviewReply, scoreAgent, scoreReview } from './score.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { values: args } = parseArgs({
@@ -54,10 +55,11 @@ async function agentCase(c) {
 // agent's (no plugins, hooks or memory), and a directory with no project instructions in it.
 const judgeDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sloppod-judge-'));
 
-// Claude Code's output for one prompt, as the runtime's judgements run it (`inference::Inference::judge`).
-function claude(model, prompt) {
+// Claude Code's output for one prompt, as the runtime's judgements run it (`inference::Inference::judge`), or with
+// more arguments (a review case's system prompt and no tools).
+function claude(model, prompt, more = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn('claude', ['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'], {
+    const child = spawn('claude', ['-p', '--model', model, '--output-format', 'json', '--no-session-persistence', ...more], {
       cwd: judgeDir,
       env: { ...process.env, CLAUDE_CONFIG_DIR: judgeDir },
       stdio: ['pipe', 'pipe', 'inherit'],
@@ -86,6 +88,36 @@ async function runJudge(c) {
   return { pass: verdict.ok === c.expect.ok, detail: JSON.stringify(verdict) };
 }
 
+// What a review case's reviewer is given besides the round's prompt: in place of its checkout and the
+// `submit_review` tool, the code it would read, and an answer in that tool's form.
+const REVIEW_RUN = `
+
+(In this run you have no checkout, commands or tools: the diff and the code you'd read are below, and they're all there
+is. Instead of calling \`submit_review\`, answer with the JSON object you'd give it, and nothing else:
+{"verdict": "pass" | "changes", "summary": "...", "findings": [{"severity": "p0" | "p1" | "p2", "category": "...",
+"title": "...", "explanation": "...", "path": "...", "line": 1, "suggested_fix": "...", "prior": "id it reports again"}],
+"resolved": ["ids"]})
+
+`;
+
+// One run of a review case (ADR 24): the reviewer's standing instructions as its system prompt, and the round's prompt
+// with the case's code. In the runtime the reviewer is Codex with a checkout; here it's Claude Code on --model, reading
+// only what the case gives it. It passes as `scoreReview` scores what it would submit.
+async function runReview(c) {
+  const prompt = texts.review?.[c.id];
+  if (!prompt) throw new Error(`no review prompt for ${c.id}: render the texts again`);
+  const output = await claude(args.model, prompt + REVIEW_RUN + c.review.code, ['--system-prompt', texts.review_instructions, '--tools', '']);
+  let review;
+  try {
+    review = reviewReply(output);
+  } catch (e) {
+    if (/Claude Code says/.test(e.message)) throw e;
+    return { pass: false, detail: `not JSON: ${output.slice(0, 300)}` };
+  }
+  const shown = (review.findings ?? []).map((f) => `[${f.prior ?? 'new'}] ${f.severity} ${f.title}`);
+  return { ...scoreReview(c.expect, review), detail: `${review.verdict}; resolved [${review.resolved ?? []}]; ${shown.join('; ')}` };
+}
+
 async function pool(jobs, size) {
   const results = new Array(jobs.length);
   let next = 0;
@@ -101,7 +133,7 @@ async function pool(jobs, size) {
 }
 
 const ran = cases;
-const jobs = ran.flatMap((c) => Array.from({ length: runs }, () => () => (c.message ? runJudge(c) : agentCase(c))));
+const jobs = ran.flatMap((c) => Array.from({ length: runs }, () => () => (c.message ? runJudge(c) : c.review ? runReview(c) : agentCase(c))));
 const results = await pool(jobs, Number(args.concurrency));
 
 const baselinePath = join(here, 'baseline.json');

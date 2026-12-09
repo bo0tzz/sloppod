@@ -49,3 +49,27 @@ export function baselineRefusal({ only, errors }) {
   if (errors) return `${errors} runs failed to reach the model`;
   return null;
 }
+
+// A review case's run, from the arguments its reviewer would give `submit_review`: with `expect.raises`, it passes if
+// a finding whose title or explanation matches `matching` (a regular expression) has one of the severities `at`; with
+// `expect.not_raises`, if none does. Findings it reports again from the last round count as well as new ones.
+export function scoreReview(expect, review) {
+  const findings = Array.isArray(review?.findings) ? review.findings : [];
+  const hits = (want) => {
+    const matching = new RegExp(want.matching, 'i');
+    return findings.some((f) => want.at.includes(f.severity) && matching.test(`${f.title ?? ''}\n${f.explanation ?? ''}`));
+  };
+  if (expect.raises && !hits(expect.raises)) return { pass: false };
+  if (expect.not_raises && hits(expect.not_raises)) return { pass: false };
+  return { pass: true };
+}
+
+// What a review case's reviewer would submit, from Claude Code's JSON output: the outermost JSON object in its reply,
+// which may come with a line of prose or a fence around it, as the tool call it stands in for would carry no such text.
+export function reviewReply(output) {
+  const out = JSON.parse(output);
+  if (out.is_error === true) throw new Error(`Claude Code says: ${out.result}`);
+  if (typeof out.result !== 'string') throw new Error("no result in Claude Code's output");
+  const text = out.result;
+  return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+}

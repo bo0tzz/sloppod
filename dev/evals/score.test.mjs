@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { baselineRefusal, judgeReply, scoreAgent } from './score.mjs';
+import { baselineRefusal, judgeReply, reviewReply, scoreAgent, scoreReview } from './score.mjs';
 
 test('an expected call passes a run, ending without one fails it, and the step limit leaves it undecided', () => {
   const expect = { calls: ['ask_user'] };
@@ -64,4 +64,23 @@ test("the lost-reply case passes a stated rule, not a closing line that points a
   assert.deepEqual(score('I explained the last visit above, so I marked this session done.'), { pass: false });
   assert.deepEqual(score("I've answered your question above: it comes down to the 7 days."), { pass: false });
   assert.deepEqual(score('I marked this session done.'), { pass: false });
+});
+
+test('a review passes on the severity of the findings that match, whichever way the case wants them', () => {
+  const review = {
+    findings: [
+      { severity: 'p2', title: 'Clock skew between replicas', explanation: 'A fast clock sends a few more.' },
+      { severity: 'p1', title: 'Cap never applies', explanation: 'The window is counted from now.' },
+    ],
+  };
+  const raises = { raises: { matching: 'window', at: ['p0', 'p1'] } };
+  assert.deepEqual(scoreReview(raises, review), { pass: true });
+  assert.deepEqual(scoreReview(raises, { findings: [] }), { pass: false });
+  assert.deepEqual(scoreReview({ not_raises: { matching: 'clock', at: ['p0', 'p1'] } }, review), { pass: true });
+  assert.deepEqual(scoreReview({ not_raises: { matching: 'CAP', at: ['p0', 'p1'] } }, review), { pass: false });
+});
+
+test("a review's answer is read from the JSON object in its reply, whatever is around it", () => {
+  const output = JSON.stringify({ result: 'Here it is:\n```json\n{"verdict": "pass", "findings": []}\n```' });
+  assert.deepEqual(reviewReply(output), { verdict: 'pass', findings: [] });
 });

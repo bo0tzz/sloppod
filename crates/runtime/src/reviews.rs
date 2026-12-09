@@ -595,7 +595,7 @@ fn whole_tree_prompt(subject: &ReviewSubject) -> String {
     )
 }
 
-fn first_round_prompt(subject: &ReviewSubject) -> String {
+pub(crate) fn first_round_prompt(subject: &ReviewSubject) -> String {
     if subject.whole {
         return whole_tree_prompt(subject);
     }
@@ -648,7 +648,7 @@ fn replacement_prompt(
     prompt
 }
 
-fn next_round_prompt(
+pub(crate) fn next_round_prompt(
     subject: &ReviewSubject,
     round: i32,
     previous: &db::ReviewRow,
