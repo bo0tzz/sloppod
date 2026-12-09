@@ -56,7 +56,30 @@ pub fn is_limit_message(text: &str) -> bool {
         && text.len() <= 160
         && what.ends_with("limit")
         && what.split_whitespace().count() <= 3
-        && !reset.trim().is_empty()
+        && is_reset_time(reset)
+}
+
+/// Whether `reset` is when Claude Code says a limit resets: a time of day, maybe after a date, then the user's
+/// timezone in brackets ("7:30pm (Europe/Amsterdam)", "Dec 12, 9am (UTC)").
+fn is_reset_time(reset: &str) -> bool {
+    let Some((when, zone)) = reset
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|r| r.rsplit_once(" ("))
+    else {
+        return false;
+    };
+    let time = |word: &str| {
+        word.strip_suffix("am")
+            .or_else(|| word.strip_suffix("pm"))
+            .is_some_and(|clock| {
+                !clock.is_empty() && clock.chars().all(|c| c.is_ascii_digit() || c == ':')
+            })
+    };
+    !zone.is_empty()
+        && !zone.contains(char::is_whitespace)
+        && when.split_whitespace().last().is_some_and(time)
+        && when.split_whitespace().count() <= 4
 }
 
 /// When a session that just hit its limit tries again: just after `reset`, when the account's limit is known to
@@ -131,6 +154,8 @@ mod tests {
             "You've hit your limit of retries, so I stopped the loop.",
             "You've hit your rate limit in the test fixture · resets 3pm in the mock, which the next run checks.",
             "You've hit your limit · resets 3pm (UTC)\nSo I'll wait.",
+            "You've hit your retry limit · resets when you restart the worker",
+            "You've hit your retry limit · resets at 3pm (when the worker restarts)",
             "The tests passed. You've hit your 5-hour limit · resets 7:30pm",
         ] {
             assert!(!is_limit_message(prose), "{prose}");

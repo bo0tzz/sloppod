@@ -359,8 +359,8 @@ struct LiveState {
     /// The session hit its usage limit: nothing starts a turn by itself until then, when it carries on (#251).
     limited_until: Option<DateTime<Utc>>,
     /// A turn of the agent's own stopped at the usage limit, and what follows (waiting, or another account) is being
-    /// worked out: `limited_until` holds the session meanwhile, so no turn starts, and this is what it was before.
-    limit_pending: Option<Option<DateTime<Utc>>>,
+    /// worked out: nothing starts a turn meanwhile, as while it waits. `limited_until`, and its timer, stay as they are.
+    limit_pending: bool,
     /// What the session is told when its wait ends, if not [`LIMIT_RESET_NOTICE`]: that it carries on with another
     /// account (#252).
     limit_notice: Option<String>,
@@ -415,11 +415,9 @@ impl LiveState {
         self.runs_on(agent) && !agent.is_closed()
     }
 
-    /// Gives a session held for a limit being worked out ([`LiveState::limit_pending`]) back what it had before.
-    fn release_limit_pending(&mut self) {
-        if let Some(before) = self.limit_pending.take() {
-            self.limited_until = before;
-        }
+    /// Whether nothing starts a turn by itself: the session waits for its usage limit, or one is being worked out.
+    fn held_for_limit(&self) -> bool {
+        self.limited_until.is_some() || self.limit_pending
     }
 
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
@@ -1901,7 +1899,7 @@ impl Hub {
             }
             // A session waiting for its usage limit keeps its queue until then, and a queue of notes riding along
             // with the next turn waits for one rather than being it (#462).
-            let queued = if asks_for_agent(&state.queue) && state.limited_until.is_none() {
+            let queued = if asks_for_agent(&state.queue) && !state.held_for_limit() {
                 std::mem::take(&mut state.queue)
             } else {
                 Vec::new()
@@ -2215,7 +2213,7 @@ impl Hub {
             let idle = state.agent_session_id.is_some()
                 && !state.turn_running
                 && !state.stopped
-                && state.limited_until.is_none()
+                && !state.held_for_limit()
                 && asks_for_agent(&state.queue);
             match (state.agent.clone(), idle) {
                 (Some(agent), true) => {
@@ -2512,15 +2510,12 @@ impl Hub {
             // prompt to fail, so it waits for the reset as a sent one would. Until that's worked out, the session is
             // held as limited, so nothing starts a turn in between.
             let limited = !state.turn_running
-                && state.limit_pending.is_none()
+                && !state.limit_pending
                 && update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["text"]
                     .as_str()
                     .is_some_and(limits::is_limit_message);
-            if limited {
-                state.limit_pending = Some(state.limited_until);
-                state.limited_until = Some(self.now());
-            }
+            state.limit_pending |= limited;
             limited
         };
         if update["sessionUpdate"] == "session_info_update"
@@ -2535,6 +2530,9 @@ impl Hub {
         self.record(id, update).await;
         if own_turn_limited {
             self.turn_finished(id, agent, TurnEnd::Limited).await;
+            // What queued meanwhile goes now unless the session waits after all: a limit the runtime doesn't know
+            // the accounts of (#461) is an ordinary failure.
+            self.run_queue_if_idle(id, agent).await;
         }
     }
 
@@ -2883,7 +2881,7 @@ impl Hub {
             }
             let agent_up = state.agent.is_some() && state.agent_session_id.is_some();
             // While the session waits for its usage limit, messages queue as they do behind a turn.
-            if agent_up && !state.turn_running && state.limited_until.is_none() {
+            if agent_up && !state.turn_running && !state.held_for_limit() {
                 state.turn_running = true;
                 let turn = Queued {
                     id: Some(logged_as),
@@ -2898,7 +2896,7 @@ impl Hub {
                 (None, false, held)
             } else {
                 // Shown as waiting, and not waking a parked session, unless it waits only for the agent to be up.
-                let waiting = agent_up || state.limited_until.is_some();
+                let waiting = agent_up || state.held_for_limit();
                 let (reply, receiver) = oneshot::channel();
                 state.enqueue(Queued {
                     id: waiting.then_some(logged_as),
@@ -3094,20 +3092,52 @@ impl Hub {
                 return;
             }
             live.end_work(&mut state);
-            let agent_up = state.agent_session_id.is_some();
-            state.turn_running =
-                agent_up && asks_for_agent(&state.queue) && state.limited_until.is_none();
-            let next = state.turn_running.then(|| std::mem::take(&mut state.queue));
-            let held = match &next {
-                Some(queued) => self.hold(id, &mut state, queued).await,
-                None => None,
-            };
-            if next.is_none() && agent_up {
-                self.set_phase(id, Phase::Idle).await;
-            }
-            next.map(|queued| (queued, held))
+            self.take_queue_to_run(id, &mut state).await
         };
         agent.sync_transcript();
+        self.run_taken(id, agent, next).await;
+    }
+
+    /// Starts a turn with what queued, if the session is idle and nothing holds it, e.g. once a limit that held it
+    /// came to nothing.
+    async fn run_queue_if_idle(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>) {
+        let next = {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if !state.ends_on(agent) || state.turn_running {
+                return;
+            }
+            self.take_queue_to_run(id, &mut state).await
+        };
+        self.run_taken(id, agent, next).await;
+    }
+
+    /// Takes the queue for a turn of its own if the agent is up, it asks for one and nothing holds the session;
+    /// otherwise the session is idle. Under the state lock, with no turn running.
+    async fn take_queue_to_run(
+        &self,
+        id: Uuid,
+        state: &mut LiveState,
+    ) -> Option<(Vec<Queued>, Option<Uuid>)> {
+        let agent_up = state.agent_session_id.is_some();
+        state.turn_running = agent_up && asks_for_agent(&state.queue) && !state.held_for_limit();
+        let next = state.turn_running.then(|| std::mem::take(&mut state.queue));
+        let held = match &next {
+            Some(queued) => self.hold(id, state, queued).await,
+            None => None,
+        };
+        if next.is_none() && agent_up {
+            self.set_phase(id, Phase::Idle).await;
+        }
+        next.map(|queued| (queued, held))
+    }
+
+    async fn run_taken(
+        self: &Arc<Self>,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        next: Option<(Vec<Queued>, Option<Uuid>)>,
+    ) {
         if let Some((queued, held)) = next {
             self.broadcast_queue(id).await;
             tokio::spawn(
@@ -3262,7 +3292,7 @@ impl Hub {
             let up = state.agent.is_some() && state.agent_session_id.is_some();
             if !up
                 || state.turn_running
-                || state.limited_until.is_some()
+                || state.held_for_limit()
                 || turns_ended.is_some_and(|n| n != state.turns_ended)
             {
                 return false;
@@ -3457,11 +3487,11 @@ impl Hub {
             let mut state = live.state.lock().await;
             let up = state.agent.is_some() && state.agent_session_id.is_some();
             let delivery = if !up
-                || (state.limited_until.is_some() && !state.turn_running)
+                || (state.held_for_limit() && !state.turn_running)
                 || (finished && !state.turn_running)
             {
                 // One waiting for its usage limit is woken when that ends.
-                let wake = act && !up && state.limited_until.is_none();
+                let wake = act && !up && !state.held_for_limit();
                 if !act {
                     notice.notice = false;
                     notice.ride_along = true;
@@ -4357,7 +4387,7 @@ impl Hub {
             let live = self.live(id);
             let mut state = live.state.lock().await;
             if !state.ends_on(agent) {
-                state.release_limit_pending();
+                state.limit_pending = false;
                 return;
             }
         }
@@ -4376,7 +4406,7 @@ impl Hub {
         let limited = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            state.release_limit_pending();
+            state.limit_pending = false;
             if !state.ends_on(agent) {
                 return;
             }

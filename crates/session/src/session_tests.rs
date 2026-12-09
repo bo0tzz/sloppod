@@ -3787,6 +3787,68 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     message.await.unwrap().unwrap();
 }
 
+/// A message as claude-agent-acp sends the agent's text.
+fn said(text: &str) -> Value {
+    agent_update(
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+    )
+}
+
+const LIMIT_MESSAGE: &str = "You've hit your 5-hour limit · resets 3pm (UTC)";
+
+#[tokio::test]
+async fn what_queued_while_a_limit_came_to_nothing_goes_then() {
+    let mut h = Harness::ready().await;
+    let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = worked_out.clone();
+    // An endpoint's model: its limit is an ordinary failure.
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        let gate = gate.clone();
+        Box::pin(async move {
+            gate.acquire().await.unwrap().forget();
+            limits::Next::Failed("the endpoint's budget".into())
+        })
+    }));
+    let seen = {
+        let (hub, id, agent) = (h.hub.clone(), h.id, h.agent.clone());
+        tokio::spawn(async move { from_agent(&hub, id, &agent, said(LIMIT_MESSAGE)).await })
+    };
+    while h.hub.turns_ended(h.id).await.0 == 0 && !h.hub.live(h.id).state.lock().await.limit_pending
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let message = h.prompt("Meanwhile");
+    wait_for_queue(&h, 1).await;
+    h.agent_sent_nothing();
+
+    worked_out.add_permits(1);
+    seen.await.unwrap();
+    let request = h.next().await;
+    assert_eq!(prompt_text(&request), ["Meanwhile"]);
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    message.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_said_again_keeps_the_wait_s_timer() {
+    let mut h = Harness::ready().await;
+    let reset =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
+    h.hub.set_limit_hit(Arc::new(move |_| {
+        Box::pin(async move { limits::Next::Wait(Some(reset)) })
+    }));
+    from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
+    let until = limited(&h).await;
+    // The same wait again: the timer set the first time still carries it on.
+    from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
+    assert_eq!(h.hub.limited_until(h.id).await, Some(until));
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;
+    let request = h.next().await;
+    assert!(prompt_text(&request)[0].contains("usage limit"));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+}
+
 #[tokio::test]
 async fn a_limited_session_tries_again_later_when_the_reset_is_unknown() {
     let mut h = Harness::ready().await;
