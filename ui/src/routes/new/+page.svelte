@@ -17,7 +17,7 @@
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
-  import { linkedRepositories } from '#lib/work.ts';
+  import { costSentence, costShort, linkedRepositories } from '#lib/work.ts';
 
   /** The message being written is kept while the user is elsewhere in the UI, as a session's is. */
   const DRAFT = 'new';
@@ -68,6 +68,20 @@
   /** The repository of the issue or pull request the item links, which the card shows until the suggestion for the
    * draft arrives. It's the item's, not the user's: another item, or none, gives it up again. */
   let itemRepo: string | null = null;
+  /** The item's estimate (ADR 37) as its graph shows it: the short figure, and the sentence saying where it comes from. */
+  let itemCost = $state<{ item: string; short: string; sentence: string | null } | null>(null);
+  $effect(() => {
+    const picked = item;
+    if (!picked) return;
+    void Promise.all([api.workCosts(picked.graph_id), api.getWorkGraph(picked.graph_id)]).then(
+      ([costs, graph]) => {
+        const cost = costs.available ? costs.items[picked.id] : undefined;
+        const short = cost ? costShort(cost, costs) : null;
+        itemCost = cost && short ? { item: picked.id, short, sentence: costSentence(cost, costs, graph.items) } : null;
+      },
+      () => {},
+    );
+  });
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { repos: false, capabilities: false };
@@ -334,6 +348,9 @@
         <div class="mt-4 flex items-center gap-2 text-sm" data-testid="new-work-item">
           <Text color="muted" size="small">For the work item</Text>
           <span class="font-medium">{item.title}</span>
+          {#if itemCost?.item === item.id}
+            <span class="text-muted text-xs tabular-nums" title={itemCost.sentence} data-testid="new-work-item-cost">{itemCost.short}</span>
+          {/if}
           <IconButton
             icon={mdiClose}
             size="small"
