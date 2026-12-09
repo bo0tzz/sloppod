@@ -48,9 +48,8 @@ impl ProposalKind for PullRequest {
             name: "propose_pull_request".into(),
             description: "Propose opening a pull request from your session branch, or from a branch named after it \
                           (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
-                          commits first, and don't push more to the branch before it's approved: new commits \
-                          make the approved proposal fail to open. To address review points while it's pending, \
-                          withdraw it first and propose again after pushing. A human reviews \
+                          commits first. Pushing more while it's pending moves it to the new commits, back \
+                          through review if it was reviewed: don't withdraw it for that. A human reviews \
                           the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
                           other go through propose_stack instead. If `base` is another branch whose pull request \
                           merges meanwhile, this one follows it by itself, and you're told: don't withdraw it for \
@@ -162,8 +161,20 @@ impl ProposalKind for PullRequest {
         };
         let app = self.app(session, repo).await?;
         let Some(followed) = follow_base(&app, repo, base, head, head_sha).await? else {
-            return Ok(None);
+            return emptied(&app, repo, payload, base, &[head]).await;
         };
+        if let Some(conflict) = followed.conflict {
+            return Ok(Some(conflicting(
+                payload,
+                followed.base,
+                followed.note,
+                conflict,
+            )));
+        }
+        if let Some(mut held) = emptied(&app, repo, payload, &followed.base, &[head]).await? {
+            held.note = format!("{}; {}", followed.note, held.note);
+            return Ok(Some(held));
+        }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
         let payload = self.prepare(session, arguments).await?;
@@ -173,7 +184,8 @@ impl ProposalKind for PullRequest {
             payload,
             note: followed.note,
             same_change,
-            conflict: followed.conflict,
+            conflict: None,
+            held: None,
         }))
     }
 
@@ -330,11 +342,118 @@ async fn touched(
         .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
 }
 
+/// What's wrong with a stack whose layers, `{head, head_sha}` bottom first, don't each have the commit of the one below:
+/// a stack is reviewed at its top, which covers the layers below only if it has their commits.
+async fn unstacked(app: &GitHubApp, repo: &str, layers: &[Value]) -> Result<Option<String>> {
+    let pin = |layer: &Value, key: &str| layer[key].as_str().unwrap_or_default().to_owned();
+    for pair in layers.windows(2) {
+        let (lower, upper) = (&pair[0], &pair[1]);
+        if !app
+            .contains(repo, &pin(upper, "head_sha"), &pin(lower, "head_sha"))
+            .await
+            .map_err(err)?
+        {
+            return Ok(Some(format!(
+                "`{}` doesn't have the latest commit of `{}`, the branch below it, so a review of the stack's top \
+                 wouldn't cover it; rebase the stack (`gh stack rebase`) and push it",
+                pin(upper, "head"),
+                pin(lower, "head")
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// A proposal whose base merged onto `base`, which it conflicts with: it's withdrawn for that (#535), before it's
+/// prepared again, which could fail for another reason and leave the conflict unfound.
+fn conflicting(payload: &Value, base: String, note: String, conflict: String) -> Followed {
+    let mut payload = payload.clone();
+    payload["base"] = json!(base);
+    Followed {
+        payload,
+        note,
+        same_change: false,
+        conflict: Some(conflict),
+        held: None,
+    }
+}
+
+/// A proposal of `heads` (a stack's, bottom first, each onto the one below and the first onto `base`) where one has
+/// nothing left that isn't on what it's onto: preparing it again would fail at every look, so it's held for its author,
+/// told which branch it is.
+async fn emptied(
+    app: &GitHubApp,
+    repo: &str,
+    payload: &Value,
+    base: &str,
+    heads: &[&str],
+) -> Result<Option<Followed>> {
+    let mut onto = base;
+    for &head in heads {
+        if app.compare(repo, onto, head).await.map_err(err)?.ahead_by == 0 {
+            let what = if heads.len() == 1 {
+                "there's nothing left to propose; withdraw it"
+            } else {
+                "it has nothing to add to the stack; take it out (withdraw and propose the stack again) or commit to it"
+            };
+            let why =
+                format!("`{head}` has no commits that aren't on `{onto}` any more, so {what}");
+            return Ok(Some(Followed {
+                payload: payload.clone(),
+                note: why.clone(),
+                same_change: false,
+                conflict: None,
+                held: Some(why),
+            }));
+        }
+        onto = head;
+    }
+    Ok(None)
+}
+
+/// A stack whose branches moved out of step, a lower one before the ones above it were restacked on it: preparing it
+/// again would fail, and approving it as it was would too, so it's held for its author. `None` while its branches are
+/// where it pins them, or in step, for following them to prepare it again.
+async fn held_mid_restack(
+    app: &GitHubApp,
+    repo: &str,
+    payload: &Value,
+) -> Result<Option<Followed>> {
+    let mut now = Vec::new();
+    for layer in stack_layers(payload) {
+        let head = layer["head"].as_str().unwrap_or_default();
+        let sha = app.branch_sha(repo, head).await.map_err(err)?;
+        now.push(json!({"head": head, "head_sha": sha}));
+    }
+    let moved = stack_layers(payload)
+        .iter()
+        .zip(&now)
+        .any(|(was, now)| was["head_sha"] != now["head_sha"]);
+    if !moved {
+        return Ok(None);
+    }
+    Ok(unstacked(app, repo, &now).await?.map(|why| Followed {
+        payload: payload.clone(),
+        note: format!("its branches moved out of step: {why}"),
+        same_change: false,
+        conflict: None,
+        held: Some(why),
+    }))
+}
+
 pub(super) fn stack_layers(payload: &Value) -> &[Value] {
     payload["pull_requests"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+/// A stack's branches, bottom first.
+fn stack_heads(payload: &Value) -> Vec<&str> {
+    stack_layers(payload)
+        .iter()
+        .map(|layer| layer["head"].as_str().unwrap_or_default())
+        .collect()
 }
 
 /// The whole stack at once: from its base to the top branch, with every layer's title and description.
@@ -414,8 +533,8 @@ impl ProposalKind for Stack {
             name: "propose_stack".into(),
             description: "Propose a stack of pull requests that build on each other, e.g. branches managed with \
                           `gh stack`: each one merges into the branch below it, the bottom one into the base. \
-                          Push every branch first, and don't push more to any of them before it's approved: new \
-                          commits make the approved proposal fail to open, and you'd propose it again. They come \
+                          Push every branch first. Pushing more while it's pending moves it to the new commits, \
+                          back through review if it was reviewed: don't withdraw it for that. They come \
                           from your session branch or branches named after it. A human reviews them together; \
                           once approved, sloppod opens them and links them as a stack on GitHub. If `base` is \
                           another branch whose pull request merges meanwhile, the stack follows it by itself, and \
@@ -511,6 +630,9 @@ impl ProposalKind for Stack {
             base = head;
             layers.push(layer);
         }
+        if let Some(why) = unstacked(&app, repo, &layers).await? {
+            return Err(Error::new(why));
+        }
         let payload = json!({
             "repo": repo,
             "base": bottom,
@@ -560,8 +682,30 @@ impl ProposalKind for Stack {
         )
         .await?
         else {
-            return Ok(None);
+            if let Some(held) = held_mid_restack(&app, repo, payload).await? {
+                return Ok(Some(held));
+            }
+            return emptied(&app, repo, payload, base, &stack_heads(payload)).await;
         };
+        if let Some(conflict) = followed.conflict {
+            return Ok(Some(conflicting(
+                payload,
+                followed.base,
+                followed.note,
+                conflict,
+            )));
+        }
+        // After a squash the new base is merged into the bottom branch, which the ones above it don't have yet.
+        if let Some(mut held) = held_mid_restack(&app, repo, payload).await? {
+            held.note = format!("{}; {}", followed.note, held.note);
+            return Ok(Some(held));
+        }
+        if let Some(mut held) =
+            emptied(&app, repo, payload, &followed.base, &stack_heads(payload)).await?
+        {
+            held.note = format!("{}; {}", followed.note, held.note);
+            return Ok(Some(held));
+        }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
         let prepared = self.prepare(session, arguments).await?;
@@ -570,7 +714,8 @@ impl ProposalKind for Stack {
             payload: prepared,
             note: followed.note,
             same_change,
-            conflict: followed.conflict,
+            conflict: None,
+            held: None,
         }))
     }
 

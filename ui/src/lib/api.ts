@@ -696,6 +696,9 @@ export type Proposal = {
   review_session_id?: string;
   /** What it does, in a line: the runtime's summary of its kind, for kinds this UI doesn't render. */
   summary?: string;
+  /** A digest of its payload, which changes as an undecided proposal follows its branch; an approval sends it back as
+   * `seen`, so it applies only to the proposal as it was shown. */
+  version?: string;
 };
 
 /** A proposal on the dashboard, with its latest review round's verdict (ADR 24), absent while the round runs. */
@@ -1238,8 +1241,12 @@ export const api = {
   },
   getProposal: (id: string) => call<ProposalDetail>('GET', `/proposals/${encodeURIComponent(id)}`),
   listReviews: (id: string) => call<Review[]>('GET', `/proposals/${encodeURIComponent(id)}/reviews`),
-  approveProposal: (id: string, edits: ProposalEdits = {}) =>
-    call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/approve`, edits),
+  approveProposal: (id: string, edits: ProposalEdits = {}, seen?: string) =>
+    call<Proposal>(
+      'POST',
+      `/proposals/${encodeURIComponent(id)}/approve${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
+      edits,
+    ),
   rejectProposal: (id: string, reason?: string) =>
     call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
 };

@@ -2300,8 +2300,17 @@ impl ProposalRow {
             decided_by: self.decided_by.clone(),
             review_session_id: self.review_session_id,
             summary: None,
+            version: Some(proposal_version(&self.payload)),
         }
     }
+}
+
+/// A digest of a proposal's payload: what an approval names to apply only to the proposal as its user saw it, since
+/// an undecided one follows its branch.
+pub fn proposal_version(payload: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(payload.to_string());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -2586,15 +2595,30 @@ pub async fn decide_proposal(
     reason: Option<&str>,
     decided_by: &str,
 ) -> sqlx::Result<Option<ProposalRow>> {
+    decide_proposal_as_seen(db, id, None, status, Some(payload), reason, decided_by).await
+}
+
+/// Decides a pending proposal, if its payload is still `was` when that's given, the one decided on: one that followed
+/// its branch meanwhile is left as it is. Without a `payload`, it keeps the one it has.
+pub async fn decide_proposal_as_seen(
+    db: &PgPool,
+    id: Uuid,
+    was: Option<&Value>,
+    status: ProposalStatus,
+    payload: Option<&Value>,
+    reason: Option<&str>,
+    decided_by: &str,
+) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, payload = $3, reason = $4, decided_by = $5, decided_at = now() \
-         where id = $1 and status = 'pending' returning {PROPOSAL_COLUMNS}"
+        "update proposals set status = $2, payload = coalesce($3, payload), reason = $4, decided_by = $5, decided_at = now() \
+         where id = $1 and status = 'pending' and ($6::jsonb is null or payload = $6) returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)
     .bind(status.as_str())
     .bind(payload)
     .bind(reason)
     .bind(decided_by)
+    .bind(was)
     .fetch_optional(db)
     .await
 }
@@ -3742,6 +3766,60 @@ pub async fn finish_review_round(
     .bind(resolved)
     .fetch_optional(db)
     .await
+}
+
+/// Records the running round's verdict under its proposal's row lock, while the proposal is still in review, after
+/// `check` has looked at what it was proposed on: a withdrawal meanwhile waits, so nothing `check` writes to GitHub
+/// reaches a proposal that's gone. `check` returns the payload to pin it to instead, the status to move it to instead
+/// of leaving that to the caller, and what to hand back; it runs only while a round is running, and an error from it
+/// records nothing.
+pub async fn finish_review_round_checked<T, F, Fut>(
+    db: &PgPool,
+    proposal: Uuid,
+    verdict: &str,
+    summary: &str,
+    findings: &Value,
+    resolved: &Value,
+    check: F,
+) -> anyhow::Result<Option<(ReviewRow, ProposalRow, T)>>
+where
+    F: FnOnce(ProposalRow) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(Option<Value>, Option<ProposalStatus>, T)>>,
+{
+    let mut tx = db.begin().await?;
+    let row: Option<ProposalRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals where id = $1 and status = 'in_review' and exists \
+         (select 1 from reviews where proposal_id = $1 and verdict is null) for update"
+    )))
+    .bind(proposal)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let (payload, to, done) = check(row).await?;
+    let review: ReviewRow = sqlx::query_as(AssertSqlSafe(format!(
+        "update reviews set verdict = $2, summary = $3, findings = $4, resolved = $5, finished_at = now() \
+         where proposal_id = $1 and verdict is null returning {REVIEW_COLUMNS}"
+    )))
+    .bind(proposal)
+    .bind(verdict)
+    .bind(summary)
+    .bind(findings)
+    .bind(resolved)
+    .fetch_one(&mut *tx)
+    .await?;
+    let row: ProposalRow = sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set payload = coalesce($2, payload), status = coalesce($3, status) where id = $1 \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(proposal)
+    .bind(payload)
+    .bind(to.map(|to| to.as_str()))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((review, row, done)))
 }
 
 /// Notes links the user sent a session (#507), as (host, path and query), each open until `expires_at`; one sent

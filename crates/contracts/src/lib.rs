@@ -1006,6 +1006,9 @@ pub struct Followed {
     pub same_change: bool,
     /// What conflicts, when what it moved onto doesn't merge cleanly with it: then it can't open as it is (#535).
     pub conflict: Option<String>,
+    /// Why it can't be prepared again as its branches are now, when that's for its author to fix: say, a stack whose
+    /// lower branch moved before the ones above it were restacked. Until then it's held from the user.
+    pub held: Option<String>,
 }
 
 /// An outward action the agent can propose and a human approves (ADR 3).

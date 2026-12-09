@@ -243,6 +243,100 @@ pub(crate) async fn followed(
     Ok(Some((payload, followed)))
 }
 
+/// What moved under a proposal in review while its round ran, as a verdict that would send it on comes in.
+pub(crate) enum MovedDuringRound {
+    /// Nothing: it's still what was reviewed.
+    No,
+    /// Its base merged and it was followed onto where that went, with its change, by fingerprint, still the one
+    /// reviewed: the verdict holds, on this payload (ADR 24).
+    SameChange(Value),
+    /// Something the verdict didn't see: a base that merged with the change now different, branches out of step, or a
+    /// push. What happened, for its author.
+    Moved(String),
+}
+
+/// Whether a proposal follows its branch while it waits (`pushed_to`), so an approval of it says which `version` it saw.
+pub fn follows_its_branch(state: &AppState, row: &db::ProposalRow) -> bool {
+    state
+        .proposals
+        .get(&row.kind)
+        .is_some_and(|kind| kind.outward() && kind.review_subject(&row.payload).is_some())
+}
+
+/// Whether the session still acts on a proposal's repository as the proposal said it would. Who a proposal acts as is
+/// fixed when it's proposed (ADR 29), so one whose session acts as someone else there now isn't followed, under either
+/// identity: it's left to fail at approval, as it would have before following anything.
+fn acts_as_proposed(kind: &dyn ProposalKind, session: &SessionContext, payload: &Value) -> bool {
+    same_identity(session, kind.target(payload).as_deref(), payload).is_ok()
+}
+
+/// Looks for what moved under a proposal in review while its round ran: its base merged (followed as an undecided
+/// proposal's is, which can merge the new base into its branch, so it's asked under the proposal's lock), its branches
+/// moved out of step, or its author pushed.
+pub(crate) async fn moved_during_round(
+    kind: &dyn ProposalKind,
+    session: &SessionContext,
+    payload: &Value,
+) -> Result<MovedDuringRound> {
+    if !acts_as_proposed(kind, session, payload) {
+        return Ok(MovedDuringRound::No);
+    }
+    if let Some((followed_payload, followed)) = followed(kind, session, payload).await? {
+        return Ok(match followed {
+            Followed {
+                held: Some(why), ..
+            } => MovedDuringRound::Moved(why),
+            Followed {
+                same_change: true,
+                conflict: None,
+                ..
+            } => MovedDuringRound::SameChange(followed_payload),
+            Followed { note, .. } => MovedDuringRound::Moved(note),
+        });
+    }
+    Ok(match pushed_to(kind, session, payload).await? {
+        Some((_, followed)) => MovedDuringRound::Moved(followed.note),
+        None => MovedDuringRound::No,
+    })
+}
+
+/// A proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as it was,
+/// it would fail to open. Asked of one that's pending, and of one in review as its verdict comes in; one with changes
+/// requested is left to its author's `request_review`, which pins it again anyway.
+pub(crate) async fn pushed_to(
+    kind: &dyn ProposalKind,
+    session: &SessionContext,
+    payload: &Value,
+) -> Result<Option<(Value, Followed)>> {
+    let Some(before) = kind.review_subject(payload).filter(|_| kind.outward()) else {
+        return Ok(None);
+    };
+    if !acts_as_proposed(kind, session, payload) {
+        return Ok(None);
+    }
+    let prepared = prepared(kind, session, payload.clone()).await?;
+    if prepared == *payload {
+        return Ok(None);
+    }
+    let note = match kind.review_subject(&prepared) {
+        Some(after) if after.head_sha != before.head_sha => format!(
+            "`{}` moved from {:.7} to {:.7}",
+            after.head, before.head_sha, after.head_sha
+        ),
+        _ => "its branches moved".to_owned(),
+    };
+    Ok(Some((
+        prepared.clone(),
+        Followed {
+            payload: prepared,
+            note,
+            same_change: false,
+            conflict: None,
+            held: None,
+        },
+    )))
+}
+
 /// How often undecided proposals are checked for what moved under them.
 const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -306,16 +400,37 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
     let followed_up = db::follow_while_undecided(&state.db, proposal.id, |current| async move {
-        let Some((payload, followed)) = followed(kind_ref, &context, &current.payload)
+        if !acts_as_proposed(kind_ref, &context, &current.payload) {
+            return Ok(None);
+        }
+        let moved = match followed(kind_ref, &context, &current.payload)
             .await
             .map_err(|e| anyhow::anyhow!(e.0))?
-        else {
+        {
+            None if current.status == ProposalStatus::Pending => {
+                pushed_to(kind_ref, &context, &current.payload)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.0))?
+            }
+            moved => moved,
+        };
+        let Some((payload, followed)) = moved else {
             return Ok(None);
         };
         if let Some(found) = followed.conflict {
             let base = payload["base"].as_str().unwrap_or_default().to_owned();
             *conflict_ref.lock().unwrap() = Some((base, found));
             return Ok(None);
+        }
+        // Held for its author, as changes requested are: one they're already on is left to their `request_review`.
+        if followed.held.is_some() {
+            return Ok((current.status == ProposalStatus::Pending).then(|| {
+                (
+                    ProposalStatus::ChangesRequested,
+                    current.payload.clone(),
+                    (followed, None),
+                )
+            }));
         }
         let subject = kind_ref.review_subject(&payload);
         let reviewed = !db::reviews(&state.db, current.id).await?.is_empty();
@@ -341,6 +456,16 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         return Ok(());
     };
     state.hub.broadcast_proposal(&row.to_api());
+    if let Some(why) = &followed.held {
+        let notice = format!(
+            "sloppod: your proposal {} ({}) can't follow its branches: {why}. It's held from the user, with changes \
+             requested, until you do, then call `request_review` with its id.",
+            row.id,
+            kind.summary(&row.payload)
+        );
+        state.hub.notify(proposal.session_id, notice).await;
+        return Ok(());
+    }
     // Read later, maybe after the session withdrew it: it says what happened, not what the proposal is now.
     let next = if again.is_some() {
         " Its change isn't the one that was reviewed any more, so it went back to review; you'll be told how that goes."
@@ -691,7 +816,7 @@ pub async fn settle(
         return match decide(
             state,
             proposal.id,
-            Verdict::Approve { edits },
+            Verdict::Approve { edits, seen: None },
             &session.owner,
             "sloppod",
         )
@@ -754,6 +879,7 @@ async fn apply_standing_approval(
         proposal.id,
         Verdict::Approve {
             edits: standing.edits,
+            seen: proposal.version.clone(),
         },
         &session.owner,
         &decided_by,
@@ -804,8 +930,14 @@ pub fn clean_excluded_paths(paths: &[String]) -> std::result::Result<Vec<String>
 }
 
 pub enum Verdict {
-    Approve { edits: Value },
-    Reject { reason: Option<String> },
+    /// `seen`: the proposal's `version` as it was shown, when the approval is to apply only to that.
+    Approve {
+        edits: Value,
+        seen: Option<String>,
+    },
+    Reject {
+        reason: Option<String>,
+    },
 }
 
 /// Why a decision wasn't recorded.
@@ -816,6 +948,10 @@ pub enum DecideError {
     Invalid(String),
     #[error("the proposal was already decided")]
     Decided,
+    /// It followed its branch since it was shown (or since a standing approval matched it), so it isn't what was
+    /// decided on.
+    #[error("the proposal changed since it was shown: its branch moved, so look at it again")]
+    Moved,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -855,26 +991,45 @@ pub async fn decide(
         .proposals
         .get(&row.kind)
         .ok_or_else(|| anyhow::anyhow!("no executor for {}", row.kind))?;
-    let (status, payload, reason) = match verdict {
-        Verdict::Approve { edits } => (
-            ProposalStatus::Approved,
-            kind.edit(&row.payload, &edits)
-                .map_err(|e| DecideError::Invalid(e.0))?,
-            None,
-        ),
-        Verdict::Reject { reason } => (ProposalStatus::Rejected, row.payload.clone(), reason),
+    // An approval holds to the payload it was made on, which an undecided proposal following its branch changes; a
+    // rejection stands whatever it moved to, and leaves it as it is.
+    let (status, payload, reason, was) = match verdict {
+        Verdict::Approve { edits, seen } => {
+            if seen.is_some_and(|seen| seen != db::proposal_version(&row.payload)) {
+                return Err(if row.status == ProposalStatus::Pending {
+                    DecideError::Moved
+                } else {
+                    DecideError::Decided
+                });
+            }
+            (
+                ProposalStatus::Approved,
+                Some(
+                    kind.edit(&row.payload, &edits)
+                        .map_err(|e| DecideError::Invalid(e.0))?,
+                ),
+                None,
+                Some(&row.payload),
+            )
+        }
+        Verdict::Reject { reason } => (ProposalStatus::Rejected, None, reason, None),
     };
-    let Some(row) = db::decide_proposal(
+    let Some(row) = db::decide_proposal_as_seen(
         &state.db,
         id,
+        was,
         status,
-        &payload,
+        payload.as_ref(),
         reason.as_deref(),
         decided_by,
     )
     .await?
     else {
-        return Err(DecideError::Decided);
+        let now = db::get_proposal(&state.db, id).await?;
+        return Err(match now {
+            Some(now) if now.status == ProposalStatus::Pending => DecideError::Moved,
+            _ => DecideError::Decided,
+        });
     };
     state.hub.broadcast_proposal(&row.to_api());
     state.events.emit(
@@ -887,7 +1042,7 @@ pub async fn decide(
             row.decided_at.unwrap_or_else(chrono::Utc::now) - row.created_at,
         ),
     );
-    let summary = kind.summary(&payload);
+    let summary = kind.summary(&row.payload);
     if status == ProposalStatus::Rejected {
         crate::work::follow::proposal_moved(&state.db, id).await;
         let reason = row
@@ -1690,6 +1845,7 @@ mod tests {
             decided_by: None,
             review_session_id: None,
             summary: None,
+            version: None,
         };
         assert_eq!(
             kinds
@@ -1719,6 +1875,7 @@ mod tests {
             decided_by: None,
             review_session_id: None,
             summary: None,
+            version: None,
         };
         assert!(outcome_wakes(&outcome(
             Some(json!({"message": "m", "grants_changed": true})),
@@ -2080,5 +2237,121 @@ mod tests {
         .execute(db)
         .await
         .unwrap();
+    }
+
+    /// A pull request-like kind whose branch is wherever `tip` says.
+    struct OnBranch {
+        tip: std::sync::Mutex<&'static str>,
+        outward: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ProposalKind for OnBranch {
+        fn manifest(&self) -> sloppod_contracts::Manifest {
+            sloppod_contracts::Manifest::builtin("test")
+        }
+        fn kind(&self) -> String {
+            "test.on_branch".into()
+        }
+        fn summary(&self, _: &Value) -> String {
+            "a branch".into()
+        }
+        fn tool(&self) -> ToolSpec {
+            ToolSpec {
+                name: "on_branch".into(),
+                description: String::new(),
+                input_schema: json!({}),
+            }
+        }
+        fn outward(&self) -> bool {
+            self.outward
+        }
+        fn review_subject(&self, payload: &Value) -> Option<sloppod_contracts::ReviewSubject> {
+            Some(sloppod_contracts::ReviewSubject {
+                repo: "o/r".into(),
+                base: "main".into(),
+                head: "sloppod/a".into(),
+                head_sha: payload["head_sha"].as_str()?.to_owned(),
+                title: payload["title"].as_str()?.to_owned(),
+                body: String::new(),
+                describes_change: true,
+                whole: false,
+            })
+        }
+        async fn prepare(&self, _: &SessionContext, arguments: Value) -> Result<Value> {
+            Ok(json!({"title": arguments["title"], "head_sha": *self.tip.lock().unwrap()}))
+        }
+        async fn detail(&self, _: &SessionContext, _: &Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn execute(&self, _: &SessionContext, _: Uuid, _: &Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_proposal_follows_a_push_to_its_branch_as_a_new_change() {
+        let kind = OnBranch {
+            tip: std::sync::Mutex::new("aaaaaaaaaa"),
+            outward: true,
+        };
+        let session = session(&[]);
+        let proposed = json!({"title": "Fix", "head_sha": "aaaaaaaaaa"});
+        assert!(
+            pushed_to(&kind, &session, &proposed)
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was pushed"
+        );
+        *kind.tip.lock().unwrap() = "bbbbbbbbbb";
+        let (payload, followed) = pushed_to(&kind, &session, &proposed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, json!({"title": "Fix", "head_sha": "bbbbbbbbbb"}));
+        assert_eq!(followed.note, "`sloppod/a` moved from aaaaaaa to bbbbbbb");
+        assert!(
+            !followed.same_change,
+            "a push is a change nobody has reviewed"
+        );
+        assert!(reviewed_again(
+            ProposalStatus::Pending,
+            followed.same_change,
+            true
+        ));
+        let as_someone = json!({"title": "Fix", "head_sha": "aaaaaaaaaa", "as": "someone"});
+        assert!(
+            pushed_to(&kind, &session, &as_someone)
+                .await
+                .unwrap()
+                .is_none(),
+            "who it acts as was fixed when it was proposed"
+        );
+        assert!(
+            matches!(
+                moved_during_round(&kind, &session, &as_someone)
+                    .await
+                    .unwrap(),
+                MovedDuringRound::No
+            ),
+            "nor is one in review followed, under either identity"
+        );
+        assert!(matches!(
+            moved_during_round(&kind, &session, &proposed).await.unwrap(),
+            MovedDuringRound::Moved(note) if note == "`sloppod/a` moved from aaaaaaa to bbbbbbb"
+        ));
+
+        let report = OnBranch {
+            tip: std::sync::Mutex::new("bbbbbbbbbb"),
+            outward: false,
+        };
+        assert!(
+            pushed_to(&report, &session, &proposed)
+                .await
+                .unwrap()
+                .is_none(),
+            "what isn't outward is carried out once reviewed, not shown to anyone"
+        );
     }
 }

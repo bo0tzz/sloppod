@@ -233,7 +233,7 @@
     if (pr && autoMerge !== (pr.auto_merge === true)) edits.auto_merge = autoMerge;
     if (stack && autoMerge !== (stack.auto_merge === true)) edits.auto_merge = autoMerge;
     try {
-      applyResult(await api.approveProposal(detail.id, edits));
+      applyResult(await api.approveProposal(detail.id, edits, detail.version));
       editing = false;
     } catch (error) {
       actionError = error instanceof Error ? error.message : String(error);

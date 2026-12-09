@@ -244,6 +244,12 @@ enum Stall {
 /// How many failed reviewer turns a round carries on after.
 const FAILED_TURN_RETRIES: u32 = 3;
 
+/// Whether a round's verdict ends the review, sending the proposal on (to the user, or to be carried out), rather than
+/// back to its author with changes requested.
+fn ends_review(verdict: &str, round: i32) -> bool {
+    verdict == "pass" || round >= MAX_ROUNDS
+}
+
 /// Decides about a round after a check: `ended` is how the last reviewer turn ended, if one ended since the last
 /// check; `retries` counts failed turns carried on after.
 fn stall(ended: Option<&TurnEnd>, retries: u32, nudged: bool, timed_out: bool) -> Stall {
@@ -872,23 +878,56 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
             "a p0 finding must be fixed before this merges, so the verdict is `changes`".into(),
         );
     }
-    let review = db::finish_review_round(
+    let kind = state
+        .proposals
+        .get(&proposal.kind)
+        .ok_or("the proposal's kind is gone")?
+        .clone();
+    // A verdict that sends it on holds for the commits reviewed, so what moved under it during the round is looked for
+    // first, under the proposal's lock while it's still in review, with the verdict recorded in the same transaction. A
+    // base that merged with the change intact keeps the verdict on the new pins (ADR 24). Anything else that moved (a
+    // changed change, branches out of step, a push) sends it back to its author with changes requested, and their
+    // `request_review` reviews it as it is now: neither the user nor a standing approval sees what moved. A failed check
+    // records nothing, so the reviewer can submit again.
+    let ends = ends_review(verdict, current.round) && kind.outward();
+    let author = db::get_session(&state.db, proposal.session_id)
+        .await
+        .map_err(failure_message)?
+        .ok_or("the proposing session is gone")?;
+    let context = author.context();
+    let (kind_ref, context_ref) = (kind.as_ref(), &context);
+    let checked = db::finish_review_round_checked(
         &state.db,
         proposal.id,
         verdict,
         summary,
         &json!(findings),
         &json!(resolved),
+        |current| async move {
+            if !ends {
+                return Ok((None, None, None));
+            }
+            let moved = proposals::moved_during_round(kind_ref, context_ref, &current.payload)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.0))?;
+            Ok(match moved {
+                proposals::MovedDuringRound::No => (None, None, None),
+                proposals::MovedDuringRound::SameChange(payload) => (Some(payload), None, None),
+                proposals::MovedDuringRound::Moved(note) => {
+                    (None, Some(ProposalStatus::ChangesRequested), Some(note))
+                }
+            })
+        },
     )
     .await
-    .map_err(failure_message)?
-    .ok_or("no review round is running")?;
+    .map_err(|e| {
+        format!(
+            "nothing was recorded: checking whether its branch moved during the round failed ({e:#}). Call \
+             `submit_review` again"
+        )
+    })?;
+    let (review, held, moved) = checked.ok_or("no review round is running")?;
     trace_round(state, proposal.id, &review, verdict).await;
-    let kind = state
-        .proposals
-        .get(&proposal.kind)
-        .ok_or("the proposal's kind is gone")?
-        .clone();
     let about = kind.summary(&proposal.payload);
     let round = review.round;
     state.events.emit(
@@ -896,7 +935,35 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         events::proposal_reviewed(proposal.id, &proposal.kind, round, verdict, &findings),
     );
 
-    if verdict == "changes" && round < MAX_ROUNDS {
+    if let Some(note) = moved {
+        let row = held;
+        state.hub.broadcast_proposal(&row.to_api());
+        let points = if findings.is_empty() {
+            String::new()
+        } else {
+            format!(" This round's points:\n\n{}", findings_text(&findings))
+        };
+        state
+            .hub
+            .notify(
+                proposal.session_id,
+                format!(
+                    "sloppod: your proposal ({about}) came through review round {round}, but {note} during the round, \
+                     so it wasn't passed on: it waits with changes requested. Call `request_review` with its id ({}) to \
+                     have it reviewed as it is now.{points}",
+                    proposal.id
+                ),
+            )
+            .await;
+        rest(state, session, proposal.id);
+        return Ok(
+            "Review recorded. What it was proposed on moved during the round, so it went back to its author, whose \
+             `request_review` starts the next round."
+                .into(),
+        );
+    }
+
+    if !ends_review(verdict, round) {
         let row = db::move_proposal(
             &state.db,
             proposal.id,
@@ -949,8 +1016,8 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         proposal.kind.as_str(),
         "github.pr.create" | "github.stack.create"
     ) {
-        " If you'll address any of them and it's still pending, withdraw it first, then propose again: new commits \
-         make an approved pull request fail to open. If it's already approved, check how it went before pushing."
+        " To address any of them, push to its branch: while it's pending, that sends it back to review at the new \
+         commits, with nothing to propose again. If it's already approved, check how it went before pushing."
     } else {
         ""
     };
@@ -1047,6 +1114,9 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
                     let base = payload["base"].as_str().unwrap_or_default().to_owned();
                     *conflict_ref.lock().unwrap() = Some((base, found));
                     return Ok(None);
+                }
+                if let Some(why) = followed.held {
+                    return Err(ApiError::invalid(why).into());
                 }
                 (payload, Some(followed.note))
             }
@@ -1670,6 +1740,19 @@ mod tests {
         assert!(check_findings(&json!([finding(json!({"title": " "}))]), 1, &[]).is_err());
         assert!(check_findings(&json!([finding(json!({"prior": "9.9"}))]), 2, &["1.1"]).is_err());
         assert!(check_findings(&json!({"title": "x"}), 1, &[]).is_err());
+    }
+
+    #[test]
+    fn only_a_verdict_that_ends_the_review_looks_for_a_push_first() {
+        assert!(ends_review("pass", 1));
+        assert!(
+            !ends_review("changes", 1),
+            "changes go to the author, who pins it again"
+        );
+        assert!(
+            ends_review("changes", MAX_ROUNDS),
+            "the last round's changes go to the user anyway"
+        );
     }
 
     #[test]
