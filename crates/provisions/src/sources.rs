@@ -3,7 +3,7 @@
 use sloppod_contracts::OfferedServer;
 use sloppod_protocol::api;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub use sloppod_state::sources::Fake;
 pub use sloppod_state::sources::Sources;
 

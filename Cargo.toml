@@ -19,6 +19,7 @@ sloppod-enforcer = { path = "crates/enforcer" }
 sloppod-github = { path = "crates/github" }
 sloppod-observe = { path = "crates/observe" }
 sloppod-protocol = { path = "crates/protocol" }
+sloppod-provisions = { path = "crates/provisions" }
 sloppod-session = { path = "crates/session" }
 sloppod-state = { path = "crates/state" }
 sloppod-work = { path = "crates/work" }

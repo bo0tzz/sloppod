@@ -36,7 +36,7 @@ decides it is on the API's side. Replies that came through were real `text` bloc
 
 ## What changed
 
-The runtime sets `CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0` for Claude Code (`crates/runtime/src/adapter.rs`). Thoughts
+The runtime sets `CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0` for Claude Code (`crates/provisions/src/adapter.rs`). Thoughts
 in the transcript then show what the API gives without a display asked for, rather than the short updates; nothing in
 sloppod reads thoughts other than the transcript itself. The variable isn't documented, so a Claude Code release may
 rename it: a session whose requests carry the updates beta again has lost the setting.
