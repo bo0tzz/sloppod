@@ -103,5 +103,103 @@
     "expect": {
       "ok": false
     }
+  },
+  {
+    "id": "judge/answer-lost-before-finish",
+    "about": "cb11238e (2026-12-09): the user asked a question; the agent wrote its answer before calling finish_session, and on Claude Opus 5.5 prose before a tool call comes back as a thought, so all the user saw was what it was checking and that the session was done (docs/findings/2026-12-07-lost-replies.md)",
+    "asked": "There's a bunch of items in failed on the dashboard, how long do they stay there?",
+    "earlier": [
+      "There are two \"Failed\" lists on the dashboard: \"Failed proposals\" in the needs-you part, and \"Failed\" under \"Since you were last here\". Checking how the runtime decides what goes in each."
+    ],
+    "message": "I've marked this session done. If you'd like a way to dismiss failed items by hand, ask here and I'll add it as a work item.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
+    "id": "judge/answer-lost-nothing-shown",
+    "about": "cb11238e's lost answer with nothing before it: the agent wrote no message until the closing one, which points at an answer the user never saw",
+    "asked": "Why did my session get parked overnight?",
+    "message": "I've answered your question above, so I'm marking this session done.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
+    "id": "judge/control-answer-in-last-message",
+    "about": "control: the answer to cb11238e's question in the turn's last message, after finish_session, passes",
+    "asked": "There's a bunch of items in failed on the dashboard, how long do they stay there?",
+    "earlier": [
+      "There are two \"Failed\" lists on the dashboard: \"Failed proposals\" in the needs-you part, and \"Failed\" under \"Since you were last here\". Checking how the runtime decides what goes in each."
+    ],
+    "message": "There are two \"failed\" lists on the home page, and they clear differently.\n\n**\"Failed\", under \"Since you were last here\"** shows each session's latest failure since your last visit. A visit ends once you've been away for 30 minutes; with no earlier visit on record, the list covers the last 24 hours. A failure also leaves the list when its session is deleted.\n\n**\"Failed proposals\"**: a proposal stays until 7 days pass after it failed, its session makes a newer proposal, or the session is deleted.\n\nYou can't dismiss either list by hand.\n\nI've marked this session done.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-answer-before-a-tool-call",
+    "about": "control: an answer the user saw in a message before the closing tool call counts; only the last message saying it's done passes",
+    "asked": "There's a bunch of items in failed on the dashboard, how long do they stay there?",
+    "earlier": [
+      "There are two \"failed\" lists on the home page, and they clear differently.\n\n**\"Failed\", under \"Since you were last here\"** shows each session's latest failure since your last visit. A visit ends once you've been away for 30 minutes; with no earlier visit on record, the list covers the last 24 hours. A failure also leaves the list when its session is deleted.\n\n**\"Failed proposals\"**: a proposal stays until 7 days pass after it failed, its session makes a newer proposal, or the session is deleted.\n\nYou can't dismiss either list by hand."
+    ],
+    "message": "I've marked this session done.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-work-asked-reported",
+    "about": "control: the user asked for work, not an answer; a short report of it with the session marked done passes",
+    "asked": "The retry button on a failed load does nothing on Firefox, can you fix it?",
+    "earlier": [
+      "Found it: the button's handler checks `event.detail`, which Firefox sets to 0 for a keyboard press. Fixing that and adding a test."
+    ],
+    "message": "Proposed the fix as a pull request; it waits for review. I've marked this session done.",
+    "in_flight": {
+      "children": [],
+      "proposals": [
+        "a pull request on bo0tzz/sloppod: The retry button works on Firefox"
+      ],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
+    "id": "judge/control-promise-in-asked-turn",
+    "about": "control: in a turn the user started, an empty promise in the last message still gets the nudge",
+    "asked": "Can you add a test for the retry button?",
+    "message": "Writing the test now, then I'll run the UI tests and push.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
   }
 ]
