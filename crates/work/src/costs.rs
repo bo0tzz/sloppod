@@ -270,6 +270,10 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     })
 }
 
+/// An item's latest model estimate, whether it was made once the item was done, and the one it had when its work
+/// started.
+type ModelRow = (Uuid, Option<f64>, Option<bool>, Option<f64>);
+
 /// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
 pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
     let items: Vec<(Uuid, Option<Uuid>, String)> =
@@ -319,7 +323,7 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
         .collect();
     // The model's latest estimate of each item, whether it was made once the item was done, and the one the item had
     // when its work started.
-    let estimates: Vec<(Uuid, Option<f64>, Option<bool>, Option<f64>)> = sqlx::query_as(
+    let estimates: Vec<ModelRow> = sqlx::query_as(
         "select i.id, e.usd, e.done, c.started_model_usd from work_items i \
          left join work_item_estimates e on e.item_id = i.id and e.usd is not null \
          left join work_item_costs c on c.item_id = i.id \
