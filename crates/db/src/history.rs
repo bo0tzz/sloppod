@@ -1592,10 +1592,7 @@ async fn search(
                 ));
             }
         }
-        // The reader's own session is nearly always the one behind, by its last few messages, and `sessions_read`
-        // reads those anyway.
-        let others: Vec<Uuid> = ids.iter().copied().filter(|id| *id != reader.id).collect();
-        let behind = semantic.behind(db, &others).await?;
+        let behind = semantic.behind(db, &ids).await?;
         if behind > 0 {
             incomplete.push_str(&format!(
                 "\n{behind} of the {} sessions searched aren't embedded yet, so related wording may miss some of their messages.\n",
@@ -2360,7 +2357,6 @@ mod db_tests {
         let Some(semantic) = crate::semantic::tests::on_topics(&db).await else {
             return;
         };
-        // The messages are another session's: a search doesn't count its own session as behind.
         let me = make(&db, "alice", "me", Some("a/one"), vec![history()]).await;
         let writer = make(&db, "alice", "writer", Some("a/one"), vec![]).await;
         let login = say(
@@ -2403,8 +2399,12 @@ mod db_tests {
             "{before}"
         );
         assert!(!before.contains(&format!("#{login} ")), "{before}");
+        // A backlog in the searching session's own history is said too.
         let own = search_as(&writer, "authentication").await;
-        assert!(!own.contains("aren't embedded yet"), "{own}");
+        assert!(
+            own.contains("1 of the 1 sessions searched aren't embedded yet"),
+            "{own}"
+        );
 
         let mut backoff = crate::semantic::Backoff::new(
             std::time::Duration::from_millis(1),
@@ -2432,6 +2432,8 @@ mod db_tests {
         // Nor is one that has settled but is within the worker's normal lag.
         let lag = (Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
         date(&db, recent, &lag).await;
+        let own = search_as(&writer, "authentication").await;
+        assert!(!own.contains("aren't embedded yet"), "{own}");
 
         let found = search("authentication").await;
         let [Some(near), far] = places(&found, &[login, helm])[..] else {
