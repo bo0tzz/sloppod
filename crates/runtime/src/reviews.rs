@@ -945,13 +945,18 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     } else {
         ("It's being carried out now", "it's being carried out")
     };
+    let withdraw = if matches!(proposal.kind.as_str(), "github.pr.create" | "github.stack.create") {
+        " If you'll address any of them and it's still pending, withdraw it first, then propose again: new commits \
+         make an approved pull request fail to open. If it's already approved, check how it went before pushing."
+    } else {
+        ""
+    };
     let notice = if verdict == "pass" && findings.is_empty() {
         format!("sloppod: your proposal ({about}) passed review: {summary} {next}.")
     } else if verdict == "pass" {
         format!(
             "sloppod: your proposal ({about}) passed review: {summary} {next}, with these optional points \
-             attached. If you'll address any of them, withdraw it now and propose again once they're addressed: \
-             new commits make an approved pull request fail to open.\n\n{}",
+             attached.{withdraw}\n\n{}",
             findings_text(&findings)
         )
     } else {
