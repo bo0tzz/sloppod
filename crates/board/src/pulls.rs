@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
+use uuid::Uuid;
 
 use sloppod_db::claims::{self, kinds};
 use sloppod_db::db;
@@ -78,6 +79,9 @@ pub struct Seen {
     /// The merge states its owner was told it's stuck in at its head commit, because its session was archived.
     #[serde(default)]
     pub stuck_owner: Vec<String>,
+    /// The owner's highlight of it being stuck, kept through a new head, to take back once it isn't.
+    #[serde(default)]
+    pub owner_highlight: Option<Uuid>,
 }
 
 /// What the ordinary notices ([`changes`]) are told from, for their receipt: [`Seen`]'s fields as it had them before
@@ -208,6 +212,7 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         } else {
             Vec::new()
         },
+        owner_highlight: previous.owner_highlight,
     }
 }
 
@@ -622,40 +627,64 @@ async fn current(
     Ok(if open { vec![pull] } else { Vec::new() })
 }
 
+/// What the owner of a watched pull request's session is to hear of it being stuck, as what was seen is saved (#706).
+#[derive(Default)]
+struct OwnerAlert<'a> {
+    /// The session the highlights go on: the root of the watching session's tree, since only a session the user talks
+    /// to has highlights (ADR 4), and sub-sessions' news reaches them through their parent.
+    on: Uuid,
+    /// A stuck notice its owner wasn't given yet, to give them if the session is archived or being archived by now.
+    make: Option<&'a str>,
+    /// The pull request isn't stuck any more (or is merged or closed): the highlight made for it, if still open, is
+    /// taken back.
+    retract: bool,
+}
+
 /// Saves what was seen of a watched pull request under the claim it was checked under, so a stale worker doesn't set
-/// back what a newer one saw; `changed` says whether it differs from what was saved before. With `owner`, the text of a
-/// stuck notice its owner wasn't given yet, the owner gets a highlight of it if the session is archived or being
-/// archived by now, so news doesn't wake it (#706). It's decided here, under the claim and with what was seen, so it's
-/// made once (ADR 38) and by the archive as it is when it's saved: one that began after the session was told reaches
-/// the owner at the next check, whatever became of the news.
+/// back what a newer one saw; `changed` says whether it differs from what was saved before. The owner's highlight
+/// ([`OwnerAlert`]) is made or taken back here, under the claim and with what was seen, so it's made once (ADR 38), and
+/// by the archive as it is when it's saved: one that began after the session was told reaches the owner at the next
+/// check, whatever became of the news. Returns the highlights made or taken back, to broadcast once committed.
 async fn save(
     db: &sqlx::PgPool,
     pull: &db::WatchedPull,
     claim: i64,
     seen: &Seen,
     changed: bool,
-    owner: Option<&str>,
-) -> anyhow::Result<Option<db::HighlightRow>> {
-    if !changed && owner.is_none() {
-        return Ok(None);
+    owner: &OwnerAlert<'_>,
+) -> anyhow::Result<Vec<db::HighlightRow>> {
+    if !changed && owner.make.is_none() && !owner.retract {
+        return Ok(Vec::new());
     }
     let mut tx = db.begin().await?;
     if !claims::holds(&mut tx, kinds::PULL_WATCH, &watch_key(pull), claim).await? {
         anyhow::bail!("its claim lapsed before what it saw was saved");
     }
     let mut seen = seen.clone();
-    let made = match owner {
-        Some(text) if db::archived_for_news(&mut *tx, pull.session_id).await? => {
-            seen.stuck_owner.push(seen.merge_state.clone());
-            let text = format!(
-                "The session watching it is archived, so news doesn't wake it: wake it to have it act, or act \
-                 yourself. {text}"
-            );
-            Some(db::insert_highlight(&mut *tx, pull.session_id, &text).await?)
-        }
+    let mut rows = Vec::new();
+    let make = match owner.make {
+        Some(text) if db::archived_for_news(&mut *tx, pull.session_id).await? => Some(text),
         _ => None,
     };
-    if changed || made.is_some() {
+    if (owner.retract || make.is_some())
+        && let Some(id) = seen.owner_highlight.take()
+    {
+        let why = "the pull request isn't stuck as it said any more";
+        rows.extend(db::retract_open_highlight(&mut *tx, owner.on, id, why).await?);
+    }
+    if let Some(text) = make {
+        let pull_ref = pull_ref(&pull.repo, pull.number as u64);
+        let text = format!(
+            "The session watching {pull_ref} ({}) is archived, so news doesn't wake it: wake it to have it act, or \
+             act yourself. {text}",
+            pull.session_id
+        );
+        let row = db::insert_highlight(&mut *tx, owner.on, &text).await?;
+        seen.stuck_owner.push(seen.merge_state.clone());
+        seen.owner_highlight = Some(row.id);
+        rows.push(row);
+    }
+    if changed || !rows.is_empty() {
         db::save_pull_watch(
             &mut *tx,
             &pull.repo,
@@ -666,7 +695,7 @@ async fn save(
         .await?;
     }
     tx.commit().await?;
-    Ok(made)
+    Ok(rows)
 }
 
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
@@ -804,11 +833,23 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             now = told;
         }
     }
-    let owner = after
-        .filter(|after| is_stuck(&now, at, *after) && !now.stuck_owner.contains(&now.merge_state))
+    let stuck_now = after.is_some_and(|after| is_stuck(&now, at, after));
+    let make = after
+        .filter(|_| stuck_now && !now.stuck_owner.contains(&now.merge_state))
         .map(|after| stuck_text(&pull.repo, pull.number as u64, &now, after));
+    let retract = now.owner_highlight.is_some() && !stuck_now;
+    let on = if make.is_some() || retract {
+        db::root_of(&state.db, pull.session_id).await?
+    } else {
+        pull.session_id
+    };
+    let owner = OwnerAlert {
+        on,
+        make: make.as_deref(),
+        retract,
+    };
     let changed = before.as_ref() != Some(&now);
-    if let Some(row) = save(&state.db, pull, claim, &now, changed, owner.as_deref()).await? {
+    for row in save(&state.db, pull, claim, &now, changed, &owner).await? {
         state.hub.broadcast_highlight(&row.to_api());
     }
     // Recorded once saved, so a restart doesn't record them twice.
@@ -1364,7 +1405,7 @@ mod tests {
             state: "MERGED".into(),
             ..seen("SUCCESS", "MERGEABLE", 0)
         };
-        save(&db, &pull, current, &merged, true, None)
+        save(&db, &pull, current, &merged, true, &OwnerAlert::default())
             .await
             .unwrap();
         assert!(
@@ -1374,7 +1415,7 @@ mod tests {
                 stale,
                 &seen("FAILURE", "MERGEABLE", 0),
                 true,
-                None
+                &OwnerAlert::default()
             )
             .await
             .is_err()
@@ -1506,8 +1547,9 @@ mod tests {
         );
     }
 
-    /// The owner hears of a stuck pull request, once, when its session is being archived or archived by the time what
-    /// was seen is saved; otherwise only the session is told.
+    /// The owner hears of a stuck pull request, once, on the root of the watching session's tree, when the session is
+    /// being archived or archived by the time what was seen is saved; otherwise only the session is told. The highlight
+    /// is taken back once the pull request isn't stuck any more.
     #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
     async fn an_archived_sessions_stuck_pull_request_reaches_the_owner(db: sqlx::PgPool) {
         let session = opened(&db, 7).await;
@@ -1520,12 +1562,17 @@ mod tests {
         let claim = claims::take(&db, kinds::PULL_WATCH, &key, replica)
             .await
             .unwrap()[&key[0]];
+        let stuck = OwnerAlert {
+            on: session,
+            make: Some("o/r#7 looks stuck"),
+            retract: false,
+        };
         let seen = observe(None, &blocked_without_checks());
         assert!(
-            save(&db, &pull, claim, &seen, true, Some("o/r#7 looks stuck"))
+            save(&db, &pull, claim, &seen, true, &stuck)
                 .await
                 .unwrap()
-                .is_none(),
+                .is_empty(),
             "a session news wakes is told itself"
         );
         sqlx::query("update sessions set archive_started_at = now() where id = $1")
@@ -1533,25 +1580,48 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let made = save(&db, &pull, claim, &seen, false, Some("o/r#7 looks stuck"))
-            .await
-            .unwrap()
-            .expect("a highlight for the owner");
-        assert!(made.text.ends_with("o/r#7 looks stuck"), "{}", made.text);
-        // Kept with what was seen, so the next check doesn't make it again.
-        let observed: Value = sqlx::query_scalar(
-            "select observed from pull_watches where repo = 'o/r' and number = 7",
-        )
-        .fetch_one(&db)
-        .await
-        .unwrap();
-        assert_eq!(observed["stuck_owner"], json!(["BLOCKED"]));
+        let made = save(&db, &pull, claim, &seen, false, &stuck).await.unwrap();
+        assert_eq!(made.len(), 1, "a highlight for the owner");
         assert!(
-            save(&db, &pull, claim, &seen, false, None)
+            made[0].text.ends_with("o/r#7 looks stuck"),
+            "{}",
+            made[0].text
+        );
+        // Kept with what was seen, so the next check doesn't make it again, and can take it back.
+        let observed = || async {
+            let observed: Value = sqlx::query_scalar(
+                "select observed from pull_watches where repo = 'o/r' and number = 7",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            serde_json::from_value::<Seen>(observed).unwrap()
+        };
+        let kept = observed().await;
+        assert_eq!(kept.stuck_owner, ["BLOCKED"]);
+        assert_eq!(kept.owner_highlight, Some(made[0].id));
+        assert!(
+            save(&db, &pull, claim, &kept, false, &OwnerAlert::default())
                 .await
                 .unwrap()
-                .is_none(),
-            "only with a stuck notice"
+                .is_empty(),
+            "nothing to make or take back"
         );
+
+        // Merged: the highlight is taken back, and the watch's last save forgets it.
+        let merged = Seen {
+            state: "MERGED".into(),
+            ..kept.clone()
+        };
+        let back = OwnerAlert {
+            on: session,
+            make: None,
+            retract: true,
+        };
+        let taken = save(&db, &pull, claim, &merged, true, &back).await.unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].id, made[0].id);
+        assert!(taken[0].retracted_at.is_some());
+        assert_eq!(observed().await.owner_highlight, None);
     }
 }

@@ -3483,14 +3483,14 @@ pub enum Retraction {
     NotFound,
 }
 
-/// The agent takes one of the session's highlights back, with why, if the user hasn't marked it seen.
-pub async fn retract_highlight(
-    db: &PgPool,
+/// Takes one of the session's highlights back, with why, if it's open: neither seen nor retracted already.
+pub async fn retract_open_highlight(
+    db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     id: Uuid,
     reason: &str,
-) -> sqlx::Result<Retraction> {
-    let retracted: Option<HighlightRow> = sqlx::query_as(AssertSqlSafe(format!(
+) -> sqlx::Result<Option<HighlightRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
         "update highlights set retracted_at = now(), retraction_reason = $3 \
          where id = $1 and session_id = $2 and seen_at is null and retracted_at is null \
          returning {HIGHLIGHT_COLUMNS}"
@@ -3499,7 +3499,17 @@ pub async fn retract_highlight(
     .bind(session)
     .bind(reason)
     .fetch_optional(db)
-    .await?;
+    .await
+}
+
+/// The agent takes one of the session's highlights back, with why, if the user hasn't marked it seen.
+pub async fn retract_highlight(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Retraction> {
+    let retracted = retract_open_highlight(db, session, id, reason).await?;
     if let Some(row) = retracted {
         return Ok(Retraction::Retracted(row));
     }
