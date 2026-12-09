@@ -328,9 +328,12 @@ The runtime exports metrics of its own to the same `metrics` URL, as `service.na
 - `sloppod.quota.limited`: `1` while its provider refuses it, `0` otherwise;
 - `sloppod.quota.sessions_in_turn`: how many sessions are in a turn on it;
 - `sloppod.autopilot.slots_taken`: while an autopilot run goes on it, how many sessions hold the run's slots.
+
 While a run on it is paced (`docs/api.md`, Pacing), each also has, with `sloppod.credential.id`, `.owner` and `sloppod.autopilot.run.id`, what the run's last pass decided by, as the run's `pace` shows it: `sloppod.autopilot.rate` (five-hour utilization per hour per session), `.others` (per hour, the account's other use as projected over the window, when the rate is by spend), `.target` (sessions the window has room for) and `.need` (utilization a session takes to see it through). They plot next to `sloppod.quota.utilization` and `.slots_taken`; the event below has what they were worked out from.
 
 They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does. Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads them back to pace itself, with what each session spent by Claude Code's `claude_code.cost.usage` (`claude_code_cost_usage_USD_total` in Prometheus' naming), through `telemetry.metricsQuery`, a Prometheus-compatible query API such as VictoriaMetrics' own (`http://victoria-metrics.monitoring.svc:8428`). A run on a Claude account can't start without one, and starts nothing new while it fails (`docs/api.md`, Autopilot). It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none. Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none. A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost. The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
+
+With no attributes, `sloppod.sessions.in_turn` counts every session in a turn, whatever account or endpoint it runs on, from the same reading every 30 seconds.
 
 Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) also has, with `sloppod.runtime.replica`, the id it registered under in `runtime_replicas` (new each time a process starts), what it holds:
 
@@ -338,7 +341,8 @@ Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) als
 - `sloppod.runtime.links`: how many supervisor links are open to it;
 - `sloppod.runtime.acp_connections`: how many UI connections (`/acp`) are open to it;
 - `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it;
-- `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it.
+- `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it;
+- `sloppod.authz.decisions`: a counter of the requests its egress authorizer has decided since it started, by `sloppod.authz.decision` (`allow` or `deny`). It reports zeros too, so a replica whose authorizer Envoy can't reach shows as a series that stops rising.
 
 The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values. Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too. The judge's misfire rate under a version of its prompt is the share of its nudges answered by `nothing_started`. Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
 
@@ -425,7 +429,11 @@ The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: 
 | `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
 | `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
+| `SloppodAuthorizerSilent` | sessions were in a turn (`sloppod.sessions.in_turn`) but the egress authorizer decided no request (`sloppod.authz.decisions`) over this long | `alerts.authorizer.silentFor` (15m) |
+| `SloppodAuthorizerUnreachable` | off by default: Envoy failed to ask the authorizer more than this many times in 5 minutes, from its `envoy_http_ext_authz_error`; needs Cilium's Envoy metrics scraped | `alerts.authorizer.envoyErrors.enabled`, `.above` (5) |
 | `SloppodChecksFlaky` | this share of pull requests' checks passed only on retry over the window, once at least `min` settled | `alerts.flaky.share` (0.2), `.window` (1d), `.min` (5) |
+
+The two authorizer alerts are for an egress outage: when Envoy can't ask the authorizer, it refuses every request itself and the runtime never sees them, so nothing else shows it. Sessions get a `503` whose body says it's sloppod's authorizer that didn't answer, not the upstream (Envoy refuses with `502`, which the authorizer never uses, and the listener rewrites that). `SloppodAuthorizerSilent` can misfire when every session in a turn spends the whole window without a request out, such as one waiting on a long build; every turn's model calls but an endpoint model's go through the authorizer.
 
 ## Exposing the UI
 

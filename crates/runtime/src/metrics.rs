@@ -5,6 +5,7 @@
 //! its per-session rate back from the quotas, rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,6 +38,8 @@ struct Readings {
     resets_at: Vec<Reading>,
     limited: Vec<Reading>,
     in_turn: Vec<Reading>,
+    /// Every session in a turn, whatever it runs on: one reading.
+    all_in_turn: Vec<Reading>,
     slots_taken: Vec<Reading>,
 }
 
@@ -121,6 +124,7 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
     let held = HOLDING.clone();
     register(&provider.meter("sloppod"), readings.clone(), held.clone());
     register_replica(&provider.meter("sloppod"), state);
+    register_decisions(&provider.meter("sloppod"), state.replica, &DECISIONS);
     let state = state.clone();
     tokio::spawn(async move {
         // Held here: dropping the provider would stop the export.
@@ -209,6 +213,12 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
         |r| &r.in_turn,
     );
     gauge(
+        "sloppod.sessions.in_turn",
+        "How many sessions are in a turn, on any account or endpoint",
+        "{session}",
+        |r| &r.all_in_turn,
+    );
+    gauge(
         "sloppod.autopilot.slots_taken",
         "How many sessions hold the slots of the autopilot run going on an account",
         "{session}",
@@ -279,10 +289,12 @@ fn pace_attributes(run: Uuid, paced: &crate::autopilot::pace::Paced) -> Vec<KeyV
 async fn read(state: &AppState) -> anyhow::Result<Readings> {
     let quotas = crate::quota::all(&state.db, Utc::now()).await?;
     let mut in_turn: HashMap<Uuid, u64> = HashMap::new();
+    let mut all_in_turn = 0;
     for session in db::active_sessions(&state.db).await? {
         if session.phase != "working" {
             continue;
         }
+        all_in_turn += 1;
         if let Some(account) = account(state, &session).await? {
             *in_turn.entry(account).or_default() += 1;
         }
@@ -298,17 +310,24 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     .into_iter()
     .map(|(account, taken)| (account, taken as u64))
     .collect();
-    Ok(readings(&quotas, &in_turn, &slots_taken))
+    Ok(readings(&quotas, &in_turn, all_in_turn, &slots_taken))
 }
 
-/// The gauges' values from each owner's quotas, the number of sessions in a turn on each account, and the slots taken
-/// of the run going on each. An account with none in a turn says 0, so a series doesn't just stop.
+/// The gauges' values from each owner's quotas, the number of sessions in a turn on each account and in all, and the
+/// slots taken of the run going on each. An account with none in a turn says 0, so a series doesn't just stop.
 fn readings(
     quotas: &[(String, Quota)],
     in_turn: &HashMap<Uuid, u64>,
+    all_in_turn: u64,
     slots_taken: &HashMap<Uuid, u64>,
 ) -> Readings {
-    let mut readings = Readings::default();
+    let mut readings = Readings {
+        all_in_turn: vec![Reading {
+            attributes: Vec::new(),
+            value: all_in_turn as f64,
+        }],
+        ..Readings::default()
+    };
     for (owner, quota) in quotas {
         let account = vec![
             KeyValue::new("sloppod.credential.id", quota.credential_id.to_string()),
@@ -353,6 +372,52 @@ fn epoch_seconds(at: &str) -> Option<f64> {
     DateTime::parse_from_rfc3339(at)
         .ok()
         .map(|at| at.timestamp() as f64)
+}
+
+/// How many requests this replica's authorizer has allowed and denied since it started.
+#[derive(Debug, Default)]
+struct Decisions {
+    allowed: AtomicU64,
+    denied: AtomicU64,
+}
+
+static DECISIONS: Decisions = Decisions {
+    allowed: AtomicU64::new(0),
+    denied: AtomicU64::new(0),
+};
+
+/// Counts one of the authorizer's decisions. Its silence while sessions are in a turn is how an egress outage shows
+/// (`SloppodAuthorizerSilent`): Envoy then refuses every request itself, and the runtime never sees them.
+pub fn decided(allowed: bool) {
+    let count = if allowed {
+        &DECISIONS.allowed
+    } else {
+        &DECISIONS.denied
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The counter of the authorizer's decisions, by replica and whether it allowed the request. Every replica reports its
+/// own, zeros included, so a series is there to see stop rising.
+fn register_decisions(meter: &Meter, replica: Uuid, decisions: &'static Decisions) {
+    meter
+        .u64_observable_counter("sloppod.authz.decisions")
+        .with_description(
+            "How many egress requests the authorizer has decided, by whether it allowed them",
+        )
+        .with_unit("{request}")
+        .with_callback(move |observer| {
+            for (decision, count) in [("allow", &decisions.allowed), ("deny", &decisions.denied)] {
+                observer.observe(
+                    count.load(Ordering::Relaxed),
+                    &[
+                        KeyValue::new("sloppod.runtime.replica", replica.to_string()),
+                        KeyValue::new("sloppod.authz.decision", decision),
+                    ],
+                );
+            }
+        })
+        .build();
 }
 
 /// The gauges of what this replica holds (ADR 38): its hub's entries and its open connections, each with the
@@ -547,7 +612,12 @@ pub(crate) mod tests {
         slots_taken: &HashMap<Uuid, u64>,
     ) -> HashMap<String, Points> {
         let quotas = quota::all(db, Utc::now()).await.unwrap();
-        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, slots_taken)));
+        let read = Arc::new(Mutex::new(readings(
+            &quotas,
+            in_turn,
+            in_turn.values().sum(),
+            slots_taken,
+        )));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -557,21 +627,81 @@ pub(crate) mod tests {
         exported(&exporter)
     }
 
-    /// Each gauge's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
+    /// Each metric's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
         let (credential, _) = reported(db).await;
         crate::autopilot::pace::tests::a_pace_going();
-        gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
-            .await
-            .into_iter()
-            .map(|(name, points)| {
-                let keys = points
-                    .into_iter()
-                    .flat_map(|(a, _)| a.into_keys())
-                    .collect();
-                (name, keys)
-            })
-            .collect()
+        let mut emitted: Vec<(String, Vec<String>)> =
+            gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
+                .await
+                .into_iter()
+                .map(|(name, points)| {
+                    let keys = points
+                        .into_iter()
+                        .flat_map(|(a, _)| a.into_keys())
+                        .collect();
+                    (name, keys)
+                })
+                .collect();
+        let decisions = decisions(Uuid::now_v7(), Box::leak(Box::default()));
+        emitted.push((
+            "sloppod.authz.decisions".into(),
+            decisions
+                .into_iter()
+                .flat_map(|(a, _)| a.into_keys())
+                .collect(),
+        ));
+        emitted
+    }
+
+    /// What the counter of the authorizer's decisions exports from `decisions`.
+    fn decisions(
+        replica: Uuid,
+        decisions: &'static Decisions,
+    ) -> Vec<(HashMap<String, String>, u64)> {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        register_decisions(&provider.meter("sloppod"), replica, decisions);
+        provider.force_flush().unwrap();
+        let mut points = Vec::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    assert_eq!(metric.name(), "sloppod.authz.decisions");
+                    let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                        panic!("the decisions aren't a counter");
+                    };
+                    assert!(sum.is_monotonic());
+                    points.extend(sum.data_points().map(|point| {
+                        let attributes = point
+                            .attributes()
+                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                            .collect();
+                        (attributes, point.value())
+                    }));
+                }
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn the_authorizers_decisions_are_counted_by_replica_and_decision() {
+        let counts: &'static Decisions = Box::leak(Box::default());
+        counts.allowed.fetch_add(2, Ordering::Relaxed);
+        let replica = Uuid::now_v7();
+        let mut points = decisions(replica, counts);
+        points.sort_by(|a, b| a.0["sloppod.authz.decision"].cmp(&b.0["sloppod.authz.decision"]));
+        let of = |decision: &str| {
+            HashMap::from([
+                ("sloppod.runtime.replica".to_owned(), replica.to_string()),
+                ("sloppod.authz.decision".to_owned(), decision.to_owned()),
+            ])
+        };
+        // A replica that has denied nothing still says so, so the series is there to see stop rising.
+        assert_eq!(points, [(of("allow"), 2), (of("deny"), 0)]);
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]
@@ -625,18 +755,28 @@ pub(crate) mod tests {
             gauges["sloppod.quota.sessions_in_turn"],
             [(account(None), 2.0)]
         );
+        assert_eq!(
+            gauges["sloppod.sessions.in_turn"],
+            [(HashMap::new(), 2.0)],
+            "every session in a turn, on whatever it runs"
+        );
 
         // Refused now: the provider says so, and the gauge follows.
         quota::mark_limited(&db, credential, Utc::now())
             .await
             .unwrap();
         let quotas = quota::all(&db, Utc::now()).await.unwrap();
-        let limited = readings(&quotas, &HashMap::new(), &HashMap::new());
+        let limited = readings(&quotas, &HashMap::new(), 0, &HashMap::new());
         assert_eq!(limited.limited[0].value, 1.0);
         assert_eq!(limited.in_turn[0].value, 0.0);
         // Slots taken only while a run goes on the account.
         assert!(limited.slots_taken.is_empty());
-        let running = readings(&quotas, &HashMap::new(), &HashMap::from([(credential, 3)]));
+        let running = readings(
+            &quotas,
+            &HashMap::new(),
+            0,
+            &HashMap::from([(credential, 3)]),
+        );
         assert_eq!(running.slots_taken[0].value, 3.0);
         assert_eq!(
             running.slots_taken[0].attributes,
