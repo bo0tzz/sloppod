@@ -53,6 +53,90 @@ mod migration_tests {
             }
         }
     }
+
+    /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
+    /// moves its grants, the grant requests for it and their standing approvals with it. It's run again here on rows
+    /// made the way they were before it.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn an_owners_branch_capability_is_renamed_to_a_free_name(db: sqlx::PgPool) {
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261209143429)
+            .expect("the branch grants migration");
+        let session = crate::test_util::session(&db, "dev").await;
+        let id = Uuid::parse_str("0123abcd-ef01-7000-8000-000000000000").unwrap();
+        for (definition, name) in [(id, "branch"), (Uuid::now_v7(), "branch-0123abcd")] {
+            sqlx::query(
+                "insert into capability_definitions (id, owner, name, description, mcp_url) \
+                 values ($1, 'dev', $2, 'mine', 'http://mcp.example/')",
+            )
+            .bind(definition)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let params = json!({"definition": id, "description": "mine"});
+        crate::db::add_grant(
+            &db,
+            session,
+            &sloppod_contracts::Grant::new("branch", params.clone()),
+        )
+        .await
+        .unwrap();
+        crate::db::insert_proposal(
+            &db,
+            session,
+            "sloppod.grant.request",
+            sloppod_protocol::api::ProposalStatus::Pending,
+            &json!({"capability": "branch", "params": params}),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into standing_approvals (id, owner, kind, target) \
+             values ($1, 'dev', 'sloppod.grant.request', 'branch')",
+        )
+        .bind(Uuid::now_v7())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.sql.to_string()))
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let renamed = "branch-0123abcde";
+        let scalar = |query: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(query)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            scalar("select name from capability_definitions where id = '0123abcd-ef01-7000-8000-000000000000'").await,
+            renamed
+        );
+        assert_eq!(
+            scalar("select capability from session_grants").await,
+            renamed
+        );
+        assert_eq!(
+            scalar("select payload->>'capability' from proposals").await,
+            renamed
+        );
+        assert_eq!(
+            scalar("select target from standing_approvals").await,
+            renamed
+        );
+    }
 }
 
 /// Whether the row of `sessions` in a query is held after its run ended (the runtime's `autopilot::held`, ADR 32).
@@ -2833,11 +2917,13 @@ pub async fn replace_work_grant(
         > 0)
 }
 
-/// Replaces the session's grant of a branch, held without force-push and not run out, with `grant`, of the same branch
-/// with force-push (ADR 2, 2026-12-09). False if there's no such grant any more, e.g. it was revoked meanwhile.
+/// Replaces the session's grant of a branch whose params are `held`, held without force-push and not run out, with
+/// `grant`, of the same branch with force-push (ADR 2, 2026-12-09). False if there's no such grant any more, e.g. it was
+/// revoked or replaced meanwhile.
 pub async fn replace_branch_grant(
     db: &PgPool,
     session: Uuid,
+    held: &Value,
     grant: &Grant,
     expires_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<bool> {
@@ -2845,13 +2931,14 @@ pub async fn replace_branch_grant(
         "update session_grants set params = $4, expires_at = $5 \
          where session_id = $1 and capability = 'branch' and lower(params->>'repo') = lower($2) \
          and params->>'branch' = $3 and (params->>'force') is distinct from 'true' \
-         and (expires_at is null or expires_at > now())",
+         and (expires_at is null or expires_at > now()) and params = $6",
     )
     .bind(session)
     .bind(grant.param("repo"))
     .bind(grant.param("branch"))
     .bind(&grant.params)
     .bind(expires_at)
+    .bind(held)
     .execute(db)
     .await?
     .rows_affected()

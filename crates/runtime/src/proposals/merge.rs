@@ -137,13 +137,11 @@ impl ProposalKind for Merge {
         payload: &Value,
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        target_repo(session, Some(repo))?;
+        let RepoGrant { branch, .. } = target_repo(session, Some(repo))?;
         let app = self.app(session, repo).await?;
         let mut result = set_to_merge(&app, &*self.pushes, payload, SETTLING).await?;
-        // Pushes to a branch of its own or granted it go through the push guard, which turns auto-merge off and rechecks them; pushes
-        // to any other branch don't, so it's watched for those instead.
         let head = payload["head"].as_str().unwrap_or_default();
-        result["watch_head"] = json!(crate::github::names::may_push(session, repo, head).is_none());
+        result["watch_head"] = json!(watches_head(branch, head));
         Ok(result)
     }
 }
@@ -858,5 +856,27 @@ index 1111111..2222222 100644
             .unwrap_err();
         assert!(failed.0.contains("may still be landing"), "{}", failed.0);
         assert!(fake.writes.lock().unwrap().is_empty());
+    }
+}
+
+/// Whether a pull request set to merge from `head` is watched for pushes, given the session's own branch. Only the
+/// session's own branches are pushed to through sloppod alone, so only their pushes all go through the push guard,
+/// which turns auto-merge off and rechecks them. A branch granted to it (ADR 2, 2026-12-09), such as Renovate's, is
+/// pushed to on GitHub too, so it's watched like any other.
+fn watches_head(session_branch: &str, head: &str) -> bool {
+    !crate::github::names::is_session_branch(session_branch, head)
+}
+
+#[cfg(test)]
+mod watching {
+    #[test]
+    fn only_the_sessions_own_branches_go_unwatched() {
+        assert!(!super::watches_head("sloppod/1234abcd", "sloppod/1234abcd"));
+        assert!(!super::watches_head(
+            "sloppod/1234abcd",
+            "sloppod/1234abcd-fix"
+        ));
+        // A granted branch, such as Renovate's, is pushed to outside sloppod too.
+        assert!(super::watches_head("sloppod/1234abcd", "renovate/rust-1.x"));
     }
 }

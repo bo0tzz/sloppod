@@ -57,7 +57,10 @@ impl GrantRequest {
         let wanted = params["repo"].as_str().unwrap_or_default();
         let mut asked = json!({"repo": wanted, "force": params["force"]});
         match (&params["pull"], params["branch"].as_str()) {
-            (Value::Null, Some(branch)) => asked["branch"] = json!(branch),
+            // A full ref is the branch it names; only here, where the session names one, never once it's stored.
+            (Value::Null, Some(branch)) => {
+                asked["branch"] = json!(branch.strip_prefix("refs/heads/").unwrap_or(branch))
+            }
             (Value::Null, None) => {
                 return Err(Error::new(
                     "name the `branch`, or an open pull request's number as `pull`",
@@ -272,6 +275,7 @@ impl ProposalKind for GrantRequest {
             "description": grants::describe(&giving.grant),
             "reason": arguments["reason"].as_str().unwrap_or_default(),
             "expires_at": expires_at.map(|at| at.to_rfc3339()),
+            "raises": giving.replaces,
         }))
     }
 
@@ -336,17 +340,23 @@ impl ProposalKind for GrantRequest {
         giving.grant.params[PROPOSAL] = json!(marker);
         let id: Uuid = session.session_id.parse().map_err(err)?;
         if capability == capability::BRANCH {
-            let made = if giving.raises {
-                db::replace_branch_grant(&self.db, id, &giving.grant, expires_at).await
-            } else {
-                db::grant_branch(&self.db, id, &giving.grant, expires_at).await
+            // A raise is of the very grant it was asked against, so one revoked, run out or replaced meanwhile isn't
+            // raised, nor granted afresh with force-push in its place.
+            let made = match (&payload[RAISES], &giving.replaces) {
+                (Value::Null, None) => {
+                    db::grant_branch(&self.db, id, &giving.grant, expires_at).await
+                }
+                (asked, Some(held)) if asked == held => {
+                    db::replace_branch_grant(&self.db, id, held, &giving.grant, expires_at).await
+                }
+                _ => Ok(false),
             }
             .map_err(err)?;
             if !made {
-                return Err(Error::new(if giving.raises {
-                    "the grant of the branch it was to raise is gone, revoked or run out meanwhile"
+                return Err(Error::new(if payload[RAISES].is_null() {
+                    "the session was granted that branch meanwhile; it can ask again for what it needs now"
                 } else {
-                    "the session was granted that branch meanwhile"
+                    "the grant of the branch it was to raise was revoked, ran out or changed meanwhile"
                 }));
             }
         } else if giving.raises {
@@ -364,6 +374,10 @@ impl ProposalKind for GrantRequest {
 
 /// The param a grant made by a request names it by, so carrying the request out again finds it made.
 const PROPOSAL: &str = "proposal";
+
+/// The payload's field naming the grant a `branch` request raises to force-push, by its params as they were when it was
+/// asked for; null for a request for a new grant.
+const RAISES: &str = "raises";
 
 /// A carried-out request's result: what the session now has, for its agent, and that its grants changed.
 fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {

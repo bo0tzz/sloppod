@@ -1950,7 +1950,8 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
     // Only a person grants a branch: no standing approval covers it.
     assert!(kind.standing_target(Some("branch")).is_err());
     assert!(!kind.standing_approves(&pull) && !kind.standing_approves(&forced));
-    // Granted once, however approvals race; a raise whose grant is gone fails rather than granting force.
+    // Granted once, however approvals race. A raise is of the grant it was asked against: one revoked meanwhile isn't
+    // granted afresh with force-push, nor is one replaced by another grant of the branch.
     let other = Grant::new(
         "branch",
         json!({"repo": "o/r", "branch": "feat/y", "force": false}),
@@ -1960,20 +1961,56 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
     let raise = ask(json!({"repo": "o/r", "branch": "feat/y", "force": true}))
         .await
         .unwrap();
+    assert_eq!(raise["raises"], other.params);
+    let revoke = || async {
+        sqlx::query(
+            "delete from session_grants where session_id = $1 and params->>'branch' = 'feat/y'",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    };
+    // Revoked, whether the executor's snapshot is from before or after.
     let before = context().await;
-    sqlx::query(
-        "delete from session_grants where session_id = $1 and params->>'branch' = 'feat/y'",
-    )
-    .bind(id)
-    .execute(&db)
-    .await
-    .unwrap();
-    let gone = kind
-        .execute(&before, Uuid::now_v7(), &raise)
+    revoke().await;
+    for snapshot in [before, context().await] {
+        let gone = kind
+            .execute(&snapshot, Uuid::now_v7(), &raise)
+            .await
+            .unwrap_err();
+        assert!(gone.0.contains("revoked, ran out or changed"), "{}", gone.0);
+        assert_eq!(may_push(&context().await, "o/r", "feat/y"), None);
+    }
+    // Granted again, by another approval: not the grant the raise was asked against.
+    let again = Grant::new(
+        "branch",
+        json!({"repo": "o/r", "branch": "feat/y", "force": false, "proposal": "another"}),
+    );
+    assert!(db::grant_branch(&db, id, &again, None).await.unwrap());
+    let replaced = kind
+        .execute(&context().await, Uuid::now_v7(), &raise)
         .await
         .unwrap_err();
-    assert!(gone.0.contains("is gone"), "{}", gone.0);
-    assert_eq!(may_push(&context().await, "o/r", "feat/y"), None);
+    assert!(
+        replaced.0.contains("revoked, ran out or changed"),
+        "{}",
+        replaced.0
+    );
+    assert_eq!(
+        may_push(&context().await, "o/r", "feat/y"),
+        Some(MayPush { force: false })
+    );
+    // A full ref names its branch once: what's approved is what's granted.
+    let full = ask(json!({"repo": "o/r", "branch": "refs/heads/refs/heads/example"}))
+        .await
+        .unwrap();
+    assert_eq!(full["params"]["branch"], "refs/heads/example");
+    kind.execute(&context().await, Uuid::now_v7(), &full)
+        .await
+        .unwrap();
+    assert!(may_push(&context().await, "o/r", "refs/heads/example").is_some());
+    assert_eq!(may_push(&context().await, "o/r", "example"), None);
     // An owner's own capability named `branch`, from before it was built in, doesn't stand in for it.
     sqlx::query(
         "insert into capability_definitions (id, owner, name, description, mcp_url) \

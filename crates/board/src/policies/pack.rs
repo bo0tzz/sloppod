@@ -96,7 +96,9 @@ pub fn commits(after_commands: &[u8]) -> Commits {
         };
         let sha = object_sha(kind, &data);
         if kind == COMMIT {
-            out.parents.insert(hex(&sha), commit_parents(&data));
+            if let Some(parents) = commit_parents(&data) {
+                out.parents.insert(hex(&sha), parents);
+            }
         }
         by_sha.insert(sha, start);
         objects.insert(start, (kind, data));
@@ -285,14 +287,27 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A commit's parents, from the `parent` lines of its header.
-fn commit_parents(data: &[u8]) -> Vec<String> {
-    data.split(|b| *b == b'\n')
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.strip_prefix(b"parent "))
-        .filter_map(|sha| std::str::from_utf8(sha).ok())
-        .map(str::to_owned)
-        .collect()
+/// A commit's parents as git's commit graph reads them: the `parent` lines straight after its `tree` line, each naming
+/// an object by its full id. `None` for a commit whose header doesn't start that way, which then counts as unknown.
+fn commit_parents(data: &[u8]) -> Option<Vec<String>> {
+    let is_id =
+        |id: &[u8]| id.len() == 40 && id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let mut lines = data.split(|b| *b == b'\n');
+    let tree = lines.next()?.strip_prefix(b"tree ")?;
+    if !is_id(tree) {
+        return None;
+    }
+    let mut parents = Vec::new();
+    for line in lines {
+        let Some(parent) = line.strip_prefix(b"parent ") else {
+            break;
+        };
+        if !is_id(parent) {
+            return None;
+        }
+        parents.push(String::from_utf8(parent.to_vec()).ok()?);
+    }
+    Some(parents)
 }
 
 #[cfg(test)]
@@ -404,6 +419,32 @@ pub(crate) mod tests {
         fits.extend([0x80 | 0x01 | 0x10, 2, 4]);
         assert_eq!(apply_delta(&base, &fits, LARGEST), Some(b"2345".to_vec()));
         assert_eq!(apply_delta(&base, &fits, 3), None);
+    }
+
+    #[test]
+    fn parents_are_read_as_git_reads_them() {
+        let (tree, a, b) = ("4".repeat(40), "a".repeat(40), "b".repeat(40));
+        let header = |text: String| commit_parents(text.as_bytes());
+        assert_eq!(
+            header(format!(
+                "tree {tree}\nparent {a}\nparent {b}\nauthor A <a@b> 0 +0000\n\nparent {b}\n"
+            )),
+            Some(vec![a.clone(), b.clone()])
+        );
+        // A `parent` line past the list isn't one, whatever it says.
+        assert_eq!(
+            header(format!(
+                "tree {tree}\nauthor A <a@b> 0 +0000\nparent {a}\n\nm\n"
+            )),
+            Some(vec![])
+        );
+        // A header that isn't one is unknown.
+        assert_eq!(header(format!("author A\ntree {tree}\nparent {a}\n")), None);
+        assert_eq!(
+            header(format!("tree {tree}\nparent {}\n", "A".repeat(40))),
+            None
+        );
+        assert_eq!(header(format!("tree {tree}\nparent {a}x\n")), None);
     }
     #[test]
     fn reads_the_commits_a_pack_carries() {

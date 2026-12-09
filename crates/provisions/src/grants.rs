@@ -65,6 +65,8 @@ pub struct Giving {
     pub grant: Grant,
     /// The session holds a `work` grant of the same graph at a lower level, which this one would raise.
     pub raises: bool,
+    /// For a `branch` grant that raises one held without force-push: that grant's params, by which it's found again.
+    pub replaces: Option<Value>,
 }
 
 /// Why a grant can't be given.
@@ -114,6 +116,7 @@ pub async fn to_give(
         (None, _) => Grant::new(capability, json!({})),
     };
     let mut raises = false;
+    let mut replaces = None;
     if capability == capability::WORK {
         let level = |g: &Grant| g.param("level").and_then(crate::work::agent::Level::parse);
         // A session holds a work grant per graph.
@@ -145,13 +148,18 @@ pub async fn to_give(
                 ))));
             }
             raises = true;
+            replaces = Some(held.params.clone());
         }
     } else if session.has(capability) {
         return Ok(Err(Refusal::Held(format!(
             "the session already has {capability}"
         ))));
     }
-    Ok(Ok(Giving { grant, raises }))
+    Ok(Ok(Giving {
+        grant,
+        raises,
+        replaces,
+    }))
 }
 
 /// The `branch` grant `params` ask for (ADR 2, 2026-12-09): a branch other than the session's own, on a repository it
@@ -172,7 +180,6 @@ pub fn branch_grant(
         ));
     };
     let branch = params["branch"].as_str().unwrap_or_default();
-    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     if !is_branch_name(branch) {
         return Err(
             "`branch` is a branch's name: letters, digits, `.`, `_` and `-`, in parts separated by `/`".into(),
