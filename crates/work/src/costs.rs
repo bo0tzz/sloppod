@@ -405,7 +405,6 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

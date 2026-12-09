@@ -102,15 +102,16 @@ async fn estimate(state: AppState) {
             tracing::warn!(error = ?e, "embedding work items");
         }
         let identity = embeddings.as_ref().map(estimates::Embeddings::identity);
-        let taken = match estimates::take(&state.db, &pass, ASKED_AT_ONCE, window, identity.as_deref())
-            .await
-        {
-            Ok(taken) => taken,
-            Err(e) => {
-                tracing::warn!(error = ?e, "taking on items to estimate");
-                continue;
-            }
-        };
+        let taken =
+            match estimates::take(&state.db, &pass, ASKED_AT_ONCE, window, identity.as_deref())
+                .await
+            {
+                Ok(taken) => taken,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "taking on items to estimate");
+                    continue;
+                }
+            };
         for ask in taken {
             let reply = crate::inference::judge(
                 &state,

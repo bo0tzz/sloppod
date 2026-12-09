@@ -300,7 +300,10 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     // Until the start is noted, the model isn't asked about it, so the estimate kept is the one it started with.
     let later = now + Duration::hours(2);
     let due = super::due(&db, later, 100, None).await.unwrap();
-    assert!(due.iter().all(|a| ![open, withdrawn, unasked].contains(&a.item)));
+    assert!(
+        due.iter()
+            .all(|a| ![open, withdrawn, unasked].contains(&a.item))
+    );
     costs::note_started(&db, now - Duration::hours(1))
         .await
         .unwrap();
@@ -330,9 +333,15 @@ async fn a_vector_without_a_direction_is_kept_as_refused_and_the_others_go_on(db
     }
     let meanings = Meanings::new();
     assert_eq!(
-        embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(2), 100, Duration::minutes(1))
-            .await
-            .unwrap(),
+        embed(
+            &db,
+            &pass(&db).await.unwrap(),
+            &meanings.endpoint(2),
+            100,
+            Duration::minutes(1)
+        )
+        .await
+        .unwrap(),
         12
     );
     let (empty, full): (i64, i64) = sqlx::query_as(
@@ -346,9 +355,15 @@ async fn a_vector_without_a_direction_is_kept_as_refused_and_the_others_go_on(db
     // Not sent again within the day.
     let before = meanings.sent.load(std::sync::atomic::Ordering::Relaxed);
     a_minute_passes(&db).await;
-    embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(2), 100, Duration::minutes(1))
-        .await
-        .unwrap();
+    embed(
+        &db,
+        &pass(&db).await.unwrap(),
+        &meanings.endpoint(2),
+        100,
+        Duration::minutes(1),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         meanings.sent.load(std::sync::atomic::Ordering::Relaxed),
         before
@@ -417,12 +432,21 @@ async fn replicas_ask_about_no_more_items_a_minute_between_them_than_one_would(d
         costed(&db, id, 4.0).await;
     }
     let minute = Duration::minutes(1);
-    let first = take(&db, &pass(&db).await.unwrap(), 3, minute, None).await.unwrap();
+    let first = take(&db, &pass(&db).await.unwrap(), 3, minute, None)
+        .await
+        .unwrap();
     assert_eq!(first.len(), 3);
     // Another replica, within the minute, has no room left; a minute on, there is.
-    assert!(take(&db, &pass(&db).await.unwrap(), 3, minute, None).await.unwrap().is_empty());
+    assert!(
+        take(&db, &pass(&db).await.unwrap(), 3, minute, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     a_minute_passes(&db).await;
-    let next = take(&db, &pass(&db).await.unwrap(), 3, minute, None).await.unwrap();
+    let next = take(&db, &pass(&db).await.unwrap(), 3, minute, None)
+        .await
+        .unwrap();
     assert_eq!(next.len(), 3);
     assert!(next.iter().all(|a| first.iter().all(|f| f.item != a.item)));
 }
@@ -565,7 +589,12 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     let endpoint = meanings.endpoint(2);
     assert_eq!(endpoint.identity(), "m/2");
     // The twelve costed items, the open one and its parent.
-    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute).await.unwrap(), 14);
+    assert_eq!(
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute)
+            .await
+            .unwrap(),
+        14
+    );
     let chosen = closest(super::due(&db, now, 100, Some("m/2")).await.unwrap());
     assert!(chosen.contains("Authentication 0") && chosen.contains("Authentication 1"));
     // Vectors of another model, or of another size, aren't used.
@@ -577,26 +606,48 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     }
 
     // Embedded once; again only once its text changes.
-    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute).await.unwrap(), 0);
+    assert_eq!(
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute)
+            .await
+            .unwrap(),
+        0
+    );
     sqlx::query("update work_items set description = 'and the token' where id = $1")
         .bind(open)
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute).await.unwrap(), 1);
+    assert_eq!(
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute)
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(*meanings.calls.lock().unwrap(), 2);
 
     // The endpoint's vectors grow: everything is embedded again, at the size configured, and checked against it.
     meanings.size.store(3, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(4), 100, minute)
-            .await
-            .is_err()
+        embed(
+            &db,
+            &pass(&db).await.unwrap(),
+            &meanings.endpoint(4),
+            100,
+            minute
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
-        embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(3), 100, minute)
-            .await
-            .unwrap(),
+        embed(
+            &db,
+            &pass(&db).await.unwrap(),
+            &meanings.endpoint(3),
+            100,
+            minute
+        )
+        .await
+        .unwrap(),
         14
     );
     let chosen = closest(super::due(&db, now, 100, Some("m/3")).await.unwrap());
@@ -629,22 +680,36 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
         .unwrap()
     };
     // Five texts a minute, the refused call's included: it takes two, which then go on their own, and one more.
-    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap(), 3);
+    assert_eq!(
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute)
+            .await
+            .unwrap(),
+        3
+    );
     assert_eq!(sent(), 5);
     // Another pass within the minute counts the three kept, not the refused call's texts: it sends two.
-    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap(), 2);
+    assert_eq!(
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute)
+            .await
+            .unwrap(),
+        2
+    );
     assert_eq!(sent(), 7);
     // Minute by minute, no more than five texts each, until all are embedded but the refused one, kept empty.
     for _ in 0..10 {
         a_minute_passes(&db).await;
         let before = sent();
-        embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap();
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute)
+            .await
+            .unwrap();
         assert!(sent() - before <= 5);
     }
     assert_eq!(rows().await, (1, 11));
     // It isn't sent again while it's the same text, until a day has passed, in case the refusal wasn't about it.
     let before = sent();
-    embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap();
+    embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute)
+        .await
+        .unwrap();
     assert_eq!(sent(), before);
     meanings
         .refusing
@@ -653,7 +718,12 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap(), 1);
+    assert_eq!(
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute)
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(rows().await, (0, 12));
 }
 

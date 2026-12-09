@@ -465,10 +465,11 @@ pub async fn take(
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(db)
         .await?;
-    let asked: i64 = sqlx::query_scalar("select count(*) from work_item_estimates where asked_at > $1")
-        .bind(now - every)
-        .fetch_one(db)
-        .await?;
+    let asked: i64 =
+        sqlx::query_scalar("select count(*) from work_item_estimates where asked_at > $1")
+            .bind(now - every)
+            .fetch_one(db)
+            .await?;
     let room = at_most.saturating_sub(asked as usize);
     let mut taken = Vec::new();
     for ask in due(db, now, room, embedding_model).await? {
