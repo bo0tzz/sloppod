@@ -73,7 +73,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const simDir = join(root, 'simulator');
   for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
   const hook = { type: 'command', command: `node ${join(here, 'simulate.mjs')}`, timeout: 180 };
-  // As sessions' own settings have it (crates/runtime/src/adapter.rs): no attribution, no auto memory.
+  // As sessions' own settings have it (crates/provisions/src/adapter.rs): no attribution, no auto memory.
   const settings = {
     attribution: { commit: '', pr: '' },
     autoMemoryEnabled: false,
