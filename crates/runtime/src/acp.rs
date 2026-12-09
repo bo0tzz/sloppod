@@ -475,10 +475,14 @@ async fn run(state: AppState, user: String, agent: String, socket: WebSocket) {
         let changes = conn.state.hub.changed_sessions();
         tokio::spawn(async move { forward_sessions(&conn, changes).await })
     };
+    // Something another replica said went unheard (ADR 38): the UI reconnects and reads everything again, as when it
+    // falls behind.
+    let mut missed = conn.state.fanout.missed();
     loop {
         let message = tokio::select! {
             message = stream.next() => message,
             _ = conn.drop_connection.notified() => break,
+            _ = missed.recv() => break,
         };
         let Some(Ok(message)) = message else { break };
         let text = match message {

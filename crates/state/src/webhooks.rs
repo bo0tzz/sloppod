@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use sloppod_db::fanout::{Outbox, Signal};
 use tokio::sync::broadcast;
 
 /// How often what a repository's deliveries cover is polled once they arrive.
@@ -37,6 +38,38 @@ pub struct Event {
 impl Event {
     pub fn on(&self, repo: &str) -> bool {
         self.repo.eq_ignore_ascii_case(repo)
+    }
+
+    /// How it's told to the other replicas.
+    pub fn signal(&self) -> Signal {
+        let repo = self.repo.clone();
+        match &self.about {
+            About::Pull(number) => Signal::Pull {
+                repo,
+                number: *number,
+            },
+            About::Issue(number) => Signal::Issue {
+                repo,
+                number: *number,
+            },
+            About::Branch(branch) => Signal::Branch {
+                repo,
+                branch: branch.clone(),
+            },
+            About::Repo => Signal::Repo { repo },
+        }
+    }
+
+    /// The delivery another replica told of, if `signal` is one.
+    pub fn from_signal(signal: Signal) -> Option<Self> {
+        let (repo, about) = match signal {
+            Signal::Pull { repo, number } => (repo, About::Pull(number)),
+            Signal::Issue { repo, number } => (repo, About::Issue(number)),
+            Signal::Branch { repo, branch } => (repo, About::Branch(branch)),
+            Signal::Repo { repo } => (repo, About::Repo),
+            _ => return None,
+        };
+        Some(Self { repo, about })
     }
 
     /// Whether it may change any of these pull requests on `repo`, or of these issues: they share its numbers.
@@ -73,27 +106,48 @@ impl Hints {
 
 /// Where deliveries are passed on to what watches GitHub.
 pub struct Events {
-    sender: broadcast::Sender<Event>,
+    /// `None` says some may have gone unheard: anything could have changed.
+    sender: broadcast::Sender<Option<Event>>,
+    fanout: Mutex<Outbox>,
     /// When each repository's last delivery arrived, by its lowercased name.
-    heard: Mutex<HashMap<String, Instant>>,
+    delivered: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for Events {
     fn default() -> Self {
         Self {
             sender: broadcast::channel(1024).0,
-            heard: Mutex::default(),
+            fanout: Mutex::default(),
+            delivered: Mutex::default(),
         }
     }
 }
 
 impl Events {
+    /// Tells the other replicas, through `outbox`, of the deliveries taken here (ADR 38).
+    pub fn set_fanout(&self, outbox: Outbox) {
+        *self.fanout.lock().unwrap() = outbox;
+    }
+
+    /// Passes a delivery taken here on, here and to the other replicas.
     pub fn send(&self, event: Event) {
-        self.heard
+        self.fanout.lock().unwrap().send(event.signal());
+        self.heard(event);
+    }
+
+    /// Passes a delivery on here, as another replica took it.
+    pub fn heard(&self, event: Event) {
+        self.delivered
             .lock()
             .unwrap()
             .insert(event.repo.to_ascii_lowercase(), Instant::now());
-        let _ = self.sender.send(event);
+        let _ = self.sender.send(Some(event));
+    }
+
+    /// Says deliveries may have gone unheard, as when another replica's went untold: those listening look at everything
+    /// again.
+    pub fn missed(&self) {
+        let _ = self.sender.send(None);
     }
 
     pub fn listen(&self) -> Listener {
@@ -103,7 +157,7 @@ impl Events {
     /// How often to poll what's on `repo`: `fast` until deliveries from it arrive, then only as a backstop.
     pub fn every(&self, repo: &str, fast: Duration) -> Duration {
         let heard = self
-            .heard
+            .delivered
             .lock()
             .unwrap()
             .get(&repo.to_ascii_lowercase())
@@ -130,7 +184,7 @@ impl Events {
     }
 }
 
-pub struct Listener(broadcast::Receiver<Event>);
+pub struct Listener(broadcast::Receiver<Option<Event>>);
 
 impl Listener {
     /// The next burst of deliveries, gathered for a moment after the first.
@@ -141,7 +195,11 @@ impl Listener {
 
     /// Waits for the first delivery of a burst. Unlike [`Self::next`], it loses nothing when it's raced and loses.
     pub async fn first(&mut self) -> Result<Event, broadcast::error::RecvError> {
-        self.0.recv().await
+        match self.0.recv().await {
+            Ok(Some(event)) => Ok(event),
+            Ok(None) => Err(broadcast::error::RecvError::Lagged(0)),
+            Err(e) => Err(e),
+        }
     }
 
     /// The burst `first` began, gathered for a moment.
@@ -156,9 +214,9 @@ impl Listener {
         let mut events: Vec<Event> = first.into_iter().collect();
         loop {
             match self.0.try_recv() {
-                Ok(event) if !events.contains(&event) => events.push(event),
-                Ok(_) => {}
-                Err(TryRecvError::Lagged(_)) => missed = true,
+                Ok(Some(event)) if !events.contains(&event) => events.push(event),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(TryRecvError::Lagged(_)) => missed = true,
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
@@ -183,5 +241,96 @@ impl Listener {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sloppod_db::fanout::{Heard, Listener, Outbox, send_out};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// A replica's webhook deliveries as another hears them (ADR 38): what one takes, what watches GitHub on the other
+    /// hears of, and all of it once the other's listener reconnects.
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn another_replica_hears_a_delivery_and_everything_once_it_reconnects(db: PgPool) {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let other = PgPool::connect_with(db.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let taking = Events::default();
+        let (outbox, outgoing) = Outbox::new();
+        taking.set_fanout(outbox);
+        let sending = tokio::spawn(send_out(db.clone(), a, outgoing));
+
+        let hearing = std::sync::Arc::new(Events::default());
+        let mut watching = hearing.listen();
+        let mut listener = Listener::connect(&other, b).await.unwrap();
+        let passing = tokio::spawn({
+            let hearing = hearing.clone();
+            async move {
+                loop {
+                    match listener.next().await {
+                        Heard::Signal(signal) => {
+                            if let Some(event) = Event::from_signal(signal) {
+                                hearing.heard(event);
+                            }
+                        }
+                        Heard::Missed => hearing.missed(),
+                    }
+                }
+            }
+        });
+        let next = async |watching: &mut super::Listener| {
+            tokio::time::timeout(Duration::from_secs(10), watching.next())
+                .await
+                .expect("heard in time")
+        };
+
+        let delivery = Event {
+            repo: "o/r".into(),
+            about: About::Pull(7),
+        };
+        taking.send(delivery.clone());
+        match next(&mut watching).await {
+            Hints::Events(events) => assert_eq!(events, [delivery]),
+            Hints::Everything => panic!("one delivery, not everything"),
+        }
+        assert_eq!(
+            hearing.every("O/R", Duration::from_secs(60)),
+            BACKSTOP,
+            "heard from the repository"
+        );
+
+        let terminated: Vec<bool> = sqlx::query_scalar(
+            "select pg_terminate_backend(pid) from pg_stat_activity
+             where datname = current_database() and query like 'LISTEN%'",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(terminated, [true]);
+        assert!(matches!(next(&mut watching).await, Hints::Everything));
+        sending.abort();
+        passing.abort();
+    }
+
+    #[test]
+    fn a_delivery_is_told_as_a_signal_and_back() {
+        for about in [
+            About::Pull(1),
+            About::Issue(2),
+            About::Branch("sloppod/x".into()),
+            About::Repo,
+        ] {
+            let event = Event {
+                repo: "o/r".into(),
+                about,
+            };
+            assert_eq!(Event::from_signal(event.signal()), Some(event));
+        }
+        assert_eq!(Event::from_signal(Signal::Everything), None);
     }
 }
