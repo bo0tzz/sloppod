@@ -38,8 +38,6 @@ struct Readings {
     resets_at: Vec<Reading>,
     limited: Vec<Reading>,
     in_turn: Vec<Reading>,
-    /// Every session in a turn, whatever it runs on: one reading.
-    all_in_turn: Vec<Reading>,
     slots_taken: Vec<Reading>,
 }
 
@@ -218,12 +216,6 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
         |r| &r.in_turn,
     );
     gauge(
-        "sloppod.sessions.in_turn",
-        "How many sessions are in a turn, on any account or endpoint",
-        "{session}",
-        |r| &r.all_in_turn,
-    );
-    gauge(
         "sloppod.autopilot.slots_taken",
         "How many sessions hold the slots of the autopilot run going on an account",
         "{session}",
@@ -294,12 +286,10 @@ fn pace_attributes(run: Uuid, paced: &crate::autopilot::pace::Paced) -> Vec<KeyV
 async fn read(state: &AppState) -> anyhow::Result<Readings> {
     let quotas = crate::quota::all(&state.db, Utc::now()).await?;
     let mut in_turn: HashMap<Uuid, u64> = HashMap::new();
-    let mut all_in_turn = 0;
     for session in db::active_sessions(&state.db).await? {
         if session.phase != "working" {
             continue;
         }
-        all_in_turn += 1;
         if let Some(account) = account(state, &session).await? {
             *in_turn.entry(account).or_default() += 1;
         }
@@ -315,24 +305,17 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     .into_iter()
     .map(|(account, taken)| (account, taken as u64))
     .collect();
-    Ok(readings(&quotas, &in_turn, all_in_turn, &slots_taken))
+    Ok(readings(&quotas, &in_turn, &slots_taken))
 }
 
-/// The gauges' values from each owner's quotas, the number of sessions in a turn on each account and in all, and the
-/// slots taken of the run going on each. An account with none in a turn says 0, so a series doesn't just stop.
+/// The gauges' values from each owner's quotas, the number of sessions in a turn on each account, and the slots taken
+/// of the run going on each. An account with none in a turn says 0, so a series doesn't just stop.
 fn readings(
     quotas: &[(String, Quota)],
     in_turn: &HashMap<Uuid, u64>,
-    all_in_turn: u64,
     slots_taken: &HashMap<Uuid, u64>,
 ) -> Readings {
-    let mut readings = Readings {
-        all_in_turn: vec![Reading {
-            attributes: Vec::new(),
-            value: all_in_turn as f64,
-        }],
-        ..Readings::default()
-    };
+    let mut readings = Readings::default();
     for (owner, quota) in quotas {
         let account = vec![
             KeyValue::new("sloppod.credential.id", quota.credential_id.to_string()),
@@ -638,12 +621,7 @@ pub(crate) mod tests {
         slots_taken: &HashMap<Uuid, u64>,
     ) -> HashMap<String, Points> {
         let quotas = quota::all(db, Utc::now()).await.unwrap();
-        let read = Arc::new(Mutex::new(readings(
-            &quotas,
-            in_turn,
-            in_turn.values().sum(),
-            slots_taken,
-        )));
+        let read = Arc::new(Mutex::new(readings(&quotas, in_turn, slots_taken)));
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -799,28 +777,18 @@ pub(crate) mod tests {
             gauges["sloppod.quota.sessions_in_turn"],
             [(account(None), 2.0)]
         );
-        assert_eq!(
-            gauges["sloppod.sessions.in_turn"],
-            [(HashMap::new(), 2.0)],
-            "every session in a turn, on whatever it runs"
-        );
 
         // Refused now: the provider says so, and the gauge follows.
         quota::mark_limited(&db, credential, Utc::now())
             .await
             .unwrap();
         let quotas = quota::all(&db, Utc::now()).await.unwrap();
-        let limited = readings(&quotas, &HashMap::new(), 0, &HashMap::new());
+        let limited = readings(&quotas, &HashMap::new(), &HashMap::new());
         assert_eq!(limited.limited[0].value, 1.0);
         assert_eq!(limited.in_turn[0].value, 0.0);
         // Slots taken only while a run goes on the account.
         assert!(limited.slots_taken.is_empty());
-        let running = readings(
-            &quotas,
-            &HashMap::new(),
-            0,
-            &HashMap::from([(credential, 3)]),
-        );
+        let running = readings(&quotas, &HashMap::new(), &HashMap::from([(credential, 3)]));
         assert_eq!(running.slots_taken[0].value, 3.0);
         assert_eq!(
             running.slots_taken[0].attributes,

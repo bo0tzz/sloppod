@@ -23,13 +23,17 @@ use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
 
-/// How many times this process has put a session in a turn. A turn that fails within seconds, as every turn does
-/// while the egress authorizer can't be reached, still counts, where a gauge of sessions in a turn could miss it.
-static WORKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How many turns this process has started. A turn that fails within seconds, as every turn does while the egress
+/// authorizer can't be reached, still counts, where a gauge of sessions in a turn could miss it.
+static TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many times this process has put a session in a turn.
+fn turn_started() {
+    TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many turns this process has started.
 pub fn turns_started() -> u64 {
-    WORKING.load(std::sync::atomic::Ordering::Relaxed)
+    TURNS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug)]
@@ -1347,9 +1351,6 @@ impl Hub {
 
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
-        if phase == Phase::Working {
-            WORKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
         if let Some(row) = self.store.set_phase(id, phase).await? {
@@ -3019,6 +3020,7 @@ impl Hub {
         };
         let started = (agent.clone(), agent_session_id.clone());
         self.set_phase(id, Phase::Working).await;
+        turn_started();
         Some(started)
     }
 
@@ -4991,6 +4993,7 @@ impl Hub {
                     let held = self.hold(id, &mut state, &queued).await;
                     state.turn_running = true;
                     self.set_phase(id, Phase::Working).await;
+                    turn_started();
                     Some((agent, queued, held))
                 }
                 Some(_) => {
