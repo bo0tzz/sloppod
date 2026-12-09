@@ -17,22 +17,25 @@ create table quota_resets (
     what text not null,
     resets_at timestamptz not null,
     announced_at timestamptz,
-    -- False for a reset that only moves one that passed already a little later: its quota is told to the UIs then,
-    -- but it isn't announced again.
+    -- False for a reset not to announce: one that only moves one that passed already a little later (its quota is told
+    -- to the UIs then), or one that passed before this table was.
     announce boolean not null default true,
     primary key (credential_id, what, resets_at)
 );
--- The resets the quotas kept so far say are still to come, a limit whose end nobody said ending when it's tried again
--- (`PROBE_AFTER`). Those that passed already were announced by the runtime before, or, if it was down at the time, are
--- left unannounced rather than announced twice.
-insert into quota_resets (credential_id, what, resets_at)
-select q.credential_id, w.key, (w.value ->> 'resets_at')::timestamptz
-from credential_quotas q, jsonb_each(q.windows) w
-where (w.value ->> 'resets_at')::timestamptz > now();
-insert into quota_resets (credential_id, what, resets_at)
-select * from (
-    select q.credential_id, 'limit', coalesce(q.resets_at, q.observed_at + interval '30 minutes') as resets_at
+
+-- The resets the quotas kept so far say, a limit whose end nobody said ending when it's tried again (`PROBE_AFTER`).
+-- Those still to come are announced once they pass. Those that passed in the two days before (how long a reset is kept)
+-- were announced by the runtime before, or, if it was down at the time, are left unannounced rather than announced
+-- twice; they're kept so a later report that still says them doesn't make them new.
+insert into quota_resets (credential_id, what, resets_at, announce)
+select r.credential_id, r.what, r.resets_at, r.resets_at > now()
+from (
+    select q.credential_id, w.key as what, (w.value ->> 'resets_at')::timestamptz as resets_at
+    from credential_quotas q, jsonb_each(q.windows) w
+    union all
+    select q.credential_id, 'limit', coalesce(q.resets_at, q.observed_at + interval '30 minutes')
     from credential_quotas q
     where q.limited
-) l
-where l.resets_at > now();
+) r
+where r.resets_at > now() - interval '2 days'
+on conflict do nothing;

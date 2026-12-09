@@ -637,9 +637,9 @@ async fn stopping(state: &AppState) -> bool {
     let handoff = tokio::spawn(async move {
         replicas::drain(db.clone(), replica).await;
         // Before any lease goes: the replica that takes the gauges over reports them from then on.
-        metrics::stop_reporting().await;
-        // A run still going keeps its lease until the process is gone.
-        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await;
+        let gauges = metrics::stop_reporting(Duration::from_secs(5)).await;
+        // A run still going keeps its lease until the process is gone, as does a claim of the gauges' that didn't end.
+        let stopped = jobs::RUNS.stop(Duration::from_secs(20)).await && gauges;
         if stopped {
             jobs::release(&db, replica).await;
         } else {

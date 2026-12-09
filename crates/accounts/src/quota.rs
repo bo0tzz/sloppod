@@ -1018,6 +1018,33 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_from_before_the_upgrade_that_a_later_report_keeps_isnt_announced(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let passed = now - Duration::hours(1);
+        let mut before = report(now - Duration::hours(2), now + Duration::hours(3));
+        before.windows.insert(
+            "seven_day".to_owned(),
+            Window {
+                utilization: Some(0.2),
+                resets_at: Some(passed),
+                status: QuotaStatus::Allowed,
+            },
+        );
+        store(&db, credential, &before).await.unwrap();
+        // As the upgrade keeps a reset that passed before it.
+        sqlx::query("update quota_resets set announce = false where what = 'seven_day'")
+            .execute(&db)
+            .await
+            .unwrap();
+        // The first report after: the seven-day window isn't in it, so it's kept as it was.
+        store(&db, credential, &report(now, now + Duration::hours(3)))
+            .await
+            .unwrap();
+        assert!(take_due_resets(&db, now).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_window_whose_reset_a_newer_report_clears_has_none_to_announce(db: PgPool) {
         let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
         let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;

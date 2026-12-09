@@ -436,7 +436,7 @@ mod tests {
     }
 
     /// The quotas kept before the upgrade say which resets are next: each window's, and a limit's end, which for a
-    /// limit nobody said the end of is when it's tried again. Those that passed already aren't announced again.
+    /// limit nobody said the end of is when it's tried again. Those that passed already are kept, not to be announced.
     #[sqlx::test(migrations = false)]
     async fn the_upgrade_keeps_the_resets_the_quotas_say_are_next(db: PgPool) {
         use sqlx::migrate::Migrate;
@@ -497,21 +497,32 @@ mod tests {
         .unwrap();
         crate::db::MIGRATOR.run(&db).await.unwrap();
 
-        let resets: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-            "select credential_id, what, resets_at from quota_resets where announced_at is null order by what",
+        let resets: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, bool)> = sqlx::query_as(
+            "select credential_id, what, resets_at, announce from quota_resets where announced_at is null
+             order by what, resets_at",
         )
         .fetch_all(&db)
         .await
         .unwrap();
+        let limit = "limit".to_owned();
         assert_eq!(
             resets,
             [
-                (windowed, "five_hour".to_owned(), next),
+                (windowed, "five_hour".to_owned(), next, true),
+                // Kept, so a report that still says them doesn't make them new, but not announced again.
+                (
+                    lapsed,
+                    limit.clone(),
+                    now - chrono::Duration::minutes(30),
+                    false
+                ),
                 (
                     limited,
-                    "limit".to_owned(),
-                    observed + chrono::Duration::minutes(30)
+                    limit,
+                    observed + chrono::Duration::minutes(30),
+                    true
                 ),
+                (windowed, "seven_day".to_owned(), passed, false),
             ]
         );
     }

@@ -97,18 +97,19 @@ type Held = Arc<Mutex<Holding>>;
 /// This process's holding of the gauges' job.
 static HOLDING: std::sync::LazyLock<Held> = std::sync::LazyLock::new(Held::default);
 
-/// Held by the gauges' loop for each turn of it, so stopping can wait for the turn going.
+/// Held by the gauges' loop while it takes their job, so stopping can wait for a claim going.
 static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Stops reporting the gauges another replica takes over, as this one stops: before it gives up the job. Waits for
-/// the loop's turn going, after which it takes the job no more, so the lease it may hold is released with the others.
-pub async fn stop_reporting() {
+/// Stops reporting the gauges another replica takes over, as this one stops: before it gives up the job. Waits, up to
+/// `within`, for a claim of the job going, after which it takes the job no more, so the lease it may hold is released
+/// with the others. Says whether it did; if not, its leases are left to lapse.
+pub async fn stop_reporting(within: std::time::Duration) -> bool {
     {
         let mut holding = HOLDING.lock().unwrap();
         holding.stopped = true;
         holding.confirmed = None;
     }
-    let _turn = TURN.lock().await;
+    tokio::time::timeout(within, TURN.lock()).await.is_ok()
 }
 
 /// Starts the quota gauges on the runtime's meter provider, if it has one.
@@ -128,16 +129,17 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
         let mut read_at: Option<std::time::Instant> = None;
         loop {
             every.tick().await;
-            let _turn = TURN.lock().await;
-            if held.lock().unwrap().stopped {
-                break;
-            }
             // Reported by the replica that holds their job (ADR 38), so their series aren't doubled; the others report
             // none. That includes the autopilot paces: every replica passes every run until 2d claims runs per pass, so
             // the holder has each run's pace; once a run's passes can be elsewhere, its pace has to reach the holder.
-            let Some(lease) =
+            let taken = {
+                let _turn = TURN.lock().await;
+                if held.lock().unwrap().stopped {
+                    break;
+                }
                 crate::jobs::take(&state.db, state.replica, crate::jobs::Job::Gauges).await
-            else {
+            };
+            let Some(lease) = taken else {
                 read_at = None;
                 continue;
             };
