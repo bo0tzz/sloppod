@@ -2497,7 +2497,7 @@ mod db_tests {
         crate::replicas::register(&db, other, None).await.unwrap();
         let held: Vec<String> = [login, helm]
             .iter()
-            .map(|seq| format!("{}:{seq}", me.id))
+            .map(|seq| format!("{}:{seq}", writer.id))
             .collect();
         let claimed = crate::claims::take(&db, crate::claims::kinds::EMBED, &held, other)
             .await
