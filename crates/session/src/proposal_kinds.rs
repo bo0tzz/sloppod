@@ -6,6 +6,9 @@ use std::sync::Arc;
 use sloppod_contracts::{ProposalKind, ToolSpec};
 use sloppod_protocol::api::Proposal;
 
+/// A sub-session's report to its parent that its task is done (ADR 27); the kind is the runtime's `proposals::report`.
+pub const REPORT: &str = "sloppod.session.report";
+
 #[derive(Default, Clone)]
 pub struct ProposalKinds {
     by_kind: HashMap<String, Arc<dyn ProposalKind>>,

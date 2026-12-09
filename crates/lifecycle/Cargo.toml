@@ -1,0 +1,59 @@
+[package]
+name = "sloppod-lifecycle"
+description = "Sloppod sessions' lifecycle: starting, parking and archiving them, the supervisor link, endpoints and storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Helpers the runtime's tests use.
+test-util = ["sloppod-state/test-util"]
+
+[dependencies]
+sloppod-accounts.workspace = true
+sloppod-base.workspace = true
+sloppod-board.workspace = true
+sloppod-contracts.workspace = true
+sloppod-db.workspace = true
+sloppod-github.workspace = true
+sloppod-observe.workspace = true
+sloppod-protocol.workspace = true
+sloppod-provisions.workspace = true
+sloppod-session.workspace = true
+sloppod-state.workspace = true
+sloppod-work.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+opentelemetry.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sloppod-accounts = { workspace = true, features = ["test-util"] }
+sloppod-base = { workspace = true, features = ["test-util"] }
+sloppod-contracts = { workspace = true, features = ["test-util"] }
+sloppod-db = { workspace = true, features = ["test-util"] }
+sloppod-github = { workspace = true, features = ["test-util"] }
+sloppod-observe = { workspace = true, features = ["test-util"] }
+sloppod-provisions = { workspace = true, features = ["test-util"] }
+sloppod-state = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

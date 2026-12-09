@@ -102,7 +102,7 @@ pub struct NewSession<'a> {
     /// The work item it's started for (ADR 30): it's claimed before the pod is placed, so the agent starts linked to it.
     pub work_item: Option<Uuid>,
     /// The autopilot run that starts it (ADR 32): it's held to the run, and gets the run's standing approval.
-    pub run: Option<crate::autopilot::RunStart>,
+    pub run: Option<sloppod_db::autopilot::RunStart>,
     /// The span its turns link to, as a traceparent, kept before its pod is placed so its first turn links to it too.
     pub started_from: Option<String>,
     /// Images sent with the first message, as ACP image blocks.
@@ -204,7 +204,7 @@ async fn record_and_place(
         }
     }
     if let Some(run) = &new.run {
-        crate::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;
+        sloppod_db::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;
     }
     if let Some(traceparent) = &new.started_from {
         state
@@ -305,7 +305,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
     crate::link::refresh_git_identities(state, id).await;
-    crate::mcp::tools_changed(state, id).await;
+    state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;
 }
@@ -1048,7 +1048,7 @@ pub async fn wake_for_news(
 pub async fn wake_from_preview(
     state: &AppState,
     session: &db::SessionRow,
-    login: &crate::previews::Login,
+    login: &sloppod_db::previews::Login,
 ) -> anyhow::Result<bool> {
     wake_as(
         state,
@@ -1072,12 +1072,12 @@ async fn wake_as(
     session: &db::SessionRow,
     why: &str,
     by: By,
-    login: Option<&crate::previews::Login>,
+    login: Option<&sloppod_db::previews::Login>,
 ) -> anyhow::Result<bool> {
     let news = by == By::News;
     let requested = chrono::Utc::now();
     // Once its autopilot run has ended, only the owner or the next run wakes it (ADR 32); the news waits for then.
-    if news && crate::autopilot::held(&state.db, session.id).await? {
+    if news && sloppod_db::autopilot::held(&state.db, session.id).await? {
         tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
         return Ok(false);
     }
@@ -1101,7 +1101,7 @@ async fn wake_as(
     };
     let check = || async {
         let holds = match login {
-            Some(login) => crate::previews::holds(&state.db, login).await?,
+            Some(login) => sloppod_db::previews::holds(&state.db, login).await?,
             None => true,
         };
         woke.store(holds, std::sync::atomic::Ordering::Relaxed);
@@ -1133,7 +1133,7 @@ async fn wake_as(
             }
             // Woken by the owner, a held session is theirs again; a run that wakes one has taken it over first.
             if !news {
-                crate::autopilot::release_held(&state.db, session.id).await?;
+                sloppod_db::autopilot::release_held(&state.db, session.id).await?;
             }
             db::set_woken_for_news(&state.db, session.id, news).await?;
             // Woken for news, it parks again for its open waits once it has dealt with it (#72).

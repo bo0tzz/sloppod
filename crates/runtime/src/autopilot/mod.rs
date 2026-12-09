@@ -30,9 +30,12 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::credentials::{CredentialRow, ENDPOINT};
-use crate::db::HELD;
 use crate::{AppState, db, lifecycle};
 use sloppod_base::locks::{Held, LOCKS, Locks};
+pub use sloppod_db::autopilot::RunStart;
+use sloppod_db::autopilot::hold;
+#[cfg(test)]
+use sloppod_db::autopilot::{adopt, held, release_held};
 
 /// The agent autopilot's sessions run.
 const AGENT: &str = "claude-code";
@@ -54,9 +57,6 @@ const LONGEST: chrono::Duration = chrono::Duration::days(7);
 
 /// How long an aimed run can be stuck, with nothing it may start and nothing of its own to move it, before it ends.
 pub const STUCK_FOR: chrono::Duration = chrono::Duration::hours(12);
-
-/// The proposal kinds a run's standing approval covers.
-const APPROVED_KINDS: [&str; 2] = ["github.pr.create", "github.stack.create"];
 
 /// What a standing approval leaves out unless the owner says otherwise: designs are agreed before they're built.
 pub fn default_excluded_paths() -> Vec<String> {
@@ -208,13 +208,6 @@ pub struct RunSession {
     pub wrapped_up_at: Option<DateTime<Utc>>,
     /// How long it has held one of the run's slots, counted a minute at a time ([`pace::count_slots`]).
     pub slot_seconds: i32,
-}
-
-/// What a session started by a run needs to know of it.
-#[derive(Debug, Clone)]
-pub struct RunStart {
-    pub id: Uuid,
-    pub excluded_paths: Vec<String>,
 }
 
 /// One of the owner's graphs' settings: the defaults until they're set. `None` when the graph isn't theirs.
@@ -645,63 +638,6 @@ async fn wind_down_locked(db: &PgPool, run: Uuid, reason: &str) -> sqlx::Result<
         > 0)
 }
 
-/// Whether a session is held after its run ended (ADR 32): only the owner or the next run on the graph wakes it.
-pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "select exists (select 1 from sessions where id = $1 and {HELD})"
-    )))
-    .bind(session)
-    .fetch_one(db)
-    .await
-}
-
-/// Lets go of a held session: the owner woke it, so it's theirs again.
-pub async fn release_held(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "update sessions set autopilot_run = null where id = $1 \
-         and autopilot_run in (select id from autopilot_runs where stopped_at is not null)",
-    )
-    .bind(session)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Holds a session to a run, and records it among the run's: one it starts for `item`, or one it wakes. Gives the run
-/// it was held to before.
-async fn hold(
-    db: &PgPool,
-    run: Uuid,
-    session: Uuid,
-    item: Option<Uuid>,
-    woken: bool,
-) -> sqlx::Result<Option<Uuid>> {
-    let mut tx = db.begin().await?;
-    let before: Option<Uuid> =
-        sqlx::query_scalar("select autopilot_run from sessions where id = $1 for update")
-            .bind(session)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
-    sqlx::query("update sessions set autopilot_run = $2 where id = $1")
-        .bind(session)
-        .bind(run)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "insert into autopilot_run_sessions (run_id, session_id, item_id, woken) values ($1, $2, $3, $4) \
-         on conflict do nothing",
-    )
-    .bind(run)
-    .bind(session)
-    .bind(item)
-    .bind(woken)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(before)
-}
-
 /// Gives a session a run took over back to the run it was held to before, with the model grants it had then
 /// (`models`, as [`hand_over`] gives them), as a wake that failed leaves it: held, so the run picks it again at its
 /// next pass. Unless something else took it meanwhile, e.g. the owner waking it.
@@ -751,34 +687,6 @@ async fn hand_over(db: &PgPool, session: Uuid, account: Uuid) -> sqlx::Result<Ve
     .bind(json!([account.to_string()]))
     .fetch_all(db)
     .await
-}
-
-/// Makes a session just started by a run the run's: it's held to it, and its pull requests and stacks are approved
-/// once their review passes, with auto-merge, unless they touch the paths left out.
-pub async fn adopt(
-    db: &PgPool,
-    owner: &str,
-    session: Uuid,
-    run: &RunStart,
-    item: Option<Uuid>,
-) -> sqlx::Result<()> {
-    hold(db, run.id, session, item, false).await?;
-    for kind in APPROVED_KINDS {
-        db::insert_standing_approval(
-            db,
-            db::NewStandingApproval {
-                owner,
-                kind,
-                target: None,
-                session_id: Some(session),
-                edits: &json!({"auto_merge": true}),
-                expires_at: None,
-                excluded_paths: &run.excluded_paths,
-            },
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// How many of a run's slots are taken: its sessions that aren't parked, stopped or deleted.

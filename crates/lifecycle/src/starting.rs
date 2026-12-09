@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 use sloppod_protocol::api::StartingGrant;
 
+use crate::AppState;
 use crate::credentials::{CHATGPT, CredentialRow, token_reaches};
 use crate::definitions::{Adoption, Definition};
 use crate::work::WorkGraph;
 use crate::work::agent::{grant_of, graph_param};
-use crate::{AppState, api, proposals};
+use sloppod_base::api_error::{ApiError, bad_request};
 
 /// The built-ins a new session can start with, given what the owner has. Every session has model access and the
 /// read-only utilities (`ALWAYS`), which aren't chosen; memory comes with the owner's memini, as before.
@@ -67,7 +68,7 @@ pub fn grants(
     if let Some(repo) = repo {
         grants.push(Grant::new(
             capability::REPO,
-            json!({"repo": repo, "access": READ_WRITE, "branch": proposals::session_branch(session)}),
+            json!({"repo": repo, "access": READ_WRITE, "branch": crate::github::names::session_branch(session)}),
         ));
     }
     Ok(grants)
@@ -84,14 +85,14 @@ pub async fn suggest(
     prompt: &str,
     item: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let repos = api::accessible_repos(state, owner).await;
+    let repos = accessible_repos(state, owner).await;
     Ok(matched(prompt, item, &repos, &offered(state, owner).await?))
 }
 
 fn matched(prompt: &str, item: Option<&str>, repos: &[String], offered: &[&'static str]) -> Value {
-    let (repo, from) = match api::derive_repo(prompt, repos) {
+    let (repo, from) = match derive_repo(prompt, repos) {
         Some(repo) => (Some(repo), Some("message")),
-        None => match item.and_then(|item| api::derive_repo(item, repos)) {
+        None => match item.and_then(|item| derive_repo(item, repos)) {
             Some(repo) => (Some(repo), Some("work_item")),
             None => (None, None),
         },
@@ -163,7 +164,7 @@ pub async fn from_grants(
     session: Uuid,
 ) -> anyhow::Result<Result<Starting, String>> {
     let offered = offered(state, owner).await?;
-    let app_repos = api::accessible_repos(state, owner).await;
+    let app_repos = accessible_repos(state, owner).await;
     let tokens = state.credentials.github_users(owner).await?;
     // A server a source offers (`{offered}`) is granted as the owner's definition following it, added if need be.
     let mut wanted = wanted.to_vec();
@@ -195,9 +196,7 @@ pub async fn from_grants(
                         adoption.definition
                     }
                     Err(refused) => {
-                        return Ok(Err(
-                            api::refusal(refused, &want.capability, reference).message
-                        ));
+                        return Ok(Err(refusal(refused, &want.capability, reference).message));
                     }
                 }
             }
@@ -291,7 +290,7 @@ fn build(
                 }) {
                     return Err(format!("{found} is in the starting set twice"));
                 }
-                let mut params = json!({"repo": found, "access": READ_WRITE, "branch": proposals::session_branch(session)});
+                let mut params = json!({"repo": found, "access": READ_WRITE, "branch": crate::github::names::session_branch(session)});
                 if let Some(token) = token {
                     params["credential"] = json!(token.id.to_string());
                     params["as"] = json!(token.config("login").unwrap_or_default());
@@ -335,6 +334,77 @@ fn build(
     Ok((grants, repo))
 }
 
+pub async fn accessible_repos(state: &AppState, user: &str) -> Vec<String> {
+    let Ok(app) = state.credentials.github(user).await else {
+        return Vec::new();
+    };
+    app.repos().await.unwrap_or_else(|e| {
+        tracing::warn!(%user, error = %e, "listing the GitHub App's repositories");
+        Vec::new()
+    })
+}
+
+pub fn default_title(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("New session")
+        .trim();
+    match line.char_indices().nth(80) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_owned(),
+    }
+}
+
+/// The repository a first message is about: one named as `owner/name`, or a bare name that matches exactly
+/// one accessible repository. Sessions don't need one (ADR 1).
+pub fn derive_repo(prompt: &str, repos: &[String]) -> Option<String> {
+    let text = prompt.to_lowercase();
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')))
+        .map(|w| w.trim_matches(|c: char| matches!(c, '.' | '/')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let named = |repo: &&String| {
+        let repo = repo.to_lowercase();
+        words.iter().any(|w| {
+            w.trim_end_matches(".git") == repo
+                || w.contains(&format!("/{repo}/"))
+                || w.ends_with(&format!("/{repo}"))
+        })
+    };
+    let full: Vec<&String> = repos.iter().filter(named).collect();
+    if let [repo] = full.as_slice() {
+        return Some((*repo).clone());
+    }
+    let bare: Vec<&String> = repos
+        .iter()
+        .filter(|repo| {
+            let name = repo.rsplit('/').next().unwrap_or_default().to_lowercase();
+            words.iter().any(|w| w.trim_end_matches("'s") == name)
+        })
+        .collect();
+    match bare.as_slice() {
+        [repo] => Some((*repo).clone()),
+        _ => None,
+    }
+}
+
+/// Why an offered server wasn't added, or can't be granted as `name`.
+pub fn refusal(
+    refused: sloppod_provisions::definitions::Added,
+    name: &str,
+    reference: &str,
+) -> ApiError {
+    use sloppod_provisions::definitions::Added;
+    match refused {
+        Added::NotOffered => ApiError::not_found(format!("no source offers {reference}")),
+        Added::Taken | Added::Done(_) => {
+            ApiError::conflict(format!("you have a capability called {name} already"))
+        }
+        Added::Invalid(why) => bad_request(why),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,16 +13,11 @@ mod db_tests;
 mod debug_bundle;
 #[cfg(test)]
 mod elicitation_tests;
-mod endpoint;
 #[cfg(test)]
 mod evals;
 mod fanout;
 mod highlights;
-mod inference;
 mod jobs;
-mod lifecycle;
-mod link;
-mod litellm;
 mod mcp;
 mod metrics;
 #[cfg(test)]
@@ -34,15 +29,9 @@ mod proposals;
 mod reconcile;
 mod replicas;
 mod reviews;
-mod room;
 mod secrets;
-mod sent_links;
-mod starting;
-mod storage;
 mod streams;
-mod subsessions;
 mod tags;
-mod telemetry;
 mod texts;
 mod waits;
 mod webhooks;
@@ -59,13 +48,15 @@ use clap::Parser;
 use k8s_openapi::api::core::v1::Service;
 use kube::api::Api;
 use sloppod_accounts::credentials;
-use sloppod_base::{
-    capabilities, memini, paging, placement, pods, proxy, toolhive, vault, watches,
-};
+use sloppod_base::{capabilities, placement, pods, proxy, toolhive, vault};
 use sloppod_board::{board, policies, pulls, rebases, work_done};
 use sloppod_db::{db, history, semantic, store};
 use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
+use sloppod_lifecycle::{
+    endpoint, inference, lifecycle, link, litellm, room, sent_links, starting, storage,
+    subsessions, telemetry,
+};
 use sloppod_observe::{config, events, traces};
 use sloppod_protocol::api::Phase;
 use sloppod_provisions::{
@@ -269,6 +260,9 @@ async fn main() -> anyhow::Result<()> {
     state.hub.set_traces(state.traces.clone());
     state.traces.restore(&state.db).await;
     state.hub.set_replica(state.replica);
+    state.tool_streams.set_tools_changed(Arc::new(|state, id| {
+        Box::pin(async move { mcp::tools_changed(&state, id).await })
+    }));
     state.hub.set_waker(Arc::new(move |id, why| {
         let state = waker.clone();
         Box::pin(async move { lifecycle::wake_queued(&state, id, why).await })
