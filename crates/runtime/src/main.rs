@@ -454,9 +454,7 @@ async fn main() -> anyhow::Result<()> {
         &state,
         jobs::Job::Leftovers,
         Duration::from_secs(3600),
-        |state, lease| async move {
-            !lease.current().await || storage::sweep_leftovers(&state).await
-        },
+        |state, lease| async move { !lease.current().await || storage::sweep_leftovers(&state).await },
     );
 
     tokio::spawn(rebases::run(state.clone(), pushes_to_recheck));
