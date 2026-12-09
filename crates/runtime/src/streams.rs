@@ -199,15 +199,22 @@ async fn file(
         FileHeader::Unchanged => return Ok(FileRead::Unchanged),
         FileHeader::Changed(stamp) => stamp,
     };
-    let bytes = futures::stream::unfold(Some((socket, open)), |held| async move {
-        let (mut socket, open) = held?;
+    // Bytes left of the size the header gave: a stream that closes short of it, or goes past it, is broken, not a
+    // file of another size.
+    let bytes = futures::stream::unfold(Some((socket, open, stamp.size)), |held| async move {
+        let (mut socket, open, left) = held?;
+        let broken = |why: String| Some((Err(StreamError::Broken(why)), None));
         loop {
             return match socket.next().await {
-                Some(Ok(Message::Binary(bytes))) => Some((Ok(bytes), Some((socket, open)))),
-                Some(Ok(Message::Close(_))) => None,
+                Some(Ok(Message::Binary(bytes))) => match left.checked_sub(bytes.len() as u64) {
+                    Some(left) => Some((Ok(bytes), Some((socket, open, left)))),
+                    None => broken("more bytes than its size".into()),
+                },
+                Some(Ok(Message::Close(_))) if left == 0 => None,
+                Some(Ok(Message::Close(_))) => broken(format!("it closed {left} bytes short")),
                 Some(Ok(_)) => continue,
-                Some(Err(e)) => Some((Err(StreamError::Broken(e.to_string())), None)),
-                None => Some((Err(StreamError::Broken("it ended unclosed".into())), None)),
+                Some(Err(e)) => broken(e.to_string()),
+                None => broken("it ended unclosed".into()),
             };
         }
     })
@@ -333,6 +340,37 @@ mod tests {
         };
         let read: Vec<_> = bytes.collect().await;
         assert!(matches!(read.last(), Some(Err(StreamError::Broken(_)))));
+    }
+
+    /// What a file stream of `size` yields when the pod sends `sent` and then closes normally.
+    async fn read_closed(size: u64, sent: &'static [u8]) -> Vec<Result<Bytes, StreamError>> {
+        let (runtime, mut pod) = pair();
+        header(&mut pod, FileHeader::Changed(FileStamp { size, mtime: 1 })).await;
+        pod.send(Message::Binary(Bytes::from_static(sent)))
+            .await
+            .unwrap();
+        pod.send(Message::Close(None)).await.unwrap();
+        let Ok(FileRead::Changed { bytes, .. }) = file(runtime, ()).await else {
+            panic!("no file");
+        };
+        bytes.collect().await
+    }
+
+    #[tokio::test]
+    async fn a_file_stream_closed_short_of_its_size_or_past_it_is_an_error() {
+        // Truncated after the pod read its size: a normal close, but fewer bytes than the header said.
+        let read = read_closed(6, b"abc").await;
+        assert!(
+            matches!(read.last(), Some(Err(StreamError::Broken(m))) if m.contains("3 bytes short")),
+            "{read:?}"
+        );
+        let read = read_closed(2, b"abc").await;
+        assert!(
+            matches!(read.last(), Some(Err(StreamError::Broken(_)))),
+            "{read:?}"
+        );
+        let read = read_closed(3, b"abc").await;
+        assert!(read.iter().all(Result::is_ok), "{read:?}");
     }
 
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]

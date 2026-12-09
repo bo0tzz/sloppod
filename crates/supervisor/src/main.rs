@@ -471,11 +471,16 @@ async fn run(
                                     }
                                 };
                                 let path = format!("{}/{id}", sloppod_protocol::link::STREAM_PATH);
-                                let carried = match connect(&args, &path).await {
-                                    Ok(socket) => streams::carry(socket, opened).await,
-                                    Err(e) => Err(e.context("dialling back")),
+                                let socket = match connect(&args, &path).await {
+                                    Ok(socket) => socket,
+                                    Err(e) => {
+                                        let reason = format!("the session's pod couldn't dial the stream back: {e:#}");
+                                        tracing::warn!(%id, %reason, "a stream wasn't dialled back");
+                                        let _ = failed.send(FromSupervisor::StreamFailed { id, reason });
+                                        return;
+                                    }
                                 };
-                                if let Err(e) = carried {
+                                if let Err(e) = streams::carry(socket, opened).await {
                                     tracing::warn!(%id, error = format!("{e:#}"), "a stream failed");
                                 }
                             });
