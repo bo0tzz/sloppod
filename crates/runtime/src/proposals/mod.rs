@@ -28,7 +28,9 @@ use uuid::Uuid;
 pub use crate::github::names::session_branch;
 use crate::github::{GitHubApp, StackWatch};
 use crate::{AppState, db, events, lifecycle, reviews};
+use sloppod_db::claims::{self, kinds};
 use sloppod_db::executions;
+use sloppod_db::notices::{Receipt, fingerprint};
 
 pub use act_as::ActAsOwner;
 pub use code_review::{CODE_REVIEW, CodeReview, started as code_review_started};
@@ -1458,14 +1460,19 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
     let (state, id, session_id) = (state.clone(), proposal.id, proposal.session_id);
     let mut deliveries = state.github_events.listen();
     let numbers: Vec<u64> = layers.iter().map(|(number, _)| *number).collect();
-    tokio::spawn(async move {
+    const KIND: &str = kinds::STACK_WATCH;
+    hold(&state.clone(), KIND, id, move |claim| async move {
         let layers: Vec<(u64, &str)> = layers.iter().map(|(n, sha)| (*n, sha.as_str())).collect();
+        let moved = Receipt::claimed(KIND, claim, fingerprint(&[&id.to_string(), "moved"]));
         loop {
             deliveries
                 .until(&state.github_events, &repo, &numbers, WATCH_EVERY)
                 .await;
+            if !still_held(&state, KIND, id, claim).await {
+                return;
+            }
             let checked = match watch_client(&state, session_id, &repo).await {
-                Ok(None) => return,
+                Ok(None) => Ok(StackWatch::Done),
                 Ok(Some((app, span))) => {
                     app.check_merging_stack(&repo, &top_node_id, &layers)
                         .instrument(span)
@@ -1474,7 +1481,10 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
                 Err(e) => Err(e),
             };
             match checked {
-                Ok(StackWatch::Done) => return,
+                Ok(StackWatch::Done) => {
+                    end_watch(&state, KIND, id, claim, None).await;
+                    return;
+                }
                 Ok(StackWatch::Holding) => {}
                 Ok(StackWatch::Moved(number)) if single => {
                     let text = match moved_head(&state, session_id, &repo, number).await {
@@ -1488,23 +1498,20 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
                             crate::pulls::pull_url(&repo, number)
                         ),
                     };
-                    state.hub.notify(session_id, text).await;
+                    state.hub.notify_once(session_id, text, &moved).await;
+                    end_watch(&state, KIND, id, claim, None).await;
                     return;
                 }
                 Ok(StackWatch::Moved(number)) => {
-                    state
-                        .hub
-                        .notify(
-                            session_id,
-                            format!(
-                                "sloppod: {} in your stack has new commits since it was approved, so the stack's \
-                                 auto-merge is now off and it needs merging by hand. {} It's at {}.",
-                                crate::pulls::pull_ref(&repo, number),
-                                crate::pulls::TELL_THE_USER,
-                                crate::pulls::pull_url(&repo, number)
-                            ),
-                        )
-                        .await;
+                    let text = format!(
+                        "sloppod: {} in your stack has new commits since it was approved, so the stack's \
+                         auto-merge is now off and it needs merging by hand. {} It's at {}.",
+                        crate::pulls::pull_ref(&repo, number),
+                        crate::pulls::TELL_THE_USER,
+                        crate::pulls::pull_url(&repo, number)
+                    );
+                    state.hub.notify_once(session_id, text, &moved).await;
+                    end_watch(&state, KIND, id, claim, None).await;
                     return;
                 }
                 Err(e) => {
@@ -1513,6 +1520,63 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
             }
         }
     });
+}
+
+/// The merge watches running on this replica (ADR 38, class 2).
+static WATCHES: std::sync::LazyLock<Arc<claims::Watches>> = std::sync::LazyLock::new(Default::default);
+
+/// Runs a merge watch on proposal `id` under a claim of `kind` it holds for its life, unless it runs here already or
+/// another live replica holds it: every replica resumes the merge watches now and then, and a watch runs once in all.
+fn hold<F, Fut>(state: &AppState, kind: &'static str, id: Uuid, watch: F)
+where
+    F: FnOnce(i64) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let state = state.clone();
+    tokio::spawn(async move {
+        WATCHES
+            .start(&state.db, state.replica, kind, id, watch)
+            .await;
+    });
+}
+
+/// Whether a merge watch still holds its claim; one that doesn't stops, as another replica took it over. A failed
+/// check counts as held, to check again next time.
+async fn still_held(state: &AppState, kind: &str, id: Uuid, claim: i64) -> bool {
+    claims::still_held(&state.db, kind, &id.to_string(), claim)
+        .await
+        .unwrap_or(true)
+}
+
+/// Records that a merge watch ended, under its claim: a stack's watch ([`db::end_stack_watch`]), or, with whether it's
+/// set to merge, a pull request's wait to be on the default branch ([`db::stop_waiting_to_merge`]). Says whether it
+/// was recorded; not when the watch was taken over meanwhile, whose new holder decides.
+async fn end_watch(
+    state: &AppState,
+    kind: &str,
+    id: Uuid,
+    claim: i64,
+    merging: Option<bool>,
+) -> bool {
+    let ended = async {
+        let mut tx = state.db.begin().await?;
+        if !claims::holds(&mut tx, kind, &id.to_string(), claim).await? {
+            return Ok(false);
+        }
+        match merging {
+            None => db::end_stack_watch(&mut *tx, id).await?,
+            Some(merging) => db::stop_waiting_to_merge(&mut *tx, id, merging).await?,
+        }
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(true)
+    };
+    match ended.await {
+        Ok(ended) => ended,
+        Err(e) => {
+            tracing::warn!(proposal = %id, error = %e, "recording that a merge watch ended");
+            false
+        }
+    }
 }
 
 /// Proposes a pull request set to merge by a `github.pr.merge` to merge again at its head now, which moved by a push the
@@ -1548,13 +1612,18 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
     let repo = payload["repo"].as_str().unwrap_or_default().to_owned();
     let (state, id, session_id) = (state.clone(), proposal.id, proposal.session_id);
     let mut deliveries = state.github_events.listen();
-    tokio::spawn(async move {
+    const KIND: &str = kinds::LANDING_WATCH;
+    hold(&state.clone(), KIND, id, move |claim| async move {
+        let landed = Receipt::claimed(KIND, claim, fingerprint(&[&id.to_string(), "landed"]));
         loop {
             deliveries
                 .until(&state.github_events, &repo, &[number], WATCH_EVERY)
                 .await;
+            if !still_held(&state, KIND, id, claim).await {
+                return;
+            }
             let landing = match watch_client(&state, session_id, &repo).await {
-                Ok(None) => return,
+                Ok(None) => Ok(Landing::Gone),
                 Ok(Some((app, span))) => pull_request::land(
                     &app,
                     &repo,
@@ -1577,9 +1646,8 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
                 }
             };
             let merging = matches!(landing, Landing::Merging { .. });
-            if let Err(e) = db::stop_waiting_to_merge(&state.db, id, merging).await {
-                tracing::warn!(proposal = %id, error = %e, "recording that a pull request stopped waiting to merge");
-            }
+            end_watch(&state, KIND, id, claim, Some(merging)).await;
+            // Told under the claim, so a replica that took the watch over meanwhile tells it instead.
             let pull = crate::pulls::pull_ref(&repo, number);
             match landing {
                 Landing::Merging { note, merged_in } => {
@@ -1589,24 +1657,19 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
                     );
                     // A merge pushed to its branch is something to pull; otherwise it's what was expected.
                     if merged_in {
-                        state.hub.notify(session_id, text).await;
+                        state.hub.notify_once(session_id, text, &landed).await;
                     } else {
-                        state.hub.notify_info(session_id, text).await;
+                        state.hub.notify_info_once(session_id, text, &landed).await;
                     }
                 }
                 Landing::Off { note, why } => {
-                    state
-                        .hub
-                        .notify(
-                            session_id,
-                            format!(
-                                "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, \
-                                 so it isn't set to merge and needs merging by hand. {} It's at {}.",
-                                crate::pulls::TELL_THE_USER,
-                                crate::pulls::pull_url(&repo, number)
-                            ),
-                        )
-                        .await;
+                    let text = format!(
+                        "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, so it \
+                         isn't set to merge and needs merging by hand. {} It's at {}.",
+                        crate::pulls::TELL_THE_USER,
+                        crate::pulls::pull_url(&repo, number)
+                    );
+                    state.hub.notify_once(session_id, text, &landed).await;
                 }
                 Landing::Waiting | Landing::Gone => {}
             }
@@ -1615,8 +1678,8 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
     });
 }
 
-/// Watches the stacks still set to merge themselves, and the pull requests still waiting to, e.g. after the runtime
-/// restarted.
+/// Watches the stacks still set to merge themselves, and the pull requests still waiting to, that no live replica
+/// watches: after the runtime restarted, or once a replica that watched them died (ADR 38).
 pub async fn resume_merge_watches(state: &AppState) {
     match db::merging_stacks(&state.db).await {
         Ok(rows) => rows.iter().for_each(|row| watch_stack(state, row)),

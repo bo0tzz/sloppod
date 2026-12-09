@@ -435,6 +435,8 @@ async fn main() -> anyhow::Result<()> {
                 lifecycle::ask_about_commands(&state).await;
                 // Approved proposals a replica that died, or a restart, left behind (ADR 38).
                 proposals::resume_approved(&state).await;
+                // Merge watches no live replica holds: a dead replica's, or ones it couldn't claim before.
+                proposals::resume_merge_watches(&state).await;
             }
         });
     }

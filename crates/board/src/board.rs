@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use sloppod_base::api_error::ApiResult;
 use sloppod_db::db;
+use sloppod_db::notices::Receipt;
 use sloppod_github::GitHubApp;
 use sloppod_session::session::Hub;
 use sloppod_state::AppState;
@@ -320,12 +321,14 @@ pub async fn pull_seen(
 /// are told, as information that doesn't wake a parked one (ADR 33). Their branches may no longer hold against the new
 /// default branch even where git merges them cleanly, and an open pull request's checks never saw the change. The
 /// watcher calls it once, when it first sees the merge, and saves the merge only once this has succeeded; the files are
-/// those the branch's post last had, which it keeps after the merge ends it, so a retry finds them.
+/// those the branch's post last had, which it keeps after the merge ends it, so a retry finds them. Each session is told
+/// under `receipt`, the watch's claim, so a retry, or a replica that took the watch over, tells none twice (ADR 38).
 pub async fn merged(
     db: &PgPool,
     hub: &Arc<Hub>,
     source: &dyn Source,
     pull: &db::PullSeen<'_>,
+    receipt: &Receipt,
 ) -> anyhow::Result<()> {
     if source.default_branch(pull.repo).await? != pull.base {
         return Ok(());
@@ -348,8 +351,10 @@ pub async fn merged(
         .map(|s| s.title)
         .unwrap_or_default();
     for (other, overlaps) in theirs {
-        hub.notify_info(other, merge_notice(pull, &title, &overlaps))
-            .await;
+        let text = merge_notice(pull, &title, &overlaps);
+        if !hub.notify_info_once(other, text, receipt).await {
+            anyhow::bail!("session {other}'s queue didn't keep the merge notice");
+        }
     }
     Ok(())
 }

@@ -541,6 +541,11 @@ async fn finds_stacks_set_to_merge(db: PgPool) {
         .map(|p| p.id)
         .collect();
     assert_eq!(found, [ids[0]]);
+    db::end_stack_watch(&db, ids[0]).await.unwrap();
+    assert!(
+        db::merging_stacks(&db).await.unwrap().is_empty(),
+        "not once its watch ended"
+    );
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

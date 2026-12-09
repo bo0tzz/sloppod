@@ -869,7 +869,12 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
                 .as_ref()
                 .is_none_or(|before| before.state != "MERGED")
         {
-            crate::board::merged(&state.db, &state.hub, &*app, &seen)
+            let receipt = Receipt::claimed(
+                kinds::PULL_WATCH,
+                claim,
+                fingerprint(&[&watch_key(pull), "merged"]),
+            );
+            crate::board::merged(&state.db, &state.hub, &*app, &seen, &receipt)
                 .await
                 .context("telling the sessions sharing a merged pull request's files")?;
         }

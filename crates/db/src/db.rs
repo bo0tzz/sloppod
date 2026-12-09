@@ -2742,10 +2742,11 @@ pub async fn undecided_merge_proposal(
 }
 
 /// Stacks that were set to merge themselves, and pull requests set to merge by the latest `github.pr.merge` of each whose
-/// head the push guard doesn't see (`watch_head`); the watch on each ends at its first check once it has merged.
+/// head the push guard doesn't see (`watch_head`), whose watch hasn't ended ([`end_stack_watch`]).
 pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {PROPOSAL_COLUMNS} from proposals p where status = 'executed' and (result->>'auto_merge')::boolean \
+         and not coalesce((result->>'watch_ended')::boolean, false) \
          and (kind = 'github.stack.create' or (kind = 'github.pr.merge' and (result->>'watch_head')::boolean \
            and not exists (select 1 from proposals later where later.kind = 'github.pr.merge' \
              and later.status = 'executed' and later.created_at > p.created_at \
@@ -2767,8 +2768,24 @@ pub async fn pulls_waiting_to_merge(db: &PgPool) -> sqlx::Result<Vec<ProposalRow
     .await
 }
 
+/// Records that the watch of a stack set to merge itself ([`merging_stacks`]) ended: it merged, or moved and was told,
+/// or its session is gone.
+pub async fn end_stack_watch(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update proposals set result = result || jsonb_build_object('watch_ended', true) where id = $1",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
 /// Records that a pull request no longer waits to merge, and whether it was set to.
-pub async fn stop_waiting_to_merge(db: &PgPool, id: Uuid, auto_merge: bool) -> sqlx::Result<()> {
+pub async fn stop_waiting_to_merge(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+    auto_merge: bool,
+) -> sqlx::Result<()> {
     sqlx::query(
         "update proposals set result = result || jsonb_build_object('auto_merge_waits', false, 'auto_merge', $2) \
          where id = $1",

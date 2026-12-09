@@ -29,6 +29,12 @@ pub mod kinds {
     pub const PULL_WATCH: &str = "pull_watch";
     /// Embedding a message for semantic search (`semantic`), by `session_id:seq`.
     pub const EMBED: &str = "embed";
+    /// Watching a stack set to merge itself (`proposals::watch_stack`), held for the watch's life
+    /// ([`Watches`](super::Watches)), by proposal.
+    pub const STACK_WATCH: &str = "stack_watch";
+    /// Watching a pull request waiting to be on the default branch to merge (`proposals::watch_landing`), held for the
+    /// watch's life ([`Watches`](super::Watches)), by proposal.
+    pub const LANDING_WATCH: &str = "landing_watch";
 }
 
 /// Claims for `replica` those of `keys` that no live replica holds under `kind`, and gives back each one it got with
@@ -113,6 +119,20 @@ pub async fn release_all(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Whether `claim` is still the row's claim, as a long-lived worker checks between its steps, to stop once another
+/// replica took the row over.
+pub async fn still_held(db: &PgPool, kind: &str, key: &str, claim: i64) -> sqlx::Result<bool> {
+    let held: Option<i64> = sqlx::query_scalar(
+        "select claim from row_claims where kind = $1 and key = $2 and claim = $3",
+    )
+    .bind(kind)
+    .bind(key)
+    .bind(claim)
+    .fetch_optional(db)
+    .await?;
+    Ok(held.is_some())
 }
 
 /// Whether `claim` is still the row's claim, holding it so in `conn`'s transaction: an outcome written in the same
@@ -218,6 +238,64 @@ pub async fn each_claimed<T, L, LFut, K, F, Fut>(
             let_go(db, kind, &wanted, claim).await;
         }
         lock.release().await;
+    }
+}
+
+/// The watches this replica runs, each under a claim in `row_claims` that it holds for its life (ADR 38, class 2): every
+/// replica resumes every watch now and then, and starts only those it newly claims, so a watch runs once in all, and a
+/// dead replica's watches are taken over once its claims lapse. One running here isn't started again: [`take`] would
+/// take its claim anew, and it would run twice.
+#[derive(Default)]
+pub struct Watches(std::sync::Mutex<std::collections::HashSet<(&'static str, Uuid)>>);
+
+impl Watches {
+    /// Starts `watch` on row `id` under `kind`, unless it runs here already or another live replica holds its claim.
+    /// It gets the claim's number, to check ([`still_held`]) and to record and tell under, and the claim is let go once
+    /// it ends. Gives back its task if it started.
+    pub async fn start<F, Fut>(
+        self: &std::sync::Arc<Self>,
+        db: &PgPool,
+        replica: Uuid,
+        kind: &'static str,
+        id: Uuid,
+        watch: F,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        F: FnOnce(i64) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if !self.0.lock().unwrap().insert((kind, id)) {
+            return None;
+        }
+        let running = Running(self.clone(), (kind, id));
+        let key = id.to_string();
+        let claim = match take(db, kind, std::slice::from_ref(&key), replica).await {
+            Ok(taken) => taken.get(&key).copied()?,
+            Err(e) => {
+                tracing::warn!(kind, key, error = %e, "claiming a watch");
+                return None;
+            }
+        };
+        let db = db.clone();
+        Some(tokio::spawn(async move {
+            let _running = running;
+            watch(claim).await;
+            let_go(&db, kind, &key, claim).await;
+        }))
+    }
+
+    /// Whether the watch of row `id` under `kind` runs here.
+    pub fn running(&self, kind: &'static str, id: Uuid) -> bool {
+        self.0.lock().unwrap().contains(&(kind, id))
+    }
+}
+
+/// A watch running here, until it's dropped: it ended, or was cancelled.
+struct Running(std::sync::Arc<Watches>, (&'static str, Uuid));
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -542,5 +620,58 @@ mod tests {
             1,
             "taken over from a live replica once it's old"
         );
+    }
+
+    /// Two replicas resuming the same watches start one of each between them, and resuming again starts none; once a
+    /// replica dies, the other takes its watches over, and the dead one's see that their claims are gone.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_watch_runs_once_and_a_dead_replicas_are_taken_over(db: PgPool) {
+        use std::sync::Arc;
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let (on_a, on_b) = (Arc::new(Watches::default()), Arc::new(Watches::default()));
+        let rows: Vec<Uuid> = (0..10).map(|_| Uuid::now_v7()).collect();
+        let (stop, _) = tokio::sync::broadcast::channel::<()>(1);
+        // A watch that runs until told to stop, then says whether it still held its claim.
+        let started = Arc::new(Mutex::new(Vec::<(Uuid, Uuid)>::new()));
+        let resume = |watches: Arc<Watches>, by: Uuid| {
+            let (db, rows, started, stop) = (db.clone(), rows.clone(), started.clone(), stop.clone());
+            async move {
+                let mut tasks = Vec::new();
+                for id in rows {
+                    let (db2, started, mut stop) = (db.clone(), started.clone(), stop.subscribe());
+                    let watch = move |claim| async move {
+                        started.lock().unwrap().push((id, by));
+                        let _ = stop.recv().await;
+                        let held = still_held(&db2, "w", &id.to_string(), claim).await.unwrap();
+                        assert_eq!(held, by != a, "{id}: only the dead replica's claims are gone");
+                    };
+                    tasks.extend(watches.start(&db, by, "w", id, watch).await);
+                }
+                tasks
+            }
+        };
+        let (x, y) = tokio::join!(resume(on_a.clone(), a), resume(on_b.clone(), b));
+        assert_eq!(x.len() + y.len(), rows.len(), "one watch per row");
+        let (x2, y2) = tokio::join!(resume(on_a.clone(), a), resume(on_b.clone(), b));
+        assert!(x2.is_empty() && y2.is_empty(), "none started twice");
+        let on_a_rows: Vec<Uuid> = rows.iter().copied().filter(|id| on_a.running("w", *id)).collect();
+        assert_eq!(on_a_rows.len(), x.len());
+
+        lapse(&db, a).await;
+        let taken = resume(on_b.clone(), b).await;
+        assert_eq!(taken.len(), x.len(), "the dead replica's watches taken over");
+        assert!(on_a_rows.iter().all(|id| on_b.running("w", *id)));
+
+        stop.send(()).unwrap();
+        for task in x.into_iter().chain(y).chain(taken) {
+            task.await.unwrap();
+        }
+        assert_eq!(started.lock().unwrap().len(), rows.len() + on_a_rows.len());
+        assert!(rows.iter().all(|id| !on_a.running("w", *id) && !on_b.running("w", *id)));
+        let left: i64 = sqlx::query_scalar("select count(*) from row_claims")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, on_a_rows.len() as i64, "the live replica's let go; the dead one's lapse");
     }
 }
