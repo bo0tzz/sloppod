@@ -3801,10 +3801,13 @@ async fn what_queued_while_a_limit_came_to_nothing_goes_then() {
     let mut h = Harness::ready().await;
     let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
     let gate = worked_out.clone();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let entering = entered.clone();
     // An endpoint's model: its limit is an ordinary failure.
     h.hub.set_limit_hit(Arc::new(move |_| {
-        let gate = gate.clone();
+        let (gate, entering) = (gate.clone(), entering.clone());
         Box::pin(async move {
+            entering.add_permits(1);
             gate.acquire().await.unwrap().forget();
             limits::Next::Failed("the endpoint's budget".into())
         })
@@ -3813,10 +3816,7 @@ async fn what_queued_while_a_limit_came_to_nothing_goes_then() {
         let (hub, id, agent) = (h.hub.clone(), h.id, h.agent.clone());
         tokio::spawn(async move { from_agent(&hub, id, &agent, said(LIMIT_MESSAGE)).await })
     };
-    while h.hub.turns_ended(h.id).await.0 == 0 && !h.hub.live(h.id).state.lock().await.limit_pending
-    {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    entered.acquire().await.unwrap().forget();
     let message = h.prompt("Meanwhile");
     wait_for_queue(&h, 1).await;
     h.agent_sent_nothing();
