@@ -815,3 +815,46 @@ async fn an_archived_session_s_port_opens_to_no_login(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_websocket_closes_at_its_login_s_expiry_even_while_a_check_is_stalled(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    sqlx::query("update preview_logins set expires_at = now() + interval '1 second'")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let mut request = format!("ws://{host}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    let tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::client_async(request, tcp).await.unwrap();
+    socket
+        .send(tungstenite::Message::Text("hello".into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        socket.next().await,
+        Some(Ok(tungstenite::Message::Text(_)))
+    ));
+
+    // Every check of the login now waits on this lock, until after the expiry.
+    let mut stall = s.pool.begin().await.unwrap();
+    sqlx::query("lock table preview_logins in access exclusive mode")
+        .execute(&mut *stall)
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    stall.rollback().await.unwrap();
+    assert!(closed.is_ok(), "the WebSocket outlived its login's expiry");
+}

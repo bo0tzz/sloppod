@@ -265,22 +265,26 @@ pub async fn holds(db: &PgPool, login: &Login) -> sqlx::Result<bool> {
     .await
 }
 
-/// Returns once `login` no longer holds: at its expiry, or at the first check after it was ended, which reads the
-/// database, so an ending on any replica counts. What a login opened for longer than a request, a WebSocket, ends then.
+/// Returns once `login` no longer holds: at its expiry, by a timer of its own that no check of the database holds up,
+/// or at the first check after it was ended, which reads the database, so an ending on any replica counts. What a login
+/// opened for longer than a request, a WebSocket, ends then.
 pub async fn until_ended(previews: &Previews, login: &Login) {
-    loop {
-        let left = (login.expires_at - chrono::Utc::now())
-            .to_std()
-            .unwrap_or_default();
-        if left.is_zero() {
-            return;
+    let left = (login.expires_at - chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    let ended = async {
+        loop {
+            tokio::time::sleep(previews.0.recheck).await;
+            match holds(&previews.0.db, login).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => tracing::warn!(error = %e, "checking that a preview login still holds"),
+            }
         }
-        tokio::time::sleep(left.min(previews.0.recheck)).await;
-        match holds(&previews.0.db, login).await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(e) => tracing::warn!(error = %e, "checking that a preview login still holds"),
-        }
+    };
+    tokio::select! {
+        () = tokio::time::sleep(left) => {}
+        () = ended => {}
     }
 }
 
