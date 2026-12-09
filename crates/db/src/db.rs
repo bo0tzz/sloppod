@@ -3405,6 +3405,25 @@ pub async fn move_proposal(
     .await
 }
 
+/// Replaces the payload of a proposal in review, if it's still `before`: an author's update during a round, which
+/// mustn't overwrite what the runtime pinned meanwhile. `None` if it's no longer in review or its payload moved.
+pub async fn replace_payload_in_review(
+    db: &PgPool,
+    id: Uuid,
+    before: &Value,
+    after: &Value,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set payload = $3 where id = $1 and status = 'in_review' and payload = $2 \
+         returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(before)
+    .bind(after)
+    .fetch_optional(db)
+    .await
+}
+
 /// Sessions that could be parked to make room for a pod the cluster can't place (`room::check`): up and idle, quiet
 /// since before `quiet_since`, not deleted; each with whether it's a review session with nothing to review.
 pub async fn room_candidates(

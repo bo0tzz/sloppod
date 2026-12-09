@@ -138,7 +138,7 @@ pub async fn start(
         Some(previous) if proposal.review_session_id.is_some() => {
             next_round_prompt(subject, round, previous, replies, moved)
         }
-        // A reviewer that's gone (#141: the proposal passed, then moved) is replaced by one that reviews it whole.
+        // A reviewer that's gone (the proposal passed, or reached the cap, then changed) is replaced by one that reviews it whole.
         Some(previous) => replacement_prompt(subject, previous, moved),
         _ => match carried {
             Some(carried) => carried_over_prompt(subject, carried),
@@ -626,7 +626,7 @@ pub(crate) fn first_round_prompt(subject: &ReviewSubject) -> String {
     )
 }
 
-/// For a new reviewer of a proposal whose earlier reviewer is gone (#141): the whole change, as in a first round, and
+/// For a new reviewer of a proposal whose earlier reviewer is gone (it passed, or reached the cap, then changed): the whole change, as in a first round, and
 /// the last round's findings, which its verdict has to account for like any later round's.
 fn replacement_prompt(
     subject: &ReviewSubject,
@@ -634,11 +634,12 @@ fn replacement_prompt(
     moved: Option<&str>,
 ) -> String {
     let mut prompt = first_round_prompt(subject);
-    if let Some(moved) = moved {
-        prompt.push_str(&format!(
-            "\n\nIt was reviewed before, and has changed since without its author: {moved}."
-        ));
-    }
+    prompt.push_str(&match moved {
+        Some(moved) => format!(
+            "\n\nIt was reviewed before, and its author changed it since; meanwhile {moved}."
+        ),
+        None => "\n\nIt was reviewed before, and its author changed it since.".to_owned(),
+    });
     let open = previous
         .findings
         .as_array()
@@ -673,16 +674,16 @@ pub(crate) fn next_round_prompt(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    // Only findings send a proposal back to its author: a round after any other verdict is one it moved into by itself.
+    // After findings the author worked on them; after any other verdict they changed what waited for the user.
     let what = match (previous.verdict.as_deref(), moved) {
         (Some("changes"), None) => "the author worked on your findings, and ".to_owned(),
         (Some("changes"), Some(moved)) => {
             format!("the author worked on your findings, and meanwhile {moved}; ")
         }
-        (_, moved) => format!(
-            "the proposal changed without its author: {}; ",
-            moved.unwrap_or("its branch moved")
-        ),
+        (_, None) => "the author changed it since your last verdict, and ".to_owned(),
+        (_, Some(moved)) => {
+            format!("the author changed it since your last verdict, and meanwhile {moved}; ")
+        }
     };
     let whole = if moved.is_some() {
         format!(" Since it moved, `git diff origin/{base}...{head_sha}` is the change as a whole.")
@@ -1043,27 +1044,41 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     } else {
         ("It's being carried out now", "it's being carried out")
     };
-    let withdraw = if matches!(
+    let follows = matches!(
         proposal.kind.as_str(),
         "github.pr.create" | "github.stack.create"
-    ) {
-        " To address any of them, push to its branch: while it's pending, that sends it back to review at the new \
-         commits, with nothing to propose again. If it's already approved, check how it went before pushing."
-    } else {
-        ""
-    };
+    );
+    let id = proposal.id;
     let notice = if verdict == "pass" && findings.is_empty() {
         format!("sloppod: your proposal ({about}) passed review: {summary} {next}.")
     } else if verdict == "pass" {
+        let address = if follows {
+            format!(
+                " To address any of them, push to its branch, then call `request_review` with its id ({id}): a push \
+                 holds it from the user until you do, and that reviews what changed, with nothing to propose again. \
+                 If it's already approved, check how it went before pushing."
+            )
+        } else {
+            String::new()
+        };
         format!(
             "sloppod: your proposal ({about}) passed review: {summary} {next}, with these optional points \
-             attached.{withdraw}\n\n{}",
+             attached.{address}\n\n{}",
             findings_text(&findings)
         )
     } else {
+        let more = if follows {
+            format!(
+                " More rounds are up to you: a push to its branch holds it from the user until you call \
+                 `request_review` with its id ({id}), and each call is one more round before it goes back to them. \
+                 Unless a finding is worth that, leave it for the user to decide."
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "sloppod: your proposal ({about}) still had findings after {MAX_ROUNDS} review rounds, so {went} with \
-             them attached:\n\n{}",
+            "sloppod: your proposal ({about}) still had findings after {round} review rounds, so {went} with \
+             them attached.{more}\n\n{}",
             findings_text(&findings)
         )
     };
@@ -1085,7 +1100,9 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
     Ok("Review recorded. That's the end of this review.".into())
 }
 
-/// Asks for the next review round of a proposal that had changes requested, re-pinned to its branch's new head.
+/// Asks for the next review round of a proposal, re-pinned to its branch's new head: one that had changes requested, or
+/// one that was reviewed and waits for the user, or was held for its author once they changed it. During a round it
+/// takes an `update` alone.
 pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Result<String, String> {
     let Some(id) = arguments["id"]
         .as_str()
@@ -1098,12 +1115,6 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .map_err(failure_message)?
         .filter(|p| p.session_id == session)
         .ok_or("no such proposal of yours")?;
-    if proposal.status != ProposalStatus::ChangesRequested {
-        return Err(format!(
-            "only proposals with changes requested go to another round; this one is {}",
-            proposal.status
-        ));
-    }
     let kind = state
         .proposals
         .get(&proposal.kind)
@@ -1113,6 +1124,41 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .await
         .map_err(failure_message)?
         .ok_or("unknown session")?;
+    let last = db::reviews(&state.db, id)
+        .await
+        .map_err(failure_message)?
+        .pop();
+    match proposal.status {
+        ProposalStatus::ChangesRequested => {}
+        ProposalStatus::InReview => {
+            return update_during_round(state, &proposal, kind.as_ref(), arguments).await;
+        }
+        // A reviewed one waiting for the user that its author changed: they say it's the version they mean.
+        ProposalStatus::Pending if last.is_some() => {
+            if !available(state, &author.owner)
+                .await
+                .map_err(failure_message)?
+            {
+                return Err(
+                    "there's no reviewer to review it again: its owner has no ChatGPT login".into(),
+                );
+            }
+        }
+        ProposalStatus::Pending => {
+            return Err(
+                "it wasn't reviewed, so it waits for the user as it is, following pushes to its branch by itself; to \
+                 change its title or description, withdraw it and propose it again"
+                    .into(),
+            );
+        }
+        status => {
+            return Err(format!(
+                "only a proposal in review, with changes requested, or reviewed and waiting for the user can be \
+                 reviewed again; this one is {status}"
+            ));
+        }
+    }
+    let reviewed_at = last.map(|round| round.head_sha);
     // Only what a human could edit when approving, so the update can't change what's being reviewed. Checked here
     // for a quick answer, and applied again under the lock below.
     kind.edit(&proposal.payload, &arguments["update"])
@@ -1123,13 +1169,18 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .filter(|r| !r.is_empty());
     let context = author.context();
     let kind_ref = kind.as_ref();
+    let was = proposal.status;
+    let reviewed_at = reviewed_at.as_deref();
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
-    // Under the proposal's lock, and only while it still has changes requested: following a base that merged meanwhile
-    // (#141) can write to GitHub (a merge commit on its branch), which a proposal withdrawn meanwhile mustn't get.
+    // Under the proposal's lock, and only while it's as it was: following a base that merged meanwhile (#141) can write
+    // to GitHub (a merge commit on its branch), which a proposal withdrawn meanwhile mustn't get. One that waited for
+    // the user and was held for its author meanwhile is taken all the same.
     let locked = db::follow_while_undecided(&state.db, id, |current| async move {
-        if current.status != ProposalStatus::ChangesRequested {
+        let held_meanwhile = was == ProposalStatus::Pending
+            && current.status == ProposalStatus::ChangesRequested;
+        if current.status != was && !held_meanwhile {
             return Ok(None);
         }
         let edited = kind_ref
@@ -1161,7 +1212,9 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         let subject = kind_ref
             .review_subject(&payload)
             .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
-        if replies.is_none() && payload == current.payload {
+        // What the last round reviewed, by its commit: a proposal held when its author pushed already pins the push.
+        let unchanged = payload == current.payload && reviewed_at == Some(subject.head_sha.as_str());
+        if replies.is_none() && unchanged {
             return Err(ApiError::invalid(
                 "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't apply"
             )
@@ -1179,31 +1232,72 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             Err(e) => Err(e.to_string()),
         };
     }
-    let Some((row, _, (subject, moved))) = locked else {
+    let Some((mut row, _, (subject, moved))) = locked else {
         return Err("the proposal changed meanwhile".into());
     };
     state.hub.broadcast_proposal(&row.to_api());
+    // A reviewer that ended with the review (a pass, or the cap) is replaced by one that reviews it whole.
+    if let Some(reviewer) = row.review_session_id
+        && !db::claim_reviewer(&state.db, row.id, reviewer)
+            .await
+            .map_err(failure_message)?
+    {
+        row.review_session_id = None;
+    }
     start(state, &row, &subject, replies, None, moved.as_deref())
         .await
         .map_err(failure_message)?;
     Ok("The next review round has started; you'll be told how it goes.".into())
 }
 
-/// Starts another round for a proposal that was reviewed and then changed without its author (#141): with its reviewer
-/// if that's still there to take, otherwise with a new one.
-pub async fn review_again(
+/// A new title or description for a proposal whose round is running: applied at once, and its reviewer told to judge
+/// the round against it, so an author doesn't wait for a verdict to fix what the proposal says.
+async fn update_during_round(
     state: &AppState,
     proposal: &db::ProposalRow,
-    subject: &ReviewSubject,
-    moved: &str,
-) -> anyhow::Result<()> {
-    let mut proposal = proposal.clone();
-    if let Some(reviewer) = proposal.review_session_id
-        && !db::claim_reviewer(&state.db, proposal.id, reviewer).await?
+    kind: &dyn sloppod_contracts::ProposalKind,
+    arguments: &Value,
+) -> Result<String, String> {
+    if arguments["replies"]
+        .as_str()
+        .is_some_and(|r| !r.trim().is_empty())
     {
-        proposal.review_session_id = None;
+        return Err(
+            "a round is running: `replies` go with the next one. Give only an `update` now, or wait for the verdict"
+                .into(),
+        );
     }
-    start(state, &proposal, subject, None, None, Some(moved)).await
+    let edited = kind
+        .edit(&proposal.payload, &arguments["update"])
+        .map_err(|e| format!("`update`: {}", e.0))?;
+    if edited == proposal.payload {
+        return Err(
+            "a round is running: give an `update` of the title or description, or wait for the verdict".into(),
+        );
+    }
+    let Some(reviewer) = proposal.review_session_id else {
+        return Err("the round is still starting; try again in a minute".into());
+    };
+    let subject = kind
+        .review_subject(&edited)
+        .ok_or("this proposal can't be reviewed")?;
+    let row = db::replace_payload_in_review(&state.db, proposal.id, &proposal.payload, &edited)
+        .await
+        .map_err(failure_message)?
+        .ok_or("the proposal changed meanwhile; check it with get_proposal and try again")?;
+    state.hub.broadcast_proposal(&row.to_api());
+    state
+        .hub
+        .notify(
+            reviewer,
+            format!(
+                "sloppod: during this round, the author updated what the proposal says. Judge the change against this, \
+                 not what the round's prompt gave:\n\n{}",
+                described(&subject)
+            ),
+        )
+        .await;
+    Ok("Updated. The reviewer is told, and judges this round against it.".into())
 }
 
 async fn turn_ended(state: &AppState, session: Uuid) {

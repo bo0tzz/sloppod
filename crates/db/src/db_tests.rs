@@ -3690,3 +3690,62 @@ async fn a_verdict_is_recorded_with_what_its_check_found_or_not_at_all(db: PgPoo
     );
     assert_eq!(row.payload, followed);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn an_update_during_a_round_replaces_only_what_it_read(db: PgPool) {
+    let author = session(&db, "dev").await;
+    let p = db::insert_proposal(
+        &db,
+        author,
+        "github.pr.create",
+        ProposalStatus::InReview,
+        &json!({"title": "a", "head_sha": "aaa"}),
+    )
+    .await
+    .unwrap()
+    .id;
+    let updated = db::replace_payload_in_review(
+        &db,
+        p,
+        &json!({"title": "a", "head_sha": "aaa"}),
+        &json!({"title": "b", "head_sha": "aaa"}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(updated.payload["title"], "b");
+    // The runtime pinned it again meanwhile: the author's stale read doesn't overwrite that.
+    assert!(
+        db::replace_payload_in_review(
+            &db,
+            p,
+            &json!({"title": "a", "head_sha": "aaa"}),
+            &json!({"title": "c", "head_sha": "aaa"}),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    db::move_proposal(
+        &db,
+        p,
+        ProposalStatus::InReview,
+        ProposalStatus::Pending,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        db::replace_payload_in_review(
+            &db,
+            p,
+            &json!({"title": "b", "head_sha": "aaa"}),
+            &json!({"title": "c", "head_sha": "aaa"}),
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "only during a round"
+    );
+}
