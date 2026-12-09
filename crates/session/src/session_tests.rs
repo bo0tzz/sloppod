@@ -3726,9 +3726,12 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
         START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
     let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
     let gate = worked_out.clone();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let entering = entered.clone();
     h.hub.set_limit_hit(Arc::new(move |_| {
-        let gate = gate.clone();
+        let (gate, entering) = (gate.clone(), entering.clone());
         Box::pin(async move {
+            entering.add_permits(1);
             gate.acquire().await.unwrap().forget();
             limits::Next::Wait(Some(reset))
         })
@@ -3764,7 +3767,7 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     };
 
     // While what follows is worked out, a message queues rather than starting a turn.
-    limited(&h).await;
+    entered.acquire().await.unwrap().forget();
     let message = h.prompt("Also this");
     wait_for_queue(&h, 1).await;
     h.agent_sent_nothing();
@@ -3778,6 +3781,7 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     h.agent_sent_nothing();
 
     // Its timer tells it to carry on at the reset, with what queued.
+    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;
     let request = h.next().await;
     let text = prompt_text(&request);
@@ -3843,6 +3847,7 @@ async fn a_limit_said_again_keeps_the_wait_s_timer() {
     // The same wait again: the timer set the first time still carries it on.
     from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
     assert_eq!(h.hub.limited_until(h.id).await, Some(until));
+    tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;
     let request = h.next().await;
     assert!(prompt_text(&request)[0].contains("usage limit"));
