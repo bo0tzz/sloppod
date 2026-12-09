@@ -67,7 +67,10 @@ pub fn is_limit_message(text: &str) -> bool {
     else {
         return false;
     };
-    let Some((what, reset)) = rest.split_once(" · resets ") else {
+    let Some((what, reset)) = rest
+        .strip_prefix(' ')
+        .and_then(|rest| rest.split_once(" · resets "))
+    else {
         return false;
     };
     let reset = reset.split(" · ").next().unwrap_or_default();
