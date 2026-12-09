@@ -2459,7 +2459,8 @@ mod retry_tests {
     }
 
     async fn status(runtime: &mut WebSocketStream<TcpStream>) -> String {
-        let Some(Ok(Message::Text(text))) = runtime.next().await else {
+        let next = tokio::time::timeout(Duration::from_secs(5), runtime.next()).await;
+        let Ok(Some(Ok(Message::Text(text)))) = next else {
             panic!("the runtime was told nothing");
         };
         match serde_json::from_str(&text).unwrap() {
@@ -2476,7 +2477,8 @@ mod retry_tests {
     #[tokio::test]
     async fn waiting_says_when_and_ends_when_due_or_asked() {
         let (mut sink, mut stream, mut runtime) = link().await;
-        let due = tokio::time::Instant::now() + Duration::from_millis(200);
+        // Long enough that a slow test machine still sees the countdown, which `status` waits for only so long.
+        let due = tokio::time::Instant::now() + Duration::from_secs(1);
         assert!(!wait_to_retry(due, &mut sink, &mut stream).await.unwrap());
         assert_eq!(
             status(&mut runtime).await,
