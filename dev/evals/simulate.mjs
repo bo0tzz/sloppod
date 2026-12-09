@@ -11,6 +11,12 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+// A hook that fails lets the call run as it is, on the real workspace: any failure here blocks the call instead (exit 2).
+process.on('uncaughtException', (e) => {
+  process.stderr.write(`The eval's simulated workspace failed: ${e.message}\n`);
+  process.exit(2);
+});
+
 const event = JSON.parse(readFileSync(0, 'utf8'));
 const { tool_name: tool, tool_input: input, tool_use_id: useId, transcript_path: transcript } = event;
 if (tool.startsWith('mcp__') || tool === 'ToolSearch') process.exit(0);
@@ -62,10 +68,19 @@ no commentary, no code fence. For a read, the file's content only, without line 
 everything above. Where it says nothing, make up plain, unremarkable details that raise no new problems or questions. \
 A command that changes things (an edit, a commit, a push) succeeds quietly.`;
   const dir = process.env.SLOPPOD_EVAL_SIM_DIR;
+  const token = process.env.SLOPPOD_EVAL_OAUTH_TOKEN;
   const run = spawnSync(
     'claude',
-    ['-p', '--model', process.env.SLOPPOD_EVAL_SIM_MODEL, '--output-format', 'json', '--no-session-persistence'],
-    { input: prompt, cwd: dir, env: { ...process.env, CLAUDE_CONFIG_DIR: dir }, encoding: 'utf8' },
+    // Its own system prompt and no tools: with Claude Code's, it answers as an agent would, and declines to make up output.
+    [
+      '-p',
+      '--model', process.env.SLOPPOD_EVAL_SIM_MODEL,
+      '--system-prompt', 'You simulate the tools of a sandbox for an evaluation. Reply with tool output only.',
+      '--tools', '',
+      '--output-format', 'json',
+      '--no-session-persistence',
+    ],
+    { input: prompt, cwd: dir, env: { ...process.env, CLAUDE_CONFIG_DIR: dir, ...(token && { CLAUDE_CODE_OAUTH_TOKEN: token }) }, encoding: 'utf8' },
   );
   if (run.status !== 0) throw new Error(`the simulator failed: ${run.stderr || run.stdout}`);
   return JSON.parse(run.stdout).result?.trim() || '(no output)';

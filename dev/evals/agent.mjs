@@ -10,7 +10,7 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -41,6 +41,14 @@ function writeSession(config, cwd, id, messages, model) {
   writeFileSync(join(dir, `${id}.jsonl`), `${lines.join('\n')}\n`);
 }
 
+// The environment without Claude Code's own settings, which a run inside a session inherits from the session's agent
+// (its session, its display of thinking): the case runs as a session's agent starts, with only its login kept.
+function clean(env) {
+  return Object.fromEntries(
+    Object.entries(env).filter(([k]) => k === 'CLAUDE_CODE_OAUTH_TOKEN' || !/^(CLAUDE|ANTHROPIC|AI_AGENT)/.test(k)),
+  );
+}
+
 // What Claude Code printed in stream-json mode, one JSON object a line.
 function parse(output) {
   return output
@@ -65,7 +73,13 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   const simDir = join(root, 'simulator');
   for (const d of [config, cwd, simDir]) mkdirSync(d, { recursive: true });
   const hook = { type: 'command', command: `node ${join(here, 'simulate.mjs')}`, timeout: 180 };
-  writeFileSync(join(config, 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [hook] }] } }));
+  // As sessions' own settings have it (crates/runtime/src/adapter.rs): no attribution, no auto memory.
+  const settings = {
+    attribution: { commit: '', pr: '' },
+    autoMemoryEnabled: false,
+    hooks: { PreToolUse: [{ matcher: '*', hooks: [hook] }] },
+  };
+  writeFileSync(join(config, 'settings.json'), JSON.stringify(settings));
 
   const agentModel = c.model ?? model;
   const before = c.messages.slice(0, -1);
@@ -86,7 +100,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
         sloppod: {
           command: 'node',
           args: [join(here, 'sloppod-mcp.mjs')],
-          env: { SLOPPOD_EVAL_TEXTS: textsPath, SLOPPOD_EVAL_RESULTS: JSON.stringify(c.results ?? {}) },
+          env: { SLOPPOD_EVAL_TEXTS: resolve(textsPath), SLOPPOD_EVAL_RESULTS: JSON.stringify(c.results ?? {}) },
         },
       },
     }),
@@ -97,12 +111,15 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
     args.push('--resume', id);
   }
   const env = {
-    ...process.env,
+    ...clean(process.env),
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CONFIG_DIR: config,
     SLOPPOD_EVAL_WORLD: c.world ?? '',
     SLOPPOD_EVAL_SIM_MODEL: simModel,
     SLOPPOD_EVAL_SIM_DIR: simDir,
     SLOPPOD_EVAL_MIRROR: join(root, 'mirror'),
+    // Claude Code takes its login out of what its hooks get, and the simulator is Claude Code too.
+    ...(process.env.CLAUDE_CODE_OAUTH_TOKEN && { SLOPPOD_EVAL_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN }),
   };
   const output = await new Promise((resolve, reject) => {
     const child = spawn('claude', args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -125,6 +142,9 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
       if (b.type === 'text' && b.text.trim()) said.push(b.text);
     }
   }
+  const init = events.find((e) => e.type === 'system' && e.subtype === 'init');
+  const server = init?.mcp_servers?.find((m) => m.name === 'sloppod');
+  if (server?.status !== 'connected') throw new Error(`sloppod's stand-in MCP server isn't connected: ${JSON.stringify(server)}`);
   const result = events.find((e) => e.type === 'result');
   if (!result) throw new Error(`no result from Claude Code: ${output.slice(-300)}`);
   if (result.is_error && result.subtype !== 'error_max_turns') throw new Error(`Claude Code says: ${result.result ?? result.subtype}`);
