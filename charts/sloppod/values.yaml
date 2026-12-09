@@ -246,8 +246,6 @@ telemetry:
     authorizer:
       # A turn started with no decision of the egress authorizer's since, for this long: Envoy can't reach it.
       silentFor: 5m
-      # How long after the last turn started the alert still holds, so a few turns that failed at once keep it up.
-      lookback: 1h
       # More than `above` checks Envoy couldn't make over 5 minutes, from its ext_authz stats (`envoy_http_ext_authz_error`).
       # Off by default: it needs Cilium's Envoy metrics scraped (its Prometheus port, 9964 by default).
       envoyErrors:

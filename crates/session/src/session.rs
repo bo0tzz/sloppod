@@ -23,17 +23,19 @@ use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
 
-/// How many turns this process has started. A turn that fails within seconds, as every turn does while the egress
-/// authorizer can't be reached, still counts, where a gauge of sessions in a turn could miss it.
-static TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When this process last started a turn, in milliseconds since the epoch, or 0. A turn that fails within seconds, as
+/// every turn does while the egress authorizer can't be reached, still leaves its time, where a gauge of sessions in a
+/// turn could miss it.
+static LAST_TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn turn_started() {
-    TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+    LAST_TURN.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// How many turns this process has started.
-pub fn turns_started() -> u64 {
-    TURNS.load(std::sync::atomic::Ordering::Relaxed)
+/// When this process last started a turn, in milliseconds since the epoch, or 0 if it hasn't.
+pub fn last_turn_started() -> u64 {
+    LAST_TURN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Debug)]
@@ -2032,6 +2034,7 @@ impl Hub {
                         match cleared {
                             Ok(()) => {
                                 self.set_phase(id, Phase::Working).await;
+                                turn_started();
                                 Start::Run(agent_session_id, queued)
                             }
                             Err(e) => {

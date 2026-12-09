@@ -82,12 +82,13 @@ spec:
               Session pod {{`{{ $labels.pod }}`}} has been unschedulable for more than {{ .unschedulableFor }}
         # Every turn reaches its model through the egress listener, so a turn started after the authorizer's last
         # decision, with none since, means Envoy can't ask it and refuses everything itself (2026-12-09), which nothing
-        # else shows. It holds until no turn has started for `lookback`, however briefly they failed; `for` gives a
-        # healthy turn's first decision time to be exported.
+        # else shows. The times are when things happened, on any replica, so exports' timing doesn't matter; 5 seconds
+        # allow for replicas' clocks. It holds until a decision, however briefly the turns failed; `for` gives a healthy
+        # turn's first request time to be decided. The hour keeps a replica that's gone counted for a while.
         - alert: SloppodAuthorizerSilent
           expr: |-
-            max(tlast_change_over_time(sloppod.turns.started[{{ .authorizer.lookback }}]))
-              > (max(tlast_change_over_time(sloppod.authz.decisions[{{ .authorizer.lookback }}])) or vector(0))
+            max(max_over_time(sloppod.turns.last_started_at[1h]))
+              > (max(max_over_time(sloppod.authz.last_decided_at[1h])) or vector(0)) + 5
           for: {{ .authorizer.silentFor }}
           labels:
             severity: critical
