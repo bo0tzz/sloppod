@@ -604,15 +604,40 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
 /// Ends a session's preview logins and the tokens not yet used (ADR 34): deleting or archiving it leaves nothing to
 /// serve.
 pub async fn end_previews(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    lock_session_previews(&mut tx, id).await?;
     sqlx::query("delete from preview_tokens where session_id = $1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("delete from preview_logins where session_id = $1")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    tx.commit().await
+}
+
+/// Holds, until the transaction ends, the lock that trading a token for a preview login takes for its owner: ending
+/// the owner's logins takes it too, so no login is made after they were ended. Taken before the session's.
+pub async fn lock_owner_previews(tx: &mut sqlx::PgConnection, owner: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('sloppod.previews.owner:' || $1, 0))",
+    )
+    .bind(owner)
+    .execute(tx)
+    .await
+    .map(|_| ())
+}
+
+/// The same for a session, which deleting or archiving it takes to end its logins.
+pub async fn lock_session_previews(tx: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('sloppod.previews.session:' || $1::text, 0))",
+    )
+    .bind(id)
+    .execute(tx)
+    .await
+    .map(|_| ())
 }
 
 /// Marks a session deleted, ending its preview logins.

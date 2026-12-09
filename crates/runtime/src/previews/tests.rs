@@ -65,6 +65,16 @@ async fn app_server() -> SocketAddr {
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("img-src 'none'"),
         );
+        // Cacheable by anyone, and clearing the site's cookies: neither may reach the browser.
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=3600"),
+        );
+        headers.insert(
+            header::EXPIRES,
+            HeaderValue::from_static("Wed, 21 Oct 2099 07:28:00 GMT"),
+        );
+        headers.insert("clear-site-data", HeaderValue::from_static("\"cookies\""));
         response
     }
     async fn ws(upgrade: WebSocketUpgrade) -> Response {
@@ -81,7 +91,11 @@ async fn app_server() -> SocketAddr {
     let app = Router::new()
         .route("/echo", get(echo))
         .route("/ws", get(ws))
-        .route("/sw.js", get(|| async { "self.onfetch = () => {}" }));
+        .route("/sw.js", get(|| async { "self.onfetch = () => {}" }))
+        .route(
+            "/upload",
+            axum::routing::post(|body: String| async move { format!("got {body}") }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -447,6 +461,9 @@ async fn requests_reach_the_port_without_the_login_and_answers_carry_the_policy(
         assert!(ours.contains(part), "{ours}");
     }
 
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(response.headers().get(header::EXPIRES).is_none());
+    assert!(response.headers().get("clear-site-data").is_none());
     let seen: Value = response.json().await.unwrap();
     assert_eq!(seen["host"], "localhost:5173");
     assert_eq!(seen["forwarded_host"], host.as_str());
@@ -475,6 +492,17 @@ async fn requests_reach_the_port_without_the_login_and_answers_carry_the_policy(
             .await
             .unwrap();
     assert!(chrono::Utc::now() - active < chrono::Duration::seconds(30));
+
+    // A body goes through as it came.
+    let upload = s
+        .client(&host)
+        .post(s.url(&host, "/upload"))
+        .header(header::COOKIE, &cookie)
+        .body("a payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.text().await.unwrap(), "got a payload");
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -630,5 +658,93 @@ async fn a_port_nothing_listens_on_gets_its_own_page(pool: PgPool) {
             .await
             .unwrap()
             .contains("Nothing is listening on port 5173")
+    );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn ending_logins_while_a_token_is_traded_leaves_no_login(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let token = s.mint("dev", &host, "/").await;
+
+    // Ending the owner's logins holds their lock while the token is traded: the trade waits, then finds it used up.
+    let mut ending = s.pool.begin().await.unwrap();
+    db::lock_owner_previews(&mut ending, "dev").await.unwrap();
+    let trade = tokio::spawn({
+        let pool = s.pool.clone();
+        let host = host.clone();
+        async move { consume_token(&pool, &token, &host).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!trade.is_finished(), "the trade didn't wait for the ending");
+    sqlx::query("delete from preview_tokens where owner = 'dev'")
+        .execute(&mut *ending)
+        .await
+        .unwrap();
+    sqlx::query("delete from preview_logins where owner = 'dev'")
+        .execute(&mut *ending)
+        .await
+        .unwrap();
+    ending.commit().await.unwrap();
+    assert_eq!(trade.await.unwrap(), None);
+    let logins: i64 = sqlx::query_scalar("select count(*) from preview_logins")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(logins, 0);
+
+    // The same for a session's, as deleting or archiving it ends them.
+    let token = s.mint("dev", &host, "/").await;
+    let mut ending = s.pool.begin().await.unwrap();
+    db::lock_session_previews(&mut ending, s.session)
+        .await
+        .unwrap();
+    let trade = tokio::spawn({
+        let pool = s.pool.clone();
+        let host = host.clone();
+        async move { consume_token(&pool, &token, &host).await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !trade.is_finished(),
+        "the trade didn't wait for the session's ending"
+    );
+    sqlx::query("update sessions set archived_at = now() where id = $1")
+        .bind(s.session)
+        .execute(&mut *ending)
+        .await
+        .unwrap();
+    ending.commit().await.unwrap();
+    assert_eq!(trade.await.unwrap(), None);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn an_archived_session_s_port_opens_to_no_login(pool: PgPool) {
+    let s = setup(pool).await;
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    let token = s.mint("dev", &host, "/").await;
+    db::set_archived(&s.pool, s.session).await.unwrap();
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.auth(&host, &token).await.status(), StatusCode::FORBIDDEN);
+
+    // Even a login that outlived the archive opens nothing.
+    sqlx::query("update sessions set archived_at = null where id = $1")
+        .bind(s.session)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let cookie = s.login(&host).await;
+    sqlx::query("update sessions set archived_at = now() where id = $1")
+        .bind(s.session)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(&host, "/echo", &cookie).await.status(),
+        StatusCode::FORBIDDEN
     );
 }

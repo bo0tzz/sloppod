@@ -172,7 +172,7 @@ fn sets_login_cookie(value: &HeaderValue) -> bool {
 }
 
 /// What a response from the pod becomes: without hop-by-hop headers (but for a `101`'s), without anything setting the
-/// login cookie, and with the preview policy.
+/// login cookie or clearing site data, uncacheable, and with the preview policy.
 pub fn answer(mut response: Response, ui_origin: &str) -> Response {
     let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();
@@ -189,6 +189,12 @@ pub fn answer(mut response: Response, ui_origin: &str) -> Response {
     for cookie in cookies {
         headers.append(header::SET_COOKIE, cookie);
     }
+    // Never kept by a cache: a copy would be served without the login's check, even after the login has ended.
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.remove(header::EXPIRES);
+    headers.remove(header::PRAGMA);
+    // Clearing cookies reaches the whole registrable domain, the UI's gateway cookies with it.
+    headers.remove("clear-site-data");
     if let Ok(policy) = HeaderValue::from_str(&policy(ui_origin)) {
         headers.append(header::CONTENT_SECURITY_POLICY, policy);
     }
@@ -259,9 +265,6 @@ pub async fn forward(
     let upgrade = is_upgrade(request.headers());
     let downstream = upgrade.then(|| hyper::upgrade::on(&mut request));
     let (parts, body) = request.into_parts();
-    // A request without a body can be sent again on a new stream if a pooled one turns out to have closed.
-    let again = (matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) && !upgrade)
-        .then(|| (parts.method.clone(), parts.headers.clone()));
     let pooled = if upgrade {
         None
     } else {
@@ -281,25 +284,20 @@ pub async fn forward(
         host,
         upgrade,
     );
-    let mut response = match sender.send_request(first).await {
+    // A pooled connection may have closed meanwhile: a request hyper hands back unsent goes again on a new one, its
+    // body untouched. One that was sent, even in part, isn't sent twice.
+    let mut response = match sender.try_send_request(first).await {
         Ok(response) => response,
-        Err(e) => {
-            let Some((method, headers)) = again.filter(|_| was_pooled) else {
-                return Err(Unreachable::Other(format!("the port's answer: {e}")));
+        Err(mut e) => {
+            let unsent = e.take_message().filter(|_| was_pooled);
+            let error = e.into_error();
+            let Some(unsent) = unsent else {
+                return Err(Unreachable::Other(format!("the port's answer: {error}")));
             };
-            tracing::debug!(%session, port, error = %e, "a pooled preview connection had closed");
+            tracing::debug!(%session, port, %error, "a pooled preview connection had closed");
             sender = connect(previews, session, port).await?;
-            let retry = outgoing(
-                method,
-                &parts.uri,
-                headers,
-                Body::empty(),
-                port,
-                host,
-                false,
-            );
             sender
-                .send_request(retry)
+                .send_request(unsent)
                 .await
                 .map_err(|e| Unreachable::Other(format!("the port's answer: {e}")))?
         }

@@ -192,17 +192,43 @@ pub async fn consume_token(
     token: &str,
     host: &str,
 ) -> sqlx::Result<Option<(String, String)>> {
+    let hash_of_token = hash(token);
+    // Whose it is, unlocked, to take the owner's and session's locks before it's used up: ending the owner's logins,
+    // or the session's on deleting or archiving it, then waits for this login or finds it made.
+    let Some((owner, session)): Option<(String, Uuid)> =
+        sqlx::query_as("select owner, session_id from preview_tokens where token_hash = $1")
+            .bind(&hash_of_token)
+            .fetch_optional(db)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let mut tx = db.begin().await?;
+    db::lock_owner_previews(&mut tx, &owner).await?;
+    db::lock_session_previews(&mut tx, session).await?;
     let row: Option<TokenRow> = sqlx::query_as(
         "delete from preview_tokens where token_hash = $1 \
          returning owner, session_id, host, path, ui_origin, expires_at",
     )
-    .bind(hash(token))
-    .fetch_optional(db)
+    .bind(&hash_of_token)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row.filter(|r| r.host == host && r.expires_at > chrono::Utc::now()) else {
+        tx.commit().await?;
         return Ok(None);
     };
-    if !owns(db, &row.owner, row.session_id).await? {
+    // Read once the locks are held, in the same transaction: a delete or archive that ended the session's logins has
+    // committed by then.
+    let open: bool = sqlx::query_scalar(
+        "select exists (select 1 from sessions where id = $1 and owner = $2 \
+         and deleted_at is null and archived_at is null)",
+    )
+    .bind(row.session_id)
+    .bind(&row.owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !open {
+        tx.commit().await?;
         return Ok(None);
     }
     let id = random_secret();
@@ -216,16 +242,15 @@ pub async fn consume_token(
     .bind(&row.host)
     .bind(&row.ui_origin)
     .bind(expires(LOGIN_FOR))
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Some((id, row.path)))
 }
 
-/// Whether `owner` still owns `session`, and it isn't deleted.
-async fn owns(db: &PgPool, owner: &str, session: Uuid) -> sqlx::Result<bool> {
-    Ok(db::owned_session(db, session, owner)
-        .await?
-        .is_some_and(|s| s.deleted_at.is_none()))
+/// Whether a session can have preview logins: not deleted or archived, which end them.
+fn previewable(session: &db::SessionRow) -> bool {
+    session.deleted_at.is_none() && session.archived_at.is_none()
 }
 
 /// The values of the login cookie a request carries.
@@ -262,7 +287,7 @@ pub async fn login(
         }
         let Some(session) = db::owned_session(db, login.session_id, &login.owner)
             .await?
-            .filter(|s| s.deleted_at.is_none())
+            .filter(previewable)
         else {
             continue;
         };
@@ -696,6 +721,11 @@ pub async fn mint(
         .await?
         .filter(|s| s.deleted_at.is_none())
         .ok_or_else(not_found)?;
+    if session.archived_at.is_some() {
+        return Err(ApiError::conflict(
+            "the session is archived: wake it to open what it serves",
+        ));
+    }
     let ui_origin = crate::origin::of_request(&headers)
         .ok_or_else(|| bad_request("the request names no origin a preview can be framed by"))?;
     let host = host_for(domain, session.id, body.port);
@@ -723,13 +753,15 @@ pub async fn end_logins(State(state): State<AppState>, User(user): User) -> ApiR
 
 /// Ends all of `owner`'s preview logins, and their tokens not yet used.
 pub async fn end_all(db: &PgPool, owner: &str) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    db::lock_owner_previews(&mut tx, owner).await?;
     sqlx::query("delete from preview_tokens where owner = $1")
         .bind(owner)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("delete from preview_logins where owner = $1")
         .bind(owner)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
-    Ok(())
+    tx.commit().await
 }
