@@ -18,3 +18,10 @@ auth:
   defaultUser: dev
 memory:
   namespacePrefix: dev/
+blobs:
+  s3:
+    endpoint: http://garage:3900
+    bucket: sloppod
+    region: garage
+    pathStyle: true
+    existingSecret: sloppod-blobs

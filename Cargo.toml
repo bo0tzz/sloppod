@@ -73,6 +73,7 @@ regex = "1.13.1"
 rustix = { version = "1", features = ["fs"] }
 tar = { version = "0.4.46", default-features = false }
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "logs", "metrics", "trace", "reqwest-blocking-client"] }
