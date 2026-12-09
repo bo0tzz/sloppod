@@ -20,6 +20,7 @@ use crate::db::SessionRow;
 use crate::limits;
 use crate::store::SessionStore;
 use sloppod_base::api_error::ErrorKind;
+use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
 
 #[derive(Clone, Debug)]
@@ -784,6 +785,8 @@ pub struct Hub {
     /// Sessions whose `waiting`, phase or the like changed, for the owner's UIs: each connection reads the session
     /// and pushes it (#368). Only the id travels, so it can be sent from anywhere, sync or not.
     touched: broadcast::Sender<Uuid>,
+    /// Where `touched` sessions go for the other replicas' UIs (ADR 38).
+    fanout: StdMutex<Outbox>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
     /// meanwhile.
     #[cfg(test)]
@@ -869,6 +872,7 @@ impl Hub {
             limit_hit: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
+            fanout: StdMutex::default(),
             now: StdMutex::default(),
             #[cfg(test)]
             start_gate: Gate::default(),
@@ -990,6 +994,22 @@ impl Hub {
     ) {
         *self.settle_silent_after.lock().unwrap() = after;
         *self.force_settled.lock().unwrap() = settled;
+    }
+
+    /// Tells the other replicas, through `outbox`, of the sessions that change here (ADR 38).
+    pub fn set_fanout(&self, outbox: Outbox) {
+        *self.fanout.lock().unwrap() = outbox;
+    }
+
+    /// Tells the UIs here and on the other replicas that the session changed.
+    fn touch(&self, id: Uuid) {
+        let _ = self.touched.send(id);
+        self.fanout.lock().unwrap().send(Signal::Session { id });
+    }
+
+    /// Tells the UIs here that the session changed, as another replica said it did.
+    pub fn touched_elsewhere(&self, id: Uuid) {
+        let _ = self.touched.send(id);
     }
 
     pub fn set_traces(&self, traces: crate::traces::Traces) {
@@ -1132,7 +1152,7 @@ impl Hub {
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
         if let Some(row) = self.store.set_phase(id, phase).await? {
-            let _ = self.touched.send(id);
+            self.touch(id);
             self.broadcast(
                 id,
                 UiEvent::Notification {
@@ -1175,7 +1195,7 @@ impl Hub {
     }
 
     pub async fn broadcast_session(&self, id: Uuid) {
-        let _ = self.touched.send(id);
+        self.touch(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(
                 id,
@@ -1196,7 +1216,7 @@ impl Hub {
             None => proposal.clone(),
         };
         // A proposal made, decided, withdrawn or carried out changes what the session waits on.
-        let _ = self.touched.send(proposal.session_id);
+        self.touch(proposal.session_id);
         self.broadcast(
             proposal.session_id,
             UiEvent::Notification {
@@ -1209,7 +1229,7 @@ impl Hub {
     /// Tells the UIs that a highlight was made or marked seen (#439), and the owner's, that what the session waits on
     /// changed.
     pub fn broadcast_highlight(&self, highlight: &sloppod_protocol::api::Highlight) {
-        let _ = self.touched.send(highlight.session_id);
+        self.touch(highlight.session_id);
         self.broadcast(
             highlight.session_id,
             UiEvent::Notification {
@@ -1222,7 +1242,7 @@ impl Hub {
     /// Tells the UIs that a secret request was made, sealed, declined, withdrawn or delivered (ADR 36), and the
     /// owner's, that what the session waits on changed.
     pub fn broadcast_secret_request(&self, request: &sloppod_protocol::api::SecretRequest) {
-        let _ = self.touched.send(request.session_id);
+        self.touch(request.session_id);
         self.broadcast(
             request.session_id,
             UiEvent::Notification {
@@ -1289,11 +1309,13 @@ impl Hub {
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             let touched = self.touched.clone();
+            let fanout = self.fanout.lock().unwrap().clone();
             tokio::spawn(async move {
                 tokio::time::sleep(DOING_PUSH_EVERY).await;
                 live.push_due
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 let _ = touched.send(live.id);
+                fanout.send(Signal::Session { id: live.id });
             });
         }
     }
@@ -2180,7 +2202,7 @@ impl Hub {
         };
         self.broadcast(id, UiEvent::Notification { seq: None, message });
         if changed {
-            let _ = self.touched.send(id);
+            self.touch(id);
         }
     }
 
@@ -4013,7 +4035,7 @@ impl Hub {
     async fn limit_saved(&self, id: Uuid, saved: sqlx::Result<Option<crate::db::SessionRow>>) {
         match saved {
             Ok(Some(row)) => {
-                let _ = self.touched.send(id);
+                self.touch(id);
                 self.broadcast(
                     id,
                     UiEvent::Notification {
