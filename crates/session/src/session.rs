@@ -590,17 +590,25 @@ const DOING_PUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often a session's live fields may be stored (ADR 38): no more often than its pushes gather them.
 const LIVE_STORE_EVERY: std::time::Duration = DOING_PUSH_EVERY;
 
-/// What of a session's live fields was last stored, and when.
+/// Numbers each store of a session's live fields in this process, so dropping a session's entry clears only what that
+/// entry stored, not what a newer one has since (ADR 38).
+static LIVE_VERSION: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+/// What of a session's live fields was last stored, when, and under which version.
 #[derive(Default)]
 struct StoredLive {
     fields: Option<crate::db::LiveFields>,
     at: Option<tokio::time::Instant>,
+    version: Option<i64>,
 }
 
 /// What came of storing a session's live fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stored {
-    /// They're stored as they are now: they hadn't changed, or now they are.
-    Current,
+    /// They hadn't changed since they were last stored.
+    Unchanged,
+    /// They changed, and are stored now.
+    Written,
     /// They changed, but were stored too recently to store again for this long, or storing them failed.
     Due(std::time::Duration),
 }
@@ -636,7 +644,7 @@ impl Live {
         let mut stored = self.stored.lock().await;
         let fields = self.fields();
         if stored.fields.as_ref() == Some(&fields) {
-            return Stored::Current;
+            return Stored::Unchanged;
         }
         let now = tokio::time::Instant::now();
         if let Some(next) = stored.at.map(|at| at + LIVE_STORE_EVERY)
@@ -644,13 +652,15 @@ impl Live {
         {
             return Stored::Due(next - now);
         }
-        match store.set_live(self.id, replica, &fields).await {
+        let version = LIVE_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match store.set_live(self.id, replica, version, &fields).await {
             Ok(()) => {
                 *stored = StoredLive {
                     fields: Some(fields),
                     at: Some(now),
+                    version: Some(version),
                 };
-                Stored::Current
+                Stored::Written
             }
             Err(e) => {
                 tracing::warn!(session = %self.id, error = %e, "storing the session's live fields");
@@ -974,11 +984,13 @@ impl Hub {
 
     /// Stores the session's live fields for every replica's reads (ADR 38), or, when they were stored too recently,
     /// has them stored and pushed in a moment.
-    async fn store_live(&self, id: Uuid) {
+    async fn store_live(&self, id: Uuid) -> Stored {
         let live = self.live(id);
-        if let Stored::Due(_) = live.store(&*self.store, self.replica()).await {
+        let stored = live.store(&*self.store, self.replica()).await;
+        if let Stored::Due(_) = stored {
             self.push_soon(id);
         }
+        stored
     }
 
     fn now(&self) -> DateTime<Utc> {
@@ -1195,21 +1207,38 @@ impl Hub {
     /// subscribed, nothing queued, held or asked, no usage limit or restart notice pending, no container end told
     /// within [`CONTAINER_END_NEWS_FOR`], and nothing holding the entry. What else they kept is what a runtime
     /// restart loses too (what the agent did last, the count of its turns), and the next call that needs the session
-    /// makes its entry afresh. Says how many went.
+    /// makes its entry afresh. What it stored of their live fields goes with them, so reads don't serve it on. Says
+    /// how many went.
     pub fn drop_quiet(&self, quiet: std::time::Duration) -> usize {
         let now = tokio::time::Instant::now();
-        let mut sessions = self.sessions.lock().expect("hub lock");
-        let before = sessions.len();
-        sessions.retain(|_, live| {
+        let mut dropped = Vec::new();
+        self.sessions.lock().expect("hub lock").retain(|id, live| {
             let unneeded = unneeded(live);
             let mut since = live.quiet_since.lock().expect("hub lock");
             if !unneeded {
                 *since = None;
                 return true;
             }
-            now.duration_since(*since.get_or_insert(now)) < quiet
+            if now.duration_since(*since.get_or_insert(now)) < quiet {
+                return true;
+            }
+            // Nothing holds the entry, so nothing is storing its fields.
+            let Ok(stored) = live.stored.try_lock() else {
+                return true;
+            };
+            dropped.push((*id, stored.version));
+            false
         });
-        before - sessions.len()
+        let replica = self.replica();
+        for (id, version) in dropped.iter().filter_map(|(id, v)| Some((*id, (*v)?))) {
+            let store = self.store.clone();
+            tokio::spawn(async move {
+                if let Err(e) = store.clear_live(id, replica, version).await {
+                    tracing::warn!(session = %id, error = %e, "clearing the session's live fields");
+                }
+            });
+        }
+        dropped.len()
     }
 
     pub fn agent_capabilities(&self) -> Option<Value> {
@@ -1236,6 +1265,7 @@ impl Hub {
 
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
+        // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
         if let Some(row) = self.store.set_phase(id, phase).await? {
             let _ = self.touched.send(id);
@@ -1280,8 +1310,12 @@ impl Hub {
         added
     }
 
+    /// Tells the session's UIs and its owner's of it as it is now. When its live fields changed but can't be stored yet,
+    /// that waits until they are, at most a second, so no push says less than what changed.
     pub async fn broadcast_session(&self, id: Uuid) {
-        self.store_live(id).await;
+        if let Stored::Due(_) = self.store_live(id).await {
+            return;
+        }
         let _ = self.touched.send(id);
         if let Ok(Some(row)) = self.store.get_session(id).await {
             self.broadcast(
@@ -1406,7 +1440,15 @@ impl Hub {
                     live.push_due
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                     match live.store(&*store, replica).await {
-                        Stored::Current => break,
+                        Stored::Unchanged | Stored::Written => break,
+                        // Still due: this task keeps it, unless a change since started another, which carries on.
+                        Stored::Due(_)
+                            if live
+                                .push_due
+                                .swap(true, std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            return;
+                        }
                         Stored::Due(more) => wait = more,
                     }
                 }
@@ -1474,7 +1516,9 @@ impl Hub {
             resolved
         };
         self.resolve_permissions(id, resolved);
-        self.store_live(id).await;
+        if self.store_live(id).await == Stored::Written {
+            let _ = self.touched.send(id);
+        }
     }
 
     /// Tells the UIs that these permission requests are no longer open.
@@ -2270,8 +2314,8 @@ impl Hub {
             (message, changed)
         };
         self.broadcast(id, UiEvent::Notification { seq: None, message });
-        if changed {
-            self.store_live(id).await;
+        // Once stored: when that has to wait, the push that stores it tells them.
+        if changed && !matches!(self.store_live(id).await, Stored::Due(_)) {
             let _ = self.touched.send(id);
         }
     }
@@ -2293,13 +2337,13 @@ impl Hub {
             state.turn_running = false;
             *live.commands.lock().expect("hub lock") = None;
             live.end_work(&mut state);
-            self.set_phase(id, Phase::Disconnected).await;
             let resolved = take_agent_permissions(&mut state);
             live.sync_asks(&mut state);
+            // After its requests are taken, so the phase goes out, and is stored, with them closed.
+            self.set_phase(id, Phase::Disconnected).await;
             resolved
         };
         self.resolve_permissions(id, resolved);
-        self.store_live(id).await;
     }
 
     /// Handles a notification from the agent on `agent`. One from a link since replaced is stale, from an agent the

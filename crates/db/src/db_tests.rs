@@ -3310,7 +3310,9 @@ async fn a_sessions_live_fields_are_served_from_its_row_while_the_replica_that_s
         }),
         queued: 4,
     };
-    db::set_live(&db, id, Some(replica), &fields).await.unwrap();
+    db::set_live(&db, id, Some(replica), 1, &fields)
+        .await
+        .unwrap();
     let live = shown(db.clone()).await;
     assert_eq!(
         (
@@ -3336,12 +3338,24 @@ async fn a_sessions_live_fields_are_served_from_its_row_while_the_replica_that_s
     assert_eq!((gone.commands, gone.doing, gone.queued), (None, None, 0));
 
     // Stored again, it replaces what was there.
-    db::set_live(&db, id, None, &db::LiveFields::default())
+    db::set_live(&db, id, None, 2, &db::LiveFields::default())
         .await
         .unwrap();
     assert_eq!(shown(db.clone()).await.commands, None);
-    db::set_live(&db, id, None, &fields).await.unwrap();
-    assert_eq!(shown(db).await.commands, Some(3));
+    db::set_live(&db, id, None, 3, &fields).await.unwrap();
+    assert_eq!(shown(db.clone()).await.commands, Some(3));
+
+    // Clearing what an older store wrote leaves what a newer one did; clearing the newest takes it.
+    db::clear_live(&db, id, None, 2).await.unwrap();
+    assert_eq!(shown(db.clone()).await.commands, Some(3));
+    db::clear_live(&db, id, Some(replica), 3).await.unwrap();
+    assert_eq!(
+        shown(db.clone()).await.commands,
+        Some(3),
+        "another replica's"
+    );
+    db::clear_live(&db, id, None, 3).await.unwrap();
+    assert_eq!(shown(db).await.commands, None);
 }
 
 #[test]

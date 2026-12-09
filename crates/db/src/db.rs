@@ -983,17 +983,38 @@ pub async fn set_live(
     db: &PgPool,
     session: Uuid,
     replica: Option<Uuid>,
+    version: i64,
     fields: &LiveFields,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into session_live (session_id, replica, fields) select $1, $2, $3 \
+        "insert into session_live (session_id, replica, version, fields) select $1, $2, $3, $4 \
          where exists (select 1 from sessions where id = $1) \
-         on conflict (session_id) do update set replica = excluded.replica, fields = excluded.fields, \
-         written_at = now()",
+         on conflict (session_id) do update set replica = excluded.replica, version = excluded.version, \
+         fields = excluded.fields, written_at = now()",
     )
     .bind(session)
     .bind(replica)
+    .bind(version)
     .bind(serde_json::to_value(fields).expect("live fields serialize"))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Clears what `replica` stored of the session's live fields (ADR 38) as it dropped its live state, unless it has
+/// stored more since `version`.
+pub async fn clear_live(
+    db: &PgPool,
+    session: Uuid,
+    replica: Option<Uuid>,
+    version: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "delete from session_live where session_id = $1 and replica is not distinct from $2 and version <= $3",
+    )
+    .bind(session)
+    .bind(replica)
+    .bind(version)
     .execute(db)
     .await?;
     Ok(())

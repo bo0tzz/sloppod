@@ -4149,7 +4149,7 @@ async fn parking_a_quiet_session_leaves_a_busy_one_alone() {
     assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
     use sloppod_protocol::api::{Proposal, ProposalStatus};
     let h = Harness::ready().await;
@@ -4179,6 +4179,8 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
     // A question asked and answered.
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     h.hub.ask(h.id, questions).await.unwrap();
+    // Pushed once stored, within a second of the last store.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(changed.try_recv().unwrap(), h.id);
     let replay = h.hub.replay(h.id).await.unwrap();
     let (pid, _, _) = replay.permissions.first().cloned().expect("the question");
@@ -4187,6 +4189,7 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
     h.hub
         .answer_permission(h.id, pid, Ok(answer), "a test")
         .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(changed.try_recv().unwrap(), h.id);
 }
 
@@ -5769,4 +5772,92 @@ async fn a_notice_that_must_land_once_is_retried_until_its_log_has_it() {
     assert_eq!(copies(h.store.clone(), h.id).await, (1, 1));
     assert!(h.hub.notify_once(h.id, text.into(), &receipt).await);
     assert_eq!(copies(h.store.clone(), h.id).await, (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_within_a_second_of_the_last_store_is_pushed_once_it_is_stored() {
+    let h = Harness::ready().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut changed = h.hub.changed_sessions();
+    let mut events = h.hub.subscribe(h.id);
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["cargo test".into()])
+        .await;
+    assert_eq!(changed.try_recv().unwrap(), h.id);
+    assert!(events.try_recv().is_ok());
+    assert_eq!(shown(&h).await.commands, Some(1));
+
+    // Too soon to store again: nothing goes out that would say the count before.
+    h.hub
+        .set_commands(
+            h.id,
+            &h.agent,
+            2,
+            vec!["cargo test".into(), "npm run build".into()],
+        )
+        .await;
+    assert!(changed.try_recv().is_err());
+    assert!(events.try_recv().is_err());
+    assert_eq!(shown(&h).await.commands, Some(1));
+
+    // A second on it's stored, and pushed once.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(changed.try_recv().unwrap(), h.id);
+    assert!(changed.try_recv().is_err());
+    let now = shown(&h).await;
+    assert_eq!((now.commands, now.command_lines.len()), (Some(2), 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_link_goes_out_with_its_permission_requests_closed() {
+    let h = Harness::ready().await;
+    let _turn = h.prompt("First");
+    let request = json!({"jsonrpc": "2.0", "id": "p-1", "method": "session/request_permission", "params": {
+        "sessionId": "agent-session", "toolCall": {"toolCallId": "t1"},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+    }});
+    from_agent(&h.hub, h.id, &h.agent, request).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(shown(&h).await.waiting.permissions, 1);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut events = h.hub.subscribe(h.id);
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let mut pushed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let UiEvent::Notification { message, .. } = event
+            && message["method"] == "_sloppod/session"
+        {
+            pushed.push(message["params"]["session"].clone());
+        }
+    }
+    let last = pushed.last().expect("the session pushed");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["waiting"]["permissions"], 0);
+    assert_eq!(shown(&h).await.waiting.permissions, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_entry_takes_what_it_stored_with_it() {
+    let mut h = Harness::ready().await;
+    let turn = h.prompt("Build it");
+    let request = h.next().await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        agent_update(json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "cargo test", "status": "pending"})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(shown(&h).await.doing.is_some());
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    h.hub.detach_agent(h.id, &h.agent).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(shown(&h).await.doing.is_some(), "kept while the entry is");
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 1);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(shown(&h).await.doing, None);
 }

@@ -41,13 +41,17 @@ pub trait SessionStore: Send + Sync {
     async fn set_auto_title(&self, id: Uuid, title: &str) -> sqlx::Result<bool>;
     /// Keeps how far along the session's agent's latest plan is (ADR 35); says whether that changed what was kept.
     async fn set_plan(&self, id: Uuid, plan: Option<&PlanProgress>) -> sqlx::Result<bool>;
-    /// Stores what only the session's owner, `replica`, knows live (ADR 38), for every replica's reads of it.
+    /// Stores what only the session's owner, `replica`, knows live (ADR 38), for every replica's reads of it, as the
+    /// owner's store numbered `version`.
     async fn set_live(
         &self,
         id: Uuid,
         replica: Option<Uuid>,
+        version: i64,
         fields: &db::LiveFields,
     ) -> sqlx::Result<()>;
+    /// Clears what `replica` stored of the session's live fields, unless it stored more after `version`.
+    async fn clear_live(&self, id: Uuid, replica: Option<Uuid>, version: i64) -> sqlx::Result<()>;
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()>;
     /// Appends to the session's event log and returns the event's sequence number and when it was recorded.
     async fn append_event(&self, id: Uuid, payload: &Value) -> sqlx::Result<(i64, DateTime<Utc>)>;
@@ -185,9 +189,14 @@ impl SessionStore for PgStore {
         &self,
         id: Uuid,
         replica: Option<Uuid>,
+        version: i64,
         fields: &db::LiveFields,
     ) -> sqlx::Result<()> {
-        db::set_live(&self.0, id, replica, fields).await
+        db::set_live(&self.0, id, replica, version, fields).await
+    }
+
+    async fn clear_live(&self, id: Uuid, replica: Option<Uuid>, version: i64) -> sqlx::Result<()> {
+        db::clear_live(&self.0, id, replica, version).await
     }
 
     async fn set_session_model(&self, id: Uuid, model: &str) -> sqlx::Result<()> {
@@ -329,6 +338,8 @@ pub mod memory {
         /// The waits for a usage limit ended, and when, for tests.
         pub limits_ended: Mutex<Vec<(Uuid, DateTime<Utc>)>>,
         sessions: Mutex<HashMap<Uuid, SessionRow>>,
+        /// The version of each session's live fields that's stored.
+        live_versions: Mutex<HashMap<Uuid, i64>>,
         events: Mutex<Vec<(Uuid, i64, Value)>>,
         /// Sessions' kept queues.
         pub queues: Mutex<HashMap<Uuid, Vec<Value>>>,
@@ -454,11 +465,29 @@ pub mod memory {
             &self,
             id: Uuid,
             _replica: Option<Uuid>,
+            version: i64,
             fields: &db::LiveFields,
         ) -> sqlx::Result<()> {
             let fields = serde_json::to_value(fields).expect("live fields serialize");
             if let Some(row) = self.sessions.lock().unwrap().get_mut(&id) {
                 row.live = Some(fields);
+                self.live_versions.lock().unwrap().insert(id, version);
+            }
+            Ok(())
+        }
+
+        async fn clear_live(
+            &self,
+            id: Uuid,
+            _replica: Option<Uuid>,
+            version: i64,
+        ) -> sqlx::Result<()> {
+            let mut versions = self.live_versions.lock().unwrap();
+            if versions.get(&id).is_some_and(|stored| *stored <= version) {
+                versions.remove(&id);
+                if let Some(row) = self.sessions.lock().unwrap().get_mut(&id) {
+                    row.live = None;
+                }
             }
             Ok(())
         }
