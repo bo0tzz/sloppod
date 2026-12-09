@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sloppod_protocol::api::{Phase, PlanProgress};
-use std::collections::HashMap;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::db::{self, SessionRow};
