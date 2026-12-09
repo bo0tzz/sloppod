@@ -66,7 +66,7 @@ async fn tools() -> Vec<Value> {
 }
 
 /// The judge's prompt for a judge case, from its message, its task (a sub-session's) or what the user `asked` with the
-/// agent's `earlier` messages in the turn, and what's in flight.
+/// agent's `earlier` messages and `highlights` since, and what's in flight.
 fn judge_prompt(case: &Value) -> String {
     let id = &case["id"];
     let in_flight = &case["in_flight"];
@@ -105,7 +105,12 @@ fn judge_prompt(case: &Value) -> String {
         (None, Some(asked)) => {
             let mut shown = strings(&case["earlier"]);
             shown.push(message.to_owned());
-            crate::inference::asked_turn_end_prompt(asked, &shown, &in_flight)
+            crate::inference::asked_turn_end_prompt(
+                asked,
+                &shown,
+                &strings(&case["highlights"]),
+                &in_flight,
+            )
         }
         (None, None) => crate::inference::turn_end_prompt(message, &in_flight),
     }

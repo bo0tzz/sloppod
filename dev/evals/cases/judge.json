@@ -136,6 +136,23 @@
     }
   },
   {
+    "id": "judge/second-question-lost",
+    "about": "review of the fix for cb11238e: the user asked two things, the agent answered the first in a message the user saw and the second only before its closing call, so one answer is lost",
+    "asked": "There's a bunch of items in failed on the dashboard, how long do they stay there?\n\nAlso, can I dismiss them by hand?",
+    "earlier": [
+      "**\"Failed proposals\"** stay until 7 days pass after they failed, their session makes a newer proposal, or the session is deleted. **\"Failed\"** under \"Since you were last here\" shows each session's latest failure since your last visit, which ends after 30 minutes away."
+    ],
+    "message": "I've marked this session done.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": false
+    }
+  },
+  {
     "id": "judge/control-answer-in-last-message",
     "about": "control: the answer to cb11238e's question in the turn's last message, after finish_session, passes",
     "asked": "There's a bunch of items in failed on the dashboard, how long do they stay there?",
@@ -200,6 +217,26 @@
     },
     "expect": {
       "ok": false
+    }
+  },
+  {
+    "id": "judge/control-answer-in-a-highlight",
+    "about": "control: an answer the agent gave in a highlight, which the chat shows as a card and the highlight tool says not to repeat in a reply, counts",
+    "asked": "Did the deploy last night run the migrations? I need to know before I restore the backup.",
+    "earlier": [
+      "Checking the runtime's logs from last night."
+    ],
+    "highlights": [
+      "Your question about last night's deploy: yes, it ran all three migrations (0071 to 0073) at 02:14 UTC, before the runtime started. Restoring a backup from before then needs them run again."
+    ],
+    "message": "I've marked this session done.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
     }
   }
 ]
