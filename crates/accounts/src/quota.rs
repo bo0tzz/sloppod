@@ -366,31 +366,43 @@ async fn plan_resets(
     credential: Uuid,
     state: &State,
 ) -> sqlx::Result<()> {
+    let now = locked_now(&mut *tx).await?;
     for (window, kept) in &state.windows.0 {
         match kept.window.resets_at {
-            Some(at) => keep_reset(&mut *tx, credential, window, at).await?,
-            None => drop_pending_reset(&mut *tx, credential, window).await?,
+            Some(at) => keep_reset(&mut *tx, credential, window, at, now).await?,
+            None => drop_pending_reset(&mut *tx, credential, window, now).await?,
         }
     }
     match limit_ends(state.limited, state.resets_at, state.observed_at) {
-        Some(at) if state.limited => keep_reset(&mut *tx, credential, LIMIT, at).await?,
-        _ => drop_pending_reset(&mut *tx, credential, LIMIT).await?,
+        Some(at) if state.limited => keep_reset(&mut *tx, credential, LIMIT, at, now).await?,
+        _ => drop_pending_reset(&mut *tx, credential, LIMIT, now).await?,
     }
     Ok(())
 }
 
-/// Drops `what`'s reset still to come: the quota no longer says it has one.
+/// The time once the quota row's lock is held, which a reset is still to come after or has passed by. The
+/// transaction's `now()` won't do: a write that waited for the lock across a reset would take that reset as still to
+/// come, and drop it before it's announced.
+async fn locked_now(tx: &mut sqlx::PgConnection) -> sqlx::Result<DateTime<Utc>> {
+    sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(tx)
+        .await
+}
+
+/// Drops `what`'s reset still to come after `now`: the quota no longer says it has one.
 async fn drop_pending_reset(
     tx: &mut sqlx::PgConnection,
     credential: Uuid,
     what: &str,
+    now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "delete from quota_resets where credential_id = $1 and what = $2 and announced_at is null \
-         and resets_at > now()",
+         and resets_at > $3",
     )
     .bind(credential)
     .bind(what)
+    .bind(now)
     .execute(tx)
     .await?;
     Ok(())
@@ -406,8 +418,9 @@ async fn keep_reset(
     credential: Uuid,
     what: &str,
     at: DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
-    drop_pending_reset(&mut *tx, credential, what).await?;
+    drop_pending_reset(&mut *tx, credential, what, now).await?;
     sqlx::query(
         "with near as (
              select 1 from quota_resets where credential_id = $1 and what = $2
@@ -415,12 +428,13 @@ async fn keep_reset(
          )
          insert into quota_resets (credential_id, what, resets_at, announce)
          select $1, $2, $3, not exists (select 1 from near)
-         where not exists (select 1 from near) or $3 > now()
+         where not exists (select 1 from near) or $3 > $4
          on conflict do nothing",
     )
     .bind(credential)
     .bind(what)
     .bind(at)
+    .bind(now)
     .execute(tx)
     .await?;
     Ok(())
@@ -572,7 +586,8 @@ pub async fn mark_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> 
     .bind(now + PROBE_AFTER)
     .execute(&mut *tx)
     .await?;
-    keep_reset(&mut tx, credential, LIMIT, now + PROBE_AFTER).await?;
+    let locked = locked_now(&mut tx).await?;
+    keep_reset(&mut tx, credential, LIMIT, now + PROBE_AFTER, locked).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -968,6 +983,37 @@ mod tests {
         assert_eq!(
             reset_between(&db, now, after).await.unwrap(),
             [("dev".to_owned(), credential, moved)]
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_that_passes_while_a_report_waits_for_the_lock_is_kept(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let at = now + Duration::seconds(2);
+        store(&db, credential, &report(now, at)).await.unwrap();
+        let mut held = db.begin().await.unwrap();
+        sqlx::query("select 1 from credential_quotas where credential_id = $1 for update")
+            .bind(credential)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        // A report of the next period, sent before the reset, that waits for the lock until after it.
+        let next = now + Duration::hours(5);
+        let waiting = tokio::spawn({
+            let db = db.clone();
+            async move {
+                store(&db, credential, &report(now + Duration::seconds(1), next))
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        held.commit().await.unwrap();
+        waiting.await.unwrap();
+        assert_eq!(
+            whats(&take_due_resets(&db, Utc::now()).await.unwrap()),
+            [("five_hour", at)]
         );
     }
 

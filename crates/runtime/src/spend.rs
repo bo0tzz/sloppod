@@ -165,10 +165,17 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     };
     let mut read = HashSet::new();
     let mut changed = HashSet::new();
+    let mut through = true;
     for (session, _) in held {
         // Where it keeps what it read: a replica that no longer holds the job leaves the rest to the one that does.
-        if !lease.current().await {
-            break;
+        match lease.check().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "checking the spend polling job's lease");
+                through = false;
+                break;
+            }
         }
         let Ok(id) = session.parse::<Uuid>() else {
             continue;
@@ -183,7 +190,7 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     for owner in changed {
         state.spending.send(owner);
     }
-    true
+    through
 }
 
 /// Reads the spend of the key a session's endpoint grant uses, once more before it goes: the session stopped or was

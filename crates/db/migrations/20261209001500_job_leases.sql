@@ -22,14 +22,17 @@ create table quota_resets (
     announce boolean not null default true,
     primary key (credential_id, what, resets_at)
 );
-
--- The resets the quotas kept so far say are next, a limit whose end nobody said ending when it's tried again
--- (`PROBE_AFTER`).
+-- The resets the quotas kept so far say are still to come, a limit whose end nobody said ending when it's tried again
+-- (`PROBE_AFTER`). Those that passed already were announced by the runtime before, or, if it was down at the time, are
+-- left unannounced rather than announced twice.
 insert into quota_resets (credential_id, what, resets_at)
 select q.credential_id, w.key, (w.value ->> 'resets_at')::timestamptz
 from credential_quotas q, jsonb_each(q.windows) w
-where w.value ->> 'resets_at' is not null;
+where (w.value ->> 'resets_at')::timestamptz > now();
 insert into quota_resets (credential_id, what, resets_at)
-select q.credential_id, 'limit', coalesce(q.resets_at, q.observed_at + interval '30 minutes')
-from credential_quotas q
-where q.limited;
+select * from (
+    select q.credential_id, 'limit', coalesce(q.resets_at, q.observed_at + interval '30 minutes') as resets_at
+    from credential_quotas q
+    where q.limited
+) l
+where l.resets_at > now();

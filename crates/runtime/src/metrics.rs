@@ -97,11 +97,18 @@ type Held = Arc<Mutex<Holding>>;
 /// This process's holding of the gauges' job.
 static HOLDING: std::sync::LazyLock<Held> = std::sync::LazyLock::new(Held::default);
 
-/// Stops reporting the gauges another replica takes over, as this one stops: before it gives up the job.
-pub fn stop_reporting() {
-    let mut holding = HOLDING.lock().unwrap();
-    holding.stopped = true;
-    holding.confirmed = None;
+/// Held by the gauges' loop for each turn of it, so stopping can wait for the turn going.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Stops reporting the gauges another replica takes over, as this one stops: before it gives up the job. Waits for
+/// the loop's turn going, after which it takes the job no more, so the lease it may hold is released with the others.
+pub async fn stop_reporting() {
+    {
+        let mut holding = HOLDING.lock().unwrap();
+        holding.stopped = true;
+        holding.confirmed = None;
+    }
+    let _turn = TURN.lock().await;
 }
 
 /// Starts the quota gauges on the runtime's meter provider, if it has one.
@@ -121,6 +128,10 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
         let mut read_at: Option<std::time::Instant> = None;
         loop {
             every.tick().await;
+            let _turn = TURN.lock().await;
+            if held.lock().unwrap().stopped {
+                break;
+            }
             // Reported by the replica that holds their job (ADR 38), so their series aren't doubled; the others report
             // none. That includes the autopilot paces: every replica passes every run until 2d claims runs per pass, so
             // the holder has each run's pace; once a run's passes can be elsewhere, its pace has to reach the holder.
@@ -145,6 +156,8 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
                 held.lock().unwrap().confirm(asked);
             }
         }
+        // The replica's own metrics are still exported until the process goes.
+        std::future::pending::<()>().await;
     });
 }
 

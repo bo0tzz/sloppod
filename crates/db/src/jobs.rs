@@ -82,13 +82,18 @@ impl Lease {
     /// Whether the replica still holds the lease it took: nobody took it over and it wasn't released. A run checks it
     /// where it records what it did, and stops if not. A failure to tell counts as not.
     pub async fn current(&self) -> bool {
-        match current(&self.db, self.job.name(), self.replica, self.epoch).await {
+        match self.check().await {
             Ok(current) => current,
             Err(e) => {
                 tracing::warn!(job = self.job.name(), error = %e, "checking a job's lease; stopping its run");
                 false
             }
         }
+    }
+
+    /// [`Lease::current`], telling a failure from not holding it.
+    pub async fn check(&self) -> sqlx::Result<bool> {
+        current(&self.db, self.job.name(), self.replica, self.epoch).await
     }
 
     /// Inside a transaction that records what a run did: whether the replica still holds the lease, holding it until
@@ -431,7 +436,7 @@ mod tests {
     }
 
     /// The quotas kept before the upgrade say which resets are next: each window's, and a limit's end, which for a
-    /// limit nobody said the end of is when it's tried again.
+    /// limit nobody said the end of is when it's tried again. Those that passed already aren't announced again.
     #[sqlx::test(migrations = false)]
     async fn the_upgrade_keeps_the_resets_the_quotas_say_are_next(db: PgPool) {
         use sqlx::migrate::Migrate;
@@ -449,16 +454,44 @@ mod tests {
         drop(conn);
         let windowed = crate::test_util::credential(&db, "dev", "claude").await;
         let limited = crate::test_util::credential(&db, "dev", "chatgpt").await;
-        sqlx::query(
-            "insert into credential_quotas (credential_id, limited, resets_at, windows, observed_at) values
-             ($1, false, null,
-              '{\"five_hour\": {\"utilization\": 0.5, \"resets_at\": \"2026-12-09T05:00:00Z\", \"status\": \"allowed\",
-                               \"observed_at\": \"2026-12-09T01:00:00Z\"}}',
-              '2026-12-09T01:00:00Z'),
-             ($2, true, null, '{}', '2026-12-09T01:00:00Z')",
+        let lapsed = crate::test_util::credential(&db, "dev", "chatgpt-2").await;
+        let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let (next, passed) = (
+            now + chrono::Duration::hours(4),
+            now - chrono::Duration::hours(1),
+        );
+        let window = |at: chrono::DateTime<chrono::Utc>| serde_json::json!({"utilization": 0.5, "resets_at": at, "status": "allowed", "observed_at": now});
+        let insert = |credential: Uuid, limited: bool, windows: serde_json::Value, observed| {
+            sqlx::query(
+                "insert into credential_quotas (credential_id, limited, resets_at, windows, observed_at)
+                 values ($1, $2, null, $3, $4)",
+            )
+            .bind(credential)
+            .bind(limited)
+            .bind(windows)
+            .bind(observed)
+        };
+        let observed = now - chrono::Duration::minutes(10);
+        insert(
+            windowed,
+            false,
+            serde_json::json!({"five_hour": window(next), "seven_day": window(passed)}),
+            now,
         )
-        .bind(windowed)
-        .bind(limited)
+        .execute(&db)
+        .await
+        .unwrap();
+        insert(limited, true, serde_json::json!({}), observed)
+            .execute(&db)
+            .await
+            .unwrap();
+        // Tried again half an hour after it was reported, which has passed: the runtime before told of it.
+        insert(
+            lapsed,
+            true,
+            serde_json::json!({}),
+            now - chrono::Duration::hours(1),
+        )
         .execute(&db)
         .await
         .unwrap();
@@ -470,12 +503,15 @@ mod tests {
         .fetch_all(&db)
         .await
         .unwrap();
-        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
         assert_eq!(
             resets,
             [
-                (windowed, "five_hour".to_owned(), at("2026-12-09T05:00:00Z")),
-                (limited, "limit".to_owned(), at("2026-12-09T01:30:00Z")),
+                (windowed, "five_hour".to_owned(), next),
+                (
+                    limited,
+                    "limit".to_owned(),
+                    observed + chrono::Duration::minutes(30)
+                ),
             ]
         );
     }

@@ -225,8 +225,13 @@ pub async fn read_chatgpt(state: &AppState, lease: &sloppod_db::jobs::Lease) -> 
         }
     };
     for login in logins {
-        if !lease.current().await {
-            break;
+        match lease.check().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "checking the ChatGPT polling job's lease");
+                return false;
+            }
         }
         if let Err(e) = read_chatgpt_of(state, &login, Some(lease)).await {
             tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "reading a ChatGPT login's limits");
