@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 
-use sloppod_db::replicas;
+use sloppod_db::{claims, replicas};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -47,10 +47,13 @@ pub async fn deregister(db: &PgPool, id: Uuid) {
     }
 }
 
-/// Deletes the rows of replicas long dead.
+/// Deletes the rows of replicas long dead, and the claims dead replicas left on rows no loop took over.
 pub async fn forget_dead(db: &PgPool) {
     if let Err(e) = replicas::forget_dead(db).await {
         tracing::warn!(error = %e, "forgetting dead runtime replicas");
+    }
+    if let Err(e) = claims::forget_lapsed(db).await {
+        tracing::warn!(error = %e, "forgetting the claims of dead runtime replicas");
     }
 }
 

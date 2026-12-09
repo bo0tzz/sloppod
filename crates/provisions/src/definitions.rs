@@ -595,7 +595,7 @@ async fn forward(state: &AppState, name: &str, request: Request) -> anyhow::Resu
 }
 
 /// A session's request on its way to a server, which may be sent twice: again with a refreshed token after a `401`.
-pub(crate) struct Outgoing<'a> {
+pub struct Outgoing<'a> {
     pub reach: &'a crate::proxy::Reach,
     pub credentials: &'a crate::credentials::Credentials,
     /// The deployment's headers that say who a request is from, never passed on.
@@ -635,7 +635,7 @@ fn lapsed(name: &str, why: &str) -> anyhow::Result<Response> {
 
 /// Sends a request to a server the owner signed in to, with a fresh access token: refreshed first when it's about to
 /// expire, and once more if the server answers `401` to it. The server's own challenges never reach the agent.
-pub(crate) async fn signed_in(
+pub async fn signed_in(
     request: Outgoing<'_>,
     name: &str,
     credential: &crate::credentials::CredentialRow,

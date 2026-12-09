@@ -33,7 +33,7 @@ const DISALLOWED_TOOLS: &[&str] = &[
 /// What every agent is told about the session it runs in, in sections that depend on what the session is for
 /// (`SessionRole`). `subagents` says whether the agent has built-in subagents of its own, as Claude Code does, and
 /// `memory` whether it has a memory server, as Claude Code does through the memini plugin.
-pub(crate) fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
+pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> String {
     let role = &context.session.role;
     let acts = role.acts();
     // Whether it may start sub-sessions of its own (#495): every top-level session may, a sub-session only when its
@@ -820,7 +820,7 @@ pub fn agent_state(response: &Value) -> Value {
 /// The session prompt as agents are given it, for telemetry to name its version (#564): for each sample session, with
 /// its repository and without, with and without built-in subagents and memory, and with the work section it gets, held
 /// to an autopilot run and not.
-pub(crate) fn prompt_texts() -> Vec<String> {
+pub fn prompt_texts() -> Vec<String> {
     let mut texts = Vec::new();
     for ((_, session), autopilot) in crate::texts::sample_sessions()
         .into_iter()
@@ -863,8 +863,8 @@ pub(crate) fn prompt_texts() -> Vec<String> {
 
 /// The longest session prompt of the samples: a work session's with every grant, about its repository, with built-in
 /// subagents and memory. Its size is budgeted (#447).
-#[cfg(test)]
-pub(crate) fn full_prompt() -> String {
+#[cfg(any(test, feature = "test-util"))]
+pub fn full_prompt() -> String {
     prompt_texts()
         .into_iter()
         .max_by_key(String::len)

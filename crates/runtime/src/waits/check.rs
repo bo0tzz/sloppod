@@ -30,7 +30,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::capabilities::{Part, holds};
-use crate::sent_links::is_public;
+use crate::fetch::is_public;
 use crate::{AppState, db};
 
 /// The largest module a check may have.
