@@ -8222,13 +8222,27 @@ test('starting a session for an item shows its estimate, as the graph does', asy
     data: { graph, costed: 12, enough: true, spread: 1.46, items: { [id('Estimated')]: { actual: null, estimate, started: null } } },
   });
 
+  const sentence = "≈ $4.80 ($3.30–$7.00), from all 12 costed items; no model's estimate yet";
+
+  // The ready items offered start a session at once, so they show their estimates before one is clicked.
+  await page.goto('/new');
+  const ready = page.getByTestId('new-ready');
+  const offered = (title: string) => ready.getByRole('button').filter({ hasText: new RegExp(`^${title}`) });
+  await expect(offered('Estimated').getByTestId('new-ready-cost')).toHaveText('≈ $4.80');
+  await expect(offered('Estimated').getByTestId('new-ready-cost')).toHaveAttribute('title', sentence);
+  await expect(offered('Unestimated').getByTestId('new-ready-cost')).toHaveCount(0);
+
   await page.goto(`/new?item=${id('Estimated')}`);
   const cost = page.getByTestId('new-work-item').getByTestId('new-work-item-cost');
   await expect(cost).toHaveText('≈ $4.80');
-  await expect(cost).toHaveAttribute('title', "≈ $4.80 ($3.30–$7.00), from all 12 costed items; no model's estimate yet");
+  await expect(cost).toHaveAttribute('title', sentence);
 
-  // An item without an estimate shows none, not the last one's.
+  // An item without an estimate shows none, once its graph's costs have come.
+  const loaded = Promise.all(
+    [`/work/graphs/${graph}/costs`, `/work/graphs/${graph}`].map((path) => page.waitForResponse((r) => r.url().endsWith(path))),
+  );
   await page.goto(`/new?item=${id('Unestimated')}`);
+  await loaded;
   await expect(page.getByTestId('new-work-item')).toContainText('Unestimated');
   await expect(page.getByTestId('new-work-item-cost')).toHaveCount(0);
 });

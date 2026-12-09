@@ -5,7 +5,7 @@
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount, tick } from 'svelte';
-  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
@@ -68,20 +68,25 @@
   /** The repository of the issue or pull request the item links, which the card shows until the suggestion for the
    * draft arrives. It's the item's, not the user's: another item, or none, gives it up again. */
   let itemRepo: string | null = null;
-  /** The item's estimate (ADR 37) as its graph shows it: the short figure, and the sentence saying where it comes from. */
-  let itemCost = $state<{ item: string; short: string; sentence: string | null } | null>(null);
-  $effect(() => {
-    const picked = item;
-    if (!picked) return;
-    void Promise.all([api.workCosts(picked.graph_id), api.getWorkGraph(picked.graph_id)]).then(
-      ([costs, graph]) => {
-        const cost = costs.available ? costs.items[picked.id] : undefined;
-        const short = cost ? costShort(cost, costs) : null;
-        itemCost = cost && short ? { item: picked.id, short, sentence: costSentence(cost, costs, graph.items) } : null;
-      },
-      () => {},
+  /** Each graph's costs (ADR 37) with its items, which the sentence names an estimate's ancestor from. */
+  let graphCosts = $state<Record<string, { costs: WorkCosts; items: WorkItem[] }>>({});
+  const loadingCosts = new Set<string>();
+  function loadCosts(graph: string) {
+    if (loadingCosts.has(graph)) return;
+    loadingCosts.add(graph);
+    Promise.all([api.workCosts(graph), api.getWorkGraph(graph)]).then(
+      ([costs, { items }]) => (graphCosts[graph] = { costs, items }),
+      () => loadingCosts.delete(graph),
     );
-  });
+  }
+  /** An item's estimate as its graph shows it: the short figure, and the sentence saying where it comes from. */
+  function estimateOf(of: WorkItem): { short: string; sentence: string | null } | null {
+    const known = graphCosts[of.graph_id];
+    const cost = known?.costs.available ? known.costs.items[of.id] : undefined;
+    const short = cost ? costShort(cost, known.costs) : null;
+    return cost && short ? { short, sentence: costSentence(cost, known.costs, known.items) } : null;
+  }
+  const itemCost = $derived(item ? estimateOf(item) : null);
   const READY_PER_GRAPH = 3;
   let nextRow = 0;
   const touched = { repos: false, capabilities: false };
@@ -190,7 +195,10 @@
         graphs = list;
         if (list.length === 1) graphsChosen = [list[0].id];
         void Promise.all(list.map((graph) => api.workFrontier(graph.id).catch(() => []))).then(
-          (frontiers) => (ready = frontiers.flatMap((frontier) => frontier.slice(0, READY_PER_GRAPH))),
+          (frontiers) => {
+            ready = frontiers.flatMap((frontier) => frontier.slice(0, READY_PER_GRAPH));
+            for (const graph of new Set(ready.map((r) => r.graph_id))) loadCosts(graph);
+          },
         );
       },
       () => {},
@@ -229,6 +237,7 @@
    * repository of the issue or pull request it links, where the GitHub App reaches it. Without `draft`, a draft the user already wrote stays in place of the line. */
   function pick(picked: WorkItem, draft = true) {
     item = picked;
+    loadCosts(picked.graph_id);
     if (draft) text = filled = `Work on "${picked.title}".`;
     toggleGraph(picked.graph_id, true);
     itemRepo = linkedRepositories(picked).map((wanted) => repos.find((r) => r.toLowerCase() === wanted)).find(Boolean) ?? null;
@@ -348,7 +357,7 @@
         <div class="mt-4 flex items-center gap-2 text-sm" data-testid="new-work-item">
           <Text color="muted" size="small">For the work item</Text>
           <span class="font-medium">{item.title}</span>
-          {#if itemCost?.item === item.id}
+          {#if itemCost}
             <span class="text-muted text-xs tabular-nums" title={itemCost.sentence} data-testid="new-work-item-cost">{itemCost.short}</span>
           {/if}
           <IconButton
@@ -367,10 +376,14 @@
           <Text color="muted" size="small">Or pick up what's ready:</Text>
           <div class="flex flex-wrap justify-center gap-2">
             {#each ready as candidate (candidate.id)}
+              {@const estimate = estimateOf(candidate)}
               <Button size="small" shape="round" color="secondary" variant="outline" disabled={sending}
                 onclick={() => start(candidate)}
               >
                 {candidate.title}
+                {#if estimate}
+                  <span class="text-muted ms-1 text-xs tabular-nums" title={estimate.sentence} data-testid="new-ready-cost">{estimate.short}</span>
+                {/if}
               </Button>
             {/each}
           </div>
