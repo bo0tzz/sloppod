@@ -563,6 +563,7 @@ pub(crate) mod tests {
 
     /// A gauge's values, as (attributes, value).
     type Points = Vec<(HashMap<String, String>, f64)>;
+    type Counted = Vec<(HashMap<String, String>, u64)>;
 
     /// Every value each gauge exported, by gauge.
     fn exported(exporter: &InMemoryMetricExporter) -> HashMap<String, Points> {
@@ -685,7 +686,7 @@ pub(crate) mod tests {
         replica: Uuid,
         decisions: &'static Decisions,
         turns_started: fn() -> u64,
-    ) -> HashMap<String, Vec<(HashMap<String, String>, u64)>> {
+    ) -> HashMap<String, Counted> {
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
