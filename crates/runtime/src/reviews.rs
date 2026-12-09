@@ -1053,13 +1053,11 @@ pub async fn submit(state: &AppState, session: Uuid, arguments: &Value) -> Resul
         format!("sloppod: your proposal ({about}) passed review: {summary} {next}.")
     } else if verdict == "pass" {
         let address = if follows {
-            format!(
-                " To address any of them, push to its branch, then call `request_review` with its id ({id}): a push \
-                 holds it from the user until you do, and that reviews what changed, with nothing to propose again. \
-                 If it's already approved, check how it went before pushing."
-            )
+            " To address any of them, push to its branch and call `request_review`: until you do, a push holds it \
+                 from the user, with nothing to propose again. If it's already approved, check how it went before \
+                 pushing."
         } else {
-            String::new()
+            ""
         };
         format!(
             "sloppod: your proposal ({about}) passed review: {summary} {next}, with these optional points \
