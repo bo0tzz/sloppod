@@ -161,8 +161,16 @@ impl ProposalKind for PullRequest {
         };
         let app = self.app(session, repo).await?;
         let Some(followed) = follow_base(&app, repo, base, head, head_sha).await? else {
-            return Ok(None);
+            return emptied(&app, repo, payload, base, head).await;
         };
+        if let Some(conflict) = followed.conflict {
+            return Ok(Some(conflicting(
+                payload,
+                followed.base,
+                followed.note,
+                conflict,
+            )));
+        }
         let mut arguments = payload.clone();
         arguments["base"] = json!(followed.base);
         let payload = self.prepare(session, arguments).await?;
@@ -172,7 +180,7 @@ impl ProposalKind for PullRequest {
             payload,
             note: followed.note,
             same_change,
-            conflict: followed.conflict,
+            conflict: None,
             held: None,
         }))
     }
@@ -350,6 +358,44 @@ async fn unstacked(app: &GitHubApp, repo: &str, layers: &[Value]) -> Result<Opti
         }
     }
     Ok(None)
+}
+
+/// A proposal whose base merged onto `base`, which it conflicts with: it's withdrawn for that (#535), before it's
+/// prepared again, which could fail for another reason and leave the conflict unfound.
+fn conflicting(payload: &Value, base: String, note: String, conflict: String) -> Followed {
+    let mut payload = payload.clone();
+    payload["base"] = json!(base);
+    Followed {
+        payload,
+        note,
+        same_change: false,
+        conflict: Some(conflict),
+        held: None,
+    }
+}
+
+/// A proposal from `head` onto `base` that has nothing left to propose, everything in it being on `base` already: held
+/// for its author to withdraw, rather than failing to prepare again at every look.
+async fn emptied(
+    app: &GitHubApp,
+    repo: &str,
+    payload: &Value,
+    base: &str,
+    head: &str,
+) -> Result<Option<Followed>> {
+    if app.compare(repo, base, head).await.map_err(err)?.ahead_by > 0 {
+        return Ok(None);
+    }
+    let why = format!(
+        "`{head}` has no commits that aren't on `{base}` any more, so there's nothing left to propose; withdraw it"
+    );
+    Ok(Some(Followed {
+        payload: payload.clone(),
+        note: why.clone(),
+        same_change: false,
+        conflict: None,
+        held: Some(why),
+    }))
 }
 
 /// A stack whose branches moved out of step, a lower one before the ones above it were restacked on it: preparing it
@@ -615,12 +661,22 @@ impl ProposalKind for Stack {
         )
         .await?
         else {
-            return held_mid_restack(&app, repo, payload).await;
+            if let Some(held) = held_mid_restack(&app, repo, payload).await? {
+                return Ok(Some(held));
+            }
+            let bottom = bottom["head"].as_str().unwrap_or_default();
+            return emptied(&app, repo, payload, base, bottom).await;
         };
+        if let Some(conflict) = followed.conflict {
+            return Ok(Some(conflicting(
+                payload,
+                followed.base,
+                followed.note,
+                conflict,
+            )));
+        }
         // After a squash the new base is merged into the bottom branch, which the ones above it don't have yet.
-        if followed.conflict.is_none()
-            && let Some(mut held) = held_mid_restack(&app, repo, payload).await?
-        {
+        if let Some(mut held) = held_mid_restack(&app, repo, payload).await? {
             held.note = format!("{}; {}", followed.note, held.note);
             return Ok(Some(held));
         }
@@ -632,7 +688,7 @@ impl ProposalKind for Stack {
             payload: prepared,
             note: followed.note,
             same_change,
-            conflict: followed.conflict,
+            conflict: None,
             held: None,
         }))
     }

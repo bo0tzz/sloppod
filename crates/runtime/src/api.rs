@@ -1826,6 +1826,15 @@ async fn approve(
     Query(approval): Query<Approval>,
     body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<impl IntoResponse> {
+    if approval.seen.is_none()
+        && let Some(row) = proposals::owned_proposal(&state, id, &user).await?
+        && proposals::follows_its_branch(&state, &row)
+    {
+        return Err(bad_request(
+            "approving a proposal of a branch needs `seen`, the `version` you looked at: it follows its branch while it \
+             waits, so without it the approval could apply to commits you haven't seen",
+        ));
+    }
     let verdict = Verdict::Approve {
         edits: body.map(|Json(edits)| edits).unwrap_or_default(),
         seen: approval.seen,

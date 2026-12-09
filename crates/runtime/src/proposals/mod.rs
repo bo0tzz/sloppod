@@ -255,6 +255,21 @@ pub(crate) enum MovedDuringRound {
     Moved(String),
 }
 
+/// Whether a proposal follows its branch while it waits (`pushed_to`), so an approval of it says which `version` it saw.
+pub fn follows_its_branch(state: &AppState, row: &db::ProposalRow) -> bool {
+    state
+        .proposals
+        .get(&row.kind)
+        .is_some_and(|kind| kind.outward() && kind.review_subject(&row.payload).is_some())
+}
+
+/// Whether the session still acts on a proposal's repository as the proposal said it would. Who a proposal acts as is
+/// fixed when it's proposed (ADR 29), so one whose session acts as someone else there now isn't followed, under either
+/// identity: it's left to fail at approval, as it would have before following anything.
+fn acts_as_proposed(kind: &dyn ProposalKind, session: &SessionContext, payload: &Value) -> bool {
+    same_identity(session, kind.target(payload).as_deref(), payload).is_ok()
+}
+
 /// Looks for what moved under a proposal in review while its round ran: its base merged (followed as an undecided
 /// proposal's is, which can merge the new base into its branch, so it's asked under the proposal's lock), its branches
 /// moved out of step, or its author pushed.
@@ -263,6 +278,9 @@ pub(crate) async fn moved_during_round(
     session: &SessionContext,
     payload: &Value,
 ) -> Result<MovedDuringRound> {
+    if !acts_as_proposed(kind, session, payload) {
+        return Ok(MovedDuringRound::No);
+    }
     if let Some((followed_payload, followed)) = followed(kind, session, payload).await? {
         return Ok(match followed {
             Followed {
@@ -293,10 +311,11 @@ pub(crate) async fn pushed_to(
     let Some(before) = kind.review_subject(payload).filter(|_| kind.outward()) else {
         return Ok(None);
     };
+    if !acts_as_proposed(kind, session, payload) {
+        return Ok(None);
+    }
     let prepared = prepared(kind, session, payload.clone()).await?;
-    // Who it acts as was fixed when it was proposed (ADR 29): one whose session acts as someone else there now is left
-    // to fail at approval, as it would have before following anything.
-    if prepared == *payload || prepared["as"] != payload["as"] {
+    if prepared == *payload {
         return Ok(None);
     }
     let note = match kind.review_subject(&prepared) {
@@ -381,6 +400,9 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
     let followed_up = db::follow_while_undecided(&state.db, proposal.id, |current| async move {
+        if !acts_as_proposed(kind_ref, &context, &current.payload) {
+            return Ok(None);
+        }
         let moved = match followed(kind_ref, &context, &current.payload)
             .await
             .map_err(|e| anyhow::anyhow!(e.0))?
@@ -2306,6 +2328,19 @@ mod tests {
                 .is_none(),
             "who it acts as was fixed when it was proposed"
         );
+        assert!(
+            matches!(
+                moved_during_round(&kind, &session, &as_someone)
+                    .await
+                    .unwrap(),
+                MovedDuringRound::No
+            ),
+            "nor is one in review followed, under either identity"
+        );
+        assert!(matches!(
+            moved_during_round(&kind, &session, &proposed).await.unwrap(),
+            MovedDuringRound::Moved(note) if note == "`sloppod/a` moved from aaaaaaa to bbbbbbb"
+        ));
 
         let report = OnBranch {
             tip: std::sync::Mutex::new("bbbbbbbbbb"),
