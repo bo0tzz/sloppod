@@ -4522,6 +4522,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sloppod-accounts",
  "sloppod-base",
  "sloppod-contracts",

@@ -622,7 +622,7 @@ type WorkEvent = {
 };
 ```
 
-**Costs** ([ADR 37](adr/0037-cost-estimates.md), [#565](https://github.com/bo0tzz/sloppod/issues/565)). A done item costs what the sessions ever linked to it spent, by Claude Code's cost counter in dollars at API prices: links removed since (an item handed back) included, each session split evenly between the items it was ever linked to, and with the sub-sessions under it that aren't linked to items of their own. The runtime reads what each of those sessions spent from `telemetry.metricsQuery` once it has been parked or stopped for 10 minutes, and again after it's woken and goes quiet again, and keeps it; reading costs makes no query. A done item has a cost only while every one of its sessions is parked or stopped and has been read whole since it last acted (a session woken again holds it back until it has been read again): one that ran on Codex, or started before the metrics store's data does, leaves it without one. An open or active item's estimate is the median cost of the costed items under its nearest ancestor with at least 3 of them, or else of all the graph's, and its range the factor that held half of the costed items within it around their own estimates, each made from the others. A graph with fewer than 10 costed items has no estimates. An item keeps the estimate it had when its first session was linked, to show next to its cost once it's done. Without a query API, `available` is false and there's nothing else.
+**Costs** ([ADR 37](adr/0037-cost-estimates.md), [#565](https://github.com/bo0tzz/sloppod/issues/565)). A done item costs what the sessions ever linked to it spent, by Claude Code's cost counter in dollars at API prices: links removed since (an item handed back) included, each session split evenly between the items it was ever linked to, and with the sub-sessions under it that aren't linked to items of their own. The runtime reads what each of those sessions spent from `telemetry.metricsQuery` once it has been parked or stopped for 10 minutes, and again after it's woken and goes quiet again, and keeps it; reading costs makes no query. A done item has a cost only while every one of its sessions is parked or stopped and has been read whole since it last acted (a session woken again holds it back until it has been read again): one that ran on Codex, or started before the metrics store's data does, leaves it without one. An open or active item's estimate is the geometric mean of two: the graph's, the median cost of the costed items under its nearest ancestor with at least 3 of them, or else of all the graph's; and a model's, corrected. The model's is a judgement (ADR 26) on Sonnet, on the graph owner's account: it reads the item and up to 18 costed items with their costs (up to 10 under the same ancestor whose text is closest to the item's, and up to 8 others across the range of costs) and answers in dollars. It's kept with a hash of what it was asked, and asked again only when that changes, at most once an hour; up to 3 items are asked about a minute. It's corrected by the median ratio of actual cost to the model's estimate over the costed items that had one when their work started, or, until 10 have, over those with any: the runtime also asks for estimates of up to 20 done items, each with itself left out of its anchors, for that. Until there are 10 to work the factor out from, or without a model's estimate of the item, the graph's stands alone. The range is the factor that held half of the costed items within it around their own estimates, each made from the others the same way. A graph with fewer than 10 costed items has no estimates. An item keeps the estimate it had when its first session was linked, to show next to its cost once it's done. Without a query API, `available` is false and there's nothing else.
 
 ```ts
 type WorkCosts = {
@@ -641,13 +641,15 @@ type WorkCosts = {
 type WorkCost = {
   actual: number | null;    // a done item's cost, in dollars
   estimate: {               // an open or active item's
-    usd: number;            // the neighbours' median: the figure for the item
+    usd: number;            // the figure for the item: graph_usd and model_usd averaged, or graph_usd alone
     low: number;            // usd divided and multiplied by `spread`
     high: number;
     mean_usd: number;       // the neighbours' mean: the figure for adding items up
     ancestor: string | null;  // the item whose costed items it goes by; null for the whole graph's
     neighbours: number;
-    model: boolean;         // a model's reading went into it (not yet: always false)
+    model: boolean;         // a model's reading went into it
+    graph_usd: number;      // the neighbours' median: the graph's estimate
+    model_usd: number | null;  // the model's estimate, corrected
   } | null;
   started: number | null;   // its estimate when its first session was linked
 };

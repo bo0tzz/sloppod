@@ -19,6 +19,7 @@ use crate::api::{ApiResult, not_found};
 use crate::autopilot::pace::{self, Query};
 use crate::users::User;
 use crate::work::costs::{self, Estimate};
+use crate::work::estimates;
 
 /// How often sessions that went quiet are looked for.
 const EVERY: Duration = Duration::from_secs(60);
@@ -39,6 +40,9 @@ const STARTED_WITHIN: chrono::Duration = chrono::Duration::hours(1);
 /// How old an account's fit may be for an estimate to be shown as a share of its window.
 const FIT_SHOWN: chrono::Duration = chrono::Duration::hours(24);
 
+/// The most items the model is asked to estimate each [`EVERY`], so the first estimates of a graph come spread out.
+const ASKED_AT_ONCE: usize = 3;
+
 /// The agent whose cost counter is in dollars.
 const CLAUDE_CODE: &str = "claude-code";
 
@@ -50,6 +54,7 @@ pub async fn run(state: AppState) {
         http: &pace::HTTP,
         base: &base,
     };
+    tokio::spawn(estimate(state.clone()));
     let mut since = Since::default();
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -57,6 +62,51 @@ pub async fn run(state: AppState) {
         every.tick().await;
         if let Err(e) = pass(&state.db, &query, Utc::now(), &mut since).await {
             tracing::warn!(error = ?e, "reading what sessions spent");
+        }
+    }
+}
+
+/// Asks the model for the estimates that are due (`sloppod_work::estimates`), up to [`ASKED_AT_ONCE`] each
+/// [`EVERY`], one at a time, as judgements on the graph's owner's account.
+async fn estimate(state: AppState) {
+    let mut every = tokio::time::interval(EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let due = match estimates::due(&state.db, Utc::now(), ASKED_AT_ONCE).await {
+            Ok(due) => due,
+            Err(e) => {
+                tracing::warn!(error = ?e, "looking for items to estimate");
+                continue;
+            }
+        };
+        for ask in due {
+            match estimates::claim(&state.db, ask.item, Utc::now()).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(error = ?e, item = %ask.item, "taking an item on to estimate");
+                    continue;
+                }
+            }
+            let reply = crate::inference::judge(
+                &state,
+                &ask.owner,
+                "cost-estimate",
+                estimates::MODEL,
+                &ask.prompt,
+            )
+            .await;
+            let Ok(reply) = reply else {
+                continue;
+            };
+            let Some(usd) = estimates::answer(&reply) else {
+                tracing::warn!(item = %ask.item, %reply, "a cost estimate with no figure");
+                continue;
+            };
+            if let Err(e) = estimates::keep(&state.db, &ask, usd).await {
+                tracing::warn!(error = ?e, item = %ask.item, "keeping an item's estimate");
+            }
         }
     }
 }
@@ -247,6 +297,8 @@ struct ItemEstimate {
     ancestor: Option<Uuid>,
     neighbours: usize,
     model: bool,
+    graph_usd: f64,
+    model_usd: Option<f64>,
 }
 
 impl ItemEstimate {
@@ -259,7 +311,9 @@ impl ItemEstimate {
             mean_usd: estimate.mean_usd,
             ancestor: estimate.ancestor,
             neighbours: estimate.neighbours,
-            model: false,
+            model: estimate.model_usd.is_some(),
+            graph_usd: estimate.graph_usd,
+            model_usd: estimate.model_usd,
         }
     }
 }

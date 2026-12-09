@@ -403,9 +403,9 @@ export type WorkItem = {
   created_at: string;
   updated_at: string;
 };
-/** The graph's estimate of an item's cost (ADR 37), in dollars at API prices. */
+/** An item's estimated cost (ADR 37), in dollars at API prices: the graph's, averaged with a model's. */
 export type WorkCostEstimate = {
-  /** The figure for the item: its neighbours' median. */
+  /** The figure for the item: `graph_usd` and `model_usd` averaged, or `graph_usd` alone. */
   usd: number;
   /** The range half of the costed items fell within around their estimates. */
   low: number;
@@ -417,6 +417,10 @@ export type WorkCostEstimate = {
   neighbours: number;
   /** Whether a model's reading of the item went into it. */
   model: boolean;
+  /** The graph's estimate: its neighbours' median. */
+  graph_usd: number;
+  /** The model's estimate, corrected. */
+  model_usd: number | null;
 };
 export type WorkCost = {
   /** What a done item cost, once all its sessions are read. */

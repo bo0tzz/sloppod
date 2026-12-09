@@ -8175,7 +8175,7 @@ test('a work graph shows what its items cost and are likely to cost, once it has
   await page.keyboard.press('Escape');
 
   // Enough, in dollars while the account's window isn't fitted.
-  const estimate = { usd: 4.8, low: 3.3, high: 7, mean_usd: 6, ancestor: null, neighbours: 12, model: false };
+  const estimate = { usd: 4.8, low: 3.3, high: 7, mean_usd: 6, ancestor: null, neighbours: 12, model: false, graph_usd: 4.8, model_usd: null };
   await page.request.post('/_mock/costs', {
     data: {
       graph,
