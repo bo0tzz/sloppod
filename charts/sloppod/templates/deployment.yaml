@@ -84,6 +84,8 @@ spec:
               value: {{ .Values.session.parkAfter | quote }}
             - name: SLOPPOD_SESSION_PARK_CLEAR_AFTER
               value: {{ .Values.session.parkClearAfter | quote }}
+            - name: SLOPPOD_PULL_STUCK_AFTER
+              value: {{ .Values.session.pullStuckAfter | quote }}
             - name: SLOPPOD_SESSION_ARCHIVE_AFTER
               value: {{ .Values.session.archiveAfter | quote }}
             - name: SLOPPOD_TURN_SETTLE_SILENT_AFTER

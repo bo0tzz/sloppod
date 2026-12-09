@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
@@ -40,13 +41,35 @@ pub struct Seen {
     pub failing: Vec<String>,
     /// Reviews and comments, together.
     pub feedback: u64,
+    /// GitHub's `mergeStateStatus`: `CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, `HAS_HOOKS`; its `UNKNOWN` while
+    /// it works it out doesn't replace a known one, so only a pull request never seen otherwise stays `UNKNOWN`.
+    #[serde(default)]
+    pub merge_state: String,
+    /// Whether it's a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// The head commit.
+    #[serde(default)]
+    pub head: String,
+    /// Whether any check or status has reported on the head commit, finished or not.
+    #[serde(default)]
+    pub has_checks: bool,
+    /// The last activity on it: a push, comment or review (its `updatedAt`), or a check suite, run or status on its
+    /// head commit starting or finishing.
+    #[serde(default)]
+    pub active_at: Option<DateTime<Utc>>,
+    /// The head commit and merge state it was last told to be stuck at (`<head>:<state>`), so it's told once each.
+    #[serde(default)]
+    pub stuck: String,
 }
 
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
-    pullRequest(number: $number) { state mergeable headRefName baseRefName reviews { totalCount } comments { totalCount } \
-    reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid statusCheckRollup { state \
-    contexts(first: 100) { nodes { __typename ... on CheckRun { name conclusion } \
-    ... on StatusContext { context state } } } } } } } } } }";
+    pullRequest(number: $number) { state mergeable mergeStateStatus isDraft updatedAt headRefName baseRefName \
+    reviews { totalCount } comments { totalCount } \
+    reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid \
+    statusCheckRollup { state \
+    contexts(first: 100) { totalCount nodes { __typename ... on CheckRun { name conclusion startedAt completedAt } \
+    ... on StatusContext { context state createdAt } } } } } } } } } }";
 
 /// What GitHub says of a pull request now, on top of what was seen before.
 fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
@@ -90,6 +113,12 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
             previous.failing.clone(),
         ),
     };
+    let merge_state = match pull["mergeStateStatus"].as_str() {
+        Some("UNKNOWN") | None if !previous.merge_state.is_empty() => previous.merge_state.clone(),
+        Some(state) => state.to_owned(),
+        None => String::new(),
+    };
+    let checks_on_head = rollup["contexts"]["totalCount"].as_u64().unwrap_or(0) > 0;
     let count = |field: &str| pull[field]["totalCount"].as_u64().unwrap_or(0);
     Seen {
         state: pull["state"].as_str().unwrap_or("OPEN").to_owned(),
@@ -106,6 +135,12 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
                 .flatten()
                 .map(|thread| thread["comments"]["totalCount"].as_u64().unwrap_or(0))
                 .sum::<u64>(),
+        merge_state,
+        draft: pull["isDraft"].as_bool().unwrap_or(false),
+        head: commit.to_owned(),
+        has_checks: checks_on_head,
+        active_at: last_activity(pull).or(previous.active_at),
+        stuck: previous.stuck,
     }
 }
 
@@ -130,6 +165,110 @@ fn settled(before: Option<&Seen>, now: &Seen) -> Option<&'static str> {
     } else {
         "passed"
     })
+}
+
+/// The latest time anything happened on a pull request that GitHub's answer shows: its `updatedAt` (pushes, comments,
+/// reviews), and its head commit's check runs starting or finishing and statuses being set. Not its check suites:
+/// reading them needs the App's Checks permission, which sloppod doesn't ask for, and a failed read stops the watch.
+fn last_activity(pull: &Value) -> Option<DateTime<Utc>> {
+    let checks = pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|check| {
+            [
+                &check["startedAt"],
+                &check["completedAt"],
+                &check["createdAt"],
+            ]
+        });
+    std::iter::once(&pull["updatedAt"])
+        .chain(checks)
+        .filter_map(|at| at.as_str())
+        .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .max()
+}
+
+/// Whether an open pull request is stuck at `at` (#706): not in a state to merge, and nothing has happened on it for
+/// `after`. `BLOCKED` is also what it is while its checks run or a required review is missing, which is why the time
+/// since anything happened counts, and a check run starting is activity. A `CLEAN` one waits on someone to merge it
+/// (or on auto-merge, which merges it), and a draft isn't meant to merge yet.
+fn is_stuck(now: &Seen, at: DateTime<Utc>, after: chrono::Duration) -> bool {
+    now.state == "OPEN"
+        && !now.draft
+        && matches!(
+            now.merge_state.as_str(),
+            "BLOCKED" | "BEHIND" | "DIRTY" | "UNSTABLE" | "UNKNOWN"
+        )
+        && now.active_at.is_some_and(|active| at - active >= after)
+}
+
+/// What a stuck pull request's notice says: its state, and what likely unsticks it.
+fn stuck_text(repo: &str, number: u64, now: &Seen, after: chrono::Duration) -> String {
+    let pull = pull_ref(repo, number);
+    let quiet = humanize(after);
+    let state = &now.merge_state;
+    let what = match state.as_str() {
+        "BLOCKED" if !now.has_checks => {
+            "no checks have started on its head commit, so CI likely never ran: push a commit to its branch, even an \
+             empty one (`git commit --allow-empty -m 'Run CI'`), to start it"
+                .to_owned()
+        }
+        "BLOCKED" => format!(
+            "a required check or review is likely missing or still pending; see `gh pr checks {number} --repo {repo}` \
+             and `gh pr view {number} --repo {repo}`, and push a commit to re-run checks that never finished"
+        ),
+        "DIRTY" => "it conflicts with its base: merge the base into it, or rebase, and push".to_owned(),
+        "BEHIND" => "its branch is behind its base, which must be merged in first: merge the base into it and push"
+            .to_owned(),
+        "UNSTABLE" => format!(
+            "a check failed: see them with `gh pr checks {number} --repo {repo}` and the logs with \
+             `gh run view <run> --repo {repo} --log-failed`"
+        ),
+        _ => format!(
+            "GitHub can't say whether it can merge; see `gh pr view {number} --repo {repo}`, and push a commit to have \
+             it look again"
+        ),
+    };
+    format!(
+        "{pull} looks stuck: it's open and {state}, and nothing has happened on it for {quiet}; {what}."
+    )
+}
+
+/// A period as a person says it: `1h`, `90m`, `2d`.
+fn humanize(period: chrono::Duration) -> String {
+    let minutes = period.num_minutes();
+    if minutes > 0 && minutes % (24 * 60) == 0 {
+        format!("{}d", minutes / (24 * 60))
+    } else if minutes > 0 && minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{}s", period.num_seconds())
+    }
+}
+
+/// Whether `now` is stuck and wasn't told so at its head commit and state yet; if so, marks it told and returns the
+/// notice's text.
+fn newly_stuck(
+    repo: &str,
+    number: u64,
+    now: &mut Seen,
+    at: DateTime<Utc>,
+    after: Option<chrono::Duration>,
+) -> Option<String> {
+    let after = after?;
+    if !is_stuck(now, at, after) {
+        return None;
+    }
+    let key = format!("{}:{}", now.head, now.merge_state);
+    if now.stuck == key {
+        return None;
+    }
+    now.stuck = key;
+    Some(stuck_text(repo, number, now, after))
 }
 
 /// A change in a pull request to tell its session of.
@@ -397,15 +536,18 @@ async fn save(
 }
 
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
+    let session = db::get_session(&state.db, pull.session_id).await?;
+    // Archived, it isn't woken by news (ADR 25), so it can't act on what needs it.
+    let archived = session
+        .as_ref()
+        .is_some_and(|s| s.archived_at.is_some() || s.archive_requested_at.is_some());
     // Watched as whoever the session acts as on the repository (ADR 29), which can read it.
-    let credential = db::get_session(&state.db, pull.session_id)
-        .await?
-        .and_then(|session| {
-            session
-                .context()
-                .repo_credential(&pull.repo)
-                .map(str::to_owned)
-        });
+    let credential = session.and_then(|session| {
+        session
+            .context()
+            .repo_credential(&pull.repo)
+            .map(str::to_owned)
+    });
     sloppod_github::record_credential(credential.as_deref());
     let app = state
         .credentials
@@ -435,7 +577,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             response["errors"]
         );
     }
-    let now = observe(before.as_ref(), found);
+    let mut now = observe(before.as_ref(), found);
     // Its post on the board, and the files its branch changes against its base when that's new (ADR 33).
     if let (Some(branch), Some(base)) =
         (found["headRefName"].as_str(), found["baseRefName"].as_str())
@@ -465,6 +607,26 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         }
     }
     let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
+    // Stuck: told to its session, or to the owner when the session can't act on it (#706).
+    if let Some(text) = newly_stuck(
+        &pull.repo,
+        pull.number as u64,
+        &mut now,
+        Utc::now(),
+        state.config.pull_stuck_after.get(),
+    ) {
+        if archived {
+            let text = format!(
+                "The session that opened it is archived, so it isn't told: wake it to have it act, or act yourself. {text}"
+            );
+            let row = db::insert_highlight(&state.db, pull.session_id, &text).await?;
+            state.hub.broadcast_highlight(&row.to_api());
+        } else {
+            changes.push(Change::act(format!(
+                "{text} If it's meant to wait, tell the user what it waits on."
+            )));
+        }
+    }
     // Items linked to it move with it (ADR 30).
     let target = pull_ref(&pull.repo, pull.number as u64);
     let status = sloppod_work::follow::pull_status(&now.state);
@@ -554,6 +716,7 @@ mod tests {
             checked: String::new(),
             failing: Vec::new(),
             feedback,
+            ..Default::default()
         }
     }
 
@@ -742,6 +905,134 @@ mod tests {
         // Resolved and conflicting again is told again.
         let again = told(&["CONFLICTING", "MERGEABLE", "CONFLICTING"].map(mergeable));
         assert_eq!(conflicts(&again), 2);
+    }
+
+    fn at(time: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(time)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// #706 as GitHub answered for it: blocked, and no checks at all.
+    fn blocked_without_checks() -> Value {
+        json!({
+            "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "isDraft": false,
+            "updatedAt": "2026-12-07T19:19:30Z",
+            "commits": {"nodes": [{"commit": {"oid": "cee75f7",
+                "statusCheckRollup": null}}]},
+        })
+    }
+
+    #[test]
+    fn reads_merge_state_and_activity() {
+        let now = observe(None, &blocked_without_checks());
+        assert_eq!(now.merge_state, "BLOCKED");
+        assert_eq!(now.head, "cee75f7");
+        assert!(!now.has_checks);
+        assert_eq!(now.active_at, Some(at("2026-12-07T19:19:30Z")));
+
+        // A check run starting is activity, and a check.
+        let mut running = blocked_without_checks();
+        running["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = json!({"state": "PENDING", "contexts": {
+            "totalCount": 1,
+            "nodes": [{"__typename": "CheckRun", "name": "check", "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}],
+        }});
+        let later = observe(Some(&now), &running);
+        assert!(later.has_checks);
+        assert_eq!(later.active_at, Some(at("2026-12-07T19:25:00Z")));
+
+        // GitHub working the state out doesn't replace a known one; never known, it's UNKNOWN.
+        let mut unknown = blocked_without_checks();
+        unknown["mergeStateStatus"] = json!("UNKNOWN");
+        assert_eq!(observe(Some(&now), &unknown).merge_state, "BLOCKED");
+        assert_eq!(observe(None, &unknown).merge_state, "UNKNOWN");
+    }
+
+    #[test]
+    fn a_stuck_pull_request_is_told_once_per_head_and_state() {
+        let hour = Some(chrono::Duration::hours(1));
+        let mut now = observe(None, &blocked_without_checks());
+        // Not yet: under an hour since anything happened.
+        assert_eq!(
+            newly_stuck("o/r", 706, &mut now, at("2026-12-07T20:19:00Z"), hour),
+            None
+        );
+        let text = newly_stuck("o/r", 706, &mut now, at("2026-12-07T20:20:00Z"), hour).unwrap();
+        assert!(text.starts_with(
+            "o/r#706 looks stuck: it's open and BLOCKED, and nothing has happened on it for 1h"
+        ));
+        assert!(text.contains("git commit --allow-empty"), "{text}");
+        assert_eq!(
+            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:00:00Z"), hour),
+            None,
+            "told once, not each poll"
+        );
+        // Off, never.
+        let mut fresh = observe(None, &blocked_without_checks());
+        assert_eq!(
+            newly_stuck("o/r", 706, &mut fresh, at("2026-12-09T00:00:00Z"), None),
+            None
+        );
+
+        // Behind its base on the same head is a new state: told again, with what unsticks that.
+        let mut behind = blocked_without_checks();
+        behind["mergeStateStatus"] = json!("BEHIND");
+        let mut now = observe(Some(&now), &behind);
+        let text = newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:00:00Z"), hour).unwrap();
+        assert!(text.contains("merge the base into it"), "{text}");
+
+        // A new head that's stuck too is told again; one that's quiet only since its push, not yet.
+        let mut pushed = behind.clone();
+        pushed["commits"]["nodes"][0]["commit"]["oid"] = json!("abc1234");
+        pushed["updatedAt"] = json!("2026-12-08T09:00:00Z");
+        let mut now = observe(Some(&now), &pushed);
+        assert_eq!(
+            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:30:00Z"), hour),
+            None
+        );
+        assert!(newly_stuck("o/r", 706, &mut now, at("2026-12-08T10:30:00Z"), hour).is_some());
+    }
+
+    #[test]
+    fn only_a_pull_request_that_cant_merge_is_stuck() {
+        let hour = chrono::Duration::hours(1);
+        let long_after = at("2026-12-09T00:00:00Z");
+        let with = |field: &str, value: Value| {
+            let mut pull = blocked_without_checks();
+            pull[field] = value;
+            observe(None, &pull)
+        };
+        assert!(is_stuck(&with("state", json!("OPEN")), long_after, hour));
+        for state in ["DIRTY", "UNSTABLE", "UNKNOWN", "BEHIND"] {
+            assert!(
+                is_stuck(&with("mergeStateStatus", json!(state)), long_after, hour),
+                "{state}"
+            );
+        }
+        // Waiting on a person to merge it, or merging by itself.
+        assert!(!is_stuck(
+            &with("mergeStateStatus", json!("CLEAN")),
+            long_after,
+            hour
+        ));
+        assert!(!is_stuck(
+            &with("mergeStateStatus", json!("HAS_HOOKS")),
+            long_after,
+            hour
+        ));
+        assert!(!is_stuck(&with("isDraft", json!(true)), long_after, hour));
+        assert!(!is_stuck(&with("state", json!("MERGED")), long_after, hour));
+
+        let failed = stuck_text("o/r", 7, &with("mergeStateStatus", json!("UNSTABLE")), hour);
+        assert!(failed.contains("--log-failed"), "{failed}");
+        let dirty = stuck_text("o/r", 7, &with("mergeStateStatus", json!("DIRTY")), hour);
+        assert!(dirty.contains("merge the base into it"), "{dirty}");
+        let mut checked = with("mergeStateStatus", json!("BLOCKED"));
+        checked.has_checks = true;
+        let pending = stuck_text("o/r", 7, &checked, hour);
+        assert!(pending.contains("gh pr checks 7 --repo o/r"), "{pending}");
+        assert_eq!(humanize(chrono::Duration::minutes(90)), "90m");
+        assert_eq!(humanize(chrono::Duration::days(2)), "2d");
     }
 
     #[test]
