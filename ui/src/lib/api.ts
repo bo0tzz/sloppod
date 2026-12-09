@@ -69,6 +69,9 @@ export type Session = {
   doing?: Doing;
   /** How many messages wait behind the running turn. */
   queued?: number;
+  /** When its agent was last heard from (an update, or its commands running), or its turn last started or carried on
+   * after a question; to within 30 s. */
+  heard_at?: string;
   /** The work item the session is for (ADR 30), while it's open or active. */
   work_item?: { id: string; title: string; parts?: { done: number; total: number } };
   /** What its agent says it's working on (`set_status`, ADR 35), and when it said so; gone once it settles or finishes. */

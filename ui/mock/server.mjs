@@ -4225,6 +4225,18 @@ const server = http.createServer(async (req, res) => {
       session.broadcast();
       return json(res, 200, session.data);
     }
+    // The session's running turn has had no word from its agent for `minutes` (`heard_at`), as a stalled one hasn't;
+    // `commands` is how many of its commands run meanwhile.
+    if (url.pathname === '/_mock/quiet' && req.method === 'POST') {
+      const session = sessions.get(url.searchParams.get('session') ?? '');
+      if (!session) return json(res, 404, { error: 'session not found' });
+      const minutes = Number(url.searchParams.get('minutes') ?? '0');
+      session.data.phase = 'working';
+      session.data.heard_at = new Date(Date.now() - minutes * 60_000).toISOString();
+      session.data.commands = Number(url.searchParams.get('commands') ?? '0');
+      session.broadcast();
+      return json(res, 200, session.data);
+    }
     // Puts a session on an endpoint's model (#461), with the grant that goes with it: `endpoint:<location>:<model>`,
     // the location a credential's id (the grant names it) or an operator's LiteLLM proxy (it doesn't).
     if (url.pathname === '/_mock/endpoint-model' && req.method === 'POST') {

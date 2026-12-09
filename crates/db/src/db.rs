@@ -300,6 +300,9 @@ pub struct LiveFields {
     pub command_lines: Vec<String>,
     pub doing: Option<api::Doing>,
     pub queued: usize,
+    /// `Session::heard_at`: when the agent was last heard from, or its turn started; RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<String>,
 }
 
 impl SessionRow {
@@ -487,6 +490,7 @@ impl SessionRow {
             reply_seq: self.reply_seq,
             doing: live.doing,
             queued: live.queued,
+            heard_at: live.heard_at,
             work_item: None,
             status: self
                 .status
