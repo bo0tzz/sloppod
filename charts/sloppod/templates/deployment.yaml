@@ -1,6 +1,9 @@
 {{- if or (not .Values.database.existingSecret) (not .Values.masterKey.existingSecret) }}
 {{- fail "database.existingSecret and masterKey.existingSecret are required" }}
 {{- end }}
+{{- if or (not .Values.blobs.s3.bucket) (not .Values.blobs.s3.existingSecret) }}
+{{- fail "blobs.s3.bucket and blobs.s3.existingSecret are required: the runtime keeps blobs in an S3-compatible bucket (see docs/deploy.md)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -125,6 +128,28 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.masterKey.existingSecret }}
                   key: {{ .Values.masterKey.secretKey }}
+            {{- with .Values.blobs.s3 }}
+            {{- with .endpoint }}
+            - name: SLOPPOD_BLOBS_S3_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: SLOPPOD_BLOBS_S3_BUCKET
+              value: {{ .bucket | quote }}
+            - name: SLOPPOD_BLOBS_S3_REGION
+              value: {{ .region | quote }}
+            - name: SLOPPOD_BLOBS_S3_PATH_STYLE
+              value: {{ .pathStyle | quote }}
+            - name: SLOPPOD_BLOBS_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret }}
+                  key: {{ .accessKeyIdKey }}
+            - name: SLOPPOD_BLOBS_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret }}
+                  key: {{ .secretAccessKeyKey }}
+            {{- end }}
             - name: SLOPPOD_USER_HEADER
               value: {{ .Values.auth.userHeader | quote }}
             {{- with .Values.auth.defaultUser }}
@@ -228,11 +253,17 @@ spec:
             httpGet:
               path: /healthz
               port: http
+          # Startup checks the bucket (up to a minute) and more before the port answers; liveness waits for it.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 30
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:

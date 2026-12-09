@@ -21,3 +21,10 @@ memory:
 # Preview hosts (ADR 34); dev/e2e.sh reaches them through a port-forward with a Host header, never by name.
 previews:
   domain: preview.sloppod.test
+blobs:
+  s3:
+    endpoint: http://garage:3900
+    bucket: sloppod
+    region: garage
+    pathStyle: true
+    existingSecret: sloppod-blobs

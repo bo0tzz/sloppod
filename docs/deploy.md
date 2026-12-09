@@ -14,23 +14,35 @@ Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` 
 - **Fast failure for refused connections (recommended):** Cilium's `policyDenyResponse=icmp` (experimental in 1.20) answers egress that policy refuses with an ICMP Destination Unreachable instead of dropping it. Session policies let that ICMP in. Without it, a connection to a host the session can resolve but not reach on that port, or to a bare IP, hangs until the client times out. Blocked names already fail fast, because they don't resolve.
 - **agent-sandbox v1.0.8:** `https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.8/sandbox.yaml`. Only the core `Sandbox` CRD and controller are needed.
 - **Postgres**, e.g. a CloudNativePG `Cluster`. The chart reads a connection URI from a Secret, such as CNPG's `<cluster>-app` Secret, key `uri`. Postgres 13 or later, with the `pg_trgm` extension available (it's one of Postgres' contrib modules, which the usual images, CNPG's included, ship): a migration creates it for session search, which the database's owner can do without being a superuser since it's a trusted extension (CNPG's app user owns its database). Where the runtime's user can't create it, an admin runs `create extension pg_trgm;` in the database first.
+- **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below). Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`). The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise; so far that check is all it does there. With `show_user` (ADR 34, coming next) it keeps the copies of files sessions show the user there, one object per shown file (`shown/<session>/<shown id>`), so a parked session's chat can still show them. That will be a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, and deletes a session's objects with the session, so the bucket needs no backup. The access key needs to read, write, list and delete objects in it. `dev/blobs.yaml` is a single-node Garage with its bucket and key, for the dev cluster.
+
+  Leave versioning off on the bucket: everything in it is a cache, and with versioning on, every deleted or replaced object stays behind as a noncurrent version. A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and, once shown files are kept, copies of long-archived sessions (`shown/`, e.g. after 30 days). S3, MinIO and Garage all take it through the S3 API:
+
+  ```sh
+  aws s3api put-bucket-lifecycle-configuration --endpoint-url "$S3_ENDPOINT" --bucket sloppod --lifecycle-configuration '{"Rules": [
+    {"ID": "health", "Status": "Enabled", "Filter": {"Prefix": "health/"}, "Expiration": {"Days": 1}},
+    {"ID": "shown", "Status": "Enabled", "Filter": {"Prefix": "shown/"}, "Expiration": {"Days": 30}}]}'
+  ```
+
+  On a bucket that has to keep versioning on, give both rules `"NoncurrentVersionExpiration": {"NoncurrentDays": 1}`, and a rule with `"Expiration": {"ExpiredObjectDeleteMarker": true}` for the delete markers.
 - **A default StorageClass** with `ReadWriteOnce` volumes, or set `session.storage.storageClass`. Each session gets its own volume. Set `allowVolumeExpansion: true` on it so a session's volume can grow before it fills up (#479, below); without it, sessions that run out of room are told so and keep working until they're full. Have it support **cloning** (`PersistentVolumeClaim` volume data sources, `CloneVolume` on a CSI driver) so a sub-session can start from a copy of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478), below); where it doesn't, those children are placed with a fresh volume — which the parent is told when it spawns them — and install their own tools and caches.
 - **Network policies:** if the namespace has default-deny policies, allow:
   - session pods → the runtime on port 8080
   - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz`, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
-  - the runtime → the Kubernetes API, GitHub and Postgres
+  - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
 - **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another. When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits. Size the nodes for the sessions you expect to have working at once; parked ones take no room. The runtime reads pods' `PodScheduled` condition, through its watch on session pods. Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4. A session container that goes over its memory is killed whole, not just its largest process (Kubernetes puts every process in it in one OOM group), and the kubelet starts it again: the agent and all its commands end. The agent starting again within 10 minutes of that is told so, and why (`OOMKilled` and the memory limit, or the reason and exit code the kubelet gives), from the container's last state in the runtime's watch on session pods.
 
 ## Secrets
 
-The chart needs two existing Secrets; it creates none.
+The chart needs three existing Secrets; it creates none.
 
 | Value | Key | Contents |
 |---|---|---|
 | `database.existingSecret` | `uri` | Postgres URI. |
 | `masterKey.existingSecret` | `master-key` | 32 random bytes, base64 (`openssl rand -base64 32`). It encrypts the credentials sloppod stores ([ADR 21](adr/0021-credentials-live-in-the-runtime.md)); losing it makes them unreadable. |
+| `blobs.s3.existingSecret` | `access-key-id`, `secret-access-key` | The bucket's access key (`blobs.s3.accessKeyIdKey` and `blobs.s3.secretAccessKeyKey` name other keys). |
 
 Everything else is added in the UI, under Settings, after the first login:
 
@@ -67,6 +79,13 @@ spec:
       existingSecret: sloppod-db-app
     masterKey:
       existingSecret: sloppod-secret
+    blobs:
+      s3:
+        endpoint: http://garage.storage.svc:3900
+        bucket: sloppod
+        region: garage
+        pathStyle: true
+        existingSecret: sloppod-blobs
     session:
       memory: 8Gi
 ```

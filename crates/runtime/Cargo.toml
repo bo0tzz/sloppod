@@ -46,6 +46,7 @@ graphql-parser.workspace = true
 jsonwebtoken.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
+object_store.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
@@ -79,6 +80,7 @@ workspace = true
 [dev-dependencies]
 sloppod-accounts = { workspace = true, features = ["test-util"] }
 sloppod-base = { workspace = true, features = ["test-util"] }
+sloppod-contracts = { workspace = true, features = ["test-util"] }
 sloppod-db = { workspace = true, features = ["test-util"] }
 sloppod-github = { workspace = true, features = ["test-util"] }
 sloppod-observe = { workspace = true, features = ["test-util"] }
