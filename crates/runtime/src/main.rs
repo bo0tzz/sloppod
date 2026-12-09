@@ -22,6 +22,7 @@ mod fetch;
 mod grants;
 mod highlights;
 mod inference;
+mod jobs;
 mod lifecycle;
 mod limits;
 mod link;
@@ -56,6 +57,7 @@ mod work;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::Router;
@@ -306,10 +308,35 @@ async fn main() -> anyhow::Result<()> {
             inference::check_turn_end(&state, id).await
         })
     }));
-    state
-        .install_listener()
-        .await
-        .context("installing the egress listener")?;
+    // The shared listener is written by the replica that holds its job (ADR 38), as it takes it: at startup, or later
+    // once the replica that held it is gone.
+    let listener = jobs::take(&state.db, state.replica, jobs::Job::Listener).await;
+    if let Some(lease) = &listener {
+        state
+            .install_listener()
+            .await
+            .context("installing the egress listener")?;
+        tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+    }
+    {
+        let state = state.clone();
+        let schedule = match &listener {
+            Some(lease) => jobs::Schedule::ran(jobs::Job::Listener, None, lease.epoch),
+            None => jobs::Schedule::new(jobs::Job::Listener, None),
+        };
+        jobs::spawn(state.db.clone(), state.replica, schedule, move |lease| {
+            let state = state.clone();
+            async move {
+                if !lease.current().await {
+                    return;
+                }
+                match state.install_listener().await {
+                    Ok(()) => tracing::info!(epoch = lease.epoch, "wrote the egress listener"),
+                    Err(e) => tracing::error!(error = %format!("{e:#}"), "installing the egress listener"),
+                }
+            }
+        });
+    }
 
     reconcile(&state).await;
     {
@@ -354,7 +381,6 @@ async fn main() -> anyhow::Result<()> {
                 every.tick().await;
                 lifecycle::purge_deleted(&state).await;
                 storage::purge_stopped(&state).await;
-                storage::sweep_leftovers(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
                 replicas::forget_dead(&state.db).await;
@@ -376,16 +402,20 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
-            loop {
-                every.tick().await;
-                room::check(&state).await;
-            }
-        });
-    }
+    jobs::every(&state, jobs::Job::Room, Duration::from_secs(30), |state, lease| async move {
+        room::check(&state, &lease).await
+    });
+    jobs::every(&state, jobs::Job::ChatgptQuota, Duration::from_secs(300), |state, lease| async move {
+        quota::read_chatgpt(&state, &lease).await
+    });
+    jobs::every(&state, jobs::Job::LitellmSpend, Duration::from_secs(300), |state, lease| async move {
+        spend::poll(&state, &lease).await
+    });
+    jobs::every(&state, jobs::Job::Leftovers, Duration::from_secs(3600), |state, lease| async move {
+        if lease.current().await {
+            storage::sweep_leftovers(&state).await
+        }
+    });
 
     tokio::spawn(rebases::run(state.clone(), pushes_to_recheck));
     tokio::spawn(board::run(state.clone(), pushes_to_board));
@@ -402,17 +432,6 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(semantic.run(state.db.clone()));
     }
     metrics::start(&state, meters);
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let mut every = tokio::time::interval(std::time::Duration::from_secs(300));
-            loop {
-                every.tick().await;
-                quota::read_chatgpt(&state).await;
-                spend::poll(&state).await;
-            }
-        });
-    }
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -528,8 +547,13 @@ async fn stopping(state: &AppState) {
         _ = terminate.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
-    // Alongside, so a slow database doesn't eat into the time model answers have to finish.
-    tokio::spawn(replicas::drain(state.db.clone(), state.replica));
+    // Alongside, so a slow database doesn't eat into the time model answers have to finish. Draining first, so the
+    // replica takes no job back after releasing them.
+    let (db, replica) = (state.db.clone(), state.replica);
+    tokio::spawn(async move {
+        replicas::drain(db.clone(), replica).await;
+        jobs::release(&db, replica).await;
+    });
     let open = state.inference_streams.open();
     tracing::info!(open, "stopping; letting model answers in flight finish");
     let left = state.inference_streams.drain(endpoint::DRAIN).await;

@@ -75,10 +75,20 @@ pub fn announce_resets(state: &AppState) {
             };
             // However it woke: what's planned next is listed as it stands then, which no longer shows a reset that
             // has passed, so a reset that passed meanwhile is announced now or never.
+            // Every replica tells its own UIs; the replica that holds the job (ADR 38) records the event, once.
             let now = Utc::now();
-            for (owner, quota) in due(&planned, now) {
-                for event in passed(owner, quota, now) {
-                    state.events.emit_unattached(event);
+            let due: Vec<_> = due(&planned, now).collect();
+            let lease = if due.is_empty() {
+                None
+            } else {
+                crate::jobs::take(&state.db, state.replica, crate::jobs::Job::QuotaResets).await
+            };
+            for (owner, quota) in due {
+                let events = passed(owner, quota, now);
+                if !events.is_empty() && let Some(lease) = &lease && lease.current().await {
+                    for event in events {
+                        state.events.emit_unattached(event);
+                    }
                 }
                 if let Ok(fresh) = for_credential(&state.db, quota.credential_id, now).await {
                     state.quotas.send(owner, quota.credential_id, fresh);
@@ -207,7 +217,7 @@ pub async fn seen(
 }
 
 /// Reads every ChatGPT login's limits, whichever sessions use it.
-pub async fn read_chatgpt(state: &AppState) {
+pub async fn read_chatgpt(state: &AppState, lease: &crate::jobs::Lease) {
     let logins = match state.credentials.of_kind(CHATGPT).await {
         Ok(logins) => logins,
         Err(e) => {
@@ -216,6 +226,9 @@ pub async fn read_chatgpt(state: &AppState) {
         }
     };
     for login in logins {
+        if !lease.current().await {
+            return;
+        }
         read_chatgpt_login(state, &login).await;
     }
 }

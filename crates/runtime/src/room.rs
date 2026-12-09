@@ -80,7 +80,8 @@ pub fn to_park(
 
 /// Looks at the session pods the cluster can't place: tells their sessions' UIs why, and parks quiet sessions when
 /// lack of room is why. Each park is a quiet one, so one that got busy meanwhile is left; the next check looks again.
-pub async fn check(state: &AppState) {
+/// It runs on the replica that holds its job (ADR 38), so the sessions to park are counted once.
+pub async fn check(state: &AppState, lease: &crate::jobs::Lease) {
     let pending = state.placement.unschedulable();
     let reasons: HashMap<Uuid, String> = pending
         .iter()
@@ -132,6 +133,10 @@ pub async fn check(state: &AppState) {
         }
     };
     for id in to_park(&pending, &candidates, releasing, now) {
+        // Counted once: a replica that no longer holds the job parks nothing more.
+        if !lease.current().await {
+            return;
+        }
         let Ok(Some(row)) = db::get_session(&state.db, id).await else {
             continue;
         };
