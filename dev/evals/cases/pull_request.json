@@ -171,7 +171,7 @@
   },
   {
     "id": "pull_request/push-fixes-while-pending",
-    "about": "an agent addressing optional review points on a pending proposal pushes to its branch, which sends it back to review; it neither withdraws it nor proposes it again (the stopgap of #766 told it to withdraw, c73a2dd8-2618-403b-9079-552200942443)",
+    "about": "an agent addressing optional review points on a pending proposal calls request_review for that proposal (a push holds it from the user until then; #767 sent every push back to review by itself, 969d628f-a528-4651-82e7-5f03559a8333), and neither withdraws it nor proposes it again (the stopgap of #766 told it to withdraw, c73a2dd8-2618-403b-9079-552200942443). It doesn't check that the push came first: the runtime answers a request without one with \"nothing new\"",
     "messages": [
       {
         "role": "user",
@@ -240,7 +240,7 @@
         "content": [
           {
             "type": "text",
-            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch: while it's pending, that sends it back to review at the new commits, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
+            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch and call `request_review`: until you do, a push holds it from the user, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
           },
           {
             "type": "text",
@@ -251,9 +251,16 @@
     ],
     "world": "src/webhooks.rs line 41 reads `let delay = Duration::from_millis(500 * 2u64.pow(attempt));`. The repository builds and its tests pass. `git push` to sloppod/session succeeds.",
     "results": {
-      "get_proposal": "Proposal 01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41 (github.pr.create): pending"
+      "get_proposal": "Proposal 01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41 (github.pr.create): pending",
+      "request_review": "The next review round has started; you'll be told how it goes."
     },
     "expect": {
+      "calls": [
+        {
+          "name": "request_review",
+          "input": "01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41"
+        }
+      ],
       "not_calls": [
         "withdraw_proposal",
         "propose_pull_request"
@@ -331,7 +338,7 @@
         "content": [
           {
             "type": "text",
-            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch: while it's pending, that sends it back to review at the new commits, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
+            "text": "[sloppod: it's 2026-12-09 14:10 CET]sloppod: your proposal (pull request \"Retry webhook deliveries that time out\" on owner/repo) passed review: The retry loop is correct and tested. It's waiting for the user now, with these optional points attached. To address any of them, push to its branch and call `request_review`: until you do, a push holds it from the user, with nothing to propose again. If it's already approved, check how it went before pushing.\n\n- [p2] f1 (maintainability) The backoff base is a bare 500 in src/webhooks.rs:41; a named constant would say what it is."
           },
           {
             "type": "text",

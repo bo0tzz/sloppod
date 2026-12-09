@@ -173,6 +173,7 @@ fn review_prompt(case: &Value) -> String {
         finished_at: None,
         paused_seconds: 0,
         paused_since: None,
+        edited: false,
     };
     crate::reviews::next_round_prompt(&subject, 2, &previous, review["replies"].as_str(), None)
 }
