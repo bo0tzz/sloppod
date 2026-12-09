@@ -7,6 +7,90 @@ use uuid::Uuid;
 
 use crate::replicas::{self, DEAD_AFTER};
 
+/// A job that runs on one replica only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Job {
+    /// The shared Envoy listener: written by the replica that takes the job, as it takes it.
+    Listener,
+    /// Sweeping the objects of purged sessions out of the cluster (`storage::sweep_leftovers`).
+    Leftovers,
+    /// Making room for sessions the cluster can't place (`room::check`), which must count once.
+    Room,
+    /// Announcing quota resets (`quota::announce_resets`).
+    QuotaResets,
+    /// Reading ChatGPT logins' limits (`quota::read_chatgpt`).
+    ChatgptQuota,
+    /// Reading LiteLLM's spend (`spend::poll`).
+    LitellmSpend,
+    /// The quota and autopilot gauges, so their series aren't doubled.
+    Gauges,
+}
+
+impl Job {
+    pub const ALL: [Job; 7] = [
+        Job::Listener,
+        Job::Leftovers,
+        Job::Room,
+        Job::QuotaResets,
+        Job::ChatgptQuota,
+        Job::LitellmSpend,
+        Job::Gauges,
+    ];
+
+    /// The job's name in `job_leases`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Job::Listener => "envoy_listener",
+            Job::Leftovers => "leftovers",
+            Job::Room => "room",
+            Job::QuotaResets => "quota_resets",
+            Job::ChatgptQuota => "chatgpt_quota",
+            Job::LitellmSpend => "litellm_spend",
+            Job::Gauges => "gauges",
+        }
+    }
+}
+
+/// A lease a replica took on a job.
+#[derive(Debug, Clone)]
+pub struct Lease {
+    db: PgPool,
+    pub job: Job,
+    replica: Uuid,
+    pub epoch: i64,
+}
+
+impl Lease {
+    /// The lease on `job` that `replica` holds, its own or a free one it takes now ([`take`]). A failure is logged, and
+    /// counts as not holding it.
+    pub async fn take(db: &PgPool, replica: Uuid, job: Job) -> Option<Self> {
+        match take(db, job.name(), replica).await {
+            Ok(epoch) => epoch.map(|epoch| Self {
+                db: db.clone(),
+                job,
+                replica,
+                epoch,
+            }),
+            Err(e) => {
+                tracing::warn!(job = job.name(), error = %e, "taking a job's lease");
+                None
+            }
+        }
+    }
+
+    /// Whether the replica still holds the lease it took: nobody took it over and it wasn't released. A run checks it
+    /// where it records what it did, and stops if not. A failure to tell counts as not.
+    pub async fn current(&self) -> bool {
+        match current(&self.db, self.job.name(), self.replica, self.epoch).await {
+            Ok(current) => current,
+            Err(e) => {
+                tracing::warn!(job = self.job.name(), error = %e, "checking a job's lease; stopping its run");
+                false
+            }
+        }
+    }
+}
+
 /// The epoch of the lease on `job` that `replica` holds: its own, or a free one it claims now. A lease is free when it
 /// was never taken, was released, or its replica is dead. The replica takes a free one only while it's alive, not
 /// draining, and holds no more leases than any other live replica that isn't draining, so the jobs are shared out.
@@ -96,13 +180,20 @@ mod tests {
     async fn a_lease_is_held_by_one_replica_until_its_heartbeat_lapses(db: PgPool) {
         let (a, b) = (replica(&db).await, replica(&db).await);
         assert_eq!(take(&db, "room", a).await.unwrap(), Some(1));
-        assert_eq!(take(&db, "room", a).await.unwrap(), Some(1), "its own, kept");
+        assert_eq!(
+            take(&db, "room", a).await.unwrap(),
+            Some(1),
+            "its own, kept"
+        );
         assert_eq!(take(&db, "room", b).await.unwrap(), None);
         assert!(current(&db, "room", a, 1).await.unwrap());
 
         lapse(&db, a).await;
         assert_eq!(take(&db, "room", b).await.unwrap(), Some(2));
-        assert!(!current(&db, "room", a, 1).await.unwrap(), "a's run is fenced");
+        assert!(
+            !current(&db, "room", a, 1).await.unwrap(),
+            "a's run is fenced"
+        );
         assert_eq!(take(&db, "room", a).await.unwrap(), None);
 
         // Back from its pause, it doesn't take the lease back from a live holder.

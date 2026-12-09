@@ -82,7 +82,9 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
             every.tick().await;
             // Reported by the replica that holds their job (ADR 38), so their series aren't doubled; the others report
             // none. That includes the autopilot paces, which are this process's own.
-            let Some(lease) = crate::jobs::take(&state.db, state.replica, crate::jobs::Job::Gauges).await else {
+            let Some(lease) =
+                crate::jobs::take(&state.db, state.replica, crate::jobs::Job::Gauges).await
+            else {
                 held.store(false, Ordering::Relaxed);
                 *readings.lock().unwrap() = Readings::default();
                 continue;
@@ -450,7 +452,11 @@ pub(crate) mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        register(&provider.meter("sloppod"), read, Arc::new(AtomicBool::new(true)));
+        register(
+            &provider.meter("sloppod"),
+            read,
+            Arc::new(AtomicBool::new(true)),
+        );
         provider.force_flush().unwrap();
         exported(&exporter)
     }

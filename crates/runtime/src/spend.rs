@@ -130,7 +130,7 @@ pub async fn list(db: &PgPool, owner: &str) -> sqlx::Result<Spend> {
 
 /// Reads the spend of the keys the sessions on endpoint models use, each key once, and keeps what they say. Errors
 /// are logged: an endpoint without key info (one that isn't LiteLLM) just has no spend to show.
-pub async fn poll(state: &AppState, lease: &crate::jobs::Lease) {
+pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) {
     let held = match db::endpoint_grants_held(&state.db).await {
         Ok(held) => held,
         Err(e) => {

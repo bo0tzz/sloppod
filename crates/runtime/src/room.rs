@@ -81,7 +81,7 @@ pub fn to_park(
 /// Looks at the session pods the cluster can't place: tells their sessions' UIs why, and parks quiet sessions when
 /// lack of room is why. Each park is a quiet one, so one that got busy meanwhile is left; the next check looks again.
 /// It runs on the replica that holds its job (ADR 38), so the sessions to park are counted once.
-pub async fn check(state: &AppState, lease: &crate::jobs::Lease) {
+pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) {
     let pending = state.placement.unschedulable();
     let reasons: HashMap<Uuid, String> = pending
         .iter()

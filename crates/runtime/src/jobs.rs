@@ -12,90 +12,14 @@ use uuid::Uuid;
 
 use crate::AppState;
 
-/// A job that runs on one replica only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Job {
-    /// The shared Envoy listener: written by the replica that takes the job, as it takes it.
-    Listener,
-    /// Sweeping the objects of purged sessions out of the cluster (`storage::sweep_leftovers`).
-    Leftovers,
-    /// Making room for sessions the cluster can't place (`room::check`), which must count once.
-    Room,
-    /// Announcing quota resets (`quota::announce_resets`).
-    QuotaResets,
-    /// Reading ChatGPT logins' limits (`quota::read_chatgpt`).
-    ChatgptQuota,
-    /// Reading LiteLLM's spend (`spend::poll`).
-    LitellmSpend,
-    /// The quota and autopilot gauges, so their series aren't doubled.
-    Gauges,
-}
-
-impl Job {
-    pub const ALL: [Job; 7] = [
-        Job::Listener,
-        Job::Leftovers,
-        Job::Room,
-        Job::QuotaResets,
-        Job::ChatgptQuota,
-        Job::LitellmSpend,
-        Job::Gauges,
-    ];
-
-    /// The job's name in `job_leases`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Job::Listener => "envoy_listener",
-            Job::Leftovers => "leftovers",
-            Job::Room => "room",
-            Job::QuotaResets => "quota_resets",
-            Job::ChatgptQuota => "chatgpt_quota",
-            Job::LitellmSpend => "litellm_spend",
-            Job::Gauges => "gauges",
-        }
-    }
-}
+pub use sloppod_db::jobs::{Job, Lease};
 
 /// How often a replica tries for a job's lease: how soon a job moves once its holder is dead or has released it.
 pub const TAKE_EVERY: Duration = Duration::from_secs(10);
 
-/// A lease this replica took on a job.
-#[derive(Debug, Clone)]
-pub struct Lease {
-    db: PgPool,
-    job: Job,
-    replica: Uuid,
-    pub epoch: i64,
-}
-
-impl Lease {
-    /// Whether this replica still holds the lease it took: nobody took it over and it wasn't released. A run checks it
-    /// where it records what it did, and stops if not. A failure to tell counts as not.
-    pub async fn current(&self) -> bool {
-        match jobs::current(&self.db, self.job.name(), self.replica, self.epoch).await {
-            Ok(current) => current,
-            Err(e) => {
-                tracing::warn!(job = self.job.name(), error = %e, "checking a job's lease; stopping its run");
-                false
-            }
-        }
-    }
-}
-
 /// The lease on `job` this replica holds, its own or a free one it takes now.
 pub async fn take(db: &PgPool, replica: Uuid, job: Job) -> Option<Lease> {
-    match jobs::take(db, job.name(), replica).await {
-        Ok(epoch) => epoch.map(|epoch| Lease {
-            db: db.clone(),
-            job,
-            replica,
-            epoch,
-        }),
-        Err(e) => {
-            tracing::warn!(job = job.name(), error = %e, "taking a job's lease");
-            None
-        }
-    }
+    Lease::take(db, replica, job).await
 }
 
 /// Releases this replica's leases as it drains, so the others take its jobs at once rather than when its heartbeat
@@ -103,8 +27,12 @@ pub async fn take(db: &PgPool, replica: Uuid, job: Job) -> Option<Lease> {
 pub async fn release(db: &PgPool, replica: Uuid) {
     match tokio::time::timeout(Duration::from_secs(3), jobs::release(db, replica)).await {
         Ok(Ok(released)) => tracing::info!(released, "released the replica's job leases"),
-        Ok(Err(e)) => tracing::warn!(error = %e, "releasing the replica's job leases; they lapse with it"),
-        Err(_) => tracing::warn!("releasing the replica's job leases timed out; they lapse with it"),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "releasing the replica's job leases; they lapse with it")
+        }
+        Err(_) => {
+            tracing::warn!("releasing the replica's job leases timed out; they lapse with it")
+        }
     }
 }
 
@@ -173,7 +101,6 @@ where
     });
 }
 
-
 /// Runs `run` every `period` on whichever replica holds `job`'s lease, and on taking it.
 pub fn every<F, Fut>(state: &AppState, job: Job, period: Duration, run: F)
 where
@@ -203,10 +130,7 @@ mod tests {
     }
 
     /// One pass of every job's schedule on each replica, in turn: which replica ran each job.
-    async fn pass(
-        db: &PgPool,
-        schedules: &mut [(Uuid, Vec<Schedule>)],
-    ) -> HashMap<Job, Vec<Uuid>> {
+    async fn pass(db: &PgPool, schedules: &mut [(Uuid, Vec<Schedule>)]) -> HashMap<Job, Vec<Uuid>> {
         let mut ran = HashMap::<Job, Vec<Uuid>>::new();
         for job in Job::ALL {
             for (replica, schedules) in schedules.iter_mut() {
@@ -281,7 +205,11 @@ mod tests {
             );
         }
         for lease in fenced {
-            assert!(!lease.current().await, "{:?} on the lapsed holder", lease.job);
+            assert!(
+                !lease.current().await,
+                "{:?} on the lapsed holder",
+                lease.job
+            );
         }
     }
 
@@ -309,9 +237,15 @@ mod tests {
         let a = replica(&db).await;
         let mut schedule = Schedule::new(Job::Room, Some(Duration::from_secs(3600)));
         assert!(schedule.due(&db, a).await.is_some(), "on taking it");
-        assert!(schedule.due(&db, a).await.is_none(), "not again within its period");
+        assert!(
+            schedule.due(&db, a).await.is_none(),
+            "not again within its period"
+        );
         let epoch = take(&db, a, Job::Listener).await.unwrap().epoch;
         let mut listener = Schedule::ran(Job::Listener, None, epoch);
-        assert!(listener.due(&db, a).await.is_none(), "startup wrote it already");
+        assert!(
+            listener.due(&db, a).await.is_none(),
+            "startup wrote it already"
+        );
     }
 }

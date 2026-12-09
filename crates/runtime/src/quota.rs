@@ -81,11 +81,19 @@ pub fn announce_resets(state: &AppState) {
             let lease = if due.is_empty() {
                 None
             } else {
-                crate::jobs::take(&state.db, state.replica, crate::jobs::Job::QuotaResets).await
+                sloppod_db::jobs::Lease::take(
+                    &state.db,
+                    state.replica,
+                    sloppod_db::jobs::Job::QuotaResets,
+                )
+                .await
             };
             for (owner, quota) in due {
                 let events = passed(owner, quota, now);
-                if !events.is_empty() && let Some(lease) = &lease && lease.current().await {
+                if !events.is_empty()
+                    && let Some(lease) = &lease
+                    && lease.current().await
+                {
                     for event in events {
                         state.events.emit_unattached(event);
                     }
@@ -217,7 +225,7 @@ pub async fn seen(
 }
 
 /// Reads every ChatGPT login's limits, whichever sessions use it.
-pub async fn read_chatgpt(state: &AppState, lease: &crate::jobs::Lease) {
+pub async fn read_chatgpt(state: &AppState, lease: &sloppod_db::jobs::Lease) {
     let logins = match state.credentials.of_kind(CHATGPT).await {
         Ok(logins) => logins,
         Err(e) => {

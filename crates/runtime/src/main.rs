@@ -332,7 +332,9 @@ async fn main() -> anyhow::Result<()> {
                 }
                 match state.install_listener().await {
                     Ok(()) => tracing::info!(epoch = lease.epoch, "wrote the egress listener"),
-                    Err(e) => tracing::error!(error = %format!("{e:#}"), "installing the egress listener"),
+                    Err(e) => {
+                        tracing::error!(error = %format!("{e:#}"), "installing the egress listener")
+                    }
                 }
             }
         });
@@ -402,20 +404,34 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    jobs::every(&state, jobs::Job::Room, Duration::from_secs(30), |state, lease| async move {
-        room::check(&state, &lease).await
-    });
-    jobs::every(&state, jobs::Job::ChatgptQuota, Duration::from_secs(300), |state, lease| async move {
-        quota::read_chatgpt(&state, &lease).await
-    });
-    jobs::every(&state, jobs::Job::LitellmSpend, Duration::from_secs(300), |state, lease| async move {
-        spend::poll(&state, &lease).await
-    });
-    jobs::every(&state, jobs::Job::Leftovers, Duration::from_secs(3600), |state, lease| async move {
-        if lease.current().await {
-            storage::sweep_leftovers(&state).await
-        }
-    });
+    jobs::every(
+        &state,
+        jobs::Job::Room,
+        Duration::from_secs(30),
+        |state, lease| async move { room::check(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::ChatgptQuota,
+        Duration::from_secs(300),
+        |state, lease| async move { quota::read_chatgpt(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::LitellmSpend,
+        Duration::from_secs(300),
+        |state, lease| async move { spend::poll(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::Leftovers,
+        Duration::from_secs(3600),
+        |state, lease| async move {
+            if lease.current().await {
+                storage::sweep_leftovers(&state).await
+            }
+        },
+    );
 
     tokio::spawn(rebases::run(state.clone(), pushes_to_recheck));
     tokio::spawn(board::run(state.clone(), pushes_to_board));
