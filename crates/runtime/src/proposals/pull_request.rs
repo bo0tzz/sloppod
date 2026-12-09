@@ -13,6 +13,18 @@ use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
 use crate::github::{GitHubApp, Held, PushLog, StackMerge};
 
+/// Why auto-merge isn't set with a pull request from `head`, if it isn't: the push guard keeps auto-merge to the
+/// reviewed change only for pushes through sloppod, and a branch granted to the session (ADR 2, 2026-12-09) takes
+/// pushes on GitHub too. `propose_merge` sets one to merge and watches its head for those.
+fn granted_head(session_branch: &str, head: &str) -> Option<String> {
+    (!crate::github::names::is_session_branch(session_branch, head)).then(|| {
+        format!(
+            "`{head}` is granted to you, not one of your own branches, so auto-merge isn't set with it: others push \
+             to it on GitHub. Once it's open, set it to merge with `propose_merge`"
+        )
+    })
+}
+
 /// A pull request's description, wherever a tool writes one. Agents wrote "Completes #64" (the work graph's word, #725), which
 /// GitHub doesn't close an issue on.
 pub(super) const BODY: &str = "Description (Markdown). To close an issue when it merges into the default branch, write \
@@ -47,7 +59,7 @@ impl ProposalKind for PullRequest {
         ToolSpec {
             name: "propose_pull_request".into(),
             description: "Propose opening a pull request from your session branch, or from a branch named after it \
-                          (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
+                          (`<session branch>-<name>`) or granted to you, so several pull requests can be open at once. Push your \
                           commits first. Pushing more while it's pending moves it to the new commits, back \
                           through review if it was reviewed: don't withdraw it for that. A human reviews \
                           the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
@@ -63,7 +75,7 @@ impl ProposalKind for PullRequest {
                     "body": {"type": "string", "description": BODY},
                     "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
                     "base": {"type": "string", "description": "Branch to merge into; defaults to the repository's default branch"},
-                    "head": {"type": "string", "description": "Branch to open it from: the session branch (the default) or `<session branch>-<name>`"},
+                    "head": {"type": "string", "description": "Branch to open it from: the session branch (the default), `<session branch>-<name>` or a branch granted to you"},
                     "draft": {"type": "boolean", "description": "Open as a draft", "default": false},
                     "auto_merge": {"type": "boolean", "description": "Ask for the PR to merge by itself once its required checks pass; the reviewer decides. Not for a draft", "default": false},
                     "from_sub_session": {"type": "string", "description": "The id of the sub-session whose passed report this work comes from: its reviewer, who knows the work, reviews what changed since it passed instead of the whole change. Needs review"},
@@ -102,7 +114,12 @@ impl ProposalKind for PullRequest {
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let RepoGrant { repo, branch } = target_repo(session, arguments["repo"].as_str())?;
-        let head = head_branch(branch, arguments["head"].as_str())?;
+        let head = head_branch(session, repo, branch, arguments["head"].as_str())?;
+        if arguments["auto_merge"].as_bool() == Some(true)
+            && let Some(why) = granted_head(branch, head)
+        {
+            return Err(Error::new(why));
+        }
         let app = self.app(session, repo).await?;
         let title = arguments["title"].as_str().filter(|t| !t.trim().is_empty());
         let Some(title) = title else {
@@ -249,6 +266,16 @@ impl ProposalKind for PullRequest {
             None => app.create_pull(repo, &request).await.map_err(err)?,
         };
         if payload["auto_merge"].as_bool() != Some(true) {
+            return Ok(result);
+        }
+        // An edit can ask for it too: it isn't set all the same.
+        if let Some(why) = target_repo(session, Some(repo))
+            .ok()
+            .and_then(|own| granted_head(own.branch, head))
+        {
+            let url = result["url"].as_str().unwrap_or_default().to_owned();
+            result["auto_merge"] = json!(false);
+            result["message"] = json!(format!("{url} is open, and isn't set to merge: {why}."));
             return Ok(result);
         }
         let url = result["url"].as_str().unwrap_or_default().to_owned();
@@ -535,7 +562,7 @@ impl ProposalKind for Stack {
                           `gh stack`: each one merges into the branch below it, the bottom one into the base. \
                           Push every branch first. Pushing more while it's pending moves it to the new commits, \
                           back through review if it was reviewed: don't withdraw it for that. They come \
-                          from your session branch or branches named after it. A human reviews them together; \
+                          from your session branch, branches named after it or branches granted to you. A human reviews them together; \
                           once approved, sloppod opens them and links them as a stack on GitHub. If `base` is \
                           another branch whose pull request merges meanwhile, the stack follows it by itself, and \
                           you're told: don't withdraw it for that. Returns the proposal's id; check it with \
@@ -608,7 +635,12 @@ impl ProposalKind for Stack {
         let bottom = base.clone();
         let mut layers = Vec::new();
         for requested in requested {
-            let head = head_branch(branch, requested["head"].as_str())?.to_owned();
+            let head = head_branch(session, repo, branch, requested["head"].as_str())?.to_owned();
+            if arguments["auto_merge"].as_bool() == Some(true)
+                && let Some(why) = granted_head(branch, &head)
+            {
+                return Err(Error::new(why));
+            }
             if head == base || layers.iter().any(|l: &Value| l["head"] == head.as_str()) {
                 return Err(Error::new(format!("`{head}` is in the stack twice")));
             }
@@ -813,7 +845,15 @@ impl ProposalKind for Stack {
             ),
         };
         let mut auto_merge = false;
-        if payload["auto_merge"].as_bool() == Some(true) {
+        // An edit can ask for it with a granted branch in the stack: it isn't set all the same.
+        let granted = target_repo(session, Some(repo)).ok().and_then(|own| {
+            layers
+                .iter()
+                .find_map(|l| granted_head(own.branch, l["head"].as_str().unwrap_or_default()))
+        });
+        if let (Some(true), Some(why)) = (payload["auto_merge"].as_bool(), &granted) {
+            message.push_str(&format!(" It isn't set to merge: {why}."));
+        } else if payload["auto_merge"].as_bool() == Some(true) {
             // Auto-merge on the top pull request merges the whole stack, so only a linked stack gets it.
             let pinned: Vec<(&str, &str)> = layers
                 .iter()

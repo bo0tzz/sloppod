@@ -91,6 +91,8 @@ pub async fn to_give(
 ) -> anyhow::Result<Result<Giving, Refusal>> {
     let defined = match defined {
         Some(definition) => Some(definition),
+        // A built-in is never an owner's definition, whatever they named one before it was built in.
+        None if crate::capabilities::builtin(capability).is_some() => None,
         None => crate::definitions::named(db, owner, capability).await?,
     };
     let capability = defined.as_ref().map_or(capability, |d| d.name.as_str());
@@ -102,6 +104,10 @@ pub async fn to_give(
     let grant = match (&defined, capability) {
         (Some(definition), _) => crate::definitions::grant(definition),
         (None, capability::WORK) => match crate::work::agent::grant(db, owner, params).await {
+            Ok(grant) => grant,
+            Err(why) => return Ok(Err(Refusal::Invalid(why))),
+        },
+        (None, capability::BRANCH) => match branch_grant(session, params) {
             Ok(grant) => grant,
             Err(why) => return Ok(Err(Refusal::Invalid(why))),
         },
@@ -125,12 +131,72 @@ pub async fn to_give(
             }
             raises = true;
         }
+    } else if capability == capability::BRANCH {
+        let (repo, branch) = (
+            grant.param("repo").unwrap_or_default(),
+            grant.param("branch").unwrap_or_default(),
+        );
+        if let Some(held) = sloppod_github::names::granted_branch(session, repo, branch) {
+            if held.params["force"].as_bool() == Some(true)
+                || grant.params["force"].as_bool() != Some(true)
+            {
+                return Ok(Err(Refusal::Held(format!(
+                    "the session already has `{branch}` on {repo}"
+                ))));
+            }
+            raises = true;
+        }
     } else if session.has(capability) {
         return Ok(Err(Refusal::Held(format!(
             "the session already has {capability}"
         ))));
     }
     Ok(Ok(Giving { grant, raises }))
+}
+
+/// The `branch` grant `params` ask for (ADR 2, 2026-12-09): a branch other than the session's own, on a repository it
+/// can push to, named as [`sloppod_github::names::is_branch_name`] allows, and whether force-push comes with it. An
+/// open pull request it was asked for as (`pull`, with its `title`, `author` and `url`) has been resolved to its head
+/// branch already, by whoever asked: the session's request does that with GitHub.
+pub fn branch_grant(
+    session: &sloppod_contracts::SessionContext,
+    params: &Value,
+) -> Result<Grant, String> {
+    use sloppod_github::names::{is_branch_name, is_session_branch};
+
+    let wanted = params["repo"].as_str().unwrap_or_default();
+    let Some(own) = session.writable_repo_for(wanted) else {
+        return Err(format!(
+            "`repo` is a repository this session can push to, and it can't push to {wanted:?}; ask for write access \
+             to it first"
+        ));
+    };
+    let branch = params["branch"].as_str().unwrap_or_default();
+    if !is_branch_name(branch) {
+        return Err(
+            "`branch` is a branch's name: letters, digits, `.`, `_` and `-`, in parts separated by `/`, not under `refs/`".into(),
+        );
+    }
+    if is_session_branch(own.branch, branch) {
+        return Err(format!(
+            "`{branch}` is one of this session's own branches, which it can push already"
+        ));
+    }
+    let force = match &params["force"] {
+        Value::Null => false,
+        Value::Bool(force) => *force,
+        _ => return Err("`force` is true or false".into()),
+    };
+    let mut granted = json!({"repo": own.repo, "branch": branch, "force": force});
+    if let Some(pull) = params["pull"].as_u64() {
+        granted["pull"] = json!(pull);
+        for field in ["title", "author", "url"] {
+            if let Some(text) = params[field].as_str() {
+                granted[field] = json!(text);
+            }
+        }
+    }
+    Ok(Grant::new(capability::BRANCH, granted))
 }
 
 /// A grant just given, for its agent: what it is, and when it can use it.
@@ -171,6 +237,7 @@ pub async fn requestable_lines(
         let name = builtin.name;
         if !requestable(name)
             || name == capability::WORK
+            || name == capability::BRANCH
             || session.has(name)
             || builtin
                 .needs
@@ -186,6 +253,12 @@ pub async fn requestable_lines(
             _ => describe(&Grant::new(name, json!({}))),
         };
         lines.push(format!("- {name}: {reaches}"));
+    }
+    if session.writable_repo().is_some() {
+        lines.push(format!(
+            "- {}: push a branch other than your own on a repository you can push to, with params {{\"repo\", \"branch\"}}, or {{\"repo\", \"pull\": N}} for an open pull request's head; add \"force\": true only if you must rewrite its history (without it, only fast-forwards go through).",
+            capability::BRANCH
+        ));
     }
     let held = crate::work::agent::granted(session);
     for graph in crate::work::list_graphs(db, &session.owner).await? {
