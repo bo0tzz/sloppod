@@ -339,7 +339,7 @@ pub async fn login(
 /// Whether a request comes from another origin than `host`'s own, by `Sec-Fetch-Site` and, for a write, `Origin`.
 /// SameSite is about site, not origin, so this is what keeps one preview host (or the UI) from using the user's login
 /// on another. Only a cross-origin navigation that reads (`GET`, `HEAD`) is let through: a link or the pane's frame.
-/// A form posted from another origin is a navigation too, and is refused. A browser that sends neither header is let
+/// A form posted from another origin is a navigation too, and is refused, and so is a WebSocket handshake. A browser that sends neither header is let
 /// through.
 fn cross_origin(method: &Method, headers: &HeaderMap, host: &str) -> bool {
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
@@ -348,7 +348,10 @@ fn cross_origin(method: &Method, headers: &HeaderMap, host: &str) -> bool {
         None | Some("same-origin") => false,
         Some(_) => !(reads && get("sec-fetch-mode") == Some("navigate")),
     };
-    let writes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    // A WebSocket handshake is a GET that opens a channel both ways, and browsers send it with `Origin` but not always
+    // with `Sec-Fetch-*`: a write, as for the API's check.
+    let writes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || proxy::is_upgrade(headers);
     let by_origin = writes
         && get(header::ORIGIN.as_str())
             .is_some_and(|origin| !origin.eq_ignore_ascii_case(&format!("https://{host}")));
@@ -372,7 +375,9 @@ pub enum Unreachable {
 #[async_trait]
 pub trait Pods: Send + Sync + 'static {
     async fn open(&self, session: Uuid, port: u16) -> Result<Io, Unreachable>;
-    async fn wake(&self, session: &db::SessionRow) -> Result<(), String>;
+    /// Wakes the login's session for its press of Wake, if the login still holds and the session may be woken from a
+    /// preview at the moment it would wake.
+    async fn wake(&self, login: &Login) -> Result<(), String>;
 }
 
 /// The runtime's own pods, through their supervisors' streams.
@@ -392,10 +397,33 @@ impl Pods for LivePods {
         }
     }
 
-    async fn wake(&self, session: &db::SessionRow) -> Result<(), String> {
-        crate::api::wake_by_hand(&self.0, session)
-            .await
-            .map_err(|e| e.message)
+    async fn wake(&self, login: &Login) -> Result<(), String> {
+        let state = &self.0;
+        let failed = |e: sqlx::Error| e.to_string();
+        let session = match holds(&state.db, login).await.map_err(failed)? {
+            true => db::owned_session(&state.db, login.session_id, &login.owner)
+                .await
+                .map_err(failed)?
+                .filter(previewable),
+            false => None,
+        };
+        let Some(session) = session else {
+            return Err("the preview's login has ended".into());
+        };
+        if session.archive_requested_at.is_some() {
+            return Err("it's being archived; resume it from sloppod".into());
+        }
+        match crate::lifecycle::wake_from_preview(state, &session).await {
+            Ok(true) => {
+                // Woken by hand, it stays up while it waits (#72).
+                sloppod_db::waits::set_parks(&state.db, session.id, false)
+                    .await
+                    .map_err(failed)
+            }
+            // Up already, or archived meanwhile, which the page it goes back to shows.
+            Ok(false) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -416,14 +444,20 @@ pub struct Shared {
 
 impl Previews {
     pub fn new(domain: String, db: PgPool, pods: Arc<dyn Pods>) -> Self {
-        Self(Arc::new(Shared {
+        Self::of(Shared {
             domain,
             db,
             pods,
             pool: proxy::Pool::default(),
             recheck: RECHECK,
             touched: Mutex::default(),
-        }))
+        })
+    }
+
+    fn of(shared: Shared) -> Self {
+        let shared = Arc::new(shared);
+        proxy::Pool::sweep(Arc::downgrade(&shared));
+        Self(shared)
     }
 
     /// Checks logins that opened WebSockets this often rather than every 30 seconds.
@@ -431,7 +465,7 @@ impl Previews {
     pub fn rechecking(self, every: Duration) -> Self {
         let mut shared = Arc::try_unwrap(self.0).ok().expect("not shared yet");
         shared.recheck = every;
-        Self(Arc::new(shared))
+        Self::of(shared)
     }
 
     /// The server for preview hosts: every path, every method.
@@ -622,17 +656,19 @@ async fn wake(previews: &Previews, host: &str, named: &Named, request: Request) 
         )
             .into_response();
     }
-    let (login, session) = match login(&previews.0.db, request.headers(), host, named).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return refused(),
-        Err(e) => return failed(e),
-    };
+    // The form first: a body that takes its time can't carry a login checked before it past the login's end.
+    let headers = request.headers().clone();
     let back = match Form::<WakeForm>::from_request(request, &()).await {
         Ok(Form(form)) => form.path.as_deref().and_then(landing),
         Err(_) => None,
     }
     .unwrap_or_else(|| "/".to_owned());
-    if let Err(why) = previews.0.pods.wake(&session).await {
+    let login = match login(&previews.0.db, &headers, host, named).await {
+        Ok(Some((login, _))) => login,
+        Ok(None) => return refused(),
+        Err(e) => return failed(e),
+    };
+    if let Err(why) = previews.0.pods.wake(&login).await {
         return page(
             &login,
             StatusCode::CONFLICT,

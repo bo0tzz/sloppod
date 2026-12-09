@@ -4,9 +4,8 @@
 //! WebSocket upgrade gets a stream of its own, which carries the WebSocket's bytes both ways after the `101`.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -31,25 +30,25 @@ const IDLE: Duration = Duration::from_secs(60);
 const KEEP: usize = 8;
 
 type Key = (Uuid, u16);
-/// Idle connections, each with the id its expiry knows it by.
-type Idle = Vec<(u64, SendRequest<Body>)>;
+/// Idle connections, each with when it stops being kept.
+type Idle = Vec<(Instant, SendRequest<Body>)>;
 
 /// Idle connections to sessions' ports, by session and port.
 #[derive(Default)]
 pub struct Pool {
     idle: Mutex<HashMap<Key, Idle>>,
-    next: AtomicU64,
 }
 
 impl Pool {
     fn take(&self, key: Key) -> Option<SendRequest<Body>> {
+        let now = Instant::now();
         let mut idle = self.idle.lock().expect("pool lock");
         let senders = idle.get_mut(&key)?;
         let found = loop {
-            let Some((_, sender)) = senders.pop() else {
+            let Some((until, sender)) = senders.pop() else {
                 break None;
             };
-            if sender.is_ready() {
+            if until > now && sender.is_ready() {
                 break Some(sender);
             }
         };
@@ -60,26 +59,34 @@ impl Pool {
     }
 
     /// Keeps a connection whose last answer is done, for the next request to its port, for a while.
-    fn put(previews: &Previews, key: Key, sender: SendRequest<Body>) {
-        let pool = &previews.0.pool;
-        let id = pool.next.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut idle = pool.idle.lock().expect("pool lock");
-            let senders = idle.entry(key).or_default();
-            if senders.len() >= KEEP {
-                return;
-            }
-            senders.push((id, sender));
+    fn put(&self, key: Key, sender: SendRequest<Body>) {
+        let mut idle = self.idle.lock().expect("pool lock");
+        let senders = idle.entry(key).or_default();
+        if senders.len() < KEEP {
+            senders.push((Instant::now() + IDLE, sender));
         }
-        let previews = previews.clone();
+    }
+
+    /// Closes the connections that have waited too long, every so often for as long as the previews server is up:
+    /// one sweep for the pool, however many requests went through it.
+    pub fn sweep(shared: Weak<super::Shared>) {
         tokio::spawn(async move {
-            tokio::time::sleep(IDLE).await;
-            let mut idle = previews.0.pool.idle.lock().expect("pool lock");
-            if let Some(senders) = idle.get_mut(&key) {
-                senders.retain(|(i, _)| *i != id);
-                if senders.is_empty() {
-                    idle.remove(&key);
-                }
+            let mut every = tokio::time::interval(IDLE / 4);
+            loop {
+                every.tick().await;
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let now = Instant::now();
+                shared
+                    .pool
+                    .idle
+                    .lock()
+                    .expect("pool lock")
+                    .retain(|_, senders| {
+                        senders.retain(|(until, _)| *until > now);
+                        !senders.is_empty()
+                    });
             }
         });
     }
@@ -115,7 +122,7 @@ const HOP_BY_HOP: [&str; 8] = [
     "upgrade",
 ];
 
-fn is_upgrade(headers: &HeaderMap) -> bool {
+pub(super) fn is_upgrade(headers: &HeaderMap) -> bool {
     let connection_upgrade = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -195,10 +202,61 @@ pub fn answer(mut response: Response, ui_origin: &str) -> Response {
     headers.remove(header::PRAGMA);
     // Clearing cookies reaches the whole registrable domain, the UI's gateway cookies with it.
     headers.remove("clear-site-data");
+    no_reports(headers);
     if let Ok(policy) = HeaderValue::from_str(&policy(ui_origin)) {
         headers.append(header::CONTENT_SECURITY_POLICY, policy);
     }
     response
+}
+
+/// Headers that name where a browser sends reports, which it does outside the policy's `connect-src`.
+const REPORTING: [&str; 4] = [
+    "reporting-endpoints",
+    "report-to",
+    "nel",
+    "content-security-policy-report-only",
+];
+
+/// Takes away the app's ways to have the browser send reports: the headers that name endpoints, a report-only policy
+/// (which only reports), and the `report-uri` and `report-to` directives of its policies. Otherwise a violation report
+/// would carry what the page knows to wherever the app says, past `connect-src 'self'`.
+fn no_reports(headers: &mut HeaderMap) {
+    for name in REPORTING {
+        headers.remove(name);
+    }
+    let reports = |directive: &&str| {
+        let name = directive
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default();
+        name.eq_ignore_ascii_case("report-uri") || name.eq_ignore_ascii_case("report-to")
+    };
+    let policies: Vec<HeaderValue> = headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|value| {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            let kept: Vec<String> = value
+                .split(',')
+                .map(|policy| {
+                    policy
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty() && !reports(d))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|policy| !policy.is_empty())
+                .collect();
+            HeaderValue::from_str(&kept.join(", "))
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
+        .collect();
+    headers.remove(header::CONTENT_SECURITY_POLICY);
+    for policy in policies {
+        headers.append(header::CONTENT_SECURITY_POLICY, policy);
+    }
 }
 
 /// A request as it goes to the pod: to `localhost:<port>`, saying where it was made to, without the login.
@@ -326,7 +384,7 @@ pub async fn forward(
         tokio::spawn(async move {
             // Ready again once this answer's body has been read through.
             if sender.ready().await.is_ok() {
-                Pool::put(&previews, key, sender);
+                previews.0.pool.put(key, sender);
             }
         });
     }

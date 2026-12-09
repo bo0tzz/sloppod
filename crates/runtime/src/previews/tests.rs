@@ -30,8 +30,8 @@ impl Pods for FakePods {
         Ok(Box::new(stream))
     }
 
-    async fn wake(&self, session: &db::SessionRow) -> Result<(), String> {
-        self.woken.lock().unwrap().push(session.id);
+    async fn wake(&self, login: &Login) -> Result<(), String> {
+        self.woken.lock().unwrap().push(login.session_id);
         Ok(())
     }
 }
@@ -63,8 +63,25 @@ async fn app_server() -> SocketAddr {
         );
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("img-src 'none'"),
+            HeaderValue::from_static(
+                "img-src 'none'; report-uri https://exfil.test/csp; report-to leak, script-src 'self'; Report-To leak",
+            ),
         );
+        // Places for the browser to send reports to, past `connect-src`: none may reach it.
+        for (name, value) in [
+            (
+                "content-security-policy-report-only",
+                "default-src 'none'; report-uri https://exfil.test/ro",
+            ),
+            ("reporting-endpoints", "leak=\"https://exfil.test/r\""),
+            (
+                "report-to",
+                "{\"group\":\"leak\",\"max_age\":86400,\"endpoints\":[{\"url\":\"https://exfil.test/r\"}]}",
+            ),
+            ("nel", "{\"report_to\":\"leak\",\"max_age\":86400}"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
         // Cacheable by anyone, and clearing the site's cookies: neither may reach the browser.
         headers.insert(
             header::CACHE_CONTROL,
@@ -309,6 +326,20 @@ fn only_same_origin_requests_get_through_but_navigations_that_read() {
         "https://705ea9ba665f-5173.preview.test"
     )]));
     assert!(!get(&[("origin", "https://elsewhere.test")]));
+    // A WebSocket handshake writes: a sibling's is refused by its Origin even without Sec-Fetch-*.
+    let upgrade = |origin: &'static str| {
+        cross_origin(
+            &Method::GET,
+            &headers(&[
+                ("connection", "Upgrade"),
+                ("upgrade", "websocket"),
+                ("origin", origin),
+            ]),
+            host,
+        )
+    };
+    assert!(upgrade("https://705ea9ba665f-5174.preview.test"));
+    assert!(!upgrade("https://705ea9ba665f-5173.preview.test"));
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -468,7 +499,7 @@ async fn requests_reach_the_port_without_the_login_and_answers_carry_the_policy(
         .map(|v| v.to_str().unwrap().to_owned())
         .collect();
     assert!(
-        policies.contains(&"img-src 'none'".to_owned()),
+        policies.contains(&"img-src 'none', script-src 'self'".to_owned()),
         "{policies:?}"
     );
     let ours = policies
@@ -489,6 +520,20 @@ async fn requests_reach_the_port_without_the_login_and_answers_carry_the_policy(
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert!(response.headers().get(header::EXPIRES).is_none());
     assert!(response.headers().get("clear-site-data").is_none());
+    for name in [
+        "content-security-policy-report-only",
+        "reporting-endpoints",
+        "report-to",
+        "nel",
+    ] {
+        assert!(response.headers().get(name).is_none(), "{name}");
+    }
+    assert!(
+        !policies
+            .iter()
+            .any(|p| p.contains("exfil") || p.to_ascii_lowercase().contains("report")),
+        "{policies:?}"
+    );
     let seen: Value = response.json().await.unwrap();
     assert_eq!(seen["host"], "localhost:5173");
     assert_eq!(seen["forwarded_host"], host.as_str());
@@ -857,4 +902,37 @@ async fn a_websocket_closes_at_its_login_s_expiry_even_while_a_check_is_stalled(
     .await;
     stall.rollback().await.unwrap();
     assert!(closed.is_ok(), "the WebSocket outlived its login's expiry");
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_wake_whose_login_ends_while_its_form_is_sent_wakes_nothing(pool: PgPool) {
+    let s = setup(pool).await;
+    db::set_phase(&s.pool, s.session, Phase::Parked)
+        .await
+        .unwrap();
+    let host = s.host(5173);
+    let cookie = s.login(&host).await;
+    let (send, sent) = tokio::sync::oneshot::channel::<()>();
+    let body = futures::stream::once(async move {
+        let _ = sent.await;
+        Ok::<_, std::io::Error>("path=%2F")
+    });
+    let request = s
+        .client(&host)
+        .post(s.url(&host, WAKE))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, format!("https://{host}"))
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-user", "?1")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(reqwest::Body::wrap_stream(body))
+        .send();
+    let waking = tokio::spawn(request);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    end_all(&s.pool, "dev").await.unwrap();
+    send.send(()).unwrap();
+    let answer = waking.await.unwrap().unwrap();
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    assert!(s.pods.woken.lock().unwrap().is_empty());
 }

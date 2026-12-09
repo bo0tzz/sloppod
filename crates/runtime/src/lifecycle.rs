@@ -1014,7 +1014,7 @@ pub async fn ask_about_commands(state: &AppState) {
 /// left as they are, and a deleted one stays parked until it's restored. `why` is logged, so a wake can be traced to
 /// what asked for it.
 pub async fn wake(state: &AppState, session: &db::SessionRow, why: &str) -> anyhow::Result<()> {
-    wake_as(state, session, why, false).await
+    wake_as(state, session, why, By::Hand).await.map(|_| ())
 }
 
 /// Wakes a parked session like [`wake`], for news it has to act on (#539): once it has dealt with it and gone quiet,
@@ -1024,29 +1024,60 @@ pub async fn wake_for_news(
     session: &db::SessionRow,
     why: &str,
 ) -> anyhow::Result<()> {
-    wake_as(state, session, why, true).await
+    wake_as(state, session, why, By::News).await.map(|_| ())
+}
+
+/// Wakes a parked session for its owner's press of Wake on a preview's parked page (ADR 34), unless, by the row read under
+/// the transition lock, it's deleted or archived or being archived: a preview never resumes an archive, which ends its
+/// logins. Whether it woke it.
+pub async fn wake_from_preview(state: &AppState, session: &db::SessionRow) -> anyhow::Result<bool> {
+    wake_as(
+        state,
+        session,
+        "the user woke it from a preview",
+        By::Preview,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Hand,
+    News,
+    Preview,
 }
 
 async fn wake_as(
     state: &AppState,
     session: &db::SessionRow,
     why: &str,
-    news: bool,
-) -> anyhow::Result<()> {
+    by: By,
+) -> anyhow::Result<bool> {
+    let news = by == By::News;
     let requested = chrono::Utc::now();
     // Once its autopilot run has ended, only the owner or the next run wakes it (ADR 32); the news waits for then.
     if news && crate::autopilot::held(&state.db, session.id).await? {
         tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
-        return Ok(());
+        return Ok(false);
     }
-    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. Decided on
-    // the row under the transition lock, so an archive that begins after `session` was read holds it back too.
+    // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. A preview
+    // wakes none whose archiving was even asked for: archiving ends its logins. Decided
+    // on the row under the transition lock, so an archive that begins after `session` was read holds it back too.
+    let woke = std::sync::atomic::AtomicBool::new(false);
     let may = |current: &db::SessionRow| {
         let archived = current.archived_at.is_some() || current.archive_started_at.is_some();
-        if news && archived {
-            tracing::info!(session = %current.id, why, "not waking an archived session for news");
+        let may = match by {
+            By::Hand => true,
+            By::News => !archived,
+            By::Preview => {
+                !archived && current.archive_requested_at.is_none() && current.deleted_at.is_none()
+            }
+        };
+        if !may {
+            tracing::info!(session = %current.id, why, "not waking an archived session");
         }
-        !(news && archived)
+        woke.store(may, std::sync::atomic::Ordering::Relaxed);
+        may
     };
     state
         .hub
@@ -1092,7 +1123,8 @@ async fn wake_as(
             Ok(())
         })
         .await
-        .inspect_err(|_| state.traces.start_ended(session.id, "failed"))
+        .inspect_err(|_| state.traces.start_ended(session.id, "failed"))?;
+    Ok(woke.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Wakes a parked session for what's queued for its agent, as the hub asks. For news, a deleted session stays as it
