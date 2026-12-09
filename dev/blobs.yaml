@@ -1,0 +1,72 @@
+# The runtime's blob store (ADR 34): a single-node Garage with the bucket and key the chart's `blobs.s3` points at
+# (dev/values.yaml). Its data is an emptyDir, since what the runtime keeps there is a cache.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sloppod-blobs
+stringData:
+  access-key-id: GK00000000000000000000000000000000
+  secret-access-key: "0000000000000000000000000000000000000000000000000000000000000000"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garage
+data:
+  garage.toml: |
+    metadata_dir = "/var/lib/garage/meta"
+    data_dir = "/var/lib/garage/data"
+    db_engine = "sqlite"
+    replication_factor = 1
+    rpc_bind_addr = "[::]:3901"
+    rpc_public_addr = "127.0.0.1:3901"
+    rpc_secret = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    [s3_api]
+    s3_region = "garage"
+    api_bind_addr = "[::]:3900"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garage
+spec:
+  selector:
+    matchLabels: {app: garage}
+  template:
+    metadata:
+      labels: {app: garage}
+    spec:
+      containers:
+        - name: garage
+          image: dxflrs/garage:v2.6.0
+          # Lays out a one-node cluster and makes the key and bucket from the environment (Garage 2.3 and later).
+          command: [/garage, server, --single-node, --default-bucket]
+          env:
+            - {name: GARAGE_DEFAULT_BUCKET, value: sloppod}
+            - name: GARAGE_DEFAULT_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: sloppod-blobs, key: access-key-id}}
+            - name: GARAGE_DEFAULT_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: sloppod-blobs, key: secret-access-key}}
+          ports:
+            - containerPort: 3900
+          readinessProbe:
+            tcpSocket:
+              port: 3900
+          volumeMounts:
+            - {name: config, mountPath: /etc/garage.toml, subPath: garage.toml}
+            - {name: data, mountPath: /var/lib/garage}
+      volumes:
+        - name: config
+          configMap: {name: garage}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garage
+spec:
+  selector: {app: garage}
+  ports:
+    - port: 3900

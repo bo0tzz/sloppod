@@ -30,13 +30,28 @@ fn ca_params() -> CertificateParams {
 }
 
 impl Ca {
-    /// Loads the CA from its Secret, creating both on first start.
+    /// Loads the CA from its Secret, creating both on first start. Replicas starting together (ADR 38) may both try to
+    /// create it: the one that loses reads the winner's.
     pub async fn load_or_create(
         client: kube::Client,
         namespace: &str,
         name: &str,
     ) -> anyhow::Result<Self> {
         let secrets: Api<Secret> = Api::namespaced(client, namespace);
+        if let Some(ca) = Self::load(&secrets, name).await? {
+            return Ok(ca);
+        }
+        let (ca, secret) = Self::generate(name)?;
+        match secrets.create(&PostParams::default(), &secret).await {
+            Ok(_) => Ok(ca),
+            Err(kube::Error::Api(e)) if e.code == 409 => Self::load(&secrets, name)
+                .await?
+                .with_context(|| format!("CA secret {name} already exists, but can't be read")),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn load(secrets: &Api<Secret>, name: &str) -> anyhow::Result<Option<Self>> {
         if let Some(secret) = secrets.get_opt(name).await? {
             let data = secret.data.unwrap_or_default();
             let field = |k: &str| -> anyhow::Result<String> {
@@ -46,11 +61,16 @@ impl Ca {
                 Ok(String::from_utf8(bytes.0.clone())?)
             };
             let key = KeyPair::from_pem(&field("tls.key")?)?;
-            return Ok(Self {
+            return Ok(Some(Self {
                 cert_pem: field("tls.crt")?,
                 key,
-            });
+            }));
         }
+        Ok(None)
+    }
+
+    /// A new CA, and the Secret that keeps it.
+    fn generate(name: &str) -> anyhow::Result<(Self, Secret)> {
         let key = KeyPair::generate()?;
         let cert = ca_params().self_signed(&key)?;
         let ca = Self {
@@ -75,8 +95,7 @@ impl Ca {
             ])),
             ..Default::default()
         };
-        secrets.create(&PostParams::default(), &secret).await?;
-        Ok(ca)
+        Ok((ca, secret))
     }
 
     /// A server certificate for the given hosts, as (cert PEM, key PEM).

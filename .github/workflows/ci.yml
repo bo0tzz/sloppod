@@ -191,13 +191,26 @@ jobs:
       # image's build must not relabel it, or a page would show a dot that reloading never clears.
       - name: The chart leaves the runtime's build to its image
         run: |
-          ! helm template charts/sloppod --set image.tag=v0.0.0 --set session.image.tag=v0.0.0 \
-            --set database.existingSecret=db --set masterKey.existingSecret=key | grep -q 'name: SLOPPOD_BUILD'
+          out=$(helm template charts/sloppod --set image.tag=v0.0.0 --set session.image.tag=v0.0.0 \
+            --set database.existingSecret=db --set masterKey.existingSecret=key \
+            --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3)
+          if grep -q 'name: SLOPPOD_BUILD' <<< "$out"; then exit 1; fi
+      # A bucket is required, like the database (ADR 34): the chart doesn't render without either half of it.
+      - name: The chart requires a bucket
+        run: |
+          for half in blobs.s3.bucket=b blobs.s3.existingSecret=s3; do
+            if out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key \
+              --set "$half" 2>&1); then
+              echo "rendered with only $half"; exit 1
+            fi
+            grep -q "blobs.s3.bucket and blobs.s3.existingSecret are required" <<< "$out"
+          done
       # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
       - name: The chart renders its dashboards and alert rules
         run: |
           for kind in VMRule PrometheusRule; do
             out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key \
+              --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3 \
               --set telemetry.dashboards.enabled=true --set telemetry.alerts.enabled=true \
               --set telemetry.alerts.kind=$kind)
             [ "$(grep -c 'grafana_dashboard: "1"' <<< "$out")" = 3 ]

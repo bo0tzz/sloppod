@@ -2492,7 +2492,35 @@ mod db_tests {
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
         );
-        assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 2);
+        // Rows another live replica holds are left to it (ADR 38).
+        let other = Uuid::now_v7();
+        crate::replicas::register(&db, other, None).await.unwrap();
+        let held: Vec<String> = [login, helm]
+            .iter()
+            .map(|seq| format!("{}:{seq}", writer.id))
+            .collect();
+        let claimed = crate::claims::take(&db, crate::claims::kinds::EMBED, &held, other)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 2);
+        let me_replica = Uuid::now_v7();
+        assert_eq!(
+            semantic
+                .embed_pending(&db, me_replica, &mut backoff)
+                .await
+                .unwrap(),
+            0
+        );
+        crate::claims::release_all(&db, crate::claims::kinds::EMBED, &claimed)
+            .await
+            .unwrap();
+        assert_eq!(
+            semantic
+                .embed_pending(&db, me_replica, &mut backoff)
+                .await
+                .unwrap(),
+            2
+        );
         // A message that's still coming in waits, and isn't counted as behind.
         let tool = db::append_event(
             &db,
@@ -2510,7 +2538,13 @@ mod db_tests {
             "and the postgres table for the sign in credentials",
         )
         .await;
-        assert_eq!(semantic.embed_pending(&db, &mut backoff).await.unwrap(), 0);
+        assert_eq!(
+            semantic
+                .embed_pending(&db, Uuid::now_v7(), &mut backoff)
+                .await
+                .unwrap(),
+            0
+        );
         // Nor is one that has settled but is within the worker's normal lag.
         let lag = (Utc::now() - chrono::Duration::seconds(90)).to_rfc3339();
         date(&db, recent, &lag).await;
@@ -2588,7 +2622,10 @@ mod db_tests {
             std::time::Duration::from_millis(1),
             std::time::Duration::from_millis(1),
         );
-        semantic.embed_pending(&db, &mut backoff).await.unwrap();
+        semantic
+            .embed_pending(&db, Uuid::now_v7(), &mut backoff)
+            .await
+            .unwrap();
         let fresh = db::get_session(&db, me.id).await.unwrap().unwrap();
         let search = async |query: &str| {
             call(

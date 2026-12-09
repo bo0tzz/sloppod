@@ -31,9 +31,8 @@ pub fn from_key_info(answer: &Value) -> Option<Reading> {
     })
 }
 
-/// Keeps a key's reading, taken when its request went out (`at`), unless a reading of a request sent later is kept
-/// already: a poll whose answer comes in after a key's final reading doesn't replace it. Says whether it changed what
-/// was kept.
+/// [`store_under`] outside the polling job.
+#[cfg(test)]
 pub async fn store(
     db: &PgPool,
     key_id: &str,
@@ -43,10 +42,34 @@ pub async fn store(
     reading: &Reading,
     at: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
+    store_under(db, None, key_id, owner, session, shared_name, reading, at).await
+}
+
+/// Keeps a key's reading, taken when its request went out (`at`), unless a reading of a request sent later is kept
+/// already: a poll whose answer comes in after a key's final reading doesn't replace it. Says whether it changed what
+/// was kept. By the polling job's run under `lease`, only while the lease holds, checked in the same transaction, so a
+/// replica that lost the job keeps nothing (ADR 38).
+#[allow(clippy::too_many_arguments)]
+pub async fn store_under(
+    db: &PgPool,
+    lease: Option<&sloppod_db::jobs::Lease>,
+    key_id: &str,
+    owner: &str,
+    session: Option<Uuid>,
+    shared_name: Option<&str>,
+    reading: &Reading,
+    at: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    if let Some(lease) = lease
+        && !lease.fence(&mut tx).await?
+    {
+        return Ok(false);
+    }
     let before: Option<(f64, Option<f64>)> =
         sqlx::query_as("select spend, max_budget from endpoint_spend where key_id = $1")
             .bind(key_id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?;
     let kept = sqlx::query(
         "insert into endpoint_spend (key_id, owner, session_id, shared_name, spend, max_budget, observed_at) \
@@ -63,10 +86,11 @@ pub async fn store(
     .bind(reading.spend)
     .bind(reading.max_budget)
     .bind(at)
-    .execute(db)
+    .execute(&mut *tx)
     .await?
     .rows_affected()
         > 0;
+    tx.commit().await?;
     Ok(kept && before != Some((reading.spend, reading.max_budget)))
 }
 
@@ -129,38 +153,51 @@ pub async fn list(db: &PgPool, owner: &str) -> sqlx::Result<Spend> {
 }
 
 /// Reads the spend of the keys the sessions on endpoint models use, each key once, and keeps what they say. Errors
-/// are logged: an endpoint without key info (one that isn't LiteLLM) just has no spend to show.
-pub async fn poll(state: &AppState) {
+/// are logged: an endpoint without key info (one that isn't LiteLLM) just has no spend to show. Says whether it got
+/// through the sessions.
+pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     let held = match db::endpoint_grants_held(&state.db).await {
         Ok(held) => held,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions on endpoint models for their spend");
-            return;
+            return false;
         }
     };
     let mut read = HashSet::new();
     let mut changed = HashSet::new();
+    let mut through = true;
     for (session, _) in held {
+        // Where it keeps what it read: a replica that no longer holds the job leaves the rest to the one that does.
+        match lease.check().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                tracing::warn!(error = %e, "checking the spend polling job's lease");
+                through = false;
+                break;
+            }
+        }
         let Ok(id) = session.parse::<Uuid>() else {
             continue;
         };
         let Ok(Some(row)) = db::get_session(&state.db, id).await else {
             continue;
         };
-        if let Some(true) = read_session(state, &row.context(), &mut read).await {
+        if let Some(true) = read_session(state, &row.context(), &mut read, Some(lease)).await {
             changed.insert(row.owner.clone());
         }
     }
     for owner in changed {
         state.spending.send(owner);
     }
+    through
 }
 
 /// Reads the spend of the key a session's endpoint grant uses, once more before it goes: the session stopped or was
 /// purged, or moved off the endpoint (`session` as it was). Without it, what was spent since the last poll would be
 /// lost with the key.
 pub async fn read_last(state: &AppState, session: &SessionContext) {
-    if let Some(true) = read_session(state, session, &mut HashSet::new()).await {
+    if let Some(true) = read_session(state, session, &mut HashSet::new(), None).await {
         state.spending.send(session.owner.clone());
     }
 }
@@ -171,6 +208,7 @@ async fn read_session(
     state: &AppState,
     session: &SessionContext,
     read: &mut HashSet<String>,
+    lease: Option<&sloppod_db::jobs::Lease>,
 ) -> Option<bool> {
     let target = match state.providers.target(session).await {
         Ok(Some(target)) => target,
@@ -186,6 +224,7 @@ async fn read_session(
     let id: Option<Uuid> = session.session_id.parse().ok();
     match record(
         &state.db,
+        lease,
         &state.inference_reach,
         &target,
         &session.owner,
@@ -205,6 +244,7 @@ async fn read_session(
 /// Says whether that changed what was kept; `None` for an endpoint whose answer isn't key info.
 pub async fn record(
     db: &PgPool,
+    lease: Option<&sloppod_db::jobs::Lease>,
     reach: &crate::proxy::Reach,
     target: &ModelTarget,
     owner: &str,
@@ -219,8 +259,9 @@ pub async fn record(
     };
     let session = session.filter(|_| target.shared.is_none());
     Ok(Some(
-        store(
+        store_under(
             db,
+            lease,
             &target.key_id,
             owner,
             session,
@@ -474,7 +515,9 @@ mod tests {
             shared: None,
         };
         assert_eq!(
-            record(&db, &reach, &own, "dev", Some(id)).await.unwrap(),
+            record(&db, None, &reach, &own, "dev", Some(id))
+                .await
+                .unwrap(),
             Some(true)
         );
         let spend = list(&db, "dev").await.unwrap();
@@ -487,7 +530,9 @@ mod tests {
             key_id: "credential:1".into(),
             shared: Some("litellm".into()),
         };
-        record(&db, &reach, &shared, "dev", Some(id)).await.unwrap();
+        record(&db, None, &reach, &shared, "dev", Some(id))
+            .await
+            .unwrap();
         let spend = list(&db, "dev").await.unwrap();
         let line = spend
             .keys

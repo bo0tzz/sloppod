@@ -26,6 +26,7 @@ use std::sync::Arc;
 use sloppod_accounts::credentials::Credentials;
 use sloppod_base::pods::PodIndex;
 use sloppod_base::proxy;
+use sloppod_contracts::blob::BlobStore;
 use sloppod_contracts::{Enforcer, PlacementBackend, RequestPolicy};
 use sloppod_db::semantic;
 use sloppod_enforcer::{Cilium, tls};
@@ -99,6 +100,8 @@ pub struct Inner {
     pub fanout: fanout::Fanout,
     /// The connections this replica holds open, for its gauges.
     pub connections: connections::Connections,
+    /// Where large bytes the runtime can lose are kept, such as copies of shown files (ADR 34).
+    pub blobs: Arc<dyn BlobStore>,
     /// Streams asked of session pods (ADR 34), awaiting their dial-backs.
     pub dialbacks: streams::Dialbacks<axum::extract::ws::WebSocket>,
 }
@@ -125,8 +128,9 @@ impl Inner {
         }
     }
 
-    /// (Re)writes the egress listener; its certificate has to cover every intercepted host.
-    pub async fn install_listener(&self) -> anyhow::Result<()> {
+    /// (Re)writes the egress listener; its certificate has to cover every intercepted host. Says `false` when another
+    /// write came in between (see `Cilium::install_listener`).
+    pub async fn install_listener(&self) -> anyhow::Result<bool> {
         self.cilium
             .install_listener(
                 &self.policies.hosts(),
