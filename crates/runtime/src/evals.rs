@@ -1,5 +1,6 @@
 //! The texts the evals run on (#447, `dev/evals`), rendered from the live code: a fully granted work session's prompt
-//! and sloppod tools, and the turn-end judge's prompt for each of the judge cases.
+//! and sloppod tools, the turn-end judge's prompt for each of the judge cases, and the reviewer's instructions and
+//! round prompt for each of the review cases.
 
 use std::path::{Path, PathBuf};
 
@@ -104,6 +105,53 @@ fn judge_prompt(case: &Value) -> String {
     }
 }
 
+/// The round's prompt for a review case (ADR 24): the first round's, or, given `previous` (the last round's head and
+/// findings) and the author's `replies`, the second's.
+fn review_prompt(case: &Value) -> String {
+    let id = &case["id"];
+    let review = &case["review"];
+    let text = |v: &Value, key: &str| {
+        v[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("review case {id} has no {key}"))
+            .to_owned()
+    };
+    let subject = sloppod_contracts::ReviewSubject {
+        repo: crate::texts::SAMPLE_REPO.to_owned(),
+        base: "main".into(),
+        head: "sloppod/0a1b2c3d".into(),
+        head_sha: text(review, "head_sha"),
+        title: text(review, "title"),
+        body: text(review, "body"),
+        describes_change: true,
+        whole: false,
+    };
+    let previous = &review["previous"];
+    if previous.is_null() {
+        return crate::reviews::first_round_prompt(&subject);
+    }
+    assert!(
+        previous["findings"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty()),
+        "review case {id}: the previous round has findings"
+    );
+    let previous = crate::db::ReviewRow {
+        round: 1,
+        head_sha: text(previous, "head_sha"),
+        replies: None,
+        verdict: Some("changes".into()),
+        summary: Some(String::new()),
+        findings: previous["findings"].clone(),
+        resolved: json!([]),
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        finished_at: None,
+        paused_seconds: 0,
+        paused_since: None,
+    };
+    crate::reviews::next_round_prompt(&subject, 2, &previous, review["replies"].as_str(), None)
+}
+
 /// Writes the texts to `$SLOPPOD_EVAL_TEXTS` for `dev/evals/run.mjs`; `mise run evals` runs it.
 #[tokio::test]
 #[ignore = "run by `mise run evals`"]
@@ -116,11 +164,20 @@ async fn writes_the_texts_for_the_evals() {
             judge_prompt(case).into(),
         );
     }
+    let mut review = serde_json::Map::new();
+    for case in cases().iter().filter(|c| c["review"].is_object()) {
+        review.insert(
+            case["id"].as_str().unwrap().to_owned(),
+            review_prompt(case).into(),
+        );
+    }
     let texts = json!({
         "session": session_prompt(),
         "tools": tools().await,
         "judge_model": crate::inference::MODEL,
         "judge": judge,
+        "review_instructions": crate::reviews::INSTRUCTIONS,
+        "review": review,
     });
     std::fs::write(&out, serde_json::to_string_pretty(&texts).unwrap()).unwrap();
 }
@@ -138,6 +195,25 @@ fn each_case_is_well_formed() {
         if case["message"].is_string() {
             assert!(expect["ok"].is_boolean(), "judge case {id} expects ok");
             judge_prompt(case);
+        } else if case["review"].is_object() {
+            assert!(
+                case["review"]["code"].is_string(),
+                "review case {id} has the code its reviewer reads"
+            );
+            let wants = |key: &str| {
+                let want = &expect[key];
+                want["matching"].is_string() && want["at"].as_array().is_some_and(|a| !a.is_empty())
+            };
+            assert!(
+                wants("raises") || wants("not_raises"),
+                "review case {id} expects raises or not_raises, each {{matching, at}}"
+            );
+            assert!(
+                expect["verdict"].is_null()
+                    || matches!(expect["verdict"].as_str(), Some("pass" | "changes")),
+                "review case {id} expects the verdict pass or changes"
+            );
+            review_prompt(case);
         } else {
             let messages = case["messages"].as_array();
             assert!(
