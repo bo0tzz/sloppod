@@ -7,7 +7,9 @@ pub mod reviews;
 
 // The paths the modules had in the runtime, where they were written.
 use sloppod_accounts::credentials;
-use sloppod_base::{capabilities, vault};
+use sloppod_base::capabilities;
+#[cfg(test)]
+use sloppod_base::vault;
 use sloppod_board::{board, pulls, rebases};
 use sloppod_db::{db, tags};
 use sloppod_github as github;

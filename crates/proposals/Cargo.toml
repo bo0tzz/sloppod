@@ -47,6 +47,7 @@ sloppod-observe = { workspace = true, features = ["test-util"] }
 sloppod-provisions = { workspace = true, features = ["test-util"] }
 sloppod-state = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
