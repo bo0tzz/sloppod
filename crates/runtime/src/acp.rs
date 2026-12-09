@@ -250,7 +250,16 @@ impl Conn {
             ("session/prompt" | "_sloppod/edit_message", Some(session)) => {
                 // A model the user picked that needs the agent started again is moved onto first (#461), for a new
                 // message, an edited one too (#47): one sent again is answered as before, and moves nothing.
-                let moved = match hub.is_new_prompt(session, &params).await {
+                // An edit that would be refused has none of a message's side effects: it's checked first (#47).
+                let checked = match method.as_str() {
+                    "_sloppod/edit_message" => hub.may_edit(session, &params).await,
+                    _ => Ok(()),
+                };
+                let moved = match checked {
+                    Ok(()) => hub.is_new_prompt(session, &params).await,
+                    Err(e) => Err(e),
+                };
+                let moved = match moved {
                     Ok(true) => {
                         crate::lifecycle::user_spoke(&self.state, session).await;
                         crate::sent_links::sent(&self.state, session, &params["prompt"]).await;

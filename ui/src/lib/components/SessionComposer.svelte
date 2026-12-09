@@ -53,7 +53,11 @@
       : null,
   );
   const canSend = $derived(
-    !blockedReason && attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0),
+    // An edit (#47) is text alone: the box holds the message's text, and the draft's images wait for after it.
+    !blockedReason &&
+      (view.editing
+        ? text.trim().length > 0
+        : attachments.attaching === 0 && (text.trim().length > 0 || attachments.images.length > 0)),
   );
 
   const model = $derived(phase === 'stopped' ? undefined : view.model);
@@ -311,7 +315,7 @@
         <li class="bg-light-100 flex items-center gap-2 rounded-xl px-3 py-1.5 text-sm" data-testid="queued-message">
           <span class="text-muted shrink-0 text-xs">Queued</span>
           <span class="min-w-0 grow truncate" title={queuedText(message)}>{queuedText(message)}</span>
-          {#if view.steeringSupported}
+          {#if view.steeringSupported && !message.edits}
             <Button
               size="tiny"
               shape="round"
@@ -379,12 +383,12 @@
   {canSend}
   onSend={send}
   onRecall={editLastQueued}
-  onFiles={view.imagesSupported ? addImages : undefined}
-  attachments={attachments.images.length > 0 || attachments.attaching > 0 ? attachmentList : undefined}
+  onFiles={view.imagesSupported && !view.editing ? addImages : undefined}
+  attachments={!view.editing && (attachments.images.length > 0 || attachments.attaching > 0) ? attachmentList : undefined}
   notice={blockedReason || queuedHint || contextHint ? notice : undefined}
 >
   {#snippet leading()}
-    {#if view.imagesSupported}
+    {#if view.imagesSupported && !view.editing}
       <ImagePicker {attachments} onPicked={() => textarea?.focus()} />
     {/if}
     {#if model?.type === 'select' && modelOptions.length > 0}

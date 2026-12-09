@@ -74,11 +74,21 @@
     toolImages(item.content).length > 0 ||
     /(^|__|\.)(highlight|retract_highlight|retract_clipboard|withdraw_secret_request)$/.test(item.title);
 
+  /** A card the user acts on (a highlight, a secret to seal, text to copy, a permission to answer): it stays in the
+   * chat, out of an edit's fold, since what it asks for doesn't go away with the message (#47). */
+  const actionable = (item: TranscriptItem) =>
+    item.type === 'tool' &&
+    (highlighted.has(item.toolCallId) ||
+      secrets.matched.has(item.toolCallId) ||
+      clips.has(item.toolCallId) ||
+      awaiting.has(item.toolCallId));
+
   /** Edited messages (#47): where each one's earlier versions begin, and the items those take, drawn only under it. */
   const folds = $derived(foldEdits ? editFolds(items) : new Map<number, number>());
   const folded = $derived.by(() => {
     const folded = new Set<number>();
-    for (const [edited, from] of folds) for (let index = from; index < edited; index++) folded.add(index);
+    for (const [edited, from] of folds)
+      for (let index = from; index < edited; index++) if (!actionable(items[index])) folded.add(index);
     return folded;
   });
   /** The edited messages whose earlier versions are shown, by key: folded again by default. */
@@ -204,7 +214,11 @@
               class="border-light-300 mt-2 ms-auto max-w-[85%] border-s-2 ps-3 opacity-75"
               data-testid="earlier-versions"
             >
-              <TranscriptView items={items.slice(folds.get(index), index)} {sessionId} foldEdits={false} />
+              <TranscriptView
+                items={items.slice(folds.get(index), index).filter((earlier) => !actionable(earlier))}
+                {sessionId}
+                foldEdits={false}
+              />
             </div>
           {/if}
         {:else if item.type === 'thought'}

@@ -57,8 +57,8 @@ export function questionKey(question: ElicitationRequest): { key: string; stable
 
 /** How long a question shown while reconnecting waits to be sent again before it's taken down. */
 const STALE_QUESTION_GRACE_MS = 10_000;
-/** A message waiting for the running turn to end (`_sloppod/queue`). */
-export type QueuedMessage = { id: string; prompt: ContentBlock[] };
+/** A message waiting for the running turn to end (`_sloppod/queue`). `edits`: an edit of the message with that id (#47), which runs once the turn it stopped ends: it can't be steered in. */
+export type QueuedMessage = { id: string; prompt: ContentBlock[]; edits?: string };
 
 /**
  * Where the reader was in a session's chat, for showing it to them again where they left it (#93): the rows at the top

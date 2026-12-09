@@ -6010,3 +6010,89 @@ async fn an_edit_is_refused_once_a_notice_or_another_message_came_after() {
     let refused = h.edit(first, second, "Open it as a draft").await.unwrap();
     assert!(refused.is_err());
 }
+
+fn refused(result: &Result<Value, RpcError>) -> bool {
+    matches!(result, Err(e) if e.code == sloppod_base::api_error::ErrorKind::Conflict.rpc_code())
+}
+
+#[tokio::test]
+async fn of_two_edits_of_one_message_only_the_first_is_taken() {
+    let mut h = Harness::ready().await;
+    let first = Uuid::new_v4();
+    let turn = h.prompt_as(first, "Write the docs");
+    let request = h.next().await;
+
+    // The turn runs: the first edit stops it and waits behind it; the second comes after the first.
+    let edit = h.edit(first, Uuid::new_v4(), "Write the docs in English");
+    assert_eq!(h.next().await["method"], "session/cancel");
+    wait_for_queue(&h, 1).await;
+    let second = h
+        .edit(first, Uuid::new_v4(), "Write the docs in Dutch")
+        .await
+        .unwrap();
+    assert!(refused(&second));
+    // Nor can the waiting edit be steered into the turn it stops.
+    let queued = h.queued().await;
+    let steered = h.hub.steer_queued(h.id, json!({"id": queued[0]})).await;
+    assert!(steered.is_err());
+
+    h.respond(&request, json!({"stopReason": "cancelled"}))
+        .await;
+    turn.await.unwrap().unwrap();
+    let request = h.next().await;
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::EDITED_LINE, "Write the docs in English"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    edit.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_of_a_message_a_newer_one_followed_stops_nothing() {
+    let mut h = Harness::ready().await;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let turn = h.prompt_as(first, "Run the tests");
+    let request = h.next().await;
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+    let newer = h.prompt_as(second, "Then fix what fails");
+    let running = h.next().await;
+
+    let edit = h
+        .edit(first, Uuid::new_v4(), "Run the unit tests")
+        .await
+        .unwrap();
+    assert!(refused(&edit));
+    // The newer turn runs on, uncancelled: the hub sent the agent nothing more.
+    assert!(h.to_agent.try_recv().is_err());
+    h.respond(&running, json!({"stopReason": "end_turn"})).await;
+    newer.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_before_its_message_reached_the_agent_keeps_the_message_from_it() {
+    let mut h = Harness::ready().await;
+    let first = Uuid::new_v4();
+    h.hub.send_gate.on.store(true, Ordering::SeqCst);
+    let turn = h.prompt_as(first, "Deploy to production");
+    h.hub.send_gate.reached.notified().await;
+    h.hub.send_gate.on.store(false, Ordering::SeqCst);
+
+    // Edited while the first message's turn is reserved but not sent: the cancel would reach the agent first.
+    let edit = h.edit(first, Uuid::new_v4(), "Deploy to staging");
+    assert_eq!(h.next().await["method"], "session/cancel");
+    wait_for_queue(&h, 1).await;
+    h.hub.send_gate.released.notify_one();
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "cancelled");
+
+    // The agent never gets the first message: the next prompt it sees is the edit.
+    let request = h.next().await;
+    assert_eq!(request["method"], "session/prompt");
+    assert_eq!(
+        prompt_text(&request),
+        [crate::session::EDITED_LINE, "Deploy to staging"]
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    edit.await.unwrap().unwrap();
+}

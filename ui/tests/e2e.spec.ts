@@ -854,6 +854,23 @@ test('edits the last message, with the earlier version and its reply folded unde
   await expect(page.getByTestId('earlier-versions').getByTestId('message-user')).toHaveCount(2);
 });
 
+
+test('a card the user acts on stays in the chat when the turn that made it is folded under an edit', async ({ page }) => {
+  await createSession(page, 'Highlight: Re-run the nightly job');
+  await expect(page.getByTestId('highlight-card')).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  await startEditing(page);
+  // An edit is text alone: no images to add while editing.
+  await expect(page.getByRole('button', { name: 'Add images' })).toHaveCount(0);
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Think between tools');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add images' })).toBeVisible();
+  await expect(userMessages(page)).toHaveCount(1);
+  await expect(page.getByTestId('highlight-card')).toHaveCount(1);
+  await expect(page.getByTestId('highlight-card')).toBeVisible();
+});
+
 test('an edit of a message whose reply is running stops the reply first', async ({ page }) => {
   await createSession(page, 'Stop me in sloppod');
   await expect(permissionCard(page)).toBeVisible();
