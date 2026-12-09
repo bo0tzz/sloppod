@@ -1,0 +1,351 @@
+//! Streams to what a session's pod serves (ADR 34): a port on its localhost, or a file in its workspace. The runtime
+//! asks over the link (`OpenStream`); the supervisor opens the port or file, then dials a WebSocket back here, one per
+//! stream, which is handed to the request awaiting it.
+
+// `show_user` and the preview proxy, which come next, are what open streams; until then nothing does.
+#![allow(dead_code)]
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures::stream::BoxStream;
+use futures::{Sink, SinkExt, Stream, StreamExt};
+use sloppod_contracts::{BadPath, WORKSPACE, workspace_path};
+use sloppod_protocol::link::{FileHeader, FileRequest, FileStamp, StreamTarget};
+use sloppod_session::agent::StreamRefused;
+use sloppod_state::streams::DialbackError;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use uuid::Uuid;
+
+use crate::{AppState, db};
+
+/// How much a port stream buffers each way.
+const BUFFER: usize = 64 << 10;
+
+/// Why a stream couldn't be had.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StreamError {
+    #[error(transparent)]
+    Refused(#[from] StreamRefused),
+    #[error(transparent)]
+    Dialback(#[from] DialbackError),
+    #[error(transparent)]
+    Path(#[from] BadPath),
+    /// A file stream that didn't follow its protocol, or ended before it closed.
+    #[error("the file's stream broke off: {0}")]
+    Broken(String),
+}
+
+/// A file the agent names, as a path relative to the workspace root: absolute under it, or relative to the session's
+/// working directory.
+pub fn named_file(session: &db::SessionRow, path: &str) -> Result<String, BadPath> {
+    workspace_path(path, crate::link::work_dir(session))
+}
+
+/// A file as read from the pod.
+pub enum FileRead {
+    /// It matches the copy the runtime has.
+    Unchanged,
+    /// Its size and mtime, then its bytes.
+    Changed {
+        stamp: FileStamp,
+        bytes: BoxStream<'static, Result<Bytes, StreamError>>,
+    },
+}
+
+/// A stream to `port` on the session's pod's localhost, carrying bytes both ways until either end closes. Shutting
+/// down its write half ends the stream.
+pub async fn open_port(
+    state: &AppState,
+    session: Uuid,
+    port: u16,
+) -> Result<DuplexStream, StreamError> {
+    let socket = open(state, session, StreamTarget::Port(port)).await?;
+    Ok(bridge(socket, state.connections.pod_streams.open()))
+}
+
+/// Reads `path` (relative to the workspace root) from the session's pod, or only hears it's unchanged when it still
+/// matches `unless`.
+pub async fn read_file(
+    state: &AppState,
+    session: Uuid,
+    path: &str,
+    unless: Option<FileStamp>,
+) -> Result<FileRead, StreamError> {
+    let path = workspace_path(path, WORKSPACE)?;
+    let socket = open(
+        state,
+        session,
+        StreamTarget::File(FileRequest { path, unless }),
+    )
+    .await?;
+    file(socket, state.connections.pod_streams.open()).await
+}
+
+async fn open(
+    state: &AppState,
+    session: Uuid,
+    target: StreamTarget,
+) -> Result<WebSocket, StreamError> {
+    let agent = state
+        .hub
+        .agent(session)
+        .await
+        .ok_or(StreamRefused::Unlinked)?;
+    let expected = state.dialbacks.expect(session);
+    agent.open_stream(expected.id, target)?;
+    Ok(expected.arrive().await?)
+}
+
+/// Where a pod dials back a stream it was asked for, authenticated with its token as the link is.
+pub async fn dialback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let session = match crate::link::calling_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(refused) => return refused.into_response(),
+    };
+    if !state.dialbacks.awaited(id, session) {
+        return (StatusCode::NOT_FOUND, "no such stream is awaited").into_response();
+    }
+    ws.on_upgrade(move |socket| async move {
+        if state.dialbacks.claim(id, session, socket).is_err() {
+            tracing::info!(%session, %id, "a stream came back after its request gave up");
+        }
+    })
+}
+
+/// The frames a stream's WebSocket carries, whatever carries them.
+trait Frames:
+    Stream<Item = Result<Message, axum::Error>> + Sink<Message, Error = axum::Error> + Send + Unpin
+{
+}
+
+impl<T> Frames for T where
+    T: Stream<Item = Result<Message, axum::Error>>
+        + Sink<Message, Error = axum::Error>
+        + Send
+        + Unpin
+{
+}
+
+/// Copies a port stream's binary frames to and from a duplex pipe, until either end closes.
+fn bridge(socket: impl Frames + 'static, open: impl Send + 'static) -> DuplexStream {
+    let (ours, theirs) = tokio::io::duplex(BUFFER);
+    tokio::spawn(async move {
+        let _open = open;
+        let (mut sink, mut frames) = socket.split();
+        let (mut reader, mut writer) = tokio::io::split(ours);
+        let up = async {
+            let mut buf = vec![0; BUFFER];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let frame = Message::Binary(Bytes::copy_from_slice(&buf[..n]));
+                        if sink.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = sink.send(Message::Close(None)).await;
+        };
+        let down = async {
+            while let Some(Ok(frame)) = frames.next().await {
+                match frame {
+                    Message::Binary(bytes) => {
+                        if writer.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+            let _ = writer.shutdown().await;
+        };
+        tokio::select! {
+            () = up => {}
+            () = down => {}
+        }
+    });
+    theirs
+}
+
+/// Reads a file stream: its header, then its bytes until it closes.
+/// `open` is held while the bytes are read.
+async fn file(
+    mut socket: impl Frames + 'static,
+    open: impl Send + 'static,
+) -> Result<FileRead, StreamError> {
+    let header = loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                break serde_json::from_str::<FileHeader>(&text)
+                    .map_err(|e| StreamError::Broken(format!("its header: {e}")))?;
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(_)) | None => return Err(StreamError::Broken("no header".into())),
+            Some(Err(e)) => return Err(StreamError::Broken(e.to_string())),
+        }
+    };
+    let stamp = match header {
+        FileHeader::Unchanged => return Ok(FileRead::Unchanged),
+        FileHeader::Changed(stamp) => stamp,
+    };
+    let bytes = futures::stream::unfold(Some((socket, open)), |held| async move {
+        let (mut socket, open) = held?;
+        loop {
+            return match socket.next().await {
+                Some(Ok(Message::Binary(bytes))) => Some((Ok(bytes), Some((socket, open)))),
+                Some(Ok(Message::Close(_))) => None,
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => Some((Err(StreamError::Broken(e.to_string())), None)),
+                None => Some((Err(StreamError::Broken("it ended unclosed".into())), None)),
+            };
+        }
+    })
+    .boxed();
+    Ok(FileRead::Changed { stamp, bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures::channel::mpsc;
+
+    use super::*;
+
+    /// One end of a WebSocket, as channels of frames.
+    struct End {
+        rx: mpsc::UnboundedReceiver<Message>,
+        tx: mpsc::UnboundedSender<Message>,
+    }
+
+    fn pair() -> (End, End) {
+        let (a_tx, a_rx) = mpsc::unbounded();
+        let (b_tx, b_rx) = mpsc::unbounded();
+        (End { rx: a_rx, tx: b_tx }, End { rx: b_rx, tx: a_tx })
+    }
+
+    impl Stream for End {
+        type Item = Result<Message, axum::Error>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.rx.poll_next_unpin(cx).map(|m| m.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for End {
+        type Error = axum::Error;
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.tx.unbounded_send(item).map_err(axum::Error::new)
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.tx.close_channel();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_port_stream_carries_bytes_both_ways_until_the_pod_closes_it() {
+        let (runtime, mut pod) = pair();
+        let mut stream = bridge(runtime, ());
+        stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let Some(Message::Binary(sent)) = pod.next().await.map(Result::unwrap) else {
+            panic!("no frame");
+        };
+        assert_eq!(&sent[..], b"GET / HTTP/1.1\r\n\r\n");
+        pod.send(Message::Binary(Bytes::from_static(b"HTTP/1.1 200 OK\r\n")))
+            .await
+            .unwrap();
+        pod.send(Message::Close(None)).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer, b"HTTP/1.1 200 OK\r\n");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_port_stream_closes_it() {
+        let (runtime, mut pod) = pair();
+        drop(bridge(runtime, ()));
+        assert!(matches!(
+            pod.next().await.map(Result::unwrap),
+            Some(Message::Close(_))
+        ));
+    }
+
+    async fn header(pod: &mut End, header: FileHeader) {
+        let text = serde_json::to_string(&header).unwrap();
+        pod.send(Message::Text(text.into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_stream_says_unchanged_or_gives_the_stamp_and_bytes() {
+        let (runtime, mut pod) = pair();
+        header(&mut pod, FileHeader::Unchanged).await;
+        assert!(matches!(file(runtime, ()).await, Ok(FileRead::Unchanged)));
+
+        let (runtime, mut pod) = pair();
+        let stamp = FileStamp { size: 6, mtime: 42 };
+        header(&mut pod, FileHeader::Changed(stamp)).await;
+        for piece in ["abc", "def"] {
+            pod.send(Message::Binary(Bytes::from_static(piece.as_bytes())))
+                .await
+                .unwrap();
+        }
+        pod.send(Message::Close(None)).await.unwrap();
+        let Ok(FileRead::Changed { stamp: got, bytes }) = file(runtime, ()).await else {
+            panic!("no file");
+        };
+        assert_eq!(got, stamp);
+        let bytes: Vec<_> = bytes.map(Result::unwrap).collect().await;
+        assert_eq!(bytes.concat(), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn a_file_stream_cut_off_is_an_error_not_a_short_file() {
+        let (runtime, mut pod) = pair();
+        header(
+            &mut pod,
+            FileHeader::Changed(FileStamp { size: 6, mtime: 1 }),
+        )
+        .await;
+        pod.send(Message::Binary(Bytes::from_static(b"abc")))
+            .await
+            .unwrap();
+        drop(pod);
+        let Ok(FileRead::Changed { bytes, .. }) = file(runtime, ()).await else {
+            panic!("no file");
+        };
+        let read: Vec<_> = bytes.collect().await;
+        assert!(matches!(read.last(), Some(Err(StreamError::Broken(_)))));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_named_file_is_read_from_the_session_s_working_directory(pool: sqlx::PgPool) {
+        let id = sloppod_db::test_util::session(&pool, "dev").await;
+        let mut session = db::get_session(&pool, id).await.unwrap().unwrap();
+        assert_eq!(named_file(&session, "out.png").unwrap(), "work/out.png");
+        assert_eq!(
+            named_file(&session, "/workspace/repo/out.png").unwrap(),
+            "repo/out.png"
+        );
+        session.repo = Some("o/r".into());
+        assert_eq!(named_file(&session, "out.png").unwrap(), "repo/out.png");
+        assert!(named_file(&session, "../work/x").is_err());
+    }
+}

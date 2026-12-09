@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sloppod_base::api_error::{ApiError, ErrorKind};
-use sloppod_protocol::link::{AgentReady, GitIdentities, ToSupervisor};
+use sloppod_protocol::link::{AgentReady, GitIdentities, StreamTarget, ToSupervisor};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -98,6 +98,8 @@ pub struct AgentConn {
     git_identities: std::sync::atomic::AtomicBool,
     /// The supervisor writes sealed files into checkouts (ADR 36); older ones don't.
     write_files: std::sync::atomic::AtomicBool,
+    /// The supervisor opens streams to ports and files (ADR 34); older ones don't.
+    streams: std::sync::atomic::AtomicBool,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
     up: std::sync::atomic::AtomicBool,
 }
@@ -117,6 +119,7 @@ impl AgentConn {
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
             write_files: std::sync::atomic::AtomicBool::new(false),
+            streams: std::sync::atomic::AtomicBool::new(false),
             up: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -277,6 +280,29 @@ impl AgentConn {
         self.write_files.store(true, Ordering::Relaxed);
     }
 
+    pub fn allow_streams(&self) {
+        self.streams.store(true, Ordering::Relaxed);
+    }
+
+    /// Asks the supervisor to open a stream (ADR 34), which it dials back with `id`, or answers `StreamFailed`.
+    pub fn open_stream(&self, id: Uuid, target: StreamTarget) -> Result<(), StreamRefused> {
+        if !self.streams.load(Ordering::Relaxed) {
+            return Err(StreamRefused::TooOld);
+        }
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(StreamRefused::Starting);
+        }
+        if self.is_closed()
+            || self
+                .tx
+                .send(ToSupervisor::OpenStream { id, target })
+                .is_err()
+        {
+            return Err(StreamRefused::Unlinked);
+        }
+        Ok(())
+    }
+
     /// The supervisor has the agent up: attached to a running one, or started a new one.
     pub fn set_up(&self) {
         self.up.store(true, Ordering::SeqCst);
@@ -382,4 +408,17 @@ pub async fn from_agent(hub: &Arc<Hub>, session_id: Uuid, agent: &Arc<AgentConn>
     } else {
         agent.handle_response(&message);
     }
+}
+
+/// Why the supervisor wasn't asked to open a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StreamRefused {
+    #[error(
+        "the session's pod is too old to open streams; it gets a newer one when it's next recreated"
+    )]
+    TooOld,
+    #[error("the session's pod is still starting")]
+    Starting,
+    #[error("the session's pod isn't connected to sloppod right now")]
+    Unlinked,
 }

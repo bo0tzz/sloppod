@@ -335,6 +335,12 @@ fn register_replica(meter: &Meter, state: &AppState) {
         "{connection}",
         Box::new(|state| state.connections.mcp_streams.get()),
     );
+    gauge(
+        "sloppod.runtime.pod_streams",
+        "How many streams from session pods to their ports and files are open to the replica",
+        "{connection}",
+        Box::new(|state| state.connections.pod_streams.get()),
+    );
 }
 
 #[cfg(test)]
