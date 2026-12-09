@@ -15,12 +15,14 @@ begin
         n := 8;
         renamed := 'branch-' || left(hex, n);
         -- A definition's name is at most 32 characters, so up to 25 of its id's; past those, the first 8 and a count.
-        while n < 25 and exists (select 1 from capability_definitions where owner = d.owner and name = renamed) loop
+        while n < 25 and (exists (select 1 from capability_definitions where owner = d.owner and name = renamed)
+                or exists (select 1 from standing_approvals where owner = d.owner and target = renamed)) loop
             n := n + 1;
             renamed := 'branch-' || left(hex, n);
         end loop;
         n := 1;
-        while exists (select 1 from capability_definitions where owner = d.owner and name = renamed) loop
+        while (exists (select 1 from capability_definitions where owner = d.owner and name = renamed)
+                or exists (select 1 from standing_approvals where owner = d.owner and target = renamed)) loop
             renamed := 'branch-' || left(hex, 8) || '-' || n;
             n := n + 1;
         end loop;

@@ -255,25 +255,33 @@ impl ProposalKind for GrantRequest {
         } else {
             params
         };
-        let giving = self.giving(session, wanted, &params).await?;
-        // A raise to force-push names the very grant it raises, by its row, so approving it can't raise another.
-        let raises = if giving.raises && wanted == capability::BRANCH {
+        // A branch is told apart by the grant of it the session holds now, read with its row, not by the session as
+        // it was read: a raise to force-push names the very grant it was told apart by, so approving it can't raise
+        // one granted since.
+        let (giving, raises) = if wanted == capability::BRANCH {
             let id: Uuid = session.session_id.parse().map_err(err)?;
             let (repo, branch) = (
-                giving.grant.param("repo").unwrap_or_default(),
-                giving.grant.param("branch").unwrap_or_default(),
+                params["repo"].as_str().unwrap_or_default(),
+                params["branch"].as_str().unwrap_or_default(),
             );
-            let held = db::held_branch_grant(&self.db, id, repo, branch)
+            let live = db::live_branch_grant(&self.db, id, repo, branch)
                 .await
                 .map_err(err)?;
-            // Gone since the session was read: there's nothing to raise, and this was never a request for a new grant.
-            Some(held.ok_or_else(|| {
-                Error::new(format!(
-                    "the grant of `{branch}` on {repo} was revoked or ran out just now; ask again for what you need"
-                ))
-            })?)
+            let mut now = session.clone();
+            now.grants.retain(|g| {
+                !(g.capability == capability::BRANCH
+                    && g.param("repo").is_some_and(|r| same_repo(r, repo))
+                    && g.param("branch") == Some(branch))
+            });
+            if let Some((_, held)) = &live {
+                now.grants
+                    .push(Grant::new(capability::BRANCH, held.clone()));
+            }
+            let giving = self.giving(&now, wanted, &params).await?;
+            let raises = live.filter(|_| giving.raises).map(|(row, _)| row);
+            (giving, raises)
         } else {
-            None
+            (self.giving(session, wanted, &params).await?, None)
         };
         let expires_at = match &arguments["expires_in"] {
             Value::Null => None,

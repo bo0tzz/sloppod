@@ -105,6 +105,15 @@ mod migration_tests {
         .await
         .unwrap();
 
+        // A name a standing approval of the owner's names already isn't free: it would approve requests for this one.
+        sqlx::query(
+            "insert into standing_approvals (id, owner, kind, target) \
+             values ($1, 'dev', 'sloppod.grant.request', 'branch-0123abcde')",
+        )
+        .bind(Uuid::now_v7())
+        .execute(&db)
+        .await
+        .unwrap();
         let graph = Uuid::now_v7();
         sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'plan')")
             .bind(graph)
@@ -140,7 +149,7 @@ mod migration_tests {
             .await
             .unwrap();
 
-        let renamed = "branch-0123abcde";
+        let renamed = "branch-0123abcdef";
         let scalar = |query: &'static str| {
             let db = db.clone();
             async move {
@@ -163,8 +172,8 @@ mod migration_tests {
             renamed
         );
         assert_eq!(
-            scalar("select target from standing_approvals").await,
-            renamed
+            scalar("select string_agg(target, ',' order by target) from standing_approvals").await,
+            "branch-0123abcde,branch-0123abcdef"
         );
         assert_eq!(
             scalar("select name from capability_definitions where id = '0123abcd-ef01-7000-8000-000000000001'").await,
@@ -2958,18 +2967,18 @@ pub async fn replace_work_grant(
         > 0)
 }
 
-/// The row of the session's live grant of `branch` on `repo` held without force-push, which a request to raise it to
-/// force-push names (ADR 2, 2026-12-09).
-pub async fn held_branch_grant(
+/// The row and params of the session's live grant of `branch` on `repo`, if it holds one: what a request for that
+/// branch is told apart by, and the row a raise to force-push names (ADR 2, 2026-12-09).
+pub async fn live_branch_grant(
     db: &PgPool,
     session: Uuid,
     repo: &str,
     branch: &str,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "select id from session_grants where session_id = $1 and capability = 'branch' \
+) -> sqlx::Result<Option<(Uuid, Value)>> {
+    sqlx::query_as(
+        "select id, params from session_grants where session_id = $1 and capability = 'branch' \
          and lower(params->>'repo') = lower($2) and params->>'branch' = $3 \
-         and (params->>'force') is distinct from 'true' and (expires_at is null or expires_at > now())",
+         and (expires_at is null or expires_at > now())",
     )
     .bind(session)
     .bind(repo)

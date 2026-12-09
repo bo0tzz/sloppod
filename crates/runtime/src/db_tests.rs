@@ -1971,23 +1971,25 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
         .await
         .unwrap();
     };
-    // Revoked after the session was read but before the raise was prepared, it's refused rather than asked for as a new
-    // grant with force-push.
+    // A request is told apart by the grant the session holds when it's prepared, not as the session was read. Revoked
+    // after the read, it's a request for the branch afresh, with force-push, which is what its approver sees.
     let stale = context().await;
+    let raise_args = json!({"capability": "branch", "params": {"repo": "o/r", "branch": "feat/y", "force": true}, "reason": "r"});
     revoke().await;
-    let refused_raise = kind
-        .prepare(
-            &stale,
-            json!({"capability": "branch", "params": {"repo": "o/r", "branch": "feat/y", "force": true}, "reason": "r"}),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        refused_raise.0.contains("revoked or ran out just now"),
-        "{}",
-        refused_raise.0
-    );
+    let afresh = kind.prepare(&stale, raise_args.clone()).await.unwrap();
+    assert!(afresh["raises"].is_null(), "{afresh}");
+    // Revoked and granted again after the read, the raise names the grant there is now, the one it was told apart by.
     assert!(db::grant_branch(&db, id, &other, None).await.unwrap());
+    let regranted = kind.prepare(&stale, raise_args).await.unwrap();
+    let now: Option<Uuid> = sqlx::query_scalar(
+        "select id from session_grants where session_id = $1 and params->>'branch' = 'feat/y'",
+    )
+    .bind(id)
+    .fetch_optional(&db)
+    .await
+    .unwrap();
+    assert_eq!(regranted["raises"], json!(now));
+    assert_ne!(regranted["raises"], raise["raises"]);
     // Revoked, whether the executor's snapshot is from before or after.
     let before = context().await;
     revoke().await;
