@@ -4194,6 +4194,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "flate2",
+ "futures",
  "graphql-parser",
  "serde",
  "serde_json",

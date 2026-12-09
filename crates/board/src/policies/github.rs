@@ -89,6 +89,9 @@ impl GitHubPolicy {
         push: &Push,
     ) -> Result<Option<String>> {
         let mut pushed: Option<pack::Commits> = None;
+        // Envoy waits 10 seconds for the whole decision (ADR 11), which also reads tokens and auto-merge: asking
+        // GitHub about ancestry gets at most this long across the push's refs, and what's unanswered is unknown.
+        let deadline = tokio::time::Instant::now() + ASK_ANCESTRY_FOR;
         for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new) {
             let Some((granted, right)) = name
                 .strip_prefix("refs/heads/")
@@ -118,7 +121,7 @@ impl GitHubPolicy {
             });
             let descends =
                 |commit: String| async move { app.descends_from(repo, old, &commit).await };
-            match pack::fast_forward(pushed, old, new, descends)
+            match pack::fast_forward(pushed, old, new, descends, deadline)
                 .await
                 .map_err(err)?
             {
@@ -523,6 +526,10 @@ fn proposal_hint(what: &str, session: &SessionContext) -> String {
 
 /// How long finding a read token may take, well inside Envoy's 10 s limit on the whole decision.
 const READ_TOKEN_BUDGET: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// How long asking GitHub whether a push to a granted branch is a fast-forward may take, leaving the rest of Envoy's
+/// 10 s for the push's token and its auto-merge checks.
+const ASK_ANCESTRY_FOR: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// The first token `mint` gives for `repos`, tried in order, or `None` if none does within `budget`. Each attempt can
 /// take a while when GitHub is slow, and Envoy gives up on the whole decision after 10 s; reading unauthenticated

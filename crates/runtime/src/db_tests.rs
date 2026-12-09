@@ -1853,7 +1853,7 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
     credentials
         .add_github_client("dev", crate::credentials::GITHUB_APP, json!({}), app)
         .await;
-    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials);
+    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials.clone());
     let id = session(&db, "dev").await;
     db::add_grant(
         &db,
@@ -1947,6 +1947,37 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
             .contains("already has")
     );
 
+    // A pull request from a granted branch isn't set to merge with it: others push there on GitHub.
+    let opening = crate::proposals::PullRequest::new(credentials.clone())
+        .prepare(
+            &context().await,
+            json!({"title": "t", "body": "", "head": "renovate/x", "auto_merge": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(opening.0.contains("propose_merge"), "{}", opening.0);
+    // Nor when it opens, if an edit asked for it: an open pull request from that branch is reused as it is.
+    fake.set_head("renovate/x", "abc1234");
+    let opened = crate::proposals::PullRequest::new(credentials.clone())
+        .execute(
+            &context().await,
+            Uuid::now_v7(),
+            &json!({
+                "repo": "o/r", "base": "main", "default_branch": "main", "head": "renovate/x",
+                "head_sha": "abc1234", "title": "t", "body": "", "draft": false, "auto_merge": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["number"], 640);
+    assert_eq!(opened["auto_merge"], false);
+    assert!(
+        opened["message"]
+            .as_str()
+            .unwrap()
+            .contains("propose_merge"),
+        "{opened}"
+    );
     // Only a person grants a branch: no standing approval covers it.
     assert!(kind.standing_target(Some("branch")).is_err());
     assert!(!kind.standing_approves(&pull) && !kind.standing_approves(&forced));

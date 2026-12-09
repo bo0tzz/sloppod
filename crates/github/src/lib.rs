@@ -2226,6 +2226,14 @@ pub mod tests {
             self.pulls.lock().unwrap().push((number, head, false));
         }
 
+        /// Points a branch of `o/r` at `sha`.
+        pub fn set_head(&self, branch: &str, sha: &str) {
+            self.heads
+                .lock()
+                .unwrap()
+                .insert(branch.to_owned(), sha.to_owned());
+        }
+
         /// Adds commits to GitHub, each child after its parent.
         pub fn add_commits(&self, commits: &[(&str, &[&str])]) {
             let mut known = self.commits.lock().unwrap();

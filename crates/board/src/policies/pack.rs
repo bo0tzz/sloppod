@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use flate2::{Decompress, FlushDecompress, Status};
+use futures::StreamExt;
 use sha1::{Digest, Sha1};
 
 /// The commits a pack carries, each with its parents.
@@ -24,8 +25,9 @@ const LARGEST: usize = 4 << 20;
 /// At most this many bytes, inflated or rebuilt from deltas, are read from one push in all: what's past it is left
 /// unread, so its commits count as unknown and the push is refused.
 const READ_AT_MOST: usize = 16 << 20;
-/// At most this many commits the pushed ones build on are asked about.
+/// At most this many commits the pushed ones build on are asked about, this many at a time.
 const ASKED: usize = 20;
+const AT_ONCE: usize = 5;
 
 /// Reads the commits from what follows a push's commands: its push options, if any, then the pack. As much is read as
 /// is there; a pack cut short, or an object that can't be read, ends the reading there.
@@ -108,12 +110,14 @@ pub fn commits(after_commands: &[u8]) -> Commits {
 
 /// Whether moving a branch from `old` to `new` only adds to its history: `Some(true)` if `old` is in `new`'s history,
 /// `Some(false)` if it isn't, `None` if that can't be told. `descends(ancestor, commit)` asks GitHub whether `commit`
-/// has `ancestor` in its history, `None` when either isn't there.
+/// has `ancestor` in its history, `None` when either isn't there. What isn't answered by `deadline` is unknown: the
+/// proxy has to decide before Envoy gives up on it (ADR 11).
 pub async fn fast_forward<F, Fut>(
     pushed: &Commits,
     old: &str,
     new: &str,
     descends: F,
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<Option<bool>>
 where
     F: Fn(String) -> Fut,
@@ -136,11 +140,18 @@ where
         }
     }
     let mut unknown = built_on.len() > ASKED;
-    for commit in built_on.into_iter().take(ASKED) {
-        match descends(commit).await? {
-            Some(true) => return Ok(Some(true)),
-            Some(false) => {}
-            None => unknown = true,
+    let mut answers = futures::stream::iter(built_on.into_iter().take(ASKED))
+        .map(descends)
+        .buffer_unordered(AT_ONCE);
+    loop {
+        match tokio::time::timeout_at(deadline, answers.next()).await {
+            Err(_) => return Ok(None),
+            Ok(None) => break,
+            Ok(Some(answer)) => match answer? {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => {}
+                None => unknown = true,
+            },
         }
     }
     Ok((!unknown).then_some(false))
@@ -483,6 +494,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn tells_a_fast_forward_from_a_rewrite() {
+        let later = || tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         let (old, base, other) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
         let (a, a_sha) = commit(&[&old], "a\n");
         let (b, b_sha) = commit(&[&base], "b\n");
@@ -501,7 +513,11 @@ pub(crate) mod tests {
         let ff = |new: String| {
             let pushed = &pushed;
             let old = old.clone();
-            async move { fast_forward(pushed, &old, &new, github).await.unwrap() }
+            async move {
+                fast_forward(pushed, &old, &new, github, later())
+                    .await
+                    .unwrap()
+            }
         };
         assert_eq!(ff(a_sha).await, Some(true));
         assert_eq!(ff(b_sha).await, Some(true));
@@ -512,8 +528,22 @@ pub(crate) mod tests {
         let (c, c_sha) = commit(&[&other], "c\n");
         let pushed = commits(&pack(&[Entry::Whole(COMMIT, c)]));
         assert_eq!(
-            fast_forward(&pushed, &old, &c_sha, github).await.unwrap(),
+            fast_forward(&pushed, &old, &c_sha, github, later())
+                .await
+                .unwrap(),
             Some(false)
+        );
+        // GitHub not answering by the deadline: unknown, rather than a wait past it.
+        let slow = |_: String| async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(Some(true))
+        };
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
+        assert_eq!(
+            fast_forward(&pushed, &old, &c_sha, slow, soon)
+                .await
+                .unwrap(),
+            None
         );
         // A commit neither in the pack nor on GitHub can't be told.
         assert_eq!(ff("4".repeat(40)).await, None);
