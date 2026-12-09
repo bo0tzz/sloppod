@@ -61,5 +61,7 @@ What changed:
 - The runtime no longer sets `CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0`, so Claude Code asks for updates again and prose
   before a tool call shows at least as a summary in a thought.
 - The session prompt tells the agent to put what the user must read in its turn's last message, after its last tool call
-  (`finish_session` included), and an eval case (`reply/answer-after-closing-tools`) checks it on Claude Opus 5.5 with
-  thinking as sessions run it.
+  (`finish_session` included). The eval case `reply/answer-after-closing-tools` (dev/evals) asks the question from
+  `cb11238e` of Claude Opus 5.5 through Claude Code, as a session runs it: without the line, 4 runs in 10 lost the answer
+  this way ("I've answered your question above"); with it, none in 10. Its control, `reply/control-still-finishes`, still
+  calls `finish_session` in every run.

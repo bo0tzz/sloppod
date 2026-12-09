@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PREFIX = 'mcp__sloppod__';
-// How many replies of the agent's a case runs to at most: enough to look around before it acts.
+// How many replies of the agent's a case runs to at most, unless it says (`steps`): enough to look around before it acts.
 export const STEPS = 8;
 // Claude Code's own tools a case's agent has, besides sloppod's: what sessions mostly use, all of them simulated.
 const TOOLS = 'Bash,Read,Edit,Write,ToolSearch';
@@ -90,7 +90,7 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
     '--verbose',
-    '--max-turns', String(STEPS),
+    '--max-turns', String(c.steps ?? STEPS),
     '--permission-mode', 'bypassPermissions',
     '--tools', TOOLS,
     '--append-system-prompt', texts.session,
