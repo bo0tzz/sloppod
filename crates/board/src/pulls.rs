@@ -708,10 +708,10 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
         }
     }
-    if before.as_ref() != Some(&now) {
-        if let Some(row) = save(&state.db, pull, claim, &now, highlight.as_deref()).await? {
-            state.hub.broadcast_highlight(&row.to_api());
-        }
+    if before.as_ref() != Some(&now)
+        && let Some(row) = save(&state.db, pull, claim, &now, highlight.as_deref()).await?
+    {
+        state.hub.broadcast_highlight(&row.to_api());
     }
     // Recorded once saved, so a restart doesn't record them twice.
     if let Some(result) = settled(before.as_ref(), &now) {
