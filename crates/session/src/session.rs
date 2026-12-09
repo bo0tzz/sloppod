@@ -1644,42 +1644,61 @@ impl Hub {
     /// The session as the API and its UIs see it: its row, with what its owner stored of what only it knows live
     /// (ADR 38), so any replica can serve it.
     pub async fn session_api(&self, row: &crate::db::SessionRow) -> sloppod_protocol::api::Session {
-        let mut session = row.to_api();
-        session.unschedulable = self
-            .unschedulable
-            .lock()
-            .expect("hub lock")
-            .get(&row.id)
-            .cloned();
-        session.read_seq = self
-            .store
-            .read_seq(row.id, &row.owner)
+        self.sessions_api(std::slice::from_ref(row))
             .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(session = %row.id, error = %e, "reading the session's read position");
-                None
-            });
-        session.waiting.highlights = self.store.open_highlights(row.id).await.unwrap_or_else(|e| {
-            tracing::warn!(session = %row.id, error = %e, "counting the session's open highlights");
-            0
-        });
-        session.waiting.secrets = self.store.open_secret_requests(row.id).await.unwrap_or_else(|e| {
-            tracing::warn!(session = %row.id, error = %e, "counting the session's open secret requests");
-            0
-        });
-        session.waiting.proposals = self.store.pending_proposals(row.id).await.unwrap_or_else(|e| {
-            tracing::warn!(session = %row.id, error = %e, "counting the session's pending proposals");
-            0
-        });
-        session.work_item = self
-            .store
-            .work_item(row.id, &row.owner)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(session = %row.id, error = %e, "reading the session's work item");
-                None
-            });
-        session
+            .pop()
+            .expect("one session for one row")
+    }
+
+    /// [`Hub::session_api`] of each of `rows`, in their order, reading what the rows don't hold in two queries per owner
+    /// rather than several per session. Each query failing leaves only what it reads out.
+    pub async fn sessions_api(
+        &self,
+        rows: &[crate::db::SessionRow],
+    ) -> Vec<sloppod_protocol::api::Session> {
+        let mut extras = HashMap::new();
+        let mut work_items = HashMap::new();
+        let mut owners: Vec<&str> = rows.iter().map(|r| r.owner.as_str()).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        for owner in owners {
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .filter(|r| r.owner == owner)
+                .map(|r| r.id)
+                .collect();
+            match self.store.session_extras(&ids, owner).await {
+                Ok(found) => extras.extend(found),
+                Err(e) => {
+                    tracing::warn!(owner, sessions = ids.len(), error = %e, "reading what sessions wait on")
+                }
+            }
+            match self.store.session_work_items(&ids, owner).await {
+                Ok(found) => work_items.extend(found),
+                Err(e) => {
+                    tracing::warn!(owner, sessions = ids.len(), error = %e, "reading sessions' work items")
+                }
+            }
+        }
+        let unschedulable: HashMap<Uuid, String> = {
+            let reasons = self.unschedulable.lock().expect("hub lock");
+            rows.iter()
+                .filter_map(|r| Some((r.id, reasons.get(&r.id)?.clone())))
+                .collect()
+        };
+        rows.iter()
+            .map(|row| {
+                let mut session = row.to_api();
+                session.unschedulable = unschedulable.get(&row.id).cloned();
+                let extra = extras.get(&row.id).cloned().unwrap_or_default();
+                session.read_seq = extra.read_seq;
+                session.waiting.highlights = extra.highlights;
+                session.waiting.secrets = extra.secrets;
+                session.waiting.proposals = extra.proposals;
+                session.work_item = work_items.get(&row.id).cloned();
+                session
+            })
+            .collect()
     }
 
     /// Whether anything is going on in the session: a turn, messages waiting, a question or permission request the

@@ -555,19 +555,21 @@ pub async fn storage(state: &AppState, owner: &str) -> anyhow::Result<api::Stora
         .filter_map(|v| v.session_id.as_deref()?.parse().ok())
         .collect();
     let sessions = db::sessions_by_id(&state.db, &ids).await?;
-    let mut listed = Vec::new();
-    for (volume, session) in account(volumes, &sessions, owner) {
-        let session = match session {
-            Some(row) => Some(state.hub.session_api(row).await),
-            None => None,
-        };
-        listed.push(api::StoredVolume {
+    let accounted = account(volumes, &sessions, owner);
+    let rows: Vec<_> = accounted
+        .iter()
+        .filter_map(|(_, row)| row.cloned())
+        .collect();
+    let mut shown = state.hub.sessions_api(&rows).await.into_iter();
+    let listed = accounted
+        .into_iter()
+        .map(|(volume, row)| api::StoredVolume {
             // Its size now: what it asks for while the cluster is on its way to it (#479).
             capacity: volume.size(),
             name: volume.name,
-            session,
-        });
-    }
+            session: row.and_then(|_| shown.next()),
+        })
+        .collect();
     Ok(api::Storage { volumes: listed })
 }
 

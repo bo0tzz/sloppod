@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sloppod_protocol::api::{Phase, PlanProgress, WorkItemRef};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::db::{self, SessionRow};
@@ -12,25 +13,22 @@ use crate::db::{self, SessionRow};
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn get_session(&self, id: Uuid) -> sqlx::Result<Option<SessionRow>>;
-    /// How many of the session's proposals wait on the user's decision.
-    async fn pending_proposals(&self, _id: Uuid) -> sqlx::Result<usize> {
-        Ok(0)
+    /// What the rows of `ids` don't hold of how the API shows them to `owner` (`db::session_extras`); a session left
+    /// out has none.
+    async fn session_extras(
+        &self,
+        _ids: &[Uuid],
+        _owner: &str,
+    ) -> sqlx::Result<HashMap<Uuid, db::SessionExtras>> {
+        Ok(HashMap::new())
     }
-    /// How many of the session's highlights the user hasn't marked seen.
-    async fn open_highlights(&self, _id: Uuid) -> sqlx::Result<usize> {
-        Ok(0)
-    }
-    /// How many of the secrets the session's agent asked for wait on the user (ADR 36).
-    async fn open_secret_requests(&self, _id: Uuid) -> sqlx::Result<usize> {
-        Ok(0)
-    }
-    /// How far the owner has read the session (#48).
-    async fn read_seq(&self, _id: Uuid, _owner: &str) -> sqlx::Result<Option<i64>> {
-        Ok(None)
-    }
-    /// The work item the session is for (ADR 30).
-    async fn work_item(&self, _id: Uuid, _owner: &str) -> sqlx::Result<Option<WorkItemRef>> {
-        Ok(None)
+    /// The work items `ids` are for (`db::session_work_items`); a session left out has none.
+    async fn session_work_items(
+        &self,
+        _ids: &[Uuid],
+        _owner: &str,
+    ) -> sqlx::Result<HashMap<Uuid, WorkItemRef>> {
+        Ok(HashMap::new())
     }
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>>;
     /// Clears the session's declaration that it's done (`finish_session`), as something reaches its agent; says whether
@@ -167,24 +165,20 @@ impl SessionStore for PgStore {
         db::get_session(&self.0, id).await
     }
 
-    async fn pending_proposals(&self, id: Uuid) -> sqlx::Result<usize> {
-        db::pending_proposals(&self.0, id).await
+    async fn session_extras(
+        &self,
+        ids: &[Uuid],
+        owner: &str,
+    ) -> sqlx::Result<HashMap<Uuid, db::SessionExtras>> {
+        db::session_extras(&self.0, ids, owner).await
     }
 
-    async fn open_highlights(&self, id: Uuid) -> sqlx::Result<usize> {
-        db::open_highlights(&self.0, id).await
-    }
-
-    async fn open_secret_requests(&self, id: Uuid) -> sqlx::Result<usize> {
-        crate::secrets::open_count(&self.0, id).await
-    }
-
-    async fn read_seq(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<i64>> {
-        db::read_seq(&self.0, id, owner).await
-    }
-
-    async fn work_item(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<WorkItemRef>> {
-        db::session_work_item(&self.0, id, owner).await
+    async fn session_work_items(
+        &self,
+        ids: &[Uuid],
+        owner: &str,
+    ) -> sqlx::Result<HashMap<Uuid, WorkItemRef>> {
+        db::session_work_items(&self.0, ids, owner).await
     }
 
     async fn lock_egress(&self, id: Uuid) -> sqlx::Result<(EgressLock, Option<SessionRow>)> {
