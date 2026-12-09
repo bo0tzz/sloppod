@@ -1125,7 +1125,9 @@ async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
     };
     // Told under the pull request watch's claim.
     let replica = Uuid::now_v7();
-    sloppod_db::replicas::register(&db, replica, None).await.unwrap();
+    sloppod_db::replicas::register(&db, replica, None)
+        .await
+        .unwrap();
     let kind = sloppod_db::claims::kinds::PULL_WATCH;
     let claim = sloppod_db::claims::take(&db, kind, &["o/r#9".to_owned()], replica)
         .await
@@ -1134,11 +1136,17 @@ async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
     // GitHub can't say what the default branch is: nobody is told, and the watcher tries again.
     *fake.default_failing.lock().unwrap() = 1;
     pull_seen(&db, &hub, &fake, &merged_pull).await.unwrap();
-    assert!(merged(&db, &hub, &fake, &merged_pull, &receipt).await.is_err());
+    assert!(
+        merged(&db, &hub, &fake, &merged_pull, &receipt)
+            .await
+            .is_err()
+    );
     assert!(told_merged(&db, sharing.id).await.is_empty());
 
     // The merge ended the branch's post, but its files are still there to tell of.
-    merged(&db, &hub, &fake, &merged_pull, &receipt).await.unwrap();
+    merged(&db, &hub, &fake, &merged_pull, &receipt)
+        .await
+        .unwrap();
     let notices = told_merged(&db, sharing.id).await;
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("o/r#9"), "{}", notices[0]);
@@ -1152,7 +1160,9 @@ async fn a_merge_is_told_to_the_sessions_sharing_its_files(db: PgPool) {
     assert!(told_merged(&db, child.id).await.is_empty(), "one tree");
 
     // Told again, as by a replica that took the watch over before the merge was saved: nobody hears it twice.
-    merged(&db, &hub, &fake, &merged_pull, &receipt).await.unwrap();
+    merged(&db, &hub, &fake, &merged_pull, &receipt)
+        .await
+        .unwrap();
     assert_eq!(told_merged(&db, sharing.id).await.len(), 1);
 }
 
@@ -1187,6 +1197,14 @@ async fn a_merge_into_another_branch_is_not_told(db: PgPool) {
         state: "MERGED",
     };
     pull_seen(&db, &hub, &fake, &pull).await.unwrap();
-    merged(&db, &hub, &fake, &pull, &Receipt::claimed("pull_watch", 0, 0)).await.unwrap();
+    merged(
+        &db,
+        &hub,
+        &fake,
+        &pull,
+        &Receipt::claimed("pull_watch", 0, 0),
+    )
+    .await
+    .unwrap();
     assert!(told_merged(&db, sharing.id).await.is_empty());
 }

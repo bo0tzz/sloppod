@@ -1523,7 +1523,8 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
 }
 
 /// The merge watches running on this replica (ADR 38, class 2).
-static WATCHES: std::sync::LazyLock<Arc<claims::Watches>> = std::sync::LazyLock::new(Default::default);
+static WATCHES: std::sync::LazyLock<Arc<claims::Watches>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Runs a merge watch on proposal `id` under a claim of `kind` it holds for its life, unless it runs here already or
 /// another live replica holds it: every replica resumes the merge watches now and then, and a watch runs once in all.

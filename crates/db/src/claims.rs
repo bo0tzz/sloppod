@@ -634,7 +634,8 @@ mod tests {
         // A watch that runs until told to stop, then says whether it still held its claim.
         let started = Arc::new(Mutex::new(Vec::<(Uuid, Uuid)>::new()));
         let resume = |watches: Arc<Watches>, by: Uuid| {
-            let (db, rows, started, stop) = (db.clone(), rows.clone(), started.clone(), stop.clone());
+            let (db, rows, started, stop) =
+                (db.clone(), rows.clone(), started.clone(), stop.clone());
             async move {
                 let mut tasks = Vec::new();
                 for id in rows {
@@ -643,7 +644,11 @@ mod tests {
                         started.lock().unwrap().push((id, by));
                         let _ = stop.recv().await;
                         let held = still_held(&db2, "w", &id.to_string(), claim).await.unwrap();
-                        assert_eq!(held, by != a, "{id}: only the dead replica's claims are gone");
+                        assert_eq!(
+                            held,
+                            by != a,
+                            "{id}: only the dead replica's claims are gone"
+                        );
                     };
                     tasks.extend(watches.start(&db, by, "w", id, watch).await);
                 }
@@ -654,12 +659,20 @@ mod tests {
         assert_eq!(x.len() + y.len(), rows.len(), "one watch per row");
         let (x2, y2) = tokio::join!(resume(on_a.clone(), a), resume(on_b.clone(), b));
         assert!(x2.is_empty() && y2.is_empty(), "none started twice");
-        let on_a_rows: Vec<Uuid> = rows.iter().copied().filter(|id| on_a.running("w", *id)).collect();
+        let on_a_rows: Vec<Uuid> = rows
+            .iter()
+            .copied()
+            .filter(|id| on_a.running("w", *id))
+            .collect();
         assert_eq!(on_a_rows.len(), x.len());
 
         lapse(&db, a).await;
         let taken = resume(on_b.clone(), b).await;
-        assert_eq!(taken.len(), x.len(), "the dead replica's watches taken over");
+        assert_eq!(
+            taken.len(),
+            x.len(),
+            "the dead replica's watches taken over"
+        );
         assert!(on_a_rows.iter().all(|id| on_b.running("w", *id)));
 
         stop.send(()).unwrap();
@@ -667,11 +680,17 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(started.lock().unwrap().len(), rows.len() + on_a_rows.len());
-        assert!(rows.iter().all(|id| !on_a.running("w", *id) && !on_b.running("w", *id)));
+        assert!(
+            rows.iter()
+                .all(|id| !on_a.running("w", *id) && !on_b.running("w", *id))
+        );
         let left: i64 = sqlx::query_scalar("select count(*) from row_claims")
             .fetch_one(&db)
             .await
             .unwrap();
-        assert_eq!(left, on_a_rows.len() as i64, "the live replica's let go; the dead one's lapse");
+        assert_eq!(
+            left, 0,
+            "every claim let go, the dead replica's by the one that took them over"
+        );
     }
 }
