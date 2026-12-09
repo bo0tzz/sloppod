@@ -6503,6 +6503,17 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     );
     assert!(!restarted(&mut h));
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    let thought = agent_update(
+        json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Hmm."}}),
+    );
+    from_agent(&h.hub, h.id, &h.agent, thought).await;
+    assert!(
+        h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
+        "nor one heard from just now, whose count may not have the command it started yet"
+    );
+    h.hub.set_now(
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(30),
+    );
 
     assert_eq!(h.hub.restart_turn(h.id, "restarted".into()).await, Ok(()));
     assert!(

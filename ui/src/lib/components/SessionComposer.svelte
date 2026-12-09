@@ -4,7 +4,7 @@
   import { configSelectOptions } from '#lib/presentation.ts';
   import { CONTEXT_FULL, tokens } from '#lib/format.ts';
   import { api } from '#lib/api.ts';
-  import { ConnectionClosedError } from '#lib/acp/connection.ts';
+  import { ConnectionClosedError, RpcError, UNAVAILABLE } from '#lib/acp/connection.ts';
   import { queuedText, quietMinutes, quietText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
@@ -219,6 +219,8 @@
       (error) => {
         // A dropped connection is the session view's to settle once it has reloaded.
         if (error instanceof ConnectionClosedError) return;
+        // The agent's link dropped (a restart) with the message in hand: the runtime keeps it for the agent's return.
+        if (error instanceof RpcError && error.code === UNAVAILABLE && view.received(id)) return;
         if (!view.received(id) && !text && attachments.images.length === 0) {
           text = content;
           attachments.images = sent;

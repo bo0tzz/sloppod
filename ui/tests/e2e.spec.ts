@@ -1319,6 +1319,10 @@ test('a running turn with no word from its agent for minutes says so, unless its
   await page.clock.install();
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await finishTurn(page);
+  // A turn sent from the composer, whose prompt is still waiting on the agent when it's restarted.
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Add backoff to the reconnect logic in sloppod');
+  await page.getByRole('button', { name: 'Send' }).click();
   await expect(permissionCard(page)).toBeVisible();
   const quiet = page.getByTestId('agent-quiet');
   const activity = page.getByTestId('side-panel').getByTestId('session-activity');
@@ -1348,6 +1352,8 @@ test('a running turn with no word from its agent for minutes says so, unless its
   await quiet.getByRole('button', { name: 'Restart the agent' }).click();
   await expect(quiet).toBeHidden();
   await expect(phase(page)).toHaveAttribute('data-phase', 'working');
+  // Its prompt failed as the link dropped, but the message is kept for the agent's return: not a failed send.
+  await expect(page.getByText("Couldn't send the prompt")).toHaveCount(0);
 });
 
 test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {
