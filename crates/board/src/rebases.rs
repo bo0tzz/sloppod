@@ -274,7 +274,12 @@ async fn recheck_push(
             return recheck
                 .pulls
                 .iter()
-                .map(|(pull, _)| (*pull, Outcome::Off(format!("it couldn't be checked ({e:#})"))))
+                .map(|(pull, _)| {
+                    (
+                        *pull,
+                        Outcome::Off(format!("it couldn't be checked ({e:#})")),
+                    )
+                })
                 .collect();
         }
     };
@@ -635,7 +640,10 @@ index 3333333..4444444 100644
         assert!(rechecks.is_latest(&first).await.unwrap());
         let next = rechecks.admit("o/r", "s-1").await.unwrap();
         assert_eq!(next.waiting(), [7]);
-        assert!(next.number > first.admission + 1, "a number is never reused");
+        assert!(
+            next.number > first.admission + 1,
+            "a number is never reused"
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

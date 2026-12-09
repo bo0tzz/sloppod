@@ -54,7 +54,10 @@ impl Admission {
     }
 
     /// Has the push recheck `pulls` and those already waiting once it lands; returns them all.
-    pub async fn recheck(mut self, pulls: Vec<(u64, String)>) -> anyhow::Result<Vec<(u64, String)>> {
+    pub async fn recheck(
+        mut self,
+        pulls: Vec<(u64, String)>,
+    ) -> anyhow::Result<Vec<(u64, String)>> {
         self.waiting.extend(pulls);
         pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &self.waiting).await?;
         self.tx.commit().await?;

@@ -193,7 +193,8 @@ impl GitHubPolicy {
                                 self.pushes.admit(repo, pushed).await.map_err(err)?;
                                 // Holds the branch until this push is decided, and from now on no recheck of an earlier
                                 // push turns auto-merge back on.
-                                let admission = self.rechecks.admit(repo, pushed).await.map_err(err)?;
+                                let admission =
+                                    self.rechecks.admit(repo, pushed).await.map_err(err)?;
                                 let waiting = admission.waiting();
                                 let disabled =
                                     app.disable_auto_merge(repo, pushed).await.map_err(err)?;

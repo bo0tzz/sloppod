@@ -88,11 +88,12 @@ pub async fn lock_rechecks(tx: &mut PgConnection, repo: &str, branch: &str) -> s
 
 /// The latest admission to `branch` committed (0 if none).
 pub async fn latest_admission(db: &PgPool, repo: &str, branch: &str) -> sqlx::Result<i64> {
-    let latest = sqlx::query_scalar("select latest from push_rechecks where repo = $1 and branch = $2")
-        .bind(repo.to_lowercase())
-        .bind(branch)
-        .fetch_optional(db)
-        .await?;
+    let latest =
+        sqlx::query_scalar("select latest from push_rechecks where repo = $1 and branch = $2")
+            .bind(repo.to_lowercase())
+            .bind(branch)
+            .fetch_optional(db)
+            .await?;
     Ok(latest.unwrap_or_default())
 }
 
