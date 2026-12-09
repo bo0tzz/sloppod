@@ -135,7 +135,29 @@ pub trait SessionStore: Send + Sync {
     }
     /// The timezone of a session's owner, for the times its agent is told.
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz>;
+    /// Holds session `id`'s egress lock until what it gives is dropped, so writes of its egress land one at a time
+    /// whichever replica makes them: a grant can change on any (ADR 38). Gives the session as it is under the lock.
+    async fn lock_egress(&self, id: Uuid) -> sqlx::Result<(EgressLock, Option<SessionRow>)>;
 }
+
+/// A session's egress lock, held until it's dropped.
+pub struct EgressLock(#[allow(dead_code)] Box<dyn Send>);
+
+impl EgressLock {
+    pub fn new(held: impl Send + 'static) -> Self {
+        Self(Box::new(held))
+    }
+}
+
+/// Session `$1`'s egress lock, for as long as the transaction that takes it.
+const EGRESS_LOCK: &str =
+    "select pg_advisory_xact_lock(hashtextextended('sloppod.egress:' || $1::text, 0))";
+
+/// How many of this replica's egress writes may hold or wait for their lock at once. Each holds a connection meanwhile,
+/// so this keeps them, and writes to one session queued behind each other, from taking the whole pool: what they need
+/// of the database under the lock still gets a connection.
+const EGRESS_SLOTS: usize = 4;
+static EGRESS_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(EGRESS_SLOTS);
 
 pub struct PgStore(pub PgPool);
 
@@ -163,6 +185,19 @@ impl SessionStore for PgStore {
 
     async fn work_item(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<WorkItemRef>> {
         db::session_work_item(&self.0, id, owner).await
+    }
+
+    async fn lock_egress(&self, id: Uuid) -> sqlx::Result<(EgressLock, Option<SessionRow>)> {
+        let slot = EGRESS_WRITES
+            .acquire()
+            .await
+            .expect("the egress semaphore is never closed");
+        let mut tx = self.0.begin().await?;
+        sqlx::query(EGRESS_LOCK).bind(id).execute(&mut *tx).await?;
+        // On the lock's own connection, so holding it needs no other.
+        let session = db::get_session(&mut *tx, id).await?;
+        // Dropping the transaction rolls it back, which lets the lock go.
+        Ok((EgressLock::new((tx, slot)), session))
     }
 
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz> {
@@ -363,6 +398,8 @@ pub mod memory {
         pub fail_clearing: std::sync::atomic::AtomicBool,
         /// Owners' timezones; UTC for the rest.
         pub zones: Mutex<HashMap<String, chrono_tz::Tz>>,
+        /// Each session's egress lock.
+        egress: Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
         /// Makes reading unanswered questions fail, as a lost database would.
         pub fail_reading_questions: std::sync::atomic::AtomicBool,
         /// Makes forgetting a question fail, as a lost database would.
@@ -423,6 +460,12 @@ pub mod memory {
                 self.reads_released.notified().await;
             }
             Ok(row)
+        }
+
+        async fn lock_egress(&self, id: Uuid) -> sqlx::Result<(EgressLock, Option<SessionRow>)> {
+            let lock = self.egress.lock().unwrap().entry(id).or_default().clone();
+            let held = EgressLock::new(lock.lock_owned().await);
+            Ok((held, self.get_session(id).await?))
         }
 
         async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz> {
@@ -772,5 +815,78 @@ pub mod memory {
             self.tools_due.lock().unwrap().insert(id, due.to_vec());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use sqlx::postgres::PgPoolOptions;
+
+    use super::*;
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_session_s_egress_is_written_by_one_replica_at_a_time(db: PgPool) {
+        // Two replicas, each with its own store over the one database.
+        let (one, other) = (PgStore(db.clone()), PgStore(db));
+        let (id, unrelated) = (Uuid::now_v7(), Uuid::now_v7());
+        let (held, _) = one.lock_egress(id).await.unwrap();
+        let waiting = tokio::spawn(async move {
+            let (lock, _) = other.lock_egress(id).await.unwrap();
+            (other, lock)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the other replica waits for the write under way"
+        );
+        // Another session's egress doesn't wait.
+        drop(one.lock_egress(unrelated).await.unwrap());
+        drop(held);
+        let (other, _lock) = waiting.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), one.lock_egress(id))
+                .await
+                .is_err(),
+            "and holds it in turn"
+        );
+        drop(other);
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn many_egress_writes_at_once_leave_the_pool_room_to_read(
+        _: PgPoolOptions,
+        options: sqlx::postgres::PgConnectOptions,
+    ) {
+        // A pool barely larger than the writes allowed at once, as the runtime's is larger than them.
+        let db = PgPoolOptions::new()
+            .max_connections(EGRESS_SLOTS as u32 + 1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .unwrap();
+        let store = std::sync::Arc::new(PgStore(db.clone()));
+        let (id, others) = (Uuid::now_v7(), Uuid::now_v7());
+        let writes: Vec<_> = (0..20)
+            .map(|n| {
+                let (store, db) = (store.clone(), db.clone());
+                // Most to one session, queued behind each other; the rest to another.
+                let session = if n % 4 == 0 { others } else { id };
+                tokio::spawn(async move {
+                    let (_lock, _) = store.lock_egress(session).await.unwrap();
+                    // What a write reads under its lock, as the session's linked hosts.
+                    sqlx::query("select 1").execute(&db).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for write in writes {
+                write.await.unwrap();
+            }
+        })
+        .await
+        .expect("every write lands");
     }
 }

@@ -36,34 +36,64 @@ const READ_PERMISSIONS: &[&str] = &[
 ];
 
 /// When the authorizer let pushes to branches through. A push it admitted may still be landing, so work that needs
-/// branches to hold still checks here as well as their heads. The runtime is one process (ADR 14), so this is too.
-#[derive(Default)]
-pub struct PushLog {
-    admitted: Mutex<HashMap<(String, String), Instant>>,
+/// branches to hold still checks here as well as their heads. The runtime keeps it in Postgres, since any replica's
+/// authorizer may admit a push and any replica may carry out a proposal (ADR 38); times are on the log's own clock.
+#[async_trait::async_trait]
+pub trait PushLog: Send + Sync {
+    /// Records that a push to `branch` is let through now.
+    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()>;
+
+    /// Now, on the log's clock: what [`PushLog::pushed_since`] is later asked about.
+    async fn mark(&self) -> anyhow::Result<DateTime<Utc>>;
+
+    /// The first of `branches` a push was let through to since `settle` before `since`.
+    async fn pushed_since(
+        &self,
+        repo: &str,
+        branches: &[&str],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>>;
 }
 
-impl PushLog {
-    pub fn admit(&self, repo: &str, branch: &str) {
+/// A [`PushLog`] in this process's memory, for tests.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+pub struct LocalPushes {
+    admitted: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+#[async_trait::async_trait]
+impl PushLog for LocalPushes {
+    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()> {
         self.admitted
             .lock()
             .unwrap()
-            .insert((repo.to_lowercase(), branch.to_owned()), Instant::now());
+            .insert((repo.to_lowercase(), branch.to_owned()), Utc::now());
+        Ok(())
     }
 
-    /// The first of `branches` a push was let through to since `settle` before `since`.
-    pub fn pushed_since<'a>(
+    async fn mark(&self) -> anyhow::Result<DateTime<Utc>> {
+        Ok(Utc::now())
+    }
+
+    async fn pushed_since(
         &self,
         repo: &str,
-        branches: &[&'a str],
-        since: Instant,
+        branches: &[&str],
+        since: DateTime<Utc>,
         settle: Duration,
-    ) -> Option<&'a str> {
+    ) -> anyhow::Result<Option<String>> {
         let admitted = self.admitted.lock().unwrap();
-        branches.iter().copied().find(|branch| {
-            admitted
-                .get(&(repo.to_lowercase(), (*branch).to_owned()))
-                .is_some_and(|at| *at + settle >= since)
-        })
+        Ok(branches
+            .iter()
+            .find(|branch| {
+                admitted
+                    .get(&(repo.to_lowercase(), (**branch).to_owned()))
+                    .is_some_and(|at| *at + settle >= since)
+            })
+            .map(|branch| (*branch).to_owned()))
     }
 }
 
@@ -1568,8 +1598,8 @@ impl GitHubApp {
         &self,
         repo: &str,
         merge: &StackMerge<'_>,
-        pushes: &PushLog,
-        since: Instant,
+        pushes: &dyn PushLog,
+        since: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let StackMerge {
             stack,
@@ -1604,12 +1634,15 @@ impl GitHubApp {
         node_id: &str,
         branches: &[(&str, &str)],
         sha: &str,
-        pushes: &PushLog,
-        since: Instant,
+        pushes: &dyn PushLog,
+        since: DateTime<Utc>,
     ) -> anyhow::Result<Held> {
         let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
         // The authorizer sees a push start, not land, so a push it let through lately may still be on its way.
-        if let Some(branch) = pushes.pushed_since(repo, &names, since, PUSH_SETTLE) {
+        if let Some(branch) = pushes
+            .pushed_since(repo, &names, since, PUSH_SETTLE)
+            .await?
+        {
             return Ok(Held::Unsettled(format!(
                 "`{branch}` was pushed to in the last few minutes, and that push may still be landing"
             )));
@@ -1622,9 +1655,15 @@ impl GitHubApp {
         self.enable_auto_merge(repo, node_id, sha).await?;
         let doubt = match self.moved_layer(repo, branches).await {
             Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
-            Ok(None) => pushes
+            Ok(None) => match pushes
                 .pushed_since(repo, &names, since, Duration::ZERO)
-                .map(|branch| format!("`{branch}` was pushed to while it was being set to merge")),
+                .await
+            {
+                Ok(pushed) => pushed.map(|branch| {
+                    format!("`{branch}` was pushed to while it was being set to merge")
+                }),
+                Err(e) => Some(format!("its pushes couldn't be checked ({e})")),
+            },
             Err(e) => Some(format!("its branches couldn't be checked ({e})")),
         };
         let Some(doubt) = doubt else {
@@ -2571,8 +2610,8 @@ pub mod tests {
     #[tokio::test]
     async fn a_stack_merges_only_with_exactly_its_proposed_layers() {
         let (fake, app) = serve(unmerged()).await;
-        let pushes = PushLog::default();
-        let since = Instant::now();
+        let pushes = LocalPushes::default();
+        let since = Utc::now();
         // The upper two of an existing three-layer stack.
         assert!(
             app.auto_merge_stack("o/r", &merge(&[2, 3]), &pushes, since)
@@ -2592,8 +2631,8 @@ pub mod tests {
         app.auto_merge_stack(
             "o/r",
             &merge(&[1, 2, 3]),
-            &PushLog::default(),
-            Instant::now(),
+            &LocalPushes::default(),
+            Utc::now(),
         )
         .await
         .unwrap();
@@ -2616,10 +2655,10 @@ pub mod tests {
     #[tokio::test]
     async fn a_layer_that_moved_meanwhile_stops_the_stack_merging() {
         let (fake, app) = serve(unmerged()).await;
-        let since = Instant::now();
+        let since = Utc::now();
         fake.heads.lock().unwrap().insert("s-1".into(), "a2".into());
         let refused = app
-            .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &PushLog::default(), since)
+            .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &LocalPushes::default(), since)
             .await;
         assert!(refused.unwrap_err().to_string().contains("s-1"));
         assert!(auto_merging(&fake).is_empty());
@@ -2628,10 +2667,10 @@ pub mod tests {
     #[tokio::test]
     async fn a_push_let_through_meanwhile_stops_the_stack_merging() {
         let (fake, app) = serve(unmerged()).await;
-        let pushes = PushLog::default();
-        let since = Instant::now();
+        let pushes = LocalPushes::default();
+        let since = Utc::now();
         // Let through after the stack started opening, its commits not on the branch yet.
-        pushes.admit("O/R", "s-2");
+        pushes.admit("O/R", "s-2").await.unwrap();
         let refused = app
             .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await;
@@ -2642,10 +2681,10 @@ pub mod tests {
     #[tokio::test]
     async fn a_recent_push_that_may_still_land_keeps_auto_merge_off() {
         let (fake, app) = serve(unmerged()).await;
-        let pushes = PushLog::default();
+        let pushes = LocalPushes::default();
         // Let through before the stack started opening, and maybe still landing.
-        pushes.admit("o/r", "s-1");
-        let since = Instant::now();
+        pushes.admit("o/r", "s-1").await.unwrap();
+        let since = Utc::now();
         let refused = app
             .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await;
@@ -2676,8 +2715,8 @@ pub mod tests {
             .auto_merge_stack(
                 "o/r",
                 &merge(&[1, 2, 3]),
-                &PushLog::default(),
-                Instant::now(),
+                &LocalPushes::default(),
+                Utc::now(),
             )
             .await;
         assert!(

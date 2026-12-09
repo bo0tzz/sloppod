@@ -43,6 +43,10 @@ const ROUND: i64 = 128;
 const THROTTLE: Duration = Duration::from_millis(250);
 /// How often the worker looks for new rows once it has caught up.
 const IDLE: Duration = Duration::from_secs(30);
+/// How long a row has to have gone unchanged before search counts it as behind: `SETTLED`, plus `IDLE` for the worker
+/// to look again, plus slack for the round it's in. Within that a row is only waiting its turn; past it the worker has
+/// a backlog or the endpoint is failing.
+const LAGGING: &str = "interval '2 minutes'";
 
 /// The embeddings endpoint, from the config.
 #[derive(Debug, Clone)]
@@ -371,11 +375,12 @@ impl Semantic {
         Ok(())
     }
 
-    /// How many of these sessions have messages that aren't embedded yet, besides the ones too recent to be and the
-    /// ones the endpoint refused.
+    /// How many of these sessions have messages that aren't embedded yet though they've waited longer than the worker
+    /// normally takes (`LAGGING`), besides the ones the endpoint refused.
     pub async fn behind(&self, db: &PgPool, ids: &[Uuid]) -> sqlx::Result<i64> {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "select count(distinct t.session_id) {} and t.session_id = any($1)",
+            "select count(distinct t.session_id) {} and t.session_id = any($1) \
+             and last.created_at < now() - {LAGGING}",
             pending("")
         )))
         .bind(ids)
