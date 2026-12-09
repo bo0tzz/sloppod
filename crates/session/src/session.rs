@@ -4679,8 +4679,8 @@ impl Hub {
         F: FnOnce(SessionRow) -> Fut,
         Fut: Future<Output = anyhow::Result<EgressSpec>>,
     {
-        let _egress = self.store.lock_egress(id).await?;
-        match self.store.get_session(id).await? {
+        let (_egress, session) = self.store.lock_egress(id).await?;
+        match session {
             Some(row) if row.not_acting().is_none() => {
                 enforcer
                     .apply(&spec(row).await?)
@@ -4694,7 +4694,7 @@ impl Hub {
 
     /// Denies a stopping session's pod all egress, once any apply already under way has landed.
     pub async fn release_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
-        let _egress = self.store.lock_egress(id).await?;
+        let (_egress, _) = self.store.lock_egress(id).await?;
         let session = id.to_string();
         enforcer
             .release(&session, &crate::pods::pod_labels(&session))
@@ -4704,7 +4704,7 @@ impl Hub {
 
     /// Removes a stopped session's egress for good, once any apply already under way has landed.
     pub async fn remove_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
-        let _egress = self.store.lock_egress(id).await?;
+        let (_egress, _) = self.store.lock_egress(id).await?;
         enforcer
             .remove(&id.to_string())
             .await

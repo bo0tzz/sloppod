@@ -47,7 +47,7 @@ spec:
             - name: SLOPPOD_SERVICE
               value: {{ include "sloppod.fullname" . }}
             - name: SLOPPOD_PEERS_SERVICE
-              value: {{ include "sloppod.fullname" . }}-peers
+              value: {{ include "sloppod.peersName" . }}
             - name: SLOPPOD_POD_IP
               valueFrom:
                 fieldRef:

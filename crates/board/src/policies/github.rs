@@ -193,7 +193,7 @@ impl GitHubPolicy {
                                 self.pushes.admit(repo, pushed).await.map_err(err)?;
                                 // Holds the branch until this push is decided, and from now on no recheck of an earlier
                                 // push turns auto-merge back on.
-                                let admission =
+                                let mut admission =
                                     self.rechecks.admit(repo, pushed).await.map_err(err)?;
                                 let waiting = admission.waiting();
                                 let disabled =
@@ -204,9 +204,8 @@ impl GitHubPolicy {
                                 }
                                 let reviewed = match (session.session_id.parse(), is_deletion(new))
                                 {
-                                    (Ok(session_id), false) => self
-                                        .rechecks
-                                        .reviewed(repo, &disabled)
+                                    (Ok(session_id), false) => admission
+                                        .reviewed(&disabled)
                                         .await
                                         .map_err(err)?
                                         .map(|pulls| (session_id, pulls)),
@@ -854,7 +853,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (rechecks, _) = Rechecks::new(db);
+        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),
@@ -926,7 +925,7 @@ mod tests {
                 .await;
             users.push(id.to_string());
         }
-        let (rechecks, _) = Rechecks::new(db);
+        let (rechecks, _) = Rechecks::new(db, uuid::Uuid::now_v7());
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
             Arc::new(sloppod_github::LocalPushes::default()),

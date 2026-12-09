@@ -148,7 +148,9 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(CodexPolicy::new(credentials.clone())),
     );
     let pushes: Arc<dyn github::PushLog> = Arc::new(rebases::PushLog(db.clone()));
-    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone());
+    // This process as one of the runtime's replicas (ADR 38), new each time it starts.
+    let replica = uuid::Uuid::now_v7();
+    let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone(), replica);
     let (board_pushes, pushes_to_board) = board::Pushes::new();
     policies.register(
         Part::Github,
@@ -208,7 +210,6 @@ async fn main() -> anyhow::Result<()> {
     let texts = Arc::new(texts::registry(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
-    let replica = uuid::Uuid::now_v7();
     replicas::register(&db, replica, config.pod_ip).await;
     let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
     let (outbox, outgoing) = sloppod_db::fanout::Outbox::new();

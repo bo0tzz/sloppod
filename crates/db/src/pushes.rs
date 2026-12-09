@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::replicas::{DEAD_AFTER, lapsed};
 
 /// Records that a push to `branch` is let through now.
 pub async fn admit_push(db: &PgPool, repo: &str, branch: &str) -> sqlx::Result<()> {
@@ -63,12 +66,18 @@ pub async fn admit_recheck(
     repo: &str,
     branch: &str,
 ) -> sqlx::Result<(i64, Waiting)> {
-    let (latest, Json(pulls)): (i64, Json<Waiting>) = sqlx::query_as(
+    // Pull requests whose recheck died with its replica aren't inherited: nothing would turn auto-merge back on for
+    // them but this push's recheck, after GitHub found nothing to turn off, which a later push can't vouch for.
+    let (latest, Json(pulls)): (i64, Json<Waiting>) = sqlx::query_as(AssertSqlSafe(format!(
         "insert into push_rechecks (repo, branch, latest) values ($1, $2, nextval('push_admissions')) \
-         on conflict (repo, branch) do update set latest = excluded.latest returning latest, pulls",
-    )
+         on conflict (repo, branch) do update set latest = excluded.latest, \
+         pulls = case when {} then '{{}}'::jsonb else push_rechecks.pulls end \
+         returning latest, pulls",
+        lapsed("push_rechecks.recheck_by", "$3")
+    )))
     .bind(repo.to_lowercase())
     .bind(branch)
+    .bind(DEAD_AFTER.as_secs_f64())
     .fetch_one(tx)
     .await?;
     Ok((latest, pulls))
@@ -97,18 +106,24 @@ pub async fn latest_admission(db: &PgPool, repo: &str, branch: &str) -> sqlx::Re
     Ok(latest.unwrap_or_default())
 }
 
-/// Sets the pull requests waiting on `branch`, whose row `tx` holds.
+/// Sets the pull requests waiting on `branch`, whose row `tx` holds, for `recheck_by`'s recheck to turn auto-merge back
+/// on for.
 pub async fn set_waiting(
     tx: &mut PgConnection,
     repo: &str,
     branch: &str,
     pulls: &Waiting,
+    recheck_by: Uuid,
 ) -> sqlx::Result<()> {
-    sqlx::query("update push_rechecks set pulls = $3 where repo = $1 and branch = $2")
-        .bind(repo.to_lowercase())
-        .bind(branch)
-        .bind(Json(pulls))
-        .execute(tx)
-        .await?;
+    sqlx::query(
+        "update push_rechecks set pulls = $3, recheck_by = case when $3 = '{}'::jsonb then null else $4 end \
+         where repo = $1 and branch = $2",
+    )
+    .bind(repo.to_lowercase())
+    .bind(branch)
+    .bind(Json(pulls))
+    .bind(recheck_by)
+    .execute(tx)
+    .await?;
     Ok(())
 }

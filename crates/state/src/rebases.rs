@@ -3,13 +3,14 @@
 //! rows in Postgres, so whichever replica's authorizer admits a push, every replica's rechecks and proposals see it
 //! (ADR 38). A recheck runs on the replica that admitted its push.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sloppod_db::db;
 use sloppod_db::pushes::{self, Waiting};
 use sqlx::{PgPool, Postgres, Transaction};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use uuid::Uuid;
 
 /// A push the authorizer let through to the head of pull requests whose auto-merge it turned off.
@@ -35,12 +36,21 @@ pub struct Recheck {
 pub struct Rechecks {
     db: PgPool,
     tx: mpsc::UnboundedSender<Recheck>,
+    /// This replica, whose rechecks turn auto-merge back on for what waits on them.
+    replica: Uuid,
+    /// Each branch held, or waited for, holds a connection: these keep them from taking the whole pool.
+    holding: Arc<Semaphore>,
 }
+
+/// How many branches this replica may hold, or wait to hold, at once.
+const HOLDING: usize = 4;
 
 /// A push being admitted to a branch, holding the branch's row until it's decided. Dropped undecided, as when the
 /// push is refused for an error, it's as if it was never admitted.
 pub struct Admission {
     tx: Transaction<'static, Postgres>,
+    _holding: OwnedSemaphorePermit,
+    replica: Uuid,
     repo: String,
     branch: String,
     waiting: Waiting,
@@ -53,20 +63,47 @@ impl Admission {
         self.waiting.keys().copied().collect()
     }
 
-    /// Has the push recheck `pulls` and those already waiting once it lands; returns them all.
+    /// The fingerprints of the change each of `pulls` was reviewed with; `None` if any has none, so it can't be
+    /// rechecked. Read on the admission's own connection.
+    pub async fn reviewed(&mut self, pulls: &[u64]) -> anyhow::Result<Option<Vec<(u64, String)>>> {
+        let mut reviewed = Vec::new();
+        for &pull in pulls {
+            match db::pull_fingerprint(&mut *self.tx, &self.repo, pull).await? {
+                Some(fingerprint) => reviewed.push((pull, fingerprint)),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(reviewed))
+    }
+
+    /// Has the push recheck `pulls` and those already waiting once it lands, on this replica; returns them all.
     pub async fn recheck(
         mut self,
         pulls: Vec<(u64, String)>,
     ) -> anyhow::Result<Vec<(u64, String)>> {
         self.waiting.extend(pulls);
-        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &self.waiting).await?;
+        pushes::set_waiting(
+            &mut self.tx,
+            &self.repo,
+            &self.branch,
+            &self.waiting,
+            self.replica,
+        )
+        .await?;
         self.tx.commit().await?;
         Ok(self.waiting.into_iter().collect())
     }
 
     /// Leaves the branch's pull requests to be merged by hand: the push couldn't be rechecked.
     pub async fn forget(mut self) -> anyhow::Result<()> {
-        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
+        pushes::set_waiting(
+            &mut self.tx,
+            &self.repo,
+            &self.branch,
+            &Waiting::new(),
+            self.replica,
+        )
+        .await?;
         Ok(self.tx.commit().await?)
     }
 
@@ -79,6 +116,8 @@ impl Admission {
 /// A branch held while auto-merge goes back on after a push, so no push to it is admitted meanwhile.
 pub struct Held {
     tx: Transaction<'static, Postgres>,
+    _holding: OwnedSemaphorePermit,
+    replica: Uuid,
     repo: String,
     branch: String,
     /// The branch's latest admission.
@@ -88,24 +127,41 @@ pub struct Held {
 impl Held {
     /// Done with the pull requests that were waiting.
     pub async fn clear(mut self) -> anyhow::Result<()> {
-        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
+        pushes::set_waiting(
+            &mut self.tx,
+            &self.repo,
+            &self.branch,
+            &Waiting::new(),
+            self.replica,
+        )
+        .await?;
         Ok(self.tx.commit().await?)
     }
 }
 
 impl Rechecks {
-    pub fn new(db: PgPool) -> (std::sync::Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
+    /// Rechecks on replica `replica`, whose heartbeat says whether they're still to come.
+    pub fn new(db: PgPool, replica: Uuid) -> (Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (std::sync::Arc::new(Self { db, tx }), rx)
+        let rechecks = Self {
+            db,
+            tx,
+            replica,
+            holding: Arc::new(Semaphore::new(HOLDING)),
+        };
+        (Arc::new(rechecks), rx)
     }
 
     /// Admits a push to `branch`: from now on no recheck of an earlier push restores auto-merge. The branch is held
     /// until the admission is decided, so pushes to it are admitted one at a time, in order, on whichever replica.
     pub async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<Admission> {
+        let holding = self.holding.clone().acquire_owned().await?;
         let mut tx = self.db.begin().await?;
         let (number, waiting) = pushes::admit_recheck(&mut tx, repo, branch).await?;
         Ok(Admission {
             tx,
+            _holding: holding,
+            replica: self.replica,
             repo: repo.to_owned(),
             branch: branch.to_owned(),
             waiting,
@@ -115,31 +171,17 @@ impl Rechecks {
 
     /// Holds `branch` until what it gives is done or dropped: no push to it is admitted meanwhile.
     pub async fn hold(&self, repo: &str, branch: &str) -> anyhow::Result<Held> {
+        let holding = self.holding.clone().acquire_owned().await?;
         let mut tx = self.db.begin().await?;
         let latest = pushes::lock_rechecks(&mut tx, repo, branch).await?;
         Ok(Held {
             tx,
+            _holding: holding,
+            replica: self.replica,
             repo: repo.to_owned(),
             branch: branch.to_owned(),
             latest,
         })
-    }
-
-    /// The fingerprints of the change each of `pulls` was reviewed with; `None` if any has none, so it can't be
-    /// rechecked.
-    pub async fn reviewed(
-        &self,
-        repo: &str,
-        pulls: &[u64],
-    ) -> anyhow::Result<Option<Vec<(u64, String)>>> {
-        let mut reviewed = Vec::new();
-        for &pull in pulls {
-            match db::pull_fingerprint(&self.db, repo, pull).await? {
-                Some(fingerprint) => reviewed.push((pull, fingerprint)),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(reviewed))
     }
 
     /// Has this replica recheck a push once it lands.

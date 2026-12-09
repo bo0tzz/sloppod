@@ -501,8 +501,13 @@ index 3333333..4444444 100644
         }
     }
 
-    fn rechecks(db: &PgPool) -> Arc<Rechecks> {
-        Rechecks::new(db.clone()).0
+    /// Rechecks on a replica of their own, alive.
+    async fn rechecks(db: &PgPool) -> Arc<Rechecks> {
+        let replica = Uuid::now_v7();
+        sloppod_db::replicas::register(db, replica, None)
+            .await
+            .unwrap();
+        Rechecks::new(db.clone(), replica).0
     }
 
     /// Admits a push of `sha` to `s-1`, the head of #7, as the guard does, and returns its recheck.
@@ -529,7 +534,7 @@ index 3333333..4444444 100644
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_rebase_turns_auto_merge_back_on_at_the_new_head(db: PgPool) {
-        let rechecks = rechecks(&db);
+        let rechecks = rechecks(&db).await;
         let recheck = push(&rechecks, "b").await;
         let github = Fake::new(&["a", "b"], REBASED);
         let outcomes = recheck_push(&rechecks, &github, &recheck, QUICK * 100, QUICK).await;
@@ -547,7 +552,7 @@ index 3333333..4444444 100644
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn any_other_change_leaves_it_off(db: PgPool) {
-        let rechecks = rechecks(&db);
+        let rechecks = rechecks(&db).await;
         let recheck = push(&rechecks, "b").await;
         let github = Fake::new(&["b"], &REVIEWED.replace("let c = 4", "let c = 5"));
         let outcomes = recheck_push(&rechecks, &github, &recheck, QUICK * 100, QUICK).await;
@@ -557,7 +562,7 @@ index 3333333..4444444 100644
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_later_push_takes_over_from_an_earlier_one(db: PgPool) {
-        let rechecks = rechecks(&db);
+        let rechecks = rechecks(&db).await;
         let first = push(&rechecks, "b").await;
         // A second push is admitted before the first has landed; auto-merge is already off by then.
         let second = rechecks.admit("o/r", "s-1").await.unwrap();
@@ -583,7 +588,7 @@ index 3333333..4444444 100644
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_push_admitted_on_another_replica_takes_over(db: PgPool) {
         // Two replicas, each with its own rechecks over the one database.
-        let (one, other) = (rechecks(&db), rechecks(&db));
+        let (one, other) = (rechecks(&db).await, rechecks(&db).await);
         let first = push(&one, "b").await;
         let second = other.admit("O/R", "s-1").await.unwrap();
         assert_eq!(second.waiting(), [7], "the other replica sees #7 waiting");
@@ -609,7 +614,7 @@ index 3333333..4444444 100644
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn pushes_are_admitted_one_at_a_time_in_order(db: PgPool) {
         // The second push comes to another replica.
-        let (one, other) = (rechecks(&db), rechecks(&db));
+        let (one, other) = (rechecks(&db).await, rechecks(&db).await);
         // A push is being admitted: auto-merge is turned off and fingerprints are looked up while it holds the branch.
         let first = one.admit("o/r", "s-1").await.unwrap();
         let later = tokio::spawn(async move {
@@ -632,8 +637,71 @@ index 3333333..4444444 100644
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_push_after_its_recheck_died_inherits_nothing(db: PgPool) {
+        let gone = Uuid::now_v7();
+        sloppod_db::replicas::register(&db, gone, None)
+            .await
+            .unwrap();
+        let (dying, _) = Rechecks::new(db.clone(), gone);
+        push(&dying, "b").await;
+        // Its replica dies before rechecking: what waited on it goes nowhere.
+        sloppod_db::replicas::deregister(&db, gone).await.unwrap();
+        let next = rechecks(&db).await.admit("o/r", "s-1").await.unwrap();
+        assert!(
+            next.waiting().is_empty(),
+            "a later push doesn't turn auto-merge back on for what it didn't turn off"
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn branches_held_at_once_leave_the_pool_room_to_read(
+        _: sqlx::postgres::PgPoolOptions,
+        options: sqlx::postgres::PgConnectOptions,
+    ) {
+        // A pool barely larger than the branches one replica may hold, with many pushes to one branch at once.
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .unwrap();
+        let rechecks = rechecks(&db).await;
+        let pushes: Vec<_> = (0..20)
+            .map(|_| {
+                let rechecks = rechecks.clone();
+                tokio::spawn(async move {
+                    let mut admission = rechecks.admit("o/r", "s-1").await.unwrap();
+                    admission.reviewed(&[7]).await.unwrap();
+                    // Something else the guard reads meanwhile.
+                    rechecks
+                        .is_latest(&Recheck {
+                            owner: "dev".into(),
+                            credential: None,
+                            session: Uuid::nil(),
+                            repo: "o/r".into(),
+                            branch: "s-1".into(),
+                            pulls: Vec::new(),
+                            sha: "b".into(),
+                            admission: admission.number,
+                        })
+                        .await
+                        .unwrap();
+                    admission.pass().await.unwrap();
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for push in pushes {
+                push.await.unwrap();
+            }
+        })
+        .await
+        .expect("every push is admitted");
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_push_refused_for_an_error_is_never_admitted(db: PgPool) {
-        let rechecks = rechecks(&db);
+        let rechecks = rechecks(&db).await;
         let first = push(&rechecks, "b").await;
         // Turning auto-merge off failed, say: the push is refused and its admission dropped.
         drop(rechecks.admit("o/r", "s-1").await.unwrap());
@@ -648,7 +716,7 @@ index 3333333..4444444 100644
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn no_push_is_admitted_while_auto_merge_goes_back_on(db: PgPool) {
-        let rechecks = rechecks(&db);
+        let rechecks = rechecks(&db).await;
         let first = push(&rechecks, "b").await;
         let github = Arc::new(Fake::new(&["b"], REBASED));
         // The enable mutation is slow to answer; a push comes in meanwhile.
@@ -677,7 +745,7 @@ index 3333333..4444444 100644
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_push_that_never_lands_leaves_it_off(db: PgPool) {
-        let rechecks = rechecks(&db);
+        let rechecks = rechecks(&db).await;
         let recheck = push(&rechecks, "b").await;
         let github = Fake::new(&["a"], REBASED);
         let outcomes = recheck_push(&rechecks, &github, &recheck, QUICK * 5, QUICK).await;
