@@ -5857,7 +5857,18 @@ async fn a_dropped_entry_takes_what_it_stored_with_it() {
     h.hub.detach_agent(h.id, &h.agent).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(shown(&h).await.doing.is_some(), "kept while the entry is");
+
+    // The database refuses the first clear; the next sweep tries again.
+    h.store.fail_clearing_live.store(true, Ordering::SeqCst);
     assert_eq!(h.hub.drop_quiet(Duration::ZERO), 1);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(shown(&h).await.doing.is_some());
+    h.store.fail_clearing_live.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.hub.drop_quiet(Duration::ZERO),
+        0,
+        "the entry went already"
+    );
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(shown(&h).await.doing, None);
 }

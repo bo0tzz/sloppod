@@ -340,6 +340,8 @@ pub mod memory {
         sessions: Mutex<HashMap<Uuid, SessionRow>>,
         /// The version of each session's live fields that's stored.
         live_versions: Mutex<HashMap<Uuid, i64>>,
+        /// Makes clearing a session's live fields fail, as a lost database would.
+        pub fail_clearing_live: std::sync::atomic::AtomicBool,
         events: Mutex<Vec<(Uuid, i64, Value)>>,
         /// Sessions' kept queues.
         pub queues: Mutex<HashMap<Uuid, Vec<Value>>>,
@@ -482,10 +484,18 @@ pub mod memory {
             _replica: Option<Uuid>,
             version: i64,
         ) -> sqlx::Result<()> {
+            if self
+                .fail_clearing_live
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            // In `set_live`'s order: sessions, then versions.
+            let mut sessions = self.sessions.lock().unwrap();
             let mut versions = self.live_versions.lock().unwrap();
             if versions.get(&id).is_some_and(|stored| *stored <= version) {
                 versions.remove(&id);
-                if let Some(row) = self.sessions.lock().unwrap().get_mut(&id) {
+                if let Some(row) = sessions.get_mut(&id) {
                     row.live = None;
                 }
             }

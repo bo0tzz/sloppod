@@ -872,6 +872,9 @@ pub struct Hub {
     /// This process as one of the runtime's replicas (ADR 38), which the live fields it stores are good for as long
     /// as it lives; `None` (tests) stores them with no replica, good for as long as they're there.
     replica: StdMutex<Option<Uuid>>,
+    /// What dropped entries stored of their sessions' live fields that's still to be cleared, by the version they last
+    /// stored ([`Hub::drop_quiet`]).
+    uncleared: Arc<StdMutex<HashMap<Uuid, i64>>>,
     touched: broadcast::Sender<Uuid>,
     /// Hold a turn just before it starts, and just before it's sent, until released; for tests of a link going
     /// meanwhile.
@@ -959,6 +962,7 @@ impl Hub {
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
             replica: StdMutex::default(),
+            uncleared: Arc::default(),
             now: StdMutex::default(),
             #[cfg(test)]
             start_gate: Gate::default(),
@@ -1229,16 +1233,36 @@ impl Hub {
             dropped.push((*id, stored.version));
             false
         });
+        let went = dropped.len();
+        let pending = {
+            let mut uncleared = self.uncleared.lock().expect("hub lock");
+            for (id, version) in dropped {
+                if let Some(version) = version {
+                    uncleared.insert(id, version);
+                }
+            }
+            uncleared.clone()
+        };
+        // Each clear is kept until it's done, so one the database refused is tried again with the next sweep.
         let replica = self.replica();
-        for (id, version) in dropped.iter().filter_map(|(id, v)| Some((*id, (*v)?))) {
+        for (id, version) in pending {
             let store = self.store.clone();
+            let uncleared = self.uncleared.clone();
             tokio::spawn(async move {
-                if let Err(e) = store.clear_live(id, replica, version).await {
-                    tracing::warn!(session = %id, error = %e, "clearing the session's live fields");
+                match store.clear_live(id, replica, version).await {
+                    Ok(()) => {
+                        let mut uncleared = uncleared.lock().expect("hub lock");
+                        if uncleared.get(&id) == Some(&version) {
+                            uncleared.remove(&id);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(session = %id, error = %e, "clearing the session's live fields; trying again");
+                    }
                 }
             });
         }
-        dropped.len()
+        went
     }
 
     pub fn agent_capabilities(&self) -> Option<Value> {
