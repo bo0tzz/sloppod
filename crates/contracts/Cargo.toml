@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The in-memory blob store and the blob-store contract's checks, for the runtime's tests.
+test-util = []
+
 [dependencies]
 async-trait.workspace = true
 percent-encoding.workspace = true
@@ -14,6 +18,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

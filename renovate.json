@@ -26,7 +26,8 @@
   },
   "kubernetes": {
     "managerFilePatterns": [
-      "/^dev/postgres\\.yaml$/"
+      "/^dev/postgres\\.yaml$/",
+      "/^dev/blobs\\.yaml$/"
     ]
   },
   "lockFileMaintenance": {
