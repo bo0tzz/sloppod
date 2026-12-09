@@ -91,6 +91,8 @@ pub async fn to_give(
 ) -> anyhow::Result<Result<Giving, Refusal>> {
     let defined = match defined {
         Some(definition) => Some(definition),
+        // A built-in is never an owner's definition, whatever they named one before it was built in.
+        None if crate::capabilities::builtin(capability).is_some() => None,
         None => crate::definitions::named(db, owner, capability).await?,
     };
     let capability = defined.as_ref().map_or(capability, |d| d.name.as_str());

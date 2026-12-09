@@ -143,8 +143,17 @@ impl ProposalKind for GrantRequest {
             None => Err(Error::new(
                 "a standing approval of grant requests names the capability it approves as its target",
             )),
+            Some(capability::BRANCH) => Err(Error::new(
+                "a branch is granted only by a person, request by request: no standing approval covers `branch`",
+            )),
             Some(_) => Ok(()),
         }
+    }
+
+    /// A branch, and with it the right to push to it or rewrite it, is granted by a person only (ADR 2, 2026-12-09),
+    /// whatever standing approval there is.
+    fn standing_approves(&self, payload: &Value) -> bool {
+        payload["capability"] != capability::BRANCH
     }
 
     fn summary(&self, payload: &Value) -> String {
@@ -326,10 +335,20 @@ impl ProposalKind for GrantRequest {
         let mut giving = self.giving(session, capability, &payload["params"]).await?;
         giving.grant.params[PROPOSAL] = json!(marker);
         let id: Uuid = session.session_id.parse().map_err(err)?;
-        if giving.raises && capability == capability::BRANCH {
-            db::replace_branch_grant(&self.db, id, &giving.grant, expires_at)
-                .await
-                .map_err(err)?;
+        if capability == capability::BRANCH {
+            let made = if giving.raises {
+                db::replace_branch_grant(&self.db, id, &giving.grant, expires_at).await
+            } else {
+                db::grant_branch(&self.db, id, &giving.grant, expires_at).await
+            }
+            .map_err(err)?;
+            if !made {
+                return Err(Error::new(if giving.raises {
+                    "the grant of the branch it was to raise is gone, revoked or run out meanwhile"
+                } else {
+                    "the session was granted that branch meanwhile"
+                }));
+            }
         } else if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
                 .await

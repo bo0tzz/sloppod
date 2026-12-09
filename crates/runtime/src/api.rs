@@ -623,7 +623,13 @@ async fn add_grant(
             .await?
             .map_err(ApiError::conflict)?;
     }
-    db::grant(&state.db, id, &grant, body.expires_at).await?;
+    if grant.capability == sloppod_contracts::capability::BRANCH {
+        if !db::grant_branch(&state.db, id, &grant, body.expires_at).await? {
+            return Err(ApiError::conflict("the session already has that branch"));
+        }
+    } else {
+        db::grant(&state.db, id, &grant, body.expires_at).await?;
+    }
     let what = format!(
         "the user granted this session {}",
         crate::grants::granted(&grant)

@@ -20,7 +20,10 @@ const COMMIT: u8 = 1;
 const OFS_DELTA: u8 = 6;
 const REF_DELTA: u8 = 7;
 /// Objects larger than this are left unread, and so is the rest of the pack.
-const LARGEST: usize = 16 << 20;
+const LARGEST: usize = 4 << 20;
+/// At most this many bytes, inflated or rebuilt from deltas, are read from one push in all: what's past it is left
+/// unread, so its commits count as unknown and the push is refused.
+const READ_AT_MOST: usize = 16 << 20;
 /// At most this many commits the pushed ones build on are asked about.
 const ASKED: usize = 20;
 
@@ -41,6 +44,7 @@ pub fn commits(after_commands: &[u8]) -> Commits {
     let mut objects: HashMap<usize, (u8, Vec<u8>)> = HashMap::new();
     let mut by_sha: HashMap<[u8; 20], usize> = HashMap::new();
     let mut at = 12;
+    let mut left = READ_AT_MOST;
     for _ in 0..count {
         let start = at;
         let Some((kind, size, header)) = entry_header(&pack[at..]) else {
@@ -71,18 +75,21 @@ pub fn commits(after_commands: &[u8]) -> Commits {
             1..=4 => None,
             _ => break,
         };
-        if size > LARGEST {
+        if size > LARGEST.min(left) {
             break;
         }
         let Some((data, used)) = inflate(&pack[at..], size) else {
             break;
         };
         at += used;
+        left -= size;
         let resolved = match base {
             None => Some((kind, data)),
-            Some(base) => objects
-                .get(&base)
-                .and_then(|(kind, source)| Some((*kind, apply_delta(source, &data)?))),
+            Some(base) => objects.get(&base).and_then(|(kind, source)| {
+                let rebuilt = apply_delta(source, &data, LARGEST.min(left))?;
+                left -= rebuilt.len();
+                Some((*kind, rebuilt))
+            }),
         };
         let Some((kind, data)) = resolved else {
             continue;
@@ -213,13 +220,13 @@ fn delta_size(data: &[u8], at: &mut usize) -> Option<usize> {
 }
 
 /// Applies a git delta to its base.
-fn apply_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
+fn apply_delta(base: &[u8], delta: &[u8], at_most: usize) -> Option<Vec<u8>> {
     let mut at = 0;
     if delta_size(delta, &mut at)? != base.len() {
         return None;
     }
     let size = delta_size(delta, &mut at)?;
-    if size > LARGEST {
+    if size > at_most {
         return None;
     }
     let mut out = Vec::with_capacity(size);
@@ -244,8 +251,14 @@ fn apply_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
             if len == 0 {
                 len = 0x10000;
             }
+            if len > size - out.len() {
+                return None;
+            }
             out.extend_from_slice(base.get(offset..offset.checked_add(len)?)?);
         } else if op != 0 {
+            if op as usize > size - out.len() {
+                return None;
+            }
             out.extend_from_slice(delta.get(at..at + op as usize)?);
             at += op as usize;
         } else {
@@ -372,6 +385,27 @@ pub(crate) mod tests {
         (data, sha)
     }
 
+
+    #[test]
+    fn a_delta_builds_no_more_than_it_declares_or_is_allowed() {
+        let base = b"0123456789".to_vec();
+        // Declares 4 bytes, then copies all 10 of the base.
+        let mut over = varint(base.len());
+        over.extend(varint(4));
+        over.extend([0x80 | 0x10, 10]);
+        assert_eq!(apply_delta(&base, &over, LARGEST), None);
+        // Declares 2, then inserts 3.
+        let mut inserts = varint(base.len());
+        inserts.extend(varint(2));
+        inserts.extend([3, b'a', b'b', b'c']);
+        assert_eq!(apply_delta(&base, &inserts, LARGEST), None);
+        // What it declares, within what's allowed, it builds.
+        let mut fits = varint(base.len());
+        fits.extend(varint(4));
+        fits.extend([0x80 | 0x01 | 0x10, 2, 4]);
+        assert_eq!(apply_delta(&base, &fits, LARGEST), Some(b"2345".to_vec()));
+        assert_eq!(apply_delta(&base, &fits, 3), None);
+    }
     #[test]
     fn reads_the_commits_a_pack_carries() {
         let old = "1".repeat(40);

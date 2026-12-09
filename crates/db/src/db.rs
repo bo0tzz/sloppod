@@ -2779,7 +2779,8 @@ pub async fn replace_work_grant(
         > 0)
 }
 
-/// Replaces the session's grant of a branch with `grant`, of the same branch with force-push now (ADR 2, 2026-12-09).
+/// Replaces the session's grant of a branch, held without force-push and not run out, with `grant`, of the same branch
+/// with force-push (ADR 2, 2026-12-09). False if there's no such grant any more, e.g. it was revoked meanwhile.
 pub async fn replace_branch_grant(
     db: &PgPool,
     session: Uuid,
@@ -2789,7 +2790,8 @@ pub async fn replace_branch_grant(
     Ok(sqlx::query(
         "update session_grants set params = $4, expires_at = $5 \
          where session_id = $1 and capability = 'branch' and lower(params->>'repo') = lower($2) \
-         and params->>'branch' = $3",
+         and params->>'branch' = $3 and (params->>'force') is distinct from 'true' \
+         and (expires_at is null or expires_at > now())",
     )
     .bind(session)
     .bind(grant.param("repo"))
@@ -2799,7 +2801,35 @@ pub async fn replace_branch_grant(
     .execute(db)
     .await?
     .rows_affected()
-        > 0)
+        == 1)
+}
+
+/// Grants the session a branch (ADR 2, 2026-12-09), once: false if it holds that branch already, however the requests
+/// for it raced. A grant of it that has run out but wasn't swept yet makes way.
+pub async fn grant_branch(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "delete from session_grants where session_id = $1 and capability = 'branch' \
+         and lower(params->>'repo') = lower($2) and params->>'branch' = $3 and expires_at <= now()",
+    )
+    .bind(session)
+    .bind(grant.param("repo"))
+    .bind(grant.param("branch"))
+    .execute(&mut *tx)
+    .await?;
+    let expires_at = expires_at.map(|at| at.to_rfc3339());
+    match insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn add_grant(db: &PgPool, session: Uuid, grant: &Grant) -> sqlx::Result<()> {
