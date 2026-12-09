@@ -76,6 +76,10 @@ pub struct Seen {
     /// The merge states its session was told it's stuck in at its head commit, so each is told once per head.
     #[serde(default)]
     pub stuck: Vec<String>,
+    /// The session whose watch [`Seen::stuck`] was told to: another session's watch taking the pull request over is told
+    /// afresh.
+    #[serde(default)]
+    pub stuck_watcher: Option<Uuid>,
     /// The owner's highlight of it being stuck, made because its session was archived: the owner is shown the state
     /// it's stuck in now, so there's one at a time, taken back once that isn't so.
     #[serde(default)]
@@ -224,6 +228,7 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         } else {
             Vec::new()
         },
+        stuck_watcher: previous.stuck_watcher,
         owner_highlight: previous.owner_highlight,
     }
 }
@@ -379,10 +384,16 @@ fn newly_stuck(
     now: &mut Seen,
     at: DateTime<Utc>,
     after: Option<chrono::Duration>,
+    watcher: Uuid,
 ) -> Option<String> {
     let after = after?;
     if !is_stuck(now, at, after) {
         return None;
+    }
+    // Told to another session's watch, before this one took the pull request over: not to this one.
+    if now.stuck_watcher != Some(watcher) {
+        now.stuck.clear();
+        now.stuck_watcher = Some(watcher);
     }
     if now.stuck.contains(&now.merge_state) {
         return None;
@@ -753,8 +764,11 @@ async fn save(
         && db::archived_for_news(&mut *tx, pull.session_id).await?;
     let make = owner.make.filter(|_| archived);
     let pointed = seen.owner_highlight.clone();
-    // Stale, replaced, or its session resumed, so it's told itself.
-    if (owner.retract || make.is_some() || !archived)
+    // Stale, replaced, or its session resumed and was told itself: not before, so one resumed between deciding the
+    // notice and saving keeps the highlight until the next check tells it.
+    let told =
+        seen.stuck_watcher == Some(pull.session_id) && seen.stuck.contains(&seen.merge_state);
+    if (owner.retract || make.is_some() || (!archived && told))
         && let Some(old) = seen.owner_highlight.take()
     {
         let why =
@@ -916,7 +930,14 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
     let (at, after) = (Utc::now(), state.config.pull_stuck_after.get());
     if !db::archived_for_news(&state.db, pull.session_id).await? {
         let mut told = now.clone();
-        if let Some(text) = newly_stuck(&pull.repo, pull.number as u64, &mut told, at, after) {
+        if let Some(text) = newly_stuck(
+            &pull.repo,
+            pull.number as u64,
+            &mut told,
+            at,
+            after,
+            pull.session_id,
+        ) {
             let text =
                 format!("sloppod: {text} If it's meant to wait, tell the user what it waits on.");
             let receipt = stuck_receipt(pull, claim, &told);
@@ -1227,23 +1248,52 @@ mod tests {
         let mut now = observe(None, &blocked_without_checks());
         // Not yet: under an hour since anything happened.
         assert_eq!(
-            newly_stuck("o/r", 706, &mut now, at("2026-12-07T20:19:00Z"), hour),
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-07T20:19:00Z"),
+                hour,
+                Uuid::nil()
+            ),
             None
         );
-        let text = newly_stuck("o/r", 706, &mut now, at("2026-12-07T20:20:00Z"), hour).unwrap();
+        let text = newly_stuck(
+            "o/r",
+            706,
+            &mut now,
+            at("2026-12-07T20:20:00Z"),
+            hour,
+            Uuid::nil(),
+        )
+        .unwrap();
         assert!(text.starts_with(
             "o/r#706 looks stuck: it's open and BLOCKED, and nothing has happened on it for 1h"
         ));
         assert!(text.contains("git commit --allow-empty"), "{text}");
         assert_eq!(
-            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:00:00Z"), hour),
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:00:00Z"),
+                hour,
+                Uuid::nil()
+            ),
             None,
             "told once, not each poll"
         );
         // Off, never.
         let mut fresh = observe(None, &blocked_without_checks());
         assert_eq!(
-            newly_stuck("o/r", 706, &mut fresh, at("2026-12-09T00:00:00Z"), None),
+            newly_stuck(
+                "o/r",
+                706,
+                &mut fresh,
+                at("2026-12-09T00:00:00Z"),
+                None,
+                Uuid::nil()
+            ),
             None
         );
 
@@ -1251,17 +1301,39 @@ mod tests {
         let mut behind = blocked_without_checks();
         behind["mergeStateStatus"] = json!("BEHIND");
         let mut now = observe(Some(&now), &behind);
-        let text = newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:00:00Z"), hour).unwrap();
+        let text = newly_stuck(
+            "o/r",
+            706,
+            &mut now,
+            at("2026-12-08T09:00:00Z"),
+            hour,
+            Uuid::nil(),
+        )
+        .unwrap();
         assert!(text.contains("merge the base into it"), "{text}");
         // Back to a state it was told of at this head: not again, however often it alternates.
         let mut now = observe(Some(&now), &blocked_without_checks());
         assert_eq!(
-            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:05:00Z"), hour),
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:05:00Z"),
+                hour,
+                Uuid::nil()
+            ),
             None
         );
         let mut now = observe(Some(&now), &behind);
         assert_eq!(
-            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:10:00Z"), hour),
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:10:00Z"),
+                hour,
+                Uuid::nil()
+            ),
             None
         );
 
@@ -1272,10 +1344,40 @@ mod tests {
         let mut now = observe(Some(&now), &pushed);
         assert!(now.stuck.is_empty(), "told afresh for a new head");
         assert_eq!(
-            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:30:00Z"), hour),
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:30:00Z"),
+                hour,
+                Uuid::nil()
+            ),
             None
         );
-        assert!(newly_stuck("o/r", 706, &mut now, at("2026-12-08T10:30:00Z"), hour).is_some());
+        assert!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T10:30:00Z"),
+                hour,
+                Uuid::nil()
+            )
+            .is_some()
+        );
+        // Another session's watch took it over on the same stuck head: that session is told too.
+        let mut taken_over = now.clone();
+        assert!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut taken_over,
+                at("2026-12-08T10:31:00Z"),
+                hour,
+                Uuid::now_v7()
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -1736,20 +1838,28 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
+        let elsewhere = OwnerAlert {
+            on: uuid::Uuid::now_v7(),
+            ..OwnerAlert::default()
+        };
+        // Resumed after the check decided not to tell it: kept until a check does.
         let kept = observed().await;
-        let taken = save(
-            &db,
-            &pull,
-            claim,
-            &kept,
-            false,
-            &OwnerAlert {
-                on: uuid::Uuid::now_v7(),
-                ..OwnerAlert::default()
-            },
-        )
-        .await
-        .unwrap();
+        assert!(
+            save(&db, &pull, claim, &kept, false, &elsewhere)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the session isn't told yet"
+        );
+        assert!(observed().await.owner_highlight.is_some());
+        let told = Seen {
+            stuck: vec!["BLOCKED".into()],
+            stuck_watcher: Some(session),
+            ..observed().await
+        };
+        let taken = save(&db, &pull, claim, &told, true, &elsewhere)
+            .await
+            .unwrap();
         assert_eq!(taken.len(), 1, "taken back from the session it's on");
         assert_eq!(taken[0].id, again[0].id);
         assert_eq!(observed().await.owner_highlight, None);
@@ -1860,9 +1970,13 @@ mod tests {
             on: session,
             ..OwnerAlert::default()
         };
-        let taken = save(&db, &pull, claim, &observed().await, false, &none)
-            .await
-            .unwrap();
+        // Resumed and told itself.
+        let told = Seen {
+            stuck: vec!["BLOCKED".into()],
+            stuck_watcher: Some(session),
+            ..observed().await
+        };
+        let taken = save(&db, &pull, claim, &told, true, &none).await.unwrap();
         assert!(taken.is_empty(), "seen, so nothing to take back");
         assert_eq!(observed().await.owner_highlight, None, "but forgotten");
         archive(true).await;
