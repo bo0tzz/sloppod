@@ -1342,7 +1342,8 @@ async fn prepare(
 /// link dropped while preparing the pod, say) is started over: it's marked as under way until it's done.
 async fn clone_checkout(env: &[(String, String)], home: &str, repo: &Repo) -> anyhow::Result<()> {
     let marker = cloning_marker(repo);
-    if marker.exists() && Path::new(&repo.path).exists() {
+    // Only with the .git our clone made: git refuses to clone into a directory with files, which are left alone.
+    if marker.exists() && Path::new(&repo.path).join(".git").exists() {
         tracing::warn!(path = %repo.path, "starting over a clone that was cut off");
         std::fs::remove_dir_all(&repo.path)
             .with_context(|| format!("removing the clone cut off at {}", repo.path))?;
@@ -1466,6 +1467,7 @@ async fn check_out_session_branch(
             &remote_branch,
         ])
         .stdout(Stdio::null())
+        .kill_on_drop(true)
         .status()
         .await?
         .success();
@@ -2117,6 +2119,26 @@ mod copied_workspace_tests {
 
     async fn out(env: &[(String, String)], repo: &Path, args: &[&str]) -> String {
         git_output(env, repo.to_str().unwrap(), args).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn files_where_the_clone_goes_are_left_alone() {
+        let root = scratch("populated-clone");
+        let (origin, _, env) = parent_checkout(&root).await;
+        let path = root.join("child");
+        let repo = repo_for(&origin, &path, "sloppod/child", None);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("work"), "x").unwrap();
+
+        // Git refuses, and refuses again on the next attempt, which finds the marker of the first.
+        for _ in 0..2 {
+            assert!(
+                clone_checkout(&env, root.to_str().unwrap(), &repo)
+                    .await
+                    .is_err()
+            );
+            assert!(path.join("work").exists());
+        }
     }
 
     #[tokio::test]

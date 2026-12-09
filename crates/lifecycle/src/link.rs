@@ -536,6 +536,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             if let Some(notice) = restart_notice {
                 state.hub.notify(session_id, notice).await;
             }
+            // Read again now the link is attached: a change of grants before it isn't in the row read above, and one
+            // after it asks the supervisor for a fresh launch (`RetryLaunch`).
+            let session = match db::get_session(&state.db, session_id).await {
+                Ok(Some(fresh)) => fresh,
+                _ => session.clone(),
+            };
             let context = agent_context(&state, &session).await;
             match launch_for(
                 &state,
