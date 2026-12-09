@@ -1031,16 +1031,21 @@ pub async fn wake_for_news(
         .map(|_| ())
 }
 
-/// Wakes a parked session for its owner's press of Wake on a preview's parked page (ADR 34), unless, by the row read under
-/// the transition lock, it's deleted or archived or being archived, or, checked under that lock too, `login` no
-/// longer holds: a preview never resumes an archive, which ends its logins, nor wakes for a login ended while it waited
-/// for the lock. Whether it woke it.
-pub async fn wake_from_preview(state: &AppState, session: &db::SessionRow) -> anyhow::Result<bool> {
+/// Wakes a parked session for its owner's press of Wake on a preview's parked page (ADR 34), unless, by the row read
+/// under the transition lock, it's deleted or archived or being archived, or, checked under that lock too, `login` no
+/// longer holds: a preview never resumes an archive, which ends its logins, nor wakes for a login ended while it
+/// waited for the lock. Whether it woke it.
+pub async fn wake_from_preview(
+    state: &AppState,
+    session: &db::SessionRow,
+    login: &crate::previews::Login,
+) -> anyhow::Result<bool> {
     wake_as(
         state,
         session,
         "the user woke it from a preview",
         By::Preview,
+        Some(login),
     )
     .await
 }
