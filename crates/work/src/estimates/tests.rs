@@ -415,20 +415,13 @@ async fn replicas_ask_about_no_more_items_a_minute_between_them_than_one_would(d
         let id = item(&db, graph, None, &format!("done {n}"), "work").await;
         costed(&db, id, 4.0).await;
     }
-    let now = Utc::now();
     let minute = Duration::minutes(1);
-    let first = take(&db, now, 3, minute, None).await.unwrap();
+    let first = take(&db, 3, minute, None).await.unwrap();
     assert_eq!(first.len(), 3);
-    // Another replica, half a minute later, has no room left; a minute on, there is.
-    assert!(
-        take(&db, now + Duration::seconds(30), 3, minute, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let next = take(&db, now + Duration::seconds(61), 3, minute, None)
-        .await
-        .unwrap();
+    // Another replica, within the minute, has no room left; a minute on, there is.
+    assert!(take(&db, 3, minute, None).await.unwrap().is_empty());
+    a_minute_passes(&db).await;
+    let next = take(&db, 3, minute, None).await.unwrap();
     assert_eq!(next.len(), 3);
     assert!(next.iter().all(|a| first.iter().all(|f| f.item != a.item)));
 }
@@ -673,13 +666,11 @@ async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
     let now = Utc::now();
     let minute = Duration::minutes(1);
     // One replica takes three on, and sends the first.
-    let slow = take(&db, now, 3, minute, None).await.unwrap();
+    let slow = take(&db, 3, minute, None).await.unwrap();
     assert!(send(&db, slow[0].item, 3, minute).await.unwrap());
     // A minute on, its claims have aged out: another takes three more and sends them all.
     a_minute_passes(&db).await;
-    let quick = take(&db, now + Duration::seconds(61), 3, minute, None)
-        .await
-        .unwrap();
+    let quick = take(&db, 3, minute, None).await.unwrap();
     assert_eq!(quick.len(), 3);
     for ask in &quick {
         assert!(send(&db, ask.item, 3, minute).await.unwrap());
@@ -700,9 +691,7 @@ async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
     assert!(!send(&db, slow[2].item, 3, minute).await.unwrap());
     // One deleted since it was taken on isn't sent, and takes no room.
     a_minute_passes(&db).await;
-    let later = take(&db, now + Duration::seconds(200), 3, minute, None)
-        .await
-        .unwrap();
+    let later = take(&db, 3, minute, None).await.unwrap();
     sqlx::query("delete from work_items where id = $1")
         .bind(later[0].item)
         .execute(&db)
@@ -714,11 +703,15 @@ async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
     }
 }
 
-/// A minute passes, as far as what was sent to the model and the embeddings endpoint goes.
+/// A minute passes, as far as what was taken on and sent to the model and the embeddings endpoint goes.
 async fn a_minute_passes(db: &PgPool) {
-    for table in ["work_estimate_sends", "work_embedding_sends"] {
+    for (table, column) in [
+        ("work_item_estimates", "asked_at"),
+        ("work_estimate_sends", "at"),
+        ("work_embedding_sends", "at"),
+    ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update {table} set at = at - interval '61 seconds'"
+            "update {table} set {column} = {column} - interval '61 seconds'"
         )))
         .execute(db)
         .await

@@ -418,16 +418,18 @@ async fn asked_since(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<usize> {
 }
 
 /// Takes on the items to ask about now, up to `at_most` in any `every`, across replicas: they're chosen and claimed
-/// under a lock, and those any replica took on within `every` count against it.
+/// under a lock, and those any replica took on within `every` count against it, all by the database's clock.
 pub async fn take(
     db: &PgPool,
-    now: DateTime<Utc>,
     at_most: usize,
     every: chrono::Duration,
     embedding_model: Option<&str>,
 ) -> sqlx::Result<Vec<Ask>> {
     let _held = sloppod_base::locks::LOCKS
         .lock(db, "sloppod.cost-estimates")
+        .await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(db)
         .await?;
     let room = at_most.saturating_sub(asked_since(db, now - every).await?);
     let mut taken = Vec::new();
