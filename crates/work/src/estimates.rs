@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
+use sloppod_base::locks::Held;
 use sqlx::PgPool;
+use sqlx::postgres::types::PgInterval;
 use uuid::Uuid;
 
 use sloppod_db::semantic::{Embedder, Refused};
@@ -70,6 +72,9 @@ struct Graph {
     costs: Costs,
     items: Vec<Item>,
     kept: HashMap<Uuid, Kept>,
+    /// Its items whose work has started but whose estimate as it started isn't kept yet (`costs::note_started`): not
+    /// asked about until it is, so what's kept is what the item had when its work started.
+    starting: HashSet<Uuid>,
     /// Its items' embeddings, normalized, where they're up to date.
     embeddings: HashMap<Uuid, Vec<f64>>,
 }
@@ -99,7 +104,9 @@ impl Graph {
     /// Its open and active items that may be asked about now.
     fn open(&self, now: DateTime<Utc>) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(move |i| {
-            matches!(i.state.as_str(), "open" | "active") && self.may_ask(i.id, now)
+            matches!(i.state.as_str(), "open" | "active")
+                && !self.starting.contains(&i.id)
+                && self.may_ask(i.id, now)
         })
     }
 }
@@ -136,11 +143,22 @@ pub async fn due(
         .into_iter()
         .map(|(item, hash, asked_at)| (item, Kept { hash, asked_at }))
         .collect();
+        let starting = sqlx::query_scalar::<_, Uuid>(
+            "select distinct w.item_id from work_session_items w join work_items i on i.id = w.item_id \
+             where i.graph_id = $1 \
+               and not exists (select 1 from work_item_costs c where c.item_id = w.item_id)",
+        )
+        .bind(graph)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect();
         graphs.push(Graph {
             owner,
             costs,
             items,
             kept,
+            starting,
             embeddings,
         });
     }
@@ -285,55 +303,53 @@ impl Embeddings {
     }
 }
 
+/// A pass of asking the model and embedding items, held by one replica at a time: what's sent within a window is
+/// counted from what was kept (`work_item_estimates.asked_at`, `work_item_embeddings.embedded_at`), so with the passes
+/// one after another, every replica together keeps to one replica's rate. Those counts are best-effort: a deleted
+/// item's row goes with it and stops counting, and an embeddings call that failed outright keeps nothing.
+pub struct Pass {
+    _held: Held,
+}
+
+/// Waits for the pass, across replicas, and holds it until it's dropped.
+pub async fn pass(db: &PgPool) -> sqlx::Result<Pass> {
+    let held = sloppod_base::locks::LOCKS
+        .lock(db, "sloppod.cost-estimates")
+        .await?;
+    Ok(Pass { _held: held })
+}
+
+fn interval(every: chrono::Duration) -> PgInterval {
+    PgInterval::try_from(every).expect("a window fits")
+}
+
 /// Embeds the items of the estimated graphs whose text, or the endpoint's model or dimensions, changed since they were
-/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts sent in any `every` across replicas. One
-/// replica embeds at a time, and each call is entered in a ledger (`work_embedding_sends`) before it's made, refused
-/// and failed ones included, by the database's clock. A call refused for one of its texts is made again a text at a
-/// time, so a call of more than one text takes at most half of the room left in the window, to leave room for that
-/// (and one refused on its own isn't made again). A text refused on its own is kept as an
-/// empty vector, as is one answered with a vector without a direction (zero, or not finite), and sent again only once
-/// it changes or [`REFUSED_FOR`] has passed; its item's candidates are ranked
-/// by their words meanwhile. Returns how many it embedded.
+/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts in any `every`. A call refused for one of its
+/// texts is made again a text at a time, so a call of more than one takes at most half of the room left, to leave room
+/// for that. A text refused on its own is kept as an empty vector, as is one answered with
+/// a vector without a direction (zero, or not finite), and sent again only once it changes or [`REFUSED_FOR`] has
+/// passed; its item's candidates are ranked by their words meanwhile. Returns how many it embedded.
 pub async fn embed(
     db: &PgPool,
+    _pass: &Pass,
     embeddings: &Embeddings,
     at_most: usize,
     every: chrono::Duration,
 ) -> anyhow::Result<usize> {
-    let _held = sloppod_base::locks::LOCKS
-        .lock(db, "sloppod.work-embeddings")
-        .await?;
-    // Takes room for up to `wanted` texts from what may still be sent now, or for a call of more than one, up to half of
-    // it, so a refused one can be made again a text at a time: how many it took.
-    let window = sqlx::postgres::types::PgInterval::try_from(every).expect("a window fits");
-    let take = async |wanted: usize, batch: bool| -> sqlx::Result<usize> {
-        sqlx::query(
-            "delete from work_embedding_sends where at <= clock_timestamp() - $1::interval",
-        )
-        .bind(window)
-        .execute(db)
-        .await?;
-        let sent: i64 =
-            sqlx::query_scalar("select coalesce(sum(texts), 0)::bigint from work_embedding_sends")
-                .fetch_one(db)
-                .await?;
-        let left = at_most.saturating_sub(sent as usize);
-        let room = if batch && left > 1 { left / 2 } else { left }.min(wanted);
-        if room > 0 {
-            sqlx::query("insert into work_embedding_sends (texts) values ($1)")
-                .bind(room as i32)
-                .execute(db)
-                .await?;
-        }
-        Ok(room)
-    };
+    let sent: i64 = sqlx::query_scalar(
+        "select count(*) from work_item_embeddings where embedded_at > clock_timestamp() - $1::interval",
+    )
+    .bind(interval(every))
+    .fetch_one(db)
+    .await?;
+    let mut room = at_most.saturating_sub(sent as usize);
     let identity = embeddings.identity();
     // Each item's hash, but for texts refused long enough ago to try again.
     let kept: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "select item_id, hash from work_item_embeddings \
          where cardinality(vector) > 0 or embedded_at > now() - $1::interval",
     )
-    .bind(sqlx::postgres::types::PgInterval::try_from(REFUSED_FOR).expect("a day fits"))
+    .bind(interval(REFUSED_FOR))
     .fetch_all(db)
     .await?
     .into_iter()
@@ -344,7 +360,7 @@ pub async fn embed(
             let text = embedded_text(item);
             let hash = embedding_hash(&identity, &text);
             if kept.get(&item.id) != Some(&hash) {
-                if pending.len() == at_most {
+                if pending.len() == room {
                     break 'graphs;
                 }
                 pending.push_back((item.id, text, hash));
@@ -373,7 +389,7 @@ pub async fn embed(
         sqlx::query(
             "insert into work_item_embeddings (item_id, hash, vector) values ($1, $2, $3) \
              on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector, \
-               embedded_at = now()",
+               embedded_at = clock_timestamp()",
         )
         .bind(item)
         .bind(hash)
@@ -383,11 +399,10 @@ pub async fn embed(
         Ok(())
     };
     let mut embedded = 0;
-    while !pending.is_empty() {
-        let size = take(EMBEDDED_AT_ONCE.min(pending.len()), true).await?;
-        if size == 0 {
-            break;
-        }
+    while !pending.is_empty() && room > 0 {
+        let half = if room > 1 { room / 2 } else { room };
+        let size = EMBEDDED_AT_ONCE.min(pending.len()).min(half);
+        room -= size;
         let batch: Vec<_> = pending.drain(..size).collect();
         let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
         match embeddings.embedder.embed(&texts).await {
@@ -412,9 +427,10 @@ pub async fn embed(
             // One of them refused: each on its own, so the others still get theirs.
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
                 for (item, text, hash) in batch {
-                    if take(1, false).await? == 0 {
+                    if room == 0 {
                         return Ok(embedded);
                     }
+                    room -= 1;
                     let vector = match embeddings.embedder.embed(std::slice::from_ref(&text)).await
                     {
                         Ok(mut vectors) => Some(anyhow::Context::context(
@@ -437,129 +453,58 @@ pub async fn embed(
     Ok(embedded)
 }
 
-/// How many items were taken on to be asked about since `since`, by any replica.
-async fn asked_since(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<usize> {
-    let n: i64 = sqlx::query_scalar("select count(*) from work_item_estimates where asked_at > $1")
-        .bind(since)
-        .fetch_one(db)
-        .await?;
-    Ok(n as usize)
-}
-
-/// Takes on the items to ask about now, up to `at_most` in any `every`, across replicas: they're chosen and claimed
-/// under a lock, and those any replica took on within `every` count against it, all by the database's clock.
+/// Takes on the items to ask about now, up to `at_most` in any `every` (counting those taken on within it), all by the
+/// database's clock: each is marked asked before it's returned, so it isn't asked again within the hour.
 pub async fn take(
     db: &PgPool,
+    _pass: &Pass,
     at_most: usize,
     every: chrono::Duration,
     embedding_model: Option<&str>,
 ) -> sqlx::Result<Vec<Ask>> {
-    let _held = sloppod_base::locks::LOCKS
-        .lock(db, "sloppod.cost-estimates")
-        .await?;
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(db)
         .await?;
-    let room = at_most.saturating_sub(asked_since(db, now - every).await?);
+    let asked: i64 = sqlx::query_scalar("select count(*) from work_item_estimates where asked_at > $1")
+        .bind(now - every)
+        .fetch_one(db)
+        .await?;
+    let room = at_most.saturating_sub(asked as usize);
     let mut taken = Vec::new();
     for ask in due(db, now, room, embedding_model).await? {
-        if claim(db, ask.item, now).await? {
+        // An item deleted since it was chosen isn't.
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "insert into work_item_estimates (item_id, asked_at) select id, $2 from work_items where id = $1 \
+             on conflict (item_id) do update set asked_at = excluded.asked_at returning item_id",
+        )
+        .bind(ask.item)
+        .bind(now)
+        .fetch_optional(db)
+        .await?;
+        if claimed.is_some() {
             taken.push(ask);
         }
     }
     Ok(taken)
 }
 
-/// Takes one of the `at_most` questions all replicas together may send the model in any `every`, by the database's
-/// clock, for `item`, just before it's sent: `false` when the item was deleted since it was taken on, or when none is
-/// left, and the item is let go to be taken on again by the next pass. A question sent stays counted for `every`,
-/// whatever becomes of its item.
-pub async fn send(
-    db: &PgPool,
-    item: Uuid,
-    at_most: usize,
-    every: chrono::Duration,
-) -> sqlx::Result<bool> {
-    let _held = sloppod_base::locks::LOCKS
-        .lock(db, "sloppod.cost-estimates.sent")
-        .await?;
-    let every = sqlx::postgres::types::PgInterval::try_from(every).expect("a window fits");
-    sqlx::query("delete from work_estimate_sends where at <= clock_timestamp() - $1::interval")
-        .bind(every)
-        .execute(db)
-        .await?;
-    let sent: i64 = sqlx::query_scalar("select count(*) from work_estimate_sends")
-        .fetch_one(db)
-        .await?;
-    let exists: bool =
-        sqlx::query_scalar("select exists (select 1 from work_item_estimates where item_id = $1)")
-            .bind(item)
-            .fetch_one(db)
-            .await?;
-    if !exists {
-        return Ok(false);
-    }
-    if sent as usize >= at_most {
-        sqlx::query(
-            "update work_item_estimates set asked_at = asked_at - $2::interval where item_id = $1",
-        )
-        .bind(item)
-        .bind(sqlx::postgres::types::PgInterval::try_from(AGAIN_AFTER).expect("an hour fits"))
-        .execute(db)
-        .await?;
-        return Ok(false);
-    }
-    sqlx::query("insert into work_estimate_sends default values")
-        .execute(db)
-        .await?;
-    Ok(true)
-}
-
-/// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another, or it was
-/// deleted since it was chosen.
-pub async fn claim(db: &PgPool, item: Uuid, now: DateTime<Utc>) -> sqlx::Result<bool> {
-    let claimed: Option<Uuid> = sqlx::query_scalar(
-        "insert into work_item_estimates (item_id, asked_at) \
-           select id, $2 from work_items where id = $1 for key share \
-         on conflict (item_id) do update set asked_at = excluded.asked_at \
-         where work_item_estimates.asked_at <= excluded.asked_at - $3::interval \
-         returning item_id",
-    )
-    .bind(item)
-    .bind(now)
-    .bind(sqlx::postgres::types::PgInterval::try_from(AGAIN_AFTER).expect("an hour fits"))
-    .fetch_optional(db)
-    .await?;
-    Ok(claimed.is_some())
-}
-
-/// Keeps the model's answer to `ask`, as the item's estimate and in its answers' history.
+/// Keeps the model's answer to `ask` as the item's estimate.
 pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
-    sqlx::query(
-        "with kept as ( \
-             update work_item_estimates set usd = $2, hash = $3, done = $4 where item_id = $1 returning item_id \
-         ) \
-         insert into work_item_estimate_answers (item_id, usd) select item_id, $2 from kept",
-    )
-    .bind(ask.item)
-    .bind(usd)
-    .bind(&ask.hash)
-    .bind(ask.done)
-    .execute(db)
-    .await?;
+    sqlx::query("update work_item_estimates set usd = $2, hash = $3, done = $4 where item_id = $1")
+        .bind(ask.item)
+        .bind(usd)
+        .bind(&ask.hash)
+        .bind(ask.done)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
 /// Notes that asking about `ask` failed: the item has no model's estimate until it's asked again, after the hour, so
-/// the graph's stands alone rather than an answer to what it was asked before. The history has it too, so an item
-/// whose work starts now starts with none.
+/// the graph's stands alone rather than an answer to what it was asked before.
 pub async fn failed(db: &PgPool, ask: &Ask) -> sqlx::Result<()> {
     sqlx::query(
-        "with cleared as ( \
-             update work_item_estimates set usd = null, hash = null, done = false where item_id = $1 \
-             returning item_id \
-         ) \
-         insert into work_item_estimate_answers (item_id, usd) select item_id, null::float8 from cleared",
+        "update work_item_estimates set usd = null, hash = null, done = false where item_id = $1",
     )
     .bind(ask.item)
     .execute(db)

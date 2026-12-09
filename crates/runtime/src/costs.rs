@@ -71,13 +71,21 @@ pub async fn run(state: AppState) {
 }
 
 /// Asks the model for the estimates that are due (`sloppod_work::estimates`), up to [`ASKED_AT_ONCE`] each
-/// [`EVERY`], one at a time, as judgements on the graph's owner's account.
+/// [`EVERY`], one at a time, as judgements on the graph's owner's account. Each pass holds `estimates::pass`, so one
+/// replica embeds and asks at a time and the rates hold across replicas.
 async fn estimate(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let window = chrono::Duration::from_std(EVERY).expect("a minute fits");
     loop {
         every.tick().await;
+        let pass = match estimates::pass(&state.db).await {
+            Ok(pass) => pass,
+            Err(e) => {
+                tracing::warn!(error = ?e, "waiting for the cost estimates' pass");
+                continue;
+            }
+        };
         // Embedded first, so an item's first estimate already has the anchors closest in meaning.
         let embeddings = state
             .semantic
@@ -88,46 +96,30 @@ async fn estimate(state: AppState) {
                 dimensions: semantic.dimensions(),
             });
         if let Some(embeddings) = &embeddings
-            && let Err(e) = estimates::embed(&state.db, embeddings, EMBEDDED_AT_ONCE, window).await
+            && let Err(e) =
+                estimates::embed(&state.db, &pass, embeddings, EMBEDDED_AT_ONCE, window).await
         {
             tracing::warn!(error = ?e, "embedding work items");
         }
         let identity = embeddings.as_ref().map(estimates::Embeddings::identity);
-        let taken =
-            match estimates::take(&state.db, ASKED_AT_ONCE, window, identity.as_deref()).await {
-                Ok(taken) => taken,
-                Err(e) => {
-                    tracing::warn!(error = ?e, "taking on items to estimate");
-                    continue;
-                }
-            };
-        for ask in taken {
-            let turn = match crate::inference::turn(&state, &ask.owner).await {
-                Ok(turn) => turn,
-                Err(e) => {
-                    tracing::warn!(error = ?e, "waiting for a judgement's turn");
-                    continue;
-                }
-            };
-            let reply = async {
-                let ready = crate::inference::ready(&state, &turn, &ask.owner).await?;
-                // The rate is counted as questions are sent: once the session is ready, right before the model runs.
-                if !estimates::send(&state.db, ask.item, ASKED_AT_ONCE, window).await? {
-                    return Ok(None);
-                }
-                ready
-                    .judge(&state, "cost-estimate", estimates::MODEL, &ask.prompt)
-                    .await
-                    .map(Some)
+        let taken = match estimates::take(&state.db, &pass, ASKED_AT_ONCE, window, identity.as_deref())
+            .await
+        {
+            Ok(taken) => taken,
+            Err(e) => {
+                tracing::warn!(error = ?e, "taking on items to estimate");
+                continue;
             }
+        };
+        for ask in taken {
+            let reply = crate::inference::judge(
+                &state,
+                &ask.owner,
+                "cost-estimate",
+                estimates::MODEL,
+                &ask.prompt,
+            )
             .await;
-            drop(turn);
-            let reply = match reply {
-                // No room left this minute: it's been let go, for the next pass to take on.
-                Ok(None) => continue,
-                Ok(Some(reply)) => Ok(reply),
-                Err(e) => Err(e),
-            };
             let kept = match reply.as_ref().ok().and_then(estimates::answer) {
                 Some(usd) => estimates::keep(&state.db, &ask, usd).await,
                 None => {

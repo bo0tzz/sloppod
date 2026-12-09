@@ -35,76 +35,34 @@ pub async fn judge(
     model: &str,
     prompt: &str,
 ) -> anyhow::Result<Value> {
-    let turn = turn(state, owner).await?;
-    let ready = ready(state, &turn, owner).await?;
-    ready.judge(state, purpose, model, prompt).await
-}
-
-/// The owner's turn for a judgement: one at a time per owner, across replicas.
-pub async fn turn(state: &AppState, owner: &str) -> sqlx::Result<sloppod_base::locks::Held> {
-    sloppod_base::locks::LOCKS
+    // One judgement at a time per owner, across replicas.
+    let _turn = sloppod_base::locks::LOCKS
         .lock(&state.db, &format!("sloppod.judgement:{owner}"))
-        .await
-}
-
-/// The owner's utility session with its agent up, ready for a judgement, in the owner's turn.
-pub struct Ready<'a> {
-    _turn: &'a sloppod_base::locks::Held,
-    owner: String,
-    session: Uuid,
-    agent: Arc<AgentConn>,
-}
-
-/// Gets the owner's utility session ready for a judgement, in their turn, waking it or starting it if need be.
-pub async fn ready<'a>(
-    state: &AppState,
-    turn: &'a sloppod_base::locks::Held,
-    owner: &str,
-) -> anyhow::Result<Ready<'a>> {
+        .await?;
     let session = utility_session(state, owner).await?;
     state.inference.used(session);
     let agent = agent_up(state, session).await?;
-    Ok(Ready {
-        _turn: turn,
-        owner: owner.to_owned(),
-        session,
-        agent,
-    })
-}
-
-impl Ready<'_> {
-    /// [`judge`], once the session is ready.
-    pub async fn judge(
-        &self,
-        state: &AppState,
-        purpose: &str,
-        model: &str,
-        prompt: &str,
-    ) -> anyhow::Result<Value> {
-        let owner = &self.owner;
-        let command = [CLAUDE, "-p", "--model", model, "--output-format", "json"]
-            .map(str::to_owned)
-            .to_vec();
-        let env = vec![
-            ("CLAUDE_CONFIG_DIR".to_owned(), CONFIG_DIR.to_owned()),
-            (
-                "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
-                "judgements".to_owned(),
-            ),
-        ];
-        let output = self
-            .agent
-            .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
-            .await
-            .map_err(anyhow::Error::msg);
-        state.inference.used(self.session);
-        let verdict = output.and_then(|output| reply(&output));
-        match &verdict {
-            Ok(_) => tracing::info!(%owner, purpose, "judgement"),
-            Err(e) => tracing::warn!(%owner, purpose, error = %e, "judgement failed"),
-        }
-        verdict
+    let command = [CLAUDE, "-p", "--model", model, "--output-format", "json"]
+        .map(str::to_owned)
+        .to_vec();
+    let env = vec![
+        ("CLAUDE_CONFIG_DIR".to_owned(), CONFIG_DIR.to_owned()),
+        (
+            "CLAUDE_CODE_PROJECT_DIR_NAME".to_owned(),
+            "judgements".to_owned(),
+        ),
+    ];
+    let output = agent
+        .run(command, env, prompt.to_owned(), RUN_TIMEOUT)
+        .await
+        .map_err(anyhow::Error::msg);
+    state.inference.used(session);
+    let verdict = output.and_then(|output| reply(&output));
+    match &verdict {
+        Ok(_) => tracing::info!(%owner, purpose, "judgement"),
+        Err(e) => tracing::warn!(%owner, purpose, error = %e, "judgement failed"),
     }
+    verdict
 }
 
 /// The JSON a judgement answered with: Claude Code's JSON output carries the model's reply in `result`, which may
@@ -299,11 +257,11 @@ impl InFlight {
             background: state.hub.background_tasks(session.id).await,
             ..Self::default()
         };
-        for child in db::children(&state.db, session.id)
+        let children = db::children(&state.db, session.id)
             .await
-            .unwrap_or_default()
-        {
-            let shown = state.hub.session_api(&child).await;
+            .unwrap_or_default();
+        let shown_children = state.hub.sessions_api(&children).await;
+        for (child, shown) in children.into_iter().zip(shown_children) {
             if matches!(shown.phase, Phase::Stopped) || child.deleted_at.is_some() {
                 continue;
             }

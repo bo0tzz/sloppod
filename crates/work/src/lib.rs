@@ -1326,14 +1326,6 @@ async fn link_item_to(
     only_open: bool,
 ) -> WorkResult<Link> {
     let target = new.target.trim();
-    // What the item shows before its first session is linked, from a snapshot before the link's transaction.
-    let started = match new.kind {
-        LinkKind::Session => costs::starting(db, item).await.unwrap_or_else(|e| {
-            tracing::warn!(%item, error = ?e, "reading the estimate an item's work starts with");
-            None
-        }),
-        _ => None,
-    };
     let mut tx = db.begin().await?;
     let graph = lock_item_graph(&mut tx, actor.user, item).await?;
     if only_open {
@@ -1378,17 +1370,6 @@ async fn link_item_to(
         clear_wrap_ups(&mut tx, actor, graph, Some(item)).await?;
     }
     settle(&mut tx, actor, graph, &[item]).await?;
-    if let Some(started) = started {
-        // In a savepoint, so failing to keep it doesn't fail the link.
-        let mut noting = sqlx::Connection::begin(&mut *tx).await?;
-        match costs::note_start(&mut noting, item, started).await {
-            Ok(()) => noting.commit().await?,
-            Err(e) => {
-                tracing::warn!(%item, error = ?e, "keeping the estimate an item's work starts with");
-                noting.rollback().await?;
-            }
-        }
-    }
     tx.commit().await?;
     // A link starts open; one to a session or proposal that has moved on already follows it now, as nothing else
     // will tell of it.

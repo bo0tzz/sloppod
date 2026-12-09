@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 /// The fewest costed items a graph needs before it estimates anything.
@@ -56,8 +56,6 @@ pub struct Costs {
     /// The model's estimate each costed item is compared with for the correction factor, as it answered: the one it
     /// had when its work started (`true`), or else one made once it was done (a backfill).
     judged: HashMap<Uuid, (f64, bool)>,
-    /// When each of `judged` was had: its work's start noted, or the backfill's answer back.
-    judged_at: HashMap<Uuid, DateTime<Utc>>,
 }
 
 impl Costs {
@@ -79,35 +77,21 @@ impl Costs {
             actual,
             model: HashMap::new(),
             judged: HashMap::new(),
-            judged_at: HashMap::new(),
         }
     }
 
-    /// With the model's estimates: the latest of each item, and those costed items are compared with, with when each
-    /// was had.
+    /// With the model's estimates: the latest of each item, and those costed items are compared with.
     pub fn with_model(
         mut self,
         model: HashMap<Uuid, f64>,
         judged: HashMap<Uuid, (f64, bool)>,
-        judged_at: HashMap<Uuid, DateTime<Utc>>,
     ) -> Self {
         self.model = model;
-        self.judged_at = judged_at;
         self.judged = judged
             .into_iter()
             .filter(|(id, _)| self.actual.contains_key(id))
             .collect();
         self
-    }
-
-    /// The graph as far as the correction factor goes at `at`: without the model's estimates to compare costs with
-    /// that came after it.
-    pub fn as_of(&self, at: DateTime<Utc>) -> Self {
-        let mut costs = self.clone();
-        costs
-            .judged
-            .retain(|id, _| self.judged_at.get(id).is_none_or(|had| *had <= at));
-        costs
     }
 
     /// The model's latest estimate of an item, as it answered.
@@ -170,22 +154,13 @@ impl Costs {
         self.combined(item, self.model(item))
     }
 
-    /// An item's estimate with `model` as the model's estimate of it, as it answered; `None` until the graph has
-    /// [`ENOUGH`].
-    pub fn estimate_with(&self, item: Uuid, model: Option<f64>) -> Option<Estimate> {
-        if !self.enough() {
-            return None;
-        }
-        self.combined(item, model)
-    }
-
     /// The graph's estimate of `item` averaged with the model's estimate `model` (as it answered), corrected by the
     /// factor the other items give.
     fn combined(&self, item: Uuid, model: Option<f64>) -> Option<Estimate> {
         let mut estimate = self.by_neighbours(item)?;
         if let Some(model) = model.and_then(|model| Some(model * self.factor(Some(item))?)) {
             estimate.model_usd = Some(model);
-            estimate.usd = (estimate.graph_usd.max(LEAST) * model.max(LEAST)).sqrt();
+            estimate.usd = (estimate.graph_usd * model).sqrt();
         }
         Some(estimate)
     }
@@ -295,27 +270,12 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     })
 }
 
-/// An item's model estimate, whether it was made once the item was done, and the one it had when its work started.
-type ModelRow = (
-    Uuid,
-    Option<f64>,
-    Option<bool>,
-    Option<f64>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-);
-
 /// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
 pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
-    load_in(&mut *db.acquire().await?, graph).await
-}
-
-/// [`load`], on a connection: in a transaction, as it sees the graph.
-pub async fn load_in(db: &mut PgConnection, graph: Uuid) -> sqlx::Result<Costs> {
     let items: Vec<(Uuid, Option<Uuid>, String)> =
         sqlx::query_as("select id, parent_id, state from work_items where graph_id = $1")
             .bind(graph)
-            .fetch_all(&mut *db)
+            .fetch_all(db)
             .await?;
     // Each linked session's share of an item: what it and the sub-sessions under it that aren't linked to items of
     // their own spent, split between the items it was ever linked to, and whether all of that was read whole.
@@ -341,7 +301,7 @@ pub async fn load_in(db: &mut PgConnection, graph: Uuid) -> sqlx::Result<Costs> 
          from linked l join roots r on r.root = l.session_id join splits s on s.session_id = l.session_id",
     )
     .bind(graph)
-    .fetch_all(&mut *db)
+    .fetch_all(db)
     .await?;
     let mut spent: HashMap<Uuid, (f64, bool)> = HashMap::new();
     for (item, dollars, whole) in shares {
@@ -358,33 +318,28 @@ pub async fn load_in(db: &mut PgConnection, graph: Uuid) -> sqlx::Result<Costs> 
         })
         .collect();
     // The model's latest estimate of each item, whether it was made once the item was done, and the one the item had
-    // when its work started, with when its start was noted and when the model last answered.
-    let estimates: Vec<ModelRow> = sqlx::query_as(
-        "select i.id, e.usd, e.done, c.started_model_usd, c.started_at, \
-           (select max(a.answered_at) from work_item_estimate_answers a where a.item_id = i.id) \
-         from work_items i \
+    // when its work started.
+    let estimates: Vec<(Uuid, Option<f64>, Option<bool>, Option<f64>)> = sqlx::query_as(
+        "select i.id, e.usd, e.done, c.started_model_usd from work_items i \
          left join work_item_estimates e on e.item_id = i.id and e.usd is not null \
          left join work_item_costs c on c.item_id = i.id \
          where i.graph_id = $1 and (e.usd is not null or c.started_model_usd is not null)",
     )
     .bind(graph)
-    .fetch_all(&mut *db)
+    .fetch_all(db)
     .await?;
     let mut model = HashMap::new();
     let mut judged = HashMap::new();
-    let mut judged_at = HashMap::new();
-    for (id, usd, done, started, started_at, answered_at) in estimates {
+    for (id, usd, done, started) in estimates {
         if let Some(usd) = usd {
             model.insert(id, usd);
         }
         match (started, usd, done) {
             (Some(started), _, _) => {
                 judged.insert(id, (started, true));
-                judged_at.extend(started_at.map(|at| (id, at)));
             }
             (None, Some(usd), Some(true)) => {
                 judged.insert(id, (usd, false));
-                judged_at.extend(answered_at.map(|at| (id, at)));
             }
             _ => {}
         }
@@ -393,7 +348,7 @@ pub async fn load_in(db: &mut PgConnection, graph: Uuid) -> sqlx::Result<Costs> 
         items.into_iter().map(|(id, parent, _)| (id, parent)),
         actual,
     )
-    .with_model(model, judged, judged_at))
+    .with_model(model, judged))
 }
 
 /// The estimate each of a graph's items had when its first session was linked, in dollars, for those that had one.
@@ -408,89 +363,32 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
     Ok(rows.into_iter().collect())
 }
 
-/// What an item shows as its work is about to start: the combined estimate and the model's, read from one snapshot of
-/// the graph, before its first session is linked. `None` once it has had a session, or its start was noted.
-pub async fn starting(db: &PgPool, item: Uuid) -> sqlx::Result<Option<Started>> {
-    let mut snapshot = db.begin().await?;
-    sqlx::query("set transaction isolation level repeatable read, read only")
-        .execute(&mut *snapshot)
-        .await?;
-    let graph: Option<Uuid> = sqlx::query_scalar(
-        "select i.graph_id from work_items i where i.id = $1 \
-         and not exists (select 1 from work_session_items w where w.item_id = i.id) \
-         and not exists (select 1 from work_item_costs c where c.item_id = i.id)",
-    )
-    .bind(item)
-    .fetch_optional(&mut *snapshot)
-    .await?;
-    let Some(graph) = graph else {
-        return Ok(None);
-    };
-    let costs = load_in(&mut snapshot, graph).await?;
-    snapshot.commit().await?;
-    let model = costs.model(item);
-    Ok(Some(Started {
-        usd: costs.estimate_with(item, model).map(|e| e.usd),
-        model,
-    }))
-}
-
-/// An item's estimates as its work started.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Started {
-    pub usd: Option<f64>,
-    pub model: Option<f64>,
-}
-
-/// Keeps what [`starting`] read as `item`'s estimate as its work starts, in the transaction that links its first
-/// session. [`note_started`] notes those this missed.
-pub async fn note_start(db: &mut PgConnection, item: Uuid, started: Started) -> sqlx::Result<()> {
-    sqlx::query(
-        "insert into work_item_costs (item_id, started_usd, started_model_usd) \
-         select $1, $2, $3 where (select count(*) from work_session_items w where w.item_id = $1) = 1 \
-         on conflict do nothing",
-    )
-    .bind(item)
-    .bind(started.usd)
-    .bind(started.model)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// Keeps the estimate of each item whose work has started since `since` (its first session linked) that
-/// [`note_start`] didn't, for it to show next to the item's cost once it's done: as of the link, as far as the answers
-/// go. An item whose work started before then (from before estimates were kept)
-/// is noted with none, so it isn't looked at again.
+/// Keeps the estimate, and the model's as it answered, of each item whose work has started since `since` (its first
+/// session linked), for it to show next to the item's cost once it's done and for the correction factor. It runs
+/// every minute, and the model isn't asked about an item from its first link until this has kept its estimate
+/// (`estimates::due`), so what's kept is what the item showed then, but for an answer that was already on its way, or
+/// another item getting its cost in that minute. An item whose work started before then (from before estimates were
+/// kept) is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
-    // With the last estimate of the model's that came back before its first session was linked: one that came since is
-    // about the item as its work goes, not as it started.
-    let starting: Vec<(Uuid, Uuid, DateTime<Utc>, Option<f64>)> = sqlx::query_as(
-        "with starting as ( \
-             select i.graph_id, i.id, min(w.linked_at) as linked_at from work_items i \
-             join work_session_items w on w.item_id = i.id \
-             where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
-             group by i.graph_id, i.id \
-         ) \
-         select s.graph_id, s.id, s.linked_at, \
-           (select a.usd from work_item_estimate_answers a where a.item_id = s.id and a.answered_at <= s.linked_at \
-            order by a.answered_at desc limit 1) \
-         from starting s",
+    let starting: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "select i.graph_id, i.id, min(w.linked_at) >= $1 from work_items i \
+         join work_session_items w on w.item_id = i.id \
+         where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
+         group by i.graph_id, i.id",
     )
+    .bind(since)
     .fetch_all(db)
     .await?;
     let mut graphs: HashMap<Uuid, Costs> = HashMap::new();
-    for (graph, item, linked_at, model) in starting {
-        let (usd, model) = if linked_at >= since {
+    for (graph, item, recent) in starting {
+        let (usd, model) = if recent {
             let costs = match graphs.entry(graph) {
                 std::collections::hash_map::Entry::Occupied(costs) => costs.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(load(db, graph).await?)
                 }
             };
-            // As the item showed when it was linked, though the factor may have come since.
-            let usd = costs.as_of(linked_at).estimate_with(item, model);
-            (usd.map(|e| e.usd), model)
+            (costs.estimate(item).map(|e| e.usd), costs.model(item))
         } else {
             (None, None)
         };
@@ -506,6 +404,7 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
     }
     Ok(())
 }
+
 
 #[cfg(test)]
 mod tests {

@@ -198,9 +198,8 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
     assert_eq!((due[12].item, due[12].done), (open, false));
     assert_eq!(super::due(&db, now, 2, None).await.unwrap().len(), 2);
 
-    // Taken on once within the hour, by whichever replica gets there first.
+    // Taken on once within the hour.
     assert!(claim(&db, open, now).await.unwrap());
-    assert!(!claim(&db, open, now + Duration::minutes(5)).await.unwrap());
     let asked = &due[12];
     keep(&db, asked, 6.0).await.unwrap();
     assert!(
@@ -282,39 +281,14 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     let open = item(&db, graph, None, "open", "to do").await;
     assert!(claim(&db, open, now).await.unwrap());
     keep(&db, &asking(open), 16.0).await.unwrap();
-    let session = sloppod_db::test_util::session(&db, "dev").await;
-    let new = NewLink {
-        kind: LinkKind::Session,
-        target: session.to_string(),
-        role: Role::Related,
-    };
-    crate::add_link(&db, DEV, open, &new).await.unwrap();
-    let late = item(&db, graph, None, "late", "to do").await;
-    // Two more, each asked about before its first session is linked, whose answers come back after: neither answer is
-    // the estimate its work started with. One had an estimate from before, which stays the one it started with.
-    let refreshed = item(&db, graph, None, "refreshed", "to do").await;
-    assert!(
-        claim(&db, refreshed, now - Duration::hours(2))
-            .await
-            .unwrap()
-    );
-    keep(&db, &asking(refreshed), 12.0).await.unwrap();
-    let mut asked = Vec::new();
-    for item in [late, refreshed] {
-        assert!(claim(&db, item, now).await.unwrap());
-        asked.push(asking(item));
-    }
     // One whose estimate was withdrawn before its work started, when asking again failed: it starts with none.
     let withdrawn = item(&db, graph, None, "withdrawn", "to do").await;
-    assert!(
-        claim(&db, withdrawn, now - Duration::hours(2))
-            .await
-            .unwrap()
-    );
+    assert!(claim(&db, withdrawn, now).await.unwrap());
     keep(&db, &asking(withdrawn), 10.0).await.unwrap();
     failed(&db, &asking(withdrawn)).await.unwrap();
-    asked.push(asking(withdrawn));
-    for item in [late, refreshed, withdrawn] {
+    // One never asked about.
+    let unasked = item(&db, graph, None, "unasked", "to do").await;
+    for item in [open, withdrawn, unasked] {
         let session = sloppod_db::test_util::session(&db, "dev").await;
         let new = NewLink {
             kind: LinkKind::Session,
@@ -323,251 +297,23 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         };
         crate::add_link(&db, DEV, item, &new).await.unwrap();
     }
-    for ask in &asked {
-        keep(&db, ask, 16.0).await.unwrap();
-    }
+    // Until the start is noted, the model isn't asked about it, so the estimate kept is the one it started with.
+    let later = now + Duration::hours(2);
+    let due = super::due(&db, later, 100, None).await.unwrap();
+    assert!(due.iter().all(|a| ![open, withdrawn, unasked].contains(&a.item)));
     costs::note_started(&db, now - Duration::hours(1))
         .await
         .unwrap();
 
-    let (started, model): (Option<f64>, Option<f64>) = sqlx::query_as(
-        "select started_usd, started_model_usd from work_item_costs where item_id = $1",
-    )
-    .bind(open)
-    .fetch_one(&db)
-    .await
-    .unwrap();
     // The graph's $4 and the model's $16 corrected by a half to $8: about $5.66.
+    let (started, model) = started_with(&db, open).await;
     assert!((started.unwrap() - (4.0f64 * 8.0).sqrt()).abs() < 1e-9);
     assert_eq!(model, Some(16.0));
-    // The late one started with the graph's alone.
-    assert_eq!(started_with(&db, late).await, (Some(4.0), None));
     assert_eq!(started_with(&db, withdrawn).await, (Some(4.0), None));
-    // $12 corrected by a half to $6, with the graph's $4.
-    let (started, model) = started_with(&db, refreshed).await;
-    assert!((started.unwrap() - (4.0f64 * 6.0).sqrt()).abs() < 1e-9);
-    assert_eq!(model, Some(12.0));
-    // What it shows now is the answer that came since.
-    assert_eq!(
-        costs::load(&db, graph).await.unwrap().model(refreshed),
-        Some(16.0)
-    );
-}
-
-#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-async fn an_item_starts_with_the_estimate_it_showed_though_the_factor_came_after(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates")
-        .await
-        .unwrap()
-        .id;
-    let now = Utc::now();
-    let mut done = Vec::new();
-    for n in 0..10 {
-        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
-        costed(&db, id, 4.0).await;
-        assert!(claim(&db, id, now).await.unwrap());
-        done.push(id);
-    }
-    let backfill = |item| Ask {
-        done: true,
-        ..asking(item)
-    };
-    for id in &done[..9] {
-        keep(&db, &backfill(*id), 8.0).await.unwrap();
-    }
-    let open = item(&db, graph, None, "open", "to do").await;
-    assert!(claim(&db, open, now).await.unwrap());
-    keep(&db, &asking(open), 16.0).await.unwrap();
-    let session = sloppod_db::test_util::session(&db, "dev").await;
-    let new = NewLink {
-        kind: LinkKind::Session,
-        target: session.to_string(),
-        role: Role::Related,
-    };
-    crate::add_link(&db, DEV, open, &new).await.unwrap();
-    // The tenth answer, which gives a factor, comes back after the link and before the pass that notes it.
-    keep(&db, &backfill(done[9]), 8.0).await.unwrap();
-    assert!(
-        costs::load(&db, graph)
-            .await
-            .unwrap()
-            .factor(Some(open))
-            .is_some()
-    );
-    costs::note_started(&db, now - Duration::hours(1))
-        .await
-        .unwrap();
-
-    // When it was linked, nine weren't enough for a factor, so it showed the graph's $4.
-    assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
-}
-
-#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-async fn an_item_starts_with_the_estimate_it_showed_though_a_cost_came_after(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates")
-        .await
-        .unwrap()
-        .id;
-    let now = Utc::now();
-    let backfill = |item| Ask {
-        done: true,
-        ..asking(item)
-    };
-    let mut done = Vec::new();
-    for n in 0..10 {
-        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
-        if n < 9 {
-            costed(&db, id, 4.0).await;
-        }
-        assert!(claim(&db, id, now).await.unwrap());
-        keep(&db, &backfill(id), 8.0).await.unwrap();
-        done.push(id);
-    }
-    // Enough costed for the graph's estimate when it's linked, without one of the model's.
-    let other = item(&db, graph, None, "done 10", "work").await;
-    costed(&db, other, 4.0).await;
-    let open = item(&db, graph, None, "open", "to do").await;
-    assert!(claim(&db, open, now).await.unwrap());
-    keep(&db, &asking(open), 16.0).await.unwrap();
-    let session = sloppod_db::test_util::session(&db, "dev").await;
-    let new = NewLink {
-        kind: LinkKind::Session,
-        target: session.to_string(),
-        role: Role::Related,
-    };
-    crate::add_link(&db, DEV, open, &new).await.unwrap();
-    // The tenth's cost, which gives a factor, comes after the link and before the pass that notes starts.
-    costed(&db, done[9], 4.0).await;
-    assert!(
-        costs::load(&db, graph)
-            .await
-            .unwrap()
-            .factor(Some(open))
-            .is_some()
-    );
-    costs::note_started(&db, now - Duration::hours(1))
-        .await
-        .unwrap();
-
-    assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
-}
-
-#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-async fn an_item_deleted_once_chosen_isnt_claimed_and_the_others_are(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates")
-        .await
-        .unwrap()
-        .id;
-    let now = Utc::now();
-    let (one, two) = (
-        item(&db, graph, None, "one", "to do").await,
-        item(&db, graph, None, "two", "to do").await,
-    );
-    assert!(claim(&db, one, now).await.unwrap());
-    sqlx::query("delete from work_items where id = $1")
-        .bind(two)
-        .execute(&db)
-        .await
-        .unwrap();
-    assert!(!claim(&db, two, now).await.unwrap());
-}
-
-#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-async fn the_starting_estimate_is_what_the_linking_transaction_saw(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates")
-        .await
-        .unwrap()
-        .id;
-    let now = Utc::now();
-    let backfill = |item| Ask {
-        done: true,
-        ..asking(item)
-    };
-    let mut done = Vec::new();
-    for n in 0..10 {
-        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
-        if n < 9 {
-            costed(&db, id, 4.0).await;
-        }
-        assert!(claim(&db, id, now).await.unwrap());
-        keep(&db, &backfill(id), 8.0).await.unwrap();
-        done.push(id);
-    }
-    let other = item(&db, graph, None, "done 10", "work").await;
-    costed(&db, other, 4.0).await;
-    let open = item(&db, graph, None, "open", "to do").await;
-    assert!(claim(&db, open, now).await.unwrap());
-    keep(&db, &asking(open), 16.0).await.unwrap();
-    let session = sloppod_db::test_util::session(&db, "dev").await;
-    // What it shows is read before the link's transaction, and while the link is made the tenth's cost and a fresh
-    // answer land.
-    let started = costs::starting(&db, open).await.unwrap().unwrap();
-    costed(&db, done[9], 4.0).await;
-    keep(&db, &asking(open), 32.0).await.unwrap();
-    let mut tx = db.begin().await.unwrap();
-    sqlx::query(
-        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'related')",
-    )
-    .bind(Uuid::now_v7())
-    .bind(open)
-    .bind(session.to_string())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    costs::note_start(&mut tx, open, started).await.unwrap();
-    tx.commit().await.unwrap();
-    costs::note_started(&db, now - Duration::hours(1))
-        .await
-        .unwrap();
-
-    assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
-}
-
-#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-async fn the_starting_estimate_is_from_before_the_link_splits_a_sessions_spend(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates")
-        .await
-        .unwrap()
-        .id;
-    let mut last = Uuid::nil();
-    for n in 1..=11 {
-        last = item(&db, graph, None, &format!("done {n}"), "work").await;
-        costed(&db, last, n as f64).await;
-    }
-    // The open item's first session is the one that did the $11 item, whose spend it now shares.
-    let session: Uuid =
-        sqlx::query_scalar("select session_id from work_session_items where item_id = $1")
-            .bind(last)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    let open = item(&db, graph, None, "open", "to do").await;
-    assert_eq!(
-        costs::load(&db, graph)
-            .await
-            .unwrap()
-            .estimate(open)
-            .unwrap()
-            .usd,
-        6.0
-    );
-    let new = NewLink {
-        kind: LinkKind::Session,
-        target: session.to_string(),
-        role: Role::Related,
-    };
-    crate::add_link(&db, DEV, open, &new).await.unwrap();
-    assert_eq!(
-        costs::load(&db, graph)
-            .await
-            .unwrap()
-            .estimate(open)
-            .unwrap()
-            .usd,
-        5.5
-    );
-
-    assert_eq!(started_with(&db, open).await, (Some(6.0), None));
+    assert_eq!(started_with(&db, unasked).await, (Some(4.0), None));
+    // Once it's noted, they're asked about as any other.
+    let due = super::due(&db, later, 100, None).await.unwrap();
+    assert!(due.iter().any(|a| a.item == unasked));
 }
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -584,7 +330,7 @@ async fn a_vector_without_a_direction_is_kept_as_refused_and_the_others_go_on(db
     }
     let meanings = Meanings::new();
     assert_eq!(
-        embed(&db, &meanings.endpoint(2), 100, Duration::minutes(1))
+        embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(2), 100, Duration::minutes(1))
             .await
             .unwrap(),
         12
@@ -600,7 +346,7 @@ async fn a_vector_without_a_direction_is_kept_as_refused_and_the_others_go_on(db
     // Not sent again within the day.
     let before = meanings.sent.load(std::sync::atomic::Ordering::Relaxed);
     a_minute_passes(&db).await;
-    embed(&db, &meanings.endpoint(2), 100, Duration::minutes(1))
+    embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(2), 100, Duration::minutes(1))
         .await
         .unwrap();
     assert_eq!(
@@ -671,12 +417,12 @@ async fn replicas_ask_about_no_more_items_a_minute_between_them_than_one_would(d
         costed(&db, id, 4.0).await;
     }
     let minute = Duration::minutes(1);
-    let first = take(&db, 3, minute, None).await.unwrap();
+    let first = take(&db, &pass(&db).await.unwrap(), 3, minute, None).await.unwrap();
     assert_eq!(first.len(), 3);
     // Another replica, within the minute, has no room left; a minute on, there is.
-    assert!(take(&db, 3, minute, None).await.unwrap().is_empty());
+    assert!(take(&db, &pass(&db).await.unwrap(), 3, minute, None).await.unwrap().is_empty());
     a_minute_passes(&db).await;
-    let next = take(&db, 3, minute, None).await.unwrap();
+    let next = take(&db, &pass(&db).await.unwrap(), 3, minute, None).await.unwrap();
     assert_eq!(next.len(), 3);
     assert!(next.iter().all(|a| first.iter().all(|f| f.item != a.item)));
 }
@@ -819,7 +565,7 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     let endpoint = meanings.endpoint(2);
     assert_eq!(endpoint.identity(), "m/2");
     // The twelve costed items, the open one and its parent.
-    assert_eq!(embed(&db, &endpoint, 100, minute).await.unwrap(), 14);
+    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute).await.unwrap(), 14);
     let chosen = closest(super::due(&db, now, 100, Some("m/2")).await.unwrap());
     assert!(chosen.contains("Authentication 0") && chosen.contains("Authentication 1"));
     // Vectors of another model, or of another size, aren't used.
@@ -831,24 +577,24 @@ async fn with_an_embeddings_endpoint_the_closest_anchors_are_those_closest_in_me
     }
 
     // Embedded once; again only once its text changes.
-    assert_eq!(embed(&db, &endpoint, 100, minute).await.unwrap(), 0);
+    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute).await.unwrap(), 0);
     sqlx::query("update work_items set description = 'and the token' where id = $1")
         .bind(open)
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(embed(&db, &endpoint, 100, minute).await.unwrap(), 1);
+    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 100, minute).await.unwrap(), 1);
     assert_eq!(*meanings.calls.lock().unwrap(), 2);
 
     // The endpoint's vectors grow: everything is embedded again, at the size configured, and checked against it.
     meanings.size.store(3, std::sync::atomic::Ordering::Relaxed);
     assert!(
-        embed(&db, &meanings.endpoint(4), 100, minute)
+        embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(4), 100, minute)
             .await
             .is_err()
     );
     assert_eq!(
-        embed(&db, &meanings.endpoint(3), 100, minute)
+        embed(&db, &pass(&db).await.unwrap(), &meanings.endpoint(3), 100, minute)
             .await
             .unwrap(),
         14
@@ -883,22 +629,22 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
         .unwrap()
     };
     // Five texts a minute, the refused call's included: it takes two, which then go on their own, and one more.
-    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 3);
+    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap(), 3);
     assert_eq!(sent(), 5);
-    // Another replica within the minute sends nothing.
-    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 0);
-    assert_eq!(sent(), 5);
+    // Another pass within the minute counts the three kept, not the refused call's texts: it sends two.
+    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap(), 2);
+    assert_eq!(sent(), 7);
     // Minute by minute, no more than five texts each, until all are embedded but the refused one, kept empty.
     for _ in 0..10 {
         a_minute_passes(&db).await;
         let before = sent();
-        embed(&db, &endpoint, 5, minute).await.unwrap();
+        embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap();
         assert!(sent() - before <= 5);
     }
     assert_eq!(rows().await, (1, 11));
     // It isn't sent again while it's the same text, until a day has passed, in case the refusal wasn't about it.
     let before = sent();
-    embed(&db, &endpoint, 5, minute).await.unwrap();
+    embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap();
     assert_eq!(sent(), before);
     meanings
         .refusing
@@ -907,66 +653,15 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 1);
+    assert_eq!(embed(&db, &pass(&db).await.unwrap(), &endpoint, 5, minute).await.unwrap(), 1);
     assert_eq!(rows().await, (0, 12));
-}
-
-#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates")
-        .await
-        .unwrap()
-        .id;
-    for n in 0..12 {
-        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
-        costed(&db, id, 4.0).await;
-    }
-    let now = Utc::now();
-    let minute = Duration::minutes(1);
-    // One replica takes three on, and sends the first.
-    let slow = take(&db, 3, minute, None).await.unwrap();
-    assert!(send(&db, slow[0].item, 3, minute).await.unwrap());
-    // A minute on, its claims have aged out: another takes three more and sends them all.
-    a_minute_passes(&db).await;
-    let quick = take(&db, 3, minute, None).await.unwrap();
-    assert_eq!(quick.len(), 3);
-    for ask in &quick {
-        assert!(send(&db, ask.item, 3, minute).await.unwrap());
-    }
-    // The slow one's second has no room left within that minute, and is let go to be taken on again.
-    assert!(!send(&db, slow[1].item, 3, minute).await.unwrap());
-    let again = super::due(&db, now + Duration::seconds(64), 100, None)
-        .await
-        .unwrap();
-    assert!(again.iter().any(|a| a.item == slow[1].item));
-    assert!(again.iter().all(|a| a.item != slow[2].item));
-    // Deleting an item whose question was sent doesn't give the question back.
-    sqlx::query("delete from work_items where id = $1")
-        .bind(quick[0].item)
-        .execute(&db)
-        .await
-        .unwrap();
-    assert!(!send(&db, slow[2].item, 3, minute).await.unwrap());
-    // One deleted since it was taken on isn't sent, and takes no room.
-    a_minute_passes(&db).await;
-    let later = take(&db, 3, minute, None).await.unwrap();
-    sqlx::query("delete from work_items where id = $1")
-        .bind(later[0].item)
-        .execute(&db)
-        .await
-        .unwrap();
-    assert!(!send(&db, later[0].item, 3, minute).await.unwrap());
-    for ask in &later[1..] {
-        assert!(send(&db, ask.item, 3, minute).await.unwrap());
-    }
 }
 
 /// A minute passes, as far as what was taken on and sent to the model and the embeddings endpoint goes.
 async fn a_minute_passes(db: &PgPool) {
     for (table, column) in [
         ("work_item_estimates", "asked_at"),
-        ("work_estimate_sends", "at"),
-        ("work_embedding_sends", "at"),
+        ("work_item_embeddings", "embedded_at"),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "update {table} set {column} = {column} - interval '61 seconds'"
@@ -975,6 +670,19 @@ async fn a_minute_passes(db: &PgPool) {
         .await
         .unwrap();
     }
+}
+
+/// Takes `item` on to ask about it at `at`, as `take` does.
+async fn claim(db: &PgPool, item: Uuid, at: DateTime<Utc>) -> sqlx::Result<bool> {
+    sqlx::query(
+        "insert into work_item_estimates (item_id, asked_at) values ($1, $2) \
+         on conflict (item_id) do update set asked_at = excluded.asked_at",
+    )
+    .bind(item)
+    .bind(at)
+    .execute(db)
+    .await?;
+    Ok(true)
 }
 
 /// What an item would be asked, as far as keeping the answer goes.
