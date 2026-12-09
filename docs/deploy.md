@@ -17,7 +17,7 @@ Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` 
 - **A default StorageClass** with `ReadWriteOnce` volumes, or set `session.storage.storageClass`. Each session gets its own volume. Set `allowVolumeExpansion: true` on it so a session's volume can grow before it fills up (#479, below); without it, sessions that run out of room are told so and keep working until they're full. Have it support **cloning** (`PersistentVolumeClaim` volume data sources, `CloneVolume` on a CSI driver) so a sub-session can start from a copy of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478), below); where it doesn't, those children are placed with a fresh volume — which the parent is told when it spawns them — and install their own tools and caches.
 - **Network policies:** if the namespace has default-deny policies, allow:
   - session pods → the runtime on port 8080
-  - Cilium's Envoy → the runtime on port 9001 (`ext_authz`; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
+  - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz`, through the headless Service `<release>-peers`, whose endpoints Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
   - the runtime → the Kubernetes API, GitHub and Postgres
 
   sloppod writes its own CiliumNetworkPolicy per session pod.

@@ -513,8 +513,6 @@ pub struct Live {
     state: Mutex<LiveState>,
     /// Held while the session is parked or woken, so the two never overlap.
     transition: Mutex<()>,
-    /// Held while the session's egress is written, so writes land in the order they read the session (ADR 11).
-    egress: Mutex<()>,
     /// Held while a model the user picked is recorded or applied (#461), so a pick and its application never overlap and
     /// one pick isn't applied twice.
     switching: Mutex<()>,
@@ -1188,7 +1186,6 @@ impl Hub {
                     quiet_since: StdMutex::default(),
                     state: Mutex::default(),
                     transition: Mutex::default(),
-                    egress: Mutex::default(),
                     switching: Mutex::default(),
                     recording: Mutex::default(),
                     reports: Mutex::default(),
@@ -4682,9 +4679,8 @@ impl Hub {
         F: FnOnce(SessionRow) -> Fut,
         Fut: Future<Output = anyhow::Result<EgressSpec>>,
     {
-        let live = self.live(id);
-        let _egress = live.egress.lock().await;
-        match self.store.get_session(id).await? {
+        let (_egress, session) = self.store.lock_egress(id).await?;
+        match session {
             Some(row) if row.not_acting().is_none() => {
                 enforcer
                     .apply(&spec(row).await?)
@@ -4698,8 +4694,7 @@ impl Hub {
 
     /// Denies a stopping session's pod all egress, once any apply already under way has landed.
     pub async fn release_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
-        let live = self.live(id);
-        let _egress = live.egress.lock().await;
+        let (_egress, _) = self.store.lock_egress(id).await?;
         let session = id.to_string();
         enforcer
             .release(&session, &crate::pods::pod_labels(&session))
@@ -4709,8 +4704,7 @@ impl Hub {
 
     /// Removes a stopped session's egress for good, once any apply already under way has landed.
     pub async fn remove_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
-        let live = self.live(id);
-        let _egress = live.egress.lock().await;
+        let (_egress, _) = self.store.lock_egress(id).await?;
         enforcer
             .remove(&id.to_string())
             .await
