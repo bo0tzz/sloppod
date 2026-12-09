@@ -3839,13 +3839,17 @@ async fn a_limit_said_again_keeps_the_wait_s_timer() {
     let mut h = Harness::ready().await;
     let reset =
         START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
     h.hub.set_limit_hit(Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { limits::Next::Wait(Some(reset)) })
     }));
     from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
     let until = limited(&h).await;
-    // The same wait again: the timer set the first time still carries it on.
+    // Said again while it waits, it's nothing new: the wait, and the timer set the first time, carry it on.
     from_agent(&h.hub, h.id, &h.agent, said(LIMIT_MESSAGE)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(h.hub.limited_until(h.id).await, Some(until));
     tokio::time::sleep(Duration::from_millis(1)).await;
     tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;

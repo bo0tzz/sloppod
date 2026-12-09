@@ -2508,9 +2508,10 @@ impl Hub {
             }
             // A turn the hub didn't send, which Claude Code started on its own, stopped at the usage limit: it has no
             // prompt to fail, so it waits for the reset as a sent one would. Until that's worked out, the session is
-            // held as limited, so nothing starts a turn in between.
+            // held as limited, so nothing starts a turn in between. One already waiting has nothing to learn from it,
+            // and its wait's timer carries it on.
             let limited = !state.turn_running
-                && !state.limit_pending
+                && !state.held_for_limit()
                 && update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["text"]
                     .as_str()
@@ -2530,9 +2531,6 @@ impl Hub {
         self.record(id, update).await;
         if own_turn_limited {
             self.turn_finished(id, agent, TurnEnd::Limited).await;
-            // What queued meanwhile goes now unless the session waits after all: a limit the runtime doesn't know
-            // the accounts of (#461) is an ordinary failure.
-            self.run_queue_if_idle(id, agent).await;
         }
     }
 
@@ -3095,20 +3093,6 @@ impl Hub {
             self.take_queue_to_run(id, &mut state).await
         };
         agent.sync_transcript();
-        self.run_taken(id, agent, next).await;
-    }
-
-    /// Starts a turn with what queued, if the session is idle and nothing holds it, e.g. once a limit that held it
-    /// came to nothing.
-    async fn run_queue_if_idle(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>) {
-        let next = {
-            let live = self.live(id);
-            let mut state = live.state.lock().await;
-            if !state.ends_on(agent) || state.turn_running {
-                return;
-            }
-            self.take_queue_to_run(id, &mut state).await
-        };
         self.run_taken(id, agent, next).await;
     }
 
@@ -4403,10 +4387,10 @@ impl Hub {
             (TurnEnd::Limited, limits::Next::Failed(error)) => TurnEnd::Failed(error.clone()),
             (end, _) => end,
         };
-        let limited = {
+        let (limited, queued) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            state.limit_pending = false;
+            let was_pending = std::mem::take(&mut state.limit_pending);
             if !state.ends_on(agent) {
                 return;
             }
@@ -4437,12 +4421,20 @@ impl Hub {
                     None => self.end_limit(id, now).await,
                 }
             }
-            until.filter(|_| changed)
+            // A limit held for that came to nothing (one the runtime doesn't know the accounts of, #461, is an
+            // ordinary failure): what queued meanwhile goes now, taken before anything else can start a turn.
+            let queued = if was_pending && until.is_none() && !state.turn_running {
+                self.take_queue_to_run(id, &mut state).await
+            } else {
+                None
+            };
+            (until.filter(|_| changed), queued)
         };
         if let Some(until) = limited {
             tracing::info!(session = %id, %until, "the session hit its usage limit; it carries on then");
             self.resume_at(id, until);
         }
+        self.run_taken(id, agent, queued).await;
         // A turn that was stopped, or failed, is marked in the transcript, where the user can resume it with one
         // click (#406). One that hit the usage limit carries on by itself.
         let marker = match &end {
