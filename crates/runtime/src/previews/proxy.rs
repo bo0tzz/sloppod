@@ -31,11 +31,13 @@ const IDLE: Duration = Duration::from_secs(60);
 const KEEP: usize = 8;
 
 type Key = (Uuid, u16);
+/// Idle connections, each with the id its expiry knows it by.
+type Idle = Vec<(u64, SendRequest<Body>)>;
 
 /// Idle connections to sessions' ports, by session and port.
 #[derive(Default)]
 pub struct Pool {
-    idle: Mutex<HashMap<Key, Vec<(u64, SendRequest<Body>)>>>,
+    idle: Mutex<HashMap<Key, Idle>>,
     next: AtomicU64,
 }
 
