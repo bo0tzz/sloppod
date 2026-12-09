@@ -46,6 +46,7 @@ Extension points so far:
 | Model provider | Offers models of Anthropic-compatible endpoints, and gives a session on one its grant, key and endpoint (#461) |
 | Definition source | Offers MCP servers that owners add as definitions: from an operator's resources (ToolHive first) or a catalog (the MCP Registry API) ([ADR 2](0002-capabilities.md), #405) |
 | Sealer | Seals a secret the user enters to keys from a source the agent can't write, in the browser where it can, verifies the result and says how it's delivered ([ADR 36](0036-secrets-sealed-outside-the-pod.md)) |
+| Blob store | Keeps large bytes the runtime can lose out of Postgres, by key: put, get, delete and list by prefix, a missing blob reading as none ([ADR 34](0034-reaching-what-a-session-serves.md)) |
 
 ### Consequences
 
@@ -61,3 +62,5 @@ Extension points so far:
 2026-12-04: the table's "capability type" is now "capability part" ([#74](https://github.com/bo0tzz/sloppod/issues/74)). Since ADR 2's notes of 2026-10-29, a capability is a definition, data naming its parts, so what varies by code is the kind of part, not the capability. Part kinds are a `Part` enum in the runtime, not a contract yet. Of the table, `sloppod-contracts` has traits for the agent adapter, request policy, proposal kind, enforcer, placement backend and model provider; credential provider, wake source, memory provider and capability part have none yet.
 
 2026-12-07: a sealer extension point ([ADR 36](0036-secrets-sealed-outside-the-pod.md), [#375](https://github.com/bo0tzz/sloppod/issues/375)). It's the first with a half that runs in the browser: the runtime's `Sealer` trait finds the keys, checks the template and verifies the result, and a UI module registered under the same name seals the values, so for a sealer that seals in the browser their plaintext never reaches the runtime. A plugin that adds a sealer brings its browser half too. Not built yet.
+
+2026-12-08: a blob store extension point, `BlobStore` in `sloppod_contracts::blob` ([ADR 34](0034-reaching-what-a-session-serves.md)). Its first use is the copies of files sessions show, `shown/<session>/<shown id>`; keys are `/`-separated segments of letters, digits, `.`, `_` and `-`, so they mean the same in any store. S3 is its one implementation (`object_store`, in the runtime), and a bucket is required: the runtime checks it can write there as it starts.

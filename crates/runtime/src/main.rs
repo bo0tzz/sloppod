@@ -2,6 +2,7 @@ mod acp;
 mod api;
 mod authz;
 mod autopilot;
+mod blobs;
 mod costs;
 #[cfg(test)]
 mod credentials_tests;
@@ -101,6 +102,9 @@ async fn main() -> anyhow::Result<()> {
     let db = db::connect(&config.database_url)
         .await
         .context("connecting to Postgres")?;
+    let blobs: Arc<dyn sloppod_contracts::blob::BlobStore> =
+        Arc::new(blobs::S3::new(&config.blobs_s3)?);
+    blobs::check(blobs.as_ref()).await?;
     let kube = kube::Client::try_default()
         .await
         .context("connecting to Kubernetes")?;
@@ -247,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
         replica,
         fanout: sloppod_state::fanout::Fanout::new(outbox.clone()),
         connections: Default::default(),
+        blobs,
         dialbacks: Default::default(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
