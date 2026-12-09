@@ -9,7 +9,13 @@ const DEV: Actor = Actor {
     session: None,
 };
 
-async fn item(db: &PgPool, graph: Uuid, parent: Option<Uuid>, title: &str, description: &str) -> Uuid {
+async fn item(
+    db: &PgPool,
+    graph: Uuid,
+    parent: Option<Uuid>,
+    title: &str,
+    description: &str,
+) -> Uuid {
     let new = NewItem {
         title: title.into(),
         description: description.into(),
@@ -28,11 +34,13 @@ async fn costed(db: &PgPool, item: Uuid, dollars: f64) {
         role: Role::Related,
     };
     crate::add_link(db, DEV, item, &new).await.unwrap();
-    sqlx::query("update sessions set phase = 'parked', active_at = now() - interval '1 hour' where id = $1")
-        .bind(session)
-        .execute(db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "update sessions set phase = 'parked', active_at = now() - interval '1 hour' where id = $1",
+    )
+    .bind(session)
+    .execute(db)
+    .await
+    .unwrap();
     sqlx::query("insert into session_spend (session_id, dollars, read_to, whole) values ($1, $2, now(), true)")
         .bind(session)
         .bind(dollars)
@@ -63,6 +71,10 @@ fn plain(id: Uuid, parent: Option<Uuid>, title: &str, description: &str) -> Item
         updated_at: Utc::now(),
         links: Vec::new(),
         blocks: Vec::new(),
+        blocked_by: Vec::new(),
+        delays: Default::default(),
+        waits_until: None,
+        waits_only_until: None,
     }
 }
 
@@ -74,15 +86,29 @@ fn anchors_are_the_closest_in_text_under_the_ancestor_then_others_across_the_ran
     let item = Uuid::now_v7();
     let mut items = vec![
         plain(part, None, "Telemetry", ""),
-        plain(item, Some(part), "Export spend per session", "Read the cost counter by session."),
+        plain(
+            item,
+            Some(part),
+            "Export spend per session",
+            "Read the cost counter by session.",
+        ),
     ];
     let mut actual = HashMap::new();
     let under: Vec<Uuid> = (0..12).map(|_| Uuid::now_v7()).collect();
     for (n, id) in under.iter().enumerate() {
         let (title, description) = match n {
-            3 => ("Read spend per session", "The cost counter, read by session once it's quiet."),
-            7 => ("Cost counter by session", "Export the counter of spend with the session's id."),
-            _ => ("Something else", "Unrelated words about dashboards and alerts."),
+            3 => (
+                "Read spend per session",
+                "The cost counter, read by session once it's quiet.",
+            ),
+            7 => (
+                "Cost counter by session",
+                "Export the counter of spend with the session's id.",
+            ),
+            _ => (
+                "Something else",
+                "Unrelated words about dashboards and alerts.",
+            ),
         };
         items.push(plain(*id, Some(part), title, description));
         actual.insert(*id, 4.0 + n as f64);
@@ -101,7 +127,11 @@ fn anchors_are_the_closest_in_text_under_the_ancestor_then_others_across_the_ran
     assert!(similar_ids.contains(&under[3]) && similar_ids.contains(&under[7]));
     assert!(similar_ids.iter().all(|id| under.contains(id)));
     assert_eq!(scale.len(), SCALE);
-    assert!(scale.iter().all(|(id, _)| !similar_ids.contains(id) && *id != item));
+    assert!(
+        scale
+            .iter()
+            .all(|(id, _)| !similar_ids.contains(id) && *id != item)
+    );
     // One from each doubling of dollars: under $1, $1–2, … and $64 and over.
     let bins: HashSet<usize> = scale.iter().map(|(_, cost)| bin(*cost)).collect();
     assert_eq!(bins.len(), SCALE);
@@ -116,8 +146,10 @@ fn anchors_are_the_closest_in_text_under_the_ancestor_then_others_across_the_ran
     // of their bins.
     let newer = Uuid::now_v7();
     items.push(plain(newer, None, "Newer", ""));
-    let mut actual: HashMap<Uuid, f64> =
-        items.iter().filter_map(|i| Some((i.id, costs.actual(i.id)?))).collect();
+    let mut actual: HashMap<Uuid, f64> = items
+        .iter()
+        .filter_map(|i| Some((i.id, costs.actual(i.id)?)))
+        .collect();
     actual.insert(newer, 3.0);
     let again = Costs::new(items.iter().map(|i| (i.id, i.parent_id)), actual);
     assert_eq!(Anchors::new(&again, &items).anchors(item).1, scale);
@@ -133,7 +165,10 @@ fn reads_the_figure_from_the_reply() {
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_changes(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates").await.unwrap().id;
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
     let mut done = Vec::new();
     for n in 0..12 {
         let id = item(&db, graph, None, &format!("done {n}"), "work").await;
@@ -156,7 +191,13 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
     assert!(!claim(&db, open, now + Duration::minutes(5)).await.unwrap());
     let asked = &due[12];
     keep(&db, asked, 6.0).await.unwrap();
-    assert!(super::due(&db, now + Duration::hours(2), 100).await.unwrap().iter().all(|a| a.item != open));
+    assert!(
+        super::due(&db, now + Duration::hours(2), 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| a.item != open)
+    );
 
     // Its description changes: it's asked again, but not within the hour.
     sqlx::query("update work_items set description = 'to do, and more' where id = $1")
@@ -164,9 +205,13 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
         .execute(&db)
         .await
         .unwrap();
-    let in_a_while = super::due(&db, now + Duration::minutes(30), 100).await.unwrap();
+    let in_a_while = super::due(&db, now + Duration::minutes(30), 100)
+        .await
+        .unwrap();
     assert!(in_a_while.iter().all(|a| a.item != open));
-    let later = super::due(&db, now + Duration::hours(2), 100).await.unwrap();
+    let later = super::due(&db, now + Duration::hours(2), 100)
+        .await
+        .unwrap();
     let again = later.iter().find(|a| a.item == open).unwrap();
     assert_ne!(again.hash, asked.hash);
     assert!(again.prompt.contains("to do, and more"));
@@ -185,23 +230,34 @@ async fn items_are_estimated_once_and_again_only_when_what_theyd_be_asked_change
     assert_eq!(estimate.model_usd, Some(3.0));
     assert!((estimate.usd - (6.5f64 * 3.0).sqrt()).abs() < 1e-9);
     // No more done items are asked about while they have estimates.
-    assert!(super::due(&db, now + Duration::hours(2), 100).await.unwrap().iter().all(|a| !a.done));
+    assert!(
+        super::due(&db, now + Duration::hours(2), 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|a| !a.done)
+    );
 }
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
 async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts(db: PgPool) {
-    let graph = crate::create_graph(&db, "dev", "estimates").await.unwrap().id;
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
     let now = Utc::now();
     for n in 0..10 {
         let id = item(&db, graph, None, &format!("done {n}"), "work").await;
         costed(&db, id, 4.0).await;
         // Backfilled at twice its cost.
         assert!(claim(&db, id, now).await.unwrap());
-        sqlx::query("update work_item_estimates set usd = 8, hash = 'h', done = true where item_id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(
+            "update work_item_estimates set usd = 8, hash = 'h', done = true where item_id = $1",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
     }
     let open = item(&db, graph, None, "open", "to do").await;
     assert!(claim(&db, open, now).await.unwrap());
@@ -217,7 +273,9 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
         role: Role::Related,
     };
     crate::add_link(&db, DEV, open, &new).await.unwrap();
-    costs::note_started(&db, now - Duration::hours(1)).await.unwrap();
+    costs::note_started(&db, now - Duration::hours(1))
+        .await
+        .unwrap();
 
     let (started, model): (Option<f64>, Option<f64>) = sqlx::query_as(
         "select started_usd, started_model_usd from work_item_costs where item_id = $1",
