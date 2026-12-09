@@ -24,10 +24,10 @@ session:
   # request open, nothing in review, pending or approved, and no open question or highlight. A backstop for one whose
   # agent didn't declare it done. `off` leaves those to `parkAfter`.
   parkClearAfter: 30m
-  # How long an open pull request sloppod opened may go without activity (a push, comment or review, or a check
+  # How long an open pull request sloppod opened may go without activity (a push, comment or review, or a check running,
   # starting or finishing on its head commit) while GitHub says it can't merge (not `CLEAN`), before its session is told
   # it looks stuck (ADR 4), or the owner, by a highlight, when the session is archived. `off` never tells it.
-  pullStuckAfter: 1h
+  pullStuckAfter: 15m
   # How long a session stays parked and quiet before it's archived (ADR 25): its pod, volume, keys and egress policy
   # go, and its transcript, grants and proposals stay. Pinned sessions, and ones whose last report shows work not
   # pushed, aren't archived by themselves. `off` never archives one for that.

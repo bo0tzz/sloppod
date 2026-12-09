@@ -57,6 +57,10 @@ pub struct Seen {
     /// Whether the head commit has more checks and statuses than were read, so their activity isn't all known.
     #[serde(default)]
     pub partial: bool,
+    /// Whether a check on the head commit is still running (or a status is pending), which is activity for as long as
+    /// it lasts.
+    #[serde(default)]
+    pub running: bool,
     /// GitHub's `reviewDecision`: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty where no review is required.
     #[serde(default)]
     pub review: String,
@@ -74,7 +78,7 @@ const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { re
     reviews { totalCount } comments { totalCount } \
     reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid \
     statusCheckRollup { state \
-    contexts(first: 100) { totalCount nodes { __typename ... on CheckRun { name conclusion startedAt completedAt } \
+    contexts(first: 100) { totalCount nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt } \
     ... on StatusContext { context state createdAt } } } } } } } } } }";
 
 /// What GitHub says of a pull request now, on top of what was seen before.
@@ -151,6 +155,14 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         head: commit.to_owned(),
         has_checks: contexts > 0,
         partial: contexts > read,
+        running: rollup["contexts"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|check| match check["__typename"].as_str() {
+                Some("CheckRun") => check["status"].as_str() == Some("IN_PROGRESS"),
+                _ => check["state"].as_str() == Some("PENDING"),
+            }),
         review: pull["reviewDecision"]
             .as_str()
             .unwrap_or_default()
@@ -224,6 +236,7 @@ fn is_stuck(now: &Seen, at: DateTime<Utc>, after: chrono::Duration) -> bool {
         )
         // With checks it didn't read, the latest of them may be recent.
         && !now.partial
+        && !now.running
         && now.active_at.is_some_and(|active| at - active >= after)
 }
 
@@ -1054,6 +1067,34 @@ mod tests {
         assert_eq!(now.merge_state, "UNKNOWN");
         let text = stuck_text("o/r", 7, &now, chrono::Duration::hours(1));
         assert!(!text.contains("conflicts"), "{text}");
+    }
+
+    #[test]
+    fn a_running_check_is_activity_while_it_runs() {
+        let long_after = at("2026-12-09T00:00:00Z");
+        let quarter = chrono::Duration::minutes(15);
+        let with = |check: Value| {
+            let mut pull = blocked_without_checks();
+            pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"] =
+                json!({"state": "PENDING", "contexts": {"totalCount": 1, "nodes": [check]}});
+            observe(None, &pull)
+        };
+        let running = with(
+            json!({"__typename": "CheckRun", "name": "images", "status": "IN_PROGRESS",
+            "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}),
+        );
+        assert!(running.running);
+        assert!(!is_stuck(&running, long_after, quarter));
+        let pending = with(
+            json!({"__typename": "StatusContext", "context": "ci", "state": "PENDING", "createdAt": "2026-12-07T19:25:00Z"}),
+        );
+        assert!(!is_stuck(&pending, long_after, quarter));
+        // Queued and never started, it isn't running.
+        let queued = with(
+            json!({"__typename": "CheckRun", "name": "images", "status": "QUEUED",
+            "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}),
+        );
+        assert!(is_stuck(&queued, long_after, quarter));
     }
 
     #[test]

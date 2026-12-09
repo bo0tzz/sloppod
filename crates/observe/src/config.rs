@@ -173,7 +173,7 @@ pub struct Config {
 
     /// How long an open pull request the runtime watches may go without activity, while it isn't in a state to merge,
     /// before its session is told it looks stuck (#706), e.g. `1h`; `off` never tells it.
-    #[arg(long, env = "SLOPPOD_PULL_STUCK_AFTER", default_value = "1h", value_parser = period)]
+    #[arg(long, env = "SLOPPOD_PULL_STUCK_AFTER", default_value = "15m", value_parser = period)]
     pub pull_stuck_after: Period,
 
     /// How soon a wait's timer may run out at the earliest (`wait_for`, #72), e.g. `10m`.
