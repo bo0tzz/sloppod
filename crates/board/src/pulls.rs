@@ -80,17 +80,28 @@ pub struct Seen {
     pub stuck_owner: Vec<String>,
 }
 
+/// What the ordinary notices ([`changes`]) are told from, for their receipt: [`Seen`]'s fields as it had them before
+/// it grew the others, in the same order, so a receipt from before the upgrade is the same after it.
+#[derive(Serialize)]
+struct ToldFrom<'a> {
+    state: &'a str,
+    mergeable: &'a str,
+    checks: &'a str,
+    checked: &'a str,
+    failing: &'a [String],
+    feedback: u64,
+}
+
 impl Seen {
-    /// What the ordinary notices ([`changes`]) are told from, for their receipt.
-    fn told_from(&self) -> Value {
-        serde_json::json!({
-            "state": self.state,
-            "mergeable": self.mergeable,
-            "checks": self.checks,
-            "checked": self.checked,
-            "failing": self.failing,
-            "feedback": self.feedback,
-        })
+    fn told_from(&self) -> ToldFrom<'_> {
+        ToldFrom {
+            state: &self.state,
+            mergeable: &self.mergeable,
+            checks: &self.checks,
+            checked: &self.checked,
+            failing: &self.failing,
+            feedback: self.feedback,
+        }
     }
 }
 
@@ -301,10 +312,12 @@ fn stuck_text(repo: &str, number: u64, now: &Seen, after: chrono::Duration) -> S
             now.review
         ),
         "BLOCKED" if !now.has_checks => format!(
-            "no checks have started on its head commit: if the repository runs CI on pull requests (see \
-             `.github/workflows`), it likely never started, and a push to its branch, even an empty commit \
-             (`git commit --allow-empty -m 'Run CI'`), starts it; if it doesn't, see what the base branch requires \
-             with `gh pr view {number} --repo {repo}`"
+            "no checks have started on its head commit. First see whether a workflow in `.github/workflows` should \
+             run: on `pull_request` (with `synchronize`), for its base branch, and with path filters its changes \
+             match. If one should, it likely never started, and a push to its branch, even an empty commit \
+             (`git commit --allow-empty -m 'Run CI'`), starts it; if none would (an empty commit keeps the same \
+             changes, so a path filter still skips it), see what the base branch requires with \
+             `gh pr view {number} --repo {repo}`"
         ),
         "BLOCKED" => format!(
             "a required check or review is likely missing or still pending; see `gh pr checks {number} --repo {repo}` \
@@ -1207,14 +1220,17 @@ mod tests {
         );
         assert!(text.contains("needs an approving review"), "{text}");
         assert!(!text.contains("--allow-empty"), "{text}");
-        // Without a review required and without checks, a push is offered only if the repository runs CI.
+        // Without a review required and without checks, a push is offered only if a workflow should run for it, path filters included.
         let text = stuck_text(
             "o/r",
             7,
             &observe(None, &blocked_without_checks()),
             chrono::Duration::hours(1),
         );
-        assert!(text.contains("if the repository runs CI"), "{text}");
+        assert!(
+            text.contains("path filters its changes") && text.contains("--allow-empty"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1396,6 +1412,26 @@ mod tests {
                 .await
                 .unwrap(),
             Saved::Kept
+        );
+    }
+
+    /// A receipt's input is what it was before `Seen` grew its other fields, so a notice queued by a replica on the
+    /// older build and retried on this one keeps its receipt.
+    #[test]
+    fn a_receipt_reads_as_it_did_before_the_upgrade() {
+        let seen = Seen {
+            checked: "abc".into(),
+            failing: vec!["check".into()],
+            stuck: vec!["BLOCKED".into()],
+            ..seen("FAILURE", "MERGEABLE", 2)
+        };
+        assert_eq!(
+            serde_json::to_string(&Some(seen.told_from())).unwrap(),
+            r#"{"state":"OPEN","mergeable":"MERGEABLE","checks":"FAILURE","checked":"abc","failing":["check"],"feedback":2}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&None::<&Seen>.map(Seen::told_from)).unwrap(),
+            "null"
         );
     }
 
