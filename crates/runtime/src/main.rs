@@ -463,7 +463,11 @@ async fn main() -> anyhow::Result<()> {
         |state, lease| async move { storage::sweep_leftovers(&state, &lease).await },
     );
 
-    tokio::spawn(rebases::run(state.clone(), pushes_to_recheck));
+    tokio::spawn(rebases::run(
+        state.clone(),
+        pushes_to_recheck,
+        Arc::new(proposals::Reapproving),
+    ));
     tokio::spawn(board::run(state.clone(), pushes_to_board));
     tokio::spawn(pulls::run(state.clone()));
     tokio::spawn(highlights::run(state.clone()));

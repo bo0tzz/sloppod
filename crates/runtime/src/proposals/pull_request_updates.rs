@@ -1,6 +1,6 @@
 //! Updating pull requests that are already open, in a repository the session can push to: commenting, closing or
 //! reopening, retitling, rewriting, relabelling and marking them ready for review (ADR 3), like issue updates. Merging
-//! isn't among them: that's the user's, or auto-merge's after a reviewed proposal.
+//! isn't among them: that's auto-merge's, once a person approves a `github.pr.merge` (`merge`).
 
 use std::sync::Arc;
 
@@ -97,7 +97,7 @@ impl ProposalKind for PullRequestUpdates {
             description: "Propose updating pull requests that are already open, in a repository this session can \
                           push to: comment on them, close them (best with a comment saying why, e.g. a draft \
                           another pull request replaced), reopen them, change their title or body, add and remove \
-                          labels, or mark a draft ready for review. Merging isn't among them. A human reviews them \
+                          labels, or mark a draft ready for review. To merge one, use propose_merge. A human reviews them \
                           together, and can edit or drop any of them. Returns the proposal's id; check it with \
                           get_proposal."
                 .into(),
