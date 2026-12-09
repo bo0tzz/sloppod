@@ -2524,22 +2524,22 @@ pub async fn decide_proposal(
     reason: Option<&str>,
     decided_by: &str,
 ) -> sqlx::Result<Option<ProposalRow>> {
-    decide_proposal_as_seen(db, id, None, status, payload, reason, decided_by).await
+    decide_proposal_as_seen(db, id, None, status, Some(payload), reason, decided_by).await
 }
 
 /// Decides a pending proposal, if its payload is still `was` when that's given, the one decided on: one that followed
-/// its branch meanwhile is left as it is.
+/// its branch meanwhile is left as it is. Without a `payload`, it keeps the one it has.
 pub async fn decide_proposal_as_seen(
     db: &PgPool,
     id: Uuid,
     was: Option<&Value>,
     status: ProposalStatus,
-    payload: &Value,
+    payload: Option<&Value>,
     reason: Option<&str>,
     decided_by: &str,
 ) -> sqlx::Result<Option<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set status = $2, payload = $3, reason = $4, decided_by = $5, decided_at = now() \
+        "update proposals set status = $2, payload = coalesce($3, payload), reason = $4, decided_by = $5, decided_at = now() \
          where id = $1 and status = 'pending' and ($6::jsonb is null or payload = $6) returning {PROPOSAL_COLUMNS}"
     )))
     .bind(id)

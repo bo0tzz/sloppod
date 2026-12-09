@@ -243,10 +243,10 @@ pub(crate) async fn followed(
     Ok(Some((payload, followed)))
 }
 
-/// A pending proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as
-/// it was, it would fail to open. One with changes requested is left to its author's `request_review`, which pins it
-/// again anyway.
-async fn pushed_to(
+/// A proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as it was,
+/// it would fail to open. Asked of one that's pending, and of one in review as its verdict comes in; one with changes
+/// requested is left to its author's `request_review`, which pins it again anyway.
+pub(crate) async fn pushed_to(
     kind: &dyn ProposalKind,
     session: &SessionContext,
     payload: &Value,
@@ -255,7 +255,9 @@ async fn pushed_to(
         return Ok(None);
     };
     let prepared = prepared(kind, session, payload.clone()).await?;
-    if prepared == *payload {
+    // Who it acts as was fixed when it was proposed (ADR 29): one whose session acts as someone else there now is left
+    // to fail at approval, as it would have before following anything.
+    if prepared == *payload || prepared["as"] != payload["as"] {
         return Ok(None);
     }
     let note = match kind.review_subject(&prepared) {
@@ -908,7 +910,7 @@ pub async fn decide(
         .get(&row.kind)
         .ok_or_else(|| anyhow::anyhow!("no executor for {}", row.kind))?;
     // An approval holds to the payload it was made on, which an undecided proposal following its branch changes; a
-    // rejection stands whatever it moved to.
+    // rejection stands whatever it moved to, and leaves it as it is.
     let (status, payload, reason, was) = match verdict {
         Verdict::Approve { edits, seen } => {
             if seen.is_some_and(|seen| seen != db::proposal_version(&row.payload)) {
@@ -920,20 +922,22 @@ pub async fn decide(
             }
             (
                 ProposalStatus::Approved,
-                kind.edit(&row.payload, &edits)
-                    .map_err(|e| DecideError::Invalid(e.0))?,
+                Some(
+                    kind.edit(&row.payload, &edits)
+                        .map_err(|e| DecideError::Invalid(e.0))?,
+                ),
                 None,
                 Some(&row.payload),
             )
         }
-        Verdict::Reject { reason } => (ProposalStatus::Rejected, row.payload.clone(), reason, None),
+        Verdict::Reject { reason } => (ProposalStatus::Rejected, None, reason, None),
     };
     let Some(row) = db::decide_proposal_as_seen(
         &state.db,
         id,
         was,
         status,
-        &payload,
+        payload.as_ref(),
         reason.as_deref(),
         decided_by,
     )
@@ -956,7 +960,7 @@ pub async fn decide(
             row.decided_at.unwrap_or_else(chrono::Utc::now) - row.created_at,
         ),
     );
-    let summary = kind.summary(&payload);
+    let summary = kind.summary(&row.payload);
     if status == ProposalStatus::Rejected {
         crate::work::follow::proposal_moved(&state.db, id).await;
         let reason = row
@@ -2234,6 +2238,14 @@ mod tests {
             followed.same_change,
             true
         ));
+        let as_someone = json!({"title": "Fix", "head_sha": "aaaaaaaaaa", "as": "someone"});
+        assert!(
+            pushed_to(&kind, &session, &as_someone)
+                .await
+                .unwrap()
+                .is_none(),
+            "who it acts as was fixed when it was proposed"
+        );
 
         let report = OnBranch {
             tip: std::sync::Mutex::new("bbbbbbbbbb"),

@@ -3390,7 +3390,7 @@ async fn an_approval_holds_to_the_payload_it_was_made_on(db: PgPool) {
                 id,
                 Some(&was),
                 ProposalStatus::Approved,
-                &was,
+                Some(&was),
                 None,
                 "dev",
             )
@@ -3412,4 +3412,45 @@ async fn an_approval_holds_to_the_payload_it_was_made_on(db: PgPool) {
         db::proposal_version(&seen),
         db::proposal_version(&approved.payload)
     );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_rejection_keeps_the_payload_the_proposal_followed_to(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let id = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({"head_sha": "aaa"}),
+    )
+    .await
+    .unwrap()
+    .id;
+    // Followed to a push after the rejection read it.
+    let pushed = json!({"head_sha": "bbb"});
+    db::move_proposal(
+        &db,
+        id,
+        ProposalStatus::Pending,
+        ProposalStatus::Pending,
+        Some(&pushed),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rejected = db::decide_proposal_as_seen(
+        &db,
+        id,
+        None,
+        ProposalStatus::Rejected,
+        None,
+        Some("not now"),
+        "dev",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rejected.status, ProposalStatus::Rejected);
+    assert_eq!(rejected.payload, pushed);
 }

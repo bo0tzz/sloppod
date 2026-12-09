@@ -510,6 +510,23 @@ impl ProposalKind for Stack {
             base = head;
             layers.push(layer);
         }
+        // A stack is reviewed at its top, which covers the layers below only if it has their commits.
+        for pair in layers.windows(2) {
+            let pin = |layer: &Value, key: &str| layer[key].as_str().unwrap_or_default().to_owned();
+            let (lower, upper) = (&pair[0], &pair[1]);
+            if !app
+                .contains(repo, &pin(upper, "head_sha"), &pin(lower, "head_sha"))
+                .await
+                .map_err(err)?
+            {
+                return Err(Error::new(format!(
+                    "`{}` doesn't have the latest commit of `{}`, the branch below it, so a review of the stack's top \
+                     wouldn't cover it; rebase the stack (`gh stack rebase`) and push it",
+                    pin(upper, "head"),
+                    pin(lower, "head")
+                )));
+            }
+        }
         let payload = json!({
             "repo": repo,
             "base": bottom,
