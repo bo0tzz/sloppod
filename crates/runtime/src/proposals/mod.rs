@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub use crate::github::names::session_branch;
 use crate::github::{GitHubApp, StackWatch};
 use crate::{AppState, db, events, lifecycle, reviews};
+use sloppod_base::locks::{Held, LOCKS, Locks};
 use sloppod_db::claims::{self, kinds};
 use sloppod_db::executions;
 use sloppod_db::notices::{Receipt, fingerprint};
@@ -1468,7 +1469,7 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
             deliveries
                 .until(&state.github_events, &repo, &numbers, WATCH_EVERY)
                 .await;
-            let lock = match turn(&state, KIND, id, claim).await {
+            let lock = match turn(&state.db, &LOCKS, KIND, id, claim).await {
                 Turn::Go(lock) => lock,
                 Turn::Skip => continue,
                 Turn::Stop => return,
@@ -1517,7 +1518,7 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
                 end_watch(&state, KIND, id, claim, None).await;
                 true
             };
-            lock.release().await;
+            drop(lock);
             if done {
                 return;
             }
@@ -1547,9 +1548,8 @@ where
 /// What a merge watch does at its next check.
 enum Turn {
     /// Checks, and acts on GitHub, under the watch's lock.
-    Go(claims::Lock),
-    /// Waits for the next check: its lock is taken (a worker that paused past its claim still acts), or the database
-    /// couldn't say.
+    Go(Held),
+    /// Waits for the next check: the database couldn't say.
     Skip,
     /// Stops: another replica took the watch over, or it's no longer to be watched (another worker ended it).
     Stop,
@@ -1557,36 +1557,36 @@ enum Turn {
 
 /// Takes a merge watch's lock for a check, under which it acts on GitHub (ADR 38: effects outside sloppod run under a
 /// lock that a pause can't lose), and checks under it that the watch still holds its claim and that its proposal, read
-/// again, is still to be watched, rather than as it was listed.
-async fn turn(state: &AppState, kind: &'static str, id: Uuid, claim: i64) -> Turn {
+/// again, is still to be watched, rather than as it was listed. The lock's connection is its own, not the pool's, and
+/// `locks` bounds how many are open, so however many watches check at once, the pool is left for their queries.
+async fn turn(db: &sqlx::PgPool, locks: &Locks, kind: &'static str, id: Uuid, claim: i64) -> Turn {
     let key = id.to_string();
-    let Ok(Some(lock)) = claims::Lock::take(&state.db, kind, &key).await else {
-        return Turn::Skip;
-    };
     let checked = async {
-        if !claims::still_held(&state.db, kind, &key, claim).await? {
-            return Ok(false);
+        let lock = locks
+            .lock(db, &format!("sloppod.watch:{kind}:{key}"))
+            .await?;
+        if !claims::still_held(db, kind, &key, claim).await? {
+            return Ok(None);
         }
-        let Some(proposal) = db::get_proposal(&state.db, id).await? else {
-            return Ok(false);
+        let Some(proposal) = db::get_proposal(db, id).await? else {
+            return Ok(None);
         };
         let result = proposal.result.unwrap_or_default();
-        Ok::<_, sqlx::Error>(if kind == kinds::LANDING_WATCH {
+        let watched = if kind == kinds::LANDING_WATCH {
             result["auto_merge_waits"] == true
         } else {
             result["watch_ended"] != true
-        })
+        };
+        Ok::<_, sqlx::Error>(watched.then_some(lock))
     };
-    let turn = match checked.await {
-        Ok(true) => return Turn::Go(lock),
-        Ok(false) => Turn::Stop,
+    match checked.await {
+        Ok(Some(lock)) => Turn::Go(lock),
+        Ok(None) => Turn::Stop,
         Err(e) => {
             tracing::warn!(proposal = %id, error = %e, "checking a merge watch's claim");
             Turn::Skip
         }
-    };
-    lock.release().await;
-    turn
+    }
 }
 
 /// Records that a merge watch ended, under its claim: a stack's watch ([`db::end_stack_watch`]), or, with whether it's
@@ -1660,7 +1660,7 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
             deliveries
                 .until(&state.github_events, &repo, &[number], WATCH_EVERY)
                 .await;
-            let lock = match turn(&state, KIND, id, claim).await {
+            let lock = match turn(&state.db, &LOCKS, KIND, id, claim).await {
                 Turn::Go(lock) => lock,
                 Turn::Skip => continue,
                 Turn::Stop => return,
@@ -1719,7 +1719,7 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
                 }
                 true
             };
-            lock.release().await;
+            drop(lock);
             if done {
                 return;
             }
@@ -2454,6 +2454,57 @@ mod tests {
         .expect("carried out without running out of connections");
         assert_eq!(slow.executed.load(std::sync::atomic::Ordering::SeqCst), 12);
         assert!(executions::claimable(&small).await.unwrap().is_empty());
+    }
+
+    /// More merge watches checking at once than the pool has connections: their locks are held outside it, so each can
+    /// still check its claim and proposal, and all of them get to check.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn more_watches_checking_than_the_pool_has_connections_all_check(db: sqlx::PgPool) {
+        let small = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(db.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let a = replica(&small).await;
+        let kind = kinds::LANDING_WATCH;
+        let mut watches = Vec::new();
+        for _ in 0..3 * sloppod_base::locks::CONNECTIONS {
+            let id = approved(&small, "github.pr.create", json!({})).await;
+            let waits = json!({"auto_merge_waits": true});
+            db::finish_proposal(&small, id, ProposalStatus::Executed, Some(&waits), None)
+                .await
+                .unwrap();
+            let key = id.to_string();
+            let claim = claims::take(&small, kind, std::slice::from_ref(&key), a)
+                .await
+                .unwrap()[&key];
+            watches.push((id, claim));
+        }
+        let locks = Locks::default();
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            futures::future::join_all(watches.iter().map(|(id, claim)| {
+                let (small, locks) = (&small, &locks);
+                async move {
+                    let turn = turn(small, locks, kind, *id, *claim).await;
+                    // Held a while, as a check of GitHub would.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    matches!(turn, Turn::Go(_))
+                }
+            })),
+        )
+        .await
+        .expect("every watch gets to check");
+        assert!(checked.iter().all(|go| *go), "{checked:?}");
+
+        // One whose wait another worker ended stops.
+        let (id, claim) = watches[0];
+        db::stop_waiting_to_merge(&small, id, true).await.unwrap();
+        assert!(matches!(
+            turn(&small, &locks, kind, id, claim).await,
+            Turn::Stop
+        ));
     }
 
     /// Ages a replica's heartbeat past the point where it counts as dead.

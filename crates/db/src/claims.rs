@@ -314,14 +314,13 @@ async fn let_go(db: &PgPool, kind: &str, key: &str, claim: i64) {
 /// a pause can't lose"). A claim lapses with its replica's heartbeat while a paused worker may still act; the lock goes
 /// only with its connection, so the worker of a newer claim can't act beside one that paused, or one still finishing
 /// while its replica stops.
-pub struct Lock(Option<PoolConnection<Postgres>>);
+struct Lock(Option<PoolConnection<Postgres>>);
 
 /// The lock of row `$1`.
 const LOCK: &str = "hashtextextended('sloppod.row:' || $1, 0)";
 
 impl Lock {
-    /// Takes row `key`'s lock under `kind`, unless another worker holds it.
-    pub async fn take(db: &PgPool, kind: &str, key: &str) -> sqlx::Result<Option<Self>> {
+    async fn take(db: &PgPool, kind: &str, key: &str) -> sqlx::Result<Option<Self>> {
         let mut conn = db.acquire().await?;
         let locked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
             "select pg_try_advisory_lock({LOCK})"
@@ -332,8 +331,7 @@ impl Lock {
         Ok(locked.then_some(Self(Some(conn))))
     }
 
-    /// Lets the lock go, and its connection back to the pool.
-    pub async fn release(mut self) {
+    async fn release(mut self) {
         let Some(mut conn) = self.0.take() else {
             return;
         };
