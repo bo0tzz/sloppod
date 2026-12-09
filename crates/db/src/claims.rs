@@ -25,6 +25,10 @@ pub mod kinds {
     /// Giving up on a copied workspace and placing its session fresh (`lifecycle::sweep_copied_workspaces`), by
     /// session.
     pub const COPIED_WORKSPACE: &str = "copied_workspace";
+    /// Checking a pull request the runtime opened and telling its session what changed (`pulls`), by `repo#number`.
+    pub const PULL_WATCH: &str = "pull_watch";
+    /// Embedding a message for semantic search (`semantic`), by `session_id:seq`.
+    pub const EMBED: &str = "embed";
 }
 
 /// Claims for `replica` those of `keys` that no live replica holds under `kind`, and gives back each one it got with
@@ -36,6 +40,28 @@ pub async fn take(
     keys: &[String],
     replica: Uuid,
 ) -> sqlx::Result<HashMap<String, i64>> {
+    take_unless_held(db, kind, keys, replica, None).await
+}
+
+/// Claims for `replica`, as [`take`] does, those of `keys` that no live replica has held under `kind` for less than
+/// `expire`: for work whose claim needn't stop another replica doing it too, and mustn't hold it back for long.
+pub async fn take_expiring(
+    db: &PgPool,
+    kind: &str,
+    keys: &[String],
+    replica: Uuid,
+    expire: std::time::Duration,
+) -> sqlx::Result<HashMap<String, i64>> {
+    take_unless_held(db, kind, keys, replica, Some(expire)).await
+}
+
+async fn take_unless_held(
+    db: &PgPool,
+    kind: &str,
+    keys: &[String],
+    replica: Uuid,
+    expire: Option<std::time::Duration>,
+) -> sqlx::Result<HashMap<String, i64>> {
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
@@ -44,6 +70,7 @@ pub async fn take(
          on conflict (kind, key) do update set claimed_by = excluded.claimed_by, \
            claim = nextval('row_claim_numbers'), claimed_at = now() \
          where row_claims.claimed_by = excluded.claimed_by or {} \
+           or row_claims.claimed_at < now() - make_interval(secs => $5::float8) \
          returning key, claim",
         lapsed("row_claims.claimed_by", "$4")
     )))
@@ -51,6 +78,7 @@ pub async fn take(
     .bind(replica)
     .bind(keys)
     .bind(DEAD_AFTER.as_secs_f64())
+    .bind(expire.map(|expire| expire.as_secs_f64()))
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().collect())
@@ -65,6 +93,26 @@ pub async fn release(db: &PgPool, kind: &str, key: &str, claim: i64) -> sqlx::Re
         .execute(db)
         .await?;
     Ok(deleted.rows_affected() > 0)
+}
+
+/// Lets go of the claims of `kind` in `claimed`, as [`take`] gave them, that are still current.
+pub async fn release_all(
+    db: &PgPool,
+    kind: &str,
+    claimed: &HashMap<String, i64>,
+) -> sqlx::Result<()> {
+    let (keys, numbers): (Vec<&str>, Vec<i64>) =
+        claimed.iter().map(|(k, n)| (k.as_str(), *n)).unzip();
+    sqlx::query(
+        "delete from row_claims c using unnest($2::text[], $3::bigint[]) as x(key, claim) \
+         where c.kind = $1 and c.key = x.key and c.claim = x.claim",
+    )
+    .bind(kind)
+    .bind(&keys)
+    .bind(&numbers)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Whether `claim` is still the row's claim, holding it so in `conn`'s transaction: an outcome written in the same
@@ -459,5 +507,40 @@ mod tests {
         held.release().await;
         each_claimed(&db, other, "k", one, key, count).await;
         assert_eq!(acted.load(Ordering::Relaxed), 1, "acted on once it's free");
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn an_expiring_claim_holds_others_back_only_for_a_while(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let expire = std::time::Duration::from_secs(600);
+        assert_eq!(
+            take_expiring(&db, "k", &keys(&["one"]), a, expire)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            take_expiring(&db, "k", &keys(&["one"]), b, expire)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sqlx::query("update row_claims set claimed_at = now() - interval '11 minutes'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            take(&db, "k", &keys(&["one"]), b).await.unwrap().is_empty(),
+            "a claim that doesn't expire is still held"
+        );
+        assert_eq!(
+            take_expiring(&db, "k", &keys(&["one"]), b, expire)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "taken over from a live replica once it's old"
+        );
     }
 }

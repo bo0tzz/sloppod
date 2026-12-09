@@ -32,6 +32,7 @@ use uuid::Uuid;
 use crate::credentials::{CredentialRow, ENDPOINT};
 use crate::db::HELD;
 use crate::{AppState, db, lifecycle};
+use sloppod_base::locks::{Held, LOCKS, Locks};
 
 /// The agent autopilot's sessions run.
 const AGENT: &str = "claude-code";
@@ -508,11 +509,11 @@ pub async fn stop(
     reason: &str,
     release: bool,
 ) -> anyhow::Result<bool> {
-    let _one_at_a_time = PASS.lock().await;
+    let _run = lock_run(&LOCKS, &state.db, run.id).await?;
     stop_locked(state, run, reason, release).await
 }
 
-/// [`stop`], under [`PASS`].
+/// [`stop`], under the run's lock.
 async fn stop_locked(
     state: &AppState,
     run: &Run,
@@ -624,11 +625,11 @@ pub(crate) fn run_span(run: &Run, sessions: &[RunSession]) -> crate::traces::Wri
 /// up now, and it ends [`DRAIN`] from now (or at its own end, if that's sooner), parking and holding them as at its
 /// end. Says whether it was going.
 pub async fn wind_down(db: &PgPool, run: Uuid) -> sqlx::Result<bool> {
-    let _one_at_a_time = PASS.lock().await;
+    let _run = lock_run(&LOCKS, db, run).await?;
     wind_down_locked(db, run, "stopped").await
 }
 
-/// [`wind_down`], under [`PASS`], ending with `reason`.
+/// [`wind_down`], under the run's lock, ending with `reason`.
 async fn wind_down_locked(db: &PgPool, run: Uuid, reason: &str) -> sqlx::Result<bool> {
     Ok(sqlx::query(
         "update autopilot_runs set stop_requested_at = coalesce(stop_requested_at, now()), \
@@ -1686,13 +1687,20 @@ async fn aim_reached(state: &AppState, run: &Run, target: Uuid) -> anyhow::Resul
     }
 }
 
-/// Held through a pass, so two can't fill the same free slot.
-static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Waits for the lock of run `run` and holds it (ADR 38): one pass at a time goes over a run, across replicas, so two
+/// can't fill the same free slot, and the owner's stop waits for a pass that's starting or waking sessions. It's held on
+/// a connection of its own, so a pass that pauses keeps it, and nobody passes over the run meanwhile.
+pub async fn lock_run(locks: &Locks, db: &PgPool, run: Uuid) -> sqlx::Result<Held> {
+    locks
+        .lock(db, &format!("sloppod.autopilot_run:{run}"))
+        .await
+}
 
-/// One pass of the controller: ends the runs whose time has come, parks idle sessions, tells those of a draining run to
-/// wrap up, fills free slots, settles and parks what earlier runs left, and starts the runs' digests that are due.
+/// One pass of the controller: ends the runs whose time has come, counts their sessions' slot time, parks idle
+/// sessions, tells those of a draining run to wrap up, fills free slots, settles and parks what earlier runs left, and
+/// starts the runs' digests that are due. Each run is passed over under its lock, as it is once any pass over it on
+/// another replica is done.
 pub async fn pass(state: &AppState) {
-    let _one_at_a_time = PASS.lock().await;
     settle_landed(state).await;
     let runs = match going(&state.db).await {
         Ok(runs) => runs,
@@ -1702,29 +1710,17 @@ pub async fn pass(state: &AppState) {
         }
     };
     for run in runs {
-        if let Some(target) = run.target
-            && run.stop_requested_at.is_none()
-        {
-            match aim_reached(state, &run, target).await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(run = %run.id, error = %e, "checking an autopilot run's target")
-                }
+        let _run = match lock_run(&LOCKS, &state.db, run.id).await {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "locking an autopilot run");
+                continue;
             }
-        }
-        if run.ends_at <= Utc::now() {
-            if let Err(e) = stop_locked(state, &run, "ended", false).await {
-                tracing::warn!(run = %run.id, error = %e, "ending an autopilot run");
-            }
-            continue;
-        }
-        park_idle(state, &run).await;
-        if run.drains_at() <= Utc::now() {
-            tell_to_wrap_up(state, &run).await;
-        }
-        if let Err(e) = fill(state, &run).await {
-            tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+        };
+        match going_run(&state.db, run.id).await {
+            Ok(Some(run)) => pass_over(state, &run).await,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(run = %run.id, error = %e, "reading an autopilot run"),
         }
     }
     digest::hold_due(state).await;
@@ -1732,14 +1728,52 @@ pub async fn pass(state: &AppState) {
     digest::start_due(state).await;
 }
 
+/// Run `run` as it is now, if it's going.
+async fn going_run(db: &PgPool, run: Uuid) -> sqlx::Result<Option<Run>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {RUN_COLUMNS} from autopilot_runs where id = $1 and stopped_at is null"
+    )))
+    .bind(run)
+    .fetch_optional(db)
+    .await
+}
+
+/// [`pass`] over one run going, under its lock.
+async fn pass_over(state: &AppState, run: &Run) {
+    if let Err(e) = pace::count_slots(&state.db, run.id, EVERY).await {
+        tracing::warn!(run = %run.id, error = %e, "counting autopilot sessions' slot time");
+    }
+    if let Some(target) = run.target
+        && run.stop_requested_at.is_none()
+    {
+        match aim_reached(state, run, target).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(run = %run.id, error = %e, "checking an autopilot run's target")
+            }
+        }
+    }
+    if run.ends_at <= Utc::now() {
+        if let Err(e) = stop_locked(state, run, "ended", false).await {
+            tracing::warn!(run = %run.id, error = %e, "ending an autopilot run");
+        }
+        return;
+    }
+    park_idle(state, run).await;
+    if run.drains_at() <= Utc::now() {
+        tell_to_wrap_up(state, run).await;
+    }
+    if let Err(e) = fill(state, run).await {
+        tracing::warn!(run = %run.id, error = %format!("{e:#}"), "starting sessions for an autopilot run");
+    }
+}
+
 /// Runs the controller every [`EVERY`].
 pub async fn run_controller(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     loop {
         every.tick().await;
-        if let Err(e) = pace::count_slots(&state.db, EVERY).await {
-            tracing::warn!(error = %e, "counting autopilot sessions' slot time");
-        }
         pass(&state).await;
     }
 }

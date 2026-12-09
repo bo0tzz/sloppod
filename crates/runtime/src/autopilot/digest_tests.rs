@@ -77,7 +77,7 @@ async fn adopt_session(db: &PgPool, run: &Run, phase: &str) -> Uuid {
 }
 
 async fn due_ids(db: &PgPool) -> Vec<Uuid> {
-    digest::due(db)
+    digest::due(db, None)
         .await
         .unwrap()
         .iter()

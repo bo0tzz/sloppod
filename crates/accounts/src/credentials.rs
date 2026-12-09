@@ -165,9 +165,6 @@ pub struct Credentials {
     db: PgPool,
     vault: Vault,
     github: Mutex<HashMap<Uuid, Arc<GitHubApp>>>,
-    /// Held per login while refreshing it, so a single-use refresh token is only ever spent once, and a slow refresh
-    /// holds up only that login's requests.
-    chatgpt_refresh: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     /// The account last attached to each session's requests, by session and kind: what a quota report or a failed
     /// turn is about, whichever account would be chosen now (#252). Lost on a restart, when the choice stands in.
     attached: std::sync::Mutex<HashMap<(String, String), Uuid>>,
@@ -303,7 +300,6 @@ impl Credentials {
             db,
             vault,
             github: Mutex::default(),
-            chatgpt_refresh: Mutex::default(),
             attached: Default::default(),
             github_api: sloppod_github::API.to_owned(),
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
@@ -821,14 +817,10 @@ impl Credentials {
         if !tokens.expires_soon() {
             return Ok(Some(tokens));
         }
-        let lock = self
-            .chatgpt_refresh
-            .lock()
-            .await
-            .entry(login.id)
-            .or_default()
-            .clone();
-        let _refreshing = lock.lock().await;
+        // Across replicas, so a single-use refresh token is only ever spent once (ADR 38).
+        let _refreshing = sloppod_base::locks::LOCKS
+            .lock(&self.db, &format!("sloppod.chatgpt_refresh:{}", login.id))
+            .await?;
         // Someone may have refreshed it while this waited for the lock.
         let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from credentials where id = $1"

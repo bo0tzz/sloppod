@@ -516,6 +516,19 @@ pub async fn descendant_of(db: &PgPool, session: Uuid, ancestor: Uuid) -> sqlx::
     .await
 }
 
+/// The root of `session`'s tree: the session at the top of its line of parents, itself if it has none (or isn't there).
+pub async fn root_of(db: &PgPool, session: Uuid) -> sqlx::Result<Uuid> {
+    let root: Option<Uuid> = sqlx::query_scalar(
+        "with recursive up as (select id, parent_id from sessions where id = $1 \
+           union all select s.id, s.parent_id from sessions s join up on s.id = up.parent_id) \
+         select id from up where parent_id is null",
+    )
+    .bind(session)
+    .fetch_optional(db)
+    .await?;
+    Ok(root.unwrap_or(session))
+}
+
 /// How many sub-sessions of `session`'s tree, its root's descendants, are running: what ADR 27's limit counts.
 pub async fn running_in_tree(db: &PgPool, session: Uuid) -> sqlx::Result<i64> {
     sqlx::query_scalar(
@@ -650,7 +663,7 @@ pub async fn finish_purge(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 }
 
 /// A pull request the runtime opened for a session, and what it last saw of it (`pulls`).
-#[derive(Debug, FromRow)]
+#[derive(Debug, Clone, FromRow)]
 pub struct WatchedPull {
     pub session_id: Uuid,
     pub owner: String,
@@ -659,6 +672,8 @@ pub struct WatchedPull {
     /// When the proposal that opened it was made.
     pub proposed_at: DateTime<Utc>,
     pub observed: Option<Value>,
+    /// When what was seen was saved: a generation of the watch, which a change told from it is named under.
+    pub observed_at: Option<DateTime<Utc>>,
 }
 
 /// The pull requests the runtime opened, as `(session_id, repo, number, proposed_at)`: from executed pull request and
@@ -677,11 +692,12 @@ const OPENED_PULLS: &str = "\
 pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "with opened as ({OPENED_PULLS}) \
-         select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed from opened o \
+         select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed, w.updated_at as observed_at \
+         from opened o \
          join sessions s on s.id = o.session_id \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
          where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
-         order by o.repo, o.number"
+         order by o.repo, o.number, o.proposed_at desc"
     )))
     .fetch_all(db)
     .await
@@ -742,8 +758,21 @@ pub async fn utility_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
 }
 
 /// Keeps what was last seen of a pull request.
-pub async fn save_pull_watch(
+/// What was last seen of pull request `number` of `repo`, if anything was, and when it was saved.
+pub async fn pull_watch_observed(
     db: &PgPool,
+    repo: &str,
+    number: i64,
+) -> sqlx::Result<Option<(Value, DateTime<Utc>)>> {
+    sqlx::query_as("select observed, updated_at from pull_watches where repo = $1 and number = $2")
+        .bind(repo)
+        .bind(number)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn save_pull_watch(
+    db: impl sqlx::PgExecutor<'_>,
     repo: &str,
     number: i64,
     session: Uuid,

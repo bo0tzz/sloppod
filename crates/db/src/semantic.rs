@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::claims::{self, kinds};
+use crate::replicas::{DEAD_AFTER, lapsed};
+
 /// The extension that provides the `vector` type: pgvector's, which VectorChord also brings.
 const EXTENSION: &str = "vector";
 
@@ -47,6 +50,9 @@ const IDLE: Duration = Duration::from_secs(30);
 /// to look again, plus slack for the round it's in. Within that a row is only waiting its turn; past it the worker has
 /// a backlog or the endpoint is failing.
 const LAGGING: &str = "interval '2 minutes'";
+/// How long a replica's claim on messages to embed holds the others back: one whose endpoint keeps failing leaves them
+/// to another after this, rather than for as long as it retries (ADR 38). Embedding one twice only costs a call.
+const CLAIM_FOR: Duration = Duration::from_secs(600);
 
 /// The embeddings endpoint, from the config.
 #[derive(Debug, Clone)]
@@ -276,10 +282,10 @@ impl Semantic {
 
     /// Embeds the rows that need it, newest first, until there are none, then looks again every so often. Errors from
     /// the endpoint are retried with backoff; nothing waits on this, and search says when it's behind.
-    pub async fn run(self: Arc<Self>, db: PgPool) {
+    pub async fn run(self: Arc<Self>, db: PgPool, replica: Uuid) {
         let mut backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(600));
         loop {
-            match self.embed_pending(&db, &mut backoff).await {
+            match self.embed_pending(&db, replica, &mut backoff).await {
                 Ok(0) => tokio::time::sleep(IDLE).await,
                 Ok(_) => {}
                 Err(e) => {
@@ -290,19 +296,55 @@ impl Semantic {
         }
     }
 
-    /// Embeds one round of the rows that need it, and says how many it took on.
-    pub async fn embed_pending(&self, db: &PgPool, backoff: &mut Backoff) -> anyhow::Result<usize> {
-        let rows: Vec<Pending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    /// Embeds one round of the rows that need it, and says how many it took on. Each row is claimed for `replica`
+    /// first (ADR 38). Rows another live replica claimed less than [`CLAIM_FOR`] ago are left to it, so replicas
+    /// embedding at the same time embed different rows; this replica's own, left by a round that couldn't let them go, it takes again. One another
+    /// replica stored between this one's reading it and claiming it is embedded again, which only costs a call:
+    /// storing it is an upsert.
+    pub async fn embed_pending(
+        &self,
+        db: &PgPool,
+        replica: Uuid,
+        backoff: &mut Backoff,
+    ) -> anyhow::Result<usize> {
+        let mut rows: Vec<Pending> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select t.session_id, t.seq, t.last_seq, t.role, e.created_at as at, t.body \
-             {} order by t.seq desc limit $1",
-            pending("join session_events e on e.seq = t.seq")
+             {} and not exists (select 1 from row_claims c \
+               where c.kind = $3 and c.key = {KEY} and c.claimed_by <> $5 \
+                 and c.claimed_at > now() - make_interval(secs => $6) and not {}) \
+             order by t.seq desc limit $1",
+            pending("join session_events e on e.seq = t.seq"),
+            lapsed("c.claimed_by", "$4"),
         )))
         .bind(ROUND)
         .bind(self.skipped())
+        .bind(kinds::EMBED)
+        .bind(DEAD_AFTER.as_secs_f64())
+        .bind(replica)
+        .bind(CLAIM_FOR.as_secs_f64())
         .fetch_all(db)
         .await?;
         if rows.is_empty() {
             return Ok(0);
+        }
+        let key = |row: &Pending| format!("{}:{}", row.session_id, row.seq);
+        let keys: Vec<String> = rows.iter().map(key).collect();
+        let claimed = claims::take_expiring(db, kinds::EMBED, &keys, replica, CLAIM_FOR).await?;
+        rows.retain(|row| claimed.contains_key(&key(row)));
+        let embedded = self.embed_claimed(db, &rows, backoff).await;
+        claims::release_all(db, kinds::EMBED, &claimed).await?;
+        embedded?;
+        Ok(rows.len())
+    }
+
+    async fn embed_claimed(
+        &self,
+        db: &PgPool,
+        rows: &[Pending],
+        backoff: &mut Backoff,
+    ) -> anyhow::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
         }
         let texts: Vec<String> = rows.iter().map(|r| opening(&r.body).to_owned()).collect();
         let vectors = self.embed_round(&texts, backoff).await?;
@@ -317,7 +359,7 @@ impl Semantic {
             }
         }
         self.store(db, &embedded).await?;
-        Ok(rows.len())
+        Ok(())
     }
 
     /// The rows the endpoint refused, which aren't sent again until the runtime restarts.
@@ -353,15 +395,18 @@ impl Semantic {
         let roles: Vec<&str> = rows.iter().map(|(r, _)| r.role.as_str()).collect();
         let ats: Vec<DateTime<Utc>> = rows.iter().map(|(r, _)| r.at).collect();
         let vectors: Vec<&str> = rows.iter().map(|(_, v)| v.as_str()).collect();
-        // A row deleted meanwhile is left out, rather than failing the foreign key.
+        // A row deleted meanwhile is left out, rather than failing the foreign key, as is one whose message grew since it
+        // was read: its newer text is embedded next. A vector of a newer revision, stored by another replica while this one
+        // paused, isn't replaced with this older one.
         sqlx::query(
             "insert into session_text_vectors (session_id, seq, last_seq, role, at, model, embedding) \
              select x.s, x.q, x.l, x.r, x.a, $7, x.e::vector \
              from unnest($1::uuid[], $2::bigint[], $3::bigint[], $4::text[], $5::timestamptz[], $6::text[]) \
                   as x(s, q, l, r, a, e) \
-             where exists (select 1 from session_text t where t.session_id = x.s and t.seq = x.q) \
+             where exists (select 1 from session_text t where t.session_id = x.s and t.seq = x.q and t.last_seq = x.l) \
              on conflict (session_id, seq) do update \
-             set last_seq = excluded.last_seq, model = excluded.model, embedding = excluded.embedding",
+             set last_seq = excluded.last_seq, model = excluded.model, embedding = excluded.embedding \
+             where session_text_vectors.last_seq < excluded.last_seq or session_text_vectors.model <> excluded.model",
         )
         .bind(&sessions)
         .bind(&seqs)
@@ -389,6 +434,9 @@ impl Semantic {
         .await
     }
 }
+
+/// A pending row's key, as its claim names it.
+const KEY: &str = "(t.session_id::text || ':' || t.seq)";
 
 /// A row that needs embedding.
 #[derive(sqlx::FromRow)]
