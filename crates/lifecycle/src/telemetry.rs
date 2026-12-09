@@ -29,11 +29,28 @@ async fn forwarded_resource(
     };
     if signal == Signal::Metrics
         && let Some(row) = db::get_session(&state.db, session).await?
-        && let Some(account) = crate::metrics::account(state, &row).await?
+        && let Some(account) = account(state, &row).await?
     {
         resource.push(("sloppod.credential.id".to_owned(), account.to_string()));
     }
     Ok(Some(resource))
+}
+
+/// The usage-limited account a session spends now, unless it's on an endpoint.
+pub async fn account(state: &AppState, session: &db::SessionRow) -> sqlx::Result<Option<Uuid>> {
+    if crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default()).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(agent) = state.agents.get(&session.agent) else {
+        return Ok(None);
+    };
+    let kind = agent.credential().kind;
+    Ok(state
+        .credentials
+        .used(&session.context(), &kind)
+        .await?
+        .map(|credential| credential.id))
 }
 
 /// Forwards a session's OTLP export to where the deployment collects that signal, stamped with the session's

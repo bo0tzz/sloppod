@@ -17,7 +17,7 @@ use sloppod_protocol::api::Quota;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::telemetry::Signal;
+use crate::telemetry::{Signal, account};
 use crate::{AppState, db};
 
 /// How often what the gauges say is read again. The exporter sends every minute.
@@ -299,26 +299,6 @@ async fn read(state: &AppState) -> anyhow::Result<Readings> {
     .map(|(account, taken)| (account, taken as u64))
     .collect();
     Ok(readings(&quotas, &in_turn, &slots_taken))
-}
-
-/// The usage-limited account a session spends now, unless it's on an endpoint.
-pub(crate) async fn account(
-    state: &AppState,
-    session: &db::SessionRow,
-) -> sqlx::Result<Option<Uuid>> {
-    if crate::endpoint::EndpointModel::parse(session.model.as_deref().unwrap_or_default()).is_some()
-    {
-        return Ok(None);
-    }
-    let Some(agent) = state.agents.get(&session.agent) else {
-        return Ok(None);
-    };
-    let kind = agent.credential().kind;
-    Ok(state
-        .credentials
-        .used(&session.context(), &kind)
-        .await?
-        .map(|credential| credential.id))
 }
 
 /// The gauges' values from each owner's quotas, the number of sessions in a turn on each account, and the slots taken

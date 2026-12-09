@@ -15,7 +15,7 @@ use super::{branch_detail, err, head_branch};
 use crate::credentials::Credentials;
 use crate::db;
 
-pub const REPORT: &str = "sloppod.session.report";
+pub use sloppod_session::proposal_kinds::REPORT;
 
 pub struct Report {
     db: PgPool,
