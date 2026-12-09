@@ -171,6 +171,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_OAUTH_INSECURE_HTTP", hide = true)]
     pub oauth_insecure_http: bool,
 
+    /// How long an open pull request the runtime watches may go without activity, while it isn't in a state to merge,
+    /// before its session is told it looks stuck (#706), e.g. `1h`; `off` never tells it.
+    #[arg(long, env = "SLOPPOD_PULL_STUCK_AFTER", default_value = "15m", value_parser = period)]
+    pub pull_stuck_after: Period,
+
     /// How soon a wait's timer may run out at the earliest (`wait_for`, #72), e.g. `10m`.
     #[arg(long, env = "SLOPPOD_WAIT_MIN", default_value = "10m", value_parser = span)]
     pub wait_min: chrono::Duration,

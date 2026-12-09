@@ -10,9 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
+use uuid::Uuid;
 
 use sloppod_db::claims::{self, kinds};
 use sloppod_db::db;
@@ -40,13 +42,101 @@ pub struct Seen {
     pub failing: Vec<String>,
     /// Reviews and comments, together.
     pub feedback: u64,
+    /// GitHub's `mergeStateStatus`: `CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, `HAS_HOOKS`; its `UNKNOWN` while
+    /// it works it out doesn't replace one known for the same head commit, so it stays `UNKNOWN` only until GitHub knows.
+    #[serde(default)]
+    pub merge_state: String,
+    /// Whether it's a draft.
+    #[serde(default)]
+    pub draft: bool,
+    /// The head commit.
+    #[serde(default)]
+    pub head: String,
+    /// Whether any check or status has reported on the head commit, finished or not.
+    #[serde(default)]
+    pub has_checks: bool,
+    /// Whether the head commit has more checks and statuses than were read, so their activity isn't all known.
+    #[serde(default)]
+    pub partial: bool,
+    /// Whether a check run on the head commit is in progress: activity for as long as it runs, since GitHub says so
+    /// itself and self-hosted runners and other apps' checks may run for days.
+    #[serde(default)]
+    pub running: bool,
+    /// When the latest pending status on the head commit was set, if one is: activity up to [`PENDING_AT_MOST`], since
+    /// nothing ends a status that its integration never finishes.
+    #[serde(default)]
+    pub pending_since: Option<DateTime<Utc>>,
+    /// GitHub's `reviewDecision`: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty where no review is required.
+    #[serde(default)]
+    pub review: String,
+    /// The last activity on it: a push, comment or review (its `updatedAt`), or a check suite, run or status on its
+    /// head commit starting or finishing.
+    #[serde(default)]
+    pub active_at: Option<DateTime<Utc>>,
+    /// The merge states its session was told it's stuck in at its head commit, so each is told once per head.
+    #[serde(default)]
+    pub stuck: Vec<String>,
+    /// The session whose watch [`Seen::stuck`] was told to: another session's watch taking the pull request over is told
+    /// afresh.
+    #[serde(default)]
+    pub stuck_watcher: Option<Uuid>,
+    /// The owner's highlight of it being stuck, made because its session was archived: the owner is shown the state
+    /// it's stuck in now, so there's one at a time, taken back once that isn't so.
+    #[serde(default)]
+    pub owner_highlight: Option<OwnerHighlight>,
+}
+
+/// A highlight the owner was given of a watched pull request being stuck, and the head commit and merge state it says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerHighlight {
+    pub id: Uuid,
+    /// The session it's on, where it's taken back.
+    pub on: Uuid,
+    /// The session whose watch it was made for: another session's watch taking the pull request over makes it stale.
+    pub watcher: Uuid,
+    pub head: String,
+    pub state: String,
+}
+
+impl OwnerHighlight {
+    /// Whether it says what `now` is, for `watcher`'s watch.
+    fn says(&self, now: &Seen, watcher: Uuid) -> bool {
+        self.watcher == watcher && self.head == now.head && self.state == now.merge_state
+    }
+}
+
+/// What the ordinary notices ([`changes`]) are told from, for their receipt: [`Seen`]'s fields as it had them before
+/// it grew the others, in the same order, so a receipt from before the upgrade is the same after it.
+#[derive(Serialize)]
+struct ToldFrom<'a> {
+    state: &'a str,
+    mergeable: &'a str,
+    checks: &'a str,
+    checked: &'a str,
+    failing: &'a [String],
+    feedback: u64,
+}
+
+impl Seen {
+    fn told_from(&self) -> ToldFrom<'_> {
+        ToldFrom {
+            state: &self.state,
+            mergeable: &self.mergeable,
+            checks: &self.checks,
+            checked: &self.checked,
+            failing: &self.failing,
+            feedback: self.feedback,
+        }
+    }
 }
 
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
-    pullRequest(number: $number) { state mergeable headRefName baseRefName reviews { totalCount } comments { totalCount } \
-    reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid statusCheckRollup { state \
-    contexts(first: 100) { nodes { __typename ... on CheckRun { name conclusion } \
-    ... on StatusContext { context state } } } } } } } } } }";
+    pullRequest(number: $number) { state mergeable mergeStateStatus reviewDecision isDraft updatedAt headRefName baseRefName \
+    reviews { totalCount } comments { totalCount } \
+    reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid \
+    statusCheckRollup { state \
+    contexts(first: 100) { totalCount nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt } \
+    ... on StatusContext { context state createdAt } } } } } } } } } }";
 
 /// What GitHub says of a pull request now, on top of what was seen before.
 fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
@@ -90,6 +180,17 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
             previous.failing.clone(),
         ),
     };
+    let merge_state = match pull["mergeStateStatus"].as_str() {
+        Some("UNKNOWN") | None if previous.head == commit && !previous.merge_state.is_empty() => {
+            previous.merge_state.clone()
+        }
+        Some(state) => state.to_owned(),
+        None => String::new(),
+    };
+    let contexts = rollup["contexts"]["totalCount"].as_u64().unwrap_or(0);
+    let read = rollup["contexts"]["nodes"]
+        .as_array()
+        .map_or(0, |nodes| nodes.len() as u64);
     let count = |field: &str| pull[field]["totalCount"].as_u64().unwrap_or(0);
     Seen {
         state: pull["state"].as_str().unwrap_or("OPEN").to_owned(),
@@ -106,6 +207,29 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
                 .flatten()
                 .map(|thread| thread["comments"]["totalCount"].as_u64().unwrap_or(0))
                 .sum::<u64>(),
+        merge_state,
+        draft: pull["isDraft"].as_bool().unwrap_or(false),
+        head: commit.to_owned(),
+        has_checks: contexts > 0,
+        partial: contexts > read,
+        running: contexts_of(rollup).any(|check| {
+            check["__typename"].as_str() == Some("CheckRun")
+                && check["status"].as_str() == Some("IN_PROGRESS")
+        }),
+        pending_since: pending_since(rollup),
+        review: pull["reviewDecision"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        active_at: last_activity(pull).or(previous.active_at),
+        // Told afresh for a new head.
+        stuck: if previous.head == commit {
+            previous.stuck
+        } else {
+            Vec::new()
+        },
+        stuck_watcher: previous.stuck_watcher,
+        owner_highlight: previous.owner_highlight,
     }
 }
 
@@ -130,6 +254,152 @@ fn settled(before: Option<&Seen>, now: &Seen) -> Option<&'static str> {
     } else {
         "passed"
     })
+}
+
+/// How long a pending status counts as activity at most: one its integration never finished would otherwise hold a
+/// stuck pull request off for ever. 6 hours is when GitHub ends a job on its own runners, the longest CI usually runs.
+const PENDING_AT_MOST: chrono::Duration = chrono::Duration::hours(6);
+
+/// The checks and statuses `rollup` lists.
+fn contexts_of(rollup: &Value) -> impl Iterator<Item = &Value> {
+    rollup["contexts"]["nodes"].as_array().into_iter().flatten()
+}
+
+/// When the latest pending status in `rollup` was set.
+fn pending_since(rollup: &Value) -> Option<DateTime<Utc>> {
+    contexts_of(rollup)
+        .filter(|check| {
+            check["__typename"].as_str() == Some("StatusContext")
+                && check["state"].as_str() == Some("PENDING")
+        })
+        .filter_map(|check| check["createdAt"].as_str())
+        .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .max()
+}
+
+/// The latest time anything happened on a pull request that GitHub's answer shows: its `updatedAt` (pushes, comments,
+/// reviews), and its head commit's check runs starting or finishing and statuses being set. Not its check suites:
+/// reading them needs the App's Checks permission, which sloppod doesn't ask for, and a failed read stops the watch.
+fn last_activity(pull: &Value) -> Option<DateTime<Utc>> {
+    let checks = pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|check| {
+            [
+                &check["startedAt"],
+                &check["completedAt"],
+                &check["createdAt"],
+            ]
+        });
+    std::iter::once(&pull["updatedAt"])
+        .chain(checks)
+        .filter_map(|at| at.as_str())
+        .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .max()
+}
+
+/// Whether an open pull request is stuck at `at` (#706): not in a state to merge, and nothing has happened on it for
+/// `after`. `BLOCKED` is also what it is while its checks run or a required review is missing, which is why the time
+/// since anything happened counts, and a check run starting is activity. A `CLEAN` one waits on someone to merge it
+/// (or on auto-merge, which merges it), and a draft isn't meant to merge yet.
+fn is_stuck(now: &Seen, at: DateTime<Utc>, after: chrono::Duration) -> bool {
+    now.state == "OPEN"
+        && !now.draft
+        && matches!(
+            now.merge_state.as_str(),
+            "BLOCKED" | "BEHIND" | "DIRTY" | "UNSTABLE" | "UNKNOWN"
+        )
+        // With checks it didn't read, the latest of them may be recent.
+        && !now.partial
+        && !now.running
+        && now
+            .pending_since
+            .is_none_or(|since| at - since >= PENDING_AT_MOST)
+        && now.active_at.is_some_and(|active| at - active >= after)
+}
+
+/// What a stuck pull request's notice says: its state, and what likely unsticks it.
+fn stuck_text(repo: &str, number: u64, now: &Seen, after: chrono::Duration) -> String {
+    let pull = pull_ref(repo, number);
+    let quiet = humanize(after);
+    let state = &now.merge_state;
+    let what = match state.as_str() {
+        "BLOCKED" if matches!(now.review.as_str(), "REVIEW_REQUIRED" | "CHANGES_REQUESTED") => format!(
+            "it needs an approving review (GitHub's review decision is {}), which a push doesn't give it: see \
+             `gh pr view {number} --repo {repo} --comments`, address what reviewers asked for, or tell the user it \
+             waits on a review",
+            now.review
+        ),
+        "BLOCKED" if !now.has_checks => format!(
+            "no checks have started on its head commit. First see whether a workflow in `.github/workflows` should \
+             run: on `pull_request` (with `synchronize`), for its base branch, and with path filters its changes \
+             match. If one should, it likely never started, and a push to its branch, even an empty commit \
+             (`git commit --allow-empty -m 'Run CI'`), starts it; if none would (an empty commit keeps the same \
+             changes, so a path filter still skips it), see what the base branch requires with \
+             `gh pr view {number} --repo {repo}`"
+        ),
+        "BLOCKED" => format!(
+            "a required check or review is likely missing or still pending; see `gh pr checks {number} --repo {repo}` \
+             and `gh pr view {number} --repo {repo}`, and push a commit to re-run checks that never finished"
+        ),
+        "DIRTY" => "it conflicts with its base: merge the base into it, or rebase, and push".to_owned(),
+        "BEHIND" => "its branch is behind its base, which must be merged in first: merge the base into it and push"
+            .to_owned(),
+        "UNSTABLE" => format!(
+            "a check failed: see them with `gh pr checks {number} --repo {repo}` and the logs with \
+             `gh run view <run> --repo {repo} --log-failed`"
+        ),
+        _ => format!(
+            "GitHub can't say whether it can merge; see `gh pr view {number} --repo {repo}`, and push a commit to have \
+             it look again"
+        ),
+    };
+    format!(
+        "{pull} looks stuck: it's open and {state}, and nothing has happened on it for {quiet}; {what}."
+    )
+}
+
+/// A period as a person says it: `1h`, `90m`, `2d`.
+fn humanize(period: chrono::Duration) -> String {
+    let minutes = period.num_minutes();
+    if minutes > 0 && minutes % (24 * 60) == 0 {
+        format!("{}d", minutes / (24 * 60))
+    } else if minutes > 0 && minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{}s", period.num_seconds())
+    }
+}
+
+/// Whether `now` is stuck and wasn't told so at its head commit and state yet; if so, marks it told and returns the
+/// notice's text.
+fn newly_stuck(
+    repo: &str,
+    number: u64,
+    now: &mut Seen,
+    at: DateTime<Utc>,
+    after: Option<chrono::Duration>,
+    watcher: Uuid,
+) -> Option<String> {
+    let after = after?;
+    if !is_stuck(now, at, after) {
+        return None;
+    }
+    // Told to another session's watch, before this one took the pull request over: not to this one.
+    if now.stuck_watcher != Some(watcher) {
+        now.stuck.clear();
+        now.stuck_watcher = Some(watcher);
+    }
+    if now.stuck.contains(&now.merge_state) {
+        return None;
+    }
+    now.stuck.push(now.merge_state.clone());
+    Some(stuck_text(repo, number, now, after))
 }
 
 /// A change in a pull request to tell its session of.
@@ -256,6 +526,53 @@ impl Failures {
     }
 }
 
+/// Takes back the owner's highlights of stuck pull requests that nothing watches any more (#706), since no check will:
+/// the watch's last session was deleted or stopped. Done under the pull request's watch claim, and only if, as it's
+/// done, still nothing watches it and its highlight is still the one read, so a watch that started meanwhile and made
+/// its own isn't undone (ADR 38).
+async fn retract_unwatched(state: &AppState) -> anyhow::Result<()> {
+    for (repo, number, shown) in db::unwatched_owner_highlights(&state.db).await? {
+        let shown: OwnerHighlight = serde_json::from_value(shown)?;
+        let key = format!("{repo}#{number}");
+        let taken = claims::take(
+            &state.db,
+            kinds::PULL_WATCH,
+            std::slice::from_ref(&key),
+            state.replica,
+        )
+        .await?;
+        let Some(claim) = taken.get(&key).copied() else {
+            continue;
+        };
+        let retracted = retract_unwatched_one(state, &repo, number, &shown, &key, claim).await;
+        claims::release(&state.db, kinds::PULL_WATCH, &key, claim).await?;
+        if let Some(row) = retracted? {
+            state.hub.broadcast_highlight(&row.to_api());
+        }
+    }
+    Ok(())
+}
+
+async fn retract_unwatched_one(
+    state: &AppState,
+    repo: &str,
+    number: i64,
+    shown: &OwnerHighlight,
+    key: &str,
+    claim: i64,
+) -> anyhow::Result<Option<db::HighlightRow>> {
+    let mut tx = state.db.begin().await?;
+    if !claims::holds(&mut tx, kinds::PULL_WATCH, key, claim).await?
+        || !db::forget_unwatched_owner_highlight(&mut *tx, repo, number, shown.id).await?
+    {
+        return Ok(None);
+    }
+    let why = "nothing watches the pull request any more";
+    let row = db::retract_open_highlight(&mut *tx, shown.on, shown.id, why).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
 async fn poll(
     state: &AppState,
     failures: &mut Failures,
@@ -269,6 +586,9 @@ async fn poll(
             return;
         }
     };
+    if let Err(e) = retract_unwatched(state).await {
+        tracing::warn!(error = ?e, "taking back highlights of pull requests nothing watches");
+    }
     checked.retain(|(repo, number), _| {
         watched
             .iter()
@@ -333,7 +653,8 @@ fn watch_key(pull: &db::WatchedPull) -> String {
 
 /// The receipt of what changed on a watched pull request, from what was seen `before` (saved at `observed_at`) to
 /// what's seen `now`, under `claim`: the same for that change however many workers tell it from the same saved
-/// observation, and new once another is saved, so the same change coming round again later is told again.
+/// observation, and new once another is saved, so the same change coming round again later is told again. Only what
+/// the ordinary notices are told from counts: activity alone (`active_at`) moving between two tries isn't a new change.
 fn change_receipt(
     pull: &db::WatchedPull,
     claim: i64,
@@ -344,10 +665,17 @@ fn change_receipt(
         .observed_at
         .map(|at| at.to_rfc3339())
         .unwrap_or_default();
-    let before = serde_json::to_string(&before)?;
-    let now = serde_json::to_string(now)?;
+    let before = serde_json::to_string(&before.map(Seen::told_from))?;
+    let now = serde_json::to_string(&now.told_from())?;
     let notice = fingerprint(&[&watch_key(pull), &since, &before, &now]);
     Ok(Receipt::claimed(kinds::PULL_WATCH, claim, notice))
+}
+
+/// The receipt of a watched pull request being told stuck, under `claim`: the same for its head commit and merge state
+/// however much else changed, since each is told once (#706).
+fn stuck_receipt(pull: &db::WatchedPull, claim: i64, now: &Seen) -> Receipt {
+    let notice = fingerprint(&[&watch_key(pull), "stuck", &now.head, &now.merge_state]);
+    Receipt::claimed(kinds::PULL_WATCH, claim, notice)
 }
 
 /// The watches of `due` as [`claims::each_claimed`] lists them: all of them, or only the one `only` names with what
@@ -372,40 +700,122 @@ async fn current(
     Ok(if open { vec![pull] } else { Vec::new() })
 }
 
+/// What the owner's highlight is to do with what's seen `now`, as `(make, retract)`: it says the state the pull request
+/// is stuck in now, one at a time, so a highlight that doesn't say that (it isn't stuck, or is stuck at another head or
+/// in another state, or was made for another session's watch) is taken back, and one is offered for the state it's stuck
+/// in if none says it yet. Whether its session is archived is decided as it's saved ([`save`]).
+fn owner_plan(
+    repo: &str,
+    number: u64,
+    now: &Seen,
+    at: DateTime<Utc>,
+    after: Option<chrono::Duration>,
+    watcher: Uuid,
+) -> (Option<String>, bool) {
+    let stuck_now = after.is_some_and(|after| is_stuck(now, at, after));
+    let current = stuck_now
+        && now
+            .owner_highlight
+            .as_ref()
+            .is_some_and(|shown| shown.says(now, watcher));
+    let make = after
+        .filter(|_| stuck_now && !current)
+        .map(|after| stuck_text(repo, number, now, after));
+    (make, now.owner_highlight.is_some() && !current)
+}
+
+/// What the owner of a watched pull request's session is to hear of it being stuck, as what was seen is saved (#706).
+#[derive(Default)]
+struct OwnerAlert<'a> {
+    /// The session the highlights go on: the root of the watching session's tree, since only a session the user talks
+    /// to has highlights (ADR 4), and sub-sessions' news reaches them through their parent.
+    on: Uuid,
+    /// A stuck notice for the state it's in now, which no highlight of the owner's says yet, to give them if the session
+    /// is archived or being archived by now.
+    make: Option<&'a str>,
+    /// The owner's highlight doesn't say what the pull request is now (it isn't stuck any more, or in another state or
+    /// at another head, or it's merged or closed): it's taken back, if still open.
+    retract: bool,
+}
+
 /// Saves what was seen of a watched pull request under the claim it was checked under, so a stale worker doesn't set
-/// back what a newer one saw.
+/// back what a newer one saw; `changed` says whether it differs from what was saved before. The owner's highlight
+/// ([`OwnerAlert`]) is made or taken back here, under the claim and with what was seen, so it's made once (ADR 38), and
+/// by the archive as it is when it's saved: one that began after the session was told reaches the owner at the next
+/// check, whatever became of the news. Returns the highlights made or taken back, to broadcast once committed.
 async fn save(
     db: &sqlx::PgPool,
     pull: &db::WatchedPull,
     claim: i64,
     seen: &Seen,
-) -> anyhow::Result<()> {
+    changed: bool,
+    owner: &OwnerAlert<'_>,
+) -> anyhow::Result<Vec<db::HighlightRow>> {
+    if !changed && owner.make.is_none() && !owner.retract && seen.owner_highlight.is_none() {
+        return Ok(Vec::new());
+    }
     let mut tx = db.begin().await?;
     if !claims::holds(&mut tx, kinds::PULL_WATCH, &watch_key(pull), claim).await? {
         anyhow::bail!("its claim lapsed before what it saw was saved");
     }
-    db::save_pull_watch(
-        &mut *tx,
-        &pull.repo,
-        pull.number,
-        pull.session_id,
-        &serde_json::to_value(seen)?,
-    )
-    .await?;
+    let mut seen = seen.clone();
+    let mut rows = Vec::new();
+    let archived = (owner.make.is_some() || seen.owner_highlight.is_some())
+        && db::archived_for_news(&mut *tx, pull.session_id).await?;
+    let make = owner.make.filter(|_| archived);
+    let pointed = seen.owner_highlight.clone();
+    // Stale, replaced, or its session resumed and was told itself: not before, so one resumed between deciding the
+    // notice and saving keeps the highlight until the next check tells it.
+    let told =
+        seen.stuck_watcher == Some(pull.session_id) && seen.stuck.contains(&seen.merge_state);
+    if (owner.retract || make.is_some() || (!archived && told))
+        && let Some(old) = seen.owner_highlight.take()
+    {
+        let why =
+            "the pull request isn't stuck as it said any more, or its session is back to act on it";
+        rows.extend(db::retract_open_highlight(&mut *tx, old.on, old.id, why).await?);
+    }
+    if let Some(text) = make {
+        let pull_ref = pull_ref(&pull.repo, pull.number as u64);
+        let text = format!(
+            "The session watching {pull_ref} ({}) is archived, so news doesn't wake it: wake it to have it act, or \
+             act yourself. {text}",
+            pull.session_id
+        );
+        let row = db::insert_highlight(&mut *tx, owner.on, &text).await?;
+        seen.owner_highlight = Some(OwnerHighlight {
+            id: row.id,
+            on: owner.on,
+            watcher: pull.session_id,
+            head: seen.head.clone(),
+            state: seen.merge_state.clone(),
+        });
+        rows.push(row);
+    }
+    // Saved whenever the pointer moved, even when what it pointed at was seen already and so not taken back.
+    if changed || seen.owner_highlight != pointed {
+        db::save_pull_watch(
+            &mut *tx,
+            &pull.repo,
+            pull.number,
+            pull.session_id,
+            &serde_json::to_value(&seen)?,
+        )
+        .await?;
+    }
     tx.commit().await?;
-    Ok(())
+    Ok(rows)
 }
 
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
     // Watched as whoever the session acts as on the repository (ADR 29), which can read it.
-    let credential = db::get_session(&state.db, pull.session_id)
-        .await?
-        .and_then(|session| {
-            session
-                .context()
-                .repo_credential(&pull.repo)
-                .map(str::to_owned)
-        });
+    let session = db::get_session(&state.db, pull.session_id).await?;
+    let credential = session.and_then(|session| {
+        session
+            .context()
+            .repo_credential(&pull.repo)
+            .map(str::to_owned)
+    });
     sloppod_github::record_credential(credential.as_deref());
     let app = state
         .credentials
@@ -435,7 +845,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             response["errors"]
         );
     }
-    let now = observe(before.as_ref(), found);
+    let mut now = observe(before.as_ref(), found);
     // Its post on the board, and the files its branch changes against its base when that's new (ADR 33).
     if let (Some(branch), Some(base)) =
         (found["headRefName"].as_str(), found["baseRefName"].as_str())
@@ -512,8 +922,54 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
         }
     }
-    if before.as_ref() != Some(&now) {
-        save(&state.db, pull, claim, &now).await?;
+    // Stuck (#706): its session is told, once per head and state, unless it's archived or being archived, by the test
+    // news's wake makes, read after GitHub answered; then its owner is, as what was seen is saved. A state is marked
+    // told to the session only once the notice is queued, so a session resumed after that read is told at the next
+    // check. The notice has its own receipt, for the head and the state, so a worker that tells it again after one that
+    // died before saving has its copy dropped, whatever else changed in between.
+    let (at, after) = (Utc::now(), state.config.pull_stuck_after.get());
+    if !db::archived_for_news(&state.db, pull.session_id).await? {
+        let mut told = now.clone();
+        if let Some(text) = newly_stuck(
+            &pull.repo,
+            pull.number as u64,
+            &mut told,
+            at,
+            after,
+            pull.session_id,
+        ) {
+            let text =
+                format!("sloppod: {text} If it's meant to wait, tell the user what it waits on.");
+            let receipt = stuck_receipt(pull, claim, &told);
+            if !state.hub.notify_once(pull.session_id, text, &receipt).await {
+                anyhow::bail!(
+                    "its session's queue didn't keep that it's stuck; told at the next check"
+                );
+            }
+            now = told;
+        }
+    }
+    let (make, retract) = owner_plan(
+        &pull.repo,
+        pull.number as u64,
+        &now,
+        at,
+        after,
+        pull.session_id,
+    );
+    let on = if make.is_some() || retract {
+        db::root_of(&state.db, pull.session_id).await?
+    } else {
+        pull.session_id
+    };
+    let owner = OwnerAlert {
+        on,
+        make: make.as_deref(),
+        retract,
+    };
+    let changed = before.as_ref() != Some(&now);
+    for row in save(&state.db, pull, claim, &now, changed, &owner).await? {
+        state.hub.broadcast_highlight(&row.to_api());
     }
     // Recorded once saved, so a restart doesn't record them twice.
     if let Some(result) = settled(before.as_ref(), &now) {
@@ -554,6 +1010,7 @@ mod tests {
             checked: String::new(),
             failing: Vec::new(),
             feedback,
+            ..Default::default()
         }
     }
 
@@ -744,6 +1201,321 @@ mod tests {
         assert_eq!(conflicts(&again), 2);
     }
 
+    fn at(time: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(time)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// #706 as GitHub answered for it: blocked, and no checks at all.
+    fn blocked_without_checks() -> Value {
+        json!({
+            "state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "isDraft": false,
+            "updatedAt": "2026-12-07T19:19:30Z",
+            "commits": {"nodes": [{"commit": {"oid": "cee75f7",
+                "statusCheckRollup": null}}]},
+        })
+    }
+
+    #[test]
+    fn reads_merge_state_and_activity() {
+        let now = observe(None, &blocked_without_checks());
+        assert_eq!(now.merge_state, "BLOCKED");
+        assert_eq!(now.head, "cee75f7");
+        assert!(!now.has_checks);
+        assert_eq!(now.active_at, Some(at("2026-12-07T19:19:30Z")));
+
+        // A check run starting is activity, and a check.
+        let mut running = blocked_without_checks();
+        running["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = json!({"state": "PENDING", "contexts": {
+            "totalCount": 1,
+            "nodes": [{"__typename": "CheckRun", "name": "check", "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}],
+        }});
+        let later = observe(Some(&now), &running);
+        assert!(later.has_checks);
+        assert_eq!(later.active_at, Some(at("2026-12-07T19:25:00Z")));
+
+        // GitHub working the state out doesn't replace a known one; never known, it's UNKNOWN.
+        let mut unknown = blocked_without_checks();
+        unknown["mergeStateStatus"] = json!("UNKNOWN");
+        assert_eq!(observe(Some(&now), &unknown).merge_state, "BLOCKED");
+        assert_eq!(observe(None, &unknown).merge_state, "UNKNOWN");
+    }
+
+    #[test]
+    fn a_stuck_pull_request_is_told_once_per_head_and_state() {
+        let hour = Some(chrono::Duration::hours(1));
+        let mut now = observe(None, &blocked_without_checks());
+        // Not yet: under an hour since anything happened.
+        assert_eq!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-07T20:19:00Z"),
+                hour,
+                Uuid::nil()
+            ),
+            None
+        );
+        let text = newly_stuck(
+            "o/r",
+            706,
+            &mut now,
+            at("2026-12-07T20:20:00Z"),
+            hour,
+            Uuid::nil(),
+        )
+        .unwrap();
+        assert!(text.starts_with(
+            "o/r#706 looks stuck: it's open and BLOCKED, and nothing has happened on it for 1h"
+        ));
+        assert!(text.contains("git commit --allow-empty"), "{text}");
+        assert_eq!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:00:00Z"),
+                hour,
+                Uuid::nil()
+            ),
+            None,
+            "told once, not each poll"
+        );
+        // Off, never.
+        let mut fresh = observe(None, &blocked_without_checks());
+        assert_eq!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut fresh,
+                at("2026-12-09T00:00:00Z"),
+                None,
+                Uuid::nil()
+            ),
+            None
+        );
+
+        // Behind its base on the same head is a new state: told again, with what unsticks that.
+        let mut behind = blocked_without_checks();
+        behind["mergeStateStatus"] = json!("BEHIND");
+        let mut now = observe(Some(&now), &behind);
+        let text = newly_stuck(
+            "o/r",
+            706,
+            &mut now,
+            at("2026-12-08T09:00:00Z"),
+            hour,
+            Uuid::nil(),
+        )
+        .unwrap();
+        assert!(text.contains("merge the base into it"), "{text}");
+        // Back to a state it was told of at this head: not again, however often it alternates.
+        let mut now = observe(Some(&now), &blocked_without_checks());
+        assert_eq!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:05:00Z"),
+                hour,
+                Uuid::nil()
+            ),
+            None
+        );
+        let mut now = observe(Some(&now), &behind);
+        assert_eq!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:10:00Z"),
+                hour,
+                Uuid::nil()
+            ),
+            None
+        );
+
+        // A new head that's stuck too is told again; one that's quiet only since its push, not yet.
+        let mut pushed = behind.clone();
+        pushed["commits"]["nodes"][0]["commit"]["oid"] = json!("abc1234");
+        pushed["updatedAt"] = json!("2026-12-08T09:00:00Z");
+        let mut now = observe(Some(&now), &pushed);
+        assert!(now.stuck.is_empty(), "told afresh for a new head");
+        assert_eq!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T09:30:00Z"),
+                hour,
+                Uuid::nil()
+            ),
+            None
+        );
+        assert!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut now,
+                at("2026-12-08T10:30:00Z"),
+                hour,
+                Uuid::nil()
+            )
+            .is_some()
+        );
+        // Another session's watch took it over on the same stuck head: that session is told too.
+        let mut taken_over = now.clone();
+        assert!(
+            newly_stuck(
+                "o/r",
+                706,
+                &mut taken_over,
+                at("2026-12-08T10:31:00Z"),
+                hour,
+                Uuid::now_v7()
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_new_head_doesnt_keep_the_old_heads_state() {
+        let mut dirty = blocked_without_checks();
+        dirty["mergeStateStatus"] = json!("DIRTY");
+        let before = observe(None, &dirty);
+        // The push that resolved the conflict, while GitHub works the new head's state out.
+        let mut pushed = blocked_without_checks();
+        pushed["mergeStateStatus"] = json!("UNKNOWN");
+        pushed["commits"]["nodes"][0]["commit"]["oid"] = json!("abc1234");
+        let now = observe(Some(&before), &pushed);
+        assert_eq!(now.merge_state, "UNKNOWN");
+        let text = stuck_text("o/r", 7, &now, chrono::Duration::hours(1));
+        assert!(!text.contains("conflicts"), "{text}");
+    }
+
+    #[test]
+    fn a_running_check_is_activity_while_it_runs() {
+        let running_at = at("2026-12-07T21:00:00Z");
+        let abandoned_at = at("2026-12-08T02:00:00Z");
+        let quarter = chrono::Duration::minutes(15);
+        let with = |check: Value| {
+            let mut pull = blocked_without_checks();
+            pull["commits"]["nodes"][0]["commit"]["statusCheckRollup"] =
+                json!({"state": "PENDING", "contexts": {"totalCount": 1, "nodes": [check]}});
+            observe(None, &pull)
+        };
+        let running = with(
+            json!({"__typename": "CheckRun", "name": "images", "status": "IN_PROGRESS",
+            "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}),
+        );
+        assert!(running.running);
+        assert!(!is_stuck(&running, running_at, quarter));
+        assert!(
+            !is_stuck(&running, at("2026-12-12T00:00:00Z"), quarter),
+            "a run GitHub says is in progress is, however long: self-hosted runners and other apps' checks may run \
+             for days"
+        );
+        let pending = with(
+            json!({"__typename": "StatusContext", "context": "ci", "state": "PENDING", "createdAt": "2026-12-07T19:25:00Z"}),
+        );
+        assert!(!is_stuck(&pending, running_at, quarter));
+        assert!(
+            is_stuck(&pending, abandoned_at, quarter),
+            "a pending status nobody finished ages out"
+        );
+        // Queued and never started, it isn't running.
+        let queued = with(
+            json!({"__typename": "CheckRun", "name": "images", "status": "QUEUED",
+            "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}),
+        );
+        assert!(is_stuck(&queued, running_at, quarter));
+    }
+
+    #[test]
+    fn checks_it_didnt_read_may_be_recent() {
+        let mut many = blocked_without_checks();
+        many["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = json!({"state": "PENDING", "contexts": {
+            "totalCount": 150,
+            "nodes": [{"__typename": "CheckRun", "name": "check", "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}],
+        }});
+        let now = observe(None, &many);
+        assert!(now.partial);
+        assert!(!is_stuck(
+            &now,
+            at("2026-12-09T00:00:00Z"),
+            chrono::Duration::hours(1)
+        ));
+    }
+
+    #[test]
+    fn a_missing_review_isnt_told_to_push() {
+        let mut review = blocked_without_checks();
+        review["reviewDecision"] = json!("REVIEW_REQUIRED");
+        let text = stuck_text(
+            "o/r",
+            7,
+            &observe(None, &review),
+            chrono::Duration::hours(1),
+        );
+        assert!(text.contains("needs an approving review"), "{text}");
+        assert!(!text.contains("--allow-empty"), "{text}");
+        // Without a review required and without checks, a push is offered only if a workflow should run for it, path filters included.
+        let text = stuck_text(
+            "o/r",
+            7,
+            &observe(None, &blocked_without_checks()),
+            chrono::Duration::hours(1),
+        );
+        assert!(
+            text.contains("path filters its changes") && text.contains("--allow-empty"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_a_pull_request_that_cant_merge_is_stuck() {
+        let hour = chrono::Duration::hours(1);
+        let long_after = at("2026-12-09T00:00:00Z");
+        let with = |field: &str, value: Value| {
+            let mut pull = blocked_without_checks();
+            pull[field] = value;
+            observe(None, &pull)
+        };
+        assert!(is_stuck(&with("state", json!("OPEN")), long_after, hour));
+        for state in ["DIRTY", "UNSTABLE", "UNKNOWN", "BEHIND"] {
+            assert!(
+                is_stuck(&with("mergeStateStatus", json!(state)), long_after, hour),
+                "{state}"
+            );
+        }
+        // Waiting on a person to merge it, or merging by itself.
+        assert!(!is_stuck(
+            &with("mergeStateStatus", json!("CLEAN")),
+            long_after,
+            hour
+        ));
+        assert!(!is_stuck(
+            &with("mergeStateStatus", json!("HAS_HOOKS")),
+            long_after,
+            hour
+        ));
+        assert!(!is_stuck(&with("isDraft", json!(true)), long_after, hour));
+        assert!(!is_stuck(&with("state", json!("MERGED")), long_after, hour));
+
+        let failed = stuck_text("o/r", 7, &with("mergeStateStatus", json!("UNSTABLE")), hour);
+        assert!(failed.contains("--log-failed"), "{failed}");
+        let dirty = stuck_text("o/r", 7, &with("mergeStateStatus", json!("DIRTY")), hour);
+        assert!(dirty.contains("merge the base into it"), "{dirty}");
+        let mut checked = with("mergeStateStatus", json!("BLOCKED"));
+        checked.has_checks = true;
+        let pending = stuck_text("o/r", 7, &checked, hour);
+        assert!(pending.contains("gh pr checks 7 --repo o/r"), "{pending}");
+        assert_eq!(humanize(chrono::Duration::minutes(90)), "90m");
+        assert_eq!(humanize(chrono::Duration::days(2)), "2d");
+    }
+
     #[test]
     fn failed_polls_warn_when_they_repeat() {
         let mut failures = Failures::default();
@@ -770,10 +1542,15 @@ mod tests {
 
     /// A pull request opened by an executed proposal of a new session's, for the watch.
     async fn opened(db: &sqlx::PgPool, number: u64) -> uuid::Uuid {
+        executed(db, "github.pr.create", number).await
+    }
+
+    /// A new session's executed proposal of `kind` that came to pull request `number`.
+    async fn executed(db: &sqlx::PgPool, kind: &str, number: u64) -> uuid::Uuid {
         use sloppod_protocol::api::ProposalStatus;
         let s = sloppod_db::test_util::session(db, "dev").await;
         let payload = json!({"repo": "o/r"});
-        let id = db::insert_proposal(db, s, "github.pr.create", ProposalStatus::Pending, &payload)
+        let id = db::insert_proposal(db, s, kind, ProposalStatus::Pending, &payload)
             .await
             .unwrap()
             .id;
@@ -833,11 +1610,20 @@ mod tests {
             state: "MERGED".into(),
             ..seen("SUCCESS", "MERGEABLE", 0)
         };
-        save(&db, &pull, current, &merged).await.unwrap();
+        save(&db, &pull, current, &merged, true, &OwnerAlert::default())
+            .await
+            .unwrap();
         assert!(
-            save(&db, &pull, stale, &seen("FAILURE", "MERGEABLE", 0))
-                .await
-                .is_err()
+            save(
+                &db,
+                &pull,
+                stale,
+                &seen("FAILURE", "MERGEABLE", 0),
+                true,
+                &OwnerAlert::default()
+            )
+            .await
+            .is_err()
         );
         let observed: serde_json::Value = sqlx::query_scalar(
             "select observed from pull_watches where repo = 'o/r' and number = 7",
@@ -872,6 +1658,386 @@ mod tests {
                 .await
                 .unwrap(),
             Saved::Kept
+        );
+    }
+
+    /// A receipt's input is what it was before `Seen` grew its other fields, so a notice queued by a replica on the
+    /// older build and retried on this one keeps its receipt.
+    #[test]
+    fn a_receipt_reads_as_it_did_before_the_upgrade() {
+        let seen = Seen {
+            checked: "abc".into(),
+            failing: vec!["check".into()],
+            stuck: vec!["BLOCKED".into()],
+            ..seen("FAILURE", "MERGEABLE", 2)
+        };
+        assert_eq!(
+            serde_json::to_string(&Some(seen.told_from())).unwrap(),
+            r#"{"state":"OPEN","mergeable":"MERGEABLE","checks":"FAILURE","checked":"abc","failing":["check"],"feedback":2}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&None::<&Seen>.map(Seen::told_from)).unwrap(),
+            "null"
+        );
+    }
+
+    /// A worker that told a change and died before saving is followed by one that tells it from the same saved
+    /// observation: activity alone moving in between doesn't make it a new change.
+    #[test]
+    fn a_change_keeps_its_receipt_while_only_activity_moves() {
+        let pull = db::WatchedPull {
+            session_id: uuid::Uuid::nil(),
+            owner: "dev".into(),
+            repo: "o/r".into(),
+            number: 7,
+            proposed_at: chrono::Utc::now(),
+            observed: None,
+            observed_at: None,
+        };
+        let before = seen("SUCCESS", "MERGEABLE", 0);
+        let failed = Seen {
+            checks: "FAILURE".into(),
+            active_at: Some(at("2026-12-07T20:00:00Z")),
+            ..before.clone()
+        };
+        let later = Seen {
+            active_at: Some(at("2026-12-07T20:05:00Z")),
+            ..failed.clone()
+        };
+        let receipt = |now: &Seen| {
+            change_receipt(&pull, 1, Some(&before), now)
+                .unwrap()
+                .notice_id()
+        };
+        assert_eq!(receipt(&failed), receipt(&later));
+        let reviewed = Seen {
+            feedback: 1,
+            ..later.clone()
+        };
+        assert_ne!(
+            receipt(&later),
+            receipt(&reviewed),
+            "another change is another notice"
+        );
+    }
+
+    #[test]
+    fn a_stuck_notice_keeps_its_receipt_whatever_else_changed() {
+        let pull = db::WatchedPull {
+            session_id: uuid::Uuid::nil(),
+            owner: "dev".into(),
+            repo: "o/r".into(),
+            number: 706,
+            proposed_at: chrono::Utc::now(),
+            observed: None,
+            observed_at: None,
+        };
+        let first = observe(None, &blocked_without_checks());
+        // A comment landed and it went quiet again before a worker that died before saving was followed.
+        let mut commented = blocked_without_checks();
+        commented["updatedAt"] = json!("2026-12-07T21:00:00Z");
+        commented["comments"] = json!({"totalCount": 1});
+        let later = observe(None, &commented);
+        assert_ne!(first, later);
+        assert_eq!(
+            stuck_receipt(&pull, 1, &first).notice_id(),
+            stuck_receipt(&pull, 1, &later).notice_id()
+        );
+        let mut behind = commented.clone();
+        behind["mergeStateStatus"] = json!("BEHIND");
+        assert_ne!(
+            stuck_receipt(&pull, 1, &first).notice_id(),
+            stuck_receipt(&pull, 1, &observe(None, &behind)).notice_id(),
+            "another state is another notice"
+        );
+    }
+
+    /// The owner hears of a stuck pull request, once, on the root of the watching session's tree, when the session is
+    /// being archived or archived by the time what was seen is saved; otherwise only the session is told. The highlight
+    /// is taken back once the pull request isn't stuck any more.
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn an_archived_sessions_stuck_pull_request_reaches_the_owner(db: sqlx::PgPool) {
+        let session = opened(&db, 7).await;
+        let pull = db::watched_pulls(&db).await.unwrap().remove(0);
+        let replica = uuid::Uuid::now_v7();
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+        let key = [watch_key(&pull)];
+        let claim = claims::take(&db, kinds::PULL_WATCH, &key, replica)
+            .await
+            .unwrap()[&key[0]];
+        let stuck = OwnerAlert {
+            on: session,
+            make: Some("o/r#7 looks stuck"),
+            retract: false,
+        };
+        let seen = observe(None, &blocked_without_checks());
+        assert!(
+            save(&db, &pull, claim, &seen, true, &stuck)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a session news wakes is told itself"
+        );
+        sqlx::query("update sessions set archive_started_at = now() where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        let made = save(&db, &pull, claim, &seen, false, &stuck).await.unwrap();
+        assert_eq!(made.len(), 1, "a highlight for the owner");
+        assert!(
+            made[0].text.ends_with("o/r#7 looks stuck"),
+            "{}",
+            made[0].text
+        );
+        // Kept with what was seen, so the next check doesn't make it again, and can take it back.
+        let observed = || async {
+            let observed: Value = sqlx::query_scalar(
+                "select observed from pull_watches where repo = 'o/r' and number = 7",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            serde_json::from_value::<Seen>(observed).unwrap()
+        };
+        let kept = observed().await;
+        let shown = kept.owner_highlight.clone().unwrap();
+        assert_eq!((shown.id, shown.state.as_str()), (made[0].id, "BLOCKED"));
+        assert!(
+            save(&db, &pull, claim, &kept, false, &OwnerAlert::default())
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing to make or take back"
+        );
+
+        // Merged: the highlight is taken back, and the watch's last save forgets it.
+        let merged = Seen {
+            state: "MERGED".into(),
+            ..kept.clone()
+        };
+        let back = OwnerAlert {
+            on: session,
+            make: None,
+            retract: true,
+        };
+        let taken = save(&db, &pull, claim, &merged, true, &back).await.unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].id, made[0].id);
+        assert!(taken[0].retracted_at.is_some());
+        assert_eq!(observed().await.owner_highlight, None);
+
+        // Stuck again while archived, then the owner resumes the session: it's told itself, so the owner's highlight,
+        // which says it's archived, is taken back, where it was made.
+        let again = save(&db, &pull, claim, &kept, true, &stuck).await.unwrap();
+        assert_eq!(again.len(), 1);
+        sqlx::query("update sessions set archive_started_at = null where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        let elsewhere = OwnerAlert {
+            on: uuid::Uuid::now_v7(),
+            ..OwnerAlert::default()
+        };
+        // Resumed after the check decided not to tell it: kept until a check does.
+        let kept = observed().await;
+        assert!(
+            save(&db, &pull, claim, &kept, false, &elsewhere)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the session isn't told yet"
+        );
+        assert!(observed().await.owner_highlight.is_some());
+        let told = Seen {
+            stuck: vec!["BLOCKED".into()],
+            stuck_watcher: Some(session),
+            ..observed().await
+        };
+        let taken = save(&db, &pull, claim, &told, true, &elsewhere)
+            .await
+            .unwrap();
+        assert_eq!(taken.len(), 1, "taken back from the session it's on");
+        assert_eq!(taken[0].id, again[0].id);
+        assert_eq!(observed().await.owner_highlight, None);
+    }
+
+    /// The owner's highlight says the state it's stuck in now: one that alternates on the same head has the stale one
+    /// taken back and the current one offered, and one that isn't stuck any more has it taken back.
+    #[test]
+    fn the_owners_highlight_follows_the_state() {
+        let quarter = Some(chrono::Duration::minutes(15));
+        let long_after = at("2026-12-09T00:00:00Z");
+        let shown = |now: &Seen| Seen {
+            owner_highlight: Some(OwnerHighlight {
+                id: Uuid::nil(),
+                on: Uuid::nil(),
+                watcher: Uuid::nil(),
+                head: now.head.clone(),
+                state: now.merge_state.clone(),
+            }),
+            ..now.clone()
+        };
+        let blocked = observe(None, &blocked_without_checks());
+        let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::nil());
+        assert!(
+            make.is_some() && !retract,
+            "offered, with none to take back"
+        );
+        let blocked = shown(&blocked);
+        assert_eq!(
+            owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::nil()),
+            (None, false),
+            "the one shown says it"
+        );
+        let mut behind = blocked_without_checks();
+        behind["mergeStateStatus"] = json!("BEHIND");
+        let behind = observe(Some(&blocked), &behind);
+        let (make, retract) = owner_plan("o/r", 7, &behind, long_after, quarter, Uuid::nil());
+        assert!(retract, "BLOCKED is stale");
+        assert!(make.unwrap().contains("merge the base into it"));
+        // Back to BLOCKED: the BEHIND one is stale in turn, and BLOCKED is offered again.
+        let back = observe(Some(&shown(&behind)), &blocked_without_checks());
+        let (make, retract) = owner_plan("o/r", 7, &back, long_after, quarter, Uuid::nil());
+        assert!(retract && make.is_some());
+        // Not stuck: taken back, nothing offered.
+        let mut clean = blocked_without_checks();
+        clean["mergeStateStatus"] = json!("CLEAN");
+        let clean = observe(Some(&blocked), &clean);
+        assert_eq!(
+            owner_plan("o/r", 7, &clean, long_after, quarter, Uuid::nil()),
+            (None, true)
+        );
+        // Another session's watch took the pull request over: the old one is stale, and its owner offered one.
+        let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter, Uuid::now_v7());
+        assert!(retract && make.is_some());
+    }
+
+    /// A highlight the owner saw before the session was resumed is forgotten all the same, so archiving it again gives
+    /// a new one; and one whose watch lost its last session is listed for taking back, since no check will.
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn the_owners_highlight_is_forgotten_once_seen_and_when_nothing_watches(
+        db: sqlx::PgPool,
+    ) {
+        let session = opened(&db, 7).await;
+        let pull = db::watched_pulls(&db).await.unwrap().remove(0);
+        let replica = uuid::Uuid::now_v7();
+        sloppod_db::replicas::register(&db, replica, None)
+            .await
+            .unwrap();
+        let key = [watch_key(&pull)];
+        let claim = claims::take(&db, kinds::PULL_WATCH, &key, replica)
+            .await
+            .unwrap()[&key[0]];
+        let archive = |archived: bool| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "update sessions set archive_started_at = case when $2 then now() end where id = $1",
+                )
+                .bind(session)
+                .bind(archived)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+        };
+        let observed = || async {
+            let observed: Value = sqlx::query_scalar(
+                "select observed from pull_watches where repo = 'o/r' and number = 7",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            serde_json::from_value::<Seen>(observed).unwrap()
+        };
+        let stuck = OwnerAlert {
+            on: session,
+            make: Some("o/r#7 looks stuck"),
+            retract: false,
+        };
+        let seen = observe(None, &blocked_without_checks());
+        archive(true).await;
+        let made = save(&db, &pull, claim, &seen, true, &stuck).await.unwrap();
+        db::mark_highlight_seen(&db, session, made[0].id)
+            .await
+            .unwrap();
+        archive(false).await;
+        let none = OwnerAlert {
+            on: session,
+            ..OwnerAlert::default()
+        };
+        // Resumed and told itself.
+        let told = Seen {
+            stuck: vec!["BLOCKED".into()],
+            stuck_watcher: Some(session),
+            ..observed().await
+        };
+        let taken = save(&db, &pull, claim, &told, true, &none).await.unwrap();
+        assert!(taken.is_empty(), "seen, so nothing to take back");
+        assert_eq!(observed().await.owner_highlight, None, "but forgotten");
+        archive(true).await;
+        let kept = observed().await;
+        let (make, _) = owner_plan(
+            "o/r",
+            7,
+            &kept,
+            at("2026-12-09T00:00:00Z"),
+            Some(chrono::Duration::minutes(15)),
+            session,
+        );
+        assert!(make.is_some(), "archived again, the owner is told again");
+        let again = save(&db, &pull, claim, &kept, false, &stuck).await.unwrap();
+        assert_eq!(again.len(), 1);
+
+        assert!(
+            db::unwatched_owner_highlights(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Watched only because another session set it to merge, it's still watched once the opener goes.
+        let merger = executed(&db, "github.pr.merge", 7).await;
+        sqlx::query("update sessions set deleted_at = now() where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            db::unwatched_owner_highlights(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let session = merger;
+        sqlx::query("update sessions set deleted_at = now() where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        let unwatched = db::unwatched_owner_highlights(&db).await.unwrap();
+        assert_eq!(unwatched.len(), 1);
+        let shown: OwnerHighlight = serde_json::from_value(unwatched[0].2.clone()).unwrap();
+        assert_eq!(shown.id, again[0].id);
+        assert!(
+            !db::forget_unwatched_owner_highlight(&db, "o/r", 7, uuid::Uuid::now_v7())
+                .await
+                .unwrap(),
+            "not another highlight than the one read"
+        );
+        assert!(
+            db::forget_unwatched_owner_highlight(&db, "o/r", 7, shown.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db::unwatched_owner_highlights(&db)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

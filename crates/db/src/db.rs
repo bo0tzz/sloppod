@@ -303,6 +303,12 @@ pub struct LiveFields {
 }
 
 impl SessionRow {
+    /// Archived or being archived, so news doesn't wake it (ADR 25); [`archived_for_news`] reads the same from the
+    /// database.
+    pub fn archived_for_news(&self) -> bool {
+        self.archived_at.is_some() || self.archive_started_at.is_some()
+    }
+
     /// A fresh session as the tests need it.
     #[cfg(any(test, feature = "test-util"))]
     pub fn for_test(id: Uuid, owner: &str) -> Self {
@@ -873,13 +879,13 @@ const SET_TO_MERGE: &str = "\
 /// deleted. One last seen merged or closed isn't watched any more.
 pub async fn watched_pulls(db: &PgPool) -> sqlx::Result<Vec<WatchedPull>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "with opened as ({SET_TO_MERGE}{OPENED_PULLS}) \
-         select o.session_id, s.owner, o.repo, o.number, o.proposed_at, w.observed, w.updated_at as observed_at \
-         from opened o \
-         join sessions s on s.id = o.session_id \
+        "with {} \
+         select o.session_id, o.owner, o.repo, o.number, o.proposed_at, w.observed, w.updated_at as observed_at \
+         from watching o \
          left join pull_watches w on w.repo = o.repo and w.number = o.number \
-         where s.phase <> 'stopped' and s.deleted_at is null and coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
-         order by o.repo, o.number, o.proposed_at desc"
+         where coalesce(w.observed->>'state', 'OPEN') = 'OPEN' \
+         order by o.repo, o.number, o.proposed_at desc",
+        watching()
     )))
     .fetch_all(db)
     .await
@@ -917,6 +923,18 @@ pub async fn session_pull_watches(
         .bind(session)
         .fetch_all(db)
         .await
+}
+
+/// Whether a session is archived or being archived, so news doesn't wake it (ADR 25): the test the runtime's wake for
+/// news makes (`lifecycle::wake_as`). False for one that doesn't exist.
+pub async fn archived_for_news(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select archived_at is not null or archive_started_at is not null from sessions where id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(false))
 }
 
 /// The owner's utility session (ADR 26), if they have one that isn't stopped.
@@ -971,6 +989,53 @@ pub async fn save_pull_watch(
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// The watches of pull requests that a session may have, as a `watching` table of `(session_id, owner, repo, number,
+/// proposed_at)` after `with`: those the runtime opened or set to merge, of sessions that aren't stopped or deleted.
+/// Polling them and taking back the highlights of those that went (#706) read it alike.
+fn watching() -> String {
+    format!(
+        "opened as ({SET_TO_MERGE}{OPENED_PULLS}), watching as (select o.session_id, s.owner, o.repo, o.number, \
+         o.proposed_at from opened o join sessions s on s.id = o.session_id \
+         where s.phase <> 'stopped' and s.deleted_at is null)"
+    )
+}
+
+/// The owner's highlights of stuck pull requests (#706) that nothing watches any more, as `(repo, number, highlight)`:
+/// the watch's last session that isn't stopped or deleted went, so no check will take them back.
+pub async fn unwatched_owner_highlights(db: &PgPool) -> sqlx::Result<Vec<(String, i64, Value)>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "with {} select w.repo, w.number, w.observed->'owner_highlight' from pull_watches w \
+         where jsonb_typeof(w.observed->'owner_highlight') = 'object' \
+           and not exists (select 1 from watching o where o.repo = w.repo and o.number = w.number)",
+        watching()
+    )))
+    .fetch_all(db)
+    .await
+}
+
+/// Forgets the owner's highlight `id` of a pull request nothing watches, if that's still so: still nothing watches it,
+/// and its highlight is still that one. False when either changed, so it isn't to be taken back.
+pub async fn forget_unwatched_owner_highlight(
+    db: impl sqlx::PgExecutor<'_>,
+    repo: &str,
+    number: i64,
+    id: Uuid,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(AssertSqlSafe(format!(
+        "with {} update pull_watches w set observed = observed - 'owner_highlight' \
+         where w.repo = $1 and w.number = $2 and w.observed->'owner_highlight'->>'id' = $3::text \
+           and not exists (select 1 from watching o where o.repo = w.repo and o.number = w.number)",
+        watching()
+    )))
+    .bind(repo)
+    .bind(number)
+    .bind(id)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 pub async fn active_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
@@ -3510,7 +3575,7 @@ const HIGHLIGHT_COLUMNS: &str = "id, session_id, text, created_at, seen_at, snoo
 
 /// Keeps what the agent highlighted for the user (#439).
 pub async fn insert_highlight(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     text: &str,
 ) -> sqlx::Result<HighlightRow> {
@@ -3675,14 +3740,14 @@ pub enum Retraction {
     NotFound,
 }
 
-/// The agent takes one of the session's highlights back, with why, if the user hasn't marked it seen.
-pub async fn retract_highlight(
-    db: &PgPool,
+/// Takes one of the session's highlights back, with why, if it's open: neither seen nor retracted already.
+pub async fn retract_open_highlight(
+    db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     id: Uuid,
     reason: &str,
-) -> sqlx::Result<Retraction> {
-    let retracted: Option<HighlightRow> = sqlx::query_as(AssertSqlSafe(format!(
+) -> sqlx::Result<Option<HighlightRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
         "update highlights set retracted_at = now(), retraction_reason = $3 \
          where id = $1 and session_id = $2 and seen_at is null and retracted_at is null \
          returning {HIGHLIGHT_COLUMNS}"
@@ -3691,7 +3756,17 @@ pub async fn retract_highlight(
     .bind(session)
     .bind(reason)
     .fetch_optional(db)
-    .await?;
+    .await
+}
+
+/// The agent takes one of the session's highlights back, with why, if the user hasn't marked it seen.
+pub async fn retract_highlight(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Retraction> {
+    let retracted = retract_open_highlight(db, session, id, reason).await?;
     if let Some(row) = retracted {
         return Ok(Retraction::Retracted(row));
     }
