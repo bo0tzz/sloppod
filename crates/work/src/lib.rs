@@ -1370,12 +1370,18 @@ async fn link_item_to(
         clear_wrap_ups(&mut tx, actor, graph, Some(item)).await?;
     }
     settle(&mut tx, actor, graph, &[item]).await?;
-    tx.commit().await?;
-    if new.kind == LinkKind::Session
-        && let Err(e) = costs::note_start(db, item).await
-    {
-        tracing::warn!(%item, error = ?e, "keeping the estimate an item's work starts with");
+    if new.kind == LinkKind::Session {
+        // In a savepoint, so failing to keep it doesn't fail the link.
+        let mut noting = sqlx::Connection::begin(&mut *tx).await?;
+        match costs::note_start(&mut noting, item).await {
+            Ok(()) => noting.commit().await?,
+            Err(e) => {
+                tracing::warn!(%item, error = ?e, "keeping the estimate an item's work starts with");
+                noting.rollback().await?;
+            }
+        }
     }
+    tx.commit().await?;
     // A link starts open; one to a session or proposal that has moved on already follows it now, as nothing else
     // will tell of it.
     let followed = match (new.kind, link.target.parse::<Uuid>()) {

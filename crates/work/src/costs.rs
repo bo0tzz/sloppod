@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// The fewest costed items a graph needs before it estimates anything.
@@ -307,10 +307,15 @@ type ModelRow = (
 
 /// A graph's [`Costs`], from its items and the spend read of the sessions linked to them.
 pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
+    load_in(&mut *db.acquire().await?, graph).await
+}
+
+/// [`load`], on a connection: in a transaction, as it sees the graph.
+pub async fn load_in(db: &mut PgConnection, graph: Uuid) -> sqlx::Result<Costs> {
     let items: Vec<(Uuid, Option<Uuid>, String)> =
         sqlx::query_as("select id, parent_id, state from work_items where graph_id = $1")
             .bind(graph)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?;
     // Each linked session's share of an item: what it and the sub-sessions under it that aren't linked to items of
     // their own spent, split between the items it was ever linked to, and whether all of that was read whole.
@@ -336,7 +341,7 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
          from linked l join roots r on r.root = l.session_id join splits s on s.session_id = l.session_id",
     )
     .bind(graph)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let mut spent: HashMap<Uuid, (f64, bool)> = HashMap::new();
     for (item, dollars, whole) in shares {
@@ -363,7 +368,7 @@ pub async fn load(db: &PgPool, graph: Uuid) -> sqlx::Result<Costs> {
          where i.graph_id = $1 and (e.usd is not null or c.started_model_usd is not null)",
     )
     .bind(graph)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let mut model = HashMap::new();
     let mut judged = HashMap::new();
@@ -403,20 +408,20 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
     Ok(rows.into_iter().collect())
 }
 
-/// Keeps `item`'s estimate as its work starts, when its first session has just been linked: the graph's as it is now,
-/// which is what the item showed. [`note_started`] notes those this missed.
-pub async fn note_start(db: &PgPool, item: Uuid) -> sqlx::Result<()> {
+/// Keeps `item`'s estimate as its work starts, in the transaction that links its first session: the graph and the
+/// model's figure as that transaction sees them, which is what the item showed. [`note_started`] notes those this missed.
+pub async fn note_start(db: &mut PgConnection, item: Uuid) -> sqlx::Result<()> {
     let first: Option<(Uuid, i64)> = sqlx::query_as(
         "select i.graph_id, (select count(*) from work_session_items w where w.item_id = i.id) from work_items i \
          where i.id = $1 and not exists (select 1 from work_item_costs c where c.item_id = i.id)",
     )
     .bind(item)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let Some((graph, 1)) = first else {
         return Ok(());
     };
-    let costs = load(db, graph).await?;
+    let costs = load_in(&mut *db, graph).await?;
     let model = costs.model(item);
     sqlx::query(
         "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, $2, $3) \
@@ -425,7 +430,7 @@ pub async fn note_start(db: &PgPool, item: Uuid) -> sqlx::Result<()> {
     .bind(item)
     .bind(costs.estimate_with(item, model).map(|e| e.usd))
     .bind(model)
-    .execute(db)
+    .execute(&mut *db)
     .await?;
     Ok(())
 }

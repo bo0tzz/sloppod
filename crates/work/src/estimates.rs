@@ -361,6 +361,11 @@ pub async fn embed(
                 embeddings.dimensions
             );
         }
+        if let Some(vector) = &vector
+            && (vector.iter().any(|x| !x.is_finite()) || vector.iter().all(|x| *x == 0.0))
+        {
+            anyhow::bail!("the endpoint answered with a vector that has no direction");
+        }
         sqlx::query(
             "insert into work_item_embeddings (item_id, hash, vector) values ($1, $2, $3) \
              on conflict (item_id) do update set hash = excluded.hash, vector = excluded.vector, \

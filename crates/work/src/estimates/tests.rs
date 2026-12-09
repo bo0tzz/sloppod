@@ -472,6 +472,55 @@ async fn an_item_deleted_once_chosen_isnt_claimed_and_the_others_are(db: PgPool)
     assert!(!claim(&db, two, now).await.unwrap());
 }
 
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn the_starting_estimate_is_what_the_linking_transaction_saw(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let now = Utc::now();
+    let backfill = |item| Ask {
+        done: true,
+        ..asking(item)
+    };
+    let mut done = Vec::new();
+    for n in 0..10 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        if n < 9 {
+            costed(&db, id, 4.0).await;
+        }
+        assert!(claim(&db, id, now).await.unwrap());
+        keep(&db, &backfill(id), 8.0).await.unwrap();
+        done.push(id);
+    }
+    let other = item(&db, graph, None, "done 10", "work").await;
+    costed(&db, other, 4.0).await;
+    let open = item(&db, graph, None, "open", "to do").await;
+    assert!(claim(&db, open, now).await.unwrap());
+    keep(&db, &asking(open), 16.0).await.unwrap();
+    let session = sloppod_db::test_util::session(&db, "dev").await;
+    // The link's transaction notes the start, and while it's still open the tenth's cost and a fresh answer land.
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query(
+        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, 'session', $3, 'related')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(open)
+    .bind(session.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    costs::note_start(&mut tx, open).await.unwrap();
+    costed(&db, done[9], 4.0).await;
+    keep(&db, &asking(open), 32.0).await.unwrap();
+    tx.commit().await.unwrap();
+    costs::note_started(&db, now - Duration::hours(1))
+        .await
+        .unwrap();
+
+    assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
+}
+
 async fn started_with(db: &PgPool, item: Uuid) -> (Option<f64>, Option<f64>) {
     sqlx::query_as("select started_usd, started_model_usd from work_item_costs where item_id = $1")
         .bind(item)
