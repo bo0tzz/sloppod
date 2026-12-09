@@ -1722,7 +1722,9 @@ mod tests {
         let prompt = replacement_prompt(&subject, &passed, Some("`a` merged into `main` (#7)"));
         // The whole change, as a first round reviews it, and the open finding by its id.
         assert!(prompt.starts_with("Review this change on o/r"));
-        assert!(prompt.contains("changed since without its author: `a` merged into `main` (#7)."));
+        assert!(
+            prompt.contains("its author changed it since; meanwhile `a` merged into `main` (#7).")
+        );
         assert!(prompt.contains("naming its id in `prior`"));
         assert!(prompt.contains("[1.1] p2"));
         // Nothing to account for, nothing asked.
@@ -1744,7 +1746,7 @@ mod tests {
         let moved = "`sloppod/abcd1234-one` merged into `main` (#7) and is gone, so it now merges into `main`";
         let passed = next_round_prompt(&subject, 2, &round("e00", "pass"), None, Some(moved));
         assert!(passed.contains(&format!(
-            "the proposal changed without its author: {moved}; `sloppod/abcd1234-two` is now at f00"
+            "the author changed it since your last verdict, and meanwhile {moved}; `sloppod/abcd1234-two` is now at f00"
         )));
         assert!(passed.contains("`git diff origin/main...f00` is the change as a whole"));
         let asked = next_round_prompt(&subject, 2, &round("e00", "changes"), None, Some(moved));
