@@ -4404,6 +4404,7 @@ dependencies = [
  "sloppod-protocol",
  "sloppod-session",
  "sqlx",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
