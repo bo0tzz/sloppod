@@ -340,7 +340,7 @@ mod tests {
         runs.spawn(
             db.clone(),
             a,
-            Schedule::new(Job::Room, Some(Duration::ZERO)),
+            Schedule::new(Job::Room, Some(Duration::from_secs(1))),
             move |_| {
                 let (started, dropped) = (started.clone(), dropped.clone());
                 async move {
