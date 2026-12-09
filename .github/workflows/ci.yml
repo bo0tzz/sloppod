@@ -4,9 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  # The merge queue tests each pull request on top of main and the entries ahead of it, so two pull requests that
-  # pass apart but not together (#717 and #718) never both reach main.
-  merge_group:
 
 permissions:
   contents: read
@@ -34,8 +31,6 @@ jobs:
         with:
           fetch-depth: 2
       - id: scope
-        env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           # On a pull request HEAD is its merge into the base, so the first parent is the base. Renames count as a
           # delete and an add, so moving a file out of a directory still counts as touching it. The paths are read
@@ -45,10 +40,6 @@ jobs:
           everything=
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git diff -z --no-renames --name-only HEAD^1 HEAD > "$files"
-          elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
-            # The group's commit sits on the entries ahead of it in the queue, so its first parent needn't be main.
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
-            git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$files"
           else
             everything=1
           fi
@@ -153,13 +144,13 @@ jobs:
   # When the runtime, chart or images change, it then runs dev/e2e.sh on the images it built, in dev/up.sh's kind
   # cluster against a scripted model (#477). The cluster comes up while the images build; building them again in a
   # job of their own would take longer than that.
-  # Not in the merge queue: at up to half an hour it would hold every entry behind it, and what it checks rarely
-  # breaks by two pull requests meeting. Skipped there, it counts as passing.
   images:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.images != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A pull request only reads main's build cache, so one that changes the cargo-chef recipe (a new crate or dependency)
+    # cooks every dependency cold: #740 took 29 minutes, #743 ran out at 30.
+    timeout-minutes: 40
     env:
       E2E: ${{ needs.changes.outputs.e2e != 'false' }}
     steps:

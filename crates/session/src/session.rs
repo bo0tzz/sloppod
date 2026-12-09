@@ -53,6 +53,9 @@ pub struct Queued {
     /// itself.
     pub ride_along: bool,
     pub reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
+    /// The user's message this one replaces, when it's an edit of it (#47): recorded as such, and led by a line telling
+    /// the agent so.
+    pub edits: Option<Uuid>,
     /// Where it joined the queue, counted per session; kept while it's held, so one that goes back after a failed
     /// steer takes its old place. Kept with the queue, and numbered afresh when a restart restores it; 0 for what's
     /// put at the front.
@@ -82,7 +85,7 @@ fn has_queued(state: &LiveState, id: Uuid) -> bool {
 
 /// How a queued prompt is kept in the store.
 fn stored(q: &Queued) -> Value {
-    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "seq": q.seq})
+    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "edits": q.edits, "seq": q.seq})
 }
 
 /// A queued prompt from how it's kept in the store.
@@ -93,8 +96,23 @@ fn unstored(q: &Value) -> Queued {
         notice: q["notice"] == true,
         ride_along: q["rideAlong"] == true,
         reply: None,
+        edits: q["edits"].as_str().and_then(|s| s.parse().ok()),
         seq: q["seq"].as_u64().unwrap_or_default(),
     }
+}
+
+/// The line leading an edited message (#47), for the agent only: the message it replaces stays in the agent's context,
+/// as does what the agent did about it.
+pub const EDITED_LINE: &str = "[sloppod: the user edited their previous message, and this replaces it: answer this \
+version. Anything you did for the earlier one (files, commits, proposals) is still there]";
+
+/// A queued prompt's blocks as the agent gets them: an edit led by [`EDITED_LINE`].
+fn agent_blocks(q: &Queued) -> Vec<Value> {
+    q.edits
+        .map(|_| json!({"type": "text", "text": EDITED_LINE}))
+        .into_iter()
+        .chain(q.blocks.iter().cloned())
+        .collect()
 }
 
 /// A notice, as a prompt of its own.
@@ -105,6 +123,7 @@ fn notice_queued(text: &str) -> Queued {
         notice: true,
         ride_along: false,
         reply: None,
+        edits: None,
         seq: 0,
     }
 }
@@ -326,6 +345,9 @@ struct LiveState {
     stopped_prompt: Option<(Arc<AgentConn>, i64)>,
     /// The request id of the running turn's `session/prompt`, sent or adopted.
     prompt_request: Option<i64>,
+    /// A cancel that came while the running turn was reserved but not yet sent: the key of the batch held for it, which
+    /// then isn't sent, and ends stopped (#47).
+    cancel_unsent: Option<Uuid>,
     /// A prompt's silence, kept when its link went, for the next link to go on with if it still has that prompt open.
     silent_before_link_lost: Option<(i64, tokio::time::Instant)>,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
@@ -1081,6 +1103,7 @@ impl Hub {
                 notice: false,
                 ride_along: true,
                 reply: None,
+                edits: None,
                 seq: 0,
             },
         );
@@ -1910,7 +1933,7 @@ impl Hub {
             for q in queued.iter() {
                 let Some(qid) = q.id else { continue };
                 if !self.store.has_message(id, qid).await.unwrap_or(false) {
-                    self.record_user_message(id, &json!(q.blocks), false, q.id)
+                    self.record_message(id, &json!(q.blocks), false, q.id, q.edits)
                         .await;
                 }
             }
@@ -1945,7 +1968,7 @@ impl Hub {
                 queued
                     .iter()
                     .filter(|q| !q.ride_along)
-                    .flat_map(|q| q.blocks.iter().cloned()),
+                    .flat_map(agent_blocks),
             );
             let notice = queued.iter().any(|q| q.notice);
             // One decision under the lock, so no other agent's readiness or turn can slip in between.
@@ -2330,7 +2353,12 @@ impl Hub {
         let messages: Vec<Value> = state
             .queue
             .iter()
-            .filter_map(|q| q.id.map(|qid| json!({"id": qid, "prompt": q.blocks})))
+            .filter_map(|q| {
+                q.id.map(|qid| match q.edits {
+                    Some(edits) => json!({"id": qid, "prompt": q.blocks, "edits": edits}),
+                    None => json!({"id": qid, "prompt": q.blocks}),
+                })
+            })
             .collect();
         let steering: Vec<Value> = state
             .in_flight
@@ -2717,18 +2745,33 @@ impl Hub {
         steering: bool,
         message_id: Option<Uuid>,
     ) {
+        self.record_message(id, prompt, steering, message_id, None)
+            .await
+    }
+
+    /// [`Hub::record_user_message`], for a message that may be an edit of the one `edits` names (#47): marked
+    /// `_meta.sloppod.edits` with its id, so UIs fold that one, and what came after it, under this one.
+    async fn record_message(
+        &self,
+        id: Uuid,
+        prompt: &Value,
+        steering: bool,
+        message_id: Option<Uuid>,
+        edits: Option<Uuid>,
+    ) {
         let message_id = message_id.unwrap_or_else(Uuid::new_v4);
         for block in prompt.as_array().into_iter().flatten() {
             let mut update = json!({"sessionUpdate": "user_message_chunk", "messageId": message_id, "content": block});
             if steering {
                 update["_meta"] = json!({"sloppod": {"steering": true}});
             }
+            if let Some(edits) = edits {
+                update["_meta"]["sloppod"]["edits"] = json!(edits);
+            }
             self.record(id, update).await;
         }
     }
 
-    /// Starts a turn, or queues the prompt until the agent is up or the running turn ends; resolves when its
-    /// turn ends.
     /// Whether `params` would be a new message to the session: not one it received, has queued or had taken back,
     /// which [`Hub::prompt`] answers without running. Read before a model the user picked is moved onto (#461), so a
     /// UI sending a message again doesn't start the agent again.
@@ -2755,7 +2798,19 @@ impl Hub {
         Ok(!has_queued(&state, message_id))
     }
 
+    /// Starts a turn, or queues the prompt until the agent is up or the running turn ends; resolves when its
+    /// turn ends.
     pub async fn prompt(self: &Arc<Self>, id: Uuid, params: Value) -> Result<Value, RpcError> {
+        self.prompt_editing(id, params, None).await
+    }
+
+    /// [`Hub::prompt`], for a message that may replace the one `edits` names (#47).
+    async fn prompt_editing(
+        self: &Arc<Self>,
+        id: Uuid,
+        params: Value,
+        edits: Option<Uuid>,
+    ) -> Result<Value, RpcError> {
         let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
         let message_id = client_message_id(&params);
         // A UI sends a message again when it can't tell whether the first send arrived, e.g. after a reload; it
@@ -2770,6 +2825,7 @@ impl Hub {
             None => false,
         };
         let logged_as = message_id.unwrap_or_else(Uuid::new_v4);
+        let mut cancelled = false;
         let (queued, behind_turn, held) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
@@ -2789,6 +2845,15 @@ impl Hub {
                     json!({"stopReason": "end_turn", "_meta": {"sloppod": {"alreadyReceived": true}}}),
                 );
             }
+            // An edit (#47) is checked and reserved under one lock with every other message's admission, so none
+            // can come between; the turn it stops is the one running now, its message the one edited.
+            if let Some(edits) = edits {
+                self.editable(id, &state, edits).await?;
+                if state.turn_running {
+                    self.cancel_locked(id, &mut state, "an edit of the user's message");
+                    cancelled = true;
+                }
+            }
             let agent_up = state.agent.is_some() && state.agent_session_id.is_some();
             // While the session waits for its usage limit, messages queue as they do behind a turn.
             if agent_up && !state.turn_running && state.limited_until.is_none() {
@@ -2799,6 +2864,7 @@ impl Hub {
                     notice: false,
                     ride_along: false,
                     reply: None,
+                    edits,
                     seq: 0,
                 };
                 let held = self.hold(id, &mut state, std::slice::from_ref(&turn)).await;
@@ -2813,16 +2879,21 @@ impl Hub {
                     notice: false,
                     ride_along: false,
                     reply: Some(reply),
+                    edits,
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
                 (Some(receiver), waiting, None)
             }
         };
+        if cancelled {
+            self.answer_cancelled(id, "an edit of the user's message")
+                .await;
+        }
         if behind_turn {
             self.broadcast_queue(id).await;
         } else {
-            self.record_user_message(id, &params["prompt"], false, Some(logged_as))
+            self.record_message(id, &params["prompt"], false, Some(logged_as), edits)
                 .await;
         }
         if queued.is_some() && !behind_turn {
@@ -2835,7 +2906,11 @@ impl Hub {
                     "the session stopped before the prompt ran",
                 ))
             }),
-            None => self.run_turn(id, blocks, held).await,
+            None => {
+                let led = edits.map(|_| json!({"type": "text", "text": EDITED_LINE}));
+                self.run_turn(id, led.into_iter().chain(blocks).collect(), held)
+                    .await
+            }
         }
     }
 
@@ -2911,7 +2986,10 @@ impl Hub {
         let answer = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            if state.ends_on(agent) {
+            if held.is_some() && state.cancel_unsent == held {
+                state.cancel_unsent = None;
+                Err(true)
+            } else if state.ends_on(agent) {
                 let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
                 // Where ACP reserves it, for an agent that puts its work under the runtime's trace.
                 if let Some(traceparent) = trace.send() {
@@ -2923,12 +3001,25 @@ impl Hub {
                 state.stopped_prompt = None;
                 state.prompt_request = Some(request);
                 self.note_sent(id, &mut state, held, request, true).await;
-                Some((request, answer))
+                Ok((request, answer))
             } else {
-                None
+                Err(false)
             }
         };
-        let Some((request, answer)) = answer else {
+        // Stopped before it was sent (#47): it ends as a stopped turn would, and what waits behind it runs.
+        if let Err(true) = answer {
+            trace.end("cancelled", None);
+            self.return_riding_notes(id, riding).await;
+            {
+                let live = self.live(id);
+                let mut state = live.state.lock().await;
+                self.release(id, &mut state, held).await;
+            }
+            self.turn_finished(id, agent, TurnEnd::Cancelled).await;
+            self.end_turn(id, agent).await;
+            return Ok(json!({"stopReason": "cancelled"}));
+        }
+        let Ok((request, answer)) = answer else {
             trace.end("unsent", None);
             self.return_riding_notes(id, riding).await;
             return Err(self.unsent(id, held).await);
@@ -3082,6 +3173,13 @@ impl Hub {
                 .ok_or_else(|| {
                     RpcError::of(ErrorKind::Conflict, "that message isn't queued any more")
                 })?;
+            // An edit runs as a turn of its own, after the one it stopped: steered in, it wouldn't replace anything (#47).
+            if let (Take::Steer, Some(_)) = (&take, state.queue[index].edits) {
+                return Err(RpcError::of(
+                    ErrorKind::Conflict,
+                    "an edited message runs once the turn it stops has ended; it can't be steered in",
+                ));
+            }
             if let Take::Remove = take {
                 self.store
                     .remove_message(id, qid)
@@ -3510,6 +3608,7 @@ impl Hub {
                 notice: false,
                 ride_along: true,
                 reply: None,
+                edits: None,
                 seq: 0,
             }),
         }
@@ -3594,6 +3693,7 @@ impl Hub {
                     notice,
                     ride_along: false,
                     reply: None,
+                    edits: None,
                     seq: 0,
                 }];
                 tokio::spawn(self.clone().run_queued(id, agent, None, queued, held));
@@ -3647,6 +3747,7 @@ impl Hub {
                     notice: false,
                     ride_along: false,
                     reply: None,
+                    edits: None,
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
@@ -3667,6 +3768,7 @@ impl Hub {
                 notice: false,
                 ride_along: false,
                 reply: None,
+                edits: None,
                 seq: 0,
             };
             self.hold_steer(id, &mut state, &steer).await
@@ -3684,25 +3786,142 @@ impl Hub {
         result
     }
 
+    /// Replaces the user's latest message with `prompt` (#47), as a correction: the turn it started is cancelled if it
+    /// still runs, and the new message is sent marked as an edit of it (`_meta.sloppod.edits`), led by a line telling
+    /// the agent it replaces the earlier one, which stays in the agent's context. Only that message, and only while
+    /// nothing but the agent's own output came after it: no other message, steer or notice, recorded or waiting.
+    /// Answers as `session/prompt` does, a resend under the same `_meta.sloppod.messageId` included.
+    pub async fn edit_message(
+        self: &Arc<Self>,
+        id: Uuid,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let edits = edited_message(&params)?;
+        if params["prompt"].as_array().is_none_or(|p| p.is_empty()) {
+            return Err(RpcError::of(
+                ErrorKind::Invalid,
+                "the edited prompt is empty",
+            ));
+        }
+        // Checked, and the edit reserved, under the lock in `prompt_editing`.
+        self.prompt_editing(id, params, Some(edits)).await
+    }
+
+    /// Whether the message `edits` can be edited now (#47): it's the latest from anyone but the agent, the user's own,
+    /// and nothing waits to come after it, queued, steered in or held for the agent but not logged yet. A UI's edit
+    /// sent again, already received, passes, to be answered as received. Read before an edit's side effects (a
+    /// pending model moved onto, egress for its links), and again under the state lock as the edit is reserved.
+    pub async fn may_edit(&self, id: Uuid, params: &Value) -> Result<(), RpcError> {
+        if !self.is_new_prompt(id, params).await? {
+            return Ok(());
+        }
+        let edits = edited_message(params)?;
+        let live = self.live(id);
+        let state = live.state.lock().await;
+        self.editable(id, &state, edits).await
+    }
+
+    /// [`Hub::may_edit`] under the state lock: the message `edits` is the latest, and nothing waits after it.
+    async fn editable(&self, id: Uuid, state: &LiveState, edits: Uuid) -> Result<(), RpcError> {
+        let refused = || {
+            RpcError::of(
+                ErrorKind::Conflict,
+                "only your latest message can be edited, and only while nothing but the agent's reply came after it",
+            )
+        };
+        if waiting_behind(&state.queue) > 0 || state.in_flight.iter().any(|h| h.steer) {
+            return Err(refused());
+        }
+        // A notice held for the agent came after the user's latest message, logged yet or not: news the agent may act
+        // on, which an edit would leave behind it.
+        if state
+            .in_flight
+            .iter()
+            .flat_map(|h| h.stored.iter())
+            .any(|q| q["notice"] == true)
+        {
+            return Err(refused());
+        }
+        // A message held for the agent is logged once the lock that held it is let go: one not logged yet comes
+        // after whatever the log has.
+        for held in state.in_flight.iter().flat_map(|h| h.stored.iter()) {
+            if let Some(message) = held["id"].as_str().and_then(|s| s.parse().ok())
+                && !self
+                    .store
+                    .has_message(id, message)
+                    .await
+                    .map_err(RpcError::internal)?
+            {
+                return Err(refused());
+            }
+        }
+        match self.latest_message(id).await.map_err(RpcError::internal)? {
+            Some((latest, true)) if latest == edits => Ok(()),
+            _ => Err(refused()),
+        }
+    }
+
+    /// The id of the latest message in the session's log from someone other than the agent, and whether it's one the
+    /// user sent as a message of its own: not a steer, nor a notice from sloppod.
+    async fn latest_message(&self, id: Uuid) -> sqlx::Result<Option<(Uuid, bool)>> {
+        const PAGE: i64 = 500;
+        let mut before = i64::MAX;
+        loop {
+            let page = self.store.events_before(id, before, PAGE).await?;
+            if let Some((_, _, update)) = page
+                .iter()
+                .rev()
+                .find(|(_, _, update)| update["sessionUpdate"] == "user_message_chunk")
+            {
+                let sloppod = &update["_meta"]["sloppod"];
+                let own = sloppod["steering"] != true && sloppod["notice"] != true;
+                return Ok(update["messageId"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .map(|message| (message, own)));
+            }
+            match page.first() {
+                Some((seq, _, _)) if page.len() as i64 == PAGE => before = *seq,
+                _ => return Ok(None),
+            }
+        }
+    }
+
     /// Cancels the running turn; `by` says who did, for the log.
     pub async fn cancel(self: &Arc<Self>, id: Uuid, by: &str) {
-        tracing::info!(session = %id, by, "cancelling the turn");
-        // Someone's Stop: the turn ends stopped, whatever the hub does about its silence (#633), noted under the lock
-        // the hub's own cancel is decided under.
         {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            if let (Some(agent), Some(agent_session_id)) = (&state.agent, &state.agent_session_id) {
-                agent.notify("session/cancel", json!({"sessionId": agent_session_id}));
-            }
-            if let (Some(agent), Some(request)) = (state.agent.clone(), state.prompt_request) {
-                state.stopped_prompt = Some((agent, request));
-            }
-            state.force_settled = None;
-            state.silent_since = None;
+            self.cancel_locked(id, &mut state, by);
         }
-        // ACP: a client that cancels a turn answers its outstanding permission requests and questions as cancelled.
-        // Questions from `ask_user` don't belong to the turn, so they stay.
+        self.answer_cancelled(id, by).await;
+    }
+
+    /// The part of [`Hub::cancel`] decided under the state lock: it tells the agent, and marks the turn stopped.
+    fn cancel_locked(&self, id: Uuid, state: &mut LiveState, by: &str) {
+        tracing::info!(session = %id, by, "cancelling the turn");
+        // Someone's Stop: the turn ends stopped, whatever the hub does about its silence (#633), noted under the lock
+        // the hub's own cancel is decided under.
+        if let (Some(agent), Some(agent_session_id)) = (&state.agent, &state.agent_session_id) {
+            agent.notify("session/cancel", json!({"sessionId": agent_session_id}));
+        }
+        if let (Some(agent), Some(request)) = (state.agent.clone(), state.prompt_request) {
+            state.stopped_prompt = Some((agent, request));
+        } else if state.turn_running {
+            // A turn reserved but not sent yet: the cancel would reach the agent before it, so it isn't sent (#47).
+            state.cancel_unsent = state
+                .in_flight
+                .iter()
+                .find(|h| h.request.is_none() && !h.steer && !h.restored)
+                .map(|h| h.key);
+        }
+        state.force_settled = None;
+        state.silent_since = None;
+    }
+
+    /// ACP: a client that cancels a turn answers its outstanding permission requests and questions as cancelled.
+    /// Questions from `ask_user` don't belong to the turn, so they stay.
+    async fn answer_cancelled(self: &Arc<Self>, id: Uuid, by: &str) {
         let pending: Vec<(u64, bool)> = self
             .live(id)
             .state
@@ -4807,6 +5026,14 @@ impl Hub {
 }
 
 /// The id the UI gave a message it sent (`_meta.sloppod.messageId`), if it gave one.
+/// The message an edit names (`messageId`), which it replaces (#47).
+fn edited_message(params: &Value) -> Result<Uuid, RpcError> {
+    params["messageId"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RpcError::of(ErrorKind::Invalid, "messageId must be a message's id"))
+}
+
 fn client_message_id(params: &Value) -> Option<Uuid> {
     params["_meta"]["sloppod"]["messageId"]
         .as_str()
@@ -5013,5 +5240,42 @@ mod tests {
             eliciting_server(&HashMap::from([("call-2".to_owned(), None)]), &json!({})),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::store::memory::MemoryStore;
+
+    /// A notice reserved after the user's message but not logged yet still keeps that message from being edited (#47):
+    /// `notify_when_idle` logs it after letting go of the lock it was held under.
+    #[tokio::test]
+    async fn a_held_notice_not_logged_yet_keeps_the_message_before_it_from_an_edit() {
+        let store = Arc::new(MemoryStore::default());
+        let id = Uuid::new_v4();
+        store.add_session(crate::db::SessionRow::for_test(id, "dev"));
+        let hub = Hub::new(store);
+        let message = Uuid::new_v4();
+        hub.record_user_message(
+            id,
+            &json!([{"type": "text", "text": "Ship it"}]),
+            false,
+            Some(message),
+        )
+        .await;
+        let edit = json!({"sessionId": id, "messageId": message, "prompt": [{"type": "text", "text": "Ship it Monday"}]});
+        hub.may_edit(id, &edit).await.unwrap();
+
+        {
+            let live = hub.live(id);
+            let mut state = live.state.lock().await;
+            push_held(
+                &mut state,
+                &[notice_queued("sloppod: your pull request merged")],
+            );
+        }
+        let refused = hub.may_edit(id, &edit).await.unwrap_err();
+        assert_eq!(refused.code, ErrorKind::Conflict.rpc_code());
     }
 }

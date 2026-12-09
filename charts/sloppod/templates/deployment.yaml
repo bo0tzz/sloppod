@@ -49,8 +49,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: SLOPPOD_SERVICE
               value: {{ include "sloppod.fullname" . }}
-            - name: SLOPPOD_PEERS_SERVICE
-              value: {{ include "sloppod.peersName" . }}
+            - name: SLOPPOD_AUTHZ_SERVICE
+              value: {{ include "sloppod.authzName" . }}
             - name: SLOPPOD_POD_IP
               valueFrom:
                 fieldRef:

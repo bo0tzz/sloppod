@@ -43,7 +43,7 @@ own when it's unset. An empty list turns it off.
 {{- end -}}
 {{- end }}
 
-{{/* The headless Service of the runtime's replicas: the full name, cut to leave room for its suffix within 63. */}}
-{{- define "sloppod.peersName" -}}
-{{- printf "%s-peers" (include "sloppod.fullname" . | trunc 57 | trimSuffix "-") -}}
+{{/* The authorizer's Service: the full name, cut to leave room for its suffix within 63. */}}
+{{- define "sloppod.authzName" -}}
+{{- printf "%s-authz" (include "sloppod.fullname" . | trunc 57 | trimSuffix "-") -}}
 {{- end -}}

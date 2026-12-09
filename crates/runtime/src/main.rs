@@ -1,10 +1,8 @@
 mod acp;
-mod adapter;
 mod api;
 mod authz;
 mod autopilot;
 mod blobs;
-mod checkouts;
 mod costs;
 #[cfg(test)]
 mod credentials_tests;
@@ -13,39 +11,30 @@ mod dashboard;
 #[cfg(test)]
 mod db_tests;
 mod debug_bundle;
-mod definitions;
 #[cfg(test)]
 mod elicitation_tests;
 mod endpoint;
 #[cfg(test)]
 mod evals;
 mod fanout;
-mod fetch;
-mod grants;
 mod highlights;
 mod inference;
 mod lifecycle;
-mod limits;
 mod link;
 mod litellm;
 mod mcp;
-mod memory;
 mod metrics;
 #[cfg(test)]
 mod monitoring_tests;
 mod oauth;
 mod origin;
 mod proposals;
-mod quota;
 mod reconcile;
 mod replicas;
 mod reviews;
 mod room;
 mod secrets;
 mod sent_links;
-mod skills;
-mod sources;
-mod spend;
 mod starting;
 mod storage;
 mod streams;
@@ -76,6 +65,9 @@ use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_observe::{config, events, traces};
 use sloppod_protocol::api::Phase;
+use sloppod_provisions::{
+    adapter, checkouts, definitions, fetch, grants, limits, memory, quota, skills, sources, spend,
+};
 use sloppod_session::session;
 use sloppod_state::{identity, users};
 
@@ -194,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
     ));
     let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
     let authz = sloppod_enforcer::Authz {
-        service: config.peers_service.clone(),
+        service: config.authz_service.clone(),
         port: config.authz_listen.port(),
     };
 
@@ -324,7 +316,10 @@ async fn main() -> anyhow::Result<()> {
                 lifecycle::restart_if_due(&restart, id).await;
             });
             // While the prompt cache is warm, so a nudge to push costs little (ADR 25).
-            checkouts::turn_ended(&state, id).await;
+            if checkouts::turn_ended(&state, id).await {
+                // A sealed file the pod couldn't write before (its checkout wasn't there, say) is tried again.
+                secrets::deliver(&state, id).await;
+            }
             inference::check_turn_end(&state, id).await
         })
     }));
