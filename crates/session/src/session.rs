@@ -1365,8 +1365,17 @@ impl Hub {
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
         // A turn that starts, or carries on after a question, starts its quiet afresh (`Session::heard_at`).
-        if phase == Phase::Working {
-            self.live(id).heard(self.now(), true);
+        self.save_phase_as(id, phase, phase == Phase::Working).await
+    }
+
+    /// [`Hub::save_phase`], starting the turn's quiet afresh if `fresh`; otherwise it's kept, or begins now if this
+    /// runtime knows of none.
+    async fn save_phase_as(&self, id: Uuid, phase: Phase, fresh: bool) -> sqlx::Result<()> {
+        let live = self.live(id);
+        if fresh
+            || (phase == Phase::Working && live.heard_shown.lock().expect("hub lock").is_none())
+        {
+            live.heard(self.now(), true);
         }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
@@ -1906,7 +1915,10 @@ impl Hub {
                     {
                         state.stopped_prompt = Some((agent.clone(), request));
                     }
-                    self.set_phase(id, Phase::Working).await;
+                    // The same turn goes on: the link coming back isn't word from the agent.
+                    if let Err(e) = self.save_phase_as(id, Phase::Working, false).await {
+                        tracing::error!(session = %id, error = %e, "setting phase");
+                    }
                 }
                 let (hub, agent) = (self.clone(), agent.clone());
                 tokio::spawn(async move {
@@ -4807,16 +4819,20 @@ impl Hub {
             let Some(agent) = agent else {
                 anyhow::bail!("the session has no agent");
             };
-            agent.restart();
+            if !agent.restart() {
+                anyhow::bail!("the agent's link has gone");
+            }
             Ok(())
         })
         .await
     }
 
     /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
-    /// stopped answering may not take a cancel either. Its commands end with it. The agent loads the session again
-    /// and is told `notice`; the turn's messages go to it again, as after a runtime restart, since it may not have
-    /// taken them. Refused, with why, without a running turn or an agent whose supervisor restarts it.
+    /// stopped answering may not take a cancel either. The agent loads the session again and is told `notice`; the
+    /// turn's messages go to it again, as after a runtime restart, since it may not have taken them. Refused, with why,
+    /// without a running turn, an agent whose supervisor restarts it, or a count from that supervisor of none of the
+    /// agent's commands running: the supervisor stops only the agent's own process, and a command it leaves behind
+    /// would go on beside the next agent.
     pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
         let live = self.live(id);
         let mut state = live.state.lock().await;
@@ -4831,9 +4847,16 @@ impl Hub {
                 "the session's pod is too old to restart its agent; it gets a newer one when it's next recreated",
             );
         }
+        if live.running_commands() != Some(0) {
+            return Err(
+                "the agent's commands are running, or its supervisor hasn't said whether they are",
+            );
+        }
+        if !agent.restart() {
+            return Err("the session's agent isn't linked");
+        }
         tracing::info!(session = %id, "restarting the agent in its turn, as its owner asked");
         state.restart_notice = Some(notice);
-        agent.restart();
         Ok(())
     }
 

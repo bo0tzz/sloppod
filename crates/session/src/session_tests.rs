@@ -6472,7 +6472,7 @@ async fn when_the_agent_was_last_heard_from_is_shown_to_half_a_minute() {
 }
 
 #[tokio::test]
-async fn the_owner_restarts_an_agent_in_its_turn_and_it_is_told_why_at_its_next_start() {
+async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_why() {
     let mut h = Harness::ready().await;
     assert_eq!(
         h.hub.restart_turn(h.id, "restarted".into()).await,
@@ -6491,17 +6491,38 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_is_told_why_at_its_next_
         h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
         "a supervisor that can't restart its agent isn't asked to"
     );
-    assert!(!restarted(&mut h));
     h.agent.allow_restart();
+    assert!(
+        h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
+        "nor one that hasn't said none of its commands run"
+    );
+    h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
+    assert!(
+        h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
+        "nor one whose commands run, which would go on beside the next agent"
+    );
+    assert!(!restarted(&mut h));
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
 
     assert_eq!(h.hub.restart_turn(h.id, "restarted".into()).await, Ok(()));
     assert!(
         restarted(&mut h),
         "the supervisor wasn't asked to restart the agent"
     );
-    assert_eq!(
-        h.hub.take_restart_notice(h.id).await.as_deref(),
-        Some("restarted")
-    );
+
+    // The supervisor ends the link; the next launches the agent afresh, which is told why (as the link does) and gets
+    // the turn's message again.
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    let notice = h.hub.take_restart_notice(h.id).await.unwrap();
+    h.hub.notify(h.id, notice).await;
+    h.agent_ready().await;
+    let request = h.next().await;
+    let text = prompt_text(&request);
+    assert!(text.contains(&"Build it".to_owned()), "{text:?}");
+    assert!(text.contains(&"restarted".to_owned()), "{text:?}");
     drop(turn);
 }

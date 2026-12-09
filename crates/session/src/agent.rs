@@ -331,8 +331,9 @@ impl AgentConn {
     }
 
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
-    pub fn restart(&self) {
-        let _ = self.tx.send(ToSupervisor::Restart);
+    /// Says whether it was asked: not once the link has gone.
+    pub fn restart(&self) -> bool {
+        self.tx.send(ToSupervisor::Restart).is_ok()
     }
 
     pub fn handle_response(&self, message: &Value) {

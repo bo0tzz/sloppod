@@ -2763,6 +2763,7 @@ async function handleApi(req, res, url) {
       if (session.data.phase !== 'working' && session.data.phase !== 'waiting') {
         return json(res, 409, { error: 'no turn is running' });
       }
+      if ((session.data.commands ?? 0) > 0) return json(res, 409, { error: "the agent's commands are running" });
       session.setPhase('disconnected');
       setTimeout(() => {
         session.data.heard_at = now();

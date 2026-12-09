@@ -320,9 +320,6 @@
       <span class="text-warning-700 min-w-0 grow">
         {quietText(quiet)}{view.session?.doing?.kind === 'tool' ? ` (last: ${view.session.doing.text})` : ''}.
       </span>
-      <Button size="tiny" shape="round" variant="outline" color="danger" leadingIcon={mdiStop} onclick={() => view.cancel()}>
-        Stop
-      </Button>
       <Button
         size="tiny"
         shape="round"

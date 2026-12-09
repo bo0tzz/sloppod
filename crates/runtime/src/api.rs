@@ -1200,8 +1200,8 @@ async fn park_session(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
-/// The owner restarts the agent in its running turn, which has gone quiet (`Session::heard_at`): it may not take a
-/// cancel either.
+/// The owner restarts the agent in its running turn, as one that has gone quiet (`Session::heard_at`) and may not
+/// take a cancel either.
 async fn restart_session(
     State(state): State<AppState>,
     User(user): User,
@@ -1225,10 +1225,9 @@ async fn restart_session(
 }
 
 /// What an agent its owner restarted in its turn is told, so it can carry on.
-const RESTARTED_BY_USER: &str = "sloppod: the user restarted you in the middle of your turn, which had gone without \
-    word from you for minutes. The tool call that was running, any background tasks you started and any commands \
-    still running are gone; your working tree and files are intact. Check what had finished, then carry on where you \
-    left off.";
+const RESTARTED_BY_USER: &str = "sloppod: the user restarted you in the middle of your turn, which ended it. The tool \
+    call that was running and any background tasks you started are gone; your working tree and files are intact. \
+    Check what had finished, then carry on where you left off.";
 
 async fn wake_session(
     State(state): State<AppState>,

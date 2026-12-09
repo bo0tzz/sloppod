@@ -1316,21 +1316,24 @@ test("the sidebar says what's happening: the plan, the running turn and what's q
 });
 
 test('a running turn with no word from its agent for minutes says so, unless its commands run', async ({ page }) => {
+  await page.clock.install();
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
   await expect(permissionCard(page)).toBeVisible();
   const quiet = page.getByTestId('agent-quiet');
   const activity = page.getByTestId('side-panel').getByTestId('session-activity');
 
-  // A couple of quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
-  await page.request.post(`/_mock/quiet?session=${id}&minutes=2`);
+  // A few quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=4.5`);
   await expect(activity.getByTestId('activity-turn')).toBeVisible();
   await expect(quiet).toBeHidden();
 
-  await page.request.post(`/_mock/quiet?session=${id}&minutes=7`);
-  await expect(quiet).toContainText('No word from the agent for 7 minutes');
-  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 7 minutes');
-  await expect(quiet.getByRole('button', { name: 'Stop' })).toBeVisible();
+  // The page's own clock tells it when the quiet has gone on long enough, with no more word from the runtime.
+  await page.clock.fastForward('01:00');
+  await expect(quiet).toContainText('No word from the agent for 5 minutes');
+  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 5 minutes');
+  // The composer's own Stop is the one there is.
+  await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(1);
 
   // A long command is the agent waiting on it, not gone quiet.
   await page.request.post(`/_mock/quiet?session=${id}&minutes=7&commands=1`);
