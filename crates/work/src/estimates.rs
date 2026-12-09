@@ -350,8 +350,11 @@ pub async fn embed(
             }
         }
     }
-    let keep = async |item: Uuid, hash: &str, vector: Vec<f32>| -> anyhow::Result<()> {
-        if !vector.is_empty() && vector.len() != embeddings.dimensions {
+    // Keeps an item's vector, or an empty one (`None`) for a text the endpoint refused.
+    let keep = async |item: Uuid, hash: &str, vector: Option<Vec<f32>>| -> anyhow::Result<()> {
+        if let Some(vector) = &vector
+            && vector.len() != embeddings.dimensions
+        {
             anyhow::bail!(
                 "the endpoint's vectors have {} dimensions, not the {} configured",
                 vector.len(),
@@ -365,7 +368,7 @@ pub async fn embed(
         )
         .bind(item)
         .bind(hash)
-        .bind(vector)
+        .bind(vector.unwrap_or_default())
         .execute(db)
         .await?;
         Ok(())
@@ -380,15 +383,21 @@ pub async fn embed(
         let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
         match embeddings.embedder.embed(&texts).await {
             Ok(vectors) => {
+                anyhow::ensure!(
+                    vectors.len() == batch.len(),
+                    "the endpoint answered {} texts with {} vectors",
+                    batch.len(),
+                    vectors.len()
+                );
                 for ((item, _, hash), vector) in batch.iter().zip(vectors) {
-                    keep(*item, hash, vector).await?;
+                    keep(*item, hash, Some(vector)).await?;
                     embedded += 1;
                 }
             }
             Err(e) if batch.len() == 1 && e.downcast_ref::<Refused>().is_some() => {
                 let (item, _, hash) = &batch[0];
                 tracing::info!(%item, error = %e, "the embeddings endpoint refused a work item");
-                keep(*item, hash, Vec::new()).await?;
+                keep(*item, hash, None).await?;
                 embedded += 1;
             }
             // One of them refused: each on its own, so the others still get theirs.
@@ -399,10 +408,13 @@ pub async fn embed(
                     }
                     let vector = match embeddings.embedder.embed(std::slice::from_ref(&text)).await
                     {
-                        Ok(mut vectors) => vectors.pop().unwrap_or_default(),
+                        Ok(mut vectors) => Some(anyhow::Context::context(
+                            vectors.pop(),
+                            "no vector for a text",
+                        )?),
                         Err(e) if e.downcast_ref::<Refused>().is_some() => {
                             tracing::info!(%item, error = %e, "the embeddings endpoint refused a work item");
-                            Vec::new()
+                            None
                         }
                         Err(e) => return Err(e),
                     };
@@ -494,10 +506,12 @@ pub async fn send(
     Ok(true)
 }
 
-/// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another.
+/// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another, or it was
+/// deleted since it was chosen.
 pub async fn claim(db: &PgPool, item: Uuid, now: DateTime<Utc>) -> sqlx::Result<bool> {
     let claimed: Option<Uuid> = sqlx::query_scalar(
-        "insert into work_item_estimates (item_id, asked_at) values ($1, $2) \
+        "insert into work_item_estimates (item_id, asked_at) \
+           select id, $2 from work_items where id = $1 for key share \
          on conflict (item_id) do update set asked_at = excluded.asked_at \
          where work_item_estimates.asked_at <= excluded.asked_at - $3::interval \
          returning item_id",

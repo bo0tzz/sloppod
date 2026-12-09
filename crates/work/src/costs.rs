@@ -403,8 +403,36 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
     Ok(rows.into_iter().collect())
 }
 
-/// Keeps the estimate of each item whose work has started since `since` (its first session linked), for it to show
-/// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
+/// Keeps `item`'s estimate as its work starts, when its first session has just been linked: the graph's as it is now,
+/// which is what the item showed. [`note_started`] notes those this missed.
+pub async fn note_start(db: &PgPool, item: Uuid) -> sqlx::Result<()> {
+    let first: Option<(Uuid, i64)> = sqlx::query_as(
+        "select i.graph_id, (select count(*) from work_session_items w where w.item_id = i.id) from work_items i \
+         where i.id = $1 and not exists (select 1 from work_item_costs c where c.item_id = i.id)",
+    )
+    .bind(item)
+    .fetch_optional(db)
+    .await?;
+    let Some((graph, 1)) = first else {
+        return Ok(());
+    };
+    let costs = load(db, graph).await?;
+    let model = costs.model(item);
+    sqlx::query(
+        "insert into work_item_costs (item_id, started_usd, started_model_usd) values ($1, $2, $3) \
+         on conflict do nothing",
+    )
+    .bind(item)
+    .bind(costs.estimate_with(item, model).map(|e| e.usd))
+    .bind(model)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Keeps the estimate of each item whose work has started since `since` (its first session linked) that
+/// [`note_start`] didn't, for it to show next to the item's cost once it's done: as of the link, as far as the answers
+/// go. An item whose work started before then (from before estimates were kept)
 /// is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
     // With the last estimate of the model's that came back before its first session was linked: one that came since is

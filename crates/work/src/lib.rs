@@ -1371,6 +1371,11 @@ async fn link_item_to(
     }
     settle(&mut tx, actor, graph, &[item]).await?;
     tx.commit().await?;
+    if new.kind == LinkKind::Session
+        && let Err(e) = costs::note_start(db, item).await
+    {
+        tracing::warn!(%item, error = ?e, "keeping the estimate an item's work starts with");
+    }
     // A link starts open; one to a session or proposal that has moved on already follows it now, as nothing else
     // will tell of it.
     let followed = match (new.kind, link.target.parse::<Uuid>()) {

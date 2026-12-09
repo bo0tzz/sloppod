@@ -402,6 +402,76 @@ async fn an_item_starts_with_the_estimate_it_showed_though_the_factor_came_after
     assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
 }
 
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn an_item_starts_with_the_estimate_it_showed_though_a_cost_came_after(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let now = Utc::now();
+    let backfill = |item| Ask {
+        done: true,
+        ..asking(item)
+    };
+    let mut done = Vec::new();
+    for n in 0..10 {
+        let id = item(&db, graph, None, &format!("done {n}"), "work").await;
+        if n < 9 {
+            costed(&db, id, 4.0).await;
+        }
+        assert!(claim(&db, id, now).await.unwrap());
+        keep(&db, &backfill(id), 8.0).await.unwrap();
+        done.push(id);
+    }
+    // Enough costed for the graph's estimate when it's linked, without one of the model's.
+    let other = item(&db, graph, None, "done 10", "work").await;
+    costed(&db, other, 4.0).await;
+    let open = item(&db, graph, None, "open", "to do").await;
+    assert!(claim(&db, open, now).await.unwrap());
+    keep(&db, &asking(open), 16.0).await.unwrap();
+    let session = sloppod_db::test_util::session(&db, "dev").await;
+    let new = NewLink {
+        kind: LinkKind::Session,
+        target: session.to_string(),
+        role: Role::Related,
+    };
+    crate::add_link(&db, DEV, open, &new).await.unwrap();
+    // The tenth's cost, which gives a factor, comes after the link and before the pass that notes starts.
+    costed(&db, done[9], 4.0).await;
+    assert!(
+        costs::load(&db, graph)
+            .await
+            .unwrap()
+            .factor(Some(open))
+            .is_some()
+    );
+    costs::note_started(&db, now - Duration::hours(1))
+        .await
+        .unwrap();
+
+    assert_eq!(started_with(&db, open).await, (Some(4.0), Some(16.0)));
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn an_item_deleted_once_chosen_isnt_claimed_and_the_others_are(db: PgPool) {
+    let graph = crate::create_graph(&db, "dev", "estimates")
+        .await
+        .unwrap()
+        .id;
+    let now = Utc::now();
+    let (one, two) = (
+        item(&db, graph, None, "one", "to do").await,
+        item(&db, graph, None, "two", "to do").await,
+    );
+    assert!(claim(&db, one, now).await.unwrap());
+    sqlx::query("delete from work_items where id = $1")
+        .bind(two)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(!claim(&db, two, now).await.unwrap());
+}
+
 async fn started_with(db: &PgPool, item: Uuid) -> (Option<f64>, Option<f64>) {
     sqlx::query_as("select started_usd, started_model_usd from work_item_costs where item_id = $1")
         .bind(item)
@@ -672,8 +742,8 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
         .await
         .unwrap()
     };
-    // Five texts a minute, the refused call's included: it takes three, then two of them go on their own.
-    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 2);
+    // Five texts a minute, the refused call's included: it takes two, which then go on their own, and one more.
+    assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 3);
     assert_eq!(sent(), 5);
     // Another replica within the minute sends nothing.
     assert_eq!(embed(&db, &endpoint, 5, minute).await.unwrap(), 0);
