@@ -63,8 +63,59 @@ fn origin_allowed(headers: &HeaderMap, allowed: &[String]) -> bool {
         .any(|host| origin.eq_ignore_ascii_case(&format!("{scheme}://{host}")))
 }
 
+/// The origin a request that passed the check came from, as the check reads it: its `Origin`, or else the scheme and
+/// host it was made to. Serialized from a parsed URL, so it holds nothing but an origin, e.g. for a header.
+pub fn of_request(headers: &HeaderMap) -> Option<String> {
+    let first = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+    };
+    let given = match first(header::ORIGIN.as_str()) {
+        Some(origin) => origin.to_owned(),
+        None => format!(
+            "{}://{}",
+            first("x-forwarded-proto").unwrap_or("http"),
+            first("x-forwarded-host").or(first("host"))?
+        ),
+    };
+    let url = url::Url::parse(&given).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        return None;
+    }
+    Some(url.origin().ascii_serialization())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_request_s_origin_is_its_origin_or_where_it_was_made_to() {
+        let of = |pairs: &[(&'static str, &str)]| of_request(&headers(pairs));
+        assert_eq!(
+            of(&[("origin", "https://ui.example"), ("host", "x")]).as_deref(),
+            Some("https://ui.example")
+        );
+        assert_eq!(
+            of(&[
+                ("host", "sloppod.slop.svc:8080"),
+                ("x-forwarded-host", "sloppod.example"),
+                ("x-forwarded-proto", "https"),
+            ])
+            .as_deref(),
+            Some("https://sloppod.example")
+        );
+        assert_eq!(
+            of(&[("host", "localhost:18080")]).as_deref(),
+            Some("http://localhost:18080")
+        );
+        // Nothing that could carry more than an origin into a header.
+        assert_eq!(of(&[("origin", "null")]), None);
+        assert_eq!(of(&[("origin", "https://a.example; script-src *")]), None);
+        assert_eq!(of(&[("origin", "javascript:alert(1)")]), None);
+    }
+
     use super::*;
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {

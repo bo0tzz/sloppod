@@ -498,7 +498,57 @@ spec:
 
 For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a rule to that HTTPRoute matching `{type: Exact, value: /oauth/client}` with `method: GET`. It serves only sloppod's public client metadata document and acts as no user.
 
-Route only port 8080 (`http`). Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer. The chart's network policy enforces this inside the cluster.
+Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below). Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer. The chart's network policy enforces this inside the cluster.
+
+## Previews
+
+Previews let the user open what a session serves on a port, such as a dev server, from the session in the UI ([ADR 34](adr/0034-reaching-what-a-session-serves.md)). They're off until `previews.domain` is set. Each port gets a host of its own under that domain, `<first 12 hex digits of the session id>-<port>.<domain>`, e.g. `705ea9ba665f-5173.preview.sloppod.example`. The runtime serves those hosts on the Service's `previews` port (8082), which the chart adds to the Service and the network policy (from `networkPolicy.httpFrom`, like `http`) when the domain is set. It never serves the API or the UI there, nor preview content on 8080, whatever `Host` a request names.
+
+```yaml
+previews:
+  domain: preview.sloppod.example
+```
+
+The domain must be under the UI's registrable domain (UI `sloppod.example`, previews `*.preview.sloppod.example`): the pane frames previews, and browsers that block third-party cookies would drop the preview's login otherwise. What the deployer adds:
+
+- **DNS:** a wildcard record, `*.preview.sloppod.example`, pointing at the gateway.
+- **A certificate** for `*.preview.sloppod.example` on the gateway's listener for those hosts (with cert-manager, a DNS-01 issuer: HTTP-01 can't issue wildcards).
+- **A route** for the wildcard hosts to the `previews` port, with WebSockets allowed (dev servers' hot reload), and **no** OIDC `SecurityPolicy` on it: the runtime logs the owner in on those hosts itself, with a one-time token the UI mints, and a host-only cookie. With Envoy Gateway, a Gateway-wide `SecurityPolicy` would cover this route too, so target the UI's HTTPRoute instead (as for the webhook above):
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sloppod-previews
+  namespace: slop
+spec:
+  parentRefs:
+    - name: gateway          # your Gateway, with a listener for *.preview.sloppod.example
+      namespace: gateway
+  hostnames: ["*.preview.sloppod.example"]
+  rules:
+    - backendRefs:
+        - name: sloppod
+          port: 8082
+```
+
+- **The gateway's cookies stay host-only, with `__Host-` names.** Preview hosts are same-site with the UI. A cookie the gateway sets for a parent domain (`cookieDomain`) would reach preview hosts, and with them the app a session serves, so leave `cookieDomain` unset. A preview can also set a cookie for the shared parent domain, which the browser then sends to the UI, so it could plant one named like the gateway's and disrupt or fix the user's login. Browsers refuse a `__Host-` cookie that names a domain, so a prefixed name can't be planted from a sibling host. With Envoy Gateway, name every OIDC cookie that way:
+
+```yaml
+  oidc:
+    cookieNames:
+      accessToken: __Host-AccessToken-sloppod
+      idToken: __Host-IdToken-sloppod
+      refreshToken: __Host-RefreshToken-sloppod
+      oauthHmac: __Host-OauthHMAC-sloppod
+      oauthExpires: __Host-OauthExpires-sloppod
+      oauthNonce: __Host-OauthNonce-sloppod
+      codeVerifier: __Host-CodeVerifier-sloppod
+```
+
+On a gateway without `forwardIDToken`, `auth.oidc.tokenCookie` is then `__Host-IdToken-sloppod`. Renaming the cookies logs everyone out once.
+
+The web UI doesn't open previews yet: the pane beside the chat and a Settings action to end logins come with a later release. Until then a preview is opened with the API: `POST /api/v1/sessions/{id}/previews` gives a one-time login URL to open within 30 seconds, and `DELETE /api/v1/previews/logins` ends all of a user's logins (`docs/api.md`). The UI's policy already allows framing preview hosts (`frame-src https://*.<domain>`). Every preview response carries a `Content-Security-Policy` that keeps its fetches, loads and form posts on its own host, and lets only the UI frame it: a page that loads from a CDN breaks there until its assets are bundled. A proxy in front must not replace or drop that header either. The runtime refuses service workers on preview hosts. A login lasts 12 hours; logging out of sloppod doesn't end it, and a WebSocket it opened closes when it expires or is ended. Preview traffic counts as the session's activity for idle parking. A parked session's port shows a page with a Wake button and never wakes the session by itself. Every preview byte passes through the runtime.
 
 ## Checking it works
 

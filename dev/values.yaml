@@ -18,6 +18,9 @@ auth:
   defaultUser: dev
 memory:
   namespacePrefix: dev/
+# Preview hosts (ADR 34); dev/e2e.sh reaches them through a port-forward with a Host header, never by name.
+previews:
+  domain: preview.sloppod.test
 blobs:
   s3:
     endpoint: http://garage:3900

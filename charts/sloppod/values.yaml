@@ -118,6 +118,14 @@ auth:
 # Empty, signing in is off.
 publicUrl: ""
 
+# Where the user opens what sessions serve (ADR 34): a domain under the UI's registrable domain, e.g.
+# preview.sloppod.example for a UI at sloppod.example. Each port a session serves gets a host of its own under it
+# (<session>-<port>.<domain>), served on the Service's `previews` port, which the chart adds when this is set. The
+# deployer adds a wildcard DNS record, a wildcard certificate and a route without the authenticating proxy; see
+# docs/deploy.md. Empty, previews are off.
+previews:
+  domain: ""
+
 oauth:
   # What authorization servers' consent screens call sloppod.
   clientName: sloppod

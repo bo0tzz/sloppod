@@ -4993,6 +4993,27 @@ impl Hub {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<()>>,
     {
+        self.wake_if_checked(id, may, || async { Ok(true) }, place)
+            .await
+    }
+
+    /// Wakes a parked session like [`Hub::wake_if`], if `check` too says so, under the transition lock, once `may` has:
+    /// for what the session's row doesn't hold, such as whether the login of a preview that asks for the wake still
+    /// holds (ADR 34).
+    pub async fn wake_if_checked<P, C, CFut, F, Fut>(
+        &self,
+        id: Uuid,
+        may: P,
+        check: C,
+        place: F,
+    ) -> anyhow::Result<()>
+    where
+        P: FnOnce(&crate::db::SessionRow) -> bool,
+        C: FnOnce() -> CFut,
+        CFut: Future<Output = anyhow::Result<bool>>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
         let live = self.live(id);
         let _transition = live.transition.lock().await;
         let parked = self
@@ -5000,7 +5021,7 @@ impl Hub {
             .get_session(id)
             .await?
             .is_some_and(|row| row.phase() == Phase::Parked && may(&row));
-        if !parked {
+        if !parked || !check().await? {
             return Ok(());
         }
         self.save_phase(id, Phase::Starting).await?;
