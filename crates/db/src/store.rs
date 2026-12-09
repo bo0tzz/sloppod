@@ -135,7 +135,23 @@ pub trait SessionStore: Send + Sync {
     }
     /// The timezone of a session's owner, for the times its agent is told.
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz>;
+    /// Holds session `id`'s egress lock until what it gives is dropped, so writes of its egress land one at a time
+    /// whichever replica makes them: a grant can change on any (ADR 38).
+    async fn lock_egress(&self, id: Uuid) -> sqlx::Result<EgressLock>;
 }
+
+/// A session's egress lock, held until it's dropped.
+pub struct EgressLock(#[allow(dead_code)] Box<dyn Send>);
+
+impl EgressLock {
+    pub fn new(held: impl Send + 'static) -> Self {
+        Self(Box::new(held))
+    }
+}
+
+/// Session `$1`'s egress lock, for as long as the transaction that takes it.
+const EGRESS_LOCK: &str =
+    "select pg_advisory_xact_lock(hashtextextended('sloppod.egress:' || $1::text, 0))";
 
 pub struct PgStore(pub PgPool);
 
@@ -163,6 +179,13 @@ impl SessionStore for PgStore {
 
     async fn work_item(&self, id: Uuid, owner: &str) -> sqlx::Result<Option<WorkItemRef>> {
         db::session_work_item(&self.0, id, owner).await
+    }
+
+    async fn lock_egress(&self, id: Uuid) -> sqlx::Result<EgressLock> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query(EGRESS_LOCK).bind(id).execute(&mut *tx).await?;
+        // Dropping the transaction rolls it back, which lets the lock go.
+        Ok(EgressLock::new(tx))
     }
 
     async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz> {
@@ -363,6 +386,8 @@ pub mod memory {
         pub fail_clearing: std::sync::atomic::AtomicBool,
         /// Owners' timezones; UTC for the rest.
         pub zones: Mutex<HashMap<String, chrono_tz::Tz>>,
+        /// Each session's egress lock.
+        egress: Mutex<HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<()>>>>,
         /// Makes reading unanswered questions fail, as a lost database would.
         pub fail_reading_questions: std::sync::atomic::AtomicBool,
         /// Makes forgetting a question fail, as a lost database would.
@@ -423,6 +448,11 @@ pub mod memory {
                 self.reads_released.notified().await;
             }
             Ok(row)
+        }
+
+        async fn lock_egress(&self, id: Uuid) -> sqlx::Result<EgressLock> {
+            let lock = self.egress.lock().unwrap().entry(id).or_default().clone();
+            Ok(EgressLock::new(lock.lock_owned().await))
         }
 
         async fn owner_zone(&self, owner: &str) -> sqlx::Result<chrono_tz::Tz> {
@@ -772,5 +802,43 @@ pub mod memory {
             self.tools_due.lock().unwrap().insert(id, due.to_vec());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_session_s_egress_is_written_by_one_replica_at_a_time(db: PgPool) {
+        // Two replicas, each with its own store over the one database.
+        let (one, other) = (PgStore(db.clone()), PgStore(db));
+        let (id, unrelated) = (Uuid::now_v7(), Uuid::now_v7());
+        let held = one.lock_egress(id).await.unwrap();
+        let waiting = tokio::spawn(async move {
+            let lock = other.lock_egress(id).await.unwrap();
+            (other, lock)
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the other replica waits for the write under way"
+        );
+        // Another session's egress doesn't wait.
+        let (other, _lock) = {
+            let unrelated_lock = one.lock_egress(unrelated).await.unwrap();
+            drop(unrelated_lock);
+            drop(held);
+            waiting.await.unwrap()
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), one.lock_egress(id))
+                .await
+                .is_err(),
+            "and holds it in turn"
+        );
+        drop(other);
     }
 }

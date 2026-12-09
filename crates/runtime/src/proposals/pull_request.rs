@@ -297,11 +297,11 @@ impl ProposalKind for PullRequest {
 /// Several pull requests that build on each other, opened together and linked as a stack on GitHub.
 pub struct Stack {
     credentials: Arc<Credentials>,
-    pushes: Arc<PushLog>,
+    pushes: Arc<dyn PushLog>,
 }
 
 impl Stack {
-    pub fn new(credentials: Arc<Credentials>, pushes: Arc<PushLog>) -> Self {
+    pub fn new(credentials: Arc<Credentials>, pushes: Arc<dyn PushLog>) -> Self {
         Self {
             credentials,
             pushes,
@@ -611,7 +611,7 @@ impl ProposalKind for Stack {
         _proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value> {
-        let started = std::time::Instant::now();
+        let started = self.pushes.mark().await.map_err(err)?;
         let repo = payload["repo"].as_str().unwrap_or_default();
         let app = self.app(session, repo).await?;
         let layers = stack_layers(payload);
@@ -688,7 +688,7 @@ impl ProposalKind for Stack {
                             top_node_id: top["node_id"].as_str().unwrap_or_default(),
                             layers: &pinned,
                         },
-                        &self.pushes,
+                        &*self.pushes,
                         started,
                     )
                     .await
@@ -906,9 +906,9 @@ pub(crate) async fn land(
     number: u64,
     payload: &Value,
     reviewed: Option<&str>,
-    pushes: &PushLog,
+    pushes: &dyn PushLog,
 ) -> Result<Landing> {
-    let since = std::time::Instant::now();
+    let since = pushes.mark().await.map_err(err)?;
     let pull = app.pull(repo, number).await.map_err(err)?;
     if pull["state"] != "open" || !pull["auto_merge"].is_null() {
         return Ok(Landing::Gone);
@@ -1094,6 +1094,7 @@ mod tests {
         use axum::{Json, Router};
 
         use super::*;
+        use crate::github::LocalPushes;
 
         const ONE: &str = "diff --git a/one b/one\n+one\n";
         const TWO: &str = "diff --git a/two b/two\n+two\n";
@@ -1392,10 +1393,10 @@ mod tests {
         }
 
         async fn landing(fake: Fake) -> (Arc<Fake>, Landing) {
-            landing_after(fake, &PushLog::default()).await
+            landing_after(fake, &LocalPushes::default()).await
         }
 
-        async fn landing_after(fake: Fake, pushes: &PushLog) -> (Arc<Fake>, Landing) {
+        async fn landing_after(fake: Fake, pushes: &dyn PushLog) -> (Arc<Fake>, Landing) {
             let payload = json!({"repo": "o/r", "base": "sloppod/a-one", "head": "sloppod/a-two", "head_sha": "b1"});
             let reviewed = crate::rebases::fingerprint(TWO).unwrap();
             let (fake, app) = github(fake).await;
@@ -1500,9 +1501,9 @@ mod tests {
 
         #[tokio::test]
         async fn a_push_that_may_still_land_holds_it_back() {
-            let pushes = PushLog::default();
+            let pushes = LocalPushes::default();
             // Let through before the check, with auto-merge off, so the guard had nothing to turn off.
-            pushes.admit("o/r", "sloppod/a-two");
+            pushes.admit("o/r", "sloppod/a-two").await.unwrap();
             let (seen, landed) = landing_after(
                 Fake {
                     open: opened("main"),

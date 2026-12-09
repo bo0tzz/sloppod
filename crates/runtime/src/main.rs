@@ -147,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
         Part::Model(Provider::ChatGpt),
         Arc::new(CodexPolicy::new(credentials.clone())),
     );
-    let pushes = Arc::new(github::PushLog::default());
+    let pushes: Arc<dyn github::PushLog> = Arc::new(rebases::PushLog(db.clone()));
     let (rechecks, pushes_to_recheck) = rebases::Rechecks::new(db.clone());
     let (board_pushes, pushes_to_board) = board::Pushes::new();
     policies.register(
@@ -185,7 +185,11 @@ async fn main() -> anyhow::Result<()> {
         &config.cluster_domain,
         ca.clone(),
     ));
-    let authz_addr = SocketAddr::new(cluster_ip.parse()?, config.authz_listen.port());
+    let cluster_ip: std::net::IpAddr = cluster_ip.parse()?;
+    let authz = sloppod_enforcer::Authz {
+        service: config.peers_service.clone(),
+        port: config.authz_listen.port(),
+    };
 
     let placement = Arc::new(placement::AgentSandbox::new(
         kube.clone(),
@@ -196,7 +200,7 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     // The runtime's own addresses, which servers an owner names can't point back at.
-    let own: Vec<std::net::IpAddr> = [Some(authz_addr.ip()), config.pod_ip]
+    let own: Vec<std::net::IpAddr> = [Some(cluster_ip), config.pod_ip]
         .into_iter()
         .flatten()
         .collect();
@@ -230,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
         reach: proxy::Reach::new(own.clone()),
         inference_reach: proxy::Reach::with_idle(own, endpoint::IDLE),
         inference_streams: Default::default(),
-        authz_addr,
+        authz,
         agents,
         inference: inference::Inference::default(),
         tool_streams: mcp::ToolStreams::default(),

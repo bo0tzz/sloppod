@@ -1,12 +1,14 @@
 //! Pushes to heads of pull requests set to merge themselves, admitted one at a time per branch and waiting to be
-//! rechecked (#106); the rechecks themselves stay in the runtime.
+//! rechecked (#106), and when the authorizer let pushes through; the rechecks themselves stay in the runtime. Both are
+//! rows in Postgres, so whichever replica's authorizer admits a push, every replica's rechecks and proposals see it
+//! (ADR 38). A recheck runs on the replica that admitted its push.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use sloppod_db::db;
-use sqlx::PgPool;
+use sloppod_db::pushes::{self, Waiting};
+use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -25,85 +27,99 @@ pub struct Recheck {
     /// The commit the push sets the branch to.
     pub sha: String,
     /// The push's admission; only the latest to its branch restores auto-merge.
-    pub admission: u64,
+    pub admission: i64,
 }
-
-/// A branch's latest admitted push, and its pull requests waiting to have auto-merge restored.
-#[derive(Default)]
-pub struct Branch {
-    pub latest: u64,
-    pub pulls: BTreeMap<u64, String>,
-}
-
-/// A branch, shared by the guard admitting pushes to it and the rechecks restoring auto-merge on it.
-pub type Shared = Arc<tokio::sync::Mutex<Branch>>;
 
 /// Pushes the authorizer admitted to heads of pull requests set to merge themselves, and the rechecks they wait on.
-/// Everything about one branch happens under its lock: admitting a push, and turning auto-merge back on.
+/// Everything about one branch happens holding its row: admitting a push, and turning auto-merge back on.
 pub struct Rechecks {
     db: PgPool,
     tx: mpsc::UnboundedSender<Recheck>,
-    branches: Mutex<HashMap<(String, String), Shared>>,
-    /// Admissions are numbered across branches, so a number is never reused.
-    admissions: AtomicU64,
 }
 
-/// A push being admitted to a branch, holding the branch until it's decided.
+/// A push being admitted to a branch, holding the branch's row until it's decided. Dropped undecided, as when the
+/// push is refused for an error, it's as if it was never admitted.
 pub struct Admission {
-    branch: tokio::sync::OwnedMutexGuard<Branch>,
-    pub number: u64,
+    tx: Transaction<'static, Postgres>,
+    repo: String,
+    branch: String,
+    waiting: Waiting,
+    pub number: i64,
 }
 
 impl Admission {
     /// The pull requests still waiting on the branch from earlier pushes.
     pub fn waiting(&self) -> Vec<u64> {
-        self.branch.pulls.keys().copied().collect()
+        self.waiting.keys().copied().collect()
     }
 
     /// Has the push recheck `pulls` and those already waiting once it lands; returns them all.
-    pub fn recheck(mut self, pulls: Vec<(u64, String)>) -> Vec<(u64, String)> {
-        self.branch.pulls.extend(pulls);
-        self.branch
-            .pulls
-            .iter()
-            .map(|(n, f)| (*n, f.clone()))
-            .collect()
+    pub async fn recheck(mut self, pulls: Vec<(u64, String)>) -> anyhow::Result<Vec<(u64, String)>> {
+        self.waiting.extend(pulls);
+        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &self.waiting).await?;
+        self.tx.commit().await?;
+        Ok(self.waiting.into_iter().collect())
     }
 
     /// Leaves the branch's pull requests to be merged by hand: the push couldn't be rechecked.
-    pub fn forget(mut self) {
-        self.branch.pulls.clear();
+    pub async fn forget(mut self) -> anyhow::Result<()> {
+        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
+        Ok(self.tx.commit().await?)
+    }
+
+    /// Admits the push with nothing to recheck.
+    pub async fn pass(self) -> anyhow::Result<()> {
+        Ok(self.tx.commit().await?)
+    }
+}
+
+/// A branch held while auto-merge goes back on after a push, so no push to it is admitted meanwhile.
+pub struct Held {
+    tx: Transaction<'static, Postgres>,
+    repo: String,
+    branch: String,
+    /// The branch's latest admission.
+    pub latest: i64,
+}
+
+impl Held {
+    /// Done with the pull requests that were waiting.
+    pub async fn clear(mut self) -> anyhow::Result<()> {
+        pushes::set_waiting(&mut self.tx, &self.repo, &self.branch, &Waiting::new()).await?;
+        Ok(self.tx.commit().await?)
     }
 }
 
 impl Rechecks {
-    pub fn new(db: PgPool) -> (Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
+    pub fn new(db: PgPool) -> (std::sync::Arc<Self>, mpsc::UnboundedReceiver<Recheck>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let rechecks = Self {
-            db,
-            tx,
-            branches: Mutex::default(),
-            admissions: AtomicU64::new(0),
-        };
-        (Arc::new(rechecks), rx)
-    }
-
-    pub fn branch(&self, repo: &str, branch: &str) -> Shared {
-        self.branches
-            .lock()
-            .unwrap()
-            .entry((repo.to_lowercase(), branch.to_owned()))
-            .or_default()
-            .clone()
+        (std::sync::Arc::new(Self { db, tx }), rx)
     }
 
     /// Admits a push to `branch`: from now on no recheck of an earlier push restores auto-merge. The branch is held
-    /// until the admission is decided, so pushes to it are admitted one at a time, in order.
-    pub async fn admit(&self, repo: &str, branch: &str) -> Admission {
-        let mut branch = self.branch(repo, branch).lock_owned().await;
-        let number = self.admissions.fetch_add(1, Ordering::SeqCst) + 1;
-        branch.latest = number;
-        Admission { branch, number }
+    /// until the admission is decided, so pushes to it are admitted one at a time, in order, on whichever replica.
+    pub async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<Admission> {
+        let mut tx = self.db.begin().await?;
+        let (number, waiting) = pushes::admit_recheck(&mut tx, repo, branch).await?;
+        Ok(Admission {
+            tx,
+            repo: repo.to_owned(),
+            branch: branch.to_owned(),
+            waiting,
+            number,
+        })
+    }
+
+    /// Holds `branch` until what it gives is done or dropped: no push to it is admitted meanwhile.
+    pub async fn hold(&self, repo: &str, branch: &str) -> anyhow::Result<Held> {
+        let mut tx = self.db.begin().await?;
+        let latest = pushes::lock_rechecks(&mut tx, repo, branch).await?;
+        Ok(Held {
+            tx,
+            repo: repo.to_owned(),
+            branch: branch.to_owned(),
+            latest,
+        })
     }
 
     /// The fingerprints of the change each of `pulls` was reviewed with; `None` if any has none, so it can't be
@@ -123,15 +139,41 @@ impl Rechecks {
         Ok(Some(reviewed))
     }
 
+    /// Has this replica recheck a push once it lands.
     pub fn send(&self, recheck: Recheck) {
         let _ = self.tx.send(recheck);
     }
 
-    pub async fn is_latest(&self, recheck: &Recheck) -> bool {
-        self.branch(&recheck.repo, &recheck.branch)
-            .lock()
-            .await
-            .latest
-            == recheck.admission
+    /// Whether no later push to the recheck's branch has been admitted. One still being admitted isn't seen until it
+    /// is, but [`Rechecks::hold`] waits for it.
+    pub async fn is_latest(&self, recheck: &Recheck) -> anyhow::Result<bool> {
+        Ok(
+            pushes::latest_admission(&self.db, &recheck.repo, &recheck.branch).await?
+                == recheck.admission,
+        )
+    }
+}
+
+/// When the authorizer let pushes through, in Postgres (ADR 38).
+pub struct PushLog(pub PgPool);
+
+#[async_trait::async_trait]
+impl sloppod_github::PushLog for PushLog {
+    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()> {
+        Ok(pushes::admit_push(&self.0, repo, branch).await?)
+    }
+
+    async fn mark(&self) -> anyhow::Result<DateTime<Utc>> {
+        Ok(pushes::now(&self.0).await?)
+    }
+
+    async fn pushed_since(
+        &self,
+        repo: &str,
+        branches: &[&str],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(pushes::pushed_since(&self.0, repo, branches, since, settle).await?)
     }
 }

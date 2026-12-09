@@ -23,7 +23,7 @@ use sloppod_github::{GitHubApp, PushLog, acting_span};
 /// grants (ADR 11); all other writes go through proposals.
 pub struct GitHubPolicy {
     credentials: Arc<Credentials>,
-    pushes: Arc<PushLog>,
+    pushes: Arc<dyn PushLog>,
     rechecks: Arc<Rechecks>,
     board: Arc<crate::board::Pushes>,
 }
@@ -35,7 +35,7 @@ fn err(e: impl std::fmt::Display) -> Error {
 impl GitHubPolicy {
     pub fn new(
         credentials: Arc<Credentials>,
-        pushes: Arc<PushLog>,
+        pushes: Arc<dyn PushLog>,
         rechecks: Arc<Rechecks>,
         board: Arc<crate::board::Pushes>,
     ) -> Self {
@@ -190,14 +190,15 @@ impl GitHubPolicy {
                                     continue;
                                 };
                                 landing.push((pushed.to_owned(), new.clone()));
-                                self.pushes.admit(repo, pushed);
+                                self.pushes.admit(repo, pushed).await.map_err(err)?;
                                 // Holds the branch until this push is decided, and from now on no recheck of an earlier
                                 // push turns auto-merge back on.
-                                let admission = self.rechecks.admit(repo, pushed).await;
+                                let admission = self.rechecks.admit(repo, pushed).await.map_err(err)?;
                                 let waiting = admission.waiting();
                                 let disabled =
                                     app.disable_auto_merge(repo, pushed).await.map_err(err)?;
                                 if disabled.is_empty() && waiting.is_empty() {
+                                    admission.pass().await.map_err(err)?;
                                     continue;
                                 }
                                 let reviewed = match (session.session_id.parse(), is_deletion(new))
@@ -220,12 +221,12 @@ impl GitHubPolicy {
                                         session: session_id,
                                         repo: repo.to_owned(),
                                         branch: pushed.to_owned(),
-                                        pulls: admission.recheck(pulls),
+                                        pulls: admission.recheck(pulls).await.map_err(err)?,
                                         sha: new.clone(),
                                         admission: number,
                                     });
                                 } else {
-                                    admission.forget();
+                                    admission.forget().await.map_err(err)?;
                                     let mut affected = disabled.clone();
                                     affected.extend(waiting.iter().copied());
                                     affected.sort_unstable();
@@ -855,7 +856,7 @@ mod tests {
         let (rechecks, _) = Rechecks::new(db);
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
-            Arc::default(),
+            Arc::new(sloppod_github::LocalPushes::default()),
             rechecks,
             Arc::default(),
         );
@@ -927,7 +928,7 @@ mod tests {
         let (rechecks, _) = Rechecks::new(db);
         let policy = GitHubPolicy::new(
             Arc::new(credentials),
-            Arc::default(),
+            Arc::new(sloppod_github::LocalPushes::default()),
             rechecks,
             Arc::default(),
         );
