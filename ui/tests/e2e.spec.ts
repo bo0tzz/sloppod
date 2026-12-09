@@ -151,7 +151,7 @@ test("a message shows when it was made on hover, in the user's timezone", async 
   await page.mouse.move(0, 0);
   await expect(mineTime).toHaveCSS('opacity', '0');
   // The bubble is at the right of a full-width row, so it's the bubble that's hovered.
-  await mine.locator('> div').hover();
+  await mine.locator('> div').first().hover();
   await expect(mineTime).toHaveCSS('opacity', '1');
   await expect(mineTime).toHaveText(/^\d{2}:\d{2}$/);
   // The full date and time are in its tooltip.
@@ -614,7 +614,7 @@ test('a message taken back is not sent again when the connection drops before th
   await expect(queued).toBeVisible();
 
   await page.request.post('/_mock/drop-next-remove');
-  await queued.getByRole('button', { name: 'Edit' }).click();
+  await queued.getByRole('button', { name: 'Edit', exact: true }).click();
   await expect(box).toHaveValue('Take me back');
   await expect(page.getByTestId('reconnecting')).toBeHidden();
   await expect(page.getByTestId('queued-messages')).toBeHidden();
@@ -707,7 +707,7 @@ test('a queued message with more than text can be removed but not edited', async
   await page.request.post(`/_mock/queue-image?session=${sessionId}`);
   const queued = page.getByTestId('queued-message');
   await expect(queued).toHaveCount(1);
-  await expect(queued.getByRole('button', { name: 'Edit' })).toHaveCount(0);
+  await expect(queued.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
   await page.getByRole('textbox', { name: 'Prompt' }).press('ArrowUp');
   await expect(queued).toHaveCount(1);
   await queued.getByRole('button', { name: 'Remove' }).click();
@@ -803,6 +803,110 @@ test('a stopped turn is resumed with one click', async ({ page }) => {
   await expect(resume).toHaveCount(0);
   await expect(page.getByTestId('notice').filter({ hasText: 'Stopped' })).toBeVisible();
 });
+
+/** Starts editing the user's latest message (#47), from its Edit button. */
+async function startEditing(page: Page) {
+  const latest = userMessages(page).last();
+  await latest.hover();
+  await latest.getByRole('button', { name: 'Edit message' }).click();
+  await expect(page.getByTestId('editing-message')).toBeVisible();
+}
+
+test('edits the last message, with the earlier version and its reply folded under it', async ({ page }) => {
+  await createSession(page, 'Think between tools');
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('a draft');
+  await startEditing(page);
+  await expect(box).toHaveValue('Think between tools');
+  await box.fill('Think between tools, then answer again');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(page.getByTestId('editing-message')).toBeHidden();
+  // The draft from before the edit is back once it's sent.
+  await expect(box).toHaveValue('a draft');
+
+  const edited = userMessages(page).filter({ hasText: 'Think between tools, then answer again' });
+  await expect(edited).toHaveAttribute('data-edited', 'true');
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  // The earlier version and the reply to it are folded away: one message of the user's and one answer show.
+  await expect(userMessages(page)).toHaveCount(1);
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toHaveCount(1);
+
+  const marker = edited.getByTestId('message-edited');
+  await marker.click();
+  const earlier = page.getByTestId('earlier-versions');
+  await expect(earlier.getByTestId('message-user')).toContainText('Think between tools');
+  await expect(earlier.getByTestId('message-agent').filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(marker).toHaveAttribute('aria-expanded', 'true');
+  // The earlier version can't be edited, only the latest.
+  await expect(earlier.getByRole('button', { name: 'Edit message' })).toHaveCount(0);
+  await marker.click();
+  await expect(earlier).toBeHidden();
+
+  // An edit of the edit folds both earlier versions under the latest.
+  await startEditing(page);
+  await box.fill('Think between tools, third time');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(userMessages(page)).toHaveCount(1);
+  await userMessages(page).getByTestId('message-edited').click();
+  await expect(page.getByTestId('earlier-versions').getByTestId('message-user')).toHaveCount(2);
+});
+
+
+test('a card the user acts on stays in the chat when the turn that made it is folded under an edit', async ({ page }) => {
+  await createSession(page, 'Highlight: Re-run the nightly job');
+  await expect(page.getByTestId('highlight-card')).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  await startEditing(page);
+  // An edit is text alone: no images to add while editing.
+  await expect(page.getByRole('button', { name: 'Add images' })).toHaveCount(0);
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Think between tools');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add images' })).toBeVisible();
+  await expect(userMessages(page)).toHaveCount(1);
+  await expect(page.getByTestId('highlight-card')).toHaveCount(1);
+  await expect(page.getByTestId('highlight-card')).toBeVisible();
+});
+
+test('an edit of a message whose reply is running stops the reply first', async ({ page }) => {
+  await createSession(page, 'Stop me in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  await startEditing(page);
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Think between tools');
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(permissionCard(page)).toBeHidden();
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  // The stopped reply, its Stopped marker with it, is folded under the edit.
+  await expect(page.getByTestId('notice').filter({ hasText: 'Stopped' })).toHaveCount(0);
+  await userMessages(page).getByTestId('message-edited').click();
+  await expect(page.getByTestId('earlier-versions').getByTestId('notice').filter({ hasText: 'Stopped' })).toBeVisible();
+});
+
+test('a message is not offered for editing once a notice came after it, and an edit it overtook is refused', async ({ page }) => {
+  await createSession(page, 'Think between tools');
+  await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  await startEditing(page);
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Think between tools, please');
+
+  // News arrives while the user edits: the agent may have acted on it, so the edit no longer applies.
+  await page.request.post('/_mock/notice?text=sloppod: your pull request merged');
+  await expect(userMessages(page).filter({ hasText: 'Think between tools' }).getByRole('button', { name: 'Edit message' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Send edit' }).click();
+  await expect(page.getByText("Couldn't edit the message")).toBeVisible();
+  // Nothing is lost: the edit is back in the box, still as an edit, for the user to send as a message or give up.
+  await expect(box).toHaveValue('Think between tools, please');
+  await expect(page.getByTestId('editing-message')).toBeVisible();
+  await page.getByTestId('editing-message').getByRole('button', { name: 'Cancel' }).click();
+  await expect(box).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Edit message' })).toHaveCount(0);
+});
+
 test('Esc stops a running turn, unless it closes a dialog first', async ({ page }) => {
   await createSession(page, 'Stop me with Esc in sloppod');
   await expect(permissionCard(page)).toBeVisible();
@@ -849,7 +953,7 @@ test('approves a proposal with an edited title', async ({ page }) => {
   // The agent asked for auto-merge; the reviewer turns it off.
   await expect(detail.getByTestId('proposal-auto-merge')).toBeVisible();
   await page.getByRole('checkbox', { name: 'Merge when checks pass' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByRole('textbox', { name: 'Title' }).fill('Back off when reconnecting the ACP socket');
   await page.getByRole('button', { name: 'Approve with edits' }).click();
 
@@ -896,7 +1000,7 @@ test('Esc in the review modal undoes one step, and unsaved edits are asked about
   await expect(detail).toBeVisible();
 
   // With edits, Esc asks before leaving editing; keeping them stays put.
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   const title = page.getByRole('textbox', { name: 'Title' });
   await title.fill('Back off when reconnecting');
   await page.keyboard.press('Escape');
@@ -921,7 +1025,7 @@ test('Esc in the review modal undoes one step, and unsaved edits are asked about
 
   // Without edits, editing is left and the modal closed without asking.
   await card.getByRole('button', { name: 'Review' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('textbox', { name: 'Title' })).toBeHidden();
   await page.keyboard.press('Escape');
@@ -1104,7 +1208,7 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
   // Labels are the agent's until the reviewer edits, which is when they become changeable (#108).
   await expect(drafts.nth(1).getByTestId('issue-labels')).toHaveCount(0);
   await drafts.nth(2).getByRole('checkbox', { name: 'File this issue' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await drafts.nth(0).getByRole('textbox', { name: 'Issue title' }).fill('Steer at the next tool boundary');
   const labels = drafts.nth(1).getByTestId('issue-labels');
   await labels.getByRole('button', { name: 'Remove label enforcement' }).click();
@@ -1374,11 +1478,14 @@ test('replays the history once after a page reload', async ({ page }) => {
   await expect(page.getByTestId('proposal-card')).toHaveCount(1);
 });
 
+/** A message's text with its runs of white space as one: the actions under a message (an Edit offered or not yet) add only white space. */
+const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
+
 /** The chat as it reads, message for message, for comparing what one load's transcript shows with another's. */
 async function chatText(page: Page) {
   return {
-    user: await userMessages(page).allTextContents(),
-    agent: await agentMessages(page).allTextContents(),
+    user: (await userMessages(page).allTextContents()).map(squash),
+    agent: (await agentMessages(page).allTextContents()).map(squash),
     tools: await toolCallsInTranscript(page),
   };
 }
@@ -5671,7 +5778,7 @@ test('reviews and approves updates to existing issues', async ({ page }) => {
 
   // Drop the duplicate close, and reword the first comment.
   await updates.nth(1).getByRole('checkbox', { name: 'Make this update' }).click();
-  await page.getByRole('button', { name: 'Edit' }).click();
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
   await updates.nth(0).getByRole('textbox', { name: 'Comment' }).fill('Fixed by #148, closing.');
   await page.getByRole('button', { name: 'Make 2 updates' }).click();
   await expect(page.getByTestId('system-notice').last()).toContainText('Your issue updates were approved and made');
@@ -6802,7 +6909,7 @@ test('an item marked to run unattended says so in the ready list, and editing ca
 
   // Editing, the box starts ticked: unticked, the save clears it.
   const again = await openWorkItem(page, 'Bump deps');
-  await again.getByRole('button', { name: 'Edit' }).click();
+  await again.getByRole('button', { name: 'Edit', exact: true }).click();
   await again.getByRole('textbox', { name: 'Description' }).fill('Which major versions?');
   await again.getByRole('checkbox', { name: 'Ready to run unattended' }).click();
   await again.getByRole('button', { name: 'Save' }).click();
@@ -6858,7 +6965,7 @@ test("an item's detail links, changes and undoes from its history", async ({ pag
   await expect(detail.getByRole('combobox', { name: 'State' })).toContainText('active');
 
   // Edited, then undone from the history.
-  await detail.getByRole('button', { name: 'Edit' }).click();
+  await detail.getByRole('button', { name: 'Edit', exact: true }).click();
   await detail.getByRole('textbox', { name: 'Title' }).fill('Fix the flaky build');
   await detail.getByRole('button', { name: 'Save' }).click();
   await expect(page.getByRole('dialog').getByRole('paragraph').first()).toHaveText('Fix the flaky build');
