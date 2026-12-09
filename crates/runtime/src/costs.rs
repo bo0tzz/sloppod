@@ -3,6 +3,7 @@
 //! uses, and keeps it per session (`session_spend`); the costs and estimates are worked out from those rows as they're
 //! read (`sloppod_work::costs`), with no query. Without a query API there are none.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -47,6 +48,9 @@ const ASKED_AT_ONCE: usize = 3;
 /// The most work items embedded each [`EVERY`].
 const EMBEDDED_AT_ONCE: usize = 256;
 
+/// How long an owner whose judgement failed is left out of the estimates.
+const BACK_OFF: Duration = Duration::from_secs(15 * 60);
+
 /// The agent whose cost counter is in dollars.
 const CLAUDE_CODE: &str = "claude-code";
 
@@ -72,11 +76,13 @@ pub async fn run(state: AppState) {
 
 /// Asks the model for the estimates that are due (`sloppod_work::estimates`), up to [`ASKED_AT_ONCE`] each
 /// [`EVERY`], one at a time, as judgements on the graph's owner's account. Each pass holds `estimates::pass`, so one
-/// replica embeds and asks at a time and the rates hold across replicas.
+/// replica embeds and asks at a time and the rates hold across replicas. An owner whose judgement failed is left out
+/// for [`BACK_OFF`], so an owner whose utility session can't come up doesn't hold up the others.
 async fn estimate(state: AppState) {
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let window = chrono::Duration::from_std(EVERY).expect("a minute fits");
+    let mut backing_off: HashMap<String, std::time::Instant> = HashMap::new();
     loop {
         every.tick().await;
         let pass = match estimates::pass(&state.db).await {
@@ -102,17 +108,26 @@ async fn estimate(state: AppState) {
             tracing::warn!(error = ?e, "embedding work items");
         }
         let identity = embeddings.as_ref().map(estimates::Embeddings::identity);
-        let taken =
-            match estimates::take(&state.db, &pass, ASKED_AT_ONCE, window, identity.as_deref())
-                .await
+        for _ in 0..ASKED_AT_ONCE {
+            backing_off.retain(|_, until| *until > std::time::Instant::now());
+            let skip: HashSet<String> = backing_off.keys().cloned().collect();
+            let ask = match estimates::take(
+                &state.db,
+                &pass,
+                ASKED_AT_ONCE,
+                window,
+                identity.as_deref(),
+                &skip,
+            )
+            .await
             {
-                Ok(taken) => taken,
+                Ok(Some(ask)) => ask,
+                Ok(None) => break,
                 Err(e) => {
-                    tracing::warn!(error = ?e, "taking on items to estimate");
-                    continue;
+                    tracing::warn!(error = ?e, "taking on an item to estimate");
+                    break;
                 }
             };
-        for ask in taken {
             let reply = crate::inference::judge(
                 &state,
                 &ask.owner,
@@ -121,6 +136,9 @@ async fn estimate(state: AppState) {
                 &ask.prompt,
             )
             .await;
+            if reply.is_err() {
+                backing_off.insert(ask.owner.clone(), std::time::Instant::now() + BACK_OFF);
+            }
             let kept = match reply.as_ref().ok().and_then(estimates::answer) {
                 Some(usd) => estimates::keep(&state.db, &ask, usd).await,
                 None => {

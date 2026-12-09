@@ -122,11 +122,25 @@ pub async fn due(
     at_most: usize,
     embedding_model: Option<&str>,
 ) -> sqlx::Result<Vec<Ask>> {
+    due_skipping(db, now, at_most, embedding_model, &HashSet::new()).await
+}
+
+/// [`due`], but for the graphs of `skip`'s owners.
+async fn due_skipping(
+    db: &PgPool,
+    now: DateTime<Utc>,
+    at_most: usize,
+    embedding_model: Option<&str>,
+    skip: &HashSet<String>,
+) -> sqlx::Result<Vec<Ask>> {
     if at_most == 0 {
         return Ok(Vec::new());
     }
     let mut graphs = Vec::new();
     for (graph, owner, costs, mut items) in estimated(db).await? {
+        if skip.contains(&owner) {
+            continue;
+        }
         // The newest first: the backfill takes the items closest to how the graph's work goes now.
         items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
         let embeddings = match embedding_model {
@@ -453,15 +467,17 @@ pub async fn embed(
     Ok(embedded)
 }
 
-/// Takes on the items to ask about now, up to `at_most` in any `every` (counting those taken on within it), all by the
-/// database's clock: each is marked asked before it's returned, so it isn't asked again within the hour.
+/// Takes on the next item to ask about, if fewer than `at_most` were taken on in the last `every`, all by the
+/// database's clock, and none of `skip`'s owners: it's marked asked before it's returned, so it isn't asked again
+/// within the hour. One at a time, so whether an item may be asked about is checked right before it's asked.
 pub async fn take(
     db: &PgPool,
     _pass: &Pass,
     at_most: usize,
     every: chrono::Duration,
     embedding_model: Option<&str>,
-) -> sqlx::Result<Vec<Ask>> {
+    skip: &HashSet<String>,
+) -> sqlx::Result<Option<Ask>> {
     let now: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(db)
         .await?;
@@ -470,9 +486,10 @@ pub async fn take(
             .bind(now - every)
             .fetch_one(db)
             .await?;
-    let room = at_most.saturating_sub(asked as usize);
-    let mut taken = Vec::new();
-    for ask in due(db, now, room, embedding_model).await? {
+    if asked as usize >= at_most {
+        return Ok(None);
+    }
+    for ask in due_skipping(db, now, 1, embedding_model, skip).await? {
         // An item deleted since it was chosen isn't.
         let claimed: Option<Uuid> = sqlx::query_scalar(
             "insert into work_item_estimates (item_id, asked_at) select id, $2 from work_items where id = $1 \
@@ -483,10 +500,10 @@ pub async fn take(
         .fetch_optional(db)
         .await?;
         if claimed.is_some() {
-            taken.push(ask);
+            return Ok(Some(ask));
         }
     }
-    Ok(taken)
+    Ok(None)
 }
 
 /// Keeps the model's answer to `ask` as the item's estimate.

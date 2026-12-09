@@ -432,23 +432,34 @@ async fn replicas_ask_about_no_more_items_a_minute_between_them_than_one_would(d
         costed(&db, id, 4.0).await;
     }
     let minute = Duration::minutes(1);
-    let first = take(&db, &pass(&db).await.unwrap(), 3, minute, None)
-        .await
-        .unwrap();
-    assert_eq!(first.len(), 3);
-    // Another replica, within the minute, has no room left; a minute on, there is.
-    assert!(
-        take(&db, &pass(&db).await.unwrap(), 3, minute, None)
+    let none = HashSet::new();
+    let take_all = async || {
+        let mut taken = Vec::new();
+        while let Some(ask) = take(&db, &pass(&db).await.unwrap(), 3, minute, None, &none)
             .await
             .unwrap()
-            .is_empty()
-    );
+        {
+            taken.push(ask);
+        }
+        taken
+    };
+    let first = take_all().await;
+    assert_eq!(first.len(), 3);
+    // Another replica, within the minute, has no room left; a minute on, there is.
+    assert!(take_all().await.is_empty());
     a_minute_passes(&db).await;
-    let next = take(&db, &pass(&db).await.unwrap(), 3, minute, None)
-        .await
-        .unwrap();
+    let next = take_all().await;
     assert_eq!(next.len(), 3);
     assert!(next.iter().all(|a| first.iter().all(|f| f.item != a.item)));
+    // An owner skipped, as one whose utility session failed: nothing of theirs is taken on.
+    a_minute_passes(&db).await;
+    let dev = HashSet::from(["dev".to_owned()]);
+    assert!(
+        take(&db, &pass(&db).await.unwrap(), 3, minute, None, &dev)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
