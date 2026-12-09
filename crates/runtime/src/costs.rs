@@ -3,6 +3,7 @@
 //! uses, and keeps it per session (`session_spend`); the costs and estimates are worked out from those rows as they're
 //! read (`sloppod_work::costs`), with no query. Without a query API there are none.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -19,6 +20,7 @@ use crate::api::{ApiResult, not_found};
 use crate::autopilot::pace::{self, Query};
 use crate::users::User;
 use crate::work::costs::{self, Estimate};
+use crate::work::estimates;
 
 /// How often sessions that went quiet are looked for.
 const EVERY: Duration = Duration::from_secs(60);
@@ -39,6 +41,16 @@ const STARTED_WITHIN: chrono::Duration = chrono::Duration::hours(1);
 /// How old an account's fit may be for an estimate to be shown as a share of its window.
 const FIT_SHOWN: chrono::Duration = chrono::Duration::hours(24);
 
+/// The most items the model is asked to estimate each [`EVERY`], across replicas, so the first estimates of a graph come
+/// spread out.
+const ASKED_AT_ONCE: usize = 3;
+
+/// The most work items embedded each [`EVERY`].
+const EMBEDDED_AT_ONCE: usize = 256;
+
+/// How long an owner whose judgement failed is left out of the estimates.
+const BACK_OFF: Duration = Duration::from_secs(15 * 60);
+
 /// The agent whose cost counter is in dollars.
 const CLAUDE_CODE: &str = "claude-code";
 
@@ -50,6 +62,7 @@ pub async fn run(state: AppState) {
         http: &pace::HTTP,
         base: &base,
     };
+    tokio::spawn(estimate(state.clone()));
     let mut since = Since::default();
     let mut every = tokio::time::interval(EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -57,6 +70,87 @@ pub async fn run(state: AppState) {
         every.tick().await;
         if let Err(e) = pass(&state.db, &query, Utc::now(), &mut since).await {
             tracing::warn!(error = ?e, "reading what sessions spent");
+        }
+    }
+}
+
+/// Asks the model for the estimates that are due (`sloppod_work::estimates`), up to [`ASKED_AT_ONCE`] each
+/// [`EVERY`], one at a time, as judgements on the graph's owner's account. Each pass holds `estimates::pass`, so one
+/// replica embeds and asks at a time and the rates hold across replicas. An owner whose judgement failed is left out
+/// for [`BACK_OFF`], so an owner whose utility session can't come up doesn't hold up the others.
+async fn estimate(state: AppState) {
+    let mut every = tokio::time::interval(EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let window = chrono::Duration::from_std(EVERY).expect("a minute fits");
+    let mut backing_off: HashMap<String, std::time::Instant> = HashMap::new();
+    loop {
+        every.tick().await;
+        let pass = match estimates::pass(&state.db).await {
+            Ok(pass) => pass,
+            Err(e) => {
+                tracing::warn!(error = ?e, "waiting for the cost estimates' pass");
+                continue;
+            }
+        };
+        // Embedded first, so an item's first estimate already has the anchors closest in meaning.
+        let embeddings = state
+            .semantic
+            .as_ref()
+            .map(|semantic| estimates::Embeddings {
+                embedder: semantic.embedder(),
+                model: semantic.model().to_owned(),
+                dimensions: semantic.dimensions(),
+            });
+        if let Some(embeddings) = &embeddings
+            && let Err(e) =
+                estimates::embed(&state.db, &pass, embeddings, EMBEDDED_AT_ONCE, window).await
+        {
+            tracing::warn!(error = ?e, "embedding work items");
+        }
+        let identity = embeddings.as_ref().map(estimates::Embeddings::identity);
+        for _ in 0..ASKED_AT_ONCE {
+            backing_off.retain(|_, until| *until > std::time::Instant::now());
+            let skip: HashSet<String> = backing_off.keys().cloned().collect();
+            let ask = match estimates::take(
+                &state.db,
+                &pass,
+                ASKED_AT_ONCE,
+                window,
+                identity.as_deref(),
+                &skip,
+            )
+            .await
+            {
+                Ok(Some(ask)) => ask,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "taking on an item to estimate");
+                    break;
+                }
+            };
+            let reply = crate::inference::judge(
+                &state,
+                &ask.owner,
+                "cost-estimate",
+                estimates::MODEL,
+                &ask.prompt,
+            )
+            .await;
+            if reply.is_err() {
+                backing_off.insert(ask.owner.clone(), std::time::Instant::now() + BACK_OFF);
+            }
+            let kept = match reply.as_ref().ok().and_then(estimates::answer) {
+                Some(usd) => estimates::keep(&state.db, &ask, usd).await,
+                None => {
+                    if let Ok(reply) = &reply {
+                        tracing::warn!(item = %ask.item, %reply, "a cost estimate with no figure");
+                    }
+                    estimates::failed(&state.db, &ask).await
+                }
+            };
+            if let Err(e) = kept {
+                tracing::warn!(error = ?e, item = %ask.item, "keeping an item's estimate");
+            }
         }
     }
 }
@@ -247,6 +341,8 @@ struct ItemEstimate {
     ancestor: Option<Uuid>,
     neighbours: usize,
     model: bool,
+    graph_usd: f64,
+    model_usd: Option<f64>,
 }
 
 impl ItemEstimate {
@@ -259,7 +355,9 @@ impl ItemEstimate {
             mean_usd: estimate.mean_usd,
             ancestor: estimate.ancestor,
             neighbours: estimate.neighbours,
-            model: false,
+            model: estimate.model_usd.is_some(),
+            graph_usd: estimate.graph_usd,
+            model_usd: estimate.model_usd,
         }
     }
 }

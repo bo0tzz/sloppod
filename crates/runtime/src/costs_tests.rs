@@ -176,6 +176,35 @@ async fn items_are_estimated_from_the_costs_of_finished_ones_once_there_are_enou
     assert_eq!(costs.items[&finished[0]].actual, Some(1.0));
     // Done items show their cost, not an estimate.
     assert!(costs.items[&finished[0]].estimate.is_none());
+    assert!(!estimate.model && estimate.model_usd.is_none());
+
+    // A model's estimates: of each done item, at twice what it cost, and of the next at $32. Corrected by a half to
+    // $16, it's averaged with the graph's $4; each done item is estimated as it would be from the others the same way.
+    for (id, dollars) in finished
+        .iter()
+        .zip([1.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 8.0, 8.0, 16.0])
+        .chain([(&next, 16.0)])
+    {
+        sqlx::query(
+            "insert into work_item_estimates (item_id, usd, hash, done, asked_at) values ($1, $2, 'h', $3, now())",
+        )
+        .bind(id)
+        .bind(2.0 * dollars)
+        .bind(*id != next)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let costs = graph_costs(&db, graph, &items, true, at(400))
+        .await
+        .unwrap();
+    let estimate = costs.items[&next].estimate.as_ref().unwrap();
+    assert!(estimate.model);
+    assert_eq!((estimate.graph_usd, estimate.model_usd), (4.0, Some(16.0)));
+    assert_eq!(estimate.usd, 8.0);
+    let spread = costs.spread.unwrap();
+    assert!(spread < 2.0, "{spread}");
+    assert_eq!(estimate.high, 8.0 * spread);
 
     // Without a query API, there are none.
     let costs = graph_costs(&db, graph, &items, false, at(400))

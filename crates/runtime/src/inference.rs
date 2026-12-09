@@ -1,7 +1,7 @@
 //! Small model calls of the runtime's own, "judgements" (ADR 26). A judgement is a one-shot Claude Code run
-//! (`claude -p` with a small model) in the owner's utility session: a session of its own whose pod runs the real
-//! client, so the owner's subscription is used as it's meant to be. Judgements are advisory: they can make sloppod
-//! tell someone something, never authorize anything.
+//! (`claude -p` with a small model, or the one its purpose names) in the owner's utility session: a session of its own
+//! whose pod runs the real client, so the owner's subscription is used as it's meant to be. Judgements are advisory:
+//! they can make sloppod tell someone something, never authorize anything.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,11 +27,12 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 const UP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Asks the owner's utility session for a judgement: `prompt` must ask for JSON only, and the reply is that JSON.
-/// `purpose` is for logs.
+/// `purpose` is for logs; `model` is the one the purpose is asked of.
 pub async fn judge(
     state: &AppState,
     owner: &str,
     purpose: &str,
+    model: &str,
     prompt: &str,
 ) -> anyhow::Result<Value> {
     // One judgement at a time per owner, across replicas.
@@ -41,7 +42,7 @@ pub async fn judge(
     let session = utility_session(state, owner).await?;
     state.inference.used(session);
     let agent = agent_up(state, session).await?;
-    let command = [CLAUDE, "-p", "--model", MODEL, "--output-format", "json"]
+    let command = [CLAUDE, "-p", "--model", model, "--output-format", "json"]
         .map(str::to_owned)
         .to_vec();
     let env = vec![
@@ -201,7 +202,7 @@ pub async fn check_turn_end(state: &AppState, id: Uuid) {
         None => turn_end_prompt(&message, &in_flight),
     };
     let judged = |ok, nudged| events::judged(ok, nudged, task.is_some());
-    let Ok(verdict) = judge(state, &session.owner, "turn-end", &prompt).await else {
+    let Ok(verdict) = judge(state, &session.owner, "turn-end", MODEL, &prompt).await else {
         state.events.emit(id, judged(None, false));
         return;
     };
