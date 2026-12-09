@@ -16,8 +16,6 @@ pub enum Job {
     Leftovers,
     /// Making room for sessions the cluster can't place (`room::check`), which must count once.
     Room,
-    /// Announcing quota resets (`quota::announce_resets`).
-    QuotaResets,
     /// Reading ChatGPT logins' limits (`quota::read_chatgpt`).
     ChatgptQuota,
     /// Reading LiteLLM's spend (`spend::poll`).
@@ -27,11 +25,10 @@ pub enum Job {
 }
 
 impl Job {
-    pub const ALL: [Job; 7] = [
+    pub const ALL: [Job; 6] = [
         Job::Listener,
         Job::Leftovers,
         Job::Room,
-        Job::QuotaResets,
         Job::ChatgptQuota,
         Job::LitellmSpend,
         Job::Gauges,
@@ -43,7 +40,6 @@ impl Job {
             Job::Listener => "envoy_listener",
             Job::Leftovers => "leftovers",
             Job::Room => "room",
-            Job::QuotaResets => "quota_resets",
             Job::ChatgptQuota => "chatgpt_quota",
             Job::LitellmSpend => "litellm_spend",
             Job::Gauges => "gauges",
@@ -109,8 +105,14 @@ pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<
     if held.is_some() {
         return Ok(held);
     }
+    // Claims for different jobs take turns, so replicas starting together each count the others' claims before
+    // making their own; within one statement they would each see the same counts and all take one.
+    let mut tx = db.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('sloppod.job_leases', 0))")
+        .execute(&mut *tx)
+        .await?;
     let live = "not r.draining and r.heartbeat_at > now() - make_interval(secs => $3)";
-    sqlx::query_scalar(AssertSqlSafe(format!(
+    let claimed = sqlx::query_scalar(AssertSqlSafe(format!(
         "with fair as (
              select exists (select 1 from runtime_replicas r where r.id = $2 and {live})
                  and (select count(*) from job_leases where replica_id = $2)
@@ -129,8 +131,10 @@ pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<
     .bind(job)
     .bind(replica)
     .bind(DEAD_AFTER.as_secs_f64())
-    .fetch_optional(db)
-    .await
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(claimed)
 }
 
 /// Whether `replica` still holds the lease on `job` it took at `epoch`: nobody claimed it since, it wasn't released,
@@ -267,5 +271,65 @@ mod tests {
         take(&db, "j1", a).await.unwrap().unwrap();
         replicas::deregister(&db, a).await.unwrap();
         assert_eq!(take(&db, "j1", b).await.unwrap(), Some(2));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_replica_back_from_a_lapse_takes_its_jobs_anew(db: PgPool) {
+        let a = replica(&db).await;
+        assert_eq!(take(&db, "room", a).await.unwrap(), Some(1));
+        lapse(&db, a).await;
+        assert!(!current(&db, "room", a, 1).await.unwrap());
+        // Nobody took it meanwhile; still, the run that found it gone doesn't find it valid again.
+        assert!(replicas::heartbeat(&db, a).await.unwrap());
+        assert!(!current(&db, "room", a, 1).await.unwrap());
+        assert_eq!(take(&db, "room", a).await.unwrap(), Some(2));
+        // A heartbeat in time keeps them.
+        assert!(replicas::heartbeat(&db, a).await.unwrap());
+        assert!(current(&db, "room", a, 2).await.unwrap());
+        // As does one registered again after it was forgotten.
+        replicas::register(&db, a, None).await.unwrap();
+        assert!(!current(&db, "room", a, 2).await.unwrap());
+        assert_eq!(take(&db, "room", a).await.unwrap(), Some(3));
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn replicas_claiming_at_once_share_the_jobs_out(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let jobs = ["j1", "j2", "j3", "j4", "j5", "j6"];
+        let mut claims = Vec::new();
+        for job in jobs {
+            for r in [a, b] {
+                let db = db.clone();
+                claims.push(tokio::spawn(
+                    async move { take(&db, job, r).await.unwrap() },
+                ));
+            }
+        }
+        for claim in claims {
+            claim.await.unwrap();
+        }
+        let mut held = std::collections::HashMap::<Uuid, usize>::new();
+        for job in jobs {
+            if let Some(h) = holder(&db, job).await {
+                *held.entry(h).or_default() += 1;
+            }
+        }
+        // Each took its turn: neither got ahead of the other by more than the one it may have taken first.
+        let (on_a, on_b) = (
+            held.get(&a).copied().unwrap_or(0),
+            held.get(&b).copied().unwrap_or(0),
+        );
+        assert!(on_a.abs_diff(on_b) <= 1, "{held:?}");
+        // The rest are taken on a later try.
+        for job in jobs {
+            for r in [a, b] {
+                take(&db, job, r).await.unwrap();
+            }
+        }
+        let mut held = std::collections::HashMap::<Uuid, usize>::new();
+        for job in jobs {
+            *held.entry(holder(&db, job).await.unwrap()).or_default() += 1;
+        }
+        assert_eq!((held[&a], held[&b]), (3, 3), "{held:?}");
     }
 }

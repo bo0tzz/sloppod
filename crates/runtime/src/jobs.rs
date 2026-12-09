@@ -3,10 +3,13 @@
 //! job, and a run checks that it still holds the lease where it records what it did.
 
 use std::future::Future;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use sloppod_db::jobs;
 use sqlx::PgPool;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -37,11 +40,12 @@ pub async fn release(db: &PgPool, replica: Uuid) {
 }
 
 /// When one replica runs a job: on taking its lease, then every `period` while it holds it (only on taking it, without
-/// one).
+/// one). A run that failed is tried again at the next try for the lease, under the same lease.
 pub struct Schedule {
     job: Job,
     period: Option<Duration>,
     held: Option<i64>,
+    failed: bool,
     next: Instant,
 }
 
@@ -51,6 +55,7 @@ impl Schedule {
             job,
             period,
             held: None,
+            failed: false,
             next: Instant::now(),
         }
     }
@@ -72,7 +77,7 @@ impl Schedule {
         };
         let now = Instant::now();
         let taken = self.held != Some(lease.epoch);
-        let due = taken || self.period.is_some_and(|_| now >= self.next);
+        let due = taken || self.failed || self.period.is_some_and(|_| now >= self.next);
         self.held = Some(lease.epoch);
         if !due {
             return None;
@@ -80,25 +85,79 @@ impl Schedule {
         self.next = now + self.period.unwrap_or_default();
         Some(lease)
     }
+
+    /// Says how the run it gave last went: one that failed is due again.
+    pub fn finished(&mut self, done: bool) {
+        self.failed = !done;
+    }
 }
 
-/// Runs `run` on whichever replica holds `schedule`'s job, as the schedule says, for as long as the runtime runs.
-pub fn spawn<F, Fut>(db: PgPool, replica: Uuid, mut schedule: Schedule, run: F)
-where
-    F: Fn(Lease) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
-{
-    tokio::spawn(async move {
-        let every = schedule.period.map_or(TAKE_EVERY, |p| p.min(TAKE_EVERY));
-        let mut ticks = tokio::time::interval(every);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            if let Some(lease) = schedule.due(&db, replica).await {
-                run(lease).await;
-            }
+/// The job runs this replica has going, so it can stop them before it releases their leases (ADR 38: stopping by
+/// choice has no overlap with the replica that takes over).
+pub struct Runs {
+    stop: watch::Sender<bool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Default for Runs {
+    fn default() -> Self {
+        Self {
+            stop: watch::channel(false).0,
+            tasks: Mutex::default(),
         }
-    });
+    }
+}
+
+/// This process's job runs.
+pub static RUNS: LazyLock<Runs> = LazyLock::new(Runs::default);
+
+impl Runs {
+    /// Runs `run` on whichever replica holds `schedule`'s job, as the schedule says, until the runs are stopped. `run`
+    /// says whether it did what it had to; one that didn't is tried again.
+    pub fn spawn<F, Fut>(&self, db: PgPool, replica: Uuid, mut schedule: Schedule, run: F)
+    where
+        F: Fn(Lease) -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send,
+    {
+        let mut stop = self.stop.subscribe();
+        let task = tokio::spawn(async move {
+            let every = schedule.period.map_or(TAKE_EVERY, |p| p.min(TAKE_EVERY));
+            let mut ticks = tokio::time::interval(every);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticks.tick() => {}
+                    () = stopped(&mut stop) => return,
+                }
+                let Some(lease) = schedule.due(&db, replica).await else {
+                    continue;
+                };
+                tokio::select! {
+                    done = run(lease) => schedule.finished(done),
+                    () = stopped(&mut stop) => return,
+                }
+            }
+        });
+        self.tasks.lock().unwrap().push(task);
+    }
+
+    /// Stops the runs: none starts again, and those going are cancelled. Waits for them to stop, for up to `within`.
+    pub async fn stop(&self, within: Duration) {
+        self.stop.send_replace(true);
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        if tokio::time::timeout(within, futures::future::join_all(tasks))
+            .await
+            .is_err()
+        {
+            tracing::warn!("job runs didn't stop in time; their leases are released anyway");
+        }
+    }
+}
+
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stopped| *stopped).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Runs `run` every `period` on whichever replica holds `job`'s lease, and on taking it.
@@ -108,13 +167,20 @@ where
     Fut: Future<Output = ()> + Send,
 {
     let held = state.clone();
-    spawn(
+    RUNS.spawn(
         state.db.clone(),
         state.replica,
         Schedule::new(job, Some(period)),
-        move |lease| run(held.clone(), lease),
+        move |lease| {
+            let run = run(held.clone(), lease);
+            async move {
+                run.await;
+                true
+            }
+        },
     );
 }
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -247,5 +313,57 @@ mod tests {
             listener.due(&db, a).await.is_none(),
             "startup wrote it already"
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn a_run_that_failed_is_tried_again_under_the_same_lease(db: PgPool) {
+        let a = replica(&db).await;
+        let mut listener = Schedule::new(Job::Listener, None);
+        let first = listener.due(&db, a).await.unwrap();
+        listener.finished(false);
+        let again = listener.due(&db, a).await.expect("tried again");
+        assert_eq!(again.epoch, first.epoch);
+        listener.finished(true);
+        assert!(
+            listener.due(&db, a).await.is_none(),
+            "written once it worked"
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn stopping_cancels_the_runs_going_before_it_returns(db: PgPool) {
+        let a = replica(&db).await;
+        let runs = Runs::default();
+        let (started, mut running) = tokio::sync::mpsc::channel::<()>(1);
+        let (dropped, gone) = tokio::sync::oneshot::channel::<()>();
+        let dropped = std::sync::Arc::new(Mutex::new(Some(dropped)));
+        runs.spawn(
+            db.clone(),
+            a,
+            Schedule::new(Job::Room, Some(Duration::ZERO)),
+            move |_| {
+                let (started, dropped) = (started.clone(), dropped.clone());
+                async move {
+                    // Tells the test it's gone once the run is dropped, as cancelling does.
+                    struct OnDrop(std::sync::Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
+                    impl Drop for OnDrop {
+                        fn drop(&mut self) {
+                            if let Some(tx) = self.0.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    let _guard = OnDrop(dropped);
+                    let _ = started.send(()).await;
+                    std::future::pending::<bool>().await
+                }
+            },
+        );
+        running.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), runs.stop(Duration::from_secs(5)))
+            .await
+            .expect("stopped in time");
+        gone.await.expect("the run going was cancelled");
+        assert!(runs.tasks.lock().unwrap().is_empty());
     }
 }

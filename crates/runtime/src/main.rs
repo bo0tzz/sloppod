@@ -324,16 +324,20 @@ async fn main() -> anyhow::Result<()> {
             Some(lease) => jobs::Schedule::ran(jobs::Job::Listener, None, lease.epoch),
             None => jobs::Schedule::new(jobs::Job::Listener, None),
         };
-        jobs::spawn(state.db.clone(), state.replica, schedule, move |lease| {
+        jobs::RUNS.spawn(state.db.clone(), state.replica, schedule, move |lease| {
             let state = state.clone();
             async move {
                 if !lease.current().await {
-                    return;
+                    return true;
                 }
                 match state.install_listener().await {
-                    Ok(()) => tracing::info!(epoch = lease.epoch, "wrote the egress listener"),
+                    Ok(()) => {
+                        tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+                        true
+                    }
                     Err(e) => {
-                        tracing::error!(error = %format!("{e:#}"), "installing the egress listener")
+                        tracing::error!(error = %format!("{e:#}"), "installing the egress listener; trying again");
+                        false
                     }
                 }
             }
@@ -564,10 +568,11 @@ async fn stopping(state: &AppState) {
         _ = tokio::signal::ctrl_c() => {}
     }
     // Alongside, so a slow database doesn't eat into the time model answers have to finish. Draining first, so the
-    // replica takes no job back after releasing them.
+    // replica takes no job back; its job runs stop before their leases go, so the next holder's don't overlap them.
     let (db, replica) = (state.db.clone(), state.replica);
-    tokio::spawn(async move {
+    let handoff = tokio::spawn(async move {
         replicas::drain(db.clone(), replica).await;
+        jobs::RUNS.stop(Duration::from_secs(5)).await;
         jobs::release(&db, replica).await;
     });
     let open = state.inference_streams.open();
@@ -579,6 +584,8 @@ async fn stopping(state: &AppState) {
             "stopping with model answers still in flight; their agents try them again"
         );
     }
+    // Before the replica deregisters, which frees its leases too.
+    let _ = handoff.await;
 }
 
 /// How long nothing needs a session before the hub drops its live state (ADR 38).

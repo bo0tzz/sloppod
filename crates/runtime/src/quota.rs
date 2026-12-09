@@ -75,27 +75,17 @@ pub fn announce_resets(state: &AppState) {
             };
             // However it woke: what's planned next is listed as it stands then, which no longer shows a reset that
             // has passed, so a reset that passed meanwhile is announced now or never.
-            // Every replica tells its own UIs; the replica that holds the job (ADR 38) records the event, once.
+            // Every replica plans the resets and tells its own UIs; the first to record a reset announces it (ADR 38),
+            // so it's announced once, by whichever replica is alive to see it pass.
             let now = Utc::now();
-            let due: Vec<_> = due(&planned, now).collect();
-            let lease = if due.is_empty() {
-                None
-            } else {
-                sloppod_db::jobs::Lease::take(
-                    &state.db,
-                    state.replica,
-                    sloppod_db::jobs::Job::QuotaResets,
-                )
-                .await
-            };
-            for (owner, quota) in due {
-                let events = passed(owner, quota, now);
-                if !events.is_empty()
-                    && let Some(lease) = &lease
-                    && lease.current().await
-                {
-                    for event in events {
-                        state.events.emit_unattached(event);
+            for (owner, quota) in due(&planned, now) {
+                for (what, at, event) in passed(owner, quota, now) {
+                    match reset_announced(&state.db, quota.credential_id, &what, at).await {
+                        Ok(true) => state.events.emit_unattached(event),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "recording a quota reset as announced")
+                        }
                     }
                 }
                 if let Ok(fresh) = for_credential(&state.db, quota.credential_id, now).await {
@@ -117,23 +107,31 @@ fn due(planned: &[(String, Quota)], now: DateTime<Utc>) -> impl Iterator<Item = 
 }
 
 /// What a planned quota's resets that passed by `now` were: each window starting over, and its limit ending.
-fn passed(owner: &str, quota: &Quota, now: DateTime<Utc>) -> Vec<Event> {
+/// Each with what reset (the window, or `limit`) and when, which it's announced once by.
+fn passed(owner: &str, quota: &Quota, now: DateTime<Utc>) -> Vec<(String, DateTime<Utc>, Event)> {
     let over = |at: &Option<String>| {
         at.as_deref()
             .and_then(|at| at.parse::<DateTime<Utc>>().ok())
-            .is_some_and(|at| at <= now)
+            .filter(|at| *at <= now)
     };
     let (id, kind, name) = (quota.credential_id, &quota.kind, &quota.name);
-    let mut passed: Vec<Event> = quota
+    let mut passed: Vec<_> = quota
         .windows
         .iter()
-        .filter(|w| over(&w.resets_at))
-        .map(|w| events::quota_reset(owner, id, kind, name, &w.window))
+        .filter_map(|w| {
+            let at = over(&w.resets_at)?;
+            Some((
+                w.window.clone(),
+                at,
+                events::quota_reset(owner, id, kind, name, &w.window),
+            ))
+        })
         .collect();
-    if quota.limited && over(&quota.resets_at) {
-        passed.push(events::quota_limited(
-            owner, id, kind, name, false, "reset", None,
-        ));
+    if quota.limited
+        && let Some(at) = over(&quota.resets_at)
+    {
+        let event = events::quota_limited(owner, id, kind, name, false, "reset", None);
+        passed.push(("limit".to_owned(), at, event));
     }
     passed
 }
@@ -311,10 +309,14 @@ mod tests {
         });
         assert!(passed("dev", &limited, at("2026-11-03T11:59:00Z")).is_empty());
 
-        let events: Vec<_> = passed("dev", &limited, at("2026-11-03T12:00:01Z"))
+        let passed = passed("dev", &limited, at("2026-11-03T12:00:01Z"));
+        let what: Vec<_> = passed
             .iter()
-            .map(|e| e.attributes())
+            .map(|(what, at, _)| (what.as_str(), *at))
             .collect();
+        let noon = at("2026-11-03T12:00:00Z");
+        assert_eq!(what, [("five_hour", noon), ("limit", noon)]);
+        let events: Vec<_> = passed.iter().map(|(_, _, e)| e.attributes()).collect();
         assert_eq!(events.len(), 2, "the five-hour window and the limit");
         assert_eq!(events[0]["sloppod.quota.window"].as_str(), "five_hour");
         assert_eq!(events[0]["sloppod.credential.owner"].as_str(), "dev");

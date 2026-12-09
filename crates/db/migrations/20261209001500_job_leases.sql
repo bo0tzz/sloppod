@@ -7,3 +7,13 @@ create table job_leases (
     epoch bigint not null default 0,
     claimed_at timestamptz not null default now()
 );
+
+-- Each quota reset announced (ADR 38): every replica plans the resets and wakes for them, and the first to record one
+-- here announces it, so it's announced once however many replicas saw it pass, and by whichever is alive. `what` is
+-- the window, or `limit` for the end of a limit.
+create table quota_resets_announced (
+    credential_id uuid not null,
+    what text not null,
+    resets_at timestamptz not null,
+    primary key (credential_id, what, resets_at)
+);

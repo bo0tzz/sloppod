@@ -339,6 +339,29 @@ pub async fn list(db: &PgPool, owner: &str, now: DateTime<Utc>) -> sqlx::Result<
     Ok(rows.into_iter().map(|row| row.into_quota(now)).collect())
 }
 
+/// Records that a quota's reset (`what`: a window, or `limit`) at `resets_at` is announced; says whether this is the
+/// first to, which announces it. Receipts a week old are dropped as it goes.
+pub async fn reset_announced(
+    db: &PgPool,
+    credential: Uuid,
+    what: &str,
+    resets_at: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    sqlx::query("delete from quota_resets_announced where resets_at < now() - interval '7 days'")
+        .execute(db)
+        .await?;
+    let first = sqlx::query(
+        "insert into quota_resets_announced (credential_id, what, resets_at) values ($1, $2, $3)
+         on conflict do nothing",
+    )
+    .bind(credential)
+    .bind(what)
+    .bind(resets_at)
+    .execute(db)
+    .await?;
+    Ok(first.rows_affected() > 0)
+}
+
 /// Every quota that has been reported, with its credential's owner, as it stands at `now`.
 pub async fn all(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<(String, Quota)>> {
     #[derive(sqlx::FromRow)]
@@ -633,5 +656,28 @@ mod tests {
             }
         );
         assert_eq!(after.windows[1].utilization, Some(0.7));
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_is_announced_by_the_first_replica_to_record_it(db: PgPool) {
+        let (credential, at) = (Uuid::now_v7(), Utc::now());
+        assert!(
+            reset_announced(&db, credential, "five_hour", at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reset_announced(&db, credential, "five_hour", at)
+                .await
+                .unwrap(),
+            "another replica saw it too"
+        );
+        assert!(reset_announced(&db, credential, "limit", at).await.unwrap());
+        let next = at + Duration::hours(5);
+        assert!(
+            reset_announced(&db, credential, "five_hour", next)
+                .await
+                .unwrap()
+        );
     }
 }
