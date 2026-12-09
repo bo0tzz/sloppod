@@ -556,6 +556,9 @@ pub struct Live {
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
     heard_at: StdMutex<Option<DateTime<Utc>>>,
+    /// `Session::heard_at` as its UIs were last given it: when the agent was last heard from, its commands last seen
+    /// running or its turn last started or carried on, to [`HEARD_SHOWN_EVERY`].
+    heard_shown: StdMutex<Option<DateTime<Utc>>>,
     /// The agent's running commands, as its supervisor last said; `None` until it says, and from supervisors that
     /// don't. Apart from `state`, so the session can be read while that's held (#413).
     commands: StdMutex<Option<RunningCommands>>,
@@ -617,6 +620,10 @@ const DOING_MESSAGE_CHARS: usize = 200;
 /// and tool calls is one push a second at most.
 const DOING_PUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How far `Session::heard_at` may lag the agent: a UI tells a turn with no word from the agent in minutes, so it
+/// needn't be pushed and stored with every update.
+const HEARD_SHOWN_EVERY: chrono::TimeDelta = chrono::TimeDelta::seconds(30);
+
 /// How often a session's live fields may be stored (ADR 38): no more often than its pushes gather them.
 const LIVE_STORE_EVERY: std::time::Duration = DOING_PUSH_EVERY;
 
@@ -665,7 +672,20 @@ impl Live {
                 .as_ref()
                 .map(Doing::to_api),
             queued: *self.queued.lock().expect("hub lock"),
+            heard_at: self.heard_shown.lock().expect("hub lock").map(event_time),
         }
+    }
+
+    /// Notes that the agent was heard from, or its turn started or carried on, at `now`, for `Session::heard_at`.
+    /// Says whether that changes what its UIs were given, which it does at a turn's start (`turn`) and otherwise once
+    /// that is [`HEARD_SHOWN_EVERY`] old.
+    fn heard(&self, now: DateTime<Utc>, turn: bool) -> bool {
+        let mut shown = self.heard_shown.lock().expect("hub lock");
+        if !turn && shown.is_some_and(|at| now - at < HEARD_SHOWN_EVERY) {
+            return false;
+        }
+        *shown = Some(now);
+        true
     }
 
     /// Stores the session's live fields for every replica's reads (ADR 38) if they changed, at most once every
@@ -1040,7 +1060,12 @@ impl Hub {
     }
 
     fn heard_from_agent(&self, id: Uuid) {
-        *self.live(id).heard_at.lock().expect("hub lock") = Some(self.now());
+        let live = self.live(id);
+        let now = self.now();
+        *live.heard_at.lock().expect("hub lock") = Some(now);
+        if live.heard(now, false) {
+            self.push_soon(id);
+        }
     }
 
     /// Takes back the session's declaration that it's done (`finish_session`): whatever reaches the agent after it may
@@ -1231,6 +1256,7 @@ impl Hub {
                     reports: Mutex::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
+                    heard_shown: StdMutex::default(),
                     commands: StdMutex::default(),
                     commands_asked: StdMutex::default(),
                     asks: StdMutex::default(),
@@ -1346,6 +1372,10 @@ impl Hub {
 
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
+        // A turn that starts, or carries on after a question, starts its quiet afresh (`Session::heard_at`).
+        if phase == Phase::Working {
+            self.live(id).heard(self.now(), true);
+        }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
         if let Some(row) = self.store.set_phase(id, phase).await? {
@@ -1638,15 +1668,19 @@ impl Hub {
             let now = Some(RunningCommands { running, lines });
             let mut commands = live.commands.lock().expect("hub lock");
             // Running now, or until now: a silent turn's silence counts from no earlier than this report.
-            if running > 0 || commands.as_ref().is_some_and(|c| c.running > 0) {
+            let busy = running > 0 || commands.as_ref().is_some_and(|c| c.running > 0);
+            if busy {
                 state.busy_at = Some(tokio::time::Instant::now());
             }
             let changed = *commands != now;
             *commands = now;
-            changed
+            // A command the agent waits on is word enough from it (`Session::heard_at`).
+            (changed, busy && live.heard(self.now(), false))
         };
-        if changed {
-            self.broadcast_session(id).await;
+        match changed {
+            (true, _) => self.broadcast_session(id).await,
+            (false, true) => self.push_soon(id),
+            (false, false) => {}
         }
     }
 

@@ -20,6 +20,7 @@ sloppod-github = { path = "crates/github" }
 sloppod-lifecycle = { path = "crates/lifecycle" }
 sloppod-observe = { path = "crates/observe" }
 sloppod-protocol = { path = "crates/protocol" }
+sloppod-proposals = { path = "crates/proposals" }
 sloppod-provisions = { path = "crates/provisions" }
 sloppod-session = { path = "crates/session" }
 sloppod-state = { path = "crates/state" }

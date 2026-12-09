@@ -5,7 +5,7 @@
   import { CONTEXT_FULL, tokens } from '#lib/format.ts';
   import { api } from '#lib/api.ts';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
-  import { queuedText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
+  import { queuedText, quietMinutes, quietText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
   import AttachmentList from './AttachmentList.svelte';
@@ -28,6 +28,13 @@
   // While a turn runs, sending queues the message for the next turn; each queued message can be steered in,
   // edited or removed.
   const working = $derived(!queued && view.turnRunning);
+  let now = $state(Date.now());
+  $effect(() => {
+    const timer = setInterval(() => (now = Date.now()), 30_000);
+    return () => clearInterval(timer);
+  });
+  // `now` ticks it; the clock is read afresh, so a session pushed between ticks is measured from now.
+  const quiet = $derived.by(() => (void now, working ? quietMinutes(view.session ?? undefined, Date.now()) : null));
   let steeringId = $state<string | null>(null);
   let removingId = $state<string | null>(null);
 
@@ -292,6 +299,19 @@
         </li>
       {/each}
     </ul>
+  </div>
+{/if}
+
+{#if quiet !== null}
+  <div class="border-light-200 shrink-0 border-t px-3 pt-2" data-testid="agent-quiet">
+    <div class="bg-warning/10 mx-auto flex w-full max-w-3xl items-center gap-2 rounded-xl px-3 py-1.5 text-sm">
+      <span class="text-warning-700 min-w-0 grow">
+        {quietText(quiet)}{view.session?.doing?.kind === 'tool' ? ` (last: ${view.session.doing.text})` : ''}.
+      </span>
+      <Button size="tiny" shape="round" variant="outline" color="danger" leadingIcon={mdiStop} onclick={() => view.cancel()}>
+        Stop
+      </Button>
+    </div>
   </div>
 {/if}
 

@@ -298,6 +298,11 @@ pub mod api {
         /// How many messages wait behind the running turn.
         #[serde(default)]
         pub queued: usize,
+        /// When its agent was last heard from (an update, or its commands running by its supervisor's count), or its
+        /// turn last started or carried on after a question, if later; kept live like `doing`, to within 30 s. A UI
+        /// tells a running turn with no word from the agent for minutes by it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub heard_at: Option<String>,
         /// The work item the session is for (ADR 30): one its open session link completes, still open or active.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub work_item: Option<WorkItemRef>,

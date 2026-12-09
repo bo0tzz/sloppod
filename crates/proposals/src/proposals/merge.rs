@@ -148,7 +148,7 @@ impl ProposalKind for Merge {
 
 /// How long carrying one out waits for a push to its head that may still be landing, and how often it looks.
 #[derive(Clone, Copy)]
-pub(crate) struct Settling {
+pub struct Settling {
     pub every: Duration,
     pub for_at_most: Duration,
 }
@@ -194,7 +194,7 @@ async fn check_mergeable(app: &GitHubApp, repo: &str, number: u64, pull: &Value)
 /// reviewed, which has to be the head now. Prepared again from its own payload (it moved, `head_sha`), it takes the
 /// head as it is, keeping the title and body it showed while the head hasn't moved, and `reviewed_sha`, the head last
 /// approved, which the change is shown against.
-pub(crate) async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<Value> {
+pub async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<Value> {
     let Some(number) = arguments["number"].as_u64() else {
         return Err(Error::new("say which pull request with `number`"));
     };
@@ -292,7 +292,7 @@ fn by_file(diff: &str) -> Vec<(String, String)> {
 
 /// How the change `after` differs from the change `before`, as a unified diff of each file's part of them: the lines
 /// of a file's diff that were added or dropped. Empty when the change is the same.
-pub(crate) fn interdiff(before: &str, after: &str) -> String {
+pub fn interdiff(before: &str, after: &str) -> String {
     let (before, after) = (by_file(before), by_file(after));
     let mut headers: Vec<&String> = after.iter().map(|(header, _)| header).collect();
     for (header, _) in &before {
@@ -341,7 +341,7 @@ pub(crate) fn interdiff(before: &str, after: &str) -> String {
 /// Sets the pull request to merge at the proposed head, if that's still its head, once no push to it may still be
 /// landing (`GitHubApp::enable_auto_merge_held`): one let through lately is waited out, for at most `settling`.
 /// Records the change's fingerprint, which a later push is compared with (#106).
-pub(crate) async fn set_to_merge(
+pub async fn set_to_merge(
     app: &GitHubApp,
     pushes: &dyn PushLog,
     payload: &Value,
