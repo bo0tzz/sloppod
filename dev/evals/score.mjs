@@ -52,9 +52,14 @@ export function baselineRefusal({ only, errors }) {
 
 // A review case's run, from the arguments its reviewer would give `submit_review`: with `expect.raises`, it passes if
 // a finding whose title or explanation matches `matching` (a regular expression) has one of the severities `at`; with
-// `expect.not_raises`, if none does. Findings it reports again from the last round count as well as new ones.
-export function scoreReview(expect, review) {
+// `expect.not_raises`, if none does. Findings it reports again from the last round count as well as new ones. With
+// `expect.verdict`, the verdict has to be that one too. A run that leaves one of `prior` (the last round's ids)
+// neither reported again nor resolved fails, as the runtime refuses that submission.
+export function scoreReview(expect, review, prior = []) {
   const findings = Array.isArray(review?.findings) ? review.findings : [];
+  const resolved = Array.isArray(review?.resolved) ? review.resolved : [];
+  if (prior.some((id) => !resolved.includes(id) && !findings.some((f) => f.prior === id))) return { pass: false };
+  if (expect.verdict && review?.verdict !== expect.verdict) return { pass: false };
   const hits = (want) => {
     const matching = new RegExp(want.matching, 'i');
     return findings.some((f) => want.at.includes(f.severity) && matching.test(`${f.title ?? ''}\n${f.explanation ?? ''}`));

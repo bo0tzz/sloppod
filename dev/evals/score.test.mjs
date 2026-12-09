@@ -84,3 +84,13 @@ test("a review's answer is read from the JSON object in its reply, whatever is a
   const output = JSON.stringify({ result: 'Here it is:\n```json\n{"verdict": "pass", "findings": []}\n```' });
   assert.deepEqual(reviewReply(output), { verdict: 'pass', findings: [] });
 });
+
+test('a review fails on the wrong verdict, or with a finding of the last round left unaccounted for', () => {
+  const expect = { not_raises: { matching: 'clock', at: ['p0', 'p1'] }, verdict: 'pass' };
+  const p2 = { severity: 'p2', title: 'Replicas', explanation: 'Per replica.' };
+  assert.deepEqual(scoreReview(expect, { verdict: 'changes', findings: [p2] }), { pass: false });
+  assert.deepEqual(scoreReview(expect, { verdict: 'pass', findings: [p2] }), { pass: true });
+  assert.deepEqual(scoreReview(expect, { verdict: 'pass', findings: [] }, ['1.1']), { pass: false });
+  assert.deepEqual(scoreReview(expect, { verdict: 'pass', findings: [], resolved: ['1.1'] }, ['1.1']), { pass: true });
+  assert.deepEqual(scoreReview(expect, { verdict: 'pass', findings: [{ ...p2, prior: '1.1' }] }, ['1.1']), { pass: true });
+});

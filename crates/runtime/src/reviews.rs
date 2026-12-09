@@ -708,13 +708,14 @@ pub(crate) fn next_round_prompt(
          Your checkout has been moved there, and `git diff {previous_sha}..{head_sha}` shows what changed since your \
          last review (if `git rev-parse HEAD` says otherwise, `git fetch origin {head} && git checkout --detach {head_sha}`).{whole}\n\n\
          This round judges the fixes, not the change anew. Check each finding below against the code at {head_sha}. \
-         List in `resolved` the ids of those that no longer hold: fixed, or answered convincingly by a reply. A fix \
-         that leaves only a narrower case than the finding was about resolves it too; what's left is a new p2 at most. \
-         Report again each that still holds, naming its id in `prior`, at the severity it deserves now. Then read what \
-         changed since for what the fixes broke. Don't hunt through the rest of the change again: the last review set \
-         the bar, so raise as new only p0 or p1 findings the new commits bring in, on lines that changed since. A new \
-         edge case in code a fix added is a p2 unless a user would plausibly hit it; when that's all you find, the \
-         verdict is `pass`. Zero new findings is the expected outcome when the new commits are sound.{decided}\n\n\
+         List in `resolved` the ids of those that no longer hold: fixed, or answered convincingly by a reply. Where \
+         a fix leaves a narrower case than the finding was about, rank what's left by its own stakes: if users would \
+         still plausibly hit it, report the finding again; if only an unusual combination would, resolve it. Report \
+         again each that still holds, naming its id in `prior`, at the severity it deserves now. Then read what changed \
+         since for what the fixes broke. Don't hunt through the rest of the change again: the last review set the bar. \
+         Raise as new only what the new commits bring in, on lines that changed since: p0 or p1 when a user would \
+         plausibly hit it, and otherwise, if it's worth noting at all, a p2, which goes to the author with the verdict as \
+         an optional point. When nothing p0 or p1 is left, the verdict is `pass`. Zero new findings is the expected outcome when the new commits are sound.{decided}\n\n\
          {}\n\n\
          Your findings from the last round:\n\n{}{replies}",
         described(subject),
@@ -1743,7 +1744,7 @@ mod tests {
         };
         let next = next_round_prompt(&subject, 2, &round("e00", "changes"), None, None);
         assert!(next.contains("judges the fixes, not the change anew"));
-        assert!(next.contains("leaves only a narrower case"));
+        assert!(next.contains("rank what's left by its own stakes"));
         assert!(next.contains("the verdict is `pass`"));
         assert!(INSTRUCTIONS.contains("p2s alone are a pass"));
     }

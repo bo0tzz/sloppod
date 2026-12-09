@@ -208,6 +208,11 @@ fn each_case_is_well_formed() {
                 wants("raises") || wants("not_raises"),
                 "review case {id} expects raises or not_raises, each {{matching, at}}"
             );
+            assert!(
+                expect["verdict"].is_null()
+                    || matches!(expect["verdict"].as_str(), Some("pass" | "changes")),
+                "review case {id} expects the verdict pass or changes"
+            );
             review_prompt(case);
         } else {
             let messages = case["messages"].as_array();

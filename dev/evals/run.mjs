@@ -115,7 +115,8 @@ async function runReview(c) {
     return { pass: false, detail: `not JSON: ${output.slice(0, 300)}` };
   }
   const shown = (review.findings ?? []).map((f) => `[${f.prior ?? 'new'}] ${f.severity} ${f.title}`);
-  return { ...scoreReview(c.expect, review), detail: `${review.verdict}; resolved [${review.resolved ?? []}]; ${shown.join('; ')}` };
+  const prior = (c.review.previous?.findings ?? []).map((f) => f.id);
+  return { ...scoreReview(c.expect, review, prior), detail: `${review.verdict}; resolved [${review.resolved ?? []}]; ${shown.join('; ')}` };
 }
 
 async function pool(jobs, size) {
