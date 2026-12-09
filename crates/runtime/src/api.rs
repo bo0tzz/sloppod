@@ -346,11 +346,8 @@ async fn list_sessions(
     State(state): State<AppState>,
     User(user): User,
 ) -> ApiResult<impl IntoResponse> {
-    let mut sessions = Vec::new();
-    for row in db::list_sessions(&state.db, &user).await? {
-        sessions.push(state.hub.session_api(&row).await);
-    }
-    Ok(Json(sessions))
+    let rows = db::list_sessions(&state.db, &user).await?;
+    Ok(Json(state.hub.sessions_api(&rows).await))
 }
 
 async fn get_session(

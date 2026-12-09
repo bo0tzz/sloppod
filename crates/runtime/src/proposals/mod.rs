@@ -395,8 +395,9 @@ pub async fn follow_undecided(state: AppState) {
     }
 }
 
-/// Follows what moved under one undecided proposal. One that passed review goes through another round if its change
-/// isn't the one reviewed any more; one with changes requested waits for its author's `request_review` as before.
+/// Follows what moved under one undecided proposal. One that was reviewed and waits for the user is held for its author,
+/// with changes requested, once its change isn't the one reviewed any more; one with changes requested already is. Their
+/// `request_review` says which version they mean, and starts its round.
 pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Result<()> {
     let Some(kind) = state.proposals.get(&proposal.kind).cloned() else {
         return Ok(());
@@ -415,16 +416,17 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         if !acts_as_proposed(kind_ref, &context, &current.payload) {
             return Ok(None);
         }
-        let moved = match followed(kind_ref, &context, &current.payload)
+        let (moved, pushed) = match followed(kind_ref, &context, &current.payload)
             .await
             .map_err(|e| anyhow::anyhow!(e.0))?
         {
-            None if current.status == ProposalStatus::Pending => {
+            None if current.status == ProposalStatus::Pending => (
                 pushed_to(kind_ref, &context, &current.payload)
                     .await
-                    .map_err(|e| anyhow::anyhow!(e.0))?
-            }
-            moved => moved,
+                    .map_err(|e| anyhow::anyhow!(e.0))?,
+                true,
+            ),
+            moved => (moved, false),
         };
         let Some((payload, followed)) = moved else {
             return Ok(None);
@@ -440,21 +442,22 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
                 (
                     ProposalStatus::ChangesRequested,
                     current.payload.clone(),
-                    (followed, None),
+                    (followed, false),
                 )
             }));
         }
-        let subject = kind_ref.review_subject(&payload);
         let reviewed = !db::reviews(&state.db, current.id).await?.is_empty();
-        let again = subject.is_some()
-            && reviewed_again(current.status, followed.same_change, reviewed)
+        let held = kind_ref.review_subject(&payload).is_some()
+            && held_for_author(current.status, followed.same_change, reviewed)
             && reviews::available(state, &session.owner).await?;
-        let to = if again {
-            ProposalStatus::InReview
-        } else {
-            current.status
+        // Held after a push, it keeps the pins reviewed (nothing was written to GitHub to follow it), so its author's
+        // `request_review` finds what moved since, in any branch of a stack; a base it followed is kept followed.
+        let (to, payload) = match (held, pushed) {
+            (true, true) => (ProposalStatus::ChangesRequested, current.payload.clone()),
+            (true, false) => (ProposalStatus::ChangesRequested, payload),
+            (false, _) => (current.status, payload),
         };
-        Ok(Some((to, payload, (followed, subject.filter(|_| again)))))
+        Ok(Some((to, payload, (followed, held))))
     })
     .await?;
     if let Some((base, found)) = conflict.into_inner().unwrap() {
@@ -463,7 +466,7 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         }
         return Ok(());
     }
-    let Some((row, was, (followed, again))) = followed_up else {
+    let Some((row, was, (followed, held))) = followed_up else {
         // Decided, withdrawn or sent to another round meanwhile, or nothing moved.
         return Ok(());
     };
@@ -478,10 +481,13 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         state.hub.notify(proposal.session_id, notice).await;
         return Ok(());
     }
+    if held {
+        let notice = held_notice(row.id, &kind.summary(&row.payload), &followed.note);
+        state.hub.notify(proposal.session_id, notice).await;
+        return Ok(());
+    }
     // Read later, maybe after the session withdrew it: it says what happened, not what the proposal is now.
-    let next = if again.is_some() {
-        " Its change isn't the one that was reviewed any more, so it went back to review; you'll be told how that goes."
-    } else if was == ProposalStatus::ChangesRequested {
+    let next = if was == ProposalStatus::ChangesRequested {
         " Your next `request_review` reviews it as it is now."
     } else {
         " Unless you've withdrawn it since, it waits for the user as before: there's nothing to propose again."
@@ -498,23 +504,19 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
             ),
         )
         .await;
-    if let Some(subject) = again
-        && let Err(e) = reviews::review_again(state, &row, &subject, &followed.note).await
-    {
-        tracing::warn!(proposal = %row.id, error = %e, "starting a review after the proposal moved");
-        if let Some(row) = db::move_proposal(
-            &state.db,
-            row.id,
-            ProposalStatus::InReview,
-            ProposalStatus::Pending,
-            None,
-        )
-        .await?
-        {
-            state.hub.broadcast_proposal(&row.to_api());
-        }
-    }
     Ok(())
+}
+
+/// What the author of a reviewed proposal that waited for the user is told once its change moved. It's held from the
+/// user until they say which version they mean: a review round, and the user's attention, for every push of a change
+/// still in the works was what made a proposal flip in and out of the user's list.
+fn held_notice(id: Uuid, summary: &str, note: &str) -> String {
+    format!(
+        "sloppod: your proposal {id} ({summary}) moved: {note}. It had been reviewed, and the user only sees what was \
+         reviewed, so it's held from them with changes requested. Once its branch holds the version you mean, call \
+         `request_review` with its id (with an `update` if the title or description no longer fit) for a review round \
+         of what changed. Don't withdraw it or propose it again."
+    )
 }
 
 /// Withdraws an undecided proposal whose change no longer merges cleanly into what it's proposed onto (#535): approved,
@@ -592,9 +594,9 @@ pub(crate) async fn withdrawn(state: &AppState, row: &db::ProposalRow) {
     }
 }
 
-/// Whether a proposal that moved by itself goes through review again: one that was reviewed and waits for the user, if
-/// its change isn't the one reviewed any more. One with changes requested goes when its author asks.
-fn reviewed_again(status: ProposalStatus, same_change: bool, reviewed: bool) -> bool {
+/// Whether a proposal that moved is held for its author: one that was reviewed and waits for the user, if its change
+/// isn't the one reviewed any more. One with changes requested already is.
+fn held_for_author(status: ProposalStatus, same_change: bool, reviewed: bool) -> bool {
     status == ProposalStatus::Pending && reviewed && !same_change
 }
 
@@ -1853,15 +1855,23 @@ mod tests {
     }
 
     #[test]
-    fn a_reviewed_proposal_whose_change_moved_is_reviewed_again() {
+    fn a_reviewed_proposal_whose_change_moved_is_held_for_its_author() {
         use ProposalStatus::*;
-        // The same change, as a merge commit or a clean squash leaves it, keeps its review; any other is looked at again.
-        assert!(reviewed_again(Pending, false, true));
-        assert!(!reviewed_again(Pending, true, true));
+        // The same change, as a merge commit or a clean squash leaves it, keeps its review; any other waits for its author.
+        assert!(held_for_author(Pending, false, true));
+        assert!(!held_for_author(Pending, true, true));
         // Not reviewed before, the user sees it as it is now.
-        assert!(!reviewed_again(Pending, false, false));
-        // The author's next request_review takes it.
-        assert!(!reviewed_again(ChangesRequested, false, true));
+        assert!(!held_for_author(Pending, false, false));
+        // Already held: the author's next request_review takes it.
+        assert!(!held_for_author(ChangesRequested, false, true));
+    }
+
+    #[test]
+    fn an_author_hears_its_pushed_proposal_waits_for_its_request_review() {
+        let notice = held_notice(Uuid::nil(), "pull request \"Fix\"", "`sloppod/a` moved");
+        assert!(notice.contains("held from them"), "{notice}");
+        assert!(notice.contains("`request_review` with its id"), "{notice}");
+        assert!(notice.contains("Don't withdraw it"), "{notice}");
     }
 
     #[test]
@@ -2421,7 +2431,7 @@ mod tests {
             !followed.same_change,
             "a push is a change nobody has reviewed"
         );
-        assert!(reviewed_again(
+        assert!(held_for_author(
             ProposalStatus::Pending,
             followed.same_change,
             true

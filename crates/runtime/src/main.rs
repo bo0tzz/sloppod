@@ -503,6 +503,20 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 every.tick().await;
                 lifecycle::park_settled(&state).await;
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(
+                state
+                    .config
+                    .wait_tick
+                    .unwrap_or(std::time::Duration::from_secs(30)),
+            );
+            loop {
+                every.tick().await;
                 waits::park(&state).await;
             }
         });

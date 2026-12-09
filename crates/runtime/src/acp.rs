@@ -331,16 +331,20 @@ impl Conn {
         let sessions = db::list_sessions(&self.state.db, &self.user)
             .await
             .map_err(RpcError::internal)?;
-        let mut listed = Vec::new();
-        for s in &sessions {
-            listed.push(json!({
-                "sessionId": s.id,
-                "cwd": "/",
-                "title": s.title,
-                "updatedAt": s.updated_at.to_rfc3339(),
-                "_meta": {"sloppod": self.state.hub.session_api(s).await},
-            }));
-        }
+        let shown = self.state.hub.sessions_api(&sessions).await;
+        let listed: Vec<Value> = sessions
+            .iter()
+            .zip(shown)
+            .map(|(s, shown)| {
+                json!({
+                    "sessionId": s.id,
+                    "cwd": "/",
+                    "title": s.title,
+                    "updatedAt": s.updated_at.to_rfc3339(),
+                    "_meta": {"sloppod": shown},
+                })
+            })
+            .collect();
         Ok(json!({"sessions": listed}))
     }
 

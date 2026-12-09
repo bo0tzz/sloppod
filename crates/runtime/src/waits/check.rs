@@ -844,9 +844,9 @@ base64 -w0 < "$f""#;
         .map_err(|e| format!("reading {path}: {e}"))
 }
 
-/// Runs the checks that are due, every [`EVERY`], a few at once.
+/// Runs the checks that are due, every [`EVERY`] (or `wait_tick`), a few at once.
 pub async fn run_due(state: AppState) {
-    let mut every = tokio::time::interval(EVERY);
+    let mut every = tokio::time::interval(state.config.wait_tick.unwrap_or(EVERY));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         every.tick().await;

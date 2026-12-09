@@ -494,7 +494,7 @@ fn review_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "verdict": {"type": "string", "enum": ["pass", "changes"], "description": "`changes` when the author should fix something before a human looks, `pass` otherwise; never `pass` with a p0"},
+                    "verdict": {"type": "string", "enum": ["pass", "changes"], "description": "`changes` when a p0 or p1 should be fixed before a human looks, `pass` otherwise (p2s alone are a pass); never `pass` with a p0"},
                     "summary": {"type": "string", "description": "Two to four sentences on what the change does and how, and what merging it sets off where you read evidence of it. No verdict, and not a list of the findings"},
                     "findings": {
                         "type": "array",
@@ -502,7 +502,7 @@ fn review_tools() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "severity": {"type": "string", "enum": ["p0", "p1", "p2"], "description": "p0: must be fixed before this merges. p1: should be fixed. p2: optional polish"},
+                                "severity": {"type": "string", "enum": ["p0", "p1", "p2"], "description": "By what it costs whom it reaches, as your instructions say. p0: users will hit it, and it loses data, opens a hole or breaks what the change is for. p1: a defect plausible in normal use. p2: optional, including rare edge cases that cost little"},
                                 "category": {"type": "string", "enum": ["correctness", "security", "performance", "reliability", "maintainability", "tests"], "description": "What the fix is really about. correctness: wrong behaviour or a broken contract. security: exposure, injection, secrets, unsafe defaults, data loss. performance: cost in time, memory or calls. reliability: error handling, retries, timeouts, concurrency, leaks. maintainability: structure, naming, clarity, stale docs. tests: a test the change needs or one that's wrong"},
                                 "title": {"type": "string", "description": "One line, under 80 characters"},
                                 "explanation": {"type": "string", "description": "Under what inputs or state it bites, and why it matters"},
@@ -676,13 +676,13 @@ pub(crate) fn listed(
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
-        "description": "After a review asked for changes to your proposal or to a branch you asked `request_code_review` for, ask for the next round once you've pushed fixes. The proposal is re-pinned to your branch's new head.",
+        "description": "Ask for the next review round once your proposal is the version you mean: after a review asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "update": {"type": "object", "description": "A new title or description when they no longer describe the change: {title?, body?} for a pull request, {pull_requests: [{title?, body?}]} by position for a stack, {title?, summary?} for a report, {focus} for a code review. What's proposed (repository, branches) can't change; withdraw and propose again for that"},
-                "replies": {"type": "string", "description": "Your replies to findings you think don't apply, or that you addressed differently"},
+                "replies": {"type": "string", "description": "By finding id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
             },
             "required": ["id"],
         },
