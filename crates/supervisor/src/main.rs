@@ -241,12 +241,46 @@ async fn send(sink: &mut Sink, message: &FromSupervisor) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the link until it closes, for while the supervisor is busy with something else.
-async fn closed(stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>) {
-    while let Some(Ok(message)) = stream.next().await {
+/// Reads the link while the supervisor is busy preparing the pod, until the runtime asks for a fresh launch
+/// (`RetryLaunch`); fails once it closes, or is silent for [`LINK_TIMEOUT`] since `heard`, which it keeps.
+async fn listen(
+    stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    heard: &mut tokio::time::Instant,
+) -> anyhow::Result<()> {
+    loop {
+        let message = tokio::time::timeout_at(*heard + LINK_TIMEOUT, stream.next())
+            .await
+            .context("no word from the runtime")?;
+        *heard = tokio::time::Instant::now();
         heartbeat();
-        if let Message::Close(_) = message {
-            return;
+        match message {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ToSupervisor::RetryLaunch) = serde_json::from_str(&text) {
+                    return Ok(());
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => bail!("the link closed"),
+            Some(Err(e)) => return Err(e.into()),
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// Does `work` while listening to the link, noting in `relaunch` that the runtime asked for a fresh launch.
+async fn listening<T>(
+    work: impl std::future::Future<Output = T>,
+    stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    heard: &mut tokio::time::Instant,
+    relaunch: &mut bool,
+) -> anyhow::Result<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            asked = listen(stream, heard) => {
+                asked?;
+                *relaunch = true;
+            }
         }
     }
 }
@@ -679,9 +713,12 @@ async fn launch_agent(
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     retries: &mut retries::Retries,
 ) -> anyhow::Result<Agent> {
+    // Asked for a fresh launch while an attempt ran: if it fails, the next comes from the next link's launch, at once.
+    let mut relaunch = false;
+    let mut heard = tokio::time::Instant::now();
     let (mut child, mut stages, missing, agent_env, client) = loop {
         if let Some(due) = retries.due() {
-            if wait_to_retry(due, sink, stream).await? {
+            if relaunch || wait_to_retry(due, sink, stream, &mut heard).await? {
                 // The next link's launch has what changed, e.g. the grants, and is tried at once.
                 retries.now();
                 return Err(Relaunch.into());
@@ -696,16 +733,24 @@ async fn launch_agent(
             .await?;
         }
         let mut stages = Stages::new();
-        let prepared = tokio::select! {
-            prepared = prepare(args, launch, sink, &mut stages) => prepared,
-            _ = closed(stream) => bail!("link closed while preparing the pod"),
-        };
+        let prepared = listening(
+            prepare(args, launch, sink, &mut stages),
+            stream,
+            &mut heard,
+            &mut relaunch,
+        )
+        .await
+        .context("the link failed while preparing the pod")?;
         let client = endpoints::client();
         let missing = if prepared.is_ok() {
-            let missing = tokio::select! {
-                missing = wait_for_endpoints(&client, &launch.wait_for, sink) => missing,
-                _ = closed(stream) => bail!("link closed while waiting for the agent's endpoints"),
-            };
+            let missing = listening(
+                wait_for_endpoints(&client, &launch.wait_for, sink),
+                stream,
+                &mut heard,
+                &mut relaunch,
+            )
+            .await
+            .context("the link failed while waiting for the agent's endpoints")?;
             stages.done("endpoints");
             missing
         } else {
@@ -797,11 +842,13 @@ impl std::fmt::Display for Relaunch {
 impl std::error::Error for Relaunch {}
 
 /// Waits until `due` to prepare the pod again, saying how long in the session's status; whether the runtime asked for
-/// a fresh launch sooner (`RetryLaunch`), as the user sent a message or the grants changed. Fails if the link closes.
+/// a fresh launch sooner (`RetryLaunch`), as the user sent a message or the grants changed. Fails if the link closes or
+/// is silent for [`LINK_TIMEOUT`] since `heard`.
 async fn wait_to_retry(
     due: tokio::time::Instant,
     sink: &mut Sink,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    heard: &mut tokio::time::Instant,
 ) -> anyhow::Result<bool> {
     loop {
         let remaining = due.saturating_duration_since(tokio::time::Instant::now());
@@ -815,26 +862,12 @@ async fn wait_to_retry(
             },
         )
         .await?;
-        let told = tokio::time::sleep(retries::until_told(remaining));
-        tokio::pin!(told);
-        loop {
-            tokio::select! {
-                _ = &mut told => break,
-                message = stream.next() => {
-                    heartbeat();
-                    match message {
-                        Some(Ok(Message::Text(text))) => {
-                            if let Ok(ToSupervisor::RetryLaunch) = serde_json::from_str(&text) {
-                                tracing::info!("asked to prepare the pod again now");
-                                return Ok(true);
-                            }
-                        }
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                            bail!("link closed while waiting to prepare the pod again")
-                        }
-                        Some(Ok(_)) => {}
-                    }
-                }
+        tokio::select! {
+            _ = tokio::time::sleep(retries::until_told(remaining)) => {}
+            asked = listen(stream, heard) => {
+                asked.context("the link failed while waiting to prepare the pod again")?;
+                tracing::info!("asked to prepare the pod again now");
+                return Ok(true);
             }
         }
     }
@@ -2494,11 +2527,19 @@ mod retry_tests {
     #[tokio::test]
     async fn waiting_says_when_and_ends_when_due_or_asked() {
         let (mut sink, mut stream, mut runtime) = link().await;
+        let mut heard = tokio::time::Instant::now();
         let past = tokio::time::Instant::now();
-        assert!(!wait_to_retry(past, &mut sink, &mut stream).await.unwrap());
+        assert!(
+            !wait_to_retry(past, &mut sink, &mut stream, &mut heard)
+                .await
+                .unwrap()
+        );
 
         let due = tokio::time::Instant::now() + Duration::from_secs(300);
-        let waiting = tokio::spawn(async move { wait_to_retry(due, &mut sink, &mut stream).await });
+        let waiting =
+            tokio::spawn(
+                async move { wait_to_retry(due, &mut sink, &mut stream, &mut heard).await },
+            );
         assert_eq!(
             status(&mut runtime).await,
             "preparing the pod failed; trying again in 5 min"
@@ -2508,5 +2549,44 @@ mod retry_tests {
         tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
         let asked = tokio::time::timeout(Duration::from_secs(5), waiting).await;
         assert!(asked.unwrap().unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_launch_asked_for_during_an_attempt_is_kept_for_after_it() {
+        let (_sink, mut stream, mut runtime) = link().await;
+        let (mut heard, mut relaunch) = (tokio::time::Instant::now(), false);
+        let (told_tx, told) = tokio::sync::oneshot::channel::<()>();
+        let attempt = async move {
+            tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
+            let _ = told_tx.send(());
+            // The attempt ends a little after the runtime asked, so the request is read meanwhile.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            runtime
+        };
+        let mut runtime = listening(attempt, &mut stream, &mut heard, &mut relaunch)
+            .await
+            .unwrap();
+        told.await.unwrap();
+        assert!(relaunch);
+
+        // Closing the link fails what's being done.
+        runtime.close(None).await.unwrap();
+        let failed = listening(
+            std::future::pending::<()>(),
+            &mut stream,
+            &mut heard,
+            &mut relaunch,
+        )
+        .await;
+        assert!(failed.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_silent_link_counts_as_dead() {
+        let (_sink, mut stream, _runtime) = link().await;
+        let mut heard = tokio::time::Instant::now() - LINK_TIMEOUT;
+        let silent =
+            tokio::time::timeout(Duration::from_secs(5), listen(&mut stream, &mut heard)).await;
+        assert!(silent.unwrap().is_err());
     }
 }
