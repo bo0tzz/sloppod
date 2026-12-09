@@ -307,7 +307,7 @@ pub async fn embed(
         sqlx::query(
             "delete from work_embedding_sends where at <= clock_timestamp() - $1::interval",
         )
-        .bind(window.clone())
+        .bind(window)
         .execute(db)
         .await?;
         let sent: i64 =
@@ -454,7 +454,7 @@ pub async fn send(
         .await?;
     let every = sqlx::postgres::types::PgInterval::try_from(every).expect("a window fits");
     sqlx::query("delete from work_estimate_sends where at <= clock_timestamp() - $1::interval")
-        .bind(every.clone())
+        .bind(every)
         .execute(db)
         .await?;
     let sent: i64 = sqlx::query_scalar("select count(*) from work_estimate_sends")
