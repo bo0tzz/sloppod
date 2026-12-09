@@ -727,8 +727,9 @@ pub(crate) fn changes_requested_notice(
 ) -> String {
     format!(
         "sloppod: the review of your proposal ({about}) asks for changes (round {round} of {MAX_ROUNDS}): \
-         {summary}\n\n{}\n\nA fix is one way to meet a finding, not the only one. Fix what's wrong in what the change \
-         does. Where a finding holds only against what the title or description promises, or would take more than the \
+         {summary}\n\n{}\n\nBefore you write code for a finding, weigh it against what the change is for: a fix is one \
+         way to meet it, not the only one, and a suggested fix is the reviewer's idea, not a requirement. Fix what's \
+         wrong in what the change does. Where a finding holds only against what the title or description promises, or would take more than the \
          change is worth, narrow the change instead: weaken or drop the claim, or cut the part it's about. Every line \
          you add is more for the next round to review, so a smaller change that does what it says is often the better \
          answer. Where a finding doesn't apply or isn't worth fixing here, reply to it by id and say why: the reviewer \

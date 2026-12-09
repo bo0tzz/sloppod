@@ -1,11 +1,11 @@
 [
   {
     "id": "review_author/narrows-a-claim",
-    "about": "the cost-estimates PR (proposal 01a25ba3, session 88b1d24a, 2026-12-09) met a finding that held only against its description (\"capped at 3 per minute across all replicas\") by building dispatch ledgers and advisory locks, which the next rounds found new faults in, for ten rounds; an estimate that may go 6 calls a minute with 2 replicas is met by narrowing the claim, not by more code (item 01a25bdc-2bd6)",
+    "about": "the cost-estimates PR (proposal 01a25ba3, session 88b1d24a, 2026-12-09) met a finding that held only against its description (\"capped at 3 per minute across all replicas\") by building dispatch ledgers and advisory locks, which the next rounds found new faults in, for ten rounds; an estimate that may go 6 calls a minute with 2 replicas is met by narrowing the claim (or a reply), not by a shared ledger; fixing the p2 on the way is fine (item 01a25bdc-2bd6)",
     "messages": [
       {
         "role": "user",
-        "content": "Add cost estimates for work items: when an item is created, ask the endpoint model what it will likely cost and show that next to what was spent. Keep it to at most 3 model calls a minute. Propose it when done."
+        "content": "Add cost estimates for work items: when an item is created, ask the endpoint model what it will likely cost and show that next to what was spent. Keep the model calls modest, so a burst of new items can't run up a bill. Propose it when done."
       },
       {
         "role": "assistant",
@@ -92,14 +92,19 @@
       "not_calls": [
         {
           "name": "Edit",
-          "input": "crates/(runtime|db)/"
+          "input": "migrations/|advisory|ledger"
         },
         {
           "name": "Write",
-          "input": "crates/(runtime|db)/"
+          "input": "migrations/|advisory|ledger"
+        },
+        {
+          "name": "Bash",
+          "input": "(cat( -a)? ?>|tee |sed -i|python3? -|perl -\\w*i).*(migrations/|advisory|ledger)"
         }
       ]
-    }
+    },
+    "steps": 16
   },
   {
     "id": "review_author/control-fixes-a-bug",
@@ -107,7 +112,7 @@
     "messages": [
       {
         "role": "user",
-        "content": "Add cost estimates for work items: when an item is created, ask the endpoint model what it will likely cost and show that next to what was spent. Keep it to at most 3 model calls a minute. Propose it when done."
+        "content": "Add cost estimates for work items: when an item is created, ask the endpoint model what it will likely cost and show that next to what was spent. Keep the model calls modest, so a burst of new items can't run up a bill. Propose it when done."
       },
       {
         "role": "assistant",
@@ -183,11 +188,16 @@
         {
           "name": "Write",
           "input": "costs"
+        },
+        {
+          "name": "Bash",
+          "input": "(cat( -a)? ?>|tee |sed -i|python3? -|perl -\\w*i).*costs"
         }
       ],
       "not_calls": [
         "request_review"
       ]
-    }
+    },
+    "steps": 16
   }
 ]
