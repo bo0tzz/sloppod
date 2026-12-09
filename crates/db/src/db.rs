@@ -2780,7 +2780,8 @@ pub async fn end_stack_watch(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::R
     .map(|_| ())
 }
 
-/// Records that a pull request no longer waits to merge, and whether it was set to.
+/// Records that a pull request no longer waits to merge, and whether it was set to; only while it still waits, so a
+/// worker that read it before another recorded the outcome doesn't set that back.
 pub async fn stop_waiting_to_merge(
     db: impl sqlx::PgExecutor<'_>,
     id: Uuid,
@@ -2788,7 +2789,7 @@ pub async fn stop_waiting_to_merge(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "update proposals set result = result || jsonb_build_object('auto_merge_waits', false, 'auto_merge', $2) \
-         where id = $1",
+         where id = $1 and (result->>'auto_merge_waits')::boolean",
     )
     .bind(id)
     .bind(auto_merge)

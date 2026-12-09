@@ -1468,55 +1468,58 @@ pub fn watch_stack(state: &AppState, proposal: &db::ProposalRow) {
             deliveries
                 .until(&state.github_events, &repo, &numbers, WATCH_EVERY)
                 .await;
-            if !still_held(&state, KIND, id, claim).await {
-                return;
-            }
-            let checked = match watch_client(&state, session_id, &repo).await {
-                Ok(None) => Ok(StackWatch::Done),
-                Ok(Some((app, span))) => {
-                    app.check_merging_stack(&repo, &top_node_id, &layers)
-                        .instrument(span)
-                        .await
-                }
-                Err(e) => Err(e),
+            let lock = match turn(&state, KIND, id, claim).await {
+                Turn::Go(lock) => lock,
+                Turn::Skip => continue,
+                Turn::Stop => return,
             };
-            match checked {
-                Ok(StackWatch::Done) => {
-                    end_watch(&state, KIND, id, claim, None).await;
-                    return;
-                }
-                Ok(StackWatch::Holding) => {}
-                Ok(StackWatch::Moved(number)) if single => {
-                    let text = match moved_head(&state, session_id, &repo, number).await {
-                        Ok(text) => text,
-                        Err(e) => format!(
-                            "sloppod: {} has new commits since it was approved to merge, so its auto-merge is now \
-                             off, and it couldn't be proposed to merge again ({e:#}), so it needs merging by hand. {} \
-                             It's at {}.",
-                            crate::pulls::pull_ref(&repo, number),
-                            crate::pulls::TELL_THE_USER,
-                            crate::pulls::pull_url(&repo, number)
-                        ),
-                    };
-                    state.hub.notify_once(session_id, text, &moved).await;
-                    end_watch(&state, KIND, id, claim, None).await;
-                    return;
-                }
-                Ok(StackWatch::Moved(number)) => {
-                    let text = format!(
-                        "sloppod: {} in your stack has new commits since it was approved, so the stack's \
-                         auto-merge is now off and it needs merging by hand. {} It's at {}.",
+            let done = 'step: {
+                let checked = match watch_client(&state, session_id, &repo).await {
+                    Ok(None) => Ok(StackWatch::Done),
+                    Ok(Some((app, span))) => {
+                        app.check_merging_stack(&repo, &top_node_id, &layers)
+                            .instrument(span)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                let text = match checked {
+                    Ok(StackWatch::Done) => None,
+                    Ok(StackWatch::Holding) => break 'step false,
+                    Ok(StackWatch::Moved(number)) if single => {
+                        Some(match moved_head(&state, session_id, &repo, number).await {
+                            Ok(text) => text,
+                            Err(e) => format!(
+                                "sloppod: {} has new commits since it was approved to merge, so its auto-merge is \
+                                 now off, and it couldn't be proposed to merge again ({e:#}), so it needs merging by \
+                                 hand. {} It's at {}.",
+                                crate::pulls::pull_ref(&repo, number),
+                                crate::pulls::TELL_THE_USER,
+                                crate::pulls::pull_url(&repo, number)
+                            ),
+                        })
+                    }
+                    Ok(StackWatch::Moved(number)) => Some(format!(
+                        "sloppod: {} in your stack has new commits since it was approved, so the stack's auto-merge \
+                         is now off and it needs merging by hand. {} It's at {}.",
                         crate::pulls::pull_ref(&repo, number),
                         crate::pulls::TELL_THE_USER,
                         crate::pulls::pull_url(&repo, number)
-                    );
+                    )),
+                    Err(e) => {
+                        tracing::warn!(proposal = %id, error = %e, "checking a stack that's set to merge");
+                        break 'step false;
+                    }
+                };
+                if let Some(text) = text {
                     state.hub.notify_once(session_id, text, &moved).await;
-                    end_watch(&state, KIND, id, claim, None).await;
-                    return;
                 }
-                Err(e) => {
-                    tracing::warn!(proposal = %id, error = %e, "checking a stack that's set to merge")
-                }
+                end_watch(&state, KIND, id, claim, None).await;
+                true
+            };
+            lock.release().await;
+            if done {
+                return;
             }
         }
     });
@@ -1541,12 +1544,49 @@ where
     });
 }
 
-/// Whether a merge watch still holds its claim; one that doesn't stops, as another replica took it over. A failed
-/// check counts as held, to check again next time.
-async fn still_held(state: &AppState, kind: &str, id: Uuid, claim: i64) -> bool {
-    claims::still_held(&state.db, kind, &id.to_string(), claim)
-        .await
-        .unwrap_or(true)
+/// What a merge watch does at its next check.
+enum Turn {
+    /// Checks, and acts on GitHub, under the watch's lock.
+    Go(claims::Lock),
+    /// Waits for the next check: its lock is taken (a worker that paused past its claim still acts), or the database
+    /// couldn't say.
+    Skip,
+    /// Stops: another replica took the watch over, or it's no longer to be watched (another worker ended it).
+    Stop,
+}
+
+/// Takes a merge watch's lock for a check, under which it acts on GitHub (ADR 38: effects outside sloppod run under a
+/// lock that a pause can't lose), and checks under it that the watch still holds its claim and that its proposal, read
+/// again, is still to be watched, rather than as it was listed.
+async fn turn(state: &AppState, kind: &'static str, id: Uuid, claim: i64) -> Turn {
+    let key = id.to_string();
+    let Ok(Some(lock)) = claims::Lock::take(&state.db, kind, &key).await else {
+        return Turn::Skip;
+    };
+    let checked = async {
+        if !claims::still_held(&state.db, kind, &key, claim).await? {
+            return Ok(false);
+        }
+        let Some(proposal) = db::get_proposal(&state.db, id).await? else {
+            return Ok(false);
+        };
+        let result = proposal.result.unwrap_or_default();
+        Ok::<_, sqlx::Error>(if kind == kinds::LANDING_WATCH {
+            result["auto_merge_waits"] == true
+        } else {
+            result["watch_ended"] != true
+        })
+    };
+    let turn = match checked.await {
+        Ok(true) => return Turn::Go(lock),
+        Ok(false) => Turn::Stop,
+        Err(e) => {
+            tracing::warn!(proposal = %id, error = %e, "checking a merge watch's claim");
+            Turn::Skip
+        }
+    };
+    lock.release().await;
+    turn
 }
 
 /// Records that a merge watch ended, under its claim: a stack's watch ([`db::end_stack_watch`]), or, with whether it's
@@ -1620,61 +1660,69 @@ pub fn watch_landing(state: &AppState, proposal: &db::ProposalRow) {
             deliveries
                 .until(&state.github_events, &repo, &[number], WATCH_EVERY)
                 .await;
-            if !still_held(&state, KIND, id, claim).await {
+            let lock = match turn(&state, KIND, id, claim).await {
+                Turn::Go(lock) => lock,
+                Turn::Skip => continue,
+                Turn::Stop => return,
+            };
+            let done = 'step: {
+                let landing = match watch_client(&state, session_id, &repo).await {
+                    Ok(None) => Ok(Landing::Gone),
+                    Ok(Some((app, span))) => pull_request::land(
+                        &app,
+                        &repo,
+                        number,
+                        &payload,
+                        reviewed.as_deref(),
+                        &*state.pushes,
+                    )
+                    .instrument(span)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.0)),
+                    Err(e) => Err(e),
+                };
+                let landing = match landing {
+                    Ok(Landing::Waiting) => break 'step false,
+                    Ok(landing) => landing,
+                    Err(e) => {
+                        tracing::warn!(proposal = %id, error = %e, "checking a pull request waiting to merge");
+                        break 'step false;
+                    }
+                };
+                let merging = matches!(landing, Landing::Merging { .. });
+                end_watch(&state, KIND, id, claim, Some(merging)).await;
+                // Told under the claim, so a replica that took the watch over meanwhile tells it instead.
+                let pull = crate::pulls::pull_ref(&repo, number);
+                match landing {
+                    Landing::Merging { note, merged_in } => {
+                        let text = format!(
+                            "sloppod: {pull} was waiting to be on the default branch to merge: {note}. It's now set \
+                             to merge once its checks pass."
+                        );
+                        // A merge pushed to its branch is something to pull; otherwise it's what was expected.
+                        if merged_in {
+                            state.hub.notify_once(session_id, text, &landed).await;
+                        } else {
+                            state.hub.notify_info_once(session_id, text, &landed).await;
+                        }
+                    }
+                    Landing::Off { note, why } => {
+                        let text = format!(
+                            "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, so \
+                             it isn't set to merge and needs merging by hand. {} It's at {}.",
+                            crate::pulls::TELL_THE_USER,
+                            crate::pulls::pull_url(&repo, number)
+                        );
+                        state.hub.notify_once(session_id, text, &landed).await;
+                    }
+                    Landing::Waiting | Landing::Gone => {}
+                }
+                true
+            };
+            lock.release().await;
+            if done {
                 return;
             }
-            let landing = match watch_client(&state, session_id, &repo).await {
-                Ok(None) => Ok(Landing::Gone),
-                Ok(Some((app, span))) => pull_request::land(
-                    &app,
-                    &repo,
-                    number,
-                    &payload,
-                    reviewed.as_deref(),
-                    &*state.pushes,
-                )
-                .instrument(span)
-                .await
-                .map_err(|e| anyhow::anyhow!(e.0)),
-                Err(e) => Err(e),
-            };
-            let landing = match landing {
-                Ok(Landing::Waiting) => continue,
-                Ok(landing) => landing,
-                Err(e) => {
-                    tracing::warn!(proposal = %id, error = %e, "checking a pull request waiting to merge");
-                    continue;
-                }
-            };
-            let merging = matches!(landing, Landing::Merging { .. });
-            end_watch(&state, KIND, id, claim, Some(merging)).await;
-            // Told under the claim, so a replica that took the watch over meanwhile tells it instead.
-            let pull = crate::pulls::pull_ref(&repo, number);
-            match landing {
-                Landing::Merging { note, merged_in } => {
-                    let text = format!(
-                        "sloppod: {pull} was waiting to be on the default branch to merge: {note}. It's now set to \
-                         merge once its checks pass."
-                    );
-                    // A merge pushed to its branch is something to pull; otherwise it's what was expected.
-                    if merged_in {
-                        state.hub.notify_once(session_id, text, &landed).await;
-                    } else {
-                        state.hub.notify_info_once(session_id, text, &landed).await;
-                    }
-                }
-                Landing::Off { note, why } => {
-                    let text = format!(
-                        "sloppod: {pull} was waiting to be on the default branch to merge: {note}. But {why}, so it \
-                         isn't set to merge and needs merging by hand. {} It's at {}.",
-                        crate::pulls::TELL_THE_USER,
-                        crate::pulls::pull_url(&repo, number)
-                    );
-                    state.hub.notify_once(session_id, text, &landed).await;
-                }
-                Landing::Waiting | Landing::Gone => {}
-            }
-            return;
         }
     });
 }

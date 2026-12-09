@@ -548,6 +548,42 @@ async fn finds_stacks_set_to_merge(db: PgPool) {
     );
 }
 
+/// A landing one worker recorded isn't set back by another that read the pull request as waiting before, and then
+/// found it gone (auto-merge already on).
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_landing_recorded_is_not_set_back(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let id = db::insert_proposal(
+        &db,
+        s,
+        "github.pr.create",
+        ProposalStatus::Pending,
+        &json!({}),
+    )
+    .await
+    .unwrap()
+    .id;
+    db::decide_proposal(&db, id, ProposalStatus::Approved, &json!({}), None, "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    let waits = json!({"auto_merge_waits": true});
+    db::finish_proposal(&db, id, ProposalStatus::Executed, Some(&waits), None)
+        .await
+        .unwrap();
+    assert_eq!(db::pulls_waiting_to_merge(&db).await.unwrap().len(), 1);
+    db::stop_waiting_to_merge(&db, id, true).await.unwrap();
+    db::stop_waiting_to_merge(&db, id, false).await.unwrap();
+    let result = db::get_proposal(&db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(result["auto_merge"], true);
+    assert!(db::pulls_waiting_to_merge(&db).await.unwrap().is_empty());
+}
+
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_transcript_reads_a_chunk_at_a_time(db: PgPool) {
     let s = session(&db, "dev").await;
