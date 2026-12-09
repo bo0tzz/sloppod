@@ -211,7 +211,7 @@ open_waits() { get "sessions/$id/waits" | jq length; }
 
 step "a time wait parks the session, and its timer wakes it"
 ctl wait "$id" --timeout 120
-tools=$(jq -nc '[["wait_for", {reason: "e2e: a few seconds", until: "30s"}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a few seconds", until: "60s"}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'waiting: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 timer=$(wait_id "$out")
