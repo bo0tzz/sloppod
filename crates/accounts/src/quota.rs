@@ -387,9 +387,10 @@ async fn plan_resets(
     Ok(())
 }
 
-/// Keeps `what`'s next reset at `at`. One that's due and not yet announced stays until it is; one announced is
-/// replaced by the next period's, a minute past it at least, so a report that says the same reset a little
-/// differently (ChatGPT's say how long until it) isn't announced again.
+/// Keeps `what`'s next reset at `at`, as a row of its own: resets that passed stay, announced or not, until they're
+/// [`KEPT_FOR`] old ([`take_due_resets`]). A reset still to come that `at` replaces goes. One within a minute of a reset kept already is
+/// that reset, said a little differently (ChatGPT's say how long until it), and isn't kept again. Called under the
+/// credential's quota row lock, so two reports of one reset can't both add it.
 async fn keep_reset(
     tx: &mut sqlx::PgConnection,
     credential: Uuid,
@@ -397,11 +398,17 @@ async fn keep_reset(
     at: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into quota_resets (credential_id, what, resets_at) values ($1, $2, $3)
-         on conflict (credential_id, what) do update set resets_at = excluded.resets_at, announced_at = null
-         where (quota_resets.announced_at is null and quota_resets.resets_at > now())
-            or (quota_resets.announced_at is not null
-                and excluded.resets_at > quota_resets.resets_at + interval '1 minute')",
+        "with dropped as (
+             delete from quota_resets where credential_id = $1 and what = $2
+             and announced_at is null and resets_at > now()
+             and abs(extract(epoch from resets_at - $3)) > 60
+         )
+         insert into quota_resets (credential_id, what, resets_at)
+         select $1, $2, $3 where not exists (
+             select 1 from quota_resets where credential_id = $1 and what = $2
+             and abs(extract(epoch from resets_at - $3)) <= 60
+         )
+         on conflict do nothing",
     )
     .bind(credential)
     .bind(what)
@@ -410,6 +417,14 @@ async fn keep_reset(
     .await?;
     Ok(())
 }
+
+/// How long a reset is kept after it passes: announced once within [`ANNOUNCE_WITHIN`], and told to every replica's
+/// UIs meanwhile.
+const KEPT_FOR: Duration = Duration::days(2);
+
+/// How long after it passes a reset is still announced; one older than that (a scan that stopped for longer, a reset
+/// from before the upgrade) is left unannounced.
+const ANNOUNCE_WITHIN: Duration = Duration::days(1);
 
 /// A reset that passed, to announce, with whose account it is.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -423,20 +438,23 @@ pub struct DueReset {
     pub resets_at: DateTime<Utc>,
 }
 
-/// Takes the resets that passed by `now` and weren't announced yet, up to a day back, for the caller to announce.
-/// Each is taken once, by whichever replica asks first (ADR 38).
+/// Takes the resets that passed by `now` and weren't announced yet, up to [`ANNOUNCE_WITHIN`] back, for the caller to
+/// announce. Each is taken once, by whichever replica asks first (ADR 38). Resets older than [`KEPT_FOR`] go.
 pub async fn take_due_resets(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<DueReset>> {
     sqlx::query_as(
         "with due as (
              update quota_resets set announced_at = $1
-             where announced_at is null and resets_at <= $1 and resets_at > $1 - interval '1 day'
+             where announced_at is null and resets_at <= $1 and resets_at > $1 - $2
              returning credential_id, what, resets_at
-         )
+         ),
+         old as (delete from quota_resets where resets_at < $1 - $3)
          select d.credential_id, c.owner, c.kind, c.name, d.what, d.resets_at
          from due d join credentials c on c.id = d.credential_id
          order by d.resets_at, d.credential_id, d.what",
     )
     .bind(now)
+    .bind(ANNOUNCE_WITHIN)
+    .bind(KEPT_FOR)
     .fetch_all(db)
     .await
 }
@@ -447,9 +465,10 @@ pub async fn next_reset_due(
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<DateTime<Utc>>> {
     sqlx::query_scalar(
-        "select min(resets_at) from quota_resets where announced_at is null and resets_at > $1 - interval '1 day'",
+        "select min(resets_at) from quota_resets where announced_at is null and resets_at > $1 - $2",
     )
     .bind(now)
+    .bind(ANNOUNCE_WITHIN)
     .fetch_one(db)
     .await
 }
@@ -826,18 +845,65 @@ mod tests {
         store(&db, credential, &report(now - Duration::hours(2), passed))
             .await
             .unwrap();
-        // The poll that stored it reports the next period before anyone looked, and stops.
+        // The poll that stored it reports the next period before anyone looked, and then nothing more.
         let next = now + Duration::hours(5);
         store(&db, credential, &report(now, next)).await.unwrap();
         assert_eq!(
             whats(&take_due_resets(&db, now).await.unwrap()),
             [("five_hour", passed)]
         );
-        // The next report after it was announced plans the next period.
-        store(&db, credential, &report(now + Duration::seconds(1), next))
+        // A replica that looks after the next period was stored still tells its UIs of the reset.
+        assert_eq!(
+            reset_between(&db, passed - Duration::seconds(1), now)
+                .await
+                .unwrap(),
+            [("dev".to_owned(), credential)]
+        );
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(next));
+        assert_eq!(
+            whats(
+                &take_due_resets(&db, next + Duration::minutes(1))
+                    .await
+                    .unwrap()
+            ),
+            [("five_hour", next)]
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_left_unannounced_for_too_long_doesnt_hold_back_the_next(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        // From before the upgrade, or a scan that stopped for more than a day.
+        let old = now - Duration::hours(30);
+        sqlx::query("insert into quota_resets (credential_id, what, resets_at) values ($1, 'five_hour', $2)")
+            .bind(credential)
+            .bind(old)
+            .execute(&db)
             .await
             .unwrap();
-        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(next));
+        let at = now + Duration::minutes(10);
+        store(&db, credential, &report(now, at)).await.unwrap();
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(at));
+        assert_eq!(
+            whats(
+                &take_due_resets(&db, at + Duration::minutes(1))
+                    .await
+                    .unwrap()
+            ),
+            [("five_hour", at)]
+        );
+        // Gone once it's past keeping.
+        take_due_resets(&db, old + KEPT_FOR + Duration::seconds(1))
+            .await
+            .unwrap();
+        let left: i64 =
+            sqlx::query_scalar("select count(*) from quota_resets where resets_at = $1")
+                .bind(old)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -855,6 +921,10 @@ mod tests {
         .unwrap();
         let later = at + Duration::minutes(1);
         assert_eq!(take_due_resets(&db, later).await.unwrap().len(), 1);
+        // And once more after it passed, by a report a little behind.
+        store(&db, credential, &report(later, at + Duration::seconds(20)))
+            .await
+            .unwrap();
         assert!(take_due_resets(&db, later).await.unwrap().is_empty());
     }
 

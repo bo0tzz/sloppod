@@ -8,22 +8,25 @@ create table job_leases (
     claimed_at timestamptz not null default now()
 );
 
--- Each credential's next quota resets (ADR 38): a window starting over, or `limit` for the end of a limit. Kept as
--- quotas are stored, so a reset is announced once it passes by whichever replica looks first, even if the window was
--- replaced by its next period meanwhile, or the replica that stored it is gone. `announced_at` says it was.
+-- Credentials' quota resets (ADR 38): a window starting over, or `limit` for the end of a limit. Kept as quotas are
+-- stored, one row per reset, so a reset is announced once it passes by whichever replica looks first, even if the
+-- window was replaced by its next period meanwhile, or the replica that stored it is gone; `announced_at` says it
+-- was. A row stays for two days after its reset, so replicas can tell their own UIs of it, and is then dropped.
 create table quota_resets (
     credential_id uuid not null references credentials (id) on delete cascade,
     what text not null,
     resets_at timestamptz not null,
     announced_at timestamptz,
-    primary key (credential_id, what)
+    primary key (credential_id, what, resets_at)
 );
 
--- The resets the quotas kept so far say are next.
+-- The resets the quotas kept so far say are next, a limit whose end nobody said ending when it's tried again
+-- (`PROBE_AFTER`).
 insert into quota_resets (credential_id, what, resets_at)
 select q.credential_id, w.key, (w.value ->> 'resets_at')::timestamptz
 from credential_quotas q, jsonb_each(q.windows) w
-where w.value ->> 'resets_at' is not null and exists (select 1 from credentials c where c.id = q.credential_id);
+where w.value ->> 'resets_at' is not null;
 insert into quota_resets (credential_id, what, resets_at)
-select q.credential_id, 'limit', q.resets_at from credential_quotas q
-where q.limited and q.resets_at is not null and exists (select 1 from credentials c where c.id = q.credential_id);
+select q.credential_id, 'limit', coalesce(q.resets_at, q.observed_at + interval '30 minutes')
+from credential_quotas q
+where q.limited;

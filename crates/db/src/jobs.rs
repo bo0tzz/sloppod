@@ -429,4 +429,54 @@ mod tests {
             "a's next record finds it gone"
         );
     }
+
+    /// The quotas kept before the upgrade say which resets are next: each window's, and a limit's end, which for a
+    /// limit nobody said the end of is when it's tried again.
+    #[sqlx::test(migrations = false)]
+    async fn the_upgrade_keeps_the_resets_the_quotas_say_are_next(db: PgPool) {
+        use sqlx::migrate::Migrate;
+        const LEASES: i64 = 20261209001500;
+        let mut conn = db.acquire().await.unwrap();
+        conn.ensure_migrations_table("_sqlx_migrations")
+            .await
+            .unwrap();
+        for migration in crate::db::MIGRATOR
+            .iter()
+            .filter(|m| m.version < LEASES && m.migration_type.is_up_migration())
+        {
+            conn.apply("_sqlx_migrations", migration).await.unwrap();
+        }
+        drop(conn);
+        let windowed = crate::test_util::credential(&db, "dev", "claude").await;
+        let limited = crate::test_util::credential(&db, "dev", "chatgpt").await;
+        sqlx::query(
+            "insert into credential_quotas (credential_id, limited, resets_at, windows, observed_at) values
+             ($1, false, null,
+              '{\"five_hour\": {\"utilization\": 0.5, \"resets_at\": \"2026-12-09T05:00:00Z\", \"status\": \"allowed\",
+                               \"observed_at\": \"2026-12-09T01:00:00Z\"}}',
+              '2026-12-09T01:00:00Z'),
+             ($2, true, null, '{}', '2026-12-09T01:00:00Z')",
+        )
+        .bind(windowed)
+        .bind(limited)
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::db::MIGRATOR.run(&db).await.unwrap();
+
+        let resets: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "select credential_id, what, resets_at from quota_resets where announced_at is null order by what",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let at = |s: &str| s.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert_eq!(
+            resets,
+            [
+                (windowed, "five_hour".to_owned(), at("2026-12-09T05:00:00Z")),
+                (limited, "limit".to_owned(), at("2026-12-09T01:30:00Z")),
+            ]
+        );
+    }
 }

@@ -570,18 +570,26 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Writes the shared egress listener under the listener job's `lease` (ADR 38); says whether it did, which it doesn't
-/// once the lease is gone. The lease's row is held for the write, so no other replica can take the job over until the
-/// write is done: a writer that paused can't land its write after a newer holder's. It's held on a connection of its
-/// own, which goes with the process.
+/// once the lease is gone, or when another write came in between. The lease's row is held for the write, so no other
+/// replica can take the job over meanwhile. That lasts only as long as the connection and the timeout do, so the write
+/// itself is also conditional on the version it read: one that lingered on the API server past them can't land over a
+/// newer holder's, and the newer holder's, if it read before that one landed, is refused and tried again.
 async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Result<bool> {
     let mut held = state.db.begin().await?;
     if !lease.fence(&mut held).await? {
         return Ok(false);
     }
-    tokio::time::timeout(LISTENER_WRITE, state.install_listener())
+    let written = tokio::time::timeout(LISTENER_WRITE, state.install_listener())
         .await
         .context("writing the egress listener timed out")??;
     held.commit().await?;
+    if !written {
+        tracing::info!(
+            epoch = lease.epoch,
+            "the egress listener changed while writing it; trying again"
+        );
+        return Ok(false);
+    }
     tracing::info!(epoch = lease.epoch, "wrote the egress listener");
     Ok(true)
 }

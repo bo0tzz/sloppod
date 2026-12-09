@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 
 use async_trait::async_trait;
 use kube::api::{
-    Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, Patch, PatchParams,
+    Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, Patch, PatchParams, PostParams,
 };
 use serde_json::{Value, json};
 use sloppod_contracts::{EgressSpec, Enforcer, Error, Manifest, Result};
@@ -84,22 +84,44 @@ impl Cilium {
     /// Writes the shared config: the certificate the session listeners terminate TLS with, issued by the runtime's
     /// CA, the cluster their `ext_authz` reaches the runtime at `authz` by, and the one TLS is re-originated to the
     /// original destination by.
+    ///
+    /// The write is conditional on the config being as it was read just before (ADR 38): created only if it isn't
+    /// there, replaced only at the version read. Says `false`, writing nothing, when another write came in between, so
+    /// a write that lingered on the API server can't land over a newer one.
     pub async fn install_listener(
         &self,
         hosts: &[String],
         authz: SocketAddr,
         trusted_ca: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        let current = self.envoy_configs.get_opt(SHARED).await?;
         let (cert, key) = self.ca.issue(hosts)?;
-        let config = shared_config(&cert, &key, authz, trusted_ca);
-        self.envoy_configs
-            .patch(
-                SHARED,
-                &PatchParams::apply("sloppod").force(),
-                &Patch::Apply(&config),
-            )
-            .await?;
-        Ok(())
+        let mut config = shared_config(&cert, &key, authz, trusted_ca);
+        let written = match current.and_then(|c| c.metadata.resource_version) {
+            Some(version) => {
+                config["metadata"]["resourceVersion"] = json!(version);
+                self.envoy_configs
+                    .patch(
+                        SHARED,
+                        &PatchParams::apply("sloppod").force(),
+                        &Patch::Apply(&config),
+                    )
+                    .await
+                    .map(drop)
+            }
+            None => {
+                let object: DynamicObject = serde_json::from_value(config)?;
+                self.envoy_configs
+                    .create(&PostParams::default(), &object)
+                    .await
+                    .map(drop)
+            }
+        };
+        match written {
+            Ok(()) => Ok(true),
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether the shared config is there, as another replica wrote it.
