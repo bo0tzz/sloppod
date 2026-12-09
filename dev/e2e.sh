@@ -86,8 +86,8 @@ restore_env() {
     "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
     "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
 }
-# A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, so one check's runs never
-# overlap.
+# A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
+# run's wasm call before the next.
 k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=10s \
   SLOPPOD_WAIT_CHECK_EVERY_MIN=5s SLOPPOD_WAIT_CHECK_TIMEOUT=2s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
   "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
@@ -306,7 +306,7 @@ out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'stopped: {result}' "$(jq -nc
 [[ $(open_waits) == 0 ]] || fail "stop_waiting left the wait open"
 
 step "a check wakes a parked session once a run says so"
-tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "e2e-checks/wake.wasm", every: "20s"}}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a release", check: {module: "e2e-checks/wake.wasm", every: "30s"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 woke=$(wait_id "$out")
