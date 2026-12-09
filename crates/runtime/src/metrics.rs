@@ -124,7 +124,12 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
     let held = HOLDING.clone();
     register(&provider.meter("sloppod"), readings.clone(), held.clone());
     register_replica(&provider.meter("sloppod"), state);
-    register_decisions(&provider.meter("sloppod"), state.replica, &DECISIONS);
+    register_egress(
+        &provider.meter("sloppod"),
+        state.replica,
+        &DECISIONS,
+        crate::session::turns_started,
+    );
     let state = state.clone();
     tokio::spawn(async move {
         // Held here: dropping the provider would stop the export.
@@ -397,9 +402,29 @@ pub fn decided(allowed: bool) {
     count.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The counter of the authorizer's decisions, by replica and whether it allowed the request. Every replica reports its
-/// own, zeros included, so a series is there to see stop rising.
-fn register_decisions(meter: &Meter, replica: Uuid, decisions: &'static Decisions) {
+/// The counters an egress outage shows in (`SloppodAuthorizerSilent`): the authorizer's decisions, by whether it allowed
+/// the request, and the turns sessions started, which would have asked it. Every replica reports its own, by its id,
+/// zeros included, so a series is there to see stop rising.
+fn register_egress(
+    meter: &Meter,
+    replica: Uuid,
+    decisions: &'static Decisions,
+    turns_started: fn() -> u64,
+) {
+    meter
+        .u64_observable_counter("sloppod.turns.started")
+        .with_description("How many times a session went into a turn")
+        .with_unit("{turn}")
+        .with_callback(move |observer| {
+            observer.observe(
+                turns_started(),
+                &[KeyValue::new(
+                    "sloppod.runtime.replica",
+                    replica.to_string(),
+                )],
+            );
+        })
+        .build();
     meter
         .u64_observable_counter("sloppod.authz.decisions")
         .with_description(
@@ -643,56 +668,67 @@ pub(crate) mod tests {
                     (name, keys)
                 })
                 .collect();
-        let decisions = decisions(Uuid::now_v7(), Box::leak(Box::default()));
-        emitted.push((
-            "sloppod.authz.decisions".into(),
-            decisions
-                .into_iter()
-                .flat_map(|(a, _)| a.into_keys())
-                .collect(),
-        ));
+        for (name, points) in egress(Uuid::now_v7(), Box::leak(Box::default()), || 0) {
+            emitted.push((
+                name,
+                points
+                    .into_iter()
+                    .flat_map(|(a, _)| a.into_keys())
+                    .collect(),
+            ));
+        }
         emitted
     }
 
-    /// What the counter of the authorizer's decisions exports from `decisions`.
-    fn decisions(
+    /// What the egress counters export from `decisions` and `turns_started`, by name.
+    fn egress(
         replica: Uuid,
         decisions: &'static Decisions,
-    ) -> Vec<(HashMap<String, String>, u64)> {
+        turns_started: fn() -> u64,
+    ) -> HashMap<String, Vec<(HashMap<String, String>, u64)>> {
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        register_decisions(&provider.meter("sloppod"), replica, decisions);
+        register_egress(
+            &provider.meter("sloppod"),
+            replica,
+            decisions,
+            turns_started,
+        );
         provider.force_flush().unwrap();
-        let mut points = Vec::new();
+        let mut counters = HashMap::new();
         for resource in exporter.get_finished_metrics().unwrap() {
             for scope in resource.scope_metrics() {
                 for metric in scope.metrics() {
-                    assert_eq!(metric.name(), "sloppod.authz.decisions");
                     let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
-                        panic!("the decisions aren't a counter");
+                        panic!("{} isn't a counter", metric.name());
                     };
                     assert!(sum.is_monotonic());
-                    points.extend(sum.data_points().map(|point| {
-                        let attributes = point
-                            .attributes()
-                            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
-                            .collect();
-                        (attributes, point.value())
-                    }));
+                    let points = sum
+                        .data_points()
+                        .map(|point| {
+                            let attributes = point
+                                .attributes()
+                                .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                                .collect();
+                            (attributes, point.value())
+                        })
+                        .collect();
+                    counters.insert(metric.name().to_owned(), points);
                 }
             }
         }
-        points
+        counters
     }
 
     #[test]
-    fn the_authorizers_decisions_are_counted_by_replica_and_decision() {
+    fn the_authorizers_decisions_and_turns_started_are_counted_by_replica() {
         let counts: &'static Decisions = Box::leak(Box::default());
         counts.allowed.fetch_add(2, Ordering::Relaxed);
         let replica = Uuid::now_v7();
-        let mut points = decisions(replica, counts);
+        let mut counters = egress(replica, counts, || 3);
+        let points = counters.get_mut("sloppod.authz.decisions").unwrap();
         points.sort_by(|a, b| a.0["sloppod.authz.decision"].cmp(&b.0["sloppod.authz.decision"]));
         let of = |decision: &str| {
             HashMap::from([
@@ -701,7 +737,14 @@ pub(crate) mod tests {
             ])
         };
         // A replica that has denied nothing still says so, so the series is there to see stop rising.
-        assert_eq!(points, [(of("allow"), 2), (of("deny"), 0)]);
+        assert_eq!(*points, [(of("allow"), 2), (of("deny"), 0)]);
+        assert_eq!(
+            counters["sloppod.turns.started"],
+            [(
+                HashMap::from([("sloppod.runtime.replica".to_owned(), replica.to_string())]),
+                3
+            )]
+        );
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]

@@ -23,6 +23,15 @@ use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
 
+/// How many times this process has put a session in a turn. A turn that fails within seconds, as every turn does
+/// while the egress authorizer can't be reached, still counts, where a gauge of sessions in a turn could miss it.
+static WORKING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times this process has put a session in a turn.
+pub fn turns_started() -> u64 {
+    WORKING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     /// A notification to forward as-is; `seq` is the event-log position for recorded updates.
@@ -1338,6 +1347,9 @@ impl Hub {
 
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
+        if phase == Phase::Working {
+            WORKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
         if let Some(row) = self.store.set_phase(id, phase).await? {

@@ -343,6 +343,7 @@ Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) als
 - `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it;
 - `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it;
 - `sloppod.authz.decisions`: a counter of the requests its egress authorizer has decided since it started, by `sloppod.authz.decision` (`allow` or `deny`). It reports zeros too, so a replica whose authorizer Envoy can't reach shows as a series that stops rising.
+- `sloppod.turns.started`: a counter of the times it put a session in a turn, which counts a turn that fails between two readings of `sloppod.sessions.in_turn`.
 
 The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values. Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too. The judge's misfire rate under a version of its prompt is the share of its nudges answered by `nothing_started`. Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
 
@@ -429,7 +430,7 @@ The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: 
 | `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
 | `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
-| `SloppodAuthorizerSilent` | sessions were in a turn (`sloppod.sessions.in_turn`) but the egress authorizer decided no request (`sloppod.authz.decisions`) over this long | `alerts.authorizer.silentFor` (15m) |
+| `SloppodAuthorizerSilent` | sessions started turns (`sloppod.turns.started`) or were in one (`sloppod.sessions.in_turn`) but the egress authorizer decided no request (`sloppod.authz.decisions`) over this long, for 5 minutes | `alerts.authorizer.silentFor` (15m) |
 | `SloppodAuthorizerUnreachable` | off by default: Envoy failed to ask the authorizer more than this many times in 5 minutes, from its `envoy_http_ext_authz_error`; needs Cilium's Envoy metrics scraped | `alerts.authorizer.envoyErrors.enabled`, `.above` (5) |
 | `SloppodChecksFlaky` | this share of pull requests' checks passed only on retry over the window, once at least `min` settled | `alerts.flaky.share` (0.2), `.window` (1d), `.min` (5) |
 

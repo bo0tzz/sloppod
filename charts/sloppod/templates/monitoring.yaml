@@ -80,17 +80,22 @@ spec:
           annotations:
             summary: >-
               Session pod {{`{{ $labels.pod }}`}} has been unschedulable for more than {{ .unschedulableFor }}
-        # Every turn reaches its model through the egress listener, so sessions in a turn and not one decision means
-        # Envoy can't ask the authorizer and refuses everything itself (2026-12-09), which nothing else shows.
+        # Every turn reaches its model through the egress listener, so turns and not one decision means Envoy can't ask
+        # the authorizer and refuses everything itself (2026-12-09), which nothing else shows. Turns started count those
+        # that fail between two readings of the gauge; `for` gives a healthy turn's first decision time to be exported.
         - alert: SloppodAuthorizerSilent
           expr: |-
-            sum(max_over_time(sloppod.sessions.in_turn[{{ .authorizer.silentFor }}])) > 0
+            (
+              sum(increase(sloppod.turns.started[{{ .authorizer.silentFor }}])) > 0
+                or sum(max_over_time(sloppod.sessions.in_turn[{{ .authorizer.silentFor }}])) > 0
+            )
               unless sum(increase(sloppod.authz.decisions[{{ .authorizer.silentFor }}])) > 0
+          for: 5m
           labels:
             severity: critical
           annotations:
             summary: >-
-              Sessions were in a turn but the egress authorizer decided no request in {{ .authorizer.silentFor }}: sessions' egress is probably refused by Envoy
+              Sessions started or were in turns but the egress authorizer decided no request in {{ .authorizer.silentFor }}: Envoy is probably refusing all egress
         {{- if .authorizer.envoyErrors.enabled }}
         - alert: SloppodAuthorizerUnreachable
           expr: |-
