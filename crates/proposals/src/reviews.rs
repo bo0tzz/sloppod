@@ -62,7 +62,7 @@ pub async fn carried_over(
 }
 
 /// [`carried_over`], with which proposal kinds carry their review over given.
-pub(crate) async fn carried_over_in(
+pub async fn carried_over_in(
     db: &sqlx::PgPool,
     parent: &db::SessionRow,
     child: &str,
@@ -207,7 +207,7 @@ pub async fn start(
 const ROUND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// How long a round's reviewer has waited for its usage limit by `now`, the wait that's still on included.
-pub(crate) fn paused(round: &db::ReviewRow, now: DateTime<Utc>) -> chrono::Duration {
+pub fn paused(round: &db::ReviewRow, now: DateTime<Utc>) -> chrono::Duration {
     chrono::Duration::seconds(round.paused_seconds)
         + round
             .paused_since
@@ -217,7 +217,7 @@ pub(crate) fn paused(round: &db::ReviewRow, now: DateTime<Utc>) -> chrono::Durat
 /// Whether a round that started at `started` has run out of time, counted from its stored start so a restart
 /// doesn't reset it. Time its reviewer waited for the usage limit (`paused`, kept with the round) doesn't count,
 /// and a round doesn't run out while its reviewer is `limited`.
-pub(crate) fn round_timed_out(
+pub fn round_timed_out(
     started: DateTime<Utc>,
     paused: chrono::Duration,
     limited: bool,
@@ -566,7 +566,7 @@ fn whole_tree_prompt(subject: &ReviewSubject) -> String {
     )
 }
 
-pub(crate) fn first_round_prompt(subject: &ReviewSubject) -> String {
+pub fn first_round_prompt(subject: &ReviewSubject) -> String {
     if subject.whole {
         return whole_tree_prompt(subject);
     }
@@ -626,7 +626,7 @@ fn replacement_prompt(
     prompt
 }
 
-pub(crate) fn next_round_prompt(
+pub fn next_round_prompt(
     subject: &ReviewSubject,
     round: i32,
     previous: &db::ReviewRow,
@@ -701,7 +701,7 @@ pub(crate) fn next_round_prompt(
 
 /// What the author is told when a round asks for changes. A fix is one answer to a finding, not the only one: each fix
 /// is more for the next round to review, and an author that met every finding with more code kept review going.
-pub(crate) fn changes_requested_notice(
+pub fn changes_requested_notice(
     about: &str,
     round: i32,
     summary: &str,
@@ -1554,7 +1554,7 @@ fn reviewer_repo(author: &SessionContext, subject: &ReviewSubject) -> Grant {
 
 /// What a reviewer is told, for telemetry to name its version (#564): its standing instructions, and each kind of
 /// round's prompt in the ways it can be worded, for stand-in values.
-pub(crate) fn review_texts() -> Vec<String> {
+pub fn review_texts() -> Vec<String> {
     let subject = |describes_change, whole| ReviewSubject {
         repo: "owner/repo".into(),
         base: "base".into(),

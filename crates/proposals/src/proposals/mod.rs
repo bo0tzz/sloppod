@@ -80,7 +80,7 @@ pub fn builtin(
 
 /// The branch a pull request or report is from: the session branch `session_branch` of `repo` unless another branch the
 /// session may push there is named ([`crate::github::names::may_push`]).
-pub(crate) fn head_branch<'a>(
+pub fn head_branch<'a>(
     session: &SessionContext,
     repo: &str,
     session_branch: &'a str,
@@ -160,7 +160,7 @@ async fn branch_detail(app: &GitHubApp, payload: &Value) -> Result<Value> {
 /// The repository a pull request or issue is for: the one named, or the only one the session can push to.
 /// The client a proposal reads and acts with on `repo` (ADR 29): the identity the session's grant of `repo` names, or
 /// the GitHub App. Every proposal kind gets its client here.
-pub(crate) async fn github_for(
+pub async fn github_for(
     credentials: &crate::credentials::Credentials,
     session: &SessionContext,
     repo: &str,
@@ -176,21 +176,21 @@ pub(crate) async fn github_for(
 /// A hidden mark for the `item`th thing a proposal puts on GitHub (an issue, a comment). Carrying the proposal out
 /// again (a restart before its outcome was recorded) looks for this, rather than for something that only says the
 /// same, which could be anyone's (#346).
-pub(crate) fn marker(proposal: Uuid, item: usize) -> String {
+pub fn marker(proposal: Uuid, item: usize) -> String {
     format!("<!-- sloppod:proposal/{proposal}/{item} -->")
 }
 
 /// Whether a proposal is being carried out for the first time, or after an attempt whose outcome isn't known
 /// (ADR 38): then a kind whose creates GitHub would repeat looks for what its marks say it made, and creates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Attempt {
+pub enum Attempt {
     First,
     AfterUncertain,
 }
 
 /// Why something GitHub would create twice wasn't created after an uncertain attempt, and nothing carrying its mark
 /// was found: `what` may have been done, e.g. "it may have been filed".
-pub(crate) fn may_have_been(what: &str) -> String {
+pub fn may_have_been(what: &str) -> String {
     format!(
         "{what} already, by an attempt that was cut off before its outcome was recorded, so it isn't tried again; \
          check, and propose it again if it's missing"
@@ -198,7 +198,7 @@ pub(crate) fn may_have_been(what: &str) -> String {
 }
 
 /// `text` with `marker` under it, out of sight in rendered Markdown.
-pub(crate) fn marked(text: &str, marker: &str) -> String {
+pub fn marked(text: &str, marker: &str) -> String {
     if text.trim().is_empty() {
         marker.to_owned()
     } else {
@@ -208,7 +208,7 @@ pub(crate) fn marked(text: &str, marker: &str) -> String {
 
 /// From when to look for what a proposal put on GitHub: an hour before it was made, for clocks that disagree.
 /// Proposal ids are UUIDv7, so they say when; any other id looks from the start.
-pub(crate) fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
+pub fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
     proposal
         .get_timestamp()
         .and_then(|at| {
@@ -222,7 +222,7 @@ pub(crate) fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
 /// Prepares a proposal's payload from the agent's arguments, for its first round and every later one: the kind's own
 /// preparation, under the session's `acting_span`, plus `as`, who it acts as (ADR 29), which is shown wherever it's
 /// reviewed and held to when it's carried out.
-pub(crate) async fn prepared(
+pub async fn prepared(
     kind: &dyn ProposalKind,
     session: &SessionContext,
     arguments: Value,
@@ -245,7 +245,7 @@ fn acting_as(kind: &dyn ProposalKind, session: &SessionContext, mut payload: Val
 
 /// A proposal's payload prepared again after following what moved under it (`ProposalKind::follow`), with what
 /// happened; `None` while nothing moved.
-pub(crate) async fn followed(
+pub async fn followed(
     kind: &dyn ProposalKind,
     session: &SessionContext,
     payload: &Value,
@@ -259,7 +259,7 @@ pub(crate) async fn followed(
 }
 
 /// What moved under a proposal in review while its round ran, as a verdict that would send it on comes in.
-pub(crate) enum MovedDuringRound {
+pub enum MovedDuringRound {
     /// Nothing: it's still what was reviewed.
     No,
     /// Its base merged and it was followed onto where that went, with its change, by fingerprint, still the one
@@ -288,7 +288,7 @@ fn acts_as_proposed(kind: &dyn ProposalKind, session: &SessionContext, payload: 
 /// Looks for what moved under a proposal in review while its round ran: its base merged (followed as an undecided
 /// proposal's is, which can merge the new base into its branch, so it's asked under the proposal's lock), its branches
 /// moved out of step, or its author pushed.
-pub(crate) async fn moved_during_round(
+pub async fn moved_during_round(
     kind: &dyn ProposalKind,
     session: &SessionContext,
     payload: &Value,
@@ -318,7 +318,7 @@ pub(crate) async fn moved_during_round(
 /// A proposal of a branch, prepared again on where its branch is now once its author pushed to it: approved as it was,
 /// it would fail to open. Asked of one that's pending, and of one in review as its verdict comes in; one with changes
 /// requested is left to its author's `request_review`, which pins it again anyway.
-pub(crate) async fn pushed_to(
+pub async fn pushed_to(
     kind: &dyn ProposalKind,
     session: &SessionContext,
     payload: &Value,
@@ -401,7 +401,7 @@ pub async fn follow_undecided(state: AppState) {
 /// Follows what moved under one undecided proposal. One that was reviewed and waits for the user is held for its author,
 /// with changes requested, once its change isn't the one reviewed any more; one with changes requested already is. Their
 /// `request_review` says which version they mean, and starts its round.
-pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Result<()> {
+pub async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyhow::Result<()> {
     let Some(kind) = state.proposals.get(&proposal.kind).cloned() else {
         return Ok(());
     };
@@ -525,7 +525,7 @@ fn held_notice(id: Uuid, summary: &str, note: &str) -> String {
 /// Withdraws an undecided proposal whose change no longer merges cleanly into what it's proposed onto (#535): approved,
 /// it would open already conflicting, and the resolution, unreviewed, would need merging by hand. Checked under the
 /// proposal's lock, so a decision made at the same moment wins.
-pub(crate) async fn withdraw_if_conflicting(
+pub async fn withdraw_if_conflicting(
     state: &AppState,
     proposal: &db::ProposalRow,
 ) -> anyhow::Result<()> {
@@ -552,7 +552,7 @@ pub(crate) async fn withdraw_if_conflicting(
 
 /// Withdraws undecided proposal `id` for `conflict`, found while following what moved under it onto `base`; what to
 /// tell its session, if it was still undecided.
-pub(crate) async fn withdraw_for_conflict(
+pub async fn withdraw_for_conflict(
     state: &AppState,
     id: Uuid,
     base: &str,
@@ -589,7 +589,7 @@ fn conflict_notice(id: Uuid, summary: &str, base: &str, conflict: &str) -> Strin
 
 /// What follows a proposal's withdrawal, by its session or by sloppod: the UI hears, the work items linking it move,
 /// and its reviewer, if it had one, is done.
-pub(crate) async fn withdrawn(state: &AppState, row: &db::ProposalRow) {
+pub async fn withdrawn(state: &AppState, row: &db::ProposalRow) {
     state.hub.broadcast_proposal(&row.to_api());
     crate::work::follow::proposal_moved(&state.db, row.id).await;
     if let Some(review) = row.review_session_id {
@@ -649,10 +649,7 @@ fn next_step(session: &SessionContext) -> String {
     session.role.repo_next_step()
 }
 
-pub(crate) fn target_repo<'a>(
-    session: &'a SessionContext,
-    named: Option<&str>,
-) -> Result<RepoGrant<'a>> {
+pub fn target_repo<'a>(session: &'a SessionContext, named: Option<&str>) -> Result<RepoGrant<'a>> {
     if let Some(repo) = named {
         return session.writable_repo_for(repo).ok_or_else(|| {
             Error::new(format!(

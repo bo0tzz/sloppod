@@ -25,10 +25,8 @@ mod monitoring_tests;
 mod oauth;
 mod origin;
 mod previews;
-mod proposals;
 mod reconcile;
 mod replicas;
-mod reviews;
 mod secrets;
 mod streams;
 mod tags;
@@ -58,6 +56,7 @@ use sloppod_lifecycle::{
     subsessions, telemetry,
 };
 use sloppod_observe::{config, events, traces};
+use sloppod_proposals::{proposals, reviews};
 use sloppod_protocol::api::Phase;
 use sloppod_provisions::{
     adapter, checkouts, definitions, fetch, grants, limits, memory, quota, skills, sources, spend,
