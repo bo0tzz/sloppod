@@ -1583,8 +1583,10 @@ async fn search(
     }
     let mut incomplete = String::new();
     if let Some(semantic) = semantic {
-        match related(db, semantic, query, &ids, &narrowing, limit, &found(&hits)).await {
-            Ok(near) => hits = fuse(hits, near, !identifier(query), limit),
+        let level = !identifier(query);
+        let text = if level { found(&hits) } else { Vec::new() };
+        match related(db, semantic, query, &ids, &narrowing, limit, &text).await {
+            Ok(near) => hits = fuse(hits, near, level, limit),
             Err(e) => {
                 tracing::warn!(error = %e, "matching related wording");
                 incomplete.push_str(&format!(
@@ -1799,13 +1801,13 @@ fn related_terms(query: &str) -> (String, String) {
 struct Near {
     hits: Vec<Hit>,
     /// How many of `hits`, from the first, are nearer the query than the text matches typically are: nearer than the
-    /// median cosine distance of the text matches that are embedded, or all of them when none is.
+    /// median cosine distance of the text matches that are embedded. None when none is, which says nothing of them.
     nearer: usize,
 }
 
 /// The messages nearest the query in meaning, from their embeddings, nearest first, among those that keep to its
-/// phrases and what it leaves out, and how many of them are nearer than the text matches `text` (their seqs). Each
-/// one's snippet is its opening words, which is what was embedded.
+/// phrases and what it leaves out, and how many of them are nearer than the text matches `text` (their seqs; empty
+/// where that can't change the order). Each one's snippet is its opening words, which is what was embedded.
 async fn related(
     db: &PgPool,
     semantic: &Semantic,
@@ -1851,20 +1853,24 @@ async fn related(
     .fetch_all(&mut *tx)
     .await
     .map_err(failed)?;
-    let typical: Option<f64> = sqlx::query_scalar(
-        "select percentile_cont(0.5) within group (order by v.embedding <=> $1::vector) \
-         from session_text_vectors v where v.session_id = any($2) and v.seq = any($3)",
-    )
-    .bind(&vector)
-    .bind(ids)
-    .bind(text)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(failed)?;
+    let typical: Option<f64> = if text.is_empty() || rows.is_empty() {
+        None
+    } else {
+        sqlx::query_scalar(
+            "select percentile_cont(0.5) within group (order by v.embedding <=> $1::vector) \
+             from session_text_vectors v where v.session_id = any($2) and v.seq = any($3)",
+        )
+        .bind(&vector)
+        .bind(ids)
+        .bind(text)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?
+    };
     tx.commit().await.map_err(failed)?;
     let nearer = rows
         .iter()
-        .take_while(|row| typical.is_none_or(|t| row.get::<f64, _>(5) < t))
+        .take_while(|row| typical.is_some_and(|t| row.get::<f64, _>(5) < t))
         .count();
     Ok(Near {
         hits: rows
@@ -2583,6 +2589,22 @@ mod db_tests {
                 .position(|hit| hit.contains(&format!(", #{seq} ")));
             assert!(place.is_some_and(|p| p < 3), "#{seq} in {found}");
         };
+
+        // Text matches that aren't embedded (too short to be) say nothing of how near the text matches are, so the
+        // related matches stay behind them.
+        for i in 0..8 {
+            db::append_event(
+                &db,
+                me.id,
+                &json!({"sessionUpdate": "tool_call", "toolCallId": "t", "title": "Read"}),
+            )
+            .await
+            .unwrap();
+            say(&db, &me, "agent", &format!("helm zebra {i}")).await;
+        }
+        let found = search("zebra").await;
+        let leading: Vec<&str> = found.split("\n\n").skip(1).take(7).collect();
+        assert!(leading.iter().all(|hit| hit.contains("zebra")), "{found}");
 
         in_top_three(&search("authentication").await, login);
         in_top_three(&search("signing in").await, login);
