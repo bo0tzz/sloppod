@@ -263,9 +263,15 @@ impl ProposalKind for GrantRequest {
                 giving.grant.param("repo").unwrap_or_default(),
                 giving.grant.param("branch").unwrap_or_default(),
             );
-            db::held_branch_grant(&self.db, id, repo, branch)
+            let held = db::held_branch_grant(&self.db, id, repo, branch)
                 .await
-                .map_err(err)?
+                .map_err(err)?;
+            // Gone since the session was read: there's nothing to raise, and this was never a request for a new grant.
+            Some(held.ok_or_else(|| {
+                Error::new(format!(
+                    "the grant of `{branch}` on {repo} was revoked or ran out just now; ask again for what you need"
+                ))
+            })?)
         } else {
             None
         };

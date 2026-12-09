@@ -1971,6 +1971,23 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
         .await
         .unwrap();
     };
+    // Revoked after the session was read but before the raise was prepared, it's refused rather than asked for as a new
+    // grant with force-push.
+    let stale = context().await;
+    revoke().await;
+    let refused_raise = kind
+        .prepare(
+            &stale,
+            json!({"capability": "branch", "params": {"repo": "o/r", "branch": "feat/y", "force": true}, "reason": "r"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused_raise.0.contains("revoked or ran out just now"),
+        "{}",
+        refused_raise.0
+    );
+    assert!(db::grant_branch(&db, id, &other, None).await.unwrap());
     // Revoked, whether the executor's snapshot is from before or after.
     let before = context().await;
     revoke().await;
