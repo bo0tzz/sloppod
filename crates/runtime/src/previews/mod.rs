@@ -37,6 +37,7 @@ use crate::users::User;
 use crate::{AppState, db};
 
 pub use proxy::Io;
+pub use sloppod_db::previews::{Login, holds};
 
 /// The login cookie. `__Host-` makes it host-only, so a sibling preview host can't plant one for the parent domain.
 pub const COOKIE: &str = "__Host-sloppod-preview";
@@ -177,18 +178,6 @@ struct TokenRow {
     expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// A login on a preview host: whose, for which session and host, and the UI that may frame it.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct Login {
-    /// The SHA-256 of its cookie's value, hex.
-    pub id_hash: String,
-    pub owner: String,
-    pub session_id: Uuid,
-    pub host: String,
-    pub ui_origin: String,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// Trades a token for a login on `host`, returning the cookie's value and where to land. The token is used up
 /// whatever the answer: one that's expired, for another host, or whose session its owner no longer has, logs no one
 /// in.
@@ -251,18 +240,6 @@ pub async fn consume_token(
     .await?;
     tx.commit().await?;
     Ok(Some((id, row.path)))
-}
-
-/// Whether a login still holds: unexpired, not ended, and its session still its owner's, not deleted or archived.
-pub async fn holds(db: &PgPool, login: &Login) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "select exists (select 1 from preview_logins l join sessions s on s.id = l.session_id \
-         where l.id_hash = $1 and l.expires_at > now() and s.owner = l.owner \
-         and s.deleted_at is null and s.archived_at is null)",
-    )
-    .bind(&login.id_hash)
-    .fetch_one(db)
-    .await
 }
 
 /// Returns once `login` no longer holds: at its expiry, by a timer of its own that no check of the database holds up,

@@ -2,6 +2,7 @@
 //! search, the session store, tags, sessions' waits, carrying proposals out once across replicas (`executions`) and
 //! the leases of jobs that run once across them (`jobs`).
 
+pub mod autopilot;
 pub mod claims;
 pub mod dashboard;
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub mod fanout;
 pub mod history;
 pub mod jobs;
 pub mod notices;
+pub mod previews;
 pub mod pushes;
 pub mod replicas;
 pub mod secrets;

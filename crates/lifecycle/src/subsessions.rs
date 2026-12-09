@@ -250,7 +250,7 @@ pub async fn spawn(
     let title = arguments["title"]
         .as_str()
         .map(str::to_owned)
-        .unwrap_or_else(|| crate::api::default_title(task));
+        .unwrap_or_else(|| crate::starting::default_title(task));
     let _tree = lock_tree(&LOCKS, &state.db, parent.id)
         .await
         .map_err(failure_message)?;
@@ -338,7 +338,7 @@ pub async fn spawn(
 
 /// What a child is doing, in words: an idle one with commands running waits on them, unlike one that's done (#413);
 /// one whose pod the cluster can't place says why (#454).
-pub(crate) fn doing(phase: Phase, commands: Option<usize>, unschedulable: Option<&str>) -> String {
+pub fn doing(phase: Phase, commands: Option<usize>, unschedulable: Option<&str>) -> String {
     if let Some(why) = unschedulable {
         return why.to_owned();
     }
@@ -468,11 +468,7 @@ pub async fn message(state: &AppState, from: Uuid, arguments: &Value) -> Result<
 
 /// The session `parent` may park: one of its descendants at any depth, not deleted. A session can't park itself or
 /// one outside its subtree.
-pub(crate) async fn parkable(
-    db: &sqlx::PgPool,
-    parent: Uuid,
-    id: Uuid,
-) -> Result<db::SessionRow, String> {
+pub async fn parkable(db: &sqlx::PgPool, parent: Uuid, id: Uuid) -> Result<db::SessionRow, String> {
     let child = db::get_session(db, id)
         .await
         .map_err(failure_message)?
@@ -517,7 +513,7 @@ const PARK_FINISHED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
 /// nothing of its is in review, waiting on findings it may answer, or on its way to being carried out.
 fn finished(proposals: &[(&str, ProposalStatus)]) -> bool {
     let reported = proposals.iter().any(|&(kind, status)| {
-        kind == crate::proposals::REPORT && status == ProposalStatus::Executed
+        kind == sloppod_session::proposal_kinds::REPORT && status == ProposalStatus::Executed
     });
     let open = proposals.iter().any(|(_, status)| {
         matches!(
@@ -674,7 +670,7 @@ mod tests {
     #[test]
     fn a_child_has_finished_once_its_report_is_carried_out_and_nothing_else_is_open() {
         use ProposalStatus::*;
-        let report = crate::proposals::REPORT;
+        let report = sloppod_session::proposal_kinds::REPORT;
         let review = "sloppod.code_review";
         assert!(!finished(&[]));
         assert!(!finished(&[(report, InReview)]));

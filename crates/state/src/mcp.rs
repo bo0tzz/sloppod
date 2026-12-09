@@ -1,17 +1,29 @@
 //! What each session's agent was last told its tools are (#323); serving MCP stays in the runtime.
 
 use std::collections::HashMap;
-use std::sync::Mutex as StdMutex;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::AppState;
+
 /// What each session's agent was last told its tools are, and the streams it listens on for a change to them (#323).
 /// An agent's MCP client fetches the tool list when it connects; a grant that changes the list mid-session would
 /// otherwise reach it only at its next start.
 #[derive(Default)]
-pub struct ToolStreams(StdMutex<HashMap<Uuid, Listed>>);
+pub struct ToolStreams(
+    StdMutex<HashMap<Uuid, Listed>>,
+    StdMutex<Option<ToolsChanged>>,
+);
+
+/// Works out a session's tools again and tells its agent if they changed: the runtime's `mcp::tools_changed`, which
+/// needs all of MCP's tools, so what sits below the runtime calls it through [`ToolStreams::tools_changed`].
+pub type ToolsChanged =
+    Arc<dyn Fn(AppState, Uuid) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 struct Listed {
     /// A digest of the tool list the session was last given, if it's known. It isn't when the client hasn't listed
@@ -38,6 +50,18 @@ fn digest(tools: &[Value]) -> u64 {
 }
 
 impl ToolStreams {
+    pub fn set_tools_changed(&self, hook: ToolsChanged) {
+        *self.1.lock().unwrap() = Some(hook);
+    }
+
+    /// Tells the session's agent its tools changed, if they did, through the hook the runtime set (#323).
+    pub async fn tools_changed(&self, state: &AppState, session: Uuid) {
+        let hook = self.1.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(state.clone(), session).await;
+        }
+    }
+
     pub fn listed(&self, session: Uuid, tools: &[Value]) {
         let mut sessions = self.0.lock().unwrap();
         sessions.entry(session).or_insert_with(Listed::new).tools = Some(digest(tools));
