@@ -4,7 +4,6 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sloppod_protocol::api::Quota;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -258,7 +257,7 @@ async fn read_chatgpt_of(
 
 #[cfg(test)]
 mod tests {
-    use sloppod_protocol::api::{QuotaStatus, QuotaWindow};
+    use sloppod_protocol::api::{Quota, QuotaStatus, QuotaWindow};
 
     use super::*;
 
