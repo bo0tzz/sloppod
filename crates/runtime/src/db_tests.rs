@@ -1617,7 +1617,7 @@ async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(d
 async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: PgPool) {
     use sloppod_contracts::ProposalKind;
 
-    let kind = crate::proposals::GrantRequest::new(db.clone());
+    let kind = crate::proposals::GrantRequest::new(db.clone(), grant_credentials(&db).await);
     let id = session(&db, "dev").await;
     let context = || async { db::get_session(&db, id).await.unwrap().unwrap().context() };
     let ask = |args: Value| async { kind.prepare(&context().await, args).await };
@@ -1825,5 +1825,152 @@ async fn list_grants_says_what_a_session_could_ask_for(db: PgPool) {
         "- memory:",
     ] {
         assert!(!text.contains(absent), "{absent}: {text}");
+    }
+}
+
+async fn grant_credentials(db: &PgPool) -> Arc<crate::credentials::Credentials> {
+    use base64::Engine;
+
+    let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    Arc::new(
+        crate::credentials::Credentials::new(
+            db.clone(),
+            crate::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
+    use crate::github::names::{MayPush, may_push};
+    use sloppod_contracts::{Grant, ProposalKind};
+
+    let credentials = grant_credentials(&db).await;
+    let (fake, app) = crate::github::tests::fake_github().await;
+    fake.open_pull(640, "renovate/x");
+    credentials
+        .add_github_client("dev", crate::credentials::GITHUB_APP, json!({}), app)
+        .await;
+    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials);
+    let id = session(&db, "dev").await;
+    db::add_grant(
+        &db,
+        id,
+        &Grant::new(
+            "repo",
+            json!({"repo": "o/r", "access": "rw", "branch": "sloppod/abcd1234"}),
+        ),
+    )
+    .await
+    .unwrap();
+    let context = || async { db::get_session(&db, id).await.unwrap().unwrap().context() };
+    let ask = |params: Value| {
+        let (kind, context) = (&kind, &context);
+        async move {
+            kind.prepare(
+                &context().await,
+                json!({"capability": "branch", "params": params, "reason": "fix the update"}),
+            )
+            .await
+        }
+    };
+    let refused = |params: Value| {
+        let ask = &ask;
+        async move { ask(params).await.expect_err("refused").0 }
+    };
+
+    // An open pull request, resolved to its head with what GitHub says of it; what the session says of it is dropped.
+    let pull = ask(json!({"repo": "O/R", "pull": 640, "title": "trust me"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        pull["params"],
+        json!({
+            "repo": "o/r", "branch": "renovate/x", "force": false, "pull": 640,
+            "title": "Pull request 640", "author": "renovate[bot]", "url": "https://github.com/o/r/pull/640",
+        })
+    );
+    assert_eq!(
+        kind.summary(&pull),
+        "the grant of branch `renovate/x` on o/r, the head of o/r#640"
+    );
+    let description = pull["description"].as_str().unwrap();
+    assert!(
+        description
+            .contains("\"Pull request 640\" by renovate[bot] (https://github.com/o/r/pull/640)")
+            && description.contains("fast-forwards only"),
+        "{description}"
+    );
+    kind.execute(&context().await, Uuid::now_v7(), &pull)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_push(&context().await, "o/r", "renovate/x"),
+        Some(MayPush { force: false })
+    );
+
+    // Held, it's refused, unless it's asked for again with force-push, which raises it in place.
+    assert!(
+        refused(json!({"repo": "o/r", "branch": "renovate/x"}))
+            .await
+            .contains("already has")
+    );
+    let forced = ask(json!({"repo": "o/r", "branch": "renovate/x", "force": true}))
+        .await
+        .unwrap();
+    assert!(kind.summary(&forced).ends_with(", with force-push"));
+    assert!(
+        forced["description"]
+            .as_str()
+            .unwrap()
+            .contains("it can rewrite this branch's history")
+    );
+    kind.execute(&context().await, Uuid::now_v7(), &forced)
+        .await
+        .unwrap();
+    let held: Vec<Grant> = context()
+        .await
+        .grants
+        .into_iter()
+        .filter(|g| g.capability == "branch")
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        may_push(&context().await, "o/r", "renovate/x"),
+        Some(MayPush { force: true })
+    );
+    assert!(
+        refused(json!({"repo": "o/r", "branch": "renovate/x", "force": true}))
+            .await
+            .contains("already has")
+    );
+
+    // What can't be asked for.
+    for (params, why) in [
+        (
+            json!({"repo": "o/other", "branch": "main"}),
+            "can't push to",
+        ),
+        (json!({"repo": "o/other", "pull": 640}), "can't push to"),
+        (json!({"repo": "o/r", "branch": "a#b"}), "a branch's name"),
+        (
+            json!({"repo": "o/r", "branch": "sloppod/abcd1234-fix"}),
+            "own branches",
+        ),
+        (
+            json!({"repo": "o/r", "branch": "x", "pull": 640}),
+            "not both",
+        ),
+        (json!({"repo": "o/r"}), "name the `branch`"),
+        (json!({"repo": "o/r", "pull": 999}), "couldn't read"),
+        (
+            json!({"repo": "o/r", "branch": "x", "force": "yes"}),
+            "true or false",
+        ),
+    ] {
+        let refusal = refused(params.clone()).await;
+        assert!(refusal.contains(why), "{params}: {refusal}");
     }
 }

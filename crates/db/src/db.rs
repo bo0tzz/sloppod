@@ -2779,6 +2779,29 @@ pub async fn replace_work_grant(
         > 0)
 }
 
+/// Replaces the session's grant of a branch with `grant`, of the same branch with force-push now (ADR 2, 2026-12-09).
+pub async fn replace_branch_grant(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "update session_grants set params = $4, expires_at = $5 \
+         where session_id = $1 and capability = 'branch' and lower(params->>'repo') = lower($2) \
+         and params->>'branch' = $3",
+    )
+    .bind(session)
+    .bind(grant.param("repo"))
+    .bind(grant.param("branch"))
+    .bind(&grant.params)
+    .bind(expires_at)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 pub async fn add_grant(db: &PgPool, session: Uuid, grant: &Grant) -> sqlx::Result<()> {
     insert_grant(db, session, grant, None).await.map(|_| ())
 }

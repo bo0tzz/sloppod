@@ -186,9 +186,9 @@ async fn post(
                 .as_str()
                 .filter(|b| !b.is_empty())
                 .unwrap_or(grant.branch);
-            if branch != grant.branch && !branch.starts_with(&format!("{}-", grant.branch)) {
+            if sloppod_github::names::may_push(&context, grant.repo, branch).is_none() {
                 return Err(format!(
-                    "a plan is tied to your session branch `{}` or one named after it",
+                    "a plan is tied to your session branch `{}`, one named after it or a branch granted to you",
                     grant.branch
                 ));
             }

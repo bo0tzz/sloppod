@@ -179,7 +179,7 @@ impl ProposalKind for Report {
             ));
         }
         if let Some((repo, session_branch, base)) = branch {
-            let head = head_branch(session_branch, named)?;
+            let head = head_branch(session, repo, session_branch, named)?;
             let app = super::github_for(&self.credentials, session, repo).await?;
             // A child spawned before its parent pushed started from the default branch, so that's its base then. A
             // branch that was never pushed has nothing to hand over; a failed comparison is retried.

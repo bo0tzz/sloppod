@@ -265,9 +265,15 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
     case 'sloppod.grant.request': {
       const params = (payload.params ?? {}) as Record<string, unknown>;
       const graph = payloadText(params.name);
+      const branch = payloadText(params.branch);
+      const on = graph
+        ? ` on ${graph} at ${payloadText(params.level)}`
+        : branch
+          ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.force === true ? ', with force-push' : ''}`
+          : '';
       return {
         label: 'Grant request',
-        title: `Grant ${payloadText(payload.capability)}${graph ? ` on ${graph} at ${payloadText(params.level)}` : ''}`,
+        title: `Grant ${payloadText(payload.capability)}${on}`,
         detail: payloadText(payload.reason) || undefined,
         icon: mdiKeyOutline,
       };
@@ -329,7 +335,7 @@ export function hasInput(rawInput: unknown): boolean {
 /** What each built-in capability lets a session do, in the words the session's own grants list uses. */
 export const capabilityDescriptions: Record<string, string> = {
   github:
-    "GitHub's API and git: reads of public repositories and the ones granted, pushes to the session's own branches. Other writes go through proposals.",
+    "GitHub's API and git: reads of public repositories and the ones granted, pushes to the session's own branches and the ones granted it. Other writes go through proposals.",
   packages: 'Package registries and tool downloads (crates.io, npm, PyPI, Go, GitHub releases, mise, public container and chart registries and others).',
   codex: "Codex's API on chatgpt.com, with your ChatGPT login.",
   subsessions: 'Start sub-sessions of its own, each with its own pod and at most this session\'s grants.',
@@ -487,6 +493,8 @@ export function grantLabel(grant: Grant): string {
       return 'start sub-sessions';
     case 'history':
       return 'read other sessions\' histories';
+    case 'branch':
+      return `push to ${param('branch')} on ${param('repo')}${grant.params.force === true ? ', with force-push' : ''}`;
     case 'repo':
       return param('access') === 'rw'
         ? `push to ${param('branch')} on ${param('repo')}`

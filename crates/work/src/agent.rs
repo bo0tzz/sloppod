@@ -417,10 +417,10 @@ pub async fn call(
             let pushed = session.writable_repo();
             let branch = match (text("branch"), pushed.as_ref()) {
                 (Some(branch), Some(pushed))
-                    if !sloppod_github::names::is_session_branch(pushed.branch, &branch) =>
+                    if sloppod_github::names::may_push(session, pushed.repo, &branch).is_none() =>
                 {
                     return Err(format!(
-                        "`branch` is your session branch, {}, or one named after it",
+                        "`branch` is your session branch, {}, one named after it or a branch granted to you",
                         pushed.branch
                     ));
                 }

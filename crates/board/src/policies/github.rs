@@ -15,8 +15,9 @@ use sloppod_accounts::credentials::Credentials;
 use sloppod_base::capabilities::{Part, holds};
 use tracing::Instrument;
 
+use super::pack;
 use crate::rebases::{Recheck, Rechecks};
-use sloppod_github::names::is_session_branch;
+use sloppod_github::names::may_push;
 use sloppod_github::{GitHubApp, PushLog, acting_span};
 
 /// GitHub: reads and session-branch pushes with the owner's GitHub App, through tokens scoped to the session's
@@ -73,6 +74,73 @@ impl GitHubPolicy {
                  Tell the user; they can switch the grant to another token in the session's grants.\n"
             ))),
         }
+    }
+
+    /// Why a push to `repo`, whose session branch is `branch`, is refused, if it is: it updates a branch the session
+    /// may not push ([`may_push`]), or rewrites the history of a granted branch whose grant doesn't allow that (ADR 11,
+    /// 2026-12-09): deleting it, or moving it to a commit that doesn't have its head in its history.
+    async fn refuse_push(
+        &self,
+        session: &SessionContext,
+        app: &GitHubApp,
+        repo: &str,
+        branch: &str,
+        request: &HttpRequest,
+        push: &Push,
+    ) -> Result<Option<String>> {
+        let mut pushed: Option<pack::Commits> = None;
+        for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new) {
+            let Some((granted, right)) = name
+                .strip_prefix("refs/heads/")
+                .and_then(|b| Some((b, may_push(session, repo, b)?)))
+            else {
+                return Ok(Some(format!(
+                    "sloppod: pushes may only update your session branch `{branch}`, branches named after it \
+                     (`{branch}-<name>`) or a branch granted to this session, so `{name}` was refused. Push with \
+                     `git push origin HEAD:{branch}`. To get changes into another branch, propose a pull request with \
+                     the propose_pull_request tool; to push to one, such as an open pull request's head, ask for it \
+                     with request_grant (`branch`)."
+                )));
+            };
+            if right.force || is_deletion(old) {
+                continue;
+            }
+            let again = "If rewriting its history is what's needed, ask for the branch again with request_grant and \
+                         `force: true`.";
+            if is_deletion(new) {
+                return Ok(Some(format!(
+                    "sloppod: `{granted}` is granted to this session without force-push, and deleting it would end \
+                     its history. {again}"
+                )));
+            }
+            let pushed = pushed.get_or_insert_with(|| {
+                pack::commits(request.body.get(push.rest..).unwrap_or_default())
+            });
+            let descends =
+                |commit: String| async move { app.descends_from(repo, old, &commit).await };
+            match pack::fast_forward(pushed, old, new, descends)
+                .await
+                .map_err(err)?
+            {
+                Some(true) => {}
+                Some(false) => {
+                    return Ok(Some(format!(
+                        "sloppod: `{granted}` is granted to this session without force-push, and this push isn't a \
+                         fast-forward: it would rewrite the branch's history. Fetch it, rebase your commits onto (or \
+                         merge) `origin/{granted}`, and push again. {again}"
+                    )));
+                }
+                None => {
+                    return Ok(Some(format!(
+                        "sloppod: `{granted}` is granted to this session without force-push, and sloppod couldn't \
+                         tell that this push only adds to its history. Fetch it, make sure your commits build on \
+                         `origin/{granted}`, and push again with `git push --no-thin`, or fewer commits at a time. \
+                         {again}"
+                    )));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the owner's token the session acts with on `repo` reaches nothing the session isn't granted with it:
@@ -168,17 +236,11 @@ impl GitHubPolicy {
                 if !git.advertisement {
                     match pushed_refs(&request.body) {
                         Some(push) if !push.refs.is_empty() => {
-                            if let Some(bad) = push.refs.iter().find(|r| {
-                                !r.strip_prefix("refs/heads/")
-                                    .is_some_and(|b| is_session_branch(branch, b))
-                            }) {
-                                let message = format!(
-                                    "sloppod: pushes may only update your session branch `{branch}` or branches \
-                                     named after it (`{branch}-<name>`), so `{bad}` was refused. Push with \
-                                     `git push origin HEAD:{branch}`. To get changes into another branch, propose a \
-                                     pull request with the propose_pull_request tool."
-                                );
-                                return Ok(push.reject(&message));
+                            if let Some(refusal) = self
+                                .refuse_push(session, &app, repo, branch, request, &push)
+                                .await?
+                            {
+                                return Ok(push.reject(&refusal));
                             }
                             // Auto-merge must only merge what was reviewed (ADR 3): new commits on its head turn
                             // it off. If every pull request it's turned off for knows what was reviewed, the push goes
@@ -644,9 +706,13 @@ impl GitRequest {
 /// A `git-receive-pack` request's ref updates and the capabilities the client asked for.
 struct Push {
     refs: Vec<String>,
+    /// The commit each of `refs` was at, as the client saw it.
+    old: Vec<String>,
     /// The commit each of `refs` is set to.
     new: Vec<String>,
     capabilities: Vec<String>,
+    /// Where what follows the commands (push options, the pack) starts in the body.
+    rest: usize,
 }
 
 /// The all-zero commit git sets a ref to when deleting it.
@@ -697,8 +763,10 @@ fn is_push_probe(request: &HttpRequest) -> bool {
 fn pushed_refs(body: &[u8]) -> Option<Push> {
     let mut push = Push {
         refs: Vec::new(),
+        old: Vec::new(),
         new: Vec::new(),
         capabilities: Vec::new(),
+        rest: 0,
     };
     let mut rest = body;
     loop {
@@ -707,6 +775,7 @@ fn pushed_refs(body: &[u8]) -> Option<Push> {
         }
         let len = usize::from_str_radix(std::str::from_utf8(&rest[..4]).ok()?, 16).ok()?;
         if len == 0 {
+            push.rest = body.len() - rest.len() + 4;
             return Some(push);
         }
         if len < 4 || rest.len() < len {
@@ -733,8 +802,9 @@ fn pushed_refs(body: &[u8]) -> Option<Push> {
             return None;
         }
         let mut fields = command.split(' ');
-        let (_old, new, name) = (fields.next()?, fields.next()?, fields.next()?);
+        let (old, new, name) = (fields.next()?, fields.next()?, fields.next()?);
         push.refs.push(name.to_owned());
+        push.old.push(old.to_owned());
         push.new.push(new.to_owned());
     }
 }
@@ -1197,6 +1267,115 @@ mod tests {
             .as_deref(),
             Some("github_pat_0")
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_granted_branch_only_moves_forward_unless_force_push_is_granted(db: sqlx::PgPool) {
+        use super::pack::tests::{Entry, commit, pack};
+        use serde_json::json;
+        use sloppod_contracts::{Grant, capability};
+
+        let (policy, fake, _) = reads_policy(db, Default::default(), &[]).await;
+        let (head, elsewhere) = ("1".repeat(40), "2".repeat(40));
+        fake.add_commits(&[(&head, &[]), (&elsewhere, &[])]);
+        let mut session = reading(&[]);
+        session.grants.extend([
+            Grant::new(
+                capability::REPO,
+                json!({"repo": "o/r", "access": "rw", "branch": "sloppod/s"}),
+            ),
+            Grant::new(
+                capability::BRANCH,
+                json!({"repo": "o/r", "branch": "renovate/x", "force": false, "pull": 640}),
+            ),
+            Grant::new(
+                capability::BRANCH,
+                json!({"repo": "o/r", "branch": "feat/y", "force": true}),
+            ),
+        ]);
+        let (ahead, ahead_sha) = commit(&[&head], "fix\n");
+        let (rewritten, rewritten_sha) = commit(&[&elsewhere], "rewrite\n");
+        let push = |branch: &str, old: &str, new: &str, commits: &[&Vec<u8>]| {
+            let mut body = pkt(&format!(
+                "{old} {new} refs/heads/{branch}\0report-status side-band-64k\n"
+            ));
+            body.extend(b"0000");
+            let entries: Vec<Entry> = commits
+                .iter()
+                .map(|c| Entry::Whole(1, (*c).clone()))
+                .collect();
+            body.extend(pack(&entries));
+            HttpRequest {
+                method: "POST".into(),
+                host: "github.com".into(),
+                path: "/o/r.git/git-receive-pack".into(),
+                headers: Default::default(),
+                body,
+                body_truncated: false,
+            }
+        };
+        let refused = |decision: &Decision, why: &str| matches!(decision, Decision::Deny { message, .. } if message.contains(why));
+        let zero = "0".repeat(40);
+        let cases = [
+            // Granted without force: forward only.
+            ("renovate/x", &head, &ahead_sha, vec![&ahead], None),
+            (
+                "renovate/x",
+                &head,
+                &rewritten_sha,
+                vec![&rewritten],
+                Some("isn't a fast-forward"),
+            ),
+            (
+                "renovate/x",
+                &head,
+                &elsewhere,
+                vec![],
+                Some("isn't a fast-forward"),
+            ),
+            ("renovate/x", &head, &zero, vec![], Some("deleting it")),
+            (
+                "renovate/x",
+                &head,
+                &"3".repeat(40),
+                vec![],
+                Some("couldn't tell"),
+            ),
+            // Created, there's no history to rewrite.
+            ("renovate/x", &zero, &rewritten_sha, vec![&rewritten], None),
+            // With force, and on its own branches, anything goes.
+            ("feat/y", &head, &rewritten_sha, vec![&rewritten], None),
+            ("sloppod/s", &head, &rewritten_sha, vec![&rewritten], None),
+            ("sloppod/s-fix", &head, &zero, vec![], None),
+            // Any other branch is still refused.
+            (
+                "main",
+                &head,
+                &ahead_sha,
+                vec![&ahead],
+                Some("granted to this session"),
+            ),
+            (
+                "renovate/y",
+                &head,
+                &ahead_sha,
+                vec![&ahead],
+                Some("request_grant"),
+            ),
+        ];
+        for (branch, old, new, commits, why) in cases {
+            let decision = policy
+                .decide(&session, &push(branch, old, new, &commits))
+                .await
+                .unwrap();
+            match why {
+                None => assert!(
+                    matches!(decision, Decision::Allow { .. }),
+                    "{branch} {new}: {decision:?}"
+                ),
+                Some(why) => assert!(refused(&decision, why), "{branch} {new}: {decision:?}"),
+            }
+        }
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

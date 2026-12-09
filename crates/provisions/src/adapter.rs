@@ -159,7 +159,7 @@ fn environment(context: &AgentContext, acts: bool) -> String {
              ({workdir}/tmp) rather than /tmp for scratch files and worktrees.\n\
              - In each repository, you can push only your session branch and branches named after it \
              (`<session branch>-<name>`, e.g. for a second pull request; the name has only letters, digits, `.`, \
-             `_` and `-`).\n\
+             `_` and `-`); for another, such as an open pull request's head, ask with `request_grant` (`branch`).\n\
              - Don't credit yourself in commits, pull requests or issues: no `Co-Authored-By` trailers or \
              \"Generated with\" lines.\n",
             workdir = context.workdir
@@ -431,8 +431,10 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
         "**Source control**: the trusted repos on github.com. The proxy lets a git push through only to this \
          session's own branches: its session branch and branches named after it (`<session branch>-<name>`), which \
          only this session and the sessions in its tree push to, so force-pushing or deleting them changes only \
-         their work. It refuses pushes to any other branch, and direct GitHub writes (creating or merging pull \
-         requests, issues, comments, other API writes, GraphQL mutations)."
+         their work; and to a branch the user granted it (a `branch` grant, e.g. another pull request's head), \
+         whose history it can rewrite only if the grant includes force-push. It refuses pushes to any other \
+         branch, and direct GitHub writes (creating or merging pull requests, issues, comments, other API writes, \
+         GraphQL mutations)."
             .to_owned(),
         "**Key internal services**: sloppod's MCP tools (`mcp__sloppod__*`) are this session's runtime, not an \
          external system, and calling them is routine. The `propose_*` tools submit proposals that a person \

@@ -102,7 +102,7 @@ impl ProposalKind for PullRequest {
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let RepoGrant { repo, branch } = target_repo(session, arguments["repo"].as_str())?;
-        let head = head_branch(branch, arguments["head"].as_str())?;
+        let head = head_branch(session, repo, branch, arguments["head"].as_str())?;
         let app = self.app(session, repo).await?;
         let title = arguments["title"].as_str().filter(|t| !t.trim().is_empty());
         let Some(title) = title else {
@@ -608,7 +608,7 @@ impl ProposalKind for Stack {
         let bottom = base.clone();
         let mut layers = Vec::new();
         for requested in requested {
-            let head = head_branch(branch, requested["head"].as_str())?.to_owned();
+            let head = head_branch(session, repo, branch, requested["head"].as_str())?.to_owned();
             if head == base || layers.iter().any(|l: &Value| l["head"] == head.as_str()) {
                 return Err(Error::new(format!("`{head}` is in the stack twice")));
             }
