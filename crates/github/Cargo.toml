@@ -15,6 +15,7 @@ test-util = ["dep:axum", "dep:rcgen"]
 sloppod-contracts.workspace = true
 sloppod-protocol.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 axum = { workspace = true, optional = true }
 chrono.workspace = true
 diffy.workspace = true

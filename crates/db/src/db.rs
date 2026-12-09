@@ -1028,7 +1028,10 @@ pub async fn parked_sessions(db: &PgPool) -> sqlx::Result<Vec<SessionRow>> {
     .await
 }
 
-pub async fn get_session(db: &PgPool, id: Uuid) -> sqlx::Result<Option<SessionRow>> {
+pub async fn get_session(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+) -> sqlx::Result<Option<SessionRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
         "select {SESSION_COLUMNS} from sessions where id = $1"
     )))
@@ -2378,7 +2381,7 @@ pub async fn proposals_with_status(
 
 /// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
 pub async fn pull_fingerprint(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repo: &str,
     number: u64,
 ) -> sqlx::Result<Option<String>> {

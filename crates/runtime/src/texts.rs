@@ -32,7 +32,9 @@ pub(crate) async fn builtin_proposals() -> ProposalKinds {
         .await
         .unwrap(),
     );
-    crate::proposals::builtin(&db, &credentials, &std::sync::Arc::default())
+    let pushes: std::sync::Arc<dyn crate::github::PushLog> =
+        std::sync::Arc::new(crate::github::LocalPushes::default());
+    crate::proposals::builtin(&db, &credentials, &pushes)
 }
 
 #[cfg(test)]
