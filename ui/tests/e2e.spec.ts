@@ -1315,6 +1315,30 @@ test("the sidebar says what's happening: the plan, the running turn and what's q
   await expect(plan.locator('li[data-status="completed"]')).toHaveCount(4);
 });
 
+test('a running turn with no word from its agent for minutes says so, unless its commands run', async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1000 });
+  const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await expect(permissionCard(page)).toBeVisible();
+  const quiet = page.getByTestId('agent-quiet');
+  const activity = page.getByTestId('side-panel').getByTestId('session-activity');
+
+  // A couple of quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=2`);
+  await expect(activity.getByTestId('activity-turn')).toBeVisible();
+  await expect(quiet).toBeHidden();
+
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=7`);
+  await expect(quiet).toContainText('No word from the agent for 7 minutes');
+  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 7 minutes');
+  await expect(quiet.getByRole('button', { name: 'Stop' })).toBeVisible();
+
+  // A long command is the agent waiting on it, not gone quiet.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=7&commands=1`);
+  await expect(activity.getByTestId('activity-commands')).toBeVisible();
+  await expect(quiet).toBeHidden();
+  await expect(activity.getByTestId('activity-quiet')).toBeHidden();
+});
+
 test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {
   await page.setViewportSize({ width: 1920, height: 1000 });
   await createSession(page, 'Fix the build in bo0tzz/sloppod');

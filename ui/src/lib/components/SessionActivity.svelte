@@ -1,10 +1,10 @@
 <script lang="ts">
   import { Icon } from '@immich/ui';
-  import { mdiConsoleLine, mdiMessageTextOutline, mdiTrayFull, mdiWrenchOutline } from '@mdi/js';
+  import { mdiConsoleLine, mdiMessageTextOutline, mdiTimerAlertOutline, mdiTrayFull, mdiWrenchOutline } from '@mdi/js';
   import type { PlanItem } from '#lib/acp/transcript.svelte.ts';
   import type { Session } from '#lib/api.ts';
   import { absoluteTime, plainLine, timeAgo } from '#lib/format.ts';
-  import { queuedText, type QueuedMessage } from '#lib/session.svelte.ts';
+  import { queuedText, quietMinutes, quietText, type QueuedMessage } from '#lib/session.svelte.ts';
   import PlanView from './PlanView.svelte';
 
   let {
@@ -29,6 +29,8 @@
   const doing = $derived(session.doing);
   const doingText = $derived(doing ? (doing.kind === 'message' ? plainLine(doing.text) : doing.text) : '');
   const commands = $derived(session.commands ?? 0);
+  // `now` ticks it; the clock is read afresh, so a session pushed between ticks is measured from now.
+  const quiet = $derived.by(() => (void now, running ? quietMinutes(session, Date.now()) : null));
   // A settled session's plan is done with, as on its card in the list.
   const summary = $derived(!plan && !session.settled_at ? session.plan : undefined);
 </script>
@@ -51,6 +53,12 @@
         <span data-testid="activity-doing">A turn is running</span>
       {/if}
     </div>
+    {#if quiet !== null}
+      <p class="text-warning-700 flex items-center gap-1.5 text-sm" data-testid="activity-quiet">
+        <Icon icon={mdiTimerAlertOutline} size="1.1em" class="shrink-0" aria-hidden />
+        {quietText(quiet)}
+      </p>
+    {/if}
   {:else}
     <p class="text-muted text-sm" data-testid="activity-idle">No turn running.</p>
   {/if}
