@@ -8,8 +8,8 @@
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
 # endpoint credential `e2e-mock` for the user if they have none, and deletes the session and work graph it made. For the
-# waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_PARK_AFTER` and
-# `SLOPPOD_WAIT_TICK` to seconds and points
+# waits it sets the runtime's `SLOPPOD_WAIT_MIN`, `SLOPPOD_WAIT_CHECK_EVERY_MIN`, `SLOPPOD_WAIT_CHECK_TIMEOUT`,
+# `SLOPPOD_WAIT_PARK_AFTER` and `SLOPPOD_WAIT_TICK` to seconds and points
 # `SLOPPOD_GITHUB_API` at the mock's fake GitHub, and sets `SLOPPOD_PUBLIC_URL` and `SLOPPOD_OAUTH_INSECURE_HTTP`, putting them
 # back at the end; the webhook step adds a GitHub App
 # `e2e-app`, and is skipped for a user who has an App of their own.
@@ -75,6 +75,7 @@ oauth=http://mock-oauth:8000
 env_before() { k get deploy sloppod -o jsonpath="{.spec.template.spec.containers[0].env[?(@.name==\"$1\")].value}"; }
 min_before=$(env_before SLOPPOD_WAIT_MIN)
 every_before=$(env_before SLOPPOD_WAIT_CHECK_EVERY_MIN)
+timeout_before=$(env_before SLOPPOD_WAIT_CHECK_TIMEOUT)
 park_before=$(env_before SLOPPOD_WAIT_PARK_AFTER)
 tick_before=$(env_before SLOPPOD_WAIT_TICK)
 # `NAME=value` to put it back, `NAME-` to remove one that wasn't set.
@@ -82,11 +83,13 @@ env_back() { if [[ -n $2 ]]; then echo "$1=$2"; else echo "$1-"; fi; }
 restore_env() {
   k set env deploy/sloppod SLOPPOD_GITHUB_API- SLOPPOD_PUBLIC_URL- SLOPPOD_OAUTH_INSECURE_HTTP- \
     "$(env_back SLOPPOD_WAIT_PARK_AFTER "$park_before")" "$(env_back SLOPPOD_WAIT_TICK "$tick_before")" \
-    "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" >/dev/null 2>&1 || true
+    "SLOPPOD_WAIT_MIN=${min_before:-10m}" "SLOPPOD_WAIT_CHECK_EVERY_MIN=${every_before:-15m}" \
+    "SLOPPOD_WAIT_CHECK_TIMEOUT=${timeout_before:-10s}" >/dev/null 2>&1 || true
 }
-# Checks every 15 seconds at the most often, longer than a run's 10s timeout, so one check's runs never overlap.
+# A check's run times out after 2 seconds, and checks run every 5 seconds at the most often, which leaves room for one
+# run's wasm call before the next.
 k set env deploy/sloppod SLOPPOD_GITHUB_API=http://mock-model:8000/github SLOPPOD_WAIT_MIN=10s \
-  SLOPPOD_WAIT_CHECK_EVERY_MIN=15s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
+  SLOPPOD_WAIT_CHECK_EVERY_MIN=5s SLOPPOD_WAIT_CHECK_TIMEOUT=2s SLOPPOD_WAIT_PARK_AFTER=5s SLOPPOD_WAIT_TICK=2s \
   "SLOPPOD_PUBLIC_URL=$public" SLOPPOD_OAUTH_INSECURE_HTTP=true >/dev/null
 k rollout status deploy/sloppod --timeout 5m
 forward
@@ -211,7 +214,7 @@ open_waits() { get "sessions/$id/waits" | jq length; }
 
 step "a time wait parks the session, and its timer wakes it"
 ctl wait "$id" --timeout 120
-tools=$(jq -nc '[["wait_for", {reason: "e2e: a few seconds", until: "60s"}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: a few seconds", until: "30s"}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'waiting: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 timer=$(wait_id "$out")
@@ -317,7 +320,7 @@ until_ok "! phase_is parked" 120 || fail "the session wasn't woken"
 
 step "three failed runs in a row end a check's wait and wake the session with the error"
 ctl wait "$id" --timeout 120
-tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "e2e-checks/slow.wasm", every: "20s"}}]]')
+tools=$(jq -nc '[["wait_for", {reason: "e2e: slow", check: {module: "e2e-checks/slow.wasm", every: "10s"}}]]')
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'checking: {result}' "$tools")" --allow)
 echo "$out" | tail -3
 slow=$(wait_id "$out")
