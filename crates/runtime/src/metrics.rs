@@ -5,6 +5,7 @@
 //! its per-session rate back from the quotas, rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -69,7 +70,8 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
         return;
     };
     let readings = Arc::new(Mutex::new(Readings::default()));
-    register(&provider.meter("sloppod"), readings.clone());
+    let held = Arc::new(AtomicBool::new(false));
+    register(&provider.meter("sloppod"), readings.clone(), held.clone());
     register_replica(&provider.meter("sloppod"), state);
     let state = state.clone();
     tokio::spawn(async move {
@@ -79,18 +81,22 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
         loop {
             every.tick().await;
             // Reported by the replica that holds their job (ADR 38), so their series aren't doubled; the others report
-            // none. The autopilot paces aren't among them: each replica reports those of the passes it made.
+            // none. That includes the autopilot paces: every replica passes every run until 2d claims runs per pass, so
+            // the holder has each run's pace; once a run's passes can be elsewhere, its pace has to reach the holder.
             let Some(lease) =
                 crate::jobs::take(&state.db, state.replica, crate::jobs::Job::Gauges).await
             else {
+                held.store(false, Ordering::Relaxed);
                 *readings.lock().unwrap() = Readings::default();
                 continue;
             };
             match read(&state).await {
                 Ok(read) if lease.current().await => {
                     *readings.lock().unwrap() = read;
+                    held.store(true, Ordering::Relaxed);
                 }
                 Ok(_) => {
+                    held.store(false, Ordering::Relaxed);
                     *readings.lock().unwrap() = Readings::default();
                 }
                 Err(e) => tracing::warn!(error = %e, "reading the quotas for their gauges"),
@@ -100,7 +106,7 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
 }
 
 /// The quota gauges, each observing what `readings` last said.
-fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
+fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Arc<AtomicBool>) {
     let gauge = |name: &'static str,
                  description: &'static str,
                  unit: &'static str,
@@ -147,22 +153,25 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
         "{session}",
         |r| &r.slots_taken,
     );
-    register_paces(meter);
+    register_paces(meter, held);
 }
 
 /// The gauges of each autopilot run's pace as its last pass decided, read from the controller's own.
-/// Each replica reports the paces of the passes it made, so they follow the run's own claim (ADR 38), not the
-/// gauges' job.
-fn register_paces(meter: &Meter) {
+/// Reported only while this replica holds the gauges' job (`held`).
+fn register_paces(meter: &Meter, held: Arc<AtomicBool>) {
     let gauge = |name: &'static str,
                  description: &'static str,
                  unit: &'static str,
                  pick: fn(&crate::autopilot::pace::Pace) -> Option<f64>| {
+        let held = held.clone();
         meter
             .f64_observable_gauge(name)
             .with_description(description)
             .with_unit(unit)
             .with_callback(move |observer| {
+                if !held.load(Ordering::Relaxed) {
+                    return;
+                }
                 for (run, paced) in crate::autopilot::pace::paces() {
                     if let Some(value) = pick(&paced.pace) {
                         observer.observe(value, &pace_attributes(run, &paced));
@@ -444,7 +453,11 @@ pub(crate) mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        register(&provider.meter("sloppod"), read);
+        register(
+            &provider.meter("sloppod"),
+            read,
+            Arc::new(AtomicBool::new(true)),
+        );
         provider.force_flush().unwrap();
         exported(&exporter)
     }

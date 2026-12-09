@@ -129,28 +129,27 @@ impl Runs {
                     _ = ticks.tick() => {}
                     () = stopped(&mut stop) => return,
                 }
+                if *stop.borrow() {
+                    return;
+                }
                 let Some(lease) = schedule.due(&db, replica).await else {
                     continue;
                 };
-                tokio::select! {
-                    done = run(lease) => schedule.finished(done),
-                    () = stopped(&mut stop) => return,
-                }
+                // Not cancelled by a stop: a run part way through changing a session (a park) gets to finish it.
+                schedule.finished(run(lease).await);
             }
         });
         self.tasks.lock().unwrap().push(task);
     }
 
-    /// Stops the runs: none starts again, and those going are cancelled. Waits for them to stop, for up to `within`.
-    pub async fn stop(&self, within: Duration) {
+    /// Stops the runs: none starts again, and those going finish. Waits for them, for up to `within`; says whether they
+    /// all finished in that time.
+    pub async fn stop(&self, within: Duration) -> bool {
         self.stop.send_replace(true);
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
-        if tokio::time::timeout(within, futures::future::join_all(tasks))
+        tokio::time::timeout(within, futures::future::join_all(tasks))
             .await
-            .is_err()
-        {
-            tracing::warn!("job runs didn't stop in time; their leases are released anyway");
-        }
+            .is_ok()
     }
 }
 
@@ -331,39 +330,64 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
-    async fn stopping_cancels_the_runs_going_before_it_returns(db: PgPool) {
+    async fn stopping_lets_the_run_going_finish_and_starts_no_more(db: PgPool) {
         let a = replica(&db).await;
         let runs = Runs::default();
-        let (started, mut running) = tokio::sync::mpsc::channel::<()>(1);
-        let (dropped, gone) = tokio::sync::oneshot::channel::<()>();
-        let dropped = std::sync::Arc::new(Mutex::new(Some(dropped)));
-        runs.spawn(
-            db.clone(),
-            a,
-            Schedule::new(Job::Room, Some(Duration::from_secs(1))),
-            move |_| {
-                let (started, dropped) = (started.clone(), dropped.clone());
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (running, mut first) = tokio::sync::mpsc::channel::<()>(1);
+        let finish = std::sync::Arc::new(tokio::sync::Notify::new());
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (started, finish, finished) = (started.clone(), finish.clone(), finished.clone());
+            let schedule = Schedule::new(Job::Room, Some(Duration::from_secs(1)));
+            runs.spawn(db.clone(), a, schedule, move |_| {
+                let (started, running, finish, finished) = (
+                    started.clone(),
+                    running.clone(),
+                    finish.clone(),
+                    finished.clone(),
+                );
                 async move {
-                    // Tells the test it's gone once the run is dropped, as cancelling does.
-                    struct OnDrop(std::sync::Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
-                    impl Drop for OnDrop {
-                        fn drop(&mut self) {
-                            if let Some(tx) = self.0.lock().unwrap().take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                    let _guard = OnDrop(dropped);
-                    let _ = started.send(()).await;
-                    std::future::pending::<bool>().await
+                    started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = running.send(()).await;
+                    finish.notified().await;
+                    finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                    true
                 }
-            },
+            });
+        }
+        first.recv().await.unwrap();
+        let stopping = tokio::spawn(async move { runs.stop(Duration::from_secs(10)).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!stopping.is_finished(), "it waits for the run going");
+        finish.notify_one();
+        assert!(stopping.await.unwrap(), "the run finished in time");
+        assert!(
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+            "not cancelled"
         );
-        running.recv().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), runs.stop(Duration::from_secs(5)))
-            .await
-            .expect("stopped in time");
-        gone.await.expect("the run going was cancelled");
-        assert!(runs.tasks.lock().unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            started.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "none started after"
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn stopping_says_when_a_run_outlasts_it(db: PgPool) {
+        let a = replica(&db).await;
+        let runs = Runs::default();
+        let (running, mut first) = tokio::sync::mpsc::channel::<()>(1);
+        let schedule = Schedule::new(Job::Room, Some(Duration::from_secs(1)));
+        runs.spawn(db.clone(), a, schedule, move |_| {
+            let running = running.clone();
+            async move {
+                let _ = running.send(()).await;
+                std::future::pending::<bool>().await
+            }
+        });
+        first.recv().await.unwrap();
+        assert!(!runs.stop(Duration::from_millis(200)).await);
     }
 }

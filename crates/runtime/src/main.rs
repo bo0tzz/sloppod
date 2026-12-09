@@ -309,26 +309,33 @@ async fn main() -> anyhow::Result<()> {
         })
     }));
     // The shared listener is written by the replica that holds its job (ADR 38), as it takes it: at startup, or later
-    // once the replica that held it is gone.
-    let listener = jobs::take(&state.db, state.replica, jobs::Job::Listener).await;
-    if let Some(lease) = &listener {
-        state
-            .install_listener()
-            .await
-            .context("installing the egress listener")?;
-        tracing::info!(epoch = lease.epoch, "wrote the egress listener");
-    }
+    // once the replica that held it is gone. Writing it is tried again until it works, at startup too, rather than
+    // failing the runtime's start.
+    let written = match jobs::take(&state.db, state.replica, jobs::Job::Listener).await {
+        Some(lease) => match state.install_listener().await {
+            Ok(()) => {
+                tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+                Some(lease.epoch)
+            }
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "installing the egress listener; trying again");
+                None
+            }
+        },
+        None => None,
+    };
     {
         let state = state.clone();
-        let schedule = match &listener {
-            Some(lease) => jobs::Schedule::ran(jobs::Job::Listener, None, lease.epoch),
+        let schedule = match written {
+            Some(epoch) => jobs::Schedule::ran(jobs::Job::Listener, None, epoch),
             None => jobs::Schedule::new(jobs::Job::Listener, None),
         };
         jobs::RUNS.spawn(state.db.clone(), state.replica, schedule, move |lease| {
             let state = state.clone();
             async move {
+                // Not known to hold it: tried again if it still does, and taken by another if not.
                 if !lease.current().await {
-                    return true;
+                    return false;
                 }
                 match state.install_listener().await {
                     Ok(()) => {
@@ -572,8 +579,14 @@ async fn stopping(state: &AppState) {
     let (db, replica) = (state.db.clone(), state.replica);
     let handoff = tokio::spawn(async move {
         replicas::drain(db.clone(), replica).await;
-        jobs::RUNS.stop(Duration::from_secs(5)).await;
-        jobs::release(&db, replica).await;
+        // A run still going keeps its lease until the replica deregisters on its way out.
+        if jobs::RUNS.stop(Duration::from_secs(20)).await {
+            jobs::release(&db, replica).await;
+        } else {
+            tracing::warn!(
+                "job runs didn't finish in time; their leases go as the replica deregisters"
+            );
+        }
     });
     let open = state.inference_streams.open();
     tracing::info!(open, "stopping; letting model answers in flight finish");

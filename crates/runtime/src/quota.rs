@@ -54,6 +54,7 @@ pub fn announce_resets(state: &AppState) {
     let state = state.clone();
     let mut changes = state.quotas.subscribe();
     tokio::spawn(async move {
+        let mut pending = Vec::new();
         loop {
             let now = Utc::now();
             let planned = match all(&state.db, now).await {
@@ -69,25 +70,38 @@ pub fn announce_resets(state: &AppState) {
                 .map(|at| (at - now).to_std().unwrap_or_default())
                 .unwrap_or(std::time::Duration::from_secs(3600))
                 + std::time::Duration::from_secs(1);
+            // Resets it couldn't record are tried again soon.
+            let wait = if pending.is_empty() {
+                wait
+            } else {
+                wait.min(RETRY_RESETS)
+            };
             let closed = tokio::select! {
                 _ = tokio::time::sleep(wait) => false,
                 change = changes.recv() => matches!(change, Err(broadcast::error::RecvError::Closed)),
             };
             // However it woke: what's planned next is listed as it stands then, which no longer shows a reset that
-            // has passed, so a reset that passed meanwhile is announced now or never.
+            // has passed, so a reset that passed meanwhile is taken now, and kept until it's recorded as announced.
             // Every replica plans the resets and tells its own UIs; the first to record a reset announces it (ADR 38),
             // so it's announced once, by whichever replica is alive to see it pass.
             let now = Utc::now();
             for (owner, quota) in due(&planned, now) {
-                for (what, at, event) in passed(owner, quota, now) {
-                    match reset_announced(&state.db, quota.credential_id, &what, at).await {
-                        Ok(true) => state.events.emit_unattached(event),
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(error = %e, "recording a quota reset as announced")
-                        }
-                    }
-                }
+                pending.extend(
+                    passed(owner, quota, now)
+                        .into_iter()
+                        .map(|(what, at, event)| Reset {
+                            credential: quota.credential_id,
+                            what,
+                            at,
+                            event,
+                        }),
+                );
+            }
+            announce_pending(&state.db, &mut pending, now, |event| {
+                state.events.emit_unattached(event)
+            })
+            .await;
+            for (owner, quota) in due(&planned, now) {
                 if let Ok(fresh) = for_credential(&state.db, quota.credential_id, now).await {
                     state.quotas.send(owner, quota.credential_id, fresh);
                 }
@@ -97,6 +111,40 @@ pub fn announce_resets(state: &AppState) {
             }
         }
     });
+}
+
+/// How soon resets it couldn't record as announced are tried again.
+const RETRY_RESETS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A reset that passed, to announce once it's recorded.
+struct Reset {
+    credential: Uuid,
+    what: String,
+    at: DateTime<Utc>,
+    event: Event,
+}
+
+/// Records each pending reset as announced, and announces those this replica is the first to record. Keeps those it
+/// couldn't record, to try again, for a day: receipts go after a week, and a retry after that could announce twice.
+async fn announce_pending(
+    db: &sqlx::PgPool,
+    pending: &mut Vec<Reset>,
+    now: DateTime<Utc>,
+    mut emit: impl FnMut(Event),
+) {
+    let mut kept = Vec::new();
+    for reset in pending.drain(..) {
+        match reset_announced(db, reset.credential, &reset.what, reset.at).await {
+            Ok(true) => emit(reset.event),
+            Ok(false) => {}
+            Err(_) if reset.at < now - chrono::Duration::days(1) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "recording a quota reset as announced; trying again");
+                kept.push(reset);
+            }
+        }
+    }
+    *pending = kept;
 }
 
 /// The planned quotas a reset of which has passed by `now`.
@@ -235,21 +283,30 @@ pub async fn read_chatgpt(state: &AppState, lease: &sloppod_db::jobs::Lease) {
         if !lease.current().await {
             return;
         }
-        read_chatgpt_login(state, &login).await;
+        if let Err(e) = read_chatgpt_of(state, &login, Some(lease)).await {
+            tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "reading a ChatGPT login's limits");
+        }
     }
 }
 
 /// Reads one ChatGPT login's limits, e.g. one just added.
 pub async fn read_chatgpt_login(state: &AppState, login: &CredentialRow) {
-    if let Err(e) = read_chatgpt_of(state, login).await {
+    if let Err(e) = read_chatgpt_of(state, login, None).await {
         tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "reading a ChatGPT login's limits");
     }
 }
 
-async fn read_chatgpt_of(state: &AppState, login: &CredentialRow) -> anyhow::Result<()> {
+/// Reads a login's limits and keeps them; under `lease`, only while it still holds the polling job.
+async fn read_chatgpt_of(
+    state: &AppState,
+    login: &CredentialRow,
+    lease: Option<&sloppod_db::jobs::Lease>,
+) -> anyhow::Result<()> {
     let Some(tokens) = state.credentials.chatgpt(login).await? else {
         return Ok(());
     };
+    // When the request goes out, as for LiteLLM's spend: of two reads whose answers cross, the later sent is newer.
+    let at = Utc::now();
     let usage: Value = state
         .quotas
         .http
@@ -261,8 +318,16 @@ async fn read_chatgpt_of(state: &AppState, login: &CredentialRow) -> anyhow::Res
         .error_for_status()?
         .json()
         .await?;
-    match from_codex(&usage, Utc::now()) {
-        Ok(Some(observation)) => record(state, login.id, &login.owner, observation).await,
+    match from_codex(&usage, at) {
+        Ok(Some(observation)) => {
+            // A replica that lost the job while the request was out leaves keeping it to the one that took it.
+            if let Some(lease) = lease
+                && !lease.current().await
+            {
+                return Ok(());
+            }
+            record(state, login.id, &login.owner, observation).await
+        }
         Ok(None) => {}
         Err(e) => anyhow::bail!("ChatGPT's report wasn't as expected, so it's ignored: {e}"),
     }
@@ -396,5 +461,33 @@ mod tests {
         limited.resets_at = None;
         limited.windows[0].resets_at = None;
         assert_eq!(next_reset(&limited), None);
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn a_reset_it_couldnt_record_is_announced_once_the_database_is_back(db: sqlx::PgPool) {
+        let now = Utc::now();
+        let credential = Uuid::now_v7();
+        let reset = || Reset {
+            credential,
+            what: "five_hour".into(),
+            at: now,
+            event: events::quota_reset("dev", credential, CLAUDE, "work", "five_hour"),
+        };
+        let down = sqlx::postgres::PgPoolOptions::new()
+            .connect_with((*db.connect_options()).clone())
+            .await
+            .unwrap();
+        down.close().await;
+        let mut announced = 0;
+        let mut pending = vec![reset()];
+        announce_pending(&down, &mut pending, now, |_| announced += 1).await;
+        assert_eq!((announced, pending.len()), (0, 1), "kept to try again");
+
+        announce_pending(&db, &mut pending, now, |_| announced += 1).await;
+        assert_eq!((announced, pending.len()), (1, 0));
+        // Another replica that saw it too doesn't announce it again.
+        let mut other = vec![reset()];
+        announce_pending(&db, &mut other, now, |_| announced += 1).await;
+        assert_eq!((announced, other.len()), (1, 0));
     }
 }
