@@ -345,9 +345,9 @@ struct LiveState {
     stopped_prompt: Option<(Arc<AgentConn>, i64)>,
     /// The request id of the running turn's `session/prompt`, sent or adopted.
     prompt_request: Option<i64>,
-    /// A cancel that came while the running turn was reserved but not yet sent, by `turns_ended` then: that turn isn't
-    /// sent, and ends stopped (#47).
-    cancel_unsent: Option<u64>,
+    /// A cancel that came while the running turn was reserved but not yet sent: the key of the batch held for it, which
+    /// then isn't sent, and ends stopped (#47).
+    cancel_unsent: Option<Uuid>,
     /// A prompt's silence, kept when its link went, for the next link to go on with if it still has that prompt open.
     silent_before_link_lost: Option<(i64, tokio::time::Instant)>,
     /// How many turns the hub sent have ended, and how the last one did. A watcher compares the count with the one it
@@ -2986,7 +2986,8 @@ impl Hub {
         let answer = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            if state.cancel_unsent.take() == Some(state.turns_ended) {
+            if held.is_some() && state.cancel_unsent == held {
+                state.cancel_unsent = None;
                 Err(true)
             } else if state.ends_on(agent) {
                 let mut params = json!({"sessionId": agent_session_id, "prompt": prompt});
@@ -3831,6 +3832,16 @@ impl Hub {
         if waiting_behind(&state.queue) > 0 || state.in_flight.iter().any(|h| h.steer) {
             return Err(refused());
         }
+        // A notice held for the agent came after the user's latest message, logged yet or not: news the agent may act
+        // on, which an edit would leave behind it.
+        if state
+            .in_flight
+            .iter()
+            .flat_map(|h| h.stored.iter())
+            .any(|q| q["notice"] == true)
+        {
+            return Err(refused());
+        }
         // A message held for the agent is logged once the lock that held it is let go: one not logged yet comes
         // after whatever the log has.
         for held in state.in_flight.iter().flat_map(|h| h.stored.iter()) {
@@ -3898,7 +3909,11 @@ impl Hub {
             state.stopped_prompt = Some((agent, request));
         } else if state.turn_running {
             // A turn reserved but not sent yet: the cancel would reach the agent before it, so it isn't sent (#47).
-            state.cancel_unsent = Some(state.turns_ended);
+            state.cancel_unsent = state
+                .in_flight
+                .iter()
+                .find(|h| h.request.is_none() && !h.steer && !h.restored)
+                .map(|h| h.key);
         }
         state.force_settled = None;
         state.silent_since = None;
@@ -5225,5 +5240,42 @@ mod tests {
             eliciting_server(&HashMap::from([("call-2".to_owned(), None)]), &json!({})),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::store::memory::MemoryStore;
+
+    /// A notice reserved after the user's message but not logged yet still keeps that message from being edited (#47):
+    /// `notify_when_idle` logs it after letting go of the lock it was held under.
+    #[tokio::test]
+    async fn a_held_notice_not_logged_yet_keeps_the_message_before_it_from_an_edit() {
+        let store = Arc::new(MemoryStore::default());
+        let id = Uuid::new_v4();
+        store.add_session(crate::db::SessionRow::for_test(id, "dev"));
+        let hub = Hub::new(store);
+        let message = Uuid::new_v4();
+        hub.record_user_message(
+            id,
+            &json!([{"type": "text", "text": "Ship it"}]),
+            false,
+            Some(message),
+        )
+        .await;
+        let edit = json!({"sessionId": id, "messageId": message, "prompt": [{"type": "text", "text": "Ship it Monday"}]});
+        hub.may_edit(id, &edit).await.unwrap();
+
+        {
+            let live = hub.live(id);
+            let mut state = live.state.lock().await;
+            push_held(
+                &mut state,
+                &[notice_queued("sloppod: your pull request merged")],
+            );
+        }
+        let refused = hub.may_edit(id, &edit).await.unwrap_err();
+        assert_eq!(refused.code, ErrorKind::Conflict.rpc_code());
     }
 }

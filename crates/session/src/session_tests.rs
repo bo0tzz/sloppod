@@ -6096,3 +6096,29 @@ async fn an_edit_before_its_message_reached_the_agent_keeps_the_message_from_it(
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     edit.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_cancel_before_sending_stops_only_the_turn_it_was_for_after_a_new_link() {
+    let mut h = Harness::ready().await;
+    let first = Uuid::new_v4();
+    h.hub.send_gate.on.store(true, Ordering::SeqCst);
+    let _turn = h.prompt_as(first, "Deploy to production");
+    h.hub.send_gate.reached.notified().await;
+    h.hub.send_gate.on.store(false, Ordering::SeqCst);
+    let edit = h.edit(first, Uuid::new_v4(), "Deploy to staging");
+    assert_eq!(h.next().await["method"], "session/cancel");
+    wait_for_queue(&h, 1).await;
+
+    // The link goes before the stopped turn is sent, and the next one takes what waits.
+    h.drop_link().await;
+    h.relink(Vec::new()).await;
+    h.hub.send_gate.released.notify_one();
+
+    // The edit is sent on the new link, not taken for the stopped turn.
+    let request = h.next().await;
+    assert_eq!(request["method"], "session/prompt");
+    assert!(all_text(&request).contains(&"Deploy to staging".to_owned()));
+    assert!(!all_text(&request).contains(&"Deploy to production".to_owned()));
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    edit.await.unwrap().unwrap();
+}
