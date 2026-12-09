@@ -260,8 +260,8 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     - Keep updates short: what changed, what waits on the user, with links to act on. Leave out what they already \
     know.\n\
     - What you write before a tool call may reach the user only as a short summary. Put what they must read (an \
-    answer, a finding, what waits on them) in your turn's last message, after your last tool call: call \
-    `finish_session` and other closing tools first, then write it.\n\
+    answer, a finding, what waits on them) in your turn's last message, after your last tool call: make the \
+    closing calls first, then write it.\n\
     - To show the user an image (a screenshot, a chart you made), read the image file with your file-reading tool: \
     an image in a tool's output shows in the chat.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
@@ -337,8 +337,8 @@ fn short_sessions(context: &AgentContext, memory: bool) -> String {
              closed and nothing waits on the user. Anything that reaches you meanwhile takes that back; a message \
              wakes a parked session.\n\
              - A session whose work is an answer (a question, a discussion) is done once you've answered, with \
-             nothing to write down: call `finish_session` then, rather than waiting to hear whether the user has \
-             more. It settles only after a minute of quiet, and a message after that wakes it.\n",
+             nothing to write down: call `finish_session`, then write the answer, rather than waiting to hear \
+             whether the user has more. It settles only after a minute of quiet, and a message after that wakes it.\n",
         );
     }
     text
