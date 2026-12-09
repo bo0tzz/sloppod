@@ -3719,51 +3719,72 @@ async fn a_session_at_its_usage_limit_waits_then_carries_on_with_what_queued() {
     message.await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     let mut h = Harness::ready().await;
-    let reset = chrono::Utc::now() + chrono::Duration::hours(2);
+    let reset =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
+    let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = worked_out.clone();
     h.hub.set_limit_hit(Arc::new(move |_| {
-        Box::pin(async move { limits::Next::Wait(Some(reset)) })
+        let gate = gate.clone();
+        Box::pin(async move {
+            gate.acquire().await.unwrap().forget();
+            limits::Next::Wait(Some(reset))
+        })
     }));
     let chunk = |text: &str| {
         agent_update(
             json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
         )
     };
+    let limit = "You've hit your 5-hour limit · resets 3pm (UTC)";
 
     // Inside a turn the hub sent, the text alone isn't the end: the prompt's error says whether it was the limit.
     let turn = h.prompt("Work");
     let request = h.next().await;
-    from_agent(
-        &h.hub,
-        h.id,
-        &h.agent,
-        chunk("You've hit your 5-hour limit · resets 3pm (UTC)"),
-    )
-    .await;
+    from_agent(&h.hub, h.id, &h.agent, chunk(limit)).await;
     assert_eq!(h.hub.limited_until(h.id).await, None);
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
 
-    // Claude Code takes in a background task's end in a turn of its own, which stops at the limit with only its text.
-    from_agent(&h.hub, h.id, &h.agent, chunk("All done.")).await;
-    assert_eq!(h.hub.limited_until(h.id).await, None);
+    // Claude Code takes in a background task's end in a turn of its own, which stops at the limit with only its
+    // text; prose that starts like it doesn't.
     from_agent(
         &h.hub,
         h.id,
         &h.agent,
-        chunk("You've hit your 5-hour limit · resets 3pm (UTC)"),
+        chunk("You've reached your coverage target."),
     )
     .await;
-    let until = limited(&h).await;
-    assert!(until > reset);
+    assert_eq!(h.hub.limited_until(h.id).await, None);
+    let seen = {
+        let (hub, id, agent) = (h.hub.clone(), h.id, h.agent.clone());
+        tokio::spawn(async move { from_agent(&hub, id, &agent, chunk(limit)).await })
+    };
 
-    // At the reset, it's told to carry on.
-    h.hub.resume_after_limit(h.id, until).await;
+    // While what follows is worked out, a message queues rather than starting a turn.
+    limited(&h).await;
+    let message = h.prompt("Also this");
+    wait_for_queue(&h, 1).await;
+    h.agent_sent_nothing();
+
+    worked_out.add_permits(1);
+    seen.await.unwrap();
+    let until = h.hub.limited_until(h.id).await.unwrap();
+    assert!(until > reset && until < reset + chrono::Duration::minutes(5));
+    let row = h.store.get_session(h.id).await.unwrap().unwrap();
+    assert_eq!(row.limited_until, Some(until));
+    h.agent_sent_nothing();
+
+    // Its timer tells it to carry on at the reset, with what queued.
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;
     let request = h.next().await;
-    assert!(prompt_text(&request)[0].contains("usage limit"));
+    let text = prompt_text(&request);
+    assert!(text[0].contains("usage limit"), "{text:?}");
+    assert_eq!(text[1..], ["Also this"]);
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    message.await.unwrap().unwrap();
 }
 
 #[tokio::test]

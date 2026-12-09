@@ -32,10 +32,31 @@ pub fn is_usage_limit(error: &RpcError) -> bool {
     )
 }
 
-/// Whether the agent's text is claude-agent-acp's message that the account is at its usage limit. A turn Claude Code
-/// starts on its own, taking in a background task's end, has no prompt to fail: the limit comes only as this text.
-pub fn is_limit_text(text: &str) -> bool {
+fn is_limit_text(text: &str) -> bool {
     CLAUDE_LIMIT_PREFIXES.iter().any(|p| text.starts_with(p))
+}
+
+/// Whether a message the agent sent whole, outside a turn the hub sent, is claude-agent-acp's message that the
+/// account is at its usage limit: a turn Claude Code starts on its own, taking in a background task's end, has no
+/// prompt to fail, so the limit comes only as this text. Without a failed prompt to go by, it takes the message's
+/// whole shape, one line naming a limit and when it resets ("You've hit your 5-hour limit · resets 7:30pm
+/// (Europe/Amsterdam)"), so the agent's own prose starting the same way isn't taken for it.
+pub fn is_limit_message(text: &str) -> bool {
+    let text = text.trim();
+    let Some(rest) = CLAUDE_LIMIT_PREFIXES
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
+    else {
+        return false;
+    };
+    let Some((what, reset)) = rest.split_once(" · resets ") else {
+        return false;
+    };
+    !text.contains('\n')
+        && text.len() <= 160
+        && what.ends_with("limit")
+        && what.split_whitespace().count() <= 3
+        && !reset.trim().is_empty()
 }
 
 /// When a session that just hit its limit tries again: just after `reset`, when the account's limit is known to
@@ -93,10 +114,27 @@ mod tests {
             Some(json!({"errorKind": "overloaded"}))
         )));
         assert!(!is_usage_limit(&error("upstream 503", None)));
-        assert!(is_limit_text(
-            "You've hit your 5-hour limit · resets 7:30pm (Europe/Amsterdam)"
-        ));
-        assert!(!is_limit_text("The tests hit a limit; You've hit your"));
+    }
+
+    #[test]
+    fn tells_the_limit_message_from_prose_that_starts_like_it() {
+        for message in [
+            "You've hit your 5-hour limit · resets 7:30pm (Europe/Amsterdam)",
+            "You've hit your session limit · resets 5pm (Europe/Amsterdam)",
+            "You've hit your limit · resets 3pm (UTC)",
+            "You've reached your weekly limit · resets Dec 12, 9am (UTC)",
+        ] {
+            assert!(is_limit_message(message), "{message}");
+        }
+        for prose in [
+            "You've reached your requested coverage target.",
+            "You've hit your limit of retries, so I stopped the loop.",
+            "You've hit your rate limit in the test fixture · resets 3pm in the mock, which the next run checks.",
+            "You've hit your limit · resets 3pm (UTC)\nSo I'll wait.",
+            "The tests passed. You've hit your 5-hour limit · resets 7:30pm",
+        ] {
+            assert!(!is_limit_message(prose), "{prose}");
+        }
     }
 
     #[test]

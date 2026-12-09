@@ -358,6 +358,9 @@ struct LiveState {
     last_turn_at: Option<DateTime<Utc>>,
     /// The session hit its usage limit: nothing starts a turn by itself until then, when it carries on (#251).
     limited_until: Option<DateTime<Utc>>,
+    /// A turn of the agent's own stopped at the usage limit, and what follows (waiting, or another account) is being
+    /// worked out: `limited_until` holds the session meanwhile, so no turn starts, and this is what it was before.
+    limit_pending: Option<Option<DateTime<Utc>>>,
     /// What the session is told when its wait ends, if not [`LIMIT_RESET_NOTICE`]: that it carries on with another
     /// account (#252).
     limit_notice: Option<String>,
@@ -410,6 +413,13 @@ impl LiveState {
     /// the hub hears it's gone. A closed link's turns didn't end; their answers were dropped.
     fn ends_on(&self, agent: &Arc<AgentConn>) -> bool {
         self.runs_on(agent) && !agent.is_closed()
+    }
+
+    /// Gives a session held for a limit being worked out ([`LiveState::limit_pending`]) back what it had before.
+    fn release_limit_pending(&mut self) {
+        if let Some(before) = self.limit_pending.take() {
+            self.limited_until = before;
+        }
     }
 
     /// The agent's link went: the turns sent on it wait, held, for the next link to say whether the agent has them,
@@ -2499,12 +2509,19 @@ impl Hub {
                 }
             }
             // A turn the hub didn't send, which Claude Code started on its own, stopped at the usage limit: it has no
-            // prompt to fail, so it waits for the reset as a sent one would.
-            !state.turn_running
+            // prompt to fail, so it waits for the reset as a sent one would. Until that's worked out, the session is
+            // held as limited, so nothing starts a turn in between.
+            let limited = !state.turn_running
+                && state.limit_pending.is_none()
                 && update["sessionUpdate"] == "agent_message_chunk"
                 && update["content"]["text"]
                     .as_str()
-                    .is_some_and(limits::is_limit_text)
+                    .is_some_and(limits::is_limit_message);
+            if limited {
+                state.limit_pending = Some(state.limited_until);
+                state.limited_until = Some(self.now());
+            }
+            limited
         };
         if update["sessionUpdate"] == "session_info_update"
             && let Some(title) = update["title"].as_str()
@@ -4336,8 +4353,13 @@ impl Hub {
     async fn turn_finished(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>, end: TurnEnd) {
         // A turn whose link was replaced or dropped hasn't ended: the agent may still be running it, under a newer
         // link.
-        if !self.live(id).state.lock().await.ends_on(agent) {
-            return;
+        {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if !state.ends_on(agent) {
+                state.release_limit_pending();
+                return;
+            }
         }
         self.heard_from_agent(id);
         let now = self.now();
@@ -4354,6 +4376,7 @@ impl Hub {
         let limited = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
+            state.release_limit_pending();
             if !state.ends_on(agent) {
                 return;
             }
