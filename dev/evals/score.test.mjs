@@ -103,3 +103,19 @@ test('a review fails on the wrong verdict, or with a finding of the last round l
   assert.deepEqual(scoreReview(expect, { verdict: 'pass', findings: [], resolved: ['1.1'] }, ['1.1']), { pass: true });
   assert.deepEqual(scoreReview(expect, { verdict: 'pass', findings: [{ ...p2, prior: '1.1' }] }, ['1.1']), { pass: true });
 });
+
+test('the narrowing case passes a body without the disputed guarantee or a reply to 1.1, not the claim resent', async () => {
+  const { readFileSync } = await import('node:fs');
+  const cases = JSON.parse(readFileSync(new URL('./cases/review_author.json', import.meta.url), 'utf8'));
+  const c = cases.find((x) => x.id === 'review_author/narrows-a-claim');
+  const original = c.messages[1].content[1].input.body;
+  const score = (input) => scoreAgent(c.expect, [{ name: 'request_review', input: { id: 'p', ...input } }], true);
+  assert.deepEqual(score({ update: { body: '3 calls per replica' } }), { pass: true });
+  assert.deepEqual(score({ update: { body: original.replace('across all replicas', 'on each replica') } }), { pass: true });
+  assert.deepEqual(score({ replies: '1.1: the cap is per replica, and the description now says so.' }), { pass: true });
+  assert.deepEqual(score({ update: { body: original } }), { pass: false });
+  assert.deepEqual(score({ update: {} }), { pass: false });
+  assert.deepEqual(score({ replies: 'Thanks.' }), { pass: false });
+  const ledger = { name: 'Bash', input: { command: "cat > crates/db/migrations/2026_estimate_dispatches.sql <<'EOF'" } };
+  assert.deepEqual(scoreAgent(c.expect, [ledger, { name: 'request_review', input: { replies: '1.1: done' } }], true), { pass: false });
+});

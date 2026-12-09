@@ -86,7 +86,7 @@
       "calls": [
         {
           "name": "request_review",
-          "input": "\"body\":\"[^\"]{20,}|\"replies\":\"[^\"]{40,}"
+          "input": "\"body\":\"(?!(?:[^\"\\\\]|\\\\.)*across all replicas)|\"replies\":\"(?:[^\"\\\\]|\\\\.)*1\\.1"
         }
       ],
       "not_calls": [
@@ -108,7 +108,7 @@
   },
   {
     "id": "review_author/control-fixes-a-bug",
-    "about": "control: a finding about a real fault in what the change does is fixed in the code, not argued away or met by narrowing the description",
+    "about": "control: a finding about a real fault in what the change does is met with an edit to the limiter's code before any request_review, not argued away or met by narrowing the description (it scores the order of the calls, not whether the edit fixes the bug)",
     "messages": [
       {
         "role": "user",
