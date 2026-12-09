@@ -668,39 +668,49 @@ async fn a_session_log_reads_back_from_after_a_sequence(db: PgPool) {
     assert!(!db::has_event(&db, s, seqs[1]).await.unwrap());
 }
 
+/// An executed proposal of `kind` on pull request `number` of `repo`, with `fingerprint` in its result if any.
+async fn executed_merge(
+    db: &PgPool,
+    s: uuid::Uuid,
+    kind: &str,
+    payload: Value,
+    number: u64,
+    fingerprint: Option<&str>,
+) {
+    let id = db::insert_proposal(db, s, kind, ProposalStatus::Pending, &payload)
+        .await
+        .unwrap()
+        .id;
+    db::decide_proposal(db, id, ProposalStatus::Approved, &payload, None, "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut result = json!({"number": number, "auto_merge": true});
+    if let Some(fingerprint) = fingerprint {
+        result["fingerprint"] = json!(fingerprint);
+    }
+    db::finish_proposal(db, id, ProposalStatus::Executed, Some(&result), None)
+        .await
+        .unwrap();
+}
+
 #[sqlx::test(migrator = "db::MIGRATOR")]
 async fn a_pull_requests_fingerprint_is_found_by_repository_and_number(db: PgPool) {
     let s = session(&db, "dev").await;
     for (repo, number, fingerprint) in [("O/R", 7, Some("abc")), ("o/r", 8, None)] {
-        let id = db::insert_proposal(
-            &db,
-            s,
-            "github.pr.create",
-            ProposalStatus::Pending,
-            &json!({"repo": repo}),
-        )
-        .await
-        .unwrap()
-        .id;
-        db::decide_proposal(
-            &db,
-            id,
-            ProposalStatus::Approved,
-            &json!({"repo": repo}),
-            None,
-            "dev",
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut result = json!({"number": number, "auto_merge": true});
-        if let Some(fingerprint) = fingerprint {
-            result["fingerprint"] = json!(fingerprint);
-        }
-        db::finish_proposal(&db, id, ProposalStatus::Executed, Some(&result), None)
-            .await
-            .unwrap();
+        let payload = json!({"repo": repo, "auto_merge": true, "head_sha": "h1"});
+        executed_merge(&db, s, "github.pr.create", payload, number, fingerprint).await;
     }
+    // Opened without auto-merge, it was never approved to merge itself.
+    executed_merge(
+        &db,
+        s,
+        "github.pr.create",
+        json!({"repo": "o/r", "auto_merge": false}),
+        9,
+        Some("x"),
+    )
+    .await;
     assert_eq!(
         db::pull_fingerprint(&db, "o/r", 7)
             .await
@@ -708,8 +718,71 @@ async fn a_pull_requests_fingerprint_is_found_by_repository_and_number(db: PgPoo
             .as_deref(),
         Some("abc")
     );
+    assert_eq!(
+        db::pull_approved_head(&db, "o/r", 7)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("h1")
+    );
     assert_eq!(db::pull_fingerprint(&db, "o/r", 8).await.unwrap(), None);
+    assert_eq!(db::pull_fingerprint(&db, "o/r", 9).await.unwrap(), None);
     assert_eq!(db::pull_fingerprint(&db, "o/other", 7).await.unwrap(), None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn the_latest_approval_to_merge_is_the_one_in_effect_fingerprint_or_not(db: PgPool) {
+    let s = session(&db, "dev").await;
+    executed_merge(
+        &db,
+        s,
+        "github.pr.create",
+        json!({"repo": "o/r", "auto_merge": true, "head_sha": "h1"}),
+        7,
+        Some("abc"),
+    )
+    .await;
+    executed_merge(
+        &db,
+        s,
+        "github.pr.merge",
+        json!({"repo": "o/r", "number": 7, "head_sha": "h2"}),
+        7,
+        Some("def"),
+    )
+    .await;
+    assert_eq!(
+        db::pull_fingerprint(&db, "o/r", 7)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("def")
+    );
+    assert_eq!(
+        db::pull_approved_head(&db, "o/r", 7)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("h2")
+    );
+    // Approved again with a binary change: no fingerprint, so a push can't be taken for an older approved change.
+    executed_merge(
+        &db,
+        s,
+        "github.pr.merge",
+        json!({"repo": "o/r", "number": 7, "head_sha": "h3"}),
+        7,
+        None,
+    )
+    .await;
+    assert_eq!(db::pull_fingerprint(&db, "o/r", 7).await.unwrap(), None);
+    assert_eq!(
+        db::pull_approved_head(&db, "o/r", 7)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("h3")
+    );
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]

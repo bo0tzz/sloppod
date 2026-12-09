@@ -12,13 +12,12 @@ use serde_json::{Value, json};
 use sloppod_contracts::{
     Error, Manifest, ProposalKind, RepoGrant, Result, ReviewSubject, SessionContext, ToolSpec,
 };
-use sloppod_protocol::api::ProposalStatus;
 use uuid::Uuid;
 
 use super::{err, target_repo};
 use crate::credentials::Credentials;
 use crate::github::{GitHubApp, Held, PushLog};
-use crate::{AppState, db, events};
+use crate::{AppState, db};
 
 pub const MERGE: &str = "github.pr.merge";
 
@@ -161,15 +160,10 @@ const SETTLING: Settling = Settling {
     for_at_most: Duration::from_secs(15 * 60),
 };
 
-/// The payload for pull request `arguments.number` on `repo` at its head now. From the agent, `sha` is the head it
-/// reviewed, which has to be the head now. Prepared again from its own payload (it moved, `head_sha`), it takes the
-/// head as it is, keeping the title and body it showed while the head hasn't moved, and `reviewed_sha`, the head last
-/// approved, which the change is shown against.
-pub(crate) async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<Value> {
-    let Some(number) = arguments["number"].as_u64() else {
-        return Err(Error::new("say which pull request with `number`"));
-    };
-    let pull = app.pull(repo, number).await.map_err(err)?;
+/// Refuses pull request `number`, as GitHub gives it (`pull`), if it can't be set to merge at a head a person approved: it's
+/// closed or a draft, its head is in another repository, whose pushes sloppod can't hold back, or it's onto another
+/// branch than the default one (#531). Asked when it's proposed and again at each try to set it to merge.
+async fn check_mergeable(app: &GitHubApp, repo: &str, number: u64, pull: &Value) -> Result<()> {
     if pull["state"] != "open" {
         return Err(Error::new(format!("#{number} isn't open")));
     }
@@ -195,6 +189,20 @@ pub(crate) async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> R
             "#{number} is onto `{base}`, not `{default}`; only a pull request onto the default branch is set to merge"
         )));
     }
+    Ok(())
+}
+
+/// The payload for pull request `arguments.number` on `repo` at its head now. From the agent, `sha` is the head it
+/// reviewed, which has to be the head now. Prepared again from its own payload (it moved, `head_sha`), it takes the
+/// head as it is, keeping the title and body it showed while the head hasn't moved, and `reviewed_sha`, the head last
+/// approved, which the change is shown against.
+pub(crate) async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<Value> {
+    let Some(number) = arguments["number"].as_u64() else {
+        return Err(Error::new("say which pull request with `number`"));
+    };
+    let pull = app.pull(repo, number).await.map_err(err)?;
+    check_mergeable(app, repo, number, &pull).await?;
+    let base = pull["base"]["ref"].as_str().unwrap_or_default();
     let head_sha = pull["head"]["sha"].as_str().unwrap_or_default();
     let again = arguments["head_sha"].as_str();
     match (arguments["sha"].as_str(), again) {
@@ -253,19 +261,26 @@ async fn detail(app: &GitHubApp, payload: &Value) -> Result<Value> {
 }
 
 /// The diff's sections, one per file, by its `diff --git` header, without what a rebase alone changes: blob ids and
-/// where hunks start.
+/// where hunks start. A binary file's section keeps its blob ids, the only part of it that says what changed.
 fn by_file(diff: &str) -> Vec<(String, String)> {
     let mut files: Vec<(String, String)> = Vec::new();
+    let mut index = String::new();
     for line in diff.lines() {
         if line.starts_with("diff --git ") {
             files.push((line.to_owned(), String::new()));
+            index.clear();
             continue;
         }
         let Some((_, text)) = files.last_mut() else {
             continue;
         };
         if line.starts_with("index ") {
+            index = line.to_owned();
             continue;
+        }
+        if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            text.push_str(&index);
+            text.push('\n');
         }
         if line.starts_with("@@") {
             text.push_str("@@\n");
@@ -343,8 +358,18 @@ pub(crate) async fn set_to_merge(
     loop {
         let since = pushes.mark().await.map_err(err)?;
         let pull = app.pull(repo, number).await.map_err(err)?;
-        if pull["state"] != "open" {
-            return Err(Error::new(format!("#{number} isn't open any more")));
+        check_mergeable(app, repo, number, &pull).await?;
+        // Retargeted, or its head now another branch at the same commit: not what was approved.
+        for (what, now, proposed) in [
+            ("base", &pull["base"]["ref"], base),
+            ("head branch", &pull["head"]["ref"], head),
+        ] {
+            if now.as_str() != Some(proposed) {
+                return Err(Error::new(format!(
+                    "#{number}'s {what} is now `{}`, not `{proposed}` as it was proposed, so it wasn't set to merge",
+                    now.as_str().unwrap_or_default()
+                )));
+            }
         }
         let current = pull["head"]["sha"].as_str().unwrap_or_default();
         if current != approved {
@@ -379,6 +404,20 @@ pub(crate) async fn set_to_merge(
             .map_err(err)?;
         match held {
             Held::Enabled => {
+                // GitHub pins the head it merges, not the base: one retargeted meanwhile has it turned off again.
+                let after = app.pull(repo, number).await.map_err(err)?;
+                if after["base"]["ref"].as_str() != Some(base) {
+                    let node_id = pull["node_id"].as_str().unwrap_or_default();
+                    if let Err(e) = app.disable_pull_auto_merge_in(repo, node_id).await {
+                        return Err(Error::new(format!(
+                            "#{number} was retargeted while it was being set to merge, and auto-merge couldn't be \
+                             turned off again ({e}): turn it off by hand"
+                        )));
+                    }
+                    return Err(Error::new(format!(
+                        "#{number} was retargeted while it was being set to merge, so it isn't"
+                    )));
+                }
                 result["auto_merge"] = json!(true);
                 result["message"] = json!(format!(
                     "{} merges once its required checks pass.",
@@ -430,34 +469,15 @@ pub async fn reapprove(
             waiting.id
         ));
     }
-    let kind = state
-        .proposals
-        .get(MERGE)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("no {MERGE} proposals"))?;
-    let session = db::get_session(&state.db, session_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
-    // Prepared as if again, so a push that landed since is taken as it is: the proposal follows its head anyway.
+    // Prepared as if again, so a push that landed since is taken as it is: the proposal follows its head anyway. Made
+    // as the session's own would be, under its review policy and its grant's say on proposing.
     let mut arguments = json!({"repo": repo, "number": number, "head_sha": sha});
     if let Some(reviewed) = db::pull_approved_head(&state.db, repo, number).await? {
         arguments["reviewed_sha"] = json!(reviewed);
     }
-    let payload = super::prepared(kind.as_ref(), &session.context(), arguments)
+    let proposal = super::propose(state, session_id, "propose_merge", arguments, None)
         .await
-        .map_err(|e| anyhow::anyhow!(e.0))?;
-    let row = db::insert_proposal(
-        &state.db,
-        session_id,
-        MERGE,
-        ProposalStatus::Pending,
-        &payload,
-    )
-    .await?;
-    state.hub.broadcast_proposal(&row.to_api());
-    state
-        .events
-        .emit(session_id, events::proposal_made(row.id, MERGE, false));
+        .map_err(|e| anyhow::anyhow!(e))?;
     let next = match why {
         Why::Pushed => {
             " Pushing again moves that proposal to your new commits: there's nothing to propose yourself."
@@ -469,8 +489,8 @@ pub async fn reapprove(
     Ok(format!(
         "sloppod: {what}. sloppod proposed setting it to merge again at {:.7} ({}), showing the user what changed \
          since they approved it; you'll be told how that goes.{next}",
-        payload["head_sha"].as_str().unwrap_or(sha),
-        row.id
+        proposal.payload["head_sha"].as_str().unwrap_or(sha),
+        proposal.id
     ))
 }
 
@@ -549,6 +569,53 @@ index 1111111..2222222 100644
         // A file the change no longer touches.
         let dropped = interdiff(&fixed, BEFORE);
         assert!(dropped.contains("--- a/b.md\n+++ /dev/null\n"), "{dropped}");
+    }
+
+    #[test]
+    fn a_binary_file_that_changed_shows_in_the_interdiff() {
+        let binary = |blobs: &str| {
+            format!(
+                "diff --git a/logo.png b/logo.png\nindex {blobs} 100644\nBinary files a/logo.png and b/logo.png differ\n"
+            )
+        };
+        let shown = interdiff(&binary("1111111..2222222"), &binary("1111111..3333333"));
+        assert!(
+            shown.contains("-index 1111111..2222222 100644\n+index 1111111..3333333 100644\n"),
+            "{shown}"
+        );
+        assert_eq!(
+            interdiff(&binary("1111111..2222222"), &binary("1111111..2222222")),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_retargeted_or_moved_to_another_branch_is_not_set_to_merge() {
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let retargeted = Fake {
+            base: "release".into(),
+            ..fake(&["a1"])
+        };
+        let (held, app) = github(retargeted).await;
+        assert!(
+            set_to_merge(&app, &LocalPushes::default(), &payload, QUICK)
+                .await
+                .is_err()
+        );
+        assert!(held.writes.lock().unwrap().is_empty());
+        // The same commit, now another branch's head.
+        let (fake, app) = github(fake(&["a1"])).await;
+        let mut elsewhere = payload.clone();
+        elsewhere["head"] = json!("renovate/y");
+        let failed = set_to_merge(&app, &LocalPushes::default(), &elsewhere, QUICK)
+            .await
+            .unwrap_err();
+        assert!(
+            failed.0.contains("head branch is now `renovate/x`"),
+            "{}",
+            failed.0
+        );
+        assert!(fake.writes.lock().unwrap().is_empty());
     }
 
     /// A fake GitHub with one pull request, #12 from `renovate/x`, whose head is `heads`'s next on each lookup.

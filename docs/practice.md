@@ -64,7 +64,7 @@ The parent session manages, and sub-sessions ([ADR 27](adr/0027-sub-sessions.md)
 
 - Pull requests and stacks are proposed with `review: true`. Issue proposals and updates can't be reviewed.
 - A proposal's branches can't change. If a branch has to move (a rebase that would need a force push), withdraw and propose again.
-- Pushing to a pull request after its review turns auto-merge off unless the change is the same; it then needs merging by hand.
+- Pushing to a pull request set to merge turns auto-merge off unless the change is the same; sloppod then proposes it to merge again at the new head, showing the user what changed since they approved it, and a later push moves that proposal. Only if that proposal can't be made is the pull request left to merge by hand. A pull request the session didn't open (a dependency update it reviewed) is set to merge with `propose_merge`.
 - **Integration pitfalls** we've hit:
   - Squash-merged bases leave their children conflicting, though main has the same content: merge main in and keep the child's side where `git diff <base> origin/main -- <file>` is empty.
   - A conflict-free merge can still be wrong: read the result, e.g. an early return from one change that defeats another.
