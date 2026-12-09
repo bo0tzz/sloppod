@@ -80,8 +80,9 @@ pub fn to_park(
 
 /// Looks at the session pods the cluster can't place: tells their sessions' UIs why, and parks quiet sessions when
 /// lack of room is why. Each park is a quiet one, so one that got busy meanwhile is left; the next check looks again.
-/// It runs on the replica that holds its job (ADR 38), so the sessions to park are counted once.
-pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) {
+/// It runs on the replica that holds its job (ADR 38), so the sessions to park are counted once. Says whether it got
+/// through, so a check that failed is tried again soon.
+pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     let pending = state.placement.unschedulable();
     let reasons: HashMap<Uuid, String> = pending
         .iter()
@@ -99,14 +100,14 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) {
         .iter()
         .any(|p| !p.short_of.is_empty() && p.pending_for >= MAKE_ROOM_AFTER)
     {
-        return;
+        return true;
     }
     let now = Utc::now();
     let rows = match db::room_candidates(&state.db, now - QUIET_FOR).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions to make room with");
-            return;
+            return false;
         }
     };
     let mut candidates = Vec::new();
@@ -129,13 +130,26 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) {
             .count(),
         Err(e) => {
             tracing::warn!(error = %e, "listing parked sessions");
-            return;
+            return false;
         }
     };
     for id in to_park(&pending, &candidates, releasing, now) {
-        // Counted once: a replica that no longer holds the job parks nothing more.
-        if !lease.current().await {
-            return;
+        // Each park is made under the job's fence, so no other replica takes the job over until it's done and counts
+        // the sessions after it; a replica that no longer holds the job parks nothing more of what it counted.
+        let mut fenced = match state.db.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::warn!(error = %e, "making room");
+                return false;
+            }
+        };
+        match lease.fence(&mut fenced).await {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(e) => {
+                tracing::warn!(error = %e, "checking the room-making job's lease");
+                return false;
+            }
         }
         let Ok(Some(row)) = db::get_session(&state.db, id).await else {
             continue;
@@ -147,7 +161,11 @@ pub async fn check(state: &AppState, lease: &sloppod_db::jobs::Lease) {
             Ok(false) => {}
             Err(e) => tracing::warn!(session = %id, error = %e, "parking a session to make room"),
         }
+        if let Err(e) = fenced.commit().await {
+            tracing::warn!(error = %e, "making room");
+        }
     }
+    true
 }
 
 #[cfg(test)]

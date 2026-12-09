@@ -171,24 +171,19 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Runs `run` every `period` on whichever replica holds `job`'s lease, and on taking it.
+/// Runs `run` every `period` on whichever replica holds `job`'s lease, and on taking it. A run says whether it got
+/// through: one that didn't is tried again soon, under the same lease.
 pub fn every<F, Fut>(state: &AppState, job: Job, period: Duration, run: F)
 where
     F: Fn(AppState, Lease) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
+    Fut: Future<Output = bool> + Send,
 {
     let held = state.clone();
     RUNS.spawn(
         state.db.clone(),
         state.replica,
         Schedule::new(job, Some(period)),
-        move |lease| {
-            let run = run(held.clone(), lease);
-            async move {
-                run.await;
-                true
-            }
-        },
+        move |lease| run(held.clone(), lease),
     );
 }
 

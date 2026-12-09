@@ -435,7 +435,8 @@ pub fn leftovers(held: &BTreeSet<Uuid>, purged: &[Uuid], known: &[Uuid]) -> (Vec
 
 /// Removes objects whose session the database knows and has purged, through the placement backend and the enforcer
 /// (ADR 7), and says what it removed. Objects of sessions it doesn't know are reported, once a sweep, and left alone.
-pub async fn sweep_leftovers(state: &AppState) {
+/// Says whether it could look.
+pub async fn sweep_leftovers(state: &AppState) -> bool {
     let mut held = BTreeSet::new();
     let lists = [
         ("placement", state.placement.sessions().await),
@@ -446,7 +447,7 @@ pub async fn sweep_leftovers(state: &AppState) {
             Ok(sessions) => held.extend(sessions.iter().filter_map(|s| s.parse::<Uuid>().ok())),
             Err(e) => {
                 tracing::warn!(error = %e, what, "listing the sessions objects are held for");
-                return;
+                return false;
             }
         }
     }
@@ -455,7 +456,7 @@ pub async fn sweep_leftovers(state: &AppState) {
         Ok(found) => found,
         Err(e) => {
             tracing::warn!(error = %e, "looking up the sessions objects are held for");
-            return;
+            return false;
         }
     };
     let (remove, unknown) = leftovers(&held, &purged, &known);
@@ -486,6 +487,7 @@ pub async fn sweep_leftovers(state: &AppState) {
             Err(e) => tracing::warn!(%session, error = %e, "removing a purged session's objects"),
         }
     }
+    true
 }
 
 /// Which of the cluster's session volumes the user sees, and whose: each volume of a session of theirs, of any kind and

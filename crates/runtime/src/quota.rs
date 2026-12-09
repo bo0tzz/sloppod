@@ -2,6 +2,8 @@
 //! sessions' `usage_update`s; a ChatGPT login's are read from ChatGPT, since codex-acp doesn't report them. Reading
 //! and keeping the reports is `sloppod_accounts::quota`'s, re-exported here.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -56,7 +58,8 @@ pub fn announce_resets(state: &AppState) {
     let state = state.clone();
     let mut changes = state.quotas.subscribe();
     tokio::spawn(async move {
-        let mut since = Utc::now();
+        // The resets this replica has told its UIs of, within [`LOOK_BACK`].
+        let mut told = HashSet::new();
         loop {
             let now = Utc::now();
             let next = match next_reset_due(&state.db, now).await {
@@ -85,13 +88,21 @@ pub fn announce_resets(state: &AppState) {
                 // Taken again next time: nothing was marked announced.
                 Err(e) => tracing::warn!(error = %e, "taking the quota resets that passed"),
             }
-            match reset_between(&state.db, since, now).await {
+            match reset_between(&state.db, now - LOOK_BACK, now).await {
                 Ok(reset) => {
-                    since = now;
+                    told.retain(|(_, at)| *at > now - LOOK_BACK);
                     // Every replica looks for itself, so this one tells only its own UIs.
-                    for (owner, credential) in reset {
-                        if let Ok(fresh) = for_credential(&state.db, credential, now).await {
-                            state.quotas.heard(&owner, credential, fresh);
+                    for (owner, credential, at) in reset {
+                        if told.contains(&(credential, at)) {
+                            continue;
+                        }
+                        match for_credential(&state.db, credential, now).await {
+                            Ok(fresh) => {
+                                state.quotas.heard(&owner, credential, fresh);
+                                told.insert((credential, at));
+                            }
+                            // Told next time: it's still within the look back.
+                            Err(e) => tracing::warn!(error = %e, "reading a quota that reset"),
                         }
                     }
                 }
@@ -106,6 +117,10 @@ pub fn announce_resets(state: &AppState) {
 
 /// How often it looks again regardless: another replica's poll may have stored a reset this one wasn't told of.
 const REPLAN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How far back it looks for resets to tell its UIs of: one whose quota couldn't be read is tried again meanwhile, and
+/// one stored after it looked, of a time it had looked past already, is still found.
+const LOOK_BACK: chrono::Duration = chrono::Duration::minutes(10);
 
 /// The event a reset that passed is announced by: a window starting over, or a limit ending.
 fn reset_event(reset: &DueReset) -> Event {
@@ -199,23 +214,25 @@ pub async fn seen(
     }
 }
 
-/// Reads every ChatGPT login's limits, whichever sessions use it.
-pub async fn read_chatgpt(state: &AppState, lease: &sloppod_db::jobs::Lease) {
+/// Reads every ChatGPT login's limits, whichever sessions use it. Says whether it got through the logins; one login that
+/// can't be read is logged and doesn't stop the others.
+pub async fn read_chatgpt(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     let logins = match state.credentials.of_kind(CHATGPT).await {
         Ok(logins) => logins,
         Err(e) => {
             tracing::warn!(error = %e, "listing ChatGPT logins");
-            return;
+            return false;
         }
     };
     for login in logins {
         if !lease.current().await {
-            return;
+            break;
         }
         if let Err(e) = read_chatgpt_of(state, &login, Some(lease)).await {
             tracing::warn!(owner = %login.owner, credential = %login.id, error = %e, "reading a ChatGPT login's limits");
         }
     }
+    true
 }
 
 /// Reads one ChatGPT login's limits, e.g. one just added.

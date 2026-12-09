@@ -153,13 +153,14 @@ pub async fn list(db: &PgPool, owner: &str) -> sqlx::Result<Spend> {
 }
 
 /// Reads the spend of the keys the sessions on endpoint models use, each key once, and keeps what they say. Errors
-/// are logged: an endpoint without key info (one that isn't LiteLLM) just has no spend to show.
-pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) {
+/// are logged: an endpoint without key info (one that isn't LiteLLM) just has no spend to show. Says whether it got
+/// through the sessions.
+pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) -> bool {
     let held = match db::endpoint_grants_held(&state.db).await {
         Ok(held) => held,
         Err(e) => {
             tracing::warn!(error = %e, "listing sessions on endpoint models for their spend");
-            return;
+            return false;
         }
     };
     let mut read = HashSet::new();
@@ -182,6 +183,7 @@ pub async fn poll(state: &AppState, lease: &sloppod_db::jobs::Lease) {
     for owner in changed {
         state.spending.send(owner);
     }
+    true
 }
 
 /// Reads the spend of the key a session's endpoint grant uses, once more before it goes: the session stopped or was

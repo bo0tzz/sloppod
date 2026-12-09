@@ -453,9 +453,7 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::Leftovers,
         Duration::from_secs(3600),
         |state, lease| async move {
-            if lease.current().await {
-                storage::sweep_leftovers(&state).await
-            }
+            !lease.current().await || storage::sweep_leftovers(&state).await
         },
     );
 
