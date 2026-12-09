@@ -1,0 +1,52 @@
+[package]
+name = "sloppod-provisions"
+description = "What sloppod sessions are given: agents, MCP definitions, grants, skills, accounts' quota and spend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Helpers the runtime's tests use.
+test-util = ["sloppod-state/test-util"]
+
+[dependencies]
+sloppod-accounts.workspace = true
+sloppod-base.workspace = true
+sloppod-contracts.workspace = true
+sloppod-db.workspace = true
+sloppod-github.workspace = true
+sloppod-observe.workspace = true
+sloppod-protocol.workspace = true
+sloppod-session.workspace = true
+sloppod-state.workspace = true
+sloppod-work.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+diffy.workspace = true
+flate2.workspace = true
+futures.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sqlx.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+sloppod-accounts = { workspace = true, features = ["test-util"] }
+sloppod-base = { workspace = true, features = ["test-util"] }
+sloppod-db = { workspace = true, features = ["test-util"] }
+sloppod-github = { workspace = true, features = ["test-util"] }
+sloppod-state = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

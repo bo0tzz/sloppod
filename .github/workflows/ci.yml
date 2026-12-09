@@ -148,7 +148,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.images != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A pull request only reads main's build cache, so one that changes the cargo-chef recipe (a new crate or dependency)
+    # cooks every dependency cold: #740 took 29 minutes, #743 ran out at 30.
+    timeout-minutes: 40
     env:
       E2E: ${{ needs.changes.outputs.e2e != 'false' }}
     steps:

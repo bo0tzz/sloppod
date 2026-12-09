@@ -21,6 +21,7 @@ sloppod-enforcer.workspace = true
 sloppod-github.workspace = true
 sloppod-observe.workspace = true
 sloppod-protocol.workspace = true
+sloppod-provisions.workspace = true
 sloppod-session.workspace = true
 sloppod-state.workspace = true
 sloppod-work.workspace = true
@@ -79,6 +80,7 @@ sloppod-base = { workspace = true, features = ["test-util"] }
 sloppod-db = { workspace = true, features = ["test-util"] }
 sloppod-github = { workspace = true, features = ["test-util"] }
 sloppod-observe = { workspace = true, features = ["test-util"] }
+sloppod-provisions = { workspace = true, features = ["test-util"] }
 sloppod-state = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
