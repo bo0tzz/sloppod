@@ -281,11 +281,7 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     }
     let open = item(&db, graph, None, "open", "to do").await;
     assert!(claim(&db, open, now).await.unwrap());
-    sqlx::query("update work_item_estimates set usd = 16, hash = 'h', answered_at = now() where item_id = $1")
-        .bind(open)
-        .execute(&db)
-        .await
-        .unwrap();
+    keep(&db, &asking(open), 16.0).await.unwrap();
     let session = sloppod_db::test_util::session(&db, "dev").await;
     let new = NewLink {
         kind: LinkKind::Session,
@@ -302,21 +298,11 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
             .await
             .unwrap()
     );
-    sqlx::query("update work_item_estimates set usd = 12, hash = 'h', answered_at = now() where item_id = $1")
-        .bind(refreshed)
-        .execute(&db)
-        .await
-        .unwrap();
+    keep(&db, &asking(refreshed), 12.0).await.unwrap();
     let mut asked = Vec::new();
     for item in [late, refreshed] {
         assert!(claim(&db, item, now).await.unwrap());
-        asked.push(Ask {
-            owner: "dev".into(),
-            item,
-            prompt: String::new(),
-            hash: "h2".into(),
-            done: false,
-        });
+        asked.push(asking(item));
     }
     for item in [late, refreshed] {
         let session = sloppod_db::test_util::session(&db, "dev").await;
@@ -350,8 +336,7 @@ async fn an_item_keeps_the_combined_estimate_and_the_models_when_its_work_starts
     let (started, model) = started_with(&db, refreshed).await;
     assert!((started.unwrap() - (4.0f64 * 6.0).sqrt()).abs() < 1e-9);
     assert_eq!(model, Some(12.0));
-    // Once noted, answers are kept again.
-    keep(&db, &asked[1], 16.0).await.unwrap();
+    // What it shows now is the answer that came since.
     assert_eq!(
         costs::load(&db, graph).await.unwrap().model(refreshed),
         Some(16.0)
@@ -474,6 +459,9 @@ fn the_same_graph_gives_the_same_prompt_each_time() {
 struct Meanings {
     size: std::sync::atomic::AtomicUsize,
     calls: std::sync::Mutex<usize>,
+    /// How many texts it was sent, refused ones included.
+    sent: std::sync::atomic::AtomicUsize,
+    refusing: std::sync::atomic::AtomicBool,
 }
 
 impl Meanings {
@@ -481,6 +469,8 @@ impl Meanings {
         std::sync::Arc::new(Self {
             size: 2.into(),
             calls: Default::default(),
+            sent: 0.into(),
+            refusing: true.into(),
         })
     }
 
@@ -497,7 +487,11 @@ impl Meanings {
 impl Embedder for Meanings {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         *self.calls.lock().unwrap() += 1;
-        if texts.iter().any(|text| text.contains("refuse")) {
+        self.sent
+            .fetch_add(texts.len(), std::sync::atomic::Ordering::Relaxed);
+        if self.refusing.load(std::sync::atomic::Ordering::Relaxed)
+            && texts.iter().any(|text| text.contains("refuse"))
+        {
             return Err(Refused("too long".into()).into());
         }
         let size = self.size.load(std::sync::atomic::Ordering::Relaxed);
@@ -638,41 +632,52 @@ async fn embedding_goes_on_past_a_refused_text_within_its_rate_across_replicas(d
     let endpoint = meanings.endpoint(2);
     let now = Utc::now();
     let minute = Duration::minutes(1);
-    // Five a minute: the refused one is kept empty, the other four of its call embedded each on their own.
-    assert_eq!(embed(&db, &endpoint, &|| now, 5, minute).await.unwrap(), 5);
-    let (empty, full): (i64, i64) = sqlx::query_as(
-        "select count(*) filter (where cardinality(vector) = 0), count(*) filter (where cardinality(vector) = 2) \
-         from work_item_embeddings",
-    )
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert_eq!((empty, full), (1, 4));
-    // Another replica within the minute has no room; the refused text isn't sent again.
+    let sent = || meanings.sent.load(std::sync::atomic::Ordering::Relaxed);
+    let rows = async || -> (i64, i64) {
+        sqlx::query_as(
+            "select count(*) filter (where cardinality(vector) = 0), \
+               count(*) filter (where cardinality(vector) = 2) from work_item_embeddings",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap()
+    };
+    // Five texts a minute, the refused call's included: it takes three, then two of them go on their own.
+    assert_eq!(embed(&db, &endpoint, &|| now, 5, minute).await.unwrap(), 2);
+    assert_eq!(sent(), 5);
+    // Another replica within the minute sends nothing.
     assert_eq!(
         embed(&db, &endpoint, &|| now + Duration::seconds(30), 5, minute)
             .await
             .unwrap(),
         0
     );
+    assert_eq!(sent(), 5);
+    // Minute by minute, no more than five texts each, until all are embedded but the refused one, kept empty.
+    let mut at = now;
+    for _ in 0..10 {
+        at += Duration::seconds(61);
+        let before = sent();
+        embed(&db, &endpoint, &|| at, 5, minute).await.unwrap();
+        assert!(sent() - before <= 5);
+    }
+    assert_eq!(rows().await, (1, 11));
+    // It isn't sent again while it's the same text, until a day has passed, in case the refusal wasn't about it.
+    let before = sent();
+    embed(&db, &endpoint, &|| at + Duration::hours(1), 5, minute)
+        .await
+        .unwrap();
+    assert_eq!(sent(), before);
+    meanings
+        .refusing
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
-        embed(&db, &endpoint, &|| now + Duration::seconds(61), 5, minute)
+        embed(&db, &endpoint, &|| at + Duration::days(2), 5, minute)
             .await
             .unwrap(),
-        5
+        1
     );
-    assert_eq!(
-        embed(&db, &endpoint, &|| now + Duration::seconds(122), 5, minute)
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        embed(&db, &endpoint, &|| now + Duration::seconds(183), 5, minute)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(rows().await, (0, 12));
 }
 
 #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
@@ -713,4 +718,29 @@ async fn questions_are_counted_against_the_rate_as_theyre_sent(db: PgPool) {
         .unwrap();
     assert!(again.iter().any(|a| a.item == slow[1].item));
     assert!(again.iter().all(|a| a.item != slow[2].item));
+    // One deleted since it was taken on isn't sent, and takes no room.
+    let later = take(&db, now + Duration::seconds(200), 3, minute, None)
+        .await
+        .unwrap();
+    sqlx::query("delete from work_items where id = $1")
+        .bind(later[0].item)
+        .execute(&db)
+        .await
+        .unwrap();
+    let at = now + Duration::seconds(201);
+    assert!(!send(&db, later[0].item, at, 3, minute).await.unwrap());
+    for ask in &later[1..] {
+        assert!(send(&db, ask.item, at, 3, minute).await.unwrap());
+    }
+}
+
+/// What an item would be asked, as far as keeping the answer goes.
+fn asking(item: Uuid) -> Ask {
+    Ask {
+        owner: "dev".into(),
+        item,
+        prompt: String::new(),
+        hash: "h".into(),
+        done: false,
+    }
 }

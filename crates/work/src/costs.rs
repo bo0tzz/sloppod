@@ -375,9 +375,8 @@ pub async fn started(db: &PgPool, graph: Uuid) -> sqlx::Result<HashMap<Uuid, f64
 /// next to the item's cost once it's done. An item whose work started before then (from before estimates were kept)
 /// is noted with none, so it isn't looked at again.
 pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()> {
-    // With the model's estimate it had if that came back before its first session was linked, read with the time it
-    // came back: one that came since is about the item as its work goes, not as it started. Until this notes the item,
-    // `estimates::keep` doesn't replace that estimate.
+    // With the last estimate of the model's that came back before its first session was linked: one that came since is
+    // about the item as its work goes, not as it started.
     let starting: Vec<(Uuid, Uuid, bool, Option<f64>)> = sqlx::query_as(
         "with starting as ( \
              select i.graph_id, i.id, min(w.linked_at) as linked_at from work_items i \
@@ -385,9 +384,10 @@ pub async fn note_started(db: &PgPool, since: DateTime<Utc>) -> sqlx::Result<()>
              where not exists (select 1 from work_item_costs c where c.item_id = i.id) \
              group by i.graph_id, i.id \
          ) \
-         select s.graph_id, s.id, s.linked_at >= $1, e.usd from starting s \
-         left join work_item_estimates e on e.item_id = s.id and e.usd is not null \
-           and e.answered_at <= s.linked_at",
+         select s.graph_id, s.id, s.linked_at >= $1, \
+           (select a.usd from work_item_estimate_answers a where a.item_id = s.id and a.answered_at <= s.linked_at \
+            order by a.answered_at desc limit 1) \
+         from starting s",
     )
     .bind(since)
     .fetch_all(db)

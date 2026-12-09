@@ -39,6 +39,9 @@ const ANCHOR_DESCRIPTION: usize = 300;
 const ITEM_DESCRIPTION: usize = 4000;
 /// How much of an item's title and description is embedded.
 const EMBEDDED_CHARS: usize = 2000;
+/// How long a text the embeddings endpoint refused is left before it's sent again, in case the refusal was about the
+/// endpoint rather than the text.
+const REFUSED_FOR: chrono::Duration = chrono::Duration::days(1);
 /// The most items embedded in one call of the endpoint.
 const EMBEDDED_AT_ONCE: usize = 64;
 /// The bins of dollars scale anchors are spread across: under $1, then each doubling, up to $64 and over.
@@ -67,9 +70,6 @@ struct Graph {
     costs: Costs,
     items: Vec<Item>,
     kept: HashMap<Uuid, Kept>,
-    /// Items whose first session is linked, but whose estimate when their work started isn't noted yet: an estimate
-    /// asked about them now would be taken for that one.
-    starting: HashSet<Uuid>,
     /// Its items' embeddings, normalized, where they're up to date.
     embeddings: HashMap<Uuid, Vec<f64>>,
 }
@@ -99,9 +99,7 @@ impl Graph {
     /// Its open and active items that may be asked about now.
     fn open(&self, now: DateTime<Utc>) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(move |i| {
-            matches!(i.state.as_str(), "open" | "active")
-                && !self.starting.contains(&i.id)
-                && self.may_ask(i.id, now)
+            matches!(i.state.as_str(), "open" | "active") && self.may_ask(i.id, now)
         })
     }
 }
@@ -138,22 +136,11 @@ pub async fn due(
         .into_iter()
         .map(|(item, hash, asked_at)| (item, Kept { hash, asked_at }))
         .collect();
-        let starting = sqlx::query_scalar(
-            "select distinct w.item_id from work_session_items w join work_items i on i.id = w.item_id \
-             where i.graph_id = $1 \
-               and not exists (select 1 from work_item_costs c where c.item_id = w.item_id)",
-        )
-        .bind(graph)
-        .fetch_all(db)
-        .await?
-        .into_iter()
-        .collect();
         graphs.push(Graph {
             owner,
             costs,
             items,
             kept,
-            starting,
             embeddings,
         });
     }
@@ -299,11 +286,12 @@ impl Embeddings {
 }
 
 /// Embeds the items of the estimated graphs whose text, or the endpoint's model or dimensions, changed since they were
-/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts in any `every` across replicas: one replica
-/// embeds at a time, and each call first counts the texts any replica sent within `every` before it, by `clock` (the
-/// time each was sent is kept with its vector). A call refused for one of its texts is made again a text at a time,
-/// each counted, and a text refused on its own is kept as an empty vector, so it isn't sent again until it changes;
-/// its item's candidates are ranked by their words. Returns how many it embedded.
+/// last embedded, [`EMBEDDED_AT_ONCE`] to a call, up to `at_most` texts sent in any `every` across replicas. One
+/// replica embeds at a time, and each call is entered in a ledger (`work_embedding_sends`) before it's made, refused
+/// and failed ones included; `clock` gives the time. A call refused for one of its texts is made again a text at a
+/// time, so a call takes at most half of what's left, to leave room for that. A text refused on its own is kept as an
+/// empty vector, and sent again only once it changes or [`REFUSED_FOR`] has passed; its item's candidates are ranked
+/// by their words meanwhile. Returns how many it embedded.
 pub async fn embed(
     db: &PgPool,
     embeddings: &Embeddings,
@@ -314,26 +302,41 @@ pub async fn embed(
     let _held = sloppod_base::locks::LOCKS
         .lock(db, "sloppod.work-embeddings")
         .await?;
-    // How many more texts may be sent now, and the time they're sent at.
-    let capacity = async || -> sqlx::Result<(usize, DateTime<Utc>)> {
+    // Takes room for up to `wanted` texts from what may still be sent now: how many it took.
+    let take = async |wanted: usize| -> sqlx::Result<usize> {
         let at = clock();
-        let lately: i64 =
-            sqlx::query_scalar("select count(*) from work_item_embeddings where embedded_at > $1")
-                .bind(at - every)
-                .fetch_one(db)
+        sqlx::query("delete from work_embedding_sends where at <= $1")
+            .bind(at - every)
+            .execute(db)
+            .await?;
+        let sent: i64 = sqlx::query_scalar(
+            "select coalesce(sum(texts), 0)::bigint from work_embedding_sends where at > $1",
+        )
+        .bind(at - every)
+        .fetch_one(db)
+        .await?;
+        let room = at_most.saturating_sub(sent as usize).min(wanted);
+        if room > 0 {
+            sqlx::query("insert into work_embedding_sends (at, texts) values ($1, $2)")
+                .bind(at)
+                .bind(room as i32)
+                .execute(db)
                 .await?;
-        Ok((at_most.saturating_sub(lately as usize), at))
+        }
+        Ok(room)
     };
-    if capacity().await?.0 == 0 {
-        return Ok(0);
-    }
     let identity = embeddings.identity();
-    let kept: HashMap<Uuid, String> =
-        sqlx::query_as::<_, (Uuid, String)>("select item_id, hash from work_item_embeddings")
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect();
+    let now = clock();
+    // Each item's hash, but for texts refused long enough ago to try again.
+    let kept: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
+        "select item_id, hash from work_item_embeddings \
+         where cardinality(vector) > 0 or embedded_at > $1",
+    )
+    .bind(now - REFUSED_FOR)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
     let mut pending = std::collections::VecDeque::new();
     'graphs: for (_, _, costs, items) in estimated(db).await? {
         for item in items.iter().filter(|i| embeddable(&costs, i)) {
@@ -347,11 +350,7 @@ pub async fn embed(
             }
         }
     }
-    let keep = async |item: Uuid,
-                      hash: &str,
-                      vector: Vec<f32>,
-                      at: DateTime<Utc>|
-           -> anyhow::Result<()> {
+    let keep = async |item: Uuid, hash: &str, vector: Vec<f32>| -> anyhow::Result<()> {
         if !vector.is_empty() && vector.len() != embeddings.dimensions {
             anyhow::bail!(
                 "the endpoint's vectors have {} dimensions, not the {} configured",
@@ -367,33 +366,31 @@ pub async fn embed(
         .bind(item)
         .bind(hash)
         .bind(vector)
-        .bind(at)
+        .bind(clock())
         .execute(db)
         .await?;
         Ok(())
     };
     let mut embedded = 0;
     while !pending.is_empty() {
-        let (room, at) = capacity().await?;
-        if room == 0 {
+        let half = at_most.div_ceil(2).max(1);
+        let size = take(EMBEDDED_AT_ONCE.min(half).min(pending.len())).await?;
+        if size == 0 {
             break;
         }
-        let batch: Vec<_> = pending
-            .drain(..room.min(EMBEDDED_AT_ONCE).min(pending.len()))
-            .collect();
+        let batch: Vec<_> = pending.drain(..size).collect();
         let texts: Vec<String> = batch.iter().map(|(_, text, _)| text.clone()).collect();
         match embeddings.embedder.embed(&texts).await {
             Ok(vectors) => {
                 for ((item, _, hash), vector) in batch.iter().zip(vectors) {
-                    keep(*item, hash, vector, at).await?;
+                    keep(*item, hash, vector).await?;
                     embedded += 1;
                 }
             }
             // One of them refused: each on its own, so the others still get theirs.
             Err(e) if e.downcast_ref::<Refused>().is_some() => {
                 for (item, text, hash) in batch {
-                    let (room, at) = capacity().await?;
-                    if room == 0 {
+                    if take(1).await? == 0 {
                         return Ok(embedded);
                     }
                     let vector = match embeddings.embedder.embed(std::slice::from_ref(&text)).await
@@ -405,7 +402,7 @@ pub async fn embed(
                         }
                         Err(e) => return Err(e),
                     };
-                    keep(item, &hash, vector, at).await?;
+                    keep(item, &hash, vector).await?;
                     embedded += 1;
                 }
             }
@@ -447,7 +444,8 @@ pub async fn take(
 }
 
 /// Takes one of the `at_most` questions all replicas together may send the model in any `every`, for `item`, just
-/// before it's sent. With none left, the item is let go, to be taken on again by the next pass.
+/// before it's sent: `false` with none left, when the item is let go to be taken on again by the next pass, or when
+/// it was deleted since.
 pub async fn send(
     db: &PgPool,
     item: Uuid,
@@ -464,7 +462,7 @@ pub async fn send(
             .fetch_one(db)
             .await?;
     let room = (sent as usize) < at_most;
-    sqlx::query(if room {
+    let updated = sqlx::query(if room {
         "update work_item_estimates set sent_at = $2 where item_id = $1"
     } else {
         "update work_item_estimates set asked_at = $2 - interval '1 hour' where item_id = $1"
@@ -473,7 +471,8 @@ pub async fn send(
     .bind(now)
     .execute(db)
     .await?;
-    Ok(room)
+    // An item deleted since it was taken on has no row left: nothing to ask.
+    Ok(room && updated.rows_affected() == 1)
 }
 
 /// Takes an item on to ask about it: `false` if it was asked within the hour, by this replica or another.
@@ -492,13 +491,13 @@ pub async fn claim(db: &PgPool, item: Uuid, now: DateTime<Utc>) -> sqlx::Result<
     Ok(claimed.is_some())
 }
 
-/// Keeps the model's answer to `ask`, unless the item's work has started and the estimate it started with isn't noted
-/// yet (`costs::note_started`): that one stays until it is, and this answer is dropped.
+/// Keeps the model's answer to `ask`, as the item's estimate and in its answers' history.
 pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
     sqlx::query(
-        "update work_item_estimates set usd = $2, hash = $3, done = $4, answered_at = now() \
-         where item_id = $1 and (exists (select 1 from work_item_costs c where c.item_id = $1) \
-           or not exists (select 1 from work_session_items w where w.item_id = $1))",
+        "with kept as ( \
+             update work_item_estimates set usd = $2, hash = $3, done = $4 where item_id = $1 returning item_id \
+         ) \
+         insert into work_item_estimate_answers (item_id, usd) select item_id, $2 from kept",
     )
     .bind(ask.item)
     .bind(usd)
@@ -510,13 +509,10 @@ pub async fn keep(db: &PgPool, ask: &Ask, usd: f64) -> sqlx::Result<()> {
 }
 
 /// Notes that asking about `ask` failed: the item has no model's estimate until it's asked again, after the hour, so
-/// the graph's stands alone rather than an answer to what it was asked before. As with [`keep`], not while the estimate
-/// the item's work started with is still to be noted.
+/// the graph's stands alone rather than an answer to what it was asked before.
 pub async fn failed(db: &PgPool, ask: &Ask) -> sqlx::Result<()> {
     sqlx::query(
-        "update work_item_estimates set usd = null, hash = null, done = false, answered_at = null \
-         where item_id = $1 and (exists (select 1 from work_item_costs c where c.item_id = $1) \
-           or not exists (select 1 from work_session_items w where w.item_id = $1))",
+        "update work_item_estimates set usd = null, hash = null, done = false where item_id = $1",
     )
     .bind(ask.item)
     .execute(db)
