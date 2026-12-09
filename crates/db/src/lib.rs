@@ -1,6 +1,7 @@
 //! The runtime's database layer: its queries and migrations, the sessions' histories as tools and their semantic
 //! search, the session store, tags, sessions' waits and carrying proposals out once across replicas (`executions`).
 
+pub mod claims;
 pub mod dashboard;
 #[cfg(test)]
 mod dashboard_tests;

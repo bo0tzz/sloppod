@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(*world.placement.suspended.lock().unwrap(), [id.to_string()]);
         // Fenced, and left to release, which removes the fence once the pod is gone.
         assert_eq!(world.enforcer.of(id), Some(Egress::Fenced));
-        let unreleased = db::unreleased(&world.db).await.unwrap();
+        let unreleased = db::unreleased(&world.db, None).await.unwrap();
         assert!(unreleased.iter().any(|row| row.id == id));
     }
 
@@ -559,7 +559,7 @@ mod tests {
         world.reconcile().await;
         assert!(world.placement.suspended.lock().unwrap().is_empty());
         assert_eq!(world.enforcer.of(id), Some(Egress::Fenced));
-        let unreleased = db::unreleased(&world.db).await.unwrap();
+        let unreleased = db::unreleased(&world.db, None).await.unwrap();
         assert!(unreleased.iter().any(|row| row.id == id));
     }
 

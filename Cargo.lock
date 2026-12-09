@@ -4259,6 +4259,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-provisions"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "diffy",
+ "flate2",
+ "futures",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-runtime"
 version = "0.1.1"
 dependencies = [
@@ -4306,6 +4340,7 @@ dependencies = [
  "sloppod-github",
  "sloppod-observe",
  "sloppod-protocol",
+ "sloppod-provisions",
  "sloppod-session",
  "sloppod-state",
  "sloppod-work",

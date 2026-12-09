@@ -10,6 +10,7 @@ use serde_json::Value;
 use sloppod_contracts::{Decision, HttpRequest};
 use uuid::Uuid;
 
+use crate::fetch::is_public;
 use crate::{AppState, db, lifecycle};
 
 /// How long a link stays open after the user last sent it.
@@ -261,47 +262,6 @@ fn fetches(link: &Link, request: &HttpRequest) -> bool {
     asked == path
         || (!bare.is_empty() && (asked == bare || asked == format!("{bare}/")))
         || asked == markdown
-}
-
-/// Whether `ip` is an address on the public internet: not loopback, private, link-local, shared, reserved or
-/// otherwise special-purpose. A public name can resolve to any address, so a link is refused where it points inward.
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || a == 0
-                || a >= 240
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && (18..20).contains(&b)))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            // NAT64's well-known prefix carries an IPv4 address in its last 32 bits.
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                let [.., hi, lo] = s;
-                return is_public(IpAddr::V4(std::net::Ipv4Addr::from(
-                    (u32::from(hi) << 16) | u32::from(lo),
-                )));
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0x2001 && s[1] == 0x0db8))
-        }
-    }
 }
 
 /// Whether `host` matches a host pattern as Cilium reads one: `*` stands for any part of one label, and a leading
@@ -557,36 +517,6 @@ mod tests {
                 decide(&sent, &request("GET", "example.com", "/"), destination),
                 Some(Decision::Deny { .. })
             ));
-        }
-    }
-
-    #[test]
-    fn tells_public_addresses_apart() {
-        for ip in [
-            "93.184.215.14",
-            "2606:2800:21f:cb07:6820:80da:af6b:8b2c",
-            "64:ff9b::808:808",
-        ] {
-            assert!(is_public(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "100.64.0.1",
-            "0.0.0.0",
-            "240.0.0.1",
-            "198.18.0.1",
-            "::1",
-            "::",
-            "fd00::1",
-            "fe80::1",
-            "::ffff:10.0.0.1",
-            "64:ff9b::a00:1",
-        ] {
-            assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
     }
 

@@ -246,7 +246,7 @@ fn source_path(path: &str) -> SkillResult<String> {
 }
 
 /// Fetches the skill in `path` of `repo` at `reference` (a branch, tag or commit), with the commit it named.
-pub(crate) async fn fetch(
+pub async fn fetch(
     github: &GitHubApp,
     repo: &str,
     path: &str,
@@ -464,7 +464,7 @@ pub struct FileInfo {
     pub executable: bool,
 }
 
-pub(crate) fn file_infos(files: &[SkillFile]) -> Vec<FileInfo> {
+pub fn file_infos(files: &[SkillFile]) -> Vec<FileInfo> {
     files
         .iter()
         .map(|f| FileInfo {
@@ -818,7 +818,7 @@ fn body_limit() -> axum::extract::DefaultBodyLimit {
 
 /// A file as the API takes and gives it: its content as text, or base64 for one that isn't UTF-8.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ApiFile {
+pub struct ApiFile {
     path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
@@ -829,7 +829,7 @@ pub(crate) struct ApiFile {
 }
 
 impl ApiFile {
-    pub(crate) fn from_file(file: SkillFile) -> Self {
+    pub fn from_file(file: SkillFile) -> Self {
         let (content, content_b64) = match String::from_utf8(file.content) {
             Ok(text) => (Some(text), None),
             Err(e) => (
@@ -845,7 +845,7 @@ impl ApiFile {
         }
     }
 
-    pub(crate) fn into_file(self) -> SkillResult<SkillFile> {
+    pub fn into_file(self) -> SkillResult<SkillFile> {
         let content = match (self.content, self.content_b64) {
             (Some(text), None) => text.into_bytes(),
             (None, Some(b64)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -906,7 +906,7 @@ async fn github(state: &AppState, owner: &str) -> SkillResult<std::sync::Arc<Git
     })
 }
 
-pub(crate) fn is_commit(sha: &str) -> bool {
+pub fn is_commit(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

@@ -15,7 +15,7 @@ use sloppod_protocol::api::{
 };
 use uuid::Uuid;
 
-pub use sloppod_base::api_error::{ApiError, ApiResult, ErrorKind, bad_request, not_found};
+pub use sloppod_base::api_error::{ApiError, ApiResult, bad_request, not_found};
 
 use crate::proposals::{self, DecideError, Verdict};
 use crate::session::ParkError;
@@ -1868,6 +1868,8 @@ async fn reject(
 
 #[cfg(test)]
 mod tests {
+    use sloppod_base::api_error::ErrorKind;
+
     use super::*;
 
     #[test]

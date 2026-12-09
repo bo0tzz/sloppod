@@ -49,7 +49,8 @@ impl ProposalKind for PullRequest {
             description: "Propose opening a pull request from your session branch, or from a branch named after it \
                           (`<session branch>-<name>`) so several pull requests can be open at once. Push your \
                           commits first, and don't push more to the branch before it's approved: new commits \
-                          make the approved proposal fail to open, and you'd propose it again. A human reviews \
+                          make the approved proposal fail to open. To address review points while it's pending, \
+                          withdraw it first and propose again after pushing. A human reviews \
                           the title, body and diff; once approved, sloppod opens the PR. Changes that build on each \
                           other go through propose_stack instead. If `base` is another branch whose pull request \
                           merges meanwhile, this one follows it by itself, and you're told: don't withdraw it for \
