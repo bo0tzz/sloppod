@@ -105,7 +105,7 @@ mod migration_tests {
         .await
         .unwrap();
 
-        sqlx::raw_sql(sqlx::AssertSqlSafe(migration.sql.to_string()))
+        sqlx::raw_sql(migration.sql.clone())
             .execute(&db)
             .await
             .unwrap();

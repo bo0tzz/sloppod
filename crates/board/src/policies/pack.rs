@@ -95,10 +95,10 @@ pub fn commits(after_commands: &[u8]) -> Commits {
             continue;
         };
         let sha = object_sha(kind, &data);
-        if kind == COMMIT {
-            if let Some(parents) = commit_parents(&data) {
-                out.parents.insert(hex(&sha), parents);
-            }
+        if kind == COMMIT
+            && let Some(parents) = commit_parents(&data)
+        {
+            out.parents.insert(hex(&sha), parents);
         }
         by_sha.insert(sha, start);
         objects.insert(start, (kind, data));
