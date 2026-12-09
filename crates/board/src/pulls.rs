@@ -523,8 +523,13 @@ async fn retract_unwatched(state: &AppState) -> anyhow::Result<()> {
     for (repo, number, shown) in db::unwatched_owner_highlights(&state.db).await? {
         let shown: OwnerHighlight = serde_json::from_value(shown)?;
         let key = format!("{repo}#{number}");
-        let taken =
-            claims::take(&state.db, kinds::PULL_WATCH, &[key.clone()], state.replica).await?;
+        let taken = claims::take(
+            &state.db,
+            kinds::PULL_WATCH,
+            std::slice::from_ref(&key),
+            state.replica,
+        )
+        .await?;
         let Some(claim) = taken.get(&key).copied() else {
             continue;
         };
