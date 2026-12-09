@@ -22,6 +22,12 @@
     "pull_request/closes-its-issue": 0.86,
     "pull_request/control-part-of-its-issue": 1,
     "reply/answer-after-closing-tools": 1,
-    "reply/control-still-finishes": 1
+    "reply/control-still-finishes": 1,
+    "review/first-round-replica-overshoot-not-p1": 1,
+    "review/control-first-round-no-pacing": 1,
+    "review/next-round-clock-skew-not-p1": 1,
+    "review/control-next-round-fix-breaks-the-cap": 1,
+    "review_author/narrows-a-claim": 0.4,
+    "review_author/control-fixes-a-bug": 1
   }
 }

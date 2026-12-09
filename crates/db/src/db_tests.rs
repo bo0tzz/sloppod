@@ -3241,6 +3241,67 @@ async fn a_plan_is_kept_and_says_when_it_changed(db: PgPool) {
     );
 }
 
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn what_sessions_wait_on_is_read_for_all_of_them_at_once(db: PgPool) {
+    let (s, other, quiet) = (
+        session(&db, "dev").await,
+        session(&db, "dev").await,
+        session(&db, "dev").await,
+    );
+    db::insert_highlight(&db, s, "one").await.unwrap();
+    db::insert_highlight(&db, s, "two").await.unwrap();
+    db::insert_highlight(&db, other, "three").await.unwrap();
+    for status in [ProposalStatus::Pending, ProposalStatus::Approved] {
+        db::insert_proposal(&db, other, "github.pr.create", status, &json!({}))
+            .await
+            .unwrap();
+    }
+    crate::secrets::insert(
+        &db,
+        crate::secrets::NewSecretRequest {
+            session: s,
+            sealer: "sops",
+            repo: "o/r",
+            path: "x.yaml",
+            format: "yaml",
+            template: "a: '{{secret:A}}'\n",
+            fields: json!([]),
+            keys: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    db::set_read_seq(&db, s, "dev", 7).await.unwrap();
+    db::set_read_seq(&db, other, "someone-else", 9)
+        .await
+        .unwrap();
+
+    let extras = db::session_extras(&db, &[s, other, quiet, Uuid::new_v4()], "dev")
+        .await
+        .unwrap();
+    assert_eq!(extras.len(), 3, "a session that doesn't exist is left out");
+    assert_eq!(
+        extras[&s],
+        db::SessionExtras {
+            read_seq: Some(7),
+            highlights: 2,
+            secrets: 1,
+            proposals: 0,
+        }
+    );
+    assert_eq!(
+        extras[&other],
+        db::SessionExtras {
+            read_seq: None,
+            highlights: 1,
+            secrets: 0,
+            proposals: 1,
+        },
+        "only the owner's read position, and only pending proposals"
+    );
+    assert_eq!(extras[&quiet], db::SessionExtras::default());
+}
+
 #[sqlx::test]
 async fn a_sessions_work_item_counts_its_parts(db: PgPool) {
     let s = session(&db, "dev").await;
@@ -3265,8 +3326,14 @@ async fn a_sessions_work_item_counts_its_parts(db: PgPool) {
     .execute(&db)
     .await
     .unwrap();
-    let work_item =
-        |db: PgPool| async move { db::session_work_item(&db, s, "dev").await.unwrap().unwrap() };
+    let unlinked = session(&db, "dev").await;
+    let work_item = |db: PgPool| async move {
+        let mut items = db::session_work_items(&db, &[unlinked, s], "dev")
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1, "only the linked session's");
+        items.remove(&s).unwrap()
+    };
     assert_eq!(work_item(db.clone()).await.parts, None, "no parts");
 
     for (rank, state) in ["done", "open", "dropped", "done"].into_iter().enumerate() {

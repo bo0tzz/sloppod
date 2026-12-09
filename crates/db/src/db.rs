@@ -3508,17 +3508,6 @@ pub async fn set_repo_commit(
     Ok(())
 }
 
-/// How many of the session's proposals wait on the user's decision.
-pub async fn pending_proposals(db: &PgPool, session: Uuid) -> sqlx::Result<usize> {
-    let count: i64 = sqlx::query_scalar(
-        "select count(*) from proposals where session_id = $1 and status = 'pending'",
-    )
-    .bind(session)
-    .fetch_one(db)
-    .await?;
-    Ok(count as usize)
-}
-
 /// How far the user has read a session: the seq of the last event they scrolled past, if they've said (#48).
 pub async fn read_seq(db: &PgPool, session: Uuid, owner: &str) -> sqlx::Result<Option<i64>> {
     sqlx::query_scalar("select seq from session_reads where session_id = $1 and owner = $2")
@@ -3614,34 +3603,89 @@ pub async fn open_highlights(db: &PgPool, session: Uuid) -> sqlx::Result<usize> 
     Ok(count as usize)
 }
 
-/// The work item the session is for (ADR 30): one of its owner's that an open session link of it completes and that's
-/// open or active; the earliest linked, if there are several.
-pub async fn session_work_item(
+/// What a session's row doesn't hold of how the API shows it to its owner (`Hub::session_api`), but its work item
+/// ([`session_work_items`]).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SessionExtras {
+    /// How far the owner has read it (#48).
+    pub read_seq: Option<i64>,
+    /// Its open highlights ([`open_highlights`]).
+    pub highlights: usize,
+    /// The secrets its agent asked for that wait on the user (ADR 36).
+    pub secrets: usize,
+    /// Its proposals that wait on the user's decision.
+    pub proposals: usize,
+}
+
+/// [`SessionExtras`] of each of `sessions` for `owner`, in one query: listing sessions doesn't cost round trips per
+/// session. Sessions that don't exist are left out.
+pub async fn session_extras(
     db: &PgPool,
-    session: Uuid,
+    sessions: &[Uuid],
     owner: &str,
-) -> sqlx::Result<Option<api::WorkItemRef>> {
-    let row: Option<(Uuid, String, i64, i64)> = sqlx::query_as(
-        "select i.id, i.title, \
-         (select count(*) from work_items p where p.parent_id = i.id and p.state = 'done'), \
-         (select count(*) from work_items p where p.parent_id = i.id and p.state <> 'dropped') \
-         from work_links l join work_items i on i.id = l.item_id \
-         join work_graphs g on g.id = i.graph_id \
-         where l.kind = 'session' and l.target = $1 and l.role = 'completes' and l.status = 'open' \
-         and i.state in ('open', 'active') and g.owner = $2 order by l.created_at limit 1",
-    )
-    .bind(session.to_string())
+) -> sqlx::Result<std::collections::HashMap<Uuid, SessionExtras>> {
+    let rows: Vec<(Uuid, Option<i64>, i64, i64, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "select s.id, \
+         (select r.seq from session_reads r where r.session_id = s.id and r.owner = $2), \
+         (select count(*) from highlights where session_id = s.id {OPEN_HIGHLIGHT}), \
+         (select count(*) from secret_requests q where q.session_id = s.id and q.state = 'open'), \
+         (select count(*) from proposals p where p.session_id = s.id and p.status = 'pending') \
+         from sessions s where s.id = any($1)"
+    )))
+    .bind(sessions)
     .bind(owner)
-    .fetch_optional(db)
+    .fetch_all(db)
     .await?;
-    Ok(row.map(|(id, title, done, total)| api::WorkItemRef {
-        id,
-        title,
-        parts: (total > 0).then_some(api::Parts {
-            done: done as usize,
-            total: total as usize,
-        }),
-    }))
+    Ok(rows
+        .into_iter()
+        .map(|(id, read_seq, highlights, secrets, proposals)| {
+            let extras = SessionExtras {
+                read_seq,
+                highlights: highlights as usize,
+                secrets: secrets as usize,
+                proposals: proposals as usize,
+            };
+            (id, extras)
+        })
+        .collect())
+}
+
+/// The work item each of `sessions` is for (ADR 30), in one query: one of `owner`'s that an open session link of it
+/// completes and that's open or active; the earliest linked, if there are several. Apart from [`session_extras`], so
+/// what the work tables can't answer leaves the rest. Sessions without one are left out.
+pub async fn session_work_items(
+    db: &PgPool,
+    sessions: &[Uuid],
+    owner: &str,
+) -> sqlx::Result<std::collections::HashMap<Uuid, api::WorkItemRef>> {
+    let rows: Vec<(Uuid, Uuid, String, i64, i64)> = sqlx::query_as(
+        "select s.id, w.id, w.title, w.done, w.total \
+         from unnest($1::uuid[]) s(id) join lateral (select i.id, i.title, \
+           (select count(*) from work_items p where p.parent_id = i.id and p.state = 'done') as done, \
+           (select count(*) from work_items p where p.parent_id = i.id and p.state <> 'dropped') as total \
+           from work_links l join work_items i on i.id = l.item_id \
+           join work_graphs g on g.id = i.graph_id \
+           where l.kind = 'session' and l.target = s.id::text and l.role = 'completes' and l.status = 'open' \
+           and i.state in ('open', 'active') and g.owner = $2 order by l.created_at limit 1) w on true",
+    )
+    .bind(sessions)
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(session, id, title, done, total)| {
+            let item = api::WorkItemRef {
+                id,
+                title,
+                parts: (total > 0).then_some(api::Parts {
+                    done: done as usize,
+                    total: total as usize,
+                }),
+            };
+            (session, item)
+        })
+        .collect())
 }
 
 /// The user puts one of the session's open highlights off until `until` (#467); none if it isn't the session's, or is

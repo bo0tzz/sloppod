@@ -361,11 +361,12 @@ pub async fn list(state: &AppState, parent: Uuid, arguments: &Value) -> Result<S
     let descendants = db::descendants(&state.db, parent)
         .await
         .map_err(failure_message)?;
-    let mut lines = Vec::new();
-    for child in &descendants {
-        let api = state.hub.session_api(child).await;
-        lines.push(listed_session(child, &api, parent));
-    }
+    let shown = state.hub.sessions_api(&descendants).await;
+    let lines: Vec<String> = descendants
+        .iter()
+        .zip(&shown)
+        .map(|(child, api)| listed_session(child, api, parent))
+        .collect();
     Ok(crate::paging::Window::of(arguments, LIST_PAGE, LIST_MAX).page(&lines, "No sub-sessions."))
 }
 
