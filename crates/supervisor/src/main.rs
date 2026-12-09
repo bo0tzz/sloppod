@@ -342,6 +342,8 @@ async fn run(
     )
     .await?;
 
+    // The runtime asked for a fresh launch before sending this one.
+    let mut relaunch = false;
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -375,7 +377,7 @@ async fn run(
                 }
                 // Terminating ends preparing, or waiting to prepare again, as nothing else would hear the signal.
                 let launched = tokio::select! {
-                    launched = launch_agent(args, &launch, &mut sink, &mut stream, retries) => match launched {
+                    launched = launch_agent(args, &launch, &mut sink, &mut stream, retries, relaunch) => match launched {
                         Ok(agent) => agent,
                         Err(e) if e.is::<Relaunch>() => return Ok(Ending::Relaunch),
                         Err(e) => return Err(e),
@@ -388,6 +390,8 @@ async fn run(
                 *agent = Some(launched);
                 break;
             }
+            // Before the launch, which may have been built from the grants before they changed.
+            ToSupervisor::RetryLaunch => relaunch = true,
             _ => {}
         }
     }
@@ -712,9 +716,10 @@ async fn launch_agent(
     sink: &mut Sink,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     retries: &mut retries::Retries,
+    mut relaunch: bool,
 ) -> anyhow::Result<Agent> {
-    // Asked for a fresh launch while an attempt ran: if it fails, the next comes from the next link's launch, at once.
-    let mut relaunch = false;
+    // Asked for a fresh launch before or while an attempt ran: if it fails, the next comes from the next link's
+    // launch, at once.
     let mut heard = tokio::time::Instant::now();
     let (mut child, mut stages, missing, agent_env, client) = loop {
         if let Some(due) = retries.due() {
@@ -1237,7 +1242,7 @@ async fn prepare(
 
     if let Some(repo) = &launch.repo {
         let dir = Path::new(&repo.path);
-        if !dir.join(".git").exists() {
+        if !dir.join(".git").exists() || cloning_marker(repo).exists() {
             let _ = send(
                 sink,
                 &FromSupervisor::Status {
@@ -1333,10 +1338,28 @@ async fn prepare(
     Ok(env)
 }
 
-/// Clones the session's repository into its path and puts it on the session's branch.
+/// Clones the session's repository into its path and puts it on the session's branch. A clone that was cut off (its
+/// link dropped while preparing the pod, say) is started over: it's marked as under way until it's done.
 async fn clone_checkout(env: &[(String, String)], home: &str, repo: &Repo) -> anyhow::Result<()> {
+    let marker = cloning_marker(repo);
+    if marker.exists() && Path::new(&repo.path).exists() {
+        tracing::warn!(path = %repo.path, "starting over a clone that was cut off");
+        std::fs::remove_dir_all(&repo.path)
+            .with_context(|| format!("removing the clone cut off at {}", repo.path))?;
+    }
+    write_file(&marker, b"")?;
     run_cmd(env, home, "git", &["clone", &repo.clone_url, &repo.path]).await?;
-    check_out_session_branch(env, repo, false).await
+    check_out_session_branch(env, repo, false).await?;
+    std::fs::remove_file(&marker)?;
+    Ok(())
+}
+
+/// Marks a clone of `repo` as under way, beside its checkout.
+fn cloning_marker(repo: &Repo) -> PathBuf {
+    PathBuf::from(format!(
+        "{}.sloppod-cloning",
+        repo.path.trim_end_matches('/')
+    ))
 }
 
 /// What taking over a copied checkout took.
@@ -1588,6 +1611,7 @@ async fn git_output(env: &[(String, String)], cwd: &str, args: &[&str]) -> anyho
         .envs(env.iter().cloned())
         .current_dir(cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .context("running git")?;
@@ -1758,6 +1782,7 @@ async fn run_cmd(
         .envs(env.iter().cloned())
         .current_dir(cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("running {program}"))?;
@@ -2092,6 +2117,28 @@ mod copied_workspace_tests {
 
     async fn out(env: &[(String, String)], repo: &Path, args: &[&str]) -> String {
         git_output(env, repo.to_str().unwrap(), args).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_clone_cut_off_is_started_over() {
+        let root = scratch("cut-off-clone");
+        let (origin, _, env) = parent_checkout(&root).await;
+        let path = root.join("child");
+        let repo = repo_for(&origin, &path, "sloppod/child", None);
+        // What a clone left as its future was dropped: a .git, marked as under way.
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(path.join("half"), "x").unwrap();
+        std::fs::write(cloning_marker(&repo), "").unwrap();
+
+        clone_checkout(&env, root.to_str().unwrap(), &repo)
+            .await
+            .unwrap();
+        assert!(!path.join("half").exists());
+        assert!(!cloning_marker(&repo).exists());
+        assert_eq!(
+            out(&env, &path, &["branch", "--show-current"]).await.trim(),
+            "sloppod/child"
+        );
     }
 
     #[tokio::test]
