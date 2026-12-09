@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 /// The channel the replicas notify each other on.
@@ -64,6 +64,8 @@ pub struct Outbox(Option<Arc<Sending>>);
 struct Sending {
     signals: mpsc::Sender<Signal>,
     overflowed: AtomicBool,
+    /// Wakes the sender for an overflow, which may come after it has emptied the queue.
+    woken: Notify,
 }
 
 /// What an [`Outbox`] gathers, for [`send_out`].
@@ -78,6 +80,7 @@ impl Outbox {
         let sending = Arc::new(Sending {
             signals,
             overflowed: AtomicBool::new(false),
+            woken: Notify::new(),
         });
         let outgoing = Outgoing {
             signals: receiver,
@@ -90,8 +93,15 @@ impl Outbox {
         if let Some(sending) = &self.0
             && let Err(mpsc::error::TrySendError::Full(_)) = sending.signals.try_send(signal)
         {
-            sending.overflowed.store(true, Ordering::SeqCst);
+            sending.overflowed();
         }
+    }
+}
+
+impl Sending {
+    fn overflowed(&self) {
+        self.overflowed.store(true, Ordering::SeqCst);
+        self.woken.notify_one();
     }
 }
 
@@ -101,12 +111,21 @@ pub async fn send_out(db: PgPool, from: Uuid, mut outgoing: Outgoing) {
     let mut lost = false;
     let mut batch = Vec::with_capacity(BATCH);
     loop {
-        if !lost && outgoing.signals.recv_many(&mut batch, BATCH).await == 0 {
-            return;
+        if !lost {
+            tokio::select! {
+                received = outgoing.signals.recv_many(&mut batch, BATCH) => if received == 0 {
+                    return;
+                },
+                () = outgoing.sending.woken.notified() => {}
+            }
         }
         if lost || outgoing.sending.overflowed.swap(false, Ordering::SeqCst) {
             batch.clear();
             batch.push(Signal::Everything);
+        }
+        // Woken for an overflow already told of.
+        if batch.is_empty() {
+            continue;
         }
         match notify(&db, from, &batch).await {
             Ok(()) => lost = false,
@@ -151,6 +170,7 @@ pub enum Heard {
 /// A replica's one connection listening for what the others tell it.
 pub struct Listener {
     listener: PgListener,
+    db: PgPool,
     me: Uuid,
 }
 
@@ -159,7 +179,11 @@ impl Listener {
     pub async fn connect(db: &PgPool, me: Uuid) -> sqlx::Result<Self> {
         let mut listener = PgListener::connect_with(db).await?;
         listener.listen(CHANNEL).await?;
-        Ok(Self { listener, me })
+        Ok(Self {
+            listener,
+            db: db.clone(),
+            me,
+        })
     }
 
     /// The next thing another replica tells this one. Once the connection is lost, [`Heard::Missed`] comes as soon as
@@ -191,11 +215,15 @@ impl Listener {
         }
     }
 
+    /// Listens again on a new connection: the one that failed may still be held, dead, by the old listener.
     async fn relisten(&mut self) {
         loop {
             tokio::time::sleep(RECONNECT).await;
-            match self.listener.listen(CHANNEL).await {
-                Ok(()) => return,
+            match Self::connect(&self.db, self.me).await {
+                Ok(fresh) => {
+                    *self = fresh;
+                    return;
+                }
                 Err(e) => tracing::warn!(error = %e, "listening to the other replicas again"),
             }
         }
@@ -278,6 +306,22 @@ mod tests {
             hears(&mut hearing).await,
             Heard::Signal(Signal::Tools { session })
         );
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn an_overflow_after_the_queue_emptied_is_told_without_another_signal(db: PgPool) {
+        let mut hearing = Listener::connect(&db, Uuid::now_v7()).await.unwrap();
+        let (outbox, outgoing) = Outbox::new();
+        let sending = tokio::spawn(send_out(db.clone(), Uuid::now_v7(), outgoing));
+        outbox.send(Signal::Spend { owner: "o".into() });
+        assert_eq!(
+            hears(&mut hearing).await,
+            Heard::Signal(Signal::Spend { owner: "o".into() })
+        );
+        // As a producer that found the queue full sets it only after the sender emptied the queue.
+        outbox.0.as_ref().unwrap().overflowed();
+        assert_eq!(hears(&mut hearing).await, Heard::Missed);
+        sending.abort();
     }
 
     #[tokio::test]

@@ -11,15 +11,21 @@ use crate::webhooks;
 
 /// Listens to the other replicas for as long as the runtime runs.
 pub async fn listen(state: AppState) {
+    let mut failed = false;
     let mut listener = loop {
         match Listener::connect(&state.db, state.replica).await {
             Ok(listener) => break listener,
             Err(e) => {
                 tracing::warn!(error = %e, "listening to the other replicas");
+                failed = true;
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
     };
+    // What this replica's UIs and streams read before it listened may have changed meanwhile.
+    if failed {
+        missed(&state).await;
+    }
     loop {
         match listener.next().await {
             Heard::Signal(signal) => heard(&state, signal).await,
@@ -36,6 +42,8 @@ async fn heard(state: &AppState, signal: Signal) {
                 Ok(quota) => state.quotas.heard(&owner, credential, quota),
                 Err(e) => {
                     tracing::warn!(%credential, error = %e, "reading a quota another replica changed");
+                    // The meters read them all again instead.
+                    state.fanout.tell_missed();
                 }
             }
         }
