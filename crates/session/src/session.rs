@@ -1642,13 +1642,14 @@ impl Hub {
             .expect("one session for one row")
     }
 
-    /// [`Hub::session_api`] of each of `rows`, in their order, reading what the rows don't hold in one query per owner
-    /// rather than several per session.
+    /// [`Hub::session_api`] of each of `rows`, in their order, reading what the rows don't hold in two queries per owner
+    /// rather than several per session. Each query failing leaves only what it reads out.
     pub async fn sessions_api(
         &self,
         rows: &[crate::db::SessionRow],
     ) -> Vec<sloppod_protocol::api::Session> {
         let mut extras = HashMap::new();
+        let mut work_items = HashMap::new();
         let mut owners: Vec<&str> = rows.iter().map(|r| r.owner.as_str()).collect();
         owners.sort_unstable();
         owners.dedup();
@@ -1662,6 +1663,12 @@ impl Hub {
                 Ok(found) => extras.extend(found),
                 Err(e) => {
                     tracing::warn!(owner, sessions = ids.len(), error = %e, "reading what sessions wait on")
+                }
+            }
+            match self.store.session_work_items(&ids, owner).await {
+                Ok(found) => work_items.extend(found),
+                Err(e) => {
+                    tracing::warn!(owner, sessions = ids.len(), error = %e, "reading sessions' work items")
                 }
             }
         }
@@ -1680,7 +1687,7 @@ impl Hub {
                 session.waiting.highlights = extra.highlights;
                 session.waiting.secrets = extra.secrets;
                 session.waiting.proposals = extra.proposals;
-                session.work_item = extra.work_item;
+                session.work_item = work_items.get(&row.id).cloned();
                 session
             })
             .collect()

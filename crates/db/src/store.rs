@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sloppod_protocol::api::{Phase, PlanProgress};
+use sloppod_protocol::api::{Phase, PlanProgress, WorkItemRef};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -20,6 +20,14 @@ pub trait SessionStore: Send + Sync {
         _ids: &[Uuid],
         _owner: &str,
     ) -> sqlx::Result<HashMap<Uuid, db::SessionExtras>> {
+        Ok(HashMap::new())
+    }
+    /// The work items `ids` are for (`db::session_work_items`); a session left out has none.
+    async fn session_work_items(
+        &self,
+        _ids: &[Uuid],
+        _owner: &str,
+    ) -> sqlx::Result<HashMap<Uuid, WorkItemRef>> {
         Ok(HashMap::new())
     }
     async fn set_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<Option<SessionRow>>;
@@ -163,6 +171,14 @@ impl SessionStore for PgStore {
         owner: &str,
     ) -> sqlx::Result<HashMap<Uuid, db::SessionExtras>> {
         db::session_extras(&self.0, ids, owner).await
+    }
+
+    async fn session_work_items(
+        &self,
+        ids: &[Uuid],
+        owner: &str,
+    ) -> sqlx::Result<HashMap<Uuid, WorkItemRef>> {
+        db::session_work_items(&self.0, ids, owner).await
     }
 
     async fn lock_egress(&self, id: Uuid) -> sqlx::Result<(EgressLock, Option<SessionRow>)> {

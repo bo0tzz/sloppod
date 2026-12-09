@@ -3287,7 +3287,6 @@ async fn what_sessions_wait_on_is_read_for_all_of_them_at_once(db: PgPool) {
             highlights: 2,
             secrets: 1,
             proposals: 0,
-            work_item: None,
         }
     );
     assert_eq!(
@@ -3297,7 +3296,6 @@ async fn what_sessions_wait_on_is_read_for_all_of_them_at_once(db: PgPool) {
             highlights: 1,
             secrets: 0,
             proposals: 1,
-            work_item: None,
         },
         "only the owner's read position, and only pending proposals"
     );
@@ -3330,14 +3328,11 @@ async fn a_sessions_work_item_counts_its_parts(db: PgPool) {
     .unwrap();
     let unlinked = session(&db, "dev").await;
     let work_item = |db: PgPool| async move {
-        let extras = db::session_extras(&db, &[unlinked, s], "dev")
+        let mut items = db::session_work_items(&db, &[unlinked, s], "dev")
             .await
             .unwrap();
-        assert_eq!(
-            extras[&unlinked].work_item, None,
-            "only the linked session's"
-        );
-        extras[&s].work_item.clone().unwrap()
+        assert_eq!(items.len(), 1, "only the linked session's");
+        items.remove(&s).unwrap()
     };
     assert_eq!(work_item(db.clone()).await.parts, None, "no parts");
 
