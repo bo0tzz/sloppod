@@ -398,7 +398,8 @@ async fn drop_pending_reset(
 
 /// Keeps `what`'s next reset at `at`, as a row of its own: resets that passed stay, announced or not, until they're
 /// [`KEPT_FOR`] old ([`take_due_resets`]), while one still to come is replaced by `at`. An `at` within a minute of a
-/// reset that passed is that reset, said a little late (ChatGPT's say how long until it), and isn't kept again. Called
+/// reset that passed is that reset, said a little differently (ChatGPT's say how long until it), and isn't announced
+/// again; if it's still to come, it's kept unannounced, so the UIs are told of the quota once it has passed. Called
 /// under the credential's quota row lock, so two reports of one reset can't both add it.
 async fn keep_reset(
     tx: &mut sqlx::PgConnection,
@@ -408,11 +409,14 @@ async fn keep_reset(
 ) -> sqlx::Result<()> {
     drop_pending_reset(&mut *tx, credential, what).await?;
     sqlx::query(
-        "insert into quota_resets (credential_id, what, resets_at)
-         select $1, $2, $3 where not exists (
+        "with near as (
              select 1 from quota_resets where credential_id = $1 and what = $2
              and abs(extract(epoch from resets_at - $3)) <= 60
-         )",
+         )
+         insert into quota_resets (credential_id, what, resets_at, announce)
+         select $1, $2, $3, not exists (select 1 from near)
+         where not exists (select 1 from near) or $3 > now()
+         on conflict do nothing",
     )
     .bind(credential)
     .bind(what)
@@ -448,7 +452,7 @@ pub async fn take_due_resets(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Ve
     sqlx::query_as(
         "with due as (
              update quota_resets set announced_at = $1
-             where announced_at is null and resets_at <= $1 and resets_at > $1 - $2
+             where announce and announced_at is null and resets_at <= $1 and resets_at > $1 - $2
              returning credential_id, what, resets_at
          ),
          old as (delete from quota_resets where resets_at < $1 - $3)
@@ -463,13 +467,14 @@ pub async fn take_due_resets(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Ve
     .await
 }
 
-/// When the next reset not yet announced is due, if any.
+/// When the next reset not yet announced is due, or the next whose quota the UIs are to be told of, if any.
 pub async fn next_reset_due(
     db: &PgPool,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<DateTime<Utc>>> {
     sqlx::query_scalar(
-        "select min(resets_at) from quota_resets where announced_at is null and resets_at > $1 - $2",
+        "select min(resets_at) from quota_resets where announced_at is null and resets_at > $1 - $2 \
+         and (announce or resets_at > $1)",
     )
     .bind(now)
     .bind(ANNOUNCE_WITHIN)
@@ -938,6 +943,32 @@ mod tests {
             .await
             .unwrap();
         assert!(take_due_resets(&db, later).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_moved_a_little_later_after_it_passed_is_told_again_but_not_announced(
+        db: PgPool,
+    ) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let passed = now - Duration::seconds(10);
+        store(&db, credential, &report(now - Duration::hours(1), passed))
+            .await
+            .unwrap();
+        assert_eq!(
+            whats(&take_due_resets(&db, now).await.unwrap()),
+            [("five_hour", passed)]
+        );
+        // Stored after the old time and before the new one.
+        let moved = now + Duration::seconds(20);
+        store(&db, credential, &report(now, moved)).await.unwrap();
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(moved));
+        let after = moved + Duration::seconds(1);
+        assert!(take_due_resets(&db, after).await.unwrap().is_empty());
+        assert_eq!(
+            reset_between(&db, now, after).await.unwrap(),
+            [("dev".to_owned(), credential, moved)]
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

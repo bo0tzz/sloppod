@@ -17,6 +17,9 @@ create table quota_resets (
     what text not null,
     resets_at timestamptz not null,
     announced_at timestamptz,
+    -- False for a reset that only moves one that passed already a little later: its quota is told to the UIs then,
+    -- but it isn't announced again.
+    announce boolean not null default true,
     primary key (credential_id, what, resets_at)
 );
 
