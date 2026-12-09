@@ -32,6 +32,8 @@ export type MessageItem = {
   steering: boolean;
   /** A message from sloppod itself (`_meta.sloppod.notice`), e.g. that a proposal was decided. */
   notice: boolean;
+  /** The message this one replaces, when the user edited it (`_meta.sloppod.edits`, #47). */
+  edits: string | null;
   /** A notice's one-line summary (`_meta.sloppod.summary`), e.g. for a message from another session: shown folded. */
   summary: string | null;
   /** When the message began (the time of its first chunk), as the runtime recorded it; `null` where it didn't say. */
@@ -248,13 +250,14 @@ export class Transcript {
       this.#plan = null;
     }
     const sloppodMeta = chunk._meta?.sloppod as
-      { steering?: boolean; notice?: boolean; summary?: string } | undefined;
+      { steering?: boolean; notice?: boolean; summary?: string; edits?: string } | undefined;
     this.#push<MessageItem>({
       type,
       key: this.#key(),
       messageId,
       steering: sloppodMeta?.steering === true,
       notice: sloppodMeta?.notice === true,
+      edits: typeof sloppodMeta?.edits === "string" ? sloppodMeta.edits : null,
       summary:
         typeof sloppodMeta?.summary === "string" ? sloppodMeta.summary : null,
       at: this.#time,
@@ -353,4 +356,33 @@ export class Transcript {
   tool(toolCallId: string): ToolItem | undefined {
     return this.#tools.get(toolCallId);
   }
+}
+
+/**
+ * Where each edited message's earlier versions begin (#47), by the edited message's index: the message it replaces, or
+ * where that one's own earlier versions begin when it was an edit too, so a fold holds every version before it. What
+ * lies from there up to the edited message (the earlier text and the agent's reply to it) is folded under it. An edit
+ * of a message that isn't loaded folds nothing.
+ */
+export function editFolds(items: TranscriptItem[]): Map<number, number> {
+  const folds = new Map<number, number>();
+  const at = new Map<string, number>();
+  items.forEach((item, index) => {
+    if (item.type !== "user" || !item.messageId) return;
+    const replaced = item.edits === null ? undefined : at.get(item.edits);
+    if (replaced !== undefined) folds.set(index, folds.get(replaced) ?? replaced);
+    at.set(item.messageId, index);
+  });
+  return folds;
+}
+
+/**
+ * The user's latest message, by index, when it can be edited (#47): a message of their own (not a steer, nor a notice
+ * from sloppod), of text alone as the box holds, with nothing after it but the agent's output.
+ */
+export function editableMessage(items: TranscriptItem[]): number | null {
+  const index = items.findLastIndex((item) => item.type === "user");
+  const item = items[index];
+  if (item?.type !== "user" || !item.messageId || item.steering || item.notice) return null;
+  return item.parts.every((part) => part.type === "text") ? index : null;
 }
