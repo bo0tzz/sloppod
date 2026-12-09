@@ -36,25 +36,42 @@ pub struct ReplicaRow {
 }
 
 /// Registers a replica that has just started; a row it had (written again after it was taken for dead) is replaced.
+/// One registered again comes back holding no job leases (`jobs`): it takes them anew, at a new epoch.
 pub async fn register(db: &PgPool, id: Uuid, address: Option<IpAddr>) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
     sqlx::query(
         "insert into runtime_replicas (id, address) values ($1, $2)
          on conflict (id) do update set address = excluded.address, heartbeat_at = now()",
     )
     .bind(id)
     .bind(address.map(|a| a.to_string()))
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    sqlx::query("update job_leases set replica_id = null where replica_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Writes the replica's heartbeat; says whether its row was there to write it to (it's gone once it was forgotten).
+/// A replica whose heartbeat had lapsed was dead to the others meanwhile, so it comes back holding no job leases: a run
+/// of its that checked its lease while it was dead mustn't find it valid again at the same epoch.
 pub async fn heartbeat(db: &PgPool, id: Uuid) -> sqlx::Result<bool> {
-    let written = sqlx::query("update runtime_replicas set heartbeat_at = now() where id = $1")
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(written.rows_affected() > 0)
+    let written: i64 = sqlx::query_scalar(
+        "with was as (select heartbeat_at from runtime_replicas where id = $1),
+         renewed as (update runtime_replicas set heartbeat_at = now() where id = $1 returning id),
+         dropped as (
+             update job_leases set replica_id = null where replica_id = $1
+                 and exists (select 1 from was where heartbeat_at <= now() - make_interval(secs => $2))
+         )
+         select count(*) from renewed",
+    )
+    .bind(id)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_one(db)
+    .await?;
+    Ok(written > 0)
 }
 
 /// Marks the replica as draining, as it starts to stop: it takes nothing new on, and others needn't send it any.

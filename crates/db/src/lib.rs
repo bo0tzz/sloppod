@@ -1,5 +1,6 @@
 //! The runtime's database layer: its queries and migrations, the sessions' histories as tools and their semantic
-//! search, the session store, tags, sessions' waits and carrying proposals out once across replicas (`executions`).
+//! search, the session store, tags, sessions' waits, carrying proposals out once across replicas (`executions`) and
+//! the leases of jobs that run once across them (`jobs`).
 
 pub mod claims;
 pub mod dashboard;
@@ -11,6 +12,7 @@ mod db_tests;
 pub mod executions;
 pub mod fanout;
 pub mod history;
+pub mod jobs;
 pub mod notices;
 pub mod pushes;
 pub mod replicas;
