@@ -1361,21 +1361,20 @@ async fn running_commands_are_known_from_the_current_agent_only() {
     assert_eq!(h.hub.commands(h.id).await, Some(0));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_session_shows_its_running_commands_and_its_uis_hear_when_they_change() {
     let h = Harness::ready().await;
-    let row = h.store.get_session(h.id).await.unwrap().unwrap();
-    let shown = h.hub.session_api(&row).await;
-    assert_eq!((shown.commands, shown.command_lines.len()), (None, 0));
+    let first = shown(&h).await;
+    assert_eq!((first.commands, first.command_lines.len()), (None, 0));
 
     let mut events = h.hub.subscribe(h.id);
     let lines = vec!["cargo test".to_owned(), "npm run build".to_owned()];
+    // A second on, so what was stored last doesn't hold this back.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     h.hub.set_commands(h.id, &h.agent, 2, lines.clone()).await;
-    let shown = h.hub.session_api(&row).await;
-    assert_eq!(
-        (shown.commands, shown.command_lines),
-        (Some(2), lines.clone())
-    );
+    // Served from the row, which the push stored them in before it went out (ADR 38).
+    let now = shown(&h).await;
+    assert_eq!((now.commands, now.command_lines), (Some(2), lines.clone()));
     let told = |event: UiEvent| match event {
         UiEvent::Notification { message, .. } if message["method"] == "_sloppod/session" => {
             Some(message["params"]["session"]["commands"].clone())
@@ -1387,11 +1386,12 @@ async fn the_session_shows_its_running_commands_and_its_uis_hear_when_they_chang
     h.hub.set_commands(h.id, &h.agent, 2, lines).await;
     assert!(events.try_recv().is_err());
 
-    // A dropped link makes it unknown again.
+    // A dropped link makes it unknown again, stored at most a second after the last store.
     h.hub
         .attach_agent(h.id, Arc::new(AgentConn::new(mpsc::unbounded_channel().0)))
         .await;
-    assert_eq!(h.hub.session_api(&row).await.commands, None);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(shown(&h).await.commands, None);
 }
 
 #[tokio::test]
@@ -2451,7 +2451,7 @@ async fn a_batch_that_can_no_longer_start_in_a_stopped_session_fails() {
     assert!(reply.await.unwrap().is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_question_from_ask_user_waits_for_its_answer_without_the_agent() {
     let mut h = Harness::ready().await;
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
@@ -2462,9 +2462,9 @@ async fn a_question_from_ask_user_waits_for_its_answer_without_the_agent() {
     let replay = h.hub.replay(h.id).await.unwrap();
     let (pid, method, _) = replay.permissions.first().cloned().expect("the question");
     assert_eq!(method, "elicitation/create");
-    // The session says it's waiting on the user, though it's idle (#368).
-    let row = h.store.get_session(h.id).await.unwrap().unwrap();
-    let waiting = h.hub.session_api(&row).await.waiting;
+    // The session says it's waiting on the user, though it's idle (#368), stored for reads within a second.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let waiting = shown(&h).await.waiting;
     assert_eq!((waiting.questions, waiting.permissions), (1, 0));
 
     // Answered, it reaches the agent as a notice.
@@ -2472,7 +2472,8 @@ async fn a_question_from_ask_user_waits_for_its_answer_without_the_agent() {
     h.hub
         .answer_permission(h.id, pid, Ok(answer), "a test")
         .await;
-    assert_eq!(h.hub.session_api(&row).await.waiting.questions, 0);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(shown(&h).await.waiting.questions, 0);
     // Past the cancel the agent was sent.
     let request = loop {
         let message = h.next().await;
@@ -4148,7 +4149,7 @@ async fn parking_a_quiet_session_leaves_a_busy_one_alone() {
     assert!(!h.hub.park_quiet(h.id, busy).await.unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
     use sloppod_protocol::api::{Proposal, ProposalStatus};
     let h = Harness::ready().await;
@@ -4178,6 +4179,8 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
     // A question asked and answered.
     let questions = json!([{"question": "Which backoff?", "options": [{"label": "Exponential"}, {"label": "Fixed"}]}]);
     h.hub.ask(h.id, questions).await.unwrap();
+    // Pushed once stored, within a second of the last store.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(changed.try_recv().unwrap(), h.id);
     let replay = h.hub.replay(h.id).await.unwrap();
     let (pid, _, _) = replay.permissions.first().cloned().expect("the question");
@@ -4186,6 +4189,7 @@ async fn a_change_to_what_the_session_waits_on_is_told_to_its_owners_uis() {
     h.hub
         .answer_permission(h.id, pid, Ok(answer), "a test")
         .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(changed.try_recv().unwrap(), h.id);
 }
 
@@ -4677,13 +4681,15 @@ fn agent_update(update: Value) -> Value {
     json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agent-session", "update": update}})
 }
 
+/// What the hub knows the agent is doing, before it's stored for reads.
 async fn doing(h: &Harness) -> Option<(sloppod_protocol::api::DoingKind, String)> {
+    h.hub.live_fields(h.id).doing.map(|d| (d.kind, d.text))
+}
+
+/// The session as any replica's reads serve it: from its row (ADR 38).
+async fn shown(h: &Harness) -> sloppod_protocol::api::Session {
     let row = h.store.get_session(h.id).await.unwrap().unwrap();
-    h.hub
-        .session_api(&row)
-        .await
-        .doing
-        .map(|d| (d.kind, d.text))
+    h.hub.session_api(&row).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -4730,12 +4736,18 @@ async fn what_the_agent_is_doing_is_told_to_the_owners_uis_a_second_at_most() {
     )
     .await;
     assert_eq!(doing(&h).await, Some((Tool, "cargo test".into())));
+    assert_eq!(shown(&h).await.doing, None, "not stored until it's pushed");
 
-    // All of it is one push, a second on.
+    // All of it is one push, a second on, stored with the session as it goes out, so reads that have no hub serve it.
     assert!(changed.try_recv().is_err());
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(changed.try_recv().unwrap(), h.id);
     assert!(changed.try_recv().is_err());
+    let doing_shown = shown(&h).await.doing.unwrap();
+    assert_eq!(
+        (doing_shown.kind, doing_shown.text.as_str()),
+        (Tool, "cargo test")
+    );
 
     // A message after the call starts afresh, and keeps only its start.
     from_agent(&h.hub, h.id, &h.agent, say(&"word ".repeat(100))).await;
@@ -5760,4 +5772,103 @@ async fn a_notice_that_must_land_once_is_retried_until_its_log_has_it() {
     assert_eq!(copies(h.store.clone(), h.id).await, (1, 1));
     assert!(h.hub.notify_once(h.id, text.into(), &receipt).await);
     assert_eq!(copies(h.store.clone(), h.id).await, (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_within_a_second_of_the_last_store_is_pushed_once_it_is_stored() {
+    let h = Harness::ready().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut changed = h.hub.changed_sessions();
+    let mut events = h.hub.subscribe(h.id);
+    h.hub
+        .set_commands(h.id, &h.agent, 1, vec!["cargo test".into()])
+        .await;
+    assert_eq!(changed.try_recv().unwrap(), h.id);
+    assert!(events.try_recv().is_ok());
+    assert_eq!(shown(&h).await.commands, Some(1));
+
+    // Too soon to store again: nothing goes out that would say the count before.
+    h.hub
+        .set_commands(
+            h.id,
+            &h.agent,
+            2,
+            vec!["cargo test".into(), "npm run build".into()],
+        )
+        .await;
+    assert!(changed.try_recv().is_err());
+    assert!(events.try_recv().is_err());
+    assert_eq!(shown(&h).await.commands, Some(1));
+
+    // A second on it's stored, and pushed once.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(changed.try_recv().unwrap(), h.id);
+    assert!(changed.try_recv().is_err());
+    let now = shown(&h).await;
+    assert_eq!((now.commands, now.command_lines.len()), (Some(2), 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_link_goes_out_with_its_permission_requests_closed() {
+    let h = Harness::ready().await;
+    let _turn = h.prompt("First");
+    let request = json!({"jsonrpc": "2.0", "id": "p-1", "method": "session/request_permission", "params": {
+        "sessionId": "agent-session", "toolCall": {"toolCallId": "t1"},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+    }});
+    from_agent(&h.hub, h.id, &h.agent, request).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(shown(&h).await.waiting.permissions, 1);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut events = h.hub.subscribe(h.id);
+    h.hub.detach_agent(h.id, &h.agent).await;
+    let mut pushed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let UiEvent::Notification { message, .. } = event
+            && message["method"] == "_sloppod/session"
+        {
+            pushed.push(message["params"]["session"].clone());
+        }
+    }
+    let last = pushed.last().expect("the session pushed");
+    assert_eq!(last["phase"], "disconnected");
+    assert_eq!(last["waiting"]["permissions"], 0);
+    assert_eq!(shown(&h).await.waiting.permissions, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_entry_takes_what_it_stored_with_it() {
+    let mut h = Harness::ready().await;
+    let turn = h.prompt("Build it");
+    let request = h.next().await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        agent_update(json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "cargo test", "status": "pending"})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(shown(&h).await.doing.is_some());
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    h.hub.detach_agent(h.id, &h.agent).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(shown(&h).await.doing.is_some(), "kept while the entry is");
+
+    // The database refuses the first clear; the next sweep tries again.
+    h.store.fail_clearing_live.store(true, Ordering::SeqCst);
+    assert_eq!(h.hub.drop_quiet(Duration::ZERO), 1);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(shown(&h).await.doing.is_some());
+    h.store.fail_clearing_live.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.hub.drop_quiet(Duration::ZERO),
+        0,
+        "the entry went already"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(shown(&h).await.doing, None);
 }

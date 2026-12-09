@@ -286,7 +286,13 @@ mod tests {
             conn.apply("_sqlx_migrations", migration).await.unwrap();
         }
         drop(conn);
-        let session = test_util::session(&db, "dev").await;
+        // Inserted by hand: the schema is as it was then, so the session columns read back today may not be there yet.
+        let session = Uuid::now_v7();
+        sqlx::query("insert into sessions (id, owner, title, agent) values ($1, 'dev', 'test', 'claude-code')")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
         let id = Uuid::now_v7();
         sqlx::query(
             "insert into proposals (id, session_id, kind, status, payload) values ($1, $2, 'k', 'approved', '{}')",
