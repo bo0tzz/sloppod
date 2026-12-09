@@ -6,6 +6,7 @@ mod endpoints;
 mod git_identity;
 mod guard;
 mod proxy;
+mod retries;
 mod sealed;
 mod shutdown;
 mod streams;
@@ -172,10 +173,12 @@ async fn main() -> anyhow::Result<()> {
     }
     let mut terminate = signal(SignalKind::terminate())?;
     let mut agent = None;
+    // Across links, so a link that drops while waiting to try preparing again doesn't make it sooner.
+    let mut retries = retries::Retries::default();
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = std::time::Instant::now();
-        match run(&args, &mut agent, &mut terminate).await {
+        match run(&args, &mut agent, &mut retries, &mut terminate).await {
             Ok(Ending::Terminate) => return Ok(()),
             Ok(Ending::Reconnect) => tracing::info!("link ended; reconnecting"),
             Err(e) => tracing::warn!(error = format!("{e:#}"), "link failed"),
@@ -270,6 +273,7 @@ async fn connect(args: &Args, path: &str) -> anyhow::Result<Socket> {
 async fn run(
     args: &Args,
     agent: &mut Option<Agent>,
+    retries: &mut retries::Retries,
     terminate: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<Ending> {
     let socket = connect(args, PATH).await?;
@@ -329,7 +333,7 @@ async fn run(
                     tracing::info!("replacing the running agent");
                     stop(&mut old.child).await;
                 }
-                *agent = Some(launch_agent(args, &launch, &mut sink, &mut stream).await?);
+                *agent = Some(launch_agent(args, &launch, &mut sink, &mut stream, retries).await?);
                 break;
             }
             _ => {}
@@ -485,7 +489,7 @@ async fn run(
                                 }
                             });
                         }
-                        Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
+                        Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. } | ToSupervisor::RetryLaunch) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break Event::LinkEnded,
@@ -648,59 +652,71 @@ fn epoch_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Prepares the pod and starts the agent; the link stays read meanwhile, so the runtime sees it's alive.
+/// Prepares the pod and starts the agent; the link stays read meanwhile, so the runtime sees it's alive. Preparing that
+/// fails is tried again on the link, after the wait `retries` says.
 async fn launch_agent(
     args: &Args,
     launch: &Launch,
     sink: &mut Sink,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    retries: &mut retries::Retries,
 ) -> anyhow::Result<Agent> {
-    let mut stages = Stages::new();
-    let prepared = tokio::select! {
-        prepared = prepare(args, launch, sink, &mut stages) => prepared,
-        _ = closed(stream) => bail!("link closed while preparing the pod"),
-    };
-    let client = endpoints::client();
-    let missing = if prepared.is_ok() {
-        let missing = tokio::select! {
-            missing = wait_for_endpoints(&client, &launch.wait_for, sink) => missing,
-            _ = closed(stream) => bail!("link closed while waiting for the agent's endpoints"),
+    let (mut child, mut stages, missing, agent_env, client) = loop {
+        if let Some(due) = retries.due()
+            && wait_to_retry(due, sink, stream).await?
+        {
+            retries.now();
+        }
+        let mut stages = Stages::new();
+        let prepared = tokio::select! {
+            prepared = prepare(args, launch, sink, &mut stages) => prepared,
+            _ = closed(stream) => bail!("link closed while preparing the pod"),
         };
-        stages.done("endpoints");
-        missing
-    } else {
-        Vec::new()
-    };
-    let mut agent_env = Vec::new();
-    let spawned = prepared.and_then(|env| {
-        agent_env = env.clone();
-        let [program, args @ ..] = &launch.command[..] else {
-            bail!("the runtime sent no command to run");
+        let client = endpoints::client();
+        let missing = if prepared.is_ok() {
+            let missing = tokio::select! {
+                missing = wait_for_endpoints(&client, &launch.wait_for, sink) => missing,
+                _ = closed(stream) => bail!("link closed while waiting for the agent's endpoints"),
+            };
+            stages.done("endpoints");
+            missing
+        } else {
+            Vec::new()
         };
-        Command::new(program)
-            .args(args)
-            .envs(env)
-            .current_dir(&launch.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("starting {:?} in {}", launch.command, launch.cwd))
-    });
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = send(
-                sink,
-                &FromSupervisor::Error {
-                    message: format!("preparing the pod: {e:#}"),
-                },
-            )
-            .await;
-            return Err(e);
+        let mut agent_env = Vec::new();
+        let spawned = prepared.and_then(|env| {
+            agent_env = env.clone();
+            let [program, args @ ..] = &launch.command[..] else {
+                bail!("the runtime sent no command to run");
+            };
+            Command::new(program)
+                .args(args)
+                .envs(env)
+                .current_dir(&launch.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+                .with_context(|| format!("starting {:?} in {}", launch.command, launch.cwd))
+        });
+        match spawned {
+            Ok(child) => break (child, stages, missing, agent_env, client),
+            Err(e) => {
+                let delay = retries.failed(stages.done.len(), tokio::time::Instant::now());
+                tracing::warn!(error = format!("{e:#}"), retry_in = ?delay, "preparing the pod failed");
+                send(
+                    sink,
+                    &FromSupervisor::Error {
+                        message: format!("preparing the pod: {e:#}"),
+                        retry_in_secs: Some(delay.as_secs()),
+                    },
+                )
+                .await?;
+            }
         }
     };
+    retries.succeeded();
     let stdin = child.stdin.take().context("agent stdin")?;
     let stdout = BufReader::new(child.stdout.take().context("agent stdout")?).lines();
     stages.done("spawn");
@@ -738,6 +754,50 @@ async fn launch_agent(
             .clone()
             .map(|identities| git_identity::keep(args.workdir.clone(), agent_env, identities)),
     })
+}
+
+/// Waits until `due` to prepare the pod again, saying how long in the session's status; whether the runtime asked to
+/// try sooner (`RetryLaunch`).
+async fn wait_to_retry(
+    due: tokio::time::Instant,
+    sink: &mut Sink,
+    stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+) -> anyhow::Result<bool> {
+    loop {
+        let remaining = due.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        send(
+            sink,
+            &FromSupervisor::Status {
+                message: retries::waiting(remaining),
+            },
+        )
+        .await?;
+        let told = tokio::time::sleep(retries::until_told(remaining));
+        tokio::pin!(told);
+        loop {
+            tokio::select! {
+                _ = &mut told => break,
+                message = stream.next() => {
+                    heartbeat();
+                    match message {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(ToSupervisor::RetryLaunch) = serde_json::from_str(&text) {
+                                tracing::info!("asked to prepare the pod again now");
+                                return Ok(true);
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                            bail!("link closed while waiting to prepare the pod again")
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Waits up to [`endpoints::WAIT`] for the agent's endpoints to answer, saying what it waits for; the ones that

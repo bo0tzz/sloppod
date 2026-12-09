@@ -2930,6 +2930,10 @@ impl Hub {
                     seq: 0,
                 });
                 self.save_queue(id, &state).await;
+                // A pod waiting to try preparing again after it failed tries at once for the user.
+                if !waiting && let Some(agent) = &state.agent {
+                    agent.retry_launch();
+                }
                 (Some(receiver), waiting, None)
             }
         };

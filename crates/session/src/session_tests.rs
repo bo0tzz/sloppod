@@ -6428,3 +6428,27 @@ async fn a_cancel_before_sending_stops_only_the_turn_it_was_for_after_a_new_link
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     edit.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_message_while_the_pod_is_not_ready_asks_it_to_try_preparing_again_now() {
+    let mut h = Harness::starting().await;
+    let _prompt = h.prompt("Are you there?");
+    let asked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ToSupervisor::RetryLaunch) = h.to_agent.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(asked.is_ok(), "the supervisor wasn't asked to try again");
+
+    // Once the agent is up, a message runs, asking nothing of the supervisor.
+    let mut h = Harness::ready().await;
+    h.agent.set_up();
+    let _prompt = h.prompt("Hello");
+    h.next().await;
+    while let Ok(message) = h.to_agent.try_recv() {
+        assert!(!matches!(message, ToSupervisor::RetryLaunch));
+    }
+}
