@@ -19,6 +19,15 @@ test("a forbidden call fails a run at once, and a run still looking around at th
   assert.deepEqual(scoreAgent(expect, Array(8).fill('Bash'), false), { undecided: true });
 });
 
+test("given expected and forbidden calls, the first of either decides", () => {
+  const expect = { calls: ['request_review'], not_calls: [{ name: 'Edit', input: '\\.rs' }] };
+  const edit = (path) => ({ name: 'Edit', input: { file_path: path } });
+  assert.deepEqual(scoreAgent(expect, [edit('src/limiter.rs'), 'request_review'], false), { pass: false });
+  assert.deepEqual(scoreAgent(expect, [edit('README.md'), 'request_review'], false), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['request_review', edit('src/limiter.rs')], false), { pass: true });
+  assert.deepEqual(scoreAgent(expect, ['Bash'], true), { pass: false });
+});
+
 test("a judgement's reply is read as the runtime reads it", () => {
   const output = (result) => JSON.stringify({ type: 'result', is_error: false, result });
   assert.deepEqual(judgeReply(output('{"ok": true}')), { ok: true });

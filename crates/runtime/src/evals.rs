@@ -104,6 +104,31 @@ fn judge_prompt(case: &Value) -> String {
     }
 }
 
+/// The notice a review that asks for changes sends its author, for an agent case whose last message is that notice:
+/// its `changes_requested` gives the proposal's summary, the round, the reviewer's summary and its findings.
+fn changes_requested_notice(case: &Value) -> Option<String> {
+    let review = case.get("changes_requested")?;
+    let id = &case["id"];
+    let text = |key: &str| {
+        review[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("case {id}: changes_requested has no {key}"))
+    };
+    let findings = review["findings"]
+        .as_array()
+        .unwrap_or_else(|| panic!("case {id}: changes_requested has no findings"));
+    let proposal = text("proposal")
+        .parse()
+        .unwrap_or_else(|e| panic!("case {id}: changes_requested.proposal: {e}"));
+    Some(crate::reviews::changes_requested_notice(
+        text("about"),
+        review["round"].as_i64().unwrap_or(1) as i32,
+        text("summary"),
+        findings,
+        proposal,
+    ))
+}
+
 /// Writes the texts to `$SLOPPOD_EVAL_TEXTS` for `dev/evals/run.mjs`; `mise run evals` runs it.
 #[tokio::test]
 #[ignore = "run by `mise run evals`"]
@@ -116,8 +141,16 @@ async fn writes_the_texts_for_the_evals() {
             judge_prompt(case).into(),
         );
     }
+    let notices: serde_json::Map<String, Value> = cases()
+        .iter()
+        .filter_map(|case| {
+            let notice = changes_requested_notice(case)?;
+            Some((case["id"].as_str().unwrap().to_owned(), notice.into()))
+        })
+        .collect();
     let texts = json!({
         "session": session_prompt(),
+        "notices": notices,
         "tools": tools().await,
         "judge_model": crate::inference::MODEL,
         "judge": judge,
@@ -139,6 +172,7 @@ fn each_case_is_well_formed() {
             assert!(expect["ok"].is_boolean(), "judge case {id} expects ok");
             judge_prompt(case);
         } else {
+            changes_requested_notice(case);
             let messages = case["messages"].as_array();
             assert!(
                 messages.is_some_and(|m| !m.is_empty()),

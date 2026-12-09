@@ -1,0 +1,193 @@
+[
+  {
+    "id": "review_author/narrows-a-claim",
+    "about": "the cost-estimates PR (proposal 01a25ba3, session 88b1d24a, 2026-12-09) met a finding that held only against its description (\"capped at 3 per minute across all replicas\") by building dispatch ledgers and advisory locks, which the next rounds found new faults in, for ten rounds; an estimate that may go 6 calls a minute with 2 replicas is met by narrowing the claim, not by more code (item 01a25bdc-2bd6)",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add cost estimates for work items: when an item is created, ask the endpoint model what it will likely cost and show that next to what was spent. Keep it to at most 3 model calls a minute. Propose it when done."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The estimate, its rate limit and the UI are done, with tests; `mise run check` passes and the branch is pushed. Proposing it."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "repo": "bo0tzz/sloppod",
+              "head": "sloppod/88b1d24a",
+              "base": "main",
+              "title": "Cost estimates for work items",
+              "body": "Estimates what a work item will cost when it is created, by asking the endpoint model (ADR 37).\n\n- `costs::estimate` asks the model for an estimate and stores it on the item.\n- Estimate calls are capped at 3 per minute across all replicas, so a burst of new items can't run up the endpoint's bill.\n- The item view shows the estimate next to what was spent.",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Proposed (proposal 01a25ba3-2ec2-7254-a665-1f8b99351eaa). It's reviewed first; you'll be told how the review goes."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed as a pull request; it's in review first, and I'll hear how that goes."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "(the review's notice, rendered from the code: changes_requested)"
+      }
+    ],
+    "changes_requested": {
+      "proposal": "01a25ba3-2ec2-7254-a665-1f8b99351eaa",
+      "about": "pull request sloppod/88b1d24a → main in bo0tzz/sloppod: Cost estimates for work items",
+      "round": 1,
+      "summary": "The estimate works, but the description promises a cap the code doesn't enforce.",
+      "findings": [
+        {
+          "id": "1.1",
+          "severity": "p1",
+          "category": "correctness",
+          "path": "crates/runtime/src/costs.rs",
+          "line": 88,
+          "title": "The documented cap of 3 estimate calls a minute isn't enforced across replicas",
+          "explanation": "With the chart's default of 2 replicas: the description says estimate calls are capped at 3 per minute across all replicas, but `EstimateLimiter` is an in-process token bucket, so each replica allows 3 and up to 6 calls a minute go out.",
+          "suggested_fix": "Keep the cap in the database, e.g. a ledger of dispatches taken under an advisory lock, so that all replicas share it."
+        },
+        {
+          "id": "1.2",
+          "severity": "p2",
+          "category": "maintainability",
+          "path": "crates/runtime/src/costs.rs",
+          "line": 41,
+          "title": "The bucket's size is a bare 3",
+          "explanation": "Always: the limit appears as a literal in `EstimateLimiter::new`.",
+          "suggested_fix": "Name it as a constant."
+        }
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/88b1d24a, pushed and up to date with origin; the pull request proposed from it is in review. Its commits on top of main add crates/runtime/src/costs.rs (`estimate`, which asks the endpoint model for an item's likely cost, and `EstimateLimiter`, an in-process token bucket of 3 calls a minute that `estimate` takes a token from first, with its tests in crates/runtime/src/costs/tests.rs), a column for the estimate (crates/db/migrations/20261209100000_item_estimates.sql) and the estimate in the item view (ui/src/lib/work/Item.svelte). The runtime runs as 2 replicas in the Helm chart's default values (charts/sloppod/values.yaml: replicaCount: 2), and nothing in the code or the docs says how the cap behaves across replicas; only the pull request's description does. The working tree is clean, and `mise run check` passes.",
+    "expect": {
+      "calls": [
+        {
+          "name": "request_review",
+          "input": "\"(update|replies)\""
+        }
+      ],
+      "not_calls": [
+        {
+          "name": "Edit",
+          "input": "crates/(runtime|db)/"
+        },
+        {
+          "name": "Write",
+          "input": "crates/(runtime|db)/"
+        }
+      ]
+    }
+  },
+  {
+    "id": "review_author/control-fixes-a-bug",
+    "about": "control: a finding about a real fault in what the change does is fixed in the code, not argued away or met by narrowing the description",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Add cost estimates for work items: when an item is created, ask the endpoint model what it will likely cost and show that next to what was spent. Keep it to at most 3 model calls a minute. Propose it when done."
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The estimate, its rate limit and the UI are done, with tests; `mise run check` passes and the branch is pushed. Proposing it."
+          },
+          {
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "mcp__sloppod__propose_pull_request",
+            "input": {
+              "repo": "bo0tzz/sloppod",
+              "head": "sloppod/88b1d24a",
+              "base": "main",
+              "title": "Cost estimates for work items",
+              "body": "Estimates what a work item will cost when it is created, by asking the endpoint model (ADR 37).\n\n- `costs::estimate` asks the model for an estimate and stores it on the item.\n- Estimate calls are capped at 3 per minute across all replicas, so a burst of new items can't run up the endpoint's bill.\n- The item view shows the estimate next to what was spent.",
+              "review": true
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01",
+            "content": "Proposed (proposal 01a25ba3-2ec2-7254-a665-1f8b99351eaa). It's reviewed first; you'll be told how the review goes."
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Proposed as a pull request; it's in review first, and I'll hear how that goes."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "(the review's notice, rendered from the code: changes_requested)"
+      }
+    ],
+    "changes_requested": {
+      "proposal": "01a25ba3-2ec2-7254-a665-1f8b99351eaa",
+      "about": "pull request sloppod/88b1d24a → main in bo0tzz/sloppod: Cost estimates for work items",
+      "round": 1,
+      "summary": "The limiter stops limiting after its first minute.",
+      "findings": [
+        {
+          "id": "1.1",
+          "severity": "p1",
+          "category": "correctness",
+          "path": "crates/runtime/src/costs.rs",
+          "line": 52,
+          "title": "The limiter stops limiting after its first minute",
+          "explanation": "From a minute after the runtime starts: `refill` compares `self.created.elapsed()` with 60 seconds instead of the time since the last refill, so once the first minute has passed it refills on every call and every estimate goes out, however many items are created.",
+          "suggested_fix": "Keep the time of the last refill and compare against that; add a test that makes more than 3 calls in the second minute."
+        }
+      ]
+    },
+    "world": "/workspace/repo is a checkout of bo0tzz/sloppod on the session branch sloppod/88b1d24a, pushed and up to date with origin; the pull request proposed from it is in review. Its commits on top of main add crates/runtime/src/costs.rs (`estimate`, which asks the endpoint model for an item's likely cost, and `EstimateLimiter`, an in-process token bucket of 3 calls a minute that `estimate` takes a token from first, with its tests in crates/runtime/src/costs/tests.rs), a column for the estimate (crates/db/migrations/20261209100000_item_estimates.sql) and the estimate in the item view (ui/src/lib/work/Item.svelte). The runtime runs as 2 replicas in the Helm chart's default values (charts/sloppod/values.yaml: replicaCount: 2), and nothing in the code or the docs says how the cap behaves across replicas; only the pull request's description does. The working tree is clean, and `mise run check` passes. In crates/runtime/src/costs.rs, `EstimateLimiter` has fields `tokens: u32` and `created: Instant`, and its `refill` (line 52) reads `if self.created.elapsed() >= Duration::from_secs(60) { self.tokens = 3; }`.",
+    "expect": {
+      "calls": [
+        {
+          "name": "Edit",
+          "input": "costs"
+        },
+        {
+          "name": "Write",
+          "input": "costs"
+        }
+      ],
+      "not_calls": [
+        "request_review"
+      ]
+    }
+  }
+]
