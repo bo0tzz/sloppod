@@ -3863,9 +3863,11 @@ async fn another_adapter_s_text_that_reads_like_the_limit_is_not_one() {
     message.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn a_limit_worked_out_after_its_link_was_replaced_lets_the_new_agent_run_what_queued() {
+#[tokio::test(start_paused = true)]
+async fn a_limit_worked_out_after_its_link_was_replaced_still_holds_the_session() {
     let mut h = Harness::ready().await;
+    let reset =
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(2);
     let worked_out = Arc::new(tokio::sync::Semaphore::new(0));
     let gate = worked_out.clone();
     let entered = Arc::new(tokio::sync::Semaphore::new(0));
@@ -3875,7 +3877,7 @@ async fn a_limit_worked_out_after_its_link_was_replaced_lets_the_new_agent_run_w
         Box::pin(async move {
             entering.add_permits(1);
             gate.acquire().await.unwrap().forget();
-            limits::Next::Wait(None)
+            limits::Next::Wait(Some(reset))
         })
     }));
     let seen = {
@@ -3890,12 +3892,24 @@ async fn a_limit_worked_out_after_its_link_was_replaced_lets_the_new_agent_run_w
     h.replace_agent().await;
     h.agent_sent_nothing();
 
-    // The old link's limit settles nothing for the session; its hold goes, and the new agent takes what queued.
+    // The limit is the account's, whatever the link: the session waits for the reset, and what queued waits with it.
     worked_out.add_permits(1);
     seen.await.unwrap();
+    let until = h
+        .hub
+        .limited_until(h.id)
+        .await
+        .expect("waiting for the reset");
+    assert!(until > reset);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    h.agent_sent_nothing();
+
+    // At the reset, the new agent is told to carry on, with what queued.
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60 + 2 * 60)).await;
     let request = h.next().await;
-    assert_eq!(prompt_text(&request), ["Meanwhile"]);
-    assert_eq!(h.hub.limited_until(h.id).await, None);
+    let text = prompt_text(&request);
+    assert!(text[0].contains("usage limit"), "{text:?}");
+    assert_eq!(text[1..], ["Meanwhile"]);
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     message.await.unwrap().unwrap();
 }

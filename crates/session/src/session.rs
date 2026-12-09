@@ -2046,6 +2046,7 @@ impl Hub {
                         self.save_queue(id, &state).await;
                         let idle = state.agent_session_id.is_some()
                             && !state.turn_running
+                            && !state.held_for_limit()
                             && asks_for_agent(&state.queue);
                         match (state.agent.clone(), idle) {
                             (Some(agent), true) => {
@@ -3151,32 +3152,6 @@ impl Hub {
                 self.clone()
                     .run_queued(id, agent.clone(), None, queued, held),
             );
-        }
-    }
-
-    /// A limit `stale`'s agent said is being worked out, and `stale` isn't the session's link any more: the hold it
-    /// raised is let go, and what queued under it goes to the current agent if it's up and idle. Under the state lock.
-    async fn settle_stale_hold(
-        &self,
-        id: Uuid,
-        state: &mut LiveState,
-        stale: &Arc<AgentConn>,
-    ) -> Option<(Arc<AgentConn>, Vec<Queued>, Option<Uuid>)> {
-        if !take_hold_of(state, stale) || state.turn_running {
-            return None;
-        }
-        let current = state.agent.clone().filter(|a| !a.is_closed())?;
-        let (queued, held) = self.take_queue_to_run(id, state).await?;
-        Some((current, queued, held))
-    }
-
-    async fn run_on_current(
-        self: &Arc<Self>,
-        id: Uuid,
-        next: Option<(Arc<AgentConn>, Vec<Queued>, Option<Uuid>)>,
-    ) {
-        if let Some((agent, queued, held)) = next {
-            self.run_taken(id, &agent, Some((queued, held))).await;
         }
     }
 
@@ -4415,18 +4390,20 @@ impl Hub {
     /// limit leaves the session waiting for the reset; one that ended well ends any such wait.
     async fn turn_finished(self: &Arc<Self>, id: Uuid, agent: &Arc<AgentConn>, end: TurnEnd) {
         // A turn whose link was replaced or dropped hasn't ended: the agent may still be running it, under a newer
-        // link.
-        {
+        // link. A usage limit its agent said, held for, is the account's whatever the link: it's worked out for the
+        // session all the same.
+        let stale = {
             let live = self.live(id);
-            let mut state = live.state.lock().await;
-            if !state.ends_on(agent) {
-                let next = self.settle_stale_hold(id, &mut state, agent).await;
-                drop(state);
-                self.run_on_current(id, next).await;
+            let state = live.state.lock().await;
+            let stale = !state.ends_on(agent);
+            if stale && !holds_for(&state, agent) {
                 return;
             }
+            stale
+        };
+        if !stale {
+            self.heard_from_agent(id);
         }
-        self.heard_from_agent(id);
         let now = self.now();
         let limit_hit = self.limit_hit.lock().unwrap().clone();
         let next = match (&end, limit_hit) {
@@ -4438,19 +4415,19 @@ impl Hub {
             (TurnEnd::Limited, limits::Next::Failed(error)) => TurnEnd::Failed(error.clone()),
             (end, _) => end,
         };
-        let (limited, queued) = {
+        let (limited, queued, stale) = {
             let live = self.live(id);
             let mut state = live.state.lock().await;
-            if !state.ends_on(agent) {
-                let next = self.settle_stale_hold(id, &mut state, agent).await;
-                drop(state);
-                self.run_on_current(id, next).await;
+            let was_pending = take_hold_of(&mut state, agent);
+            let stale = !state.ends_on(agent);
+            if stale && !was_pending {
                 return;
             }
-            let was_pending = take_hold_of(&mut state, agent);
-            state.turns_ended += 1;
-            state.last_turn = Some(end.clone());
-            state.last_turn_at = Some(now);
+            if !stale {
+                state.turns_ended += 1;
+                state.last_turn = Some(end.clone());
+                state.last_turn_at = Some(now);
+            }
             let until = match end {
                 TurnEnd::Limited => match next {
                     // Another account isn't limited: the wait ends at once, and the session carries on with it.
@@ -4476,19 +4453,28 @@ impl Hub {
                 }
             }
             // A limit held for that came to nothing (one the runtime doesn't know the accounts of, #461, is an
-            // ordinary failure): what queued meanwhile goes now, taken before anything else can start a turn.
-            let queued = if was_pending && until.is_none() && !state.turn_running {
-                self.take_queue_to_run(id, &mut state).await
-            } else {
-                None
+            // ordinary failure): what queued meanwhile goes now, to the session's agent of now, taken before anything
+            // else can start a turn.
+            let current = state.agent.clone().filter(|a| !a.is_closed());
+            let queued = match current {
+                Some(current) if was_pending && until.is_none() && !state.turn_running => self
+                    .take_queue_to_run(id, &mut state)
+                    .await
+                    .map(|next| (current, next)),
+                _ => None,
             };
-            (until.filter(|_| changed), queued)
+            (until.filter(|_| changed), queued, stale)
         };
         if let Some(until) = limited {
             tracing::info!(session = %id, %until, "the session hit its usage limit; it carries on then");
             self.resume_at(id, until);
         }
-        self.run_taken(id, agent, queued).await;
+        if let Some((current, next)) = queued {
+            self.run_taken(id, &current, Some(next)).await;
+        }
+        if stale {
+            return;
+        }
         // A turn that was stopped, or failed, is marked in the transcript, where the user can resume it with one
         // click (#406). One that hit the usage limit carries on by itself.
         let marker = match &end {
@@ -4982,7 +4968,7 @@ impl Hub {
             state.agent = agent.clone();
             state.agent_session_id = agent_session_id;
             match agent.filter(|_| up) {
-                Some(agent) if asks_for_agent(&state.queue) => {
+                Some(agent) if asks_for_agent(&state.queue) && !state.held_for_limit() => {
                     let queued = std::mem::take(&mut state.queue);
                     let held = self.hold(id, &mut state, &queued).await;
                     state.turn_running = true;
@@ -5423,12 +5409,17 @@ mod edit_tests {
 
 /// Lets go of the hold for a limit being worked out if `agent`'s agent raised it, and says whether it did.
 fn take_hold_of(state: &mut LiveState, agent: &Arc<AgentConn>) -> bool {
-    let held = state
-        .limit_pending
-        .as_ref()
-        .is_some_and(|a| Arc::ptr_eq(a, agent));
+    let held = holds_for(state, agent);
     if held {
         state.limit_pending = None;
     }
     held
+}
+
+/// Whether the hold for a limit being worked out is `agent`'s agent's.
+fn holds_for(state: &LiveState, agent: &Arc<AgentConn>) -> bool {
+    state
+        .limit_pending
+        .as_ref()
+        .is_some_and(|a| Arc::ptr_eq(a, agent))
 }
