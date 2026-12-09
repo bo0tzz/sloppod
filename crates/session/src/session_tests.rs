@@ -3735,7 +3735,13 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     // Inside a turn the hub sent, the text alone isn't the end: the prompt's error says whether it was the limit.
     let turn = h.prompt("Work");
     let request = h.next().await;
-    from_agent(&h.hub, h.id, &h.agent, chunk("You've hit your 5-hour limit · resets 3pm (UTC)")).await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("You've hit your 5-hour limit · resets 3pm (UTC)"),
+    )
+    .await;
     assert_eq!(h.hub.limited_until(h.id).await, None);
     h.respond(&request, json!({"stopReason": "end_turn"})).await;
     turn.await.unwrap().unwrap();
@@ -3743,7 +3749,13 @@ async fn a_turn_the_agent_started_on_its_own_waits_for_the_limit_too() {
     // Claude Code takes in a background task's end in a turn of its own, which stops at the limit with only its text.
     from_agent(&h.hub, h.id, &h.agent, chunk("All done.")).await;
     assert_eq!(h.hub.limited_until(h.id).await, None);
-    from_agent(&h.hub, h.id, &h.agent, chunk("You've hit your 5-hour limit · resets 3pm (UTC)")).await;
+    from_agent(
+        &h.hub,
+        h.id,
+        &h.agent,
+        chunk("You've hit your 5-hour limit · resets 3pm (UTC)"),
+    )
+    .await;
     let until = limited(&h).await;
     assert!(until > reset);
 
