@@ -10,7 +10,7 @@ use sloppod_contracts::{
 };
 
 use super::updates::{self, MAX_UPDATES};
-use super::{err, target_repo};
+use super::{Attempt, err, target_repo};
 use crate::credentials::Credentials;
 
 pub struct IssueUpdates {
@@ -174,6 +174,29 @@ impl ProposalKind for IssueUpdates {
         proposal: uuid::Uuid,
         payload: &Value,
     ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::First)
+            .await
+    }
+
+    async fn reconcile(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+    ) -> Result<Value> {
+        self.carry_out(session, proposal, payload, Attempt::AfterUncertain)
+            .await
+    }
+}
+
+impl IssueUpdates {
+    async fn carry_out(
+        &self,
+        session: &SessionContext,
+        proposal: uuid::Uuid,
+        payload: &Value,
+        attempt: Attempt,
+    ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let updates = update_list(&payload["updates"])?;
         let app = super::github_for(&self.credentials, session, repo).await?;
@@ -181,7 +204,7 @@ impl ProposalKind for IssueUpdates {
         updates::execute_all(&updates, "issues", describe, |item, number, update| {
             let (app, repo) = (app.clone(), repo.to_owned());
             let marker = super::marker(proposal, item);
-            async move { apply(&app, &repo, number, &update, &marker).await }
+            async move { apply(&app, &repo, number, &update, &marker, attempt).await }
         })
         .await
     }
@@ -194,8 +217,9 @@ async fn apply(
     number: u64,
     update: &Value,
     marker: &str,
+    attempt: Attempt,
 ) -> anyhow::Result<()> {
-    updates::comment_and_label(app, repo, number, update, marker).await?;
+    updates::comment_and_label(app, repo, number, update, marker, attempt).await?;
     let mut patch = Map::new();
     for field in ["title", "body"] {
         if let Some(text) = update.get(field) {

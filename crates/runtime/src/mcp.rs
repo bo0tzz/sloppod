@@ -413,8 +413,21 @@ pub async fn handler(
 }
 
 /// Sends `notifications/tools/list_changed` to the session's agent when its tools are no longer the ones it was
-/// given, e.g. after a grant change (#323). Its client then lists them again.
+/// given, e.g. after a grant change (#323). Its client then lists them again. Its stream may be open on another
+/// replica, which is told too (ADR 38).
 pub async fn tools_changed(state: &AppState, session: Uuid) {
+    state
+        .fanout
+        .send(sloppod_db::fanout::Signal::Tools { session });
+    tools_changed_here(state, session).await;
+}
+
+/// What [`tools_changed`] does for the streams open on this replica.
+pub async fn tools_changed_here(state: &AppState, session: Uuid) {
+    // Nothing here to tell: its agent's stream is on another replica, or none.
+    if !state.tool_streams.knows(session) {
+        return;
+    }
     let tools = current_tools(state, session).await;
     if state.tool_streams.changed(session, &tools) {
         tracing::info!(%session, "told the agent its tools changed");

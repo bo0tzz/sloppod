@@ -5,6 +5,7 @@
 pub mod adapter;
 pub mod connections;
 pub mod endpoint;
+pub mod fanout;
 pub mod identity;
 pub mod inference;
 pub mod mcp;
@@ -15,6 +16,7 @@ pub mod rebases;
 pub mod secrets;
 pub mod sources;
 pub mod spend;
+pub mod streams;
 pub mod users;
 pub mod webhooks;
 
@@ -94,10 +96,14 @@ pub struct Inner {
     pub sealers: secrets::Sealers,
     /// This process as one of the runtime's replicas (ADR 38), new each time it starts.
     pub replica: uuid::Uuid,
+    /// What this replica tells the other replicas of, and hears went unheard from them (ADR 38).
+    pub fanout: fanout::Fanout,
     /// The connections this replica holds open, for its gauges.
     pub connections: connections::Connections,
     /// Where large bytes the runtime can lose are kept, such as copies of shown files (ADR 34).
     pub blobs: Arc<dyn BlobStore>,
+    /// Streams asked of session pods (ADR 34), awaiting their dial-backs.
+    pub dialbacks: streams::Dialbacks<axum::extract::ws::WebSocket>,
 }
 
 #[derive(Clone)]

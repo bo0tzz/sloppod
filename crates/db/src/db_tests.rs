@@ -119,7 +119,7 @@ async fn only_approved_proposals_are_resumed(db: PgPool) {
         .is_none()
     );
 
-    let resumed: Vec<Uuid> = db::approved_proposals(&db)
+    let resumed: Vec<Uuid> = crate::executions::claimable(&db)
         .await
         .unwrap()
         .iter()
@@ -3275,5 +3275,94 @@ async fn proposals_sent_back_to_archived_sessions_are_withdrawn(db: PgPool) {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_sessions_live_fields_are_served_from_its_row_while_the_replica_that_stored_them_lives(
+    db: PgPool,
+) {
+    let id = session(&db, "dev").await;
+    let shown =
+        |db: PgPool| async move { db::get_session(&db, id).await.unwrap().unwrap().to_api() };
+    let nothing = shown(db.clone()).await;
+    assert_eq!(
+        (
+            nothing.commands,
+            nothing.doing,
+            nothing.queued,
+            nothing.waiting.questions
+        ),
+        (None, None, 0, 0)
+    );
+
+    let replica = Uuid::now_v7();
+    crate::replicas::register(&db, replica, None).await.unwrap();
+    let fields = db::LiveFields {
+        questions: 1,
+        permissions: 2,
+        commands: Some(3),
+        command_lines: vec!["cargo test".into()],
+        doing: Some(api::Doing {
+            kind: api::DoingKind::Tool,
+            text: "Terminal".into(),
+            at: "2026-12-09T10:00:00Z".into(),
+        }),
+        queued: 4,
+    };
+    db::set_live(&db, id, Some(replica), 1, &fields)
+        .await
+        .unwrap();
+    let live = shown(db.clone()).await;
+    assert_eq!(
+        (
+            live.waiting.questions,
+            live.waiting.permissions,
+            live.commands,
+            live.queued
+        ),
+        (1, 2, Some(3), 4)
+    );
+    assert_eq!(live.command_lines, ["cargo test"]);
+    assert_eq!(live.doing, fields.doing);
+
+    // What a replica that's gone stored is no longer what's live.
+    sqlx::query(
+        "update runtime_replicas set heartbeat_at = now() - interval '21 seconds' where id = $1",
+    )
+    .bind(replica)
+    .execute(&db)
+    .await
+    .unwrap();
+    let gone = shown(db.clone()).await;
+    assert_eq!((gone.commands, gone.doing, gone.queued), (None, None, 0));
+
+    // Stored again, it replaces what was there.
+    db::set_live(&db, id, None, 2, &db::LiveFields::default())
+        .await
+        .unwrap();
+    assert_eq!(shown(db.clone()).await.commands, None);
+    db::set_live(&db, id, None, 3, &fields).await.unwrap();
+    assert_eq!(shown(db.clone()).await.commands, Some(3));
+
+    // Clearing what an older store wrote leaves what a newer one did; clearing the newest takes it.
+    db::clear_live(&db, id, None, 2).await.unwrap();
+    assert_eq!(shown(db.clone()).await.commands, Some(3));
+    db::clear_live(&db, id, Some(replica), 3).await.unwrap();
+    assert_eq!(
+        shown(db.clone()).await.commands,
+        Some(3),
+        "another replica's"
+    );
+    db::clear_live(&db, id, None, 3).await.unwrap();
+    assert_eq!(shown(db).await.commands, None);
+}
+
+#[test]
+fn the_live_fields_count_for_as_long_as_a_replica_lives() {
+    let dead = crate::replicas::DEAD_AFTER.as_secs();
+    assert!(
+        db::SESSION_COLUMNS.contains(&format!("interval '{dead} seconds'")),
+        "SESSION_COLUMNS takes a replica for dead after {dead} seconds, as `replicas::DEAD_AFTER` does"
     );
 }

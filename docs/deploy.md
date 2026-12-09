@@ -333,7 +333,8 @@ Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) als
 - `sloppod.runtime.hub_sessions`: how many sessions its hub keeps live state for. A session's entry is dropped once, for 5 minutes, it has no supervisor link and no UI following it and nothing queued or held for it (and, if its agent was told its container ended, once that end is more than 10 minutes old, so it isn't told twice), so this follows the sessions in use rather than growing until a restart;
 - `sloppod.runtime.links`: how many supervisor links are open to it;
 - `sloppod.runtime.acp_connections`: how many UI connections (`/acp`) are open to it;
-- `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it.
+- `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it;
+- `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it.
 
 The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values. Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too. The judge's misfire rate under a version of its prompt is the share of its nudges answered by `nothing_started`. Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
 
