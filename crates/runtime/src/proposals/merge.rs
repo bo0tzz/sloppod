@@ -1,0 +1,753 @@
+//! Setting an open pull request to merge once its required checks pass, at the head commit a person reviewed (ADR 3):
+//! one the session didn't open, like a dependency update it looked at, or one of its own whose change moved after it
+//! was approved, which the runtime proposes again by itself (`reapprove`). Approving it turns auto-merge on pinned to
+//! that commit; a head that moves before then moves the proposal, back through review. Once carried out, the pull
+//! request is watched like one sloppod opened, and a later push to it is rechecked (#106).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use sloppod_contracts::{
+    Error, Manifest, ProposalKind, RepoGrant, Result, ReviewSubject, SessionContext, ToolSpec,
+};
+use sloppod_protocol::api::ProposalStatus;
+use uuid::Uuid;
+
+use super::{err, target_repo};
+use crate::credentials::Credentials;
+use crate::github::{GitHubApp, Held, PushLog};
+use crate::{AppState, db, events};
+
+pub const MERGE: &str = "github.pr.merge";
+
+pub struct Merge {
+    credentials: Arc<Credentials>,
+    pushes: Arc<dyn PushLog>,
+}
+
+impl Merge {
+    pub fn new(credentials: Arc<Credentials>, pushes: Arc<dyn PushLog>) -> Self {
+        Self {
+            credentials,
+            pushes,
+        }
+    }
+
+    async fn app(&self, session: &SessionContext, repo: &str) -> Result<Arc<GitHubApp>> {
+        super::github_for(&self.credentials, session, repo).await
+    }
+}
+
+#[async_trait]
+impl ProposalKind for Merge {
+    fn manifest(&self) -> Manifest {
+        Manifest::builtin("github")
+    }
+
+    fn kind(&self) -> String {
+        MERGE.into()
+    }
+
+    fn tool(&self) -> ToolSpec {
+        ToolSpec {
+            name: "propose_merge".into(),
+            description: "Propose setting an open pull request you didn't open (e.g. a dependency update you \
+                          reviewed), in a repository this session can push to, to merge once its required checks \
+                          pass, at the head commit you reviewed (`sha`). A human reviews its diff; if its head moves \
+                          first, the proposal moves with it and is looked at again."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Repository as owner/name; needed when the session can push to more than one"},
+                    "number": {"type": "integer", "description": "The pull request's number"},
+                    "sha": {"type": "string", "description": "The head commit you reviewed"},
+                    "review": {"type": "boolean", "description": "Have another model review it before a human sees it; its findings come back to you", "default": false},
+                },
+                "required": ["number", "sha"],
+            }),
+        }
+    }
+
+    fn target(&self, payload: &Value) -> Option<String> {
+        payload["repo"].as_str().map(str::to_owned)
+    }
+
+    fn review_subject(&self, payload: &Value) -> Option<ReviewSubject> {
+        let field = |key: &str| payload[key].as_str().map(str::to_owned);
+        Some(ReviewSubject {
+            repo: field("repo")?,
+            base: field("base")?,
+            head: field("head")?,
+            head_sha: field("head_sha")?,
+            title: field("title")?,
+            body: field("body").unwrap_or_default(),
+            describes_change: true,
+            whole: false,
+        })
+    }
+
+    fn summary(&self, payload: &Value) -> String {
+        format!(
+            "setting #{} on {} to merge",
+            payload["number"],
+            payload["repo"].as_str().unwrap_or_default()
+        )
+    }
+
+    /// Only a person approves auto-merge of a commit (ADR 3).
+    fn standing_approvable(&self) -> bool {
+        false
+    }
+
+    async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
+        let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
+        let app = self.app(session, repo).await?;
+        prepare(&app, repo, &arguments).await
+    }
+
+    async fn detail(&self, session: &SessionContext, payload: &Value) -> Result<Value> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let app = self.app(session, repo).await?;
+        detail(&app, payload).await
+    }
+
+    async fn touched_paths(
+        &self,
+        session: &SessionContext,
+        payload: &Value,
+    ) -> Result<Option<Vec<String>>> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let app = self.app(session, repo).await?;
+        let (Some(base), Some(head_sha)) = (payload["base"].as_str(), payload["head_sha"].as_str())
+        else {
+            return Err(Error::new("the proposal doesn't say what it changes"));
+        };
+        let diff = app.diff_to(repo, base, head_sha).await.map_err(err)?;
+        crate::rebases::paths(&diff)
+            .map(Some)
+            .ok_or_else(|| Error::new("a file name in the diff couldn't be read"))
+    }
+
+    async fn execute(
+        &self,
+        session: &SessionContext,
+        _proposal: Uuid,
+        payload: &Value,
+    ) -> Result<Value> {
+        let repo = payload["repo"].as_str().unwrap_or_default();
+        let RepoGrant { branch, .. } = target_repo(session, Some(repo))?;
+        let app = self.app(session, repo).await?;
+        let mut result = set_to_merge(&app, &*self.pushes, payload, SETTLING).await?;
+        // Pushes to a branch of its own go through the push guard, which turns auto-merge off and rechecks them; pushes
+        // to any other branch don't, so it's watched for those instead.
+        let head = payload["head"].as_str().unwrap_or_default();
+        result["watch_head"] = json!(!super::is_session_branch(branch, head));
+        Ok(result)
+    }
+}
+
+/// How long carrying one out waits for a push to its head that may still be landing, and how often it looks.
+#[derive(Clone, Copy)]
+pub(crate) struct Settling {
+    pub every: Duration,
+    pub for_at_most: Duration,
+}
+
+const SETTLING: Settling = Settling {
+    every: Duration::from_secs(30),
+    for_at_most: Duration::from_secs(15 * 60),
+};
+
+/// The payload for pull request `arguments.number` on `repo` at its head now. From the agent, `sha` is the head it
+/// reviewed, which has to be the head now. Prepared again from its own payload (it moved, `head_sha`), it takes the
+/// head as it is, keeping the title and body it showed while the head hasn't moved, and `reviewed_sha`, the head last
+/// approved, which the change is shown against.
+pub(crate) async fn prepare(app: &GitHubApp, repo: &str, arguments: &Value) -> Result<Value> {
+    let Some(number) = arguments["number"].as_u64() else {
+        return Err(Error::new("say which pull request with `number`"));
+    };
+    let pull = app.pull(repo, number).await.map_err(err)?;
+    if pull["state"] != "open" {
+        return Err(Error::new(format!("#{number} isn't open")));
+    }
+    if pull["draft"] == true {
+        return Err(Error::new(format!(
+            "#{number} is a draft, which GitHub doesn't merge; propose marking it ready with \
+             propose_pull_request_updates first"
+        )));
+    }
+    let from = pull["head"]["repo"]["full_name"]
+        .as_str()
+        .unwrap_or_default();
+    if !from.eq_ignore_ascii_case(repo) {
+        return Err(Error::new(format!(
+            "#{number} is from another repository ({from}), whose pushes sloppod can't hold back; it can only be \
+             merged by hand"
+        )));
+    }
+    let base = pull["base"]["ref"].as_str().unwrap_or_default();
+    let default = app.default_branch(repo).await.map_err(err)?;
+    if base != default {
+        return Err(Error::new(format!(
+            "#{number} is onto `{base}`, not `{default}`; only a pull request onto the default branch is set to merge"
+        )));
+    }
+    let head_sha = pull["head"]["sha"].as_str().unwrap_or_default();
+    let again = arguments["head_sha"].as_str();
+    match (arguments["sha"].as_str(), again) {
+        (Some(sha), _) if sha.len() < 7 || !head_sha.starts_with(sha) => {
+            return Err(Error::new(format!(
+                "#{number}'s head is {head_sha:.7}, not {sha:.7}: it moved since you looked; review the new commits \
+                 and propose it with their sha"
+            )));
+        }
+        (None, None) => {
+            return Err(Error::new("say which head commit you reviewed with `sha`"));
+        }
+        _ => {}
+    }
+    let unmoved = again == Some(head_sha);
+    let kept = |key: &str, now: &Value| {
+        if unmoved && arguments[key].is_string() {
+            arguments[key].clone()
+        } else {
+            json!(now.as_str().unwrap_or_default())
+        }
+    };
+    let mut payload = json!({
+        "repo": repo,
+        "number": number,
+        "url": pull["html_url"],
+        "author": pull["user"]["login"],
+        "title": kept("title", &pull["title"]),
+        "body": kept("body", &pull["body"]),
+        "base": base,
+        "head": pull["head"]["ref"],
+        "head_sha": head_sha,
+    });
+    if let Some(reviewed) = arguments["reviewed_sha"].as_str() {
+        payload["reviewed_sha"] = json!(reviewed);
+    }
+    Ok(payload)
+}
+
+/// The change at the proposed head, and, for one approved before at `reviewed_sha`, what changed in it since: the
+/// interdiff, file by file.
+async fn detail(app: &GitHubApp, payload: &Value) -> Result<Value> {
+    let mut detail = super::branch_detail(app, payload).await?;
+    let (Some(reviewed), Some(diff)) = (payload["reviewed_sha"].as_str(), detail["diff"].as_str())
+    else {
+        return Ok(detail);
+    };
+    let repo = payload["repo"].as_str().unwrap_or_default();
+    let base = payload["base"].as_str().unwrap_or_default();
+    match app.diff_to(repo, base, reviewed).await {
+        Ok(before) => detail["interdiff"] = json!(interdiff(&before, diff)),
+        // A commit force-pushed away can be gone; the whole change is still there to review.
+        Err(e) => detail["interdiff_error"] = json!(e.to_string()),
+    }
+    Ok(detail)
+}
+
+/// The diff's sections, one per file, by its `diff --git` header, without what a rebase alone changes: blob ids and
+/// where hunks start.
+fn by_file(diff: &str) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files.push((line.to_owned(), String::new()));
+            continue;
+        }
+        let Some((_, text)) = files.last_mut() else {
+            continue;
+        };
+        if line.starts_with("index ") {
+            continue;
+        }
+        if line.starts_with("@@") {
+            text.push_str("@@\n");
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    files
+}
+
+/// How the change `after` differs from the change `before`, as a unified diff of each file's part of them: the lines
+/// of a file's diff that were added or dropped. Empty when the change is the same.
+pub(crate) fn interdiff(before: &str, after: &str) -> String {
+    let (before, after) = (by_file(before), by_file(after));
+    let mut headers: Vec<&String> = after.iter().map(|(header, _)| header).collect();
+    for (header, _) in &before {
+        if !headers.contains(&header) {
+            headers.push(header);
+        }
+    }
+    let find = |files: &[(String, String)], header: &str| {
+        files
+            .iter()
+            .find(|(h, _)| h == header)
+            .map(|(_, text)| text.clone())
+    };
+    let mut out = String::new();
+    for header in headers {
+        let (was, now) = (find(&before, header), find(&after, header));
+        if was == now {
+            continue;
+        }
+        let path = header
+            .strip_prefix("diff --git a/")
+            .and_then(|names| names.split(" b/").next())
+            .unwrap_or(header);
+        out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+        let side = |side: &str, there: bool| {
+            if there {
+                format!("{side}/{path}")
+            } else {
+                "/dev/null".to_owned()
+            }
+        };
+        out.push_str(
+            &diffy::DiffOptions::new()
+                .set_original_filename(side("a", was.is_some()))
+                .set_modified_filename(side("b", now.is_some()))
+                .create_patch(
+                    was.as_deref().unwrap_or_default(),
+                    now.as_deref().unwrap_or_default(),
+                )
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// Sets the pull request to merge at the proposed head, if that's still its head, once no push to it may still be
+/// landing (`GitHubApp::enable_auto_merge_held`): one let through lately is waited out, for at most `settling`.
+/// Records the change's fingerprint, which a later push is compared with (#106).
+pub(crate) async fn set_to_merge(
+    app: &GitHubApp,
+    pushes: &dyn PushLog,
+    payload: &Value,
+    settling: Settling,
+) -> Result<Value> {
+    let repo = payload["repo"].as_str().unwrap_or_default();
+    let number = payload["number"].as_u64().unwrap_or_default();
+    let head = payload["head"].as_str().unwrap_or_default();
+    let approved = payload["head_sha"].as_str().unwrap_or_default();
+    let base = payload["base"].as_str().unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + settling.for_at_most;
+    loop {
+        let since = pushes.mark().await.map_err(err)?;
+        let pull = app.pull(repo, number).await.map_err(err)?;
+        if pull["state"] != "open" {
+            return Err(Error::new(format!("#{number} isn't open any more")));
+        }
+        let current = pull["head"]["sha"].as_str().unwrap_or_default();
+        if current != approved {
+            return Err(Error::new(format!(
+                "#{number}'s head moved since it was proposed (from {approved:.7} to {current:.7}), so it wasn't set \
+                 to merge; the new commits need reviewing"
+            )));
+        }
+        let mut result = json!({
+            "number": number,
+            "url": pull["html_url"],
+            "node_id": pull["node_id"],
+        });
+        match app.diff_to(repo, base, approved).await {
+            Ok(diff) => {
+                if let Some(fingerprint) = crate::rebases::fingerprint(&diff) {
+                    result["fingerprint"] = json!(fingerprint);
+                }
+            }
+            Err(e) => tracing::warn!(%repo, error = %e, "fingerprinting a pull request"),
+        }
+        let held = app
+            .enable_auto_merge_held(
+                repo,
+                pull["node_id"].as_str().unwrap_or_default(),
+                &[(head, approved)],
+                approved,
+                pushes,
+                since,
+            )
+            .await
+            .map_err(err)?;
+        match held {
+            Held::Enabled => {
+                result["auto_merge"] = json!(true);
+                result["message"] = json!(format!(
+                    "{} merges once its required checks pass.",
+                    pull["html_url"].as_str().unwrap_or_default()
+                ));
+                return Ok(result);
+            }
+            Held::Unsettled(why) if tokio::time::Instant::now() >= deadline => {
+                return Err(Error::new(format!("it wasn't set to merge: {why}")));
+            }
+            Held::Unsettled(_) => tokio::time::sleep(settling.every).await,
+        }
+    }
+}
+
+/// What moved a pull request set to merge from the change approved.
+#[derive(Clone, Copy)]
+pub enum Why {
+    /// The session pushed to it, and the change isn't the one approved (#106).
+    Pushed,
+    /// Its head moved by a push the push guard didn't see, as a bot's to its own branch.
+    Moved,
+}
+
+/// Has a person approve again a pull request set to merge whose change moved: it's proposed to merge at its head now,
+/// `sha` or wherever it moved since, shown against the change last approved. One already waiting is left to follow its
+/// head. Returns what to tell the session.
+pub async fn reapprove(
+    state: &AppState,
+    session_id: Uuid,
+    repo: &str,
+    number: u64,
+    sha: &str,
+    why: Why,
+) -> anyhow::Result<String> {
+    let pull = crate::pulls::pull_ref(repo, number);
+    let what = match why {
+        Why::Pushed => format!(
+            "after your push, the change {pull} makes isn't the one that was approved, so auto-merge is off"
+        ),
+        Why::Moved => format!(
+            "{pull} has new commits since it was approved to merge, so its auto-merge is now off"
+        ),
+    };
+    if let Some(waiting) = db::undecided_merge_proposal(&state.db, repo, number).await? {
+        return Ok(format!(
+            "sloppod: {what}. It's already proposed to merge again ({}), and that proposal moves to its new commits \
+             by itself, for the user to approve; you'll be told how that goes.",
+            waiting.id
+        ));
+    }
+    let kind = state
+        .proposals
+        .get(MERGE)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no {MERGE} proposals"))?;
+    let session = db::get_session(&state.db, session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unknown session"))?;
+    // Prepared as if again, so a push that landed since is taken as it is: the proposal follows its head anyway.
+    let mut arguments = json!({"repo": repo, "number": number, "head_sha": sha});
+    if let Some(reviewed) = db::pull_approved_head(&state.db, repo, number).await? {
+        arguments["reviewed_sha"] = json!(reviewed);
+    }
+    let payload = super::prepared(kind.as_ref(), &session.context(), arguments)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.0))?;
+    let row = db::insert_proposal(
+        &state.db,
+        session_id,
+        MERGE,
+        ProposalStatus::Pending,
+        &payload,
+    )
+    .await?;
+    state.hub.broadcast_proposal(&row.to_api());
+    state
+        .events
+        .emit(session_id, events::proposal_made(row.id, MERGE, false));
+    let next = match why {
+        Why::Pushed => {
+            " Pushing again moves that proposal to your new commits: there's nothing to propose yourself."
+        }
+        Why::Moved => {
+            " If it moves again, that proposal moves with it: there's nothing to propose yourself."
+        }
+    };
+    Ok(format!(
+        "sloppod: {what}. sloppod proposed setting it to merge again at {:.7} ({}), showing the user what changed \
+         since they approved it; you'll be told how that goes.{next}",
+        payload["head_sha"].as_str().unwrap_or(sha),
+        row.id
+    ))
+}
+
+/// What the rechecks of pushes propose a changed pull request to merge again with.
+pub struct Reapproving;
+
+#[async_trait]
+impl crate::rebases::Reapprove for Reapproving {
+    async fn reapprove(
+        &self,
+        state: &AppState,
+        recheck: &crate::rebases::Recheck,
+        pull: u64,
+    ) -> anyhow::Result<String> {
+        reapprove(
+            state,
+            recheck.session,
+            &recheck.repo,
+            pull,
+            &recheck.sha,
+            Why::Pushed,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, State};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    use super::*;
+    use crate::github::LocalPushes;
+
+    const BEFORE: &str = "diff --git a/src/a.rs b/src/a.rs
+index 1111111..2222222 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -10,6 +10,7 @@ fn main() {
+     let a = 1;
+-    let b = 2;
++    let b = 3;
+     done();
+ }
+";
+
+    #[test]
+    fn the_interdiff_shows_what_changed_in_the_change() {
+        // Rebased: other blob ids and line numbers, the same change.
+        let rebased = BEFORE
+            .replace("1111111..2222222", "3333333..4444444")
+            .replace("@@ -10,6 +10,7 @@", "@@ -40,6 +40,7 @@");
+        assert_eq!(interdiff(BEFORE, &rebased), "");
+        // A fix on top, and a new file.
+        let fixed = format!(
+            "{}diff --git a/b.md b/b.md\nnew file mode 100644\n--- /dev/null\n+++ b/b.md\n@@ -0,0 +1 @@\n+hello\n",
+            BEFORE.replace("let b = 3", "let b = 4")
+        );
+        let shown = interdiff(BEFORE, &fixed);
+        assert!(
+            shown.contains("diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("\n-+    let b = 3;\n++    let b = 4;\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("diff --git a/b.md b/b.md\n--- /dev/null\n+++ b/b.md\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("\n++hello\n"), "{shown}");
+        // A file the change no longer touches.
+        let dropped = interdiff(&fixed, BEFORE);
+        assert!(dropped.contains("--- a/b.md\n+++ /dev/null\n"), "{dropped}");
+    }
+
+    /// A fake GitHub with one pull request, #12 from `renovate/x`, whose head is `heads`'s next on each lookup.
+    #[derive(Default)]
+    struct Fake {
+        heads: Mutex<Vec<String>>,
+        from: String,
+        base: String,
+        draft: bool,
+        writes: Mutex<Vec<String>>,
+    }
+
+    type Shared = State<Arc<Fake>>;
+
+    impl Fake {
+        fn head(&self) -> String {
+            let mut heads = self.heads.lock().unwrap();
+            if heads.len() > 1 {
+                heads.remove(0)
+            } else {
+                heads[0].clone()
+            }
+        }
+    }
+
+    async fn repo(State(_): Shared) -> Json<Value> {
+        Json(
+            json!({"default_branch": "main", "allow_squash_merge": false, "allow_merge_commit": false, "allow_rebase_merge": true}),
+        )
+    }
+
+    async fn pull(
+        State(fake): Shared,
+        Path((_, _, number)): Path<(String, String, u64)>,
+    ) -> Json<Value> {
+        Json(json!({
+            "number": number, "state": "open", "draft": fake.draft, "node_id": "PR12",
+            "html_url": "https://github.com/o/r/pull/12", "title": "Update x", "body": "Bumps x.",
+            "user": {"login": "renovate[bot]"},
+            "head": {"ref": "renovate/x", "sha": fake.head(), "repo": {"full_name": fake.from}},
+            "base": {"ref": fake.base},
+        }))
+    }
+
+    async fn commit(State(fake): Shared) -> Json<Value> {
+        Json(json!({"sha": fake.head()}))
+    }
+
+    async fn compare(State(_): Shared) -> String {
+        BEFORE.to_owned()
+    }
+
+    async fn graphql(State(fake): Shared, Json(body): Json<Value>) -> Json<Value> {
+        let variables = &body["variables"];
+        fake.writes.lock().unwrap().push(format!(
+            "enable {} at {}",
+            variables["id"].as_str().unwrap(),
+            variables["head"].as_str().unwrap()
+        ));
+        Json(json!({"data": {}}))
+    }
+
+    async fn github(fake: Fake) -> (Arc<Fake>, GitHubApp) {
+        let fake = Arc::new(fake);
+        let router = Router::new()
+            .route("/repos/{owner}/{name}", get(repo))
+            .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
+            .route("/repos/{owner}/{name}/commits/{*sha}", get(commit))
+            .route("/repos/{owner}/{name}/compare/{range}", get(compare))
+            .route("/graphql", post(graphql))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let app = GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap();
+        (fake, app)
+    }
+
+    fn fake(heads: &[&str]) -> Fake {
+        Fake {
+            heads: Mutex::new(heads.iter().map(|h| (*h).to_owned()).collect()),
+            from: "o/r".into(),
+            base: "main".into(),
+            ..Fake::default()
+        }
+    }
+
+    const QUICK: Settling = Settling {
+        every: Duration::from_millis(1),
+        for_at_most: Duration::from_millis(50),
+    };
+
+    #[tokio::test]
+    async fn a_pull_request_is_proposed_at_the_head_the_session_reviewed() {
+        let (_, app) = github(fake(&["abcdef1234"])).await;
+        let payload = prepare(&app, "o/r", &json!({"number": 12, "sha": "abcdef1"}))
+            .await
+            .unwrap();
+        assert_eq!(payload["head_sha"], "abcdef1234");
+        assert_eq!(payload["head"], "renovate/x");
+        assert_eq!(payload["author"], "renovate[bot]");
+        assert_eq!(payload["base"], "main");
+        // A head that moved since the session looked, or none named.
+        for arguments in [
+            json!({"number": 12, "sha": "0000000"}),
+            json!({"number": 12, "sha": "abc"}),
+            json!({"number": 12}),
+        ] {
+            assert!(
+                prepare(&app, "o/r", &arguments).await.is_err(),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn what_cant_be_held_to_a_reviewed_head_isnt_proposed() {
+        for broken in [
+            Fake {
+                draft: true,
+                ..fake(&["a1"])
+            },
+            Fake {
+                from: "someone/fork".into(),
+                ..fake(&["a1"])
+            },
+            Fake {
+                base: "release".into(),
+                ..fake(&["a1"])
+            },
+        ] {
+            let (_, app) = github(broken).await;
+            assert!(
+                prepare(&app, "o/r", &json!({"number": 12, "sha": "a1a1a1a"}))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_again_it_follows_the_head_and_keeps_what_it_shows_against() {
+        let (_, app) = github(fake(&["b2b2b2b2"])).await;
+        let mut proposed = json!({"repo": "o/r", "number": 12, "head_sha": "a1a1a1a1", "title": "Edited", "reviewed_sha": "0f0f0f0"});
+        let moved = prepare(&app, "o/r", &proposed).await.unwrap();
+        assert_eq!(moved["head_sha"], "b2b2b2b2");
+        assert_eq!(moved["reviewed_sha"], "0f0f0f0");
+        assert_eq!(
+            moved["title"], "Update x",
+            "a moved head shows the pull request as it is now"
+        );
+        proposed["head_sha"] = json!("b2b2b2b2");
+        assert_eq!(
+            prepare(&app, "o/r", &proposed).await.unwrap()["title"],
+            "Edited"
+        );
+    }
+
+    #[tokio::test]
+    async fn approving_sets_it_to_merge_at_the_approved_head() {
+        let (fake, app) = github(fake(&["a1"])).await;
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let result = set_to_merge(&app, &LocalPushes::default(), &payload, QUICK)
+            .await
+            .unwrap();
+        assert_eq!(result["auto_merge"], true);
+        assert_eq!(result["number"], 12);
+        assert_eq!(
+            result["fingerprint"].as_str(),
+            crate::rebases::fingerprint(BEFORE).as_deref()
+        );
+        assert_eq!(*fake.writes.lock().unwrap(), ["enable PR12 at a1"]);
+    }
+
+    #[tokio::test]
+    async fn a_head_that_moved_is_not_set_to_merge() {
+        let (fake, app) = github(fake(&["b2"])).await;
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let failed = set_to_merge(&app, &LocalPushes::default(), &payload, QUICK)
+            .await
+            .unwrap_err();
+        assert!(
+            failed.0.contains("moved since it was proposed"),
+            "{}",
+            failed.0
+        );
+        assert!(fake.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_push_that_may_still_be_landing_is_waited_out() {
+        let (fake, app) = github(fake(&["a1"])).await;
+        let pushes = LocalPushes::default();
+        pushes.admit("o/r", "renovate/x").await.unwrap();
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let failed = set_to_merge(&app, &pushes, &payload, QUICK)
+            .await
+            .unwrap_err();
+        assert!(failed.0.contains("may still be landing"), "{}", failed.0);
+        assert!(fake.writes.lock().unwrap().is_empty());
+    }
+}

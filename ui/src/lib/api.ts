@@ -641,6 +641,20 @@ export type PullRequestPayload = {
   /** Merge once required checks pass; the agent asks, the reviewer decides. */
   auto_merge?: boolean;
 };
+/** `github.pr.merge`: an open pull request set to merge at `head_sha`; `reviewed_sha` is the head approved before, for one
+ * whose change moved since. */
+export type MergePayload = {
+  repo: string;
+  number: number;
+  url: string;
+  author?: string;
+  title: string;
+  body: string;
+  base: string;
+  head: string;
+  head_sha: string;
+  reviewed_sha?: string;
+};
 export type RepoGrantPayload = { repo: string; reason: string; branch: string };
 export type IssueDraft = { title: string; body: string; labels: string[] };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
@@ -826,6 +840,10 @@ export type ProposalDetail = Proposal & {
   changes?: SkillChange[];
   /** `sloppod.skill.save`: the user's skill of its name, as it is now. */
   existing?: { id: string; git: SkillSource | null } | null;
+  /** `github.pr.merge` approved before: how its change differs from the one approved, file by file. */
+  interdiff?: string;
+  /** Why that couldn't be shown. */
+  interdiff_error?: string;
 };
 
 /** Pull requests that build on each other, bottom first; each merges into the one below it. */

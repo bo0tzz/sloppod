@@ -955,6 +955,13 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  if (session.data.repo && /merge it again/i.test(prompt)) {
+    await step(2);
+    createMerge(session);
+    await say('My push changed the pull request, so sloppod proposed it to merge again.');
+    return;
+  }
+
   if (session.data.repo && /tidy the pull requests/i.test(prompt)) {
     await step(2);
     const proposeId = randomUUID();
@@ -1756,6 +1763,39 @@ function createPullRequestUpdates(session) {
   return proposal;
 }
 
+/** A pull request whose change moved after it was approved, proposed by the runtime to merge again (#106). */
+function createMerge(session) {
+  const patch = (body) => formatPatch({ ...structuredPatch('a/src/lib.rs', 'b/src/lib.rs', 'fn a() {}\n', body, '', '', { context: 3 }), isGit: true });
+  const before = patch('fn a() { retry(); }\n');
+  const after = patch('fn a() { retry_with_backoff(); }\n');
+  const proposal = {
+    id: randomUUID(),
+    session_id: session.data.id,
+    kind: 'github.pr.merge',
+    status: 'pending',
+    payload: {
+      repo: session.data.repo,
+      number: 588,
+      url: `https://github.com/${session.data.repo}/pull/588`,
+      author: 'sloppod[bot]',
+      title: 'Retry with backoff',
+      body: 'Retries failed calls.',
+      base: 'main',
+      head: session.data.branch,
+      head_sha: sha(),
+      reviewed_sha: sha(),
+    },
+    created_at: now(),
+    diff: after,
+    commits: [{ sha: sha(), message: 'Fix the build' }],
+    // Like the runtime's: each file's part of the two diffs, compared.
+    interdiff: formatPatch({ ...structuredPatch('a/src/lib.rs', 'b/src/lib.rs', before.split('@@').slice(1).join('@@'), after.split('@@').slice(1).join('@@'), '', '', { context: 3 }), isGit: true }),
+  };
+  proposals.set(proposal.id, proposal);
+  broadcastProposal(proposal);
+  return proposal;
+}
+
 function createStack(session) {
   const branch = session.data.branch;
   const layer = (file, before, after, message) => ({
@@ -1788,7 +1828,7 @@ function createStack(session) {
 }
 
 function publicProposal(proposal) {
-  const { diff: _diff, commits: _commits, layers: _layers, current: _current, ...rest } = proposal;
+  const { diff: _diff, commits: _commits, layers: _layers, current: _current, interdiff: _interdiff, ...rest } = proposal;
   return rest;
 }
 
@@ -3129,6 +3169,11 @@ function approve(proposal, body, decidedBy) {
     proposal.result = { pull_requests: opened, stack: 7, auto_merge: Boolean(proposal.payload.auto_merge), message: `Opened ${opened.map((p) => p.url).join(', ')} as stack #7.${merging}` };
     notice = `Your stack was approved. ${proposal.result.message}`;
     ack = 'Great, the stack is open.';
+  } else if (proposal.kind === 'github.pr.merge') {
+    proposal.status = 'executed';
+    proposal.result = { url: proposal.payload.url, number: proposal.payload.number, auto_merge: true, message: `${proposal.payload.url} merges once its required checks pass.` };
+    notice = `Your proposal was approved and done. ${proposal.result.message}`;
+    ack = 'Good, it merges once its checks pass.';
   } else if (proposal.kind === 'github.issue.update') {
     if (Array.isArray(body.updates)) proposal.payload.updates = body.updates;
     const updated = proposal.payload.updates.map((u, index) => ({ number: u.number, did: didOf(u), index }));

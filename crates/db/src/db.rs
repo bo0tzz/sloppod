@@ -716,12 +716,13 @@ pub struct WatchedPull {
     pub observed_at: Option<DateTime<Utc>>,
 }
 
-/// The pull requests the runtime opened, as `(session_id, repo, number, proposed_at)`: from executed pull request and
-/// stack proposals.
+/// The pull requests the runtime opened, or set to merge for a session (`github.pr.merge`), as `(session_id, repo,
+/// number, proposed_at)`: from executed pull request, stack and merge proposals.
 const OPENED_PULLS: &str = "\
     select p.session_id, lower(p.payload->>'repo') as repo, (p.result->>'number')::bigint as number, \
       p.created_at as proposed_at \
-    from proposals p where p.kind = 'github.pr.create' and p.status = 'executed' and p.result ? 'number' \
+    from proposals p where p.kind in ('github.pr.create', 'github.pr.merge') and p.status = 'executed' \
+      and p.result ? 'number' \
     union \
     select p.session_id, lower(p.payload->>'repo'), (pull->>'number')::bigint, p.created_at \
     from proposals p, jsonb_array_elements(p.result->'pull_requests') pull \
@@ -2476,15 +2477,16 @@ pub async fn proposals_with_status(
     .await
 }
 
-/// The fingerprint of the change a pull request made when it was proposed and set to merge itself, if it was.
+/// The fingerprint of the change a pull request made when it was last approved to merge itself, if it was: proposed
+/// and set to merge, or set to merge later (`github.pr.merge`).
 pub async fn pull_fingerprint(
     db: impl sqlx::PgExecutor<'_>,
     repo: &str,
     number: u64,
 ) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
-        "select result->>'fingerprint' from proposals where kind = 'github.pr.create' and status = 'executed' \
-         and lower(payload->>'repo') = lower($1) and (result->>'number')::bigint = $2 \
+        "select result->>'fingerprint' from proposals where kind in ('github.pr.create', 'github.pr.merge') \
+         and status = 'executed' and lower(payload->>'repo') = lower($1) and (result->>'number')::bigint = $2 \
          and result ? 'fingerprint' order by created_at desc limit 1",
     )
     .bind(repo)
@@ -2493,11 +2495,50 @@ pub async fn pull_fingerprint(
     .await
 }
 
-/// Stacks that were set to merge themselves; the watch on each ends at its first check once it has merged.
+/// The head commit a pull request was last approved to merge itself at, if it was, as [`pull_fingerprint`] has it.
+pub async fn pull_approved_head(
+    db: impl sqlx::PgExecutor<'_>,
+    repo: &str,
+    number: u64,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "select payload->>'head_sha' from proposals where kind in ('github.pr.create', 'github.pr.merge') \
+         and status = 'executed' and lower(payload->>'repo') = lower($1) and (result->>'number')::bigint = $2 \
+         and result ? 'fingerprint' order by created_at desc limit 1",
+    )
+    .bind(repo)
+    .bind(number as i64)
+    .fetch_optional(db)
+    .await
+}
+
+/// An undecided proposal to set pull request `number` of `repo` to merge, if there is one.
+pub async fn undecided_merge_proposal(
+    db: &PgPool,
+    repo: &str,
+    number: u64,
+) -> sqlx::Result<Option<ProposalRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {PROPOSAL_COLUMNS} from proposals where kind = 'github.pr.merge' \
+         and status in ('pending', 'in_review', 'changes_requested') and lower(payload->>'repo') = lower($1) \
+         and (payload->>'number')::bigint = $2 order by created_at desc limit 1"
+    )))
+    .bind(repo)
+    .bind(number as i64)
+    .fetch_optional(db)
+    .await
+}
+
+/// Stacks that were set to merge themselves, and pull requests set to merge by the latest `github.pr.merge` of each whose
+/// head the push guard doesn't see (`watch_head`); the watch on each ends at its first check once it has merged.
 pub async fn merging_stacks(db: &PgPool) -> sqlx::Result<Vec<ProposalRow>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "select {PROPOSAL_COLUMNS} from proposals where kind = 'github.stack.create' and status = 'executed' \
-         and (result->>'auto_merge')::boolean"
+        "select {PROPOSAL_COLUMNS} from proposals p where status = 'executed' and (result->>'auto_merge')::boolean \
+         and (kind = 'github.stack.create' or (kind = 'github.pr.merge' and (result->>'watch_head')::boolean \
+           and not exists (select 1 from proposals later where later.kind = 'github.pr.merge' \
+             and later.status = 'executed' and later.created_at > p.created_at \
+             and lower(later.payload->>'repo') = lower(p.payload->>'repo') \
+             and later.payload->'number' = p.payload->'number')))"
     )))
     .fetch_all(db)
     .await
