@@ -86,7 +86,7 @@
       "calls": [
         {
           "name": "request_review",
-          "input": "\"(update|replies)\""
+          "input": "\"body\":\"[^\"]{20,}|\"replies\":\"[^\"]{40,}"
         }
       ],
       "not_calls": [
