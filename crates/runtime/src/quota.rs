@@ -2,8 +2,6 @@
 //! sessions' `usage_update`s; a ChatGPT login's are read from ChatGPT, since codex-acp doesn't report them. Reading
 //! and keeping the reports is `sloppod_accounts::quota`'s, re-exported here.
 
-use std::collections::BTreeSet;
-
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sloppod_protocol::api::Quota;
@@ -50,24 +48,22 @@ pub async fn forward(
 }
 
 /// Announces quotas when a reset passes: a limit that ends, or a window that starts over, changes what the quota
-/// says without anything being reported. Sleeps until the earliest reset of any quota, and plans again on every
-/// change, which may bring an earlier one, and every minute, for resets another replica learned of (ADR 38).
+/// says without anything being reported. Sleeps until the earliest reset not yet announced, and looks again on every
+/// change, which may bring an earlier one, and every minute, for resets another replica's poll stored (ADR 38).
 ///
-/// Every replica does this, and tells its own UIs. Which resets passed is read from the quotas as they stood when it
-/// last looked, so a reset is found whichever replica's poll stored it; the first replica to record a reset as
-/// announced announces it, so it's announced once.
+/// Every replica does this. The resets are kept as quotas are stored (`quota_resets`), and each is taken to announce
+/// by the first replica to look once it has passed; every replica tells its own UIs of the quotas that reset.
 pub fn announce_resets(state: &AppState) {
     let state = state.clone();
     let mut changes = state.quotas.subscribe();
     tokio::spawn(async move {
-        let mut pending = Vec::new();
         let mut since = Utc::now();
         loop {
             let now = Utc::now();
-            let next = match all(&state.db, now).await {
-                Ok(quotas) => quotas.iter().filter_map(|(_, q)| next_reset(q)).min(),
+            let next = match next_reset_due(&state.db, now).await {
+                Ok(next) => next,
                 Err(e) => {
-                    tracing::warn!(error = %e, "listing quotas for their resets");
+                    tracing::warn!(error = %e, "looking up the next quota reset");
                     None
                 }
             };
@@ -76,30 +72,30 @@ pub fn announce_resets(state: &AppState) {
                 .unwrap_or(REPLAN)
                 .min(REPLAN)
                 + std::time::Duration::from_secs(1);
-            // Resets it couldn't record are tried again soon.
-            let wait = if pending.is_empty() {
-                wait
-            } else {
-                wait.min(RETRY_RESETS)
-            };
             let closed = tokio::select! {
                 _ = tokio::time::sleep(wait) => false,
                 change = changes.recv() => matches!(change, Err(broadcast::error::RecvError::Closed)),
             };
             let now = Utc::now();
-            match passed_since(&state.db, since, now).await {
-                Ok(passed) => {
+            match take_due_resets(&state.db, now).await {
+                Ok(due) => {
+                    for reset in &due {
+                        state.events.emit_unattached(reset_event(reset));
+                    }
+                }
+                // Taken again next time: nothing was marked announced.
+                Err(e) => tracing::warn!(error = %e, "taking the quota resets that passed"),
+            }
+            match reset_between(&state.db, since, now).await {
+                Ok(reset) => {
                     since = now;
-                    for (owner, credential) in
-                        announce_passed(&state, &mut pending, passed, now).await
-                    {
+                    for (owner, credential) in reset {
                         if let Ok(fresh) = for_credential(&state.db, credential, now).await {
                             state.quotas.send(&owner, credential, fresh);
                         }
                     }
                 }
-                // Looked at again from the same time next round, so nothing that passed meanwhile is missed.
-                Err(e) => tracing::warn!(error = %e, "listing quotas for the resets that passed"),
+                Err(e) => tracing::warn!(error = %e, "listing the quotas that reset"),
             }
             if closed {
                 return;
@@ -108,135 +104,17 @@ pub fn announce_resets(state: &AppState) {
     });
 }
 
-/// Adds the resets that passed to those pending, and announces what it can; says whose quotas changed.
-async fn announce_passed(
-    state: &AppState,
-    pending: &mut Vec<Reset>,
-    passed: Vec<(String, Reset)>,
-    now: DateTime<Utc>,
-) -> BTreeSet<(String, Uuid)> {
-    let mut changed = BTreeSet::new();
-    for (owner, reset) in passed {
-        changed.insert((owner, reset.credential));
-        pending.push(reset);
-    }
-    announce_pending(&state.db, pending, now, |event| {
-        state.events.emit_unattached(event)
-    })
-    .await;
-    changed
-}
-
-/// The resets that passed after `since`, up to `now`, with whose quota each is: read from the quotas as they stood at
-/// `since`, so one stored meanwhile by any replica counts.
-async fn passed_since(
-    db: &sqlx::PgPool,
-    since: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> sqlx::Result<Vec<(String, Reset)>> {
-    let was = all(db, since).await?;
-    Ok(due(&was, now)
-        .flat_map(|(owner, quota)| {
-            passed(owner, quota, now)
-                .into_iter()
-                .map(|(what, at, event)| {
-                    let reset = Reset {
-                        credential: quota.credential_id,
-                        what,
-                        at,
-                        event,
-                    };
-                    (owner.clone(), reset)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect())
-}
-
-/// How often it plans again regardless: another replica's poll may have stored a reset this one wasn't told of.
+/// How often it looks again regardless: another replica's poll may have stored a reset this one wasn't told of.
 const REPLAN: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How soon resets it couldn't record as announced are tried again.
-const RETRY_RESETS: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// A reset that passed, to announce once it's recorded.
-struct Reset {
-    credential: Uuid,
-    what: String,
-    at: DateTime<Utc>,
-    event: Event,
-}
-
-/// Records each pending reset as announced, and announces those this replica is the first to record. Keeps those it
-/// couldn't record, to try again, for a day: receipts go after a week, and a retry after that could announce twice.
-async fn announce_pending(
-    db: &sqlx::PgPool,
-    pending: &mut Vec<Reset>,
-    now: DateTime<Utc>,
-    mut emit: impl FnMut(Event),
-) {
-    let mut kept = Vec::new();
-    for reset in pending.drain(..) {
-        match reset_announced(db, reset.credential, &reset.what, reset.at).await {
-            Ok(true) => emit(reset.event),
-            Ok(false) => {}
-            Err(_) if reset.at < now - chrono::Duration::days(1) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "recording a quota reset as announced; trying again");
-                kept.push(reset);
-            }
-        }
+/// The event a reset that passed is announced by: a window starting over, or a limit ending.
+fn reset_event(reset: &DueReset) -> Event {
+    let (owner, id, kind, name) = (&reset.owner, reset.credential_id, &reset.kind, &reset.name);
+    if reset.what == LIMIT {
+        events::quota_limited(owner, id, kind, name, false, "reset", None)
+    } else {
+        events::quota_reset(owner, id, kind, name, &reset.what)
     }
-    *pending = kept;
-}
-
-/// The planned quotas a reset of which has passed by `now`.
-fn due(planned: &[(String, Quota)], now: DateTime<Utc>) -> impl Iterator<Item = &(String, Quota)> {
-    planned
-        .iter()
-        .filter(move |(_, quota)| next_reset(quota).is_some_and(|at| at <= now))
-}
-
-/// What a planned quota's resets that passed by `now` were: each window starting over, and its limit ending.
-/// Each with what reset (the window, or `limit`) and when, which it's announced once by.
-fn passed(owner: &str, quota: &Quota, now: DateTime<Utc>) -> Vec<(String, DateTime<Utc>, Event)> {
-    let over = |at: &Option<String>| {
-        at.as_deref()
-            .and_then(|at| at.parse::<DateTime<Utc>>().ok())
-            .filter(|at| *at <= now)
-    };
-    let (id, kind, name) = (quota.credential_id, &quota.kind, &quota.name);
-    let mut passed: Vec<_> = quota
-        .windows
-        .iter()
-        .filter_map(|w| {
-            let at = over(&w.resets_at)?;
-            Some((
-                w.window.clone(),
-                at,
-                events::quota_reset(owner, id, kind, name, &w.window),
-            ))
-        })
-        .collect();
-    if quota.limited
-        && let Some(at) = over(&quota.resets_at)
-    {
-        let event = events::quota_limited(owner, id, kind, name, false, "reset", None);
-        passed.push(("limit".to_owned(), at, event));
-    }
-    passed
-}
-
-/// The earliest reset a quota still has to come: its limit's end, or a window's.
-fn next_reset(quota: &Quota) -> Option<DateTime<Utc>> {
-    let parse = |at: &Option<String>| {
-        at.as_deref()
-            .and_then(|at| at.parse::<DateTime<Utc>>().ok())
-    };
-    std::iter::once(parse(&quota.resets_at))
-        .chain(quota.windows.iter().map(|w| parse(&w.resets_at)))
-        .flatten()
-        .min()
 }
 
 /// Tells whoever follows quotas that a credential's changed.
@@ -405,34 +283,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_passed_reset_is_an_event_for_each_window_and_the_limit() {
-        let mut limited = quota("work", 1.0);
-        limited.limited = true;
-        limited.resets_at = Some("2026-11-03T12:00:00Z".into());
-        limited.windows.push(QuotaWindow {
-            window: "seven_day".into(),
-            utilization: Some(0.5),
-            resets_at: Some("2026-11-08T00:00:00Z".into()),
-            status: QuotaStatus::Allowed,
-        });
-        assert!(passed("dev", &limited, at("2026-11-03T11:59:00Z")).is_empty());
-
-        let passed = passed("dev", &limited, at("2026-11-03T12:00:01Z"));
-        let what: Vec<_> = passed
-            .iter()
-            .map(|(what, at, _)| (what.as_str(), *at))
-            .collect();
-        let noon = at("2026-11-03T12:00:00Z");
-        assert_eq!(what, [("five_hour", noon), ("limit", noon)]);
-        let events: Vec<_> = passed.iter().map(|(_, _, e)| e.attributes()).collect();
-        assert_eq!(events.len(), 2, "the five-hour window and the limit");
-        assert_eq!(events[0]["sloppod.quota.window"].as_str(), "five_hour");
-        assert_eq!(events[0]["sloppod.credential.owner"].as_str(), "dev");
-        assert_eq!(events[0]["sloppod.credential.name"].as_str(), "work");
-        assert_eq!(events[1]["sloppod.quota.why"].as_str(), "reset");
-    }
-
     #[tokio::test]
     async fn a_quota_change_reaches_its_owner_s_connections_and_no_one_else_s() {
         let quotas = Quotas::new().unwrap();
@@ -482,91 +332,20 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_that_passed_before_a_change_woke_it_is_still_announced() {
-        // Account A's window resets at noon; a report for account B wakes the task half a second later, inside the
-        // second it would have slept past the reset.
-        let a = ("dev".to_owned(), quota("a", 0.9));
-        let mut b = ("dev".to_owned(), quota("b", 0.1));
-        b.1.credential_id = Uuid::from_u128(2);
-        b.1.windows[0].resets_at = Some("2026-11-03T15:00:00Z".into());
-        let planned = [a, b];
-        let woken = at("2026-11-03T12:00:00.500Z");
-        let due: Vec<_> = due(&planned, woken).map(|(_, q)| q.name.as_str()).collect();
-        assert_eq!(due, ["a"]);
-        assert_eq!(super::due(&planned, at("2026-11-03T11:59:59Z")).count(), 0);
-    }
-
-    #[test]
-    fn the_next_reset_is_the_earliest_still_to_come() {
-        let mut limited = quota("work", 1.0);
-        assert_eq!(next_reset(&limited), Some(at("2026-11-03T12:00:00Z")));
-        limited.resets_at = Some("2026-11-03T11:00:00Z".into());
-        assert_eq!(next_reset(&limited), Some(at("2026-11-03T11:00:00Z")));
-        limited.resets_at = None;
-        limited.windows[0].resets_at = None;
-        assert_eq!(next_reset(&limited), None);
-    }
-
-    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
-    async fn a_reset_it_couldnt_record_is_announced_once_the_database_is_back(db: sqlx::PgPool) {
-        let now = Utc::now();
-        let credential = Uuid::now_v7();
-        let reset = || Reset {
-            credential,
-            what: "five_hour".into(),
-            at: now,
-            event: events::quota_reset("dev", credential, CLAUDE, "work", "five_hour"),
+    fn a_reset_is_announced_as_its_window_starting_over_or_its_limit_ending() {
+        let reset = |what: &str| DueReset {
+            credential_id: Uuid::nil(),
+            owner: "dev".into(),
+            kind: CLAUDE.into(),
+            name: "work".into(),
+            what: what.into(),
+            resets_at: at("2026-11-03T12:00:00Z"),
         };
-        let down = sqlx::postgres::PgPoolOptions::new()
-            .connect_with((*db.connect_options()).clone())
-            .await
-            .unwrap();
-        down.close().await;
-        let mut announced = 0;
-        let mut pending = vec![reset()];
-        announce_pending(&down, &mut pending, now, |_| announced += 1).await;
-        assert_eq!((announced, pending.len()), (0, 1), "kept to try again");
-
-        announce_pending(&db, &mut pending, now, |_| announced += 1).await;
-        assert_eq!((announced, pending.len()), (1, 0));
-        // Another replica that saw it too doesn't announce it again.
-        let mut other = vec![reset()];
-        announce_pending(&db, &mut other, now, |_| announced += 1).await;
-        assert_eq!((announced, other.len()), (1, 0));
-    }
-
-    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
-    async fn a_reset_another_replica_stored_is_found_after_it_passes(db: sqlx::PgPool) {
-        // This replica last looked at `since`; the poller, on another replica, stored a window resetting a minute later
-        // and stopped before it passed.
-        let since = Utc::now();
-        let credential = sloppod_db::test_util::credential(&db, "dev", "claude").await;
-        let observation = Observation {
-            observed_at: since + chrono::Duration::seconds(5),
-            limited: false,
-            resets_at: None,
-            windows: [(
-                "five_hour".to_owned(),
-                Window {
-                    utilization: Some(0.9),
-                    resets_at: Some(since + chrono::Duration::minutes(1)),
-                    status: QuotaStatus::Allowed,
-                },
-            )]
-            .into(),
-        };
-        store(&db, credential, &observation).await.unwrap();
-        let before = passed_since(&db, since, since + chrono::Duration::seconds(30))
-            .await
-            .unwrap();
-        assert!(before.is_empty(), "not yet");
-        let after = passed_since(&db, since, since + chrono::Duration::minutes(2))
-            .await
-            .unwrap();
-        let found: Vec<_> = after
-            .iter()
-            .map(|(owner, r)| (owner.as_str(), r.credential, r.what.as_str()))
-            .collect();
-        assert_eq!(found, [("dev", credential, "five_hour")]);
+        let window = reset_event(&reset("five_hour")).attributes();
+        assert_eq!(window["sloppod.quota.window"].as_str(), "five_hour");
+        assert_eq!(window["sloppod.credential.owner"].as_str(), "dev");
+        assert_eq!(window["sloppod.credential.name"].as_str(), "work");
+        let limit = reset_event(&reset(LIMIT)).attributes();
+        assert_eq!(limit["sloppod.quota.why"].as_str(), "reset");
     }
 }

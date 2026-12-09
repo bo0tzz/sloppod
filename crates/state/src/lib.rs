@@ -120,15 +120,12 @@ impl Inner {
     }
 
     /// (Re)writes the egress listener; its certificate has to cover every intercepted host.
-    /// Under the listener job's lease taken at `epoch` (ADR 38); says whether it wrote it, which it doesn't once a newer
-    /// lease has.
-    pub async fn install_listener(&self, epoch: i64) -> anyhow::Result<bool> {
+    pub async fn install_listener(&self) -> anyhow::Result<()> {
         self.cilium
             .install_listener(
                 &self.policies.hosts(),
                 self.authz_addr,
                 &self.config.envoy_trusted_ca,
-                epoch,
             )
             .await
     }

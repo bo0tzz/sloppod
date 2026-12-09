@@ -282,6 +282,7 @@ pub async fn store_under(
     .bind(state.observed_at)
     .execute(&mut *tx)
     .await?;
+    plan_resets(&mut tx, credential, &state).await?;
     tx.commit().await?;
     Ok((was != is).then_some(is))
 }
@@ -355,27 +356,119 @@ pub async fn list(db: &PgPool, owner: &str, now: DateTime<Utc>) -> sqlx::Result<
     Ok(rows.into_iter().map(|row| row.into_quota(now)).collect())
 }
 
-/// Records that a quota's reset (`what`: a window, or `limit`) at `resets_at` is announced; says whether this is the
-/// first to, which announces it. Receipts a week old are dropped as it goes.
-pub async fn reset_announced(
-    db: &PgPool,
+/// What a limit's end is kept as among a credential's resets; the others are its windows.
+pub const LIMIT: &str = "limit";
+
+/// Keeps a credential's next resets as its quota, just stored, says (ADR 38): each window's, and its limit's end while
+/// it's limited. A limit lifted before its end has no reset to announce.
+async fn plan_resets(
+    tx: &mut sqlx::PgConnection,
+    credential: Uuid,
+    state: &State,
+) -> sqlx::Result<()> {
+    for (window, kept) in &state.windows.0 {
+        if let Some(at) = kept.window.resets_at {
+            keep_reset(&mut *tx, credential, window, at).await?;
+        }
+    }
+    match limit_ends(state.limited, state.resets_at, state.observed_at) {
+        Some(at) if state.limited => keep_reset(&mut *tx, credential, LIMIT, at).await?,
+        _ => {
+            sqlx::query(
+                "delete from quota_resets where credential_id = $1 and what = $2 and announced_at is null \
+                 and resets_at > now()",
+            )
+            .bind(credential)
+            .bind(LIMIT)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps `what`'s next reset at `at`. One that's due and not yet announced stays until it is; one announced is
+/// replaced by the next period's, a minute past it at least, so a report that says the same reset a little
+/// differently (ChatGPT's say how long until it) isn't announced again.
+async fn keep_reset(
+    tx: &mut sqlx::PgConnection,
     credential: Uuid,
     what: &str,
-    resets_at: DateTime<Utc>,
-) -> sqlx::Result<bool> {
-    sqlx::query("delete from quota_resets_announced where resets_at < now() - interval '7 days'")
-        .execute(db)
-        .await?;
-    let first = sqlx::query(
-        "insert into quota_resets_announced (credential_id, what, resets_at) values ($1, $2, $3)
-         on conflict do nothing",
+    at: DateTime<Utc>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "insert into quota_resets (credential_id, what, resets_at) values ($1, $2, $3)
+         on conflict (credential_id, what) do update set resets_at = excluded.resets_at, announced_at = null
+         where (quota_resets.announced_at is null and quota_resets.resets_at > now())
+            or (quota_resets.announced_at is not null
+                and excluded.resets_at > quota_resets.resets_at + interval '1 minute')",
     )
     .bind(credential)
     .bind(what)
-    .bind(resets_at)
-    .execute(db)
+    .bind(at)
+    .execute(tx)
     .await?;
-    Ok(first.rows_affected() > 0)
+    Ok(())
+}
+
+/// A reset that passed, to announce, with whose account it is.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct DueReset {
+    pub credential_id: Uuid,
+    pub owner: String,
+    pub kind: String,
+    pub name: String,
+    /// The window, or [`LIMIT`].
+    pub what: String,
+    pub resets_at: DateTime<Utc>,
+}
+
+/// Takes the resets that passed by `now` and weren't announced yet, up to a day back, for the caller to announce.
+/// Each is taken once, by whichever replica asks first (ADR 38).
+pub async fn take_due_resets(db: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<DueReset>> {
+    sqlx::query_as(
+        "with due as (
+             update quota_resets set announced_at = $1
+             where announced_at is null and resets_at <= $1 and resets_at > $1 - interval '1 day'
+             returning credential_id, what, resets_at
+         )
+         select d.credential_id, c.owner, c.kind, c.name, d.what, d.resets_at
+         from due d join credentials c on c.id = d.credential_id
+         order by d.resets_at, d.credential_id, d.what",
+    )
+    .bind(now)
+    .fetch_all(db)
+    .await
+}
+
+/// When the next reset not yet announced is due, if any.
+pub async fn next_reset_due(
+    db: &PgPool,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<DateTime<Utc>>> {
+    sqlx::query_scalar(
+        "select min(resets_at) from quota_resets where announced_at is null and resets_at > $1 - interval '1 day'",
+    )
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+/// The credentials, with their owners, that had a reset after `since`, up to `now`, announced or not: whose quotas a
+/// replica tells its own UIs changed.
+pub async fn reset_between(
+    db: &PgPool,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Vec<(String, Uuid)>> {
+    sqlx::query_as(
+        "select distinct c.owner, r.credential_id from quota_resets r join credentials c on c.id = r.credential_id
+         where r.resets_at > $1 and r.resets_at <= $2",
+    )
+    .bind(since)
+    .bind(now)
+    .fetch_all(db)
+    .await
 }
 
 /// Every quota that has been reported, with its credential's owner, as it stands at `now`.
@@ -451,6 +544,7 @@ pub async fn mark_limited(db: &PgPool, credential: Uuid, now: DateTime<Utc>) -> 
     .bind(now + PROBE_AFTER)
     .execute(&mut *tx)
     .await?;
+    keep_reset(&mut tx, credential, LIMIT, now + PROBE_AFTER).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -674,26 +768,111 @@ mod tests {
         assert_eq!(after.windows[1].utilization, Some(0.7));
     }
 
+    fn report(observed_at: DateTime<Utc>, window_resets: DateTime<Utc>) -> Observation {
+        Observation {
+            observed_at,
+            limited: false,
+            resets_at: None,
+            windows: [(
+                "five_hour".to_owned(),
+                Window {
+                    utilization: Some(0.5),
+                    resets_at: Some(window_resets),
+                    status: QuotaStatus::Allowed,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    fn whats(due: &[DueReset]) -> Vec<(&str, DateTime<Utc>)> {
+        due.iter().map(|d| (d.what.as_str(), d.resets_at)).collect()
+    }
+
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-    async fn a_reset_is_announced_by_the_first_replica_to_record_it(db: PgPool) {
-        let (credential, at) = (Uuid::now_v7(), Utc::now());
+    async fn a_reset_is_taken_once_after_it_passes(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let at = now + Duration::minutes(10);
+        store(&db, credential, &report(now, at)).await.unwrap();
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(at));
         assert!(
-            reset_announced(&db, credential, "five_hour", at)
-                .await
-                .unwrap()
+            take_due_resets(&db, now).await.unwrap().is_empty(),
+            "not yet"
+        );
+        // A replica that only starts two hours after it still finds it.
+        let later = at + Duration::hours(2);
+        let due = take_due_resets(&db, later).await.unwrap();
+        assert_eq!(whats(&due), [("five_hour", at)]);
+        assert_eq!(
+            (due[0].owner.as_str(), due[0].credential_id),
+            ("dev", credential)
         );
         assert!(
-            !reset_announced(&db, credential, "five_hour", at)
-                .await
-                .unwrap(),
-            "another replica saw it too"
+            take_due_resets(&db, later).await.unwrap().is_empty(),
+            "another replica takes nothing"
         );
-        assert!(reset_announced(&db, credential, "limit", at).await.unwrap());
-        let next = at + Duration::hours(5);
+        assert_eq!(
+            reset_between(&db, now, later).await.unwrap(),
+            [("dev".to_owned(), credential)]
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_is_kept_when_the_next_period_is_stored_before_it_is_announced(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let passed = now - Duration::minutes(1);
+        store(&db, credential, &report(now - Duration::hours(2), passed))
+            .await
+            .unwrap();
+        // The poll that stored it reports the next period before anyone looked, and stops.
+        let next = now + Duration::hours(5);
+        store(&db, credential, &report(now, next)).await.unwrap();
+        assert_eq!(
+            whats(&take_due_resets(&db, now).await.unwrap()),
+            [("five_hour", passed)]
+        );
+        // The next report after it was announced plans the next period.
+        store(&db, credential, &report(now + Duration::seconds(1), next))
+            .await
+            .unwrap();
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(next));
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_reset_said_a_little_differently_is_announced_once(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        let at = now + Duration::minutes(10);
+        store(&db, credential, &report(now, at)).await.unwrap();
+        store(
+            &db,
+            credential,
+            &report(now + Duration::seconds(5), at + Duration::seconds(3)),
+        )
+        .await
+        .unwrap();
+        let later = at + Duration::minutes(1);
+        assert_eq!(take_due_resets(&db, later).await.unwrap().len(), 1);
+        assert!(take_due_resets(&db, later).await.unwrap().is_empty());
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_limit_lifted_before_its_end_has_no_reset_to_announce(db: PgPool) {
+        let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let credential = sloppod_db::test_util::credential(&db, "dev", CLAUDE).await;
+        assert!(mark_limited(&db, credential, now).await.unwrap());
+        let ends = now + PROBE_AFTER;
+        assert_eq!(next_reset_due(&db, now).await.unwrap(), Some(ends));
+        let mut lifted = report(now + Duration::seconds(1), now + Duration::hours(5));
+        lifted.windows.clear();
+        store(&db, credential, &lifted).await.unwrap();
         assert!(
-            reset_announced(&db, credential, "five_hour", next)
+            take_due_resets(&db, ends + Duration::minutes(1))
                 .await
                 .unwrap()
+                .is_empty()
         );
     }
 }

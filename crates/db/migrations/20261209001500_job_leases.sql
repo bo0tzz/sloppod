@@ -8,12 +8,22 @@ create table job_leases (
     claimed_at timestamptz not null default now()
 );
 
--- Each quota reset announced (ADR 38): every replica plans the resets and wakes for them, and the first to record one
--- here announces it, so it's announced once however many replicas saw it pass, and by whichever is alive. `what` is
--- the window, or `limit` for the end of a limit.
-create table quota_resets_announced (
-    credential_id uuid not null,
+-- Each credential's next quota resets (ADR 38): a window starting over, or `limit` for the end of a limit. Kept as
+-- quotas are stored, so a reset is announced once it passes by whichever replica looks first, even if the window was
+-- replaced by its next period meanwhile, or the replica that stored it is gone. `announced_at` says it was.
+create table quota_resets (
+    credential_id uuid not null references credentials (id) on delete cascade,
     what text not null,
     resets_at timestamptz not null,
-    primary key (credential_id, what, resets_at)
+    announced_at timestamptz,
+    primary key (credential_id, what)
 );
+
+-- The resets the quotas kept so far say are next.
+insert into quota_resets (credential_id, what, resets_at)
+select q.credential_id, w.key, (w.value ->> 'resets_at')::timestamptz
+from credential_quotas q, jsonb_each(q.windows) w
+where w.value ->> 'resets_at' is not null and exists (select 1 from credentials c where c.id = q.credential_id);
+insert into quota_resets (credential_id, what, resets_at)
+select q.credential_id, 'limit', q.resets_at from credential_quotas q
+where q.limited and q.resets_at is not null and exists (select 1 from credentials c where c.id = q.credential_id);

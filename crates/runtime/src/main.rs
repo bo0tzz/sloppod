@@ -309,16 +309,31 @@ async fn main() -> anyhow::Result<()> {
         })
     }));
     // The shared listener is written by the replica that holds its job (ADR 38), as it takes it: at startup, or later
-    // once the replica that held it is gone. At startup a failure fails the start, as before, so the replica isn't ready
-    // without it; a later write is tried again until it works.
-    let written = match jobs::take(&state.db, state.replica, jobs::Job::Listener).await {
-        Some(lease) => {
-            install_listener(&state, &lease)
-                .await
-                .context("installing the egress listener")?;
-            Some(lease.epoch)
+    // once the replica that held it is gone. At startup the replica waits until the listener is there, written by
+    // itself if it takes the job (a failure to write it fails the start, as before) or by the replica that holds it,
+    // so it isn't ready without it. A later write is tried again until it works.
+    let written = loop {
+        match jobs::Lease::try_take(&state.db, state.replica, jobs::Job::Listener).await {
+            Ok(Some(lease)) => {
+                if install_listener(&state, &lease)
+                    .await
+                    .context("installing the egress listener")?
+                {
+                    break Some(lease.epoch);
+                }
+            }
+            Ok(None) => match state.cilium.has_listener().await {
+                Ok(true) => break None,
+                Ok(false) => tracing::info!(
+                    "waiting for the replica that holds the listener's job to write it"
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "looking for the egress listener")
+                }
+            },
+            Err(e) => tracing::warn!(error = %e, "taking the egress listener's job; trying again"),
         }
-        None => None,
+        tokio::time::sleep(Duration::from_secs(5)).await;
     };
     {
         let state = state.clone();
@@ -329,12 +344,9 @@ async fn main() -> anyhow::Result<()> {
         jobs::RUNS.spawn(state.db.clone(), state.replica, schedule, move |lease| {
             let state = state.clone();
             async move {
-                // Not known to hold it: tried again if it still does, and taken by another if not.
-                if !lease.current().await {
-                    return false;
-                }
+                // Not written under it, or failed: tried again if it still holds it, and taken by another if not.
                 match install_listener(&state, &lease).await {
-                    Ok(()) => true,
+                    Ok(written) => written,
                     Err(e) => {
                         tracing::error!(error = %format!("{e:#}"), "installing the egress listener; trying again");
                         false
@@ -557,19 +569,25 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Writes the shared egress listener under the listener job's `lease` (ADR 38). One a newer lease wrote already is
-/// left as it is.
-async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Result<()> {
-    if state.install_listener(lease.epoch).await? {
-        tracing::info!(epoch = lease.epoch, "wrote the egress listener");
-    } else {
-        tracing::info!(
-            epoch = lease.epoch,
-            "the egress listener was written under a newer lease; left as it is"
-        );
+/// Writes the shared egress listener under the listener job's `lease` (ADR 38); says whether it did, which it doesn't
+/// once the lease is gone. The lease's row is held for the write, so no other replica can take the job over until the
+/// write is done: a writer that paused can't land its write after a newer holder's. It's held on a connection of its
+/// own, which goes with the process.
+async fn install_listener(state: &AppState, lease: &jobs::Lease) -> anyhow::Result<bool> {
+    let mut held = state.db.begin().await?;
+    if !lease.fence(&mut held).await? {
+        return Ok(false);
     }
-    Ok(())
+    tokio::time::timeout(LISTENER_WRITE, state.install_listener())
+        .await
+        .context("writing the egress listener timed out")??;
+    held.commit().await?;
+    tracing::info!(epoch = lease.epoch, "wrote the egress listener");
+    Ok(true)
 }
+
+/// How long writing the shared listener may hold its job's lease against a takeover.
+const LISTENER_WRITE: Duration = Duration::from_secs(30);
 
 /// Waits for the runtime to be told to stop, then lets model answers in flight finish (#461): a deploy would otherwise
 /// cut every one of them. The agents try a cut answer again, but that costs the tokens already spent on it. New ones

@@ -84,30 +84,14 @@ impl Cilium {
     /// Writes the shared config: the certificate the session listeners terminate TLS with, issued by the runtime's
     /// CA, the cluster their `ext_authz` reaches the runtime at `authz` by, and the one TLS is re-originated to the
     /// original destination by.
-    ///
-    /// Written under the lease of the job that writes it, taken at `epoch` (ADR 38), which the config records: a writer
-    /// whose lease is older than the one that last wrote it writes nothing, and says so (`false`). The write is
-    /// conditional on the config being as it was read, so two writers can't both pass the check and the older win.
     pub async fn install_listener(
         &self,
         hosts: &[String],
         authz: SocketAddr,
         trusted_ca: &str,
-        epoch: i64,
-    ) -> anyhow::Result<bool> {
-        let existing = self.envoy_configs.get_opt(SHARED).await?;
-        if existing
-            .as_ref()
-            .is_some_and(|config| written_at(config).is_some_and(|at| at > epoch))
-        {
-            return Ok(false);
-        }
+    ) -> anyhow::Result<()> {
         let (cert, key) = self.ca.issue(hosts)?;
-        let mut config = shared_config(&cert, &key, authz, trusted_ca);
-        config["metadata"]["annotations"][EPOCH] = json!(epoch.to_string());
-        if let Some(version) = existing.and_then(|config| config.metadata.resource_version) {
-            config["metadata"]["resourceVersion"] = json!(version);
-        }
+        let config = shared_config(&cert, &key, authz, trusted_ca);
         self.envoy_configs
             .patch(
                 SHARED,
@@ -115,22 +99,13 @@ impl Cilium {
                 &Patch::Apply(&config),
             )
             .await?;
-        Ok(true)
+        Ok(())
     }
-}
 
-/// The annotation on the shared config that records the epoch of the lease it was written under.
-const EPOCH: &str = "sloppod.dev/listener-epoch";
-
-/// The epoch of the lease the shared config was written under, if it says.
-fn written_at(config: &DynamicObject) -> Option<i64> {
-    config
-        .metadata
-        .annotations
-        .as_ref()?
-        .get(EPOCH)?
-        .parse()
-        .ok()
+    /// Whether the shared config is there, as another replica wrote it.
+    pub async fn has_listener(&self) -> anyhow::Result<bool> {
+        Ok(self.envoy_configs.get_opt(SHARED).await?.is_some())
+    }
 }
 
 /// The HTTP side of a session's listener: paths normalised, every request authorized by the runtime with the
@@ -757,17 +732,5 @@ mod tests {
             upstream["transport_socket"]["typed_config"]["max_session_keys"],
             0
         );
-    }
-
-    #[test]
-    fn the_shared_config_says_which_lease_wrote_it() {
-        let mut config = DynamicObject {
-            types: None,
-            metadata: Default::default(),
-            data: json!({}),
-        };
-        assert_eq!(written_at(&config), None, "written before leases");
-        config.metadata.annotations = Some([(EPOCH.to_owned(), "7".to_owned())].into());
-        assert_eq!(written_at(&config), Some(7));
     }
 }

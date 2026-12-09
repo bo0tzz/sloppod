@@ -144,6 +144,11 @@ pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<
     // Claims for different jobs take turns, so replicas starting together each count the others' claims before
     // making their own; within one statement they would each see the same counts and all take one.
     let mut tx = db.begin().await?;
+    // A run recording under the lease holds its row (`Lease::fence`), and a paused one can hold it long: the claim gives
+    // up rather than wait, holding back every other claim, and is tried again.
+    sqlx::query("set local lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('sloppod.job_leases', 0))")
         .execute(&mut *tx)
         .await?;
@@ -401,6 +406,27 @@ mod tests {
         assert!(
             !holds_for(&db, "gauges", a, 1, ahead).await.unwrap(),
             "but another could take it within 10 s"
+        );
+    }
+
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_lease_recorded_under_cant_be_taken_until_the_record_is_done(db: PgPool) {
+        let (a, b) = (replica(&db).await, replica(&db).await);
+        let lease = Lease::take(&db, a, Job::Listener).await.unwrap();
+        let mut recording = db.begin().await.unwrap();
+        assert!(lease.fence(&mut recording).await.unwrap());
+        // `a` pauses mid-write, past its heartbeat.
+        lapse(&db, a).await;
+        assert!(
+            take(&db, Job::Listener.name(), b).await.is_err(),
+            "it gives up waiting"
+        );
+        recording.commit().await.unwrap();
+        assert_eq!(take(&db, Job::Listener.name(), b).await.unwrap(), Some(2));
+        let mut late = db.begin().await.unwrap();
+        assert!(
+            !lease.fence(&mut late).await.unwrap(),
+            "a's next record finds it gone"
         );
     }
 }
