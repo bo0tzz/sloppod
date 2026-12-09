@@ -162,9 +162,22 @@ export async function runAgent(c, { texts, textsPath, model, simModel }) {
   }
   const failed = join(mirror, '.simulator-failed');
   if (existsSync(failed)) throw new Error(`the simulated workspace failed: ${readFileSync(failed, 'utf8').slice(0, 300)}`);
-  // Every call of Claude Code's own tools went through the hook, which records each one it pointed at the copy: one it
-  // didn't (the hook failed to start, or timed out) ran unsimulated, and the run says nothing about the agent.
-  const unsimulated = calls.filter((c) => !passesThrough(c.tool) && !existsSync(join(mirror, '.simulated', c.id)));
+  // Every call of Claude Code's own tools went through the hook, which records each one it pointed at the copy. One it
+  // didn't record ran unsimulated, or was refused for want of the hook's permission (it failed to start, or timed out),
+  // and the run says nothing about the agent. Claude Code turns down a malformed call (an edit of a file not read yet)
+  // before any hook runs: that one is the agent's.
+  const refused = new Map();
+  for (const e of events) {
+    if (e.type !== 'user' || !Array.isArray(e.message?.content)) continue;
+    for (const b of e.message.content) {
+      if (b.type !== 'tool_result' || !b.is_error) continue;
+      refused.set(b.tool_use_id, typeof b.content === 'string' ? b.content : JSON.stringify(b.content));
+    }
+  }
+  const turnedDown = (id) => refused.has(id) && !/permission/i.test(refused.get(id));
+  const unsimulated = calls.filter(
+    (c) => !passesThrough(c.tool) && !turnedDown(c.id) && !existsSync(join(mirror, '.simulated', c.id)),
+  );
   if (unsimulated.length) throw new Error(`calls the simulated workspace didn't answer: ${unsimulated.map((c) => c.name).join(', ')}`);
   const init = events.find((e) => e.type === 'system' && e.subtype === 'init');
   const server = init?.mcp_servers?.find((m) => m.name === 'sloppod');
