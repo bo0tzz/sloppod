@@ -16,6 +16,7 @@ pub mod rebases;
 pub mod secrets;
 pub mod sources;
 pub mod spend;
+pub mod streams;
 pub mod users;
 pub mod webhooks;
 
@@ -98,6 +99,8 @@ pub struct Inner {
     pub fanout: fanout::Fanout,
     /// The connections this replica holds open, for its gauges.
     pub connections: connections::Connections,
+    /// Streams asked of session pods (ADR 34), awaiting their dial-backs.
+    pub dialbacks: streams::Dialbacks<axum::extract::ws::WebSocket>,
 }
 
 #[derive(Clone)]

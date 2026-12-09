@@ -8,6 +8,7 @@ mod guard;
 mod proxy;
 mod sealed;
 mod shutdown;
+mod streams;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const SYSTEM_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(version, about)]
 struct Args {
     #[arg(long, env = "SLOPPOD_URL")]
@@ -62,7 +63,7 @@ enum Ending {
     Terminate,
 }
 
-type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type Sink = SplitSink<Socket, Message>;
 
 /// How long the link may be silent before it counts as dead; the runtime pings every 20 s.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -195,7 +196,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-fn link_url(base: &str) -> String {
+fn ws_url(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
     let base = base
         .strip_prefix("https://")
@@ -205,7 +206,7 @@ fn link_url(base: &str) -> String {
                 .map(|rest| format!("ws://{rest}"))
         })
         .unwrap_or_else(|| base.to_owned());
-    format!("{base}{PATH}")
+    format!("{base}{path}")
 }
 
 /// The host and port to open the link's connection to, with an IPv6 literal's brackets taken off.
@@ -241,13 +242,12 @@ async fn closed(stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStrea
     }
 }
 
-async fn run(
-    args: &Args,
-    agent: &mut Option<Agent>,
-    terminate: &mut tokio::signal::unix::Signal,
-) -> anyhow::Result<Ending> {
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Opens a WebSocket to `path` on the runtime, with the pod's token: the link, or a stream dialled back.
+async fn connect(args: &Args, path: &str) -> anyhow::Result<Socket> {
     let token = std::fs::read_to_string(&args.token_file).context("reading the pod's token")?;
-    let mut request = link_url(&args.url).into_client_request()?;
+    let mut request = ws_url(&args.url, path).into_client_request()?;
     request
         .headers_mut()
         .insert("authorization", format!("Bearer {}", token.trim()).parse()?);
@@ -264,6 +264,15 @@ async fn run(
     )
     .await
     .context("the handshake timed out")??;
+    Ok(socket)
+}
+
+async fn run(
+    args: &Args,
+    agent: &mut Option<Agent>,
+    terminate: &mut tokio::signal::unix::Signal,
+) -> anyhow::Result<Ending> {
+    let socket = connect(args, PATH).await?;
     let (mut sink, mut stream) = socket.split();
     heartbeat();
 
@@ -284,6 +293,7 @@ async fn run(
             restart: true,
             git_identities: true,
             write_files: true,
+            streams: true,
         },
     )
     .await?;
@@ -355,6 +365,8 @@ async fn run(
     // Whether this link was told that the endpoints the agent started without answer now.
     let mut late_told = false;
     // Results of commands the runtime asked to run, sent back on this link.
+    // Streams that couldn't be opened, said on this link.
+    let (failed_tx, mut failed) = tokio::sync::mpsc::unbounded_channel::<FromSupervisor>();
     let (results_tx, mut results) =
         tokio::sync::mpsc::unbounded_channel::<(u64, Result<String, String>)>();
     // Checkout reports, made off the loop since git may take a while; with whether the runtime asked for them.
@@ -447,6 +459,32 @@ async fn run(
                                 break Event::LinkEnded;
                             }
                         }
+                        Ok(ToSupervisor::OpenStream { id, target }) => {
+                            let (args, failed) = (args.clone(), failed_tx.clone());
+                            tokio::spawn(async move {
+                                let opened = match streams::open(&args.workdir, &target).await {
+                                    Ok(opened) => opened,
+                                    Err(reason) => {
+                                        tracing::info!(%id, ?target, %reason, "a stream couldn't be opened");
+                                        let _ = failed.send(FromSupervisor::StreamFailed { id, reason });
+                                        return;
+                                    }
+                                };
+                                let path = format!("{}/{id}", sloppod_protocol::link::STREAM_PATH);
+                                let socket = match connect(&args, &path).await {
+                                    Ok(socket) => socket,
+                                    Err(e) => {
+                                        let reason = format!("the session's pod couldn't dial the stream back: {e:#}");
+                                        tracing::warn!(%id, %reason, "a stream wasn't dialled back");
+                                        let _ = failed.send(FromSupervisor::StreamFailed { id, reason });
+                                        return;
+                                    }
+                                };
+                                if let Err(e) = streams::carry(socket, opened).await {
+                                    tracing::warn!(%id, error = format!("{e:#}"), "a stream failed");
+                                }
+                            });
+                        }
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
@@ -454,6 +492,11 @@ async fn run(
                     Some(Ok(_)) => {}
                 }
             },
+            Some(message) = failed.recv() => {
+                if send(&mut sink, &message).await.is_err() {
+                    break Event::LinkEnded;
+                }
+            }
             Some(report) = checkouts.recv() => {
                 if send(&mut sink, &report).await.is_err() {
                     break Event::LinkEnded;
@@ -1628,7 +1671,14 @@ mod tests {
     #[test]
     fn the_link_connects_to_the_urls_host_and_port() {
         let addr = |url: &str| {
-            link_addr(&link_url(url).into_client_request().unwrap().uri().clone()).unwrap()
+            link_addr(
+                &ws_url(url, PATH)
+                    .into_client_request()
+                    .unwrap()
+                    .uri()
+                    .clone(),
+            )
+            .unwrap()
         };
         assert_eq!(addr("http://sloppod:8081"), ("sloppod".into(), 8081));
         assert_eq!(addr("http://sloppod"), ("sloppod".into(), 80));
