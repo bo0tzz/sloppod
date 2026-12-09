@@ -6,7 +6,7 @@
 //! a restart neither repeats nor misses a change. It checks a pull request at GitHub's delivery about it (#204), and
 //! polls it every minute, or every five once its repository's deliveries arrive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
 
+use sloppod_db::claims::{self, kinds};
 use sloppod_db::db;
+use sloppod_db::notices::{Receipt, fingerprint};
 pub use sloppod_github::names::{TELL_THE_USER, pull_ref, pull_url};
 use sloppod_state::AppState;
 use sloppod_state::webhooks::Hints;
@@ -272,7 +274,13 @@ async fn poll(
             .iter()
             .any(|pull| pull.repo == *repo && pull.number == *number)
     });
+    // One watch per pull request: of two proposals that came to the same one, the later's, listed first.
+    let mut due = Vec::new();
+    let mut keys = HashSet::new();
     for pull in watched {
+        if !keys.insert(watch_key(&pull)) {
+            continue;
+        }
         let key = (pull.repo.clone(), pull.number);
         if !state.github_events.due(
             hints,
@@ -284,24 +292,111 @@ async fn poll(
             continue;
         }
         checked.insert(key, Instant::now());
-        let span = sloppod_github::acting_span(&pull.session_id.to_string(), None);
-        match check(state, &pull).instrument(span).await {
-            Ok(()) => {
-                if let Some(count) = failures.worked(&pull.repo, pull.number) {
-                    tracing::info!(repo = %pull.repo, number = pull.number, failed = count, "checking a pull request works again");
+        due.push(pull);
+    }
+    // Each claimed, and what was last seen of it read again under its claim, so another replica watching too checks
+    // others, and neither tells a change the other already told (ADR 38).
+    let list = |only: Option<String>| {
+        let due = &due;
+        async move { current(&state.db, due, only).await }
+    };
+    let failures = std::sync::Mutex::new(failures);
+    let (db, replica) = (&state.db, state.replica);
+    claims::each_claimed(db, replica, kinds::PULL_WATCH, list, watch_key, |pull, claim| {
+        let failures = &failures;
+        async move {
+            let span = sloppod_github::acting_span(&pull.session_id.to_string(), None);
+            let checked = check(state, &pull, claim).instrument(span).await;
+            let mut failures = failures.lock().unwrap();
+            match checked {
+                Ok(()) => {
+                    if let Some(count) = failures.worked(&pull.repo, pull.number) {
+                        tracing::info!(repo = %pull.repo, number = pull.number, failed = count, "checking a pull request works again");
+                    }
+                }
+                Err(e) if failures.failed(&pull.repo, pull.number) => {
+                    tracing::warn!(repo = %pull.repo, number = pull.number, error = %e, "checking a pull request keeps failing; its session isn't told what changes")
+                }
+                Err(e) => {
+                    tracing::debug!(repo = %pull.repo, number = pull.number, error = %e, "checking a pull request")
                 }
             }
-            Err(e) if failures.failed(&pull.repo, pull.number) => {
-                tracing::warn!(repo = %pull.repo, number = pull.number, error = %e, "checking a pull request keeps failing; its session isn't told what changes")
-            }
-            Err(e) => {
-                tracing::debug!(repo = %pull.repo, number = pull.number, error = %e, "checking a pull request")
-            }
         }
-    }
+    })
+    .await;
 }
 
-async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
+/// What a watched pull request's claim is under.
+fn watch_key(pull: &db::WatchedPull) -> String {
+    format!("{}#{}", pull.repo, pull.number)
+}
+
+/// The receipt of what changed on a watched pull request, from what was seen `before` (saved at `observed_at`) to
+/// what's seen `now`, under `claim`: the same for that change however many workers tell it from the same saved
+/// observation, and new once another is saved, so the same change coming round again later is told again.
+fn change_receipt(
+    pull: &db::WatchedPull,
+    claim: i64,
+    before: Option<&Seen>,
+    now: &Seen,
+) -> anyhow::Result<Receipt> {
+    let since = pull
+        .observed_at
+        .map(|at| at.to_rfc3339())
+        .unwrap_or_default();
+    let before = serde_json::to_string(&before)?;
+    let now = serde_json::to_string(now)?;
+    let notice = fingerprint(&[&watch_key(pull), &since, &before, &now]);
+    Ok(Receipt::claimed(kinds::PULL_WATCH, claim, notice))
+}
+
+/// The watches of `due` as [`claims::each_claimed`] lists them: all of them, or only the one `only` names with what
+/// was last seen of it read again, and none if it isn't open any more.
+async fn current(
+    db: &sqlx::PgPool,
+    due: &[db::WatchedPull],
+    only: Option<String>,
+) -> anyhow::Result<Vec<db::WatchedPull>> {
+    let Some(only) = only else {
+        return Ok(due.to_vec());
+    };
+    let Some(mut pull) = due.iter().find(|pull| watch_key(pull) == only).cloned() else {
+        return Ok(Vec::new());
+    };
+    let observed = db::pull_watch_observed(db, &pull.repo, pull.number).await?;
+    (pull.observed, pull.observed_at) = observed.unzip();
+    let open = pull
+        .observed
+        .as_ref()
+        .is_none_or(|seen| seen["state"].as_str().is_none_or(|state| state == "OPEN"));
+    Ok(if open { vec![pull] } else { Vec::new() })
+}
+
+/// Saves what was seen of a watched pull request under the claim it was checked under, so a stale worker doesn't set
+/// back what a newer one saw.
+async fn save(
+    db: &sqlx::PgPool,
+    pull: &db::WatchedPull,
+    claim: i64,
+    seen: &Seen,
+) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    if !claims::holds(&mut tx, kinds::PULL_WATCH, &watch_key(pull), claim).await? {
+        anyhow::bail!("its claim lapsed before what it saw was saved");
+    }
+    db::save_pull_watch(
+        &mut *tx,
+        &pull.repo,
+        pull.number,
+        pull.session_id,
+        &serde_json::to_value(seen)?,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
     // Watched as whoever the session acts as on the repository (ADR 29), which can read it.
     let credential = db::get_session(&state.db, pull.session_id)
         .await?
@@ -398,25 +493,27 @@ async fn check(state: &AppState, pull: &db::WatchedPull) -> anyhow::Result<()> {
             }
         }
     }
-    // Told before it's saved: a restart in between tells it again rather than never.
+    // Told before it's saved, so a restart in between doesn't lose it, and told once (ADR 38): it's queued only while
+    // the claim is current, under a receipt for this change from what was seen before, so a worker that tells it again
+    // after its claim lapsed, or after one that died before saving, has its copy dropped.
     if !changes.is_empty() {
         let texts: Vec<&str> = changes.iter().map(|c| c.text.as_str()).collect();
         let text = format!("sloppod: {}", texts.join(" "));
-        if changes.iter().any(|c| c.act) {
-            state.hub.notify(pull.session_id, text).await;
+        let receipt = change_receipt(pull, claim, before.as_ref(), &now)?;
+        let kept = if changes.iter().any(|c| c.act) {
+            state.hub.notify_once(pull.session_id, text, &receipt).await
         } else {
-            state.hub.notify_info(pull.session_id, text).await;
+            state
+                .hub
+                .notify_info_once(pull.session_id, text, &receipt)
+                .await
+        };
+        if !kept {
+            anyhow::bail!("its session's queue didn't keep what changed; told at the next check");
         }
     }
     if before.as_ref() != Some(&now) {
-        db::save_pull_watch(
-            &state.db,
-            &pull.repo,
-            pull.number,
-            pull.session_id,
-            &serde_json::to_value(&now)?,
-        )
-        .await?;
+        save(&state.db, pull, claim, &now).await?;
     }
     // Recorded once saved, so a restart doesn't record them twice.
     if let Some(result) = settled(before.as_ref(), &now) {
@@ -669,5 +766,112 @@ mod tests {
             "one failure wasn't warned about"
         );
         assert!(!failures.failed("o/r", 7), "counted afresh");
+    }
+
+    /// A pull request opened by an executed proposal of a new session's, for the watch.
+    async fn opened(db: &sqlx::PgPool, number: u64) -> uuid::Uuid {
+        use sloppod_protocol::api::ProposalStatus;
+        let s = sloppod_db::test_util::session(db, "dev").await;
+        let payload = json!({"repo": "o/r"});
+        let id = db::insert_proposal(db, s, "github.pr.create", ProposalStatus::Pending, &payload)
+            .await
+            .unwrap()
+            .id;
+        db::decide_proposal(db, id, ProposalStatus::Approved, &payload, None, "dev")
+            .await
+            .unwrap()
+            .unwrap();
+        let result = json!({"number": number});
+        db::finish_proposal(db, id, ProposalStatus::Executed, Some(&result), None)
+            .await
+            .unwrap();
+        s
+    }
+
+    /// Two replicas watching at once check a pull request once, and one whose claim lapsed while it read doesn't save
+    /// what it saw over what the replica that claimed it since saw (ADR 38).
+    #[sqlx::test(migrator = "sloppod_db::MIGRATOR")]
+    async fn two_replicas_watching_check_a_pull_request_once(db: sqlx::PgPool) {
+        // Two proposals that came to the same pull request, and another beside it in the same pass.
+        opened(&db, 7).await;
+        opened(&db, 7).await;
+        opened(&db, 8).await;
+        let list = |only: Option<String>| {
+            let db = db.clone();
+            async move { current(&db, &db::watched_pulls(&db).await?, only).await }
+        };
+        let acted =
+            sloppod_db::claims::test_util::two_runners(&db, kinds::PULL_WATCH, list, watch_key)
+                .await;
+        assert_eq!(
+            acted,
+            [("o/r#7".to_owned(), 1), ("o/r#8".to_owned(), 1)].into()
+        );
+
+        let pull = db::watched_pulls(&db).await.unwrap().remove(0);
+        let (old, new) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        for replica in [old, new] {
+            sloppod_db::replicas::register(&db, replica, None)
+                .await
+                .unwrap();
+        }
+        let key = [watch_key(&pull)];
+        let stale = claims::take(&db, kinds::PULL_WATCH, &key, old)
+            .await
+            .unwrap()[&key[0]];
+        sqlx::query(
+            "update runtime_replicas set heartbeat_at = now() - interval '1 minute' where id = $1",
+        )
+        .bind(old)
+        .execute(&db)
+        .await
+        .unwrap();
+        let current = claims::take(&db, kinds::PULL_WATCH, &key, new)
+            .await
+            .unwrap()[&key[0]];
+        let merged = Seen {
+            state: "MERGED".into(),
+            ..seen("SUCCESS", "MERGEABLE", 0)
+        };
+        save(&db, &pull, current, &merged).await.unwrap();
+        assert!(
+            save(&db, &pull, stale, &seen("FAILURE", "MERGEABLE", 0))
+                .await
+                .is_err()
+        );
+        let observed: serde_json::Value = sqlx::query_scalar(
+            "select observed from pull_watches where repo = 'o/r' and number = 7",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(observed["state"], "MERGED");
+
+        // What it tells is queued once: not under the stale claim, and not twice under the current one, as when a
+        // worker died after telling it and before saving what it saw.
+        use sloppod_db::notices::{Saved, save_queue_once};
+        let before = seen("SUCCESS", "MERGEABLE", 0);
+        let receipt = |claim| change_receipt(&pull, claim, Some(&before), &merged).unwrap();
+        let queue = [json!({"text": "merged"})];
+        let save = |claim| {
+            let receipt = receipt(claim);
+            let (db, queue, session) = (&db, &queue, pull.session_id);
+            async move { save_queue_once(db, session, queue, &receipt).await }
+        };
+        assert_eq!(save(stale).await.unwrap(), Saved::Stale);
+        assert_eq!(save(current).await.unwrap(), Saved::Kept);
+        assert_eq!(save(current).await.unwrap(), Saved::Duplicate);
+
+        // The same change coming round again, from an observation saved since, is told again.
+        let mut later = pull.clone();
+        later.observed_at = Some(chrono::Utc::now());
+        let again = change_receipt(&later, current, Some(&before), &merged).unwrap();
+        assert_ne!(again.notice_id(), receipt(current).notice_id());
+        assert_eq!(
+            save_queue_once(&db, pull.session_id, &queue, &again)
+                .await
+                .unwrap(),
+            Saved::Kept
+        );
     }
 }
