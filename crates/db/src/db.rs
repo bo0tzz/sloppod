@@ -3405,23 +3405,56 @@ pub async fn move_proposal(
     .await
 }
 
-/// Replaces the payload of a proposal in review, if it's still `before`: an author's update during a round, which
-/// mustn't overwrite what the runtime pinned meanwhile. `None` if it's no longer in review or its payload moved.
+/// Replaces the payload of a proposal in review, if it's still `before` and its round has no verdict yet, and marks
+/// the round edited: an author's update during a round, which mustn't overwrite what the runtime pinned meanwhile, or
+/// slip in after a verdict for what it said before. `None` if it's no longer in review, its round has a verdict, or
+/// its payload moved.
 pub async fn replace_payload_in_review(
     db: &PgPool,
     id: Uuid,
     before: &Value,
     after: &Value,
 ) -> sqlx::Result<Option<ProposalRow>> {
-    sqlx::query_as(AssertSqlSafe(format!(
-        "update proposals set payload = $3 where id = $1 and status = 'in_review' and payload = $2 \
-         returning {PROPOSAL_COLUMNS}"
-    )))
+    let mut tx = db.begin().await?;
+    // The proposal's lock first, as a verdict takes it, so a verdict recorded meanwhile is seen below.
+    let locked: Option<(Uuid,)> = sqlx::query_as(
+        "select id from proposals where id = $1 and status = 'in_review' and payload = $2 for update",
+    )
     .bind(id)
     .bind(before)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked.is_none() {
+        return Ok(None);
+    }
+    let edited =
+        sqlx::query("update reviews set edited = true where proposal_id = $1 and verdict is null")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    if edited == 0 {
+        return Ok(None);
+    }
+    let row = sqlx::query_as(AssertSqlSafe(format!(
+        "update proposals set payload = $2 where id = $1 returning {PROPOSAL_COLUMNS}"
+    )))
+    .bind(id)
     .bind(after)
-    .fetch_optional(db)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
+/// Whether the author updated the proposal during its running round.
+pub async fn running_round_edited(db: &PgPool, proposal: Uuid) -> sqlx::Result<bool> {
+    let edited: Option<bool> =
+        sqlx::query_scalar("select edited from reviews where proposal_id = $1 and verdict is null")
+            .bind(proposal)
+            .fetch_optional(db)
+            .await?;
+    Ok(edited.unwrap_or(false))
 }
 
 /// Sessions that could be parked to make room for a pod the cluster can't place (`room::check`): up and idle, quiet

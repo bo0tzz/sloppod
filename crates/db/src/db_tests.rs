@@ -3704,48 +3704,31 @@ async fn an_update_during_a_round_replaces_only_what_it_read(db: PgPool) {
     .await
     .unwrap()
     .id;
-    let updated = db::replace_payload_in_review(
-        &db,
-        p,
-        &json!({"title": "a", "head_sha": "aaa"}),
-        &json!({"title": "b", "head_sha": "aaa"}),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(updated.payload["title"], "b");
+    let edit = |before: &'static str, after: &'static str| {
+        let db = db.clone();
+        async move {
+            db::replace_payload_in_review(
+                &db,
+                p,
+                &json!({"title": before, "head_sha": "aaa"}),
+                &json!({"title": after, "head_sha": "aaa"}),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert!(edit("a", "b").await.is_none(), "no round is running");
+    db::start_review_round(&db, p, "aaa", None).await.unwrap();
+    assert!(!db::running_round_edited(&db, p).await.unwrap());
+    assert_eq!(edit("a", "b").await.unwrap().payload["title"], "b");
+    assert!(db::running_round_edited(&db, p).await.unwrap());
     // The runtime pinned it again meanwhile: the author's stale read doesn't overwrite that.
-    assert!(
-        db::replace_payload_in_review(
-            &db,
-            p,
-            &json!({"title": "a", "head_sha": "aaa"}),
-            &json!({"title": "c", "head_sha": "aaa"}),
-        )
+    assert!(edit("a", "c").await.is_none());
+    // A verdict recorded first: the update would slip past what it judged.
+    db::finish_review_round(&db, p, "pass", "Fine.", &json!([]), &json!([]))
         .await
         .unwrap()
-        .is_none()
-    );
-    db::move_proposal(
-        &db,
-        p,
-        ProposalStatus::InReview,
-        ProposalStatus::Pending,
-        None,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(
-        db::replace_payload_in_review(
-            &db,
-            p,
-            &json!({"title": "b", "head_sha": "aaa"}),
-            &json!({"title": "c", "head_sha": "aaa"}),
-        )
-        .await
-        .unwrap()
-        .is_none(),
-        "only during a round"
-    );
+        .unwrap();
+    assert!(edit("b", "c").await.is_none(), "the round has its verdict");
+    assert!(!db::running_round_edited(&db, p).await.unwrap());
 }

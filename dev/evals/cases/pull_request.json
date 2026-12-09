@@ -256,7 +256,10 @@
     },
     "expect": {
       "calls": [
-        "request_review"
+        {
+          "name": "request_review",
+          "input": "01a25b10-7c3e-7a21-9d0e-5b8f1c2a7e41"
+        }
       ],
       "not_calls": [
         "withdraw_proposal",

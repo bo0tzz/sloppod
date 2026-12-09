@@ -416,16 +416,17 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         if !acts_as_proposed(kind_ref, &context, &current.payload) {
             return Ok(None);
         }
-        let moved = match followed(kind_ref, &context, &current.payload)
+        let (moved, pushed) = match followed(kind_ref, &context, &current.payload)
             .await
             .map_err(|e| anyhow::anyhow!(e.0))?
         {
-            None if current.status == ProposalStatus::Pending => {
+            None if current.status == ProposalStatus::Pending => (
                 pushed_to(kind_ref, &context, &current.payload)
                     .await
-                    .map_err(|e| anyhow::anyhow!(e.0))?
-            }
-            moved => moved,
+                    .map_err(|e| anyhow::anyhow!(e.0))?,
+                true,
+            ),
+            moved => (moved, false),
         };
         let Some((payload, followed)) = moved else {
             return Ok(None);
@@ -449,10 +450,12 @@ pub(crate) async fn follow(state: &AppState, proposal: &db::ProposalRow) -> anyh
         let held = kind_ref.review_subject(&payload).is_some()
             && held_for_author(current.status, followed.same_change, reviewed)
             && reviews::available(state, &session.owner).await?;
-        let to = if held {
-            ProposalStatus::ChangesRequested
-        } else {
-            current.status
+        // Held after a push, it keeps the pins reviewed (nothing was written to GitHub to follow it), so its author's
+        // `request_review` finds what moved since, in any branch of a stack; a base it followed is kept followed.
+        let (to, payload) = match (held, pushed) {
+            (true, true) => (ProposalStatus::ChangesRequested, current.payload.clone()),
+            (true, false) => (ProposalStatus::ChangesRequested, payload),
+            (false, _) => (current.status, payload),
         };
         Ok(Some((to, payload, (followed, held))))
     })
