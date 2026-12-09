@@ -118,7 +118,8 @@ async fn setup(pool: PgPool) -> Setup {
         opens: AtomicUsize::new(0),
         woken: Mutex::default(),
     });
-    let previews = Previews::new(DOMAIN.into(), pool.clone(), pods.clone());
+    let previews = Previews::new(DOMAIN.into(), pool.clone(), pods.clone())
+        .rechecking(Duration::from_millis(100));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = previews.clone().router();
@@ -259,7 +260,7 @@ fn a_login_lands_only_on_its_own_host() {
 }
 
 #[test]
-fn only_same_origin_requests_get_through_but_navigations() {
+fn only_same_origin_requests_get_through_but_navigations_that_read() {
     let headers = |pairs: &[(&'static str, &'static str)]| {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
@@ -267,23 +268,47 @@ fn only_same_origin_requests_get_through_but_navigations() {
         }
         h
     };
-    assert!(!cross_origin(&headers(&[])));
-    assert!(!cross_origin(&headers(&[
+    let host = "705ea9ba665f-5173.preview.test";
+    let get = |pairs| cross_origin(&Method::GET, &headers(pairs), host);
+    let post = |pairs| cross_origin(&Method::POST, &headers(pairs), host);
+    assert!(!get(&[]));
+    assert!(!post(&[]));
+    assert!(!get(&[
         ("sec-fetch-site", "same-origin"),
         ("sec-fetch-mode", "cors")
-    ])));
-    assert!(!cross_origin(&headers(&[
+    ]));
+    assert!(!get(&[
         ("sec-fetch-site", "same-site"),
         ("sec-fetch-mode", "navigate")
-    ])));
-    assert!(cross_origin(&headers(&[
+    ]));
+    assert!(get(&[
         ("sec-fetch-site", "same-site"),
         ("sec-fetch-mode", "no-cors")
-    ])));
-    assert!(cross_origin(&headers(&[
+    ]));
+    assert!(get(&[
         ("sec-fetch-site", "cross-site"),
         ("sec-fetch-mode", "websocket")
-    ])));
+    ]));
+    // A form another origin posts here is a navigation, but a write: refused.
+    assert!(post(&[
+        ("sec-fetch-site", "same-site"),
+        ("sec-fetch-mode", "navigate")
+    ]));
+    assert!(!post(&[
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "navigate"),
+        ("origin", "https://705ea9ba665f-5173.preview.test"),
+    ]));
+    // Without Sec-Fetch-*, a write's Origin decides.
+    assert!(post(&[(
+        "origin",
+        "https://705ea9ba665f-5174.preview.test"
+    )]));
+    assert!(!post(&[(
+        "origin",
+        "https://705ea9ba665f-5173.preview.test"
+    )]));
+    assert!(!get(&[("origin", "https://elsewhere.test")]));
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -532,6 +557,19 @@ async fn a_websocket_is_carried_both_ways(pool: PgPool) {
         };
         assert_eq!(answer.as_str(), format!("echo {word}"));
     }
+
+    // Ending the user's logins closes the WebSocket their login opened, without either end closing it.
+    end_all(&s.pool, "dev").await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                None | Some(Err(_)) | Some(Ok(tungstenite::Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the WebSocket outlived its login");
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -575,6 +613,20 @@ async fn no_service_worker_is_registered_and_the_runtime_s_paths_are_its_own(poo
         .await
         .unwrap();
     assert_eq!(sibling.status(), StatusCode::FORBIDDEN);
+    // Nor post a form here: a navigation, but a write, which the login's SameSite=Lax cookie would go with.
+    let form = s
+        .client(&host)
+        .post(s.url(&host, "/upload"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, format!("https://{}", s.host(5174)))
+        .header("sec-fetch-site", "same-site")
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-user", "?1")
+        .body("a payload")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form.status(), StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
@@ -603,22 +655,37 @@ async fn a_parked_session_s_port_gets_a_page_with_a_wake_button_not_a_wake(pool:
     assert_eq!(s.pods.opens.load(Ordering::SeqCst), 0);
     assert!(s.pods.woken.lock().unwrap().is_empty());
 
-    // The form wakes it only from the host's own page.
-    let wake = |origin: String| {
-        s.client(&host)
+    // The form wakes it only when the user presses it on the host's own page: not from another origin, nor from a
+    // script of the app's own, which can post with the same Origin and cookie but not as a user-activated navigation.
+    let wake = |origin: String, mode: &'static str, user: bool| {
+        let request = s
+            .client(&host)
             .post(s.url(&host, WAKE))
             .header(header::COOKIE, &cookie)
             .header(header::ORIGIN, origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", mode)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body("path=%2Fapp%3Fx%3D1")
-            .send()
+            .body("path=%2Fapp%3Fx%3D1");
+        if user {
+            request.header("sec-fetch-user", "?1").send()
+        } else {
+            request.send()
+        }
     };
-    assert_eq!(
-        wake("https://evil.example".into()).await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
+    let own = format!("https://{host}");
+    for (origin, mode, user) in [
+        ("https://evil.example".to_owned(), "navigate", true),
+        (own.clone(), "cors", false),
+        (own.clone(), "navigate", false),
+    ] {
+        assert_eq!(
+            wake(origin, mode, user).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     assert!(s.pods.woken.lock().unwrap().is_empty());
-    let woke = wake(format!("https://{host}")).await.unwrap();
+    let woke = wake(own, "navigate", true).await.unwrap();
     assert_eq!(woke.status(), StatusCode::SEE_OTHER);
     assert_eq!(woke.headers()[header::LOCATION], "/app?x=1");
     assert_eq!(*s.pods.woken.lock().unwrap(), [s.session]);

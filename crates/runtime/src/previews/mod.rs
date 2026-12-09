@@ -46,6 +46,8 @@ const TOKEN_FOR: Duration = Duration::from_secs(30);
 const LOGIN_FOR: Duration = Duration::from_secs(12 * 60 * 60);
 /// How often preview traffic touches its session's `active_at`, at most.
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
+/// How often a login that opened a WebSocket is checked again, so ending it closes the WebSocket.
+const RECHECK: Duration = Duration::from_secs(30);
 /// The runtime's paths on a preview host.
 const OURS: &str = "/_sloppod/";
 const AUTH: &str = "/_sloppod/auth";
@@ -178,10 +180,13 @@ struct TokenRow {
 /// A login on a preview host: whose, for which session and host, and the UI that may frame it.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Login {
+    /// The SHA-256 of its cookie's value, hex.
+    pub id_hash: String,
     pub owner: String,
     pub session_id: Uuid,
     pub host: String,
     pub ui_origin: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Trades a token for a login on `host`, returning the cookie's value and where to land. The token is used up
@@ -248,6 +253,37 @@ pub async fn consume_token(
     Ok(Some((id, row.path)))
 }
 
+/// Whether a login still holds: unexpired, not ended, and its session still its owner's, not deleted or archived.
+pub async fn holds(db: &PgPool, login: &Login) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select exists (select 1 from preview_logins l join sessions s on s.id = l.session_id \
+         where l.id_hash = $1 and l.expires_at > now() and s.owner = l.owner \
+         and s.deleted_at is null and s.archived_at is null)",
+    )
+    .bind(&login.id_hash)
+    .fetch_one(db)
+    .await
+}
+
+/// Returns once `login` no longer holds: at its expiry, or at the first check after it was ended, which reads the
+/// database, so an ending on any replica counts. What a login opened for longer than a request, a WebSocket, ends then.
+pub async fn until_ended(previews: &Previews, login: &Login) {
+    loop {
+        let left = (login.expires_at - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left.min(previews.0.recheck)).await;
+        match holds(&previews.0.db, login).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => tracing::warn!(error = %e, "checking that a preview login still holds"),
+        }
+    }
+}
+
 /// Whether a session can have preview logins: not deleted or archived, which end them.
 fn previewable(session: &db::SessionRow) -> bool {
     session.deleted_at.is_none() && session.archived_at.is_none()
@@ -275,7 +311,7 @@ pub async fn login(
 ) -> sqlx::Result<Option<(Login, db::SessionRow)>> {
     for value in login_cookies(headers) {
         let found: Option<Login> = sqlx::query_as(
-            "select owner, session_id, host, ui_origin from preview_logins \
+            "select id_hash, owner, session_id, host, ui_origin, expires_at from preview_logins \
              where id_hash = $1 and expires_at > now()",
         )
         .bind(hash(value))
@@ -296,15 +332,23 @@ pub async fn login(
     Ok(None)
 }
 
-/// Whether a request that isn't a navigation comes from another origin, by `Sec-Fetch-Site`. SameSite is about site,
-/// not origin, so this is what keeps one preview host from making requests to another with the user's login. A
-/// browser that doesn't send it is let through.
-fn cross_origin(headers: &HeaderMap) -> bool {
+/// Whether a request comes from another origin than `host`'s own, by `Sec-Fetch-Site` and, for a write, `Origin`.
+/// SameSite is about site, not origin, so this is what keeps one preview host (or the UI) from using the user's login
+/// on another. Only a cross-origin navigation that reads (`GET`, `HEAD`) is let through: a link or the pane's frame.
+/// A form posted from another origin is a navigation too, and is refused. A browser that sends neither header is let
+/// through.
+fn cross_origin(method: &Method, headers: &HeaderMap, host: &str) -> bool {
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    match get("sec-fetch-site") {
+    let reads = matches!(*method, Method::GET | Method::HEAD);
+    let by_fetch = match get("sec-fetch-site") {
         None | Some("same-origin") => false,
-        Some(_) => get("sec-fetch-mode") != Some("navigate"),
-    }
+        Some(_) => !(reads && get("sec-fetch-mode") == Some("navigate")),
+    };
+    let writes = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let by_origin = writes
+        && get(header::ORIGIN.as_str())
+            .is_some_and(|origin| !origin.eq_ignore_ascii_case(&format!("https://{host}")));
+    by_fetch || by_origin
 }
 
 /// Why a session's port couldn't be reached.
@@ -360,6 +404,8 @@ pub struct Shared {
     db: PgPool,
     pods: Arc<dyn Pods>,
     pool: proxy::Pool,
+    /// How often a login that opened a WebSocket is checked again.
+    recheck: Duration,
     /// When preview traffic last touched each session's `active_at`.
     touched: Mutex<HashMap<Uuid, Instant>>,
 }
@@ -371,8 +417,17 @@ impl Previews {
             db,
             pods,
             pool: proxy::Pool::default(),
+            recheck: RECHECK,
             touched: Mutex::default(),
         }))
+    }
+
+    /// Checks logins that opened WebSockets this often rather than every 30 seconds.
+    #[cfg(test)]
+    pub fn rechecking(self, every: Duration) -> Self {
+        let mut shared = Arc::try_unwrap(self.0).ok().expect("not shared yet");
+        shared.recheck = every;
+        Self(Arc::new(shared))
     }
 
     /// The server for preview hosts: every path, every method.
@@ -442,7 +497,7 @@ async fn serve(State(previews): State<Previews>, request: Request) -> Response {
         Ok(None) => return refused(),
         Err(e) => return failed(e),
     };
-    if cross_origin(request.headers()) {
+    if cross_origin(request.method(), request.headers(), &host) {
         return (
             StatusCode::FORBIDDEN,
             "sloppod: a preview host takes requests from its own pages only",
@@ -546,15 +601,20 @@ async fn wake(previews: &Previews, host: &str, named: &Named, request: Request) 
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let own = format!("https://{host}");
-    let from_here = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|o| o.eq_ignore_ascii_case(&own));
-    if !from_here {
+    let (from_here, pressed) = {
+        let get = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok());
+        let from_here = get(header::ORIGIN.as_str()).is_some_and(|o| o.eq_ignore_ascii_case(&own));
+        // The user's own press of the button: a navigation the browser marks as user-activated. A script on the preview
+        // origin (the app, still open after its session parked) can post with the same Origin and cookie, but a `fetch`
+        // isn't a navigation and a form it submits by itself isn't user-activated, and it can't set these headers.
+        let pressed =
+            get("sec-fetch-mode") == Some("navigate") && get("sec-fetch-user") == Some("?1");
+        (from_here, pressed)
+    };
+    if !from_here || !pressed {
         return (
             StatusCode::FORBIDDEN,
-            "sloppod: only the parked page can wake the session",
+            "sloppod: only pressing Wake on the parked page wakes the session; or wake it from sloppod",
         )
             .into_response();
     }

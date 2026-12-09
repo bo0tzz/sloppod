@@ -601,11 +601,10 @@ pub async fn deleted_sessions(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Sess
     .await
 }
 
-/// Ends a session's preview logins and the tokens not yet used (ADR 34): deleting or archiving it leaves nothing to
-/// serve.
-pub async fn end_previews(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
-    let mut tx = db.begin().await?;
-    lock_session_previews(&mut tx, id).await?;
+/// Ends a session's preview logins and the tokens not yet used (ADR 34), in the transaction that deletes or archives
+/// it, under the lock trading a token takes for the session: they go with the change, or neither does.
+async fn end_previews(tx: &mut sqlx::PgConnection, id: Uuid) -> sqlx::Result<()> {
+    lock_session_previews(&mut *tx, id).await?;
     sqlx::query("delete from preview_tokens where session_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -614,7 +613,7 @@ pub async fn end_previews(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await
+    Ok(())
 }
 
 /// Holds, until the transaction ends, the lock that trading a token for a preview login takes for its owner: ending
@@ -642,11 +641,13 @@ pub async fn lock_session_previews(tx: &mut sqlx::PgConnection, id: Uuid) -> sql
 
 /// Marks a session deleted, ending its preview logins.
 pub async fn mark_deleted(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    end_previews(&mut tx, id).await?;
     sqlx::query("update sessions set deleted_at = now() where id = $1 and deleted_at is null")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
-    end_previews(db, id).await
+    tx.commit().await
 }
 
 /// Restores a deleted session, unless a purge has claimed it; returns whether it did.
@@ -1335,16 +1336,17 @@ pub async fn request_archive(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
 /// Records that a parked session was archived: what was released with its volume is gone, and what it used goes with
 /// it, its preview logins with it. Waking it clears this ([`set_unarchived`]).
 pub async fn set_archived(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
+    let mut tx = db.begin().await?;
+    end_previews(&mut tx, id).await?;
     sqlx::query(
         "update sessions set archived_at = now(), archive_requested_at = null, archive_started_at = null, \
          released_at = coalesce(released_at, now()), disk_used = null, disk_size = null, disk_seen_at = null, \
          checkouts = null, checkouts_complete = false, checkouts_final = false, checkouts_seen_at = null, status = null, status_at = null, updated_at = now() where id = $1",
     )
     .bind(id)
-    .execute(db)
-    .await
-    ?;
-    end_previews(db, id).await
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// A session placed again after its archive, or before an archive it was asked for, is an ordinary one again.

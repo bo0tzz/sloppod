@@ -306,12 +306,20 @@ pub async fn forward(
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
     {
         let upstream = hyper::upgrade::on(&mut response);
+        let previews = previews.clone();
+        let login = login.clone();
         tokio::spawn(async move {
             let (Ok(down), Ok(up)) = (downstream.await, upstream.await) else {
                 return;
             };
-            let _ =
-                tokio::io::copy_bidirectional(&mut TokioIo::new(down), &mut TokioIo::new(up)).await;
+            let (mut down, mut up) = (TokioIo::new(down), TokioIo::new(up));
+            // Only as long as the login that opened it: its expiry, or its ending, closes it.
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut down, &mut up) => {}
+                () = super::until_ended(&previews, &login) => {
+                    tracing::debug!(session = %login.session_id, "a preview WebSocket's login ended");
+                }
+            }
         });
     } else if !upgrade {
         let previews = previews.clone();
