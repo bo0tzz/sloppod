@@ -47,6 +47,7 @@ mod sources;
 mod spend;
 mod starting;
 mod storage;
+mod streams;
 mod subsessions;
 mod tags;
 mod telemetry;
@@ -247,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
         replica,
         fanout: sloppod_state::fanout::Fanout::new(outbox.clone()),
         connections: Default::default(),
+        dialbacks: Default::default(),
     }));
     // What's queued for a parked session's absent agent wakes the session: a message, or news it has to act on.
     let waker = state.clone();
@@ -467,6 +469,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             &format!("{}/{{name}}", sloppod_protocol::link::TRANSCRIPT_PATH),
             get(link::transcript),
+        )
+        .route(
+            &format!("{}/{{id}}", sloppod_protocol::link::STREAM_PATH),
+            get(streams::dialback),
         )
         .route("/mcp", post(mcp::handler).get(mcp::stream))
         .route(

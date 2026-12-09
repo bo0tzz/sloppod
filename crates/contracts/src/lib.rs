@@ -346,17 +346,71 @@ pub struct BadPath(pub String);
 /// something with a `/` in it stays one segment (memini's namespaces are written so); a policy whose upstream might
 /// split it refuses it itself.
 pub fn path_segments(path: &str) -> std::result::Result<Vec<String>, BadPath> {
+    segments_of(path, |raw| {
+        percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .map_err(|_| BadPath(format!("{path} isn't valid UTF-8")))
+    })
+}
+
+fn segments_of<'a>(
+    path: &'a str,
+    decode: impl Fn(&'a str) -> std::result::Result<std::borrow::Cow<'a, str>, BadPath>,
+) -> std::result::Result<Vec<String>, BadPath> {
     let mut segments = Vec::new();
     for raw in path.split('/').filter(|s| !s.is_empty()) {
-        let segment = percent_encoding::percent_decode_str(raw)
-            .decode_utf8()
-            .map_err(|_| BadPath(format!("{path} isn't valid UTF-8")))?;
+        let segment = decode(raw)?;
         if segment == "." || segment == ".." {
             return Err(BadPath(format!("{path} has a dot segment")));
         }
         segments.push(segment.into_owned());
     }
     Ok(segments)
+}
+
+/// Where a session pod's workspace volume is mounted.
+pub const WORKSPACE: &str = "/workspace";
+
+/// A file the agent names (ADR 34), as a path relative to the workspace root: the one way such a path is read, by the
+/// runtime when a tool names it and by the supervisor when it opens it. `path` is absolute under [`WORKSPACE`] or
+/// relative to `cwd`, the agent's working directory (itself absolute under it). Segments are split as
+/// [`path_segments`] splits them, but not percent-decoded, since this names a file and not a URL. A dot segment is
+/// refused rather than resolved. Where symlinks in the workspace lead is for the opener to confine.
+pub fn workspace_path(path: &str, cwd: &str) -> std::result::Result<String, BadPath> {
+    if path.is_empty() {
+        return Err(BadPath("no path given".to_owned()));
+    }
+    if path.contains('\0') {
+        return Err(BadPath(format!("{path:?} has a NUL byte in it")));
+    }
+    fn plain(raw: &str) -> std::result::Result<std::borrow::Cow<'_, str>, BadPath> {
+        Ok(std::borrow::Cow::Borrowed(raw))
+    }
+    fn under(absolute: &str) -> std::result::Result<Vec<String>, BadPath> {
+        let mut segments = segments_of(absolute, plain)?;
+        if !absolute.starts_with('/')
+            || segments.first().map(String::as_str) != Some(WORKSPACE.trim_start_matches('/'))
+        {
+            return Err(BadPath(format!(
+                "{absolute} isn't in the workspace ({WORKSPACE})"
+            )));
+        }
+        segments.remove(0);
+        Ok(segments)
+    }
+    let segments = if path.starts_with('/') {
+        under(path)?
+    } else {
+        let mut segments = under(cwd)?;
+        segments.extend(segments_of(path, plain)?);
+        segments
+    };
+    if segments.is_empty() {
+        return Err(BadPath(format!(
+            "{path} names the workspace itself, not a file in it"
+        )));
+    }
+    Ok(segments.join("/"))
 }
 
 impl HttpRequest {
@@ -1252,6 +1306,45 @@ mod path_tests {
             "/v1/%ff",
         ] {
             assert!(path_segments(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_path_is_confined_to_the_workspace() {
+        let cwd = "/workspace/repo";
+        assert_eq!(
+            workspace_path("/workspace/repo/out.png", cwd).unwrap(),
+            "repo/out.png"
+        );
+        assert_eq!(
+            workspace_path("docs//shot.png", cwd).unwrap(),
+            "repo/docs/shot.png"
+        );
+        assert_eq!(
+            workspace_path("/workspace/tmp/x", "/workspace/work").unwrap(),
+            "tmp/x"
+        );
+        // A file's name isn't a URL: `%2e%2e` is a name like any other, not `..`.
+        assert_eq!(workspace_path("%2e%2e/x", cwd).unwrap(), "repo/%2e%2e/x");
+        for refused in [
+            "../secret",
+            "a/../../etc/passwd",
+            "./x",
+            "/workspace/../etc/passwd",
+            "/etc/passwd",
+            "/workspacefoo/x",
+            "/proc/self/root/etc/passwd",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            "/workspace",
+            "/workspace/",
+            "",
+            "a\0b",
+        ] {
+            assert!(workspace_path(refused, cwd).is_err(), "{refused:?}");
+        }
+        // The working directory is held to the same rules.
+        for cwd in ["/etc", "workspace/repo", "/workspace/repo/.."] {
+            assert!(workspace_path("x", cwd).is_err(), "{cwd}");
         }
     }
 }

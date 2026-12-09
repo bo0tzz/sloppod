@@ -901,6 +901,46 @@ pub mod link {
     /// Where a supervisor fetches a transcript file the runtime has: `GET {TRANSCRIPT_PATH}/{name}`, with the pod's
     /// token, streamed.
     pub const TRANSCRIPT_PATH: &str = "/link/v1/transcript";
+    /// Where a supervisor dials back a stream the runtime asked for (`OpenStream`, ADR 34): a WebSocket at
+    /// `{STREAM_PATH}/{id}`, with the pod's token.
+    pub const STREAM_PATH: &str = "/link/v1/stream";
+
+    /// What a stream opens in the pod (ADR 34).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum StreamTarget {
+        /// A port on the pod's localhost: the stream carries bytes both ways as binary frames.
+        Port(u16),
+        /// A file in the workspace: the stream carries a [`FileHeader`] as a text frame, then, unless it's
+        /// unchanged, the file's bytes as binary frames, and closes.
+        File(FileRequest),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FileRequest {
+        /// Relative to the workspace root, as `sloppod_contracts::workspace_path` yields it.
+        pub path: String,
+        /// The copy the runtime has: if the file still matches it, only [`FileHeader::Unchanged`] is sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unless: Option<FileStamp>,
+    }
+
+    /// A file's size in bytes and its modification time in nanoseconds since the epoch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FileStamp {
+        pub size: u64,
+        pub mtime: i64,
+    }
+
+    /// A file stream's first frame.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum FileHeader {
+        /// The file matches `FileRequest::unless`; no bytes follow.
+        Unchanged,
+        /// The file as it is now; its bytes follow.
+        Changed(FileStamp),
+    }
     /// Where in the session's workdir the supervisor keeps `{"build": ...}` for the runtime it's connected to.
     pub const RUNTIME_INFO: &str = ".sloppod/runtime.json";
 
@@ -1113,6 +1153,13 @@ pub mod link {
             path: String,
             content: String,
         },
+        /// Open a stream (ADR 34): connect to the port, or open the file, then dial back to `{STREAM_PATH}/{id}`; or
+        /// answer `StreamFailed` if it can't. For a supervisor that said `streams`.
+        OpenStream {
+            id: Uuid,
+            #[serde(flatten)]
+            target: StreamTarget,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1141,6 +1188,9 @@ pub mod link {
             /// The supervisor writes sealed files into checkouts (`WriteFile`); older ones don't.
             #[serde(default)]
             write_files: bool,
+            /// The supervisor opens streams to ports and files when asked (`OpenStream`); older ones don't.
+            #[serde(default)]
+            streams: bool,
         },
         Status {
             message: String,
@@ -1229,6 +1279,12 @@ pub mod link {
             replaced: bool,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             error: Option<String>,
+        },
+        /// Why an `OpenStream` wasn't dialled back: nothing listens on the port, the file isn't there, or it's
+        /// outside the workspace.
+        StreamFailed {
+            id: Uuid,
+            reason: String,
         },
     }
 
@@ -1350,6 +1406,47 @@ mod new_session_tests {
         assert_eq!(
             parse(r#"{"prompt": "Fix it", "repo": "o/r"}"#),
             Some(Some("o/r".to_owned()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::link::{FileHeader, FileRequest, FileStamp, StreamTarget, ToSupervisor};
+
+    #[test]
+    fn open_stream_names_a_port_or_a_file_beside_its_id() {
+        let id = Uuid::nil();
+        let port = ToSupervisor::OpenStream {
+            id,
+            target: StreamTarget::Port(5173),
+        };
+        let file = ToSupervisor::OpenStream {
+            id,
+            target: StreamTarget::File(FileRequest {
+                path: "repo/out.png".to_owned(),
+                unless: Some(FileStamp { size: 3, mtime: 7 }),
+            }),
+        };
+        let wire = |m: &ToSupervisor| serde_json::to_value(m).unwrap();
+        assert_eq!(
+            wire(&port),
+            json!({"type": "open_stream", "id": id, "port": 5173})
+        );
+        assert_eq!(
+            wire(&file),
+            json!({"type": "open_stream", "id": id, "file": {"path": "repo/out.png", "unless": {"size": 3, "mtime": 7}}})
+        );
+        for message in [port, file] {
+            let back: ToSupervisor = serde_json::from_value(wire(&message)).unwrap();
+            assert_eq!(wire(&back), wire(&message));
+        }
+        assert_eq!(
+            serde_json::to_value(FileHeader::Unchanged).unwrap(),
+            json!("unchanged")
         );
     }
 }
