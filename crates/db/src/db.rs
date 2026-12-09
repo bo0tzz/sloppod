@@ -3300,7 +3300,7 @@ const HIGHLIGHT_COLUMNS: &str = "id, session_id, text, created_at, seen_at, snoo
 
 /// Keeps what the agent highlighted for the user (#439).
 pub async fn insert_highlight(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     text: &str,
 ) -> sqlx::Result<HighlightRow> {

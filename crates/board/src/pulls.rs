@@ -42,7 +42,7 @@ pub struct Seen {
     /// Reviews and comments, together.
     pub feedback: u64,
     /// GitHub's `mergeStateStatus`: `CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, `HAS_HOOKS`; its `UNKNOWN` while
-    /// it works it out doesn't replace a known one, so only a pull request never seen otherwise stays `UNKNOWN`.
+    /// it works it out doesn't replace one known for the same head commit, so it stays `UNKNOWN` only until GitHub knows.
     #[serde(default)]
     pub merge_state: String,
     /// Whether it's a draft.
@@ -54,17 +54,23 @@ pub struct Seen {
     /// Whether any check or status has reported on the head commit, finished or not.
     #[serde(default)]
     pub has_checks: bool,
+    /// Whether the head commit has more checks and statuses than were read, so their activity isn't all known.
+    #[serde(default)]
+    pub partial: bool,
+    /// GitHub's `reviewDecision`: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`, or empty where no review is required.
+    #[serde(default)]
+    pub review: String,
     /// The last activity on it: a push, comment or review (its `updatedAt`), or a check suite, run or status on its
     /// head commit starting or finishing.
     #[serde(default)]
     pub active_at: Option<DateTime<Utc>>,
-    /// The head commit and merge state it was last told to be stuck at (`<head>:<state>`), so it's told once each.
+    /// The merge states it was told to be stuck in at its head commit, so each is told once per head.
     #[serde(default)]
-    pub stuck: String,
+    pub stuck: Vec<String>,
 }
 
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
-    pullRequest(number: $number) { state mergeable mergeStateStatus isDraft updatedAt headRefName baseRefName \
+    pullRequest(number: $number) { state mergeable mergeStateStatus reviewDecision isDraft updatedAt headRefName baseRefName \
     reviews { totalCount } comments { totalCount } \
     reviewThreads(first: 100) { totalCount nodes { comments { totalCount } } } commits(last: 1) { nodes { commit { oid \
     statusCheckRollup { state \
@@ -114,11 +120,16 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         ),
     };
     let merge_state = match pull["mergeStateStatus"].as_str() {
-        Some("UNKNOWN") | None if !previous.merge_state.is_empty() => previous.merge_state.clone(),
+        Some("UNKNOWN") | None if previous.head == commit && !previous.merge_state.is_empty() => {
+            previous.merge_state.clone()
+        }
         Some(state) => state.to_owned(),
         None => String::new(),
     };
-    let checks_on_head = rollup["contexts"]["totalCount"].as_u64().unwrap_or(0) > 0;
+    let contexts = rollup["contexts"]["totalCount"].as_u64().unwrap_or(0);
+    let read = rollup["contexts"]["nodes"]
+        .as_array()
+        .map_or(0, |nodes| nodes.len() as u64);
     let count = |field: &str| pull[field]["totalCount"].as_u64().unwrap_or(0);
     Seen {
         state: pull["state"].as_str().unwrap_or("OPEN").to_owned(),
@@ -138,9 +149,19 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         merge_state,
         draft: pull["isDraft"].as_bool().unwrap_or(false),
         head: commit.to_owned(),
-        has_checks: checks_on_head,
+        has_checks: contexts > 0,
+        partial: contexts > read,
+        review: pull["reviewDecision"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         active_at: last_activity(pull).or(previous.active_at),
-        stuck: previous.stuck,
+        // Told afresh for a new head.
+        stuck: if previous.head == commit {
+            previous.stuck
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -201,6 +222,8 @@ fn is_stuck(now: &Seen, at: DateTime<Utc>, after: chrono::Duration) -> bool {
             now.merge_state.as_str(),
             "BLOCKED" | "BEHIND" | "DIRTY" | "UNSTABLE" | "UNKNOWN"
         )
+        // With checks it didn't read, the latest of them may be recent.
+        && !now.partial
         && now.active_at.is_some_and(|active| at - active >= after)
 }
 
@@ -210,11 +233,18 @@ fn stuck_text(repo: &str, number: u64, now: &Seen, after: chrono::Duration) -> S
     let quiet = humanize(after);
     let state = &now.merge_state;
     let what = match state.as_str() {
-        "BLOCKED" if !now.has_checks => {
-            "no checks have started on its head commit, so CI likely never ran: push a commit to its branch, even an \
-             empty one (`git commit --allow-empty -m 'Run CI'`), to start it"
-                .to_owned()
-        }
+        "BLOCKED" if matches!(now.review.as_str(), "REVIEW_REQUIRED" | "CHANGES_REQUESTED") => format!(
+            "it needs an approving review (GitHub's review decision is {}), which a push doesn't give it: see \
+             `gh pr view {number} --repo {repo} --comments`, address what reviewers asked for, or tell the user it \
+             waits on a review",
+            now.review
+        ),
+        "BLOCKED" if !now.has_checks => format!(
+            "no checks have started on its head commit: if the repository runs CI on pull requests (see \
+             `.github/workflows`), it likely never started, and a push to its branch, even an empty commit \
+             (`git commit --allow-empty -m 'Run CI'`), starts it; if it doesn't, see what the base branch requires \
+             with `gh pr view {number} --repo {repo}`"
+        ),
         "BLOCKED" => format!(
             "a required check or review is likely missing or still pending; see `gh pr checks {number} --repo {repo}` \
              and `gh pr view {number} --repo {repo}`, and push a commit to re-run checks that never finished"
@@ -263,11 +293,10 @@ fn newly_stuck(
     if !is_stuck(now, at, after) {
         return None;
     }
-    let key = format!("{}:{}", now.head, now.merge_state);
-    if now.stuck == key {
+    if now.stuck.contains(&now.merge_state) {
         return None;
     }
-    now.stuck = key;
+    now.stuck.push(now.merge_state.clone());
     Some(stuck_text(repo, number, now, after))
 }
 
@@ -518,7 +547,8 @@ async fn save(
     pull: &db::WatchedPull,
     claim: i64,
     seen: &Seen,
-) -> anyhow::Result<()> {
+    highlight: Option<&str>,
+) -> anyhow::Result<Option<db::HighlightRow>> {
     let mut tx = db.begin().await?;
     if !claims::holds(&mut tx, kinds::PULL_WATCH, &watch_key(pull), claim).await? {
         anyhow::bail!("its claim lapsed before what it saw was saved");
@@ -531,8 +561,12 @@ async fn save(
         &serde_json::to_value(seen)?,
     )
     .await?;
+    let made = match highlight {
+        Some(text) => Some(db::insert_highlight(&mut *tx, pull.session_id, text).await?),
+        None => None,
+    };
     tx.commit().await?;
-    Ok(())
+    Ok(made)
 }
 
 async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::Result<()> {
@@ -608,6 +642,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
     }
     let mut changes = changes(&pull.repo, pull.number as u64, before.as_ref(), &now);
     // Stuck: told to its session, or to the owner when the session can't act on it (#706).
+    let mut highlight = None;
     if let Some(text) = newly_stuck(
         &pull.repo,
         pull.number as u64,
@@ -616,11 +651,10 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         state.config.pull_stuck_after.get(),
     ) {
         if archived {
-            let text = format!(
+            // Made as what was seen is saved, under its claim, so it's made once (ADR 38).
+            highlight = Some(format!(
                 "The session that opened it is archived, so it isn't told: wake it to have it act, or act yourself. {text}"
-            );
-            let row = db::insert_highlight(&state.db, pull.session_id, &text).await?;
-            state.hub.broadcast_highlight(&row.to_api());
+            ));
         } else {
             changes.push(Change::act(format!(
                 "{text} If it's meant to wait, tell the user what it waits on."
@@ -675,7 +709,9 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         }
     }
     if before.as_ref() != Some(&now) {
-        save(&state.db, pull, claim, &now).await?;
+        if let Some(row) = save(&state.db, pull, claim, &now, highlight.as_deref()).await? {
+            state.hub.broadcast_highlight(&row.to_api());
+        }
     }
     // Recorded once saved, so a restart doesn't record them twice.
     if let Some(result) = settled(before.as_ref(), &now) {
@@ -980,17 +1016,82 @@ mod tests {
         let mut now = observe(Some(&now), &behind);
         let text = newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:00:00Z"), hour).unwrap();
         assert!(text.contains("merge the base into it"), "{text}");
+        // Back to a state it was told of at this head: not again, however often it alternates.
+        let mut now = observe(Some(&now), &blocked_without_checks());
+        assert_eq!(
+            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:05:00Z"), hour),
+            None
+        );
+        let mut now = observe(Some(&now), &behind);
+        assert_eq!(
+            newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:10:00Z"), hour),
+            None
+        );
 
         // A new head that's stuck too is told again; one that's quiet only since its push, not yet.
         let mut pushed = behind.clone();
         pushed["commits"]["nodes"][0]["commit"]["oid"] = json!("abc1234");
         pushed["updatedAt"] = json!("2026-12-08T09:00:00Z");
         let mut now = observe(Some(&now), &pushed);
+        assert!(now.stuck.is_empty(), "told afresh for a new head");
         assert_eq!(
             newly_stuck("o/r", 706, &mut now, at("2026-12-08T09:30:00Z"), hour),
             None
         );
         assert!(newly_stuck("o/r", 706, &mut now, at("2026-12-08T10:30:00Z"), hour).is_some());
+    }
+
+    #[test]
+    fn a_new_head_doesnt_keep_the_old_heads_state() {
+        let mut dirty = blocked_without_checks();
+        dirty["mergeStateStatus"] = json!("DIRTY");
+        let before = observe(None, &dirty);
+        // The push that resolved the conflict, while GitHub works the new head's state out.
+        let mut pushed = blocked_without_checks();
+        pushed["mergeStateStatus"] = json!("UNKNOWN");
+        pushed["commits"]["nodes"][0]["commit"]["oid"] = json!("abc1234");
+        let now = observe(Some(&before), &pushed);
+        assert_eq!(now.merge_state, "UNKNOWN");
+        let text = stuck_text("o/r", 7, &now, chrono::Duration::hours(1));
+        assert!(!text.contains("conflicts"), "{text}");
+    }
+
+    #[test]
+    fn checks_it_didnt_read_may_be_recent() {
+        let mut many = blocked_without_checks();
+        many["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = json!({"state": "PENDING", "contexts": {
+            "totalCount": 150,
+            "nodes": [{"__typename": "CheckRun", "name": "check", "startedAt": "2026-12-07T19:25:00Z", "completedAt": null}],
+        }});
+        let now = observe(None, &many);
+        assert!(now.partial);
+        assert!(!is_stuck(
+            &now,
+            at("2026-12-09T00:00:00Z"),
+            chrono::Duration::hours(1)
+        ));
+    }
+
+    #[test]
+    fn a_missing_review_isnt_told_to_push() {
+        let mut review = blocked_without_checks();
+        review["reviewDecision"] = json!("REVIEW_REQUIRED");
+        let text = stuck_text(
+            "o/r",
+            7,
+            &observe(None, &review),
+            chrono::Duration::hours(1),
+        );
+        assert!(text.contains("needs an approving review"), "{text}");
+        assert!(!text.contains("--allow-empty"), "{text}");
+        // Without a review required and without checks, a push is offered only if the repository runs CI.
+        let text = stuck_text(
+            "o/r",
+            7,
+            &observe(None, &blocked_without_checks()),
+            chrono::Duration::hours(1),
+        );
+        assert!(text.contains("if the repository runs CI"), "{text}");
     }
 
     #[test]
@@ -1124,9 +1225,9 @@ mod tests {
             state: "MERGED".into(),
             ..seen("SUCCESS", "MERGEABLE", 0)
         };
-        save(&db, &pull, current, &merged).await.unwrap();
+        save(&db, &pull, current, &merged, None).await.unwrap();
         assert!(
-            save(&db, &pull, stale, &seen("FAILURE", "MERGEABLE", 0))
+            save(&db, &pull, stale, &seen("FAILURE", "MERGEABLE", 0), None)
                 .await
                 .is_err()
         );
