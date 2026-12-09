@@ -119,7 +119,12 @@ async fn app_server() -> SocketAddr {
     addr
 }
 
+/// How many of these tests run at once. Each holds a connection while what it tests takes another, and sqlx's test
+/// pools share 20 connections between them: all of them at once wait on each other until a connection times out.
+static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 struct Setup {
+    _turn: tokio::sync::SemaphorePermit<'static>,
     pool: PgPool,
     pods: Arc<FakePods>,
     previews: Previews,
@@ -128,6 +133,7 @@ struct Setup {
 }
 
 async fn setup(pool: PgPool) -> Setup {
+    let turn = AT_ONCE.acquire().await.unwrap();
     let session = sloppod_db::test_util::session(&pool, "dev").await;
     db::set_phase(&pool, session, Phase::Idle).await.unwrap();
     let pods = Arc::new(FakePods {
@@ -142,6 +148,7 @@ async fn setup(pool: PgPool) -> Setup {
     let app = previews.clone().router();
     tokio::spawn(async move { axum::serve(listener, app).await });
     Setup {
+        _turn: turn,
         pool,
         pods,
         previews,
