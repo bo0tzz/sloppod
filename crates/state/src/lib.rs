@@ -125,8 +125,9 @@ impl Inner {
         }
     }
 
-    /// (Re)writes the egress listener; its certificate has to cover every intercepted host.
-    pub async fn install_listener(&self) -> anyhow::Result<()> {
+    /// (Re)writes the egress listener; its certificate has to cover every intercepted host. Says `false` when another
+    /// write came in between (see `Cilium::install_listener`).
+    pub async fn install_listener(&self) -> anyhow::Result<bool> {
         self.cilium
             .install_listener(
                 &self.policies.hosts(),

@@ -63,41 +63,121 @@ pub fn provider(config: &Config) -> Option<SdkMeterProvider> {
     )
 }
 
+/// How often the replica confirms it still holds the gauges' job.
+const CONFIRM_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a confirmation lets the replica report the gauges: no other replica can take the job within it, whatever
+/// happens to this one's heartbeat.
+const REPORT_FOR: Duration = Duration::from_secs(10);
+
+/// Whether this replica reports the gauges whose series must come from one replica (ADR 38): the quota and slot
+/// gauges and the autopilot paces.
+#[derive(Debug, Default)]
+struct Holding {
+    /// When it last confirmed it holds the gauges' job for at least [`REPORT_FOR`].
+    confirmed: Option<std::time::Instant>,
+    /// It's stopping, and reports them no more.
+    stopped: bool,
+}
+
+impl Holding {
+    fn confirm(&mut self, at: std::time::Instant) {
+        if !self.stopped {
+            self.confirmed = Some(at);
+        }
+    }
+
+    fn reports(&self) -> bool {
+        !self.stopped && self.confirmed.is_some_and(|at| at.elapsed() < REPORT_FOR)
+    }
+}
+
+type Held = Arc<Mutex<Holding>>;
+
+/// This process's holding of the gauges' job.
+static HOLDING: std::sync::LazyLock<Held> = std::sync::LazyLock::new(Held::default);
+
+/// Held by the gauges' loop while it takes their job, so stopping can wait for a claim going.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Stops reporting the gauges another replica takes over, as this one stops: before it gives up the job. Waits, up to
+/// `within`, for a claim of the job going, after which it takes the job no more, so the lease it may hold is released
+/// with the others. Says whether it did; if not, its leases are left to lapse.
+pub async fn stop_reporting(within: std::time::Duration) -> bool {
+    {
+        let mut holding = HOLDING.lock().unwrap();
+        holding.stopped = true;
+        holding.confirmed = None;
+    }
+    tokio::time::timeout(within, TURN.lock()).await.is_ok()
+}
+
 /// Starts the quota gauges on the runtime's meter provider, if it has one.
 pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
     let Some(provider) = provider else {
         return;
     };
     let readings = Arc::new(Mutex::new(Readings::default()));
-    register(&provider.meter("sloppod"), readings.clone());
+    let held = HOLDING.clone();
+    register(&provider.meter("sloppod"), readings.clone(), held.clone());
     register_replica(&provider.meter("sloppod"), state);
     let state = state.clone();
     tokio::spawn(async move {
         // Held here: dropping the provider would stop the export.
         let _provider = provider;
-        let mut every = tokio::time::interval(REFRESH);
+        let mut every = tokio::time::interval(CONFIRM_EVERY);
+        let mut read_at: Option<std::time::Instant> = None;
         loop {
             every.tick().await;
-            match read(&state).await {
-                Ok(read) => *readings.lock().unwrap() = read,
-                Err(e) => tracing::warn!(error = %e, "reading the quotas for their gauges"),
+            // Reported by the replica that holds their job (ADR 38), so their series aren't doubled; the others report
+            // none. That includes the autopilot paces: every replica passes every run until 2d claims runs per pass, so
+            // the holder has each run's pace; once a run's passes can be elsewhere, its pace has to reach the holder.
+            let taken = {
+                let _turn = TURN.lock().await;
+                if held.lock().unwrap().stopped {
+                    break;
+                }
+                crate::jobs::take(&state.db, state.replica, crate::jobs::Job::Gauges).await
+            };
+            let Some(lease) = taken else {
+                read_at = None;
+                continue;
+            };
+            if read_at.is_none_or(|at| at.elapsed() >= REFRESH) {
+                match read(&state).await {
+                    Ok(read) => {
+                        *readings.lock().unwrap() = read;
+                        read_at = Some(std::time::Instant::now());
+                    }
+                    Err(e) => tracing::warn!(error = %e, "reading the quotas for their gauges"),
+                }
+            }
+            // Confirmed after it's asked, so the time it may report from counts from before the answer.
+            let asked = std::time::Instant::now();
+            if lease.holds_for(REPORT_FOR).await {
+                held.lock().unwrap().confirm(asked);
             }
         }
+        // The replica's own metrics are still exported until the process goes.
+        std::future::pending::<()>().await;
     });
 }
 
 /// The quota gauges, each observing what `readings` last said.
-fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
+fn register(meter: &Meter, readings: Arc<Mutex<Readings>>, held: Held) {
     let gauge = |name: &'static str,
                  description: &'static str,
                  unit: &'static str,
                  pick: fn(&Readings) -> &Vec<Reading>| {
-        let readings = readings.clone();
+        let (readings, held) = (readings.clone(), held.clone());
         meter
             .f64_observable_gauge(name)
             .with_description(description)
             .with_unit(unit)
             .with_callback(move |observer| {
+                if !held.lock().unwrap().reports() {
+                    return;
+                }
                 for reading in pick(&readings.lock().unwrap()) {
                     observer.observe(reading.value, &reading.attributes);
                 }
@@ -134,20 +214,25 @@ fn register(meter: &Meter, readings: Arc<Mutex<Readings>>) {
         "{session}",
         |r| &r.slots_taken,
     );
-    register_paces(meter);
+    register_paces(meter, held);
 }
 
 /// The gauges of each autopilot run's pace as its last pass decided, read from the controller's own.
-fn register_paces(meter: &Meter) {
+/// Reported only while this replica holds the gauges' job (`held`).
+fn register_paces(meter: &Meter, held: Held) {
     let gauge = |name: &'static str,
                  description: &'static str,
                  unit: &'static str,
                  pick: fn(&crate::autopilot::pace::Pace) -> Option<f64>| {
+        let held = held.clone();
         meter
             .f64_observable_gauge(name)
             .with_description(description)
             .with_unit(unit)
             .with_callback(move |observer| {
+                if !held.lock().unwrap().reports() {
+                    return;
+                }
                 for (run, paced) in crate::autopilot::pace::paces() {
                     if let Some(value) = pick(&paced.pace) {
                         observer.observe(value, &pace_attributes(run, &paced));
@@ -351,6 +436,58 @@ pub(crate) mod tests {
     use sloppod_protocol::api::QuotaStatus;
     use sqlx::PgPool;
 
+    /// A holding of the gauges' job just confirmed.
+    fn reporting() -> Held {
+        let held = Held::default();
+        held.lock().unwrap().confirm(std::time::Instant::now());
+        held
+    }
+
+    #[test]
+    fn the_gauges_are_reported_only_while_the_job_is_confirmed_and_not_once_stopping() {
+        let mut holding = Holding::default();
+        assert!(!holding.reports(), "never confirmed");
+        holding.confirm(std::time::Instant::now());
+        assert!(holding.reports());
+        holding.confirm(std::time::Instant::now() - REPORT_FOR);
+        assert!(
+            !holding.reports(),
+            "a confirmation as old as another could take the job"
+        );
+        holding.confirm(std::time::Instant::now());
+        holding.stopped = true;
+        assert!(!holding.reports(), "stopping, before it gives up the job");
+        holding.confirm(std::time::Instant::now());
+        assert!(
+            !holding.reports(),
+            "a confirmation that lands after doesn't bring it back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_doesnt_hold_the_job_exports_none_of_them() {
+        let readings = Arc::new(Mutex::new(Readings {
+            limited: vec![Reading {
+                attributes: Vec::new(),
+                value: 1.0,
+            }],
+            ..Readings::default()
+        }));
+        let export = |held: Held| {
+            let exporter = InMemoryMetricExporter::default();
+            let provider = SdkMeterProvider::builder()
+                .with_reader(PeriodicReader::builder(exporter.clone()).build())
+                .build();
+            register(&provider.meter("sloppod"), readings.clone(), held);
+            provider.force_flush().unwrap();
+            exported(&exporter)
+        };
+        assert!(export(reporting()).contains_key("sloppod.quota.limited"));
+        assert!(!export(Held::default()).contains_key("sloppod.quota.limited"));
+        let handing_off = reporting();
+        handing_off.lock().unwrap().stopped = true;
+        assert!(!export(handing_off).contains_key("sloppod.quota.limited"));
+    }
     use super::*;
     use crate::quota::{self, Observation, Window};
 
@@ -435,7 +572,7 @@ pub(crate) mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        register(&provider.meter("sloppod"), read);
+        register(&provider.meter("sloppod"), read, reporting());
         provider.force_flush().unwrap();
         exported(&exporter)
     }
