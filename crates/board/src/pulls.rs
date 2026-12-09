@@ -76,12 +76,25 @@ pub struct Seen {
     /// The merge states its session was told it's stuck in at its head commit, so each is told once per head.
     #[serde(default)]
     pub stuck: Vec<String>,
-    /// The merge states its owner was told it's stuck in at its head commit, because its session was archived.
+    /// The owner's highlight of it being stuck, made because its session was archived: the owner is shown the state
+    /// it's stuck in now, so there's one at a time, taken back once that isn't so.
     #[serde(default)]
-    pub stuck_owner: Vec<String>,
-    /// The owner's highlight of it being stuck, kept through a new head, to take back once it isn't.
-    #[serde(default)]
-    pub owner_highlight: Option<Uuid>,
+    pub owner_highlight: Option<OwnerHighlight>,
+}
+
+/// A highlight the owner was given of a watched pull request being stuck, and the head commit and merge state it says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnerHighlight {
+    pub id: Uuid,
+    pub head: String,
+    pub state: String,
+}
+
+impl OwnerHighlight {
+    /// Whether it says what `now` is.
+    fn says(&self, now: &Seen) -> bool {
+        self.head == now.head && self.state == now.merge_state
+    }
 }
 
 /// What the ordinary notices ([`changes`]) are told from, for their receipt: [`Seen`]'s fields as it had them before
@@ -204,11 +217,6 @@ fn observe(previous: Option<&Seen>, pull: &Value) -> Seen {
         // Told afresh for a new head.
         stuck: if previous.head == commit {
             previous.stuck
-        } else {
-            Vec::new()
-        },
-        stuck_owner: if previous.head == commit {
-            previous.stuck_owner
         } else {
             Vec::new()
         },
@@ -627,16 +635,39 @@ async fn current(
     Ok(if open { vec![pull] } else { Vec::new() })
 }
 
+/// What the owner's highlight is to do with what's seen `now`, as `(make, retract)`: it says the state the pull request
+/// is stuck in now, one at a time, so a highlight that doesn't say that (it isn't stuck, or is stuck at another head or
+/// in another state) is taken back, and one is offered for the state it's stuck in if none says it yet.
+fn owner_plan(
+    repo: &str,
+    number: u64,
+    now: &Seen,
+    at: DateTime<Utc>,
+    after: Option<chrono::Duration>,
+) -> (Option<String>, bool) {
+    let stuck_now = after.is_some_and(|after| is_stuck(now, at, after));
+    let current = stuck_now
+        && now
+            .owner_highlight
+            .as_ref()
+            .is_some_and(|shown| shown.says(now));
+    let make = after
+        .filter(|_| stuck_now && !current)
+        .map(|after| stuck_text(repo, number, now, after));
+    (make, now.owner_highlight.is_some() && !current)
+}
+
 /// What the owner of a watched pull request's session is to hear of it being stuck, as what was seen is saved (#706).
 #[derive(Default)]
 struct OwnerAlert<'a> {
     /// The session the highlights go on: the root of the watching session's tree, since only a session the user talks
     /// to has highlights (ADR 4), and sub-sessions' news reaches them through their parent.
     on: Uuid,
-    /// A stuck notice its owner wasn't given yet, to give them if the session is archived or being archived by now.
+    /// A stuck notice for the state it's in now, which no highlight of the owner's says yet, to give them if the session
+    /// is archived or being archived by now.
     make: Option<&'a str>,
-    /// The pull request isn't stuck any more (or is merged or closed): the highlight made for it, if still open, is
-    /// taken back.
+    /// The owner's highlight doesn't say what the pull request is now (it isn't stuck any more, or in another state or
+    /// at another head, or it's merged or closed): it's taken back, if still open.
     retract: bool,
 }
 
@@ -667,10 +698,10 @@ async fn save(
         _ => None,
     };
     if (owner.retract || make.is_some())
-        && let Some(id) = seen.owner_highlight.take()
+        && let Some(old) = seen.owner_highlight.take()
     {
         let why = "the pull request isn't stuck as it said any more";
-        rows.extend(db::retract_open_highlight(&mut *tx, owner.on, id, why).await?);
+        rows.extend(db::retract_open_highlight(&mut *tx, owner.on, old.id, why).await?);
     }
     if let Some(text) = make {
         let pull_ref = pull_ref(&pull.repo, pull.number as u64);
@@ -680,8 +711,11 @@ async fn save(
             pull.session_id
         );
         let row = db::insert_highlight(&mut *tx, owner.on, &text).await?;
-        seen.stuck_owner.push(seen.merge_state.clone());
-        seen.owner_highlight = Some(row.id);
+        seen.owner_highlight = Some(OwnerHighlight {
+            id: row.id,
+            head: seen.head.clone(),
+            state: seen.merge_state.clone(),
+        });
         rows.push(row);
     }
     if changed || !rows.is_empty() {
@@ -833,11 +867,7 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
             now = told;
         }
     }
-    let stuck_now = after.is_some_and(|after| is_stuck(&now, at, after));
-    let make = after
-        .filter(|_| stuck_now && !now.stuck_owner.contains(&now.merge_state))
-        .map(|after| stuck_text(&pull.repo, pull.number as u64, &now, after));
-    let retract = now.owner_highlight.is_some() && !stuck_now;
+    let (make, retract) = owner_plan(&pull.repo, pull.number as u64, &now, at, after);
     let on = if make.is_some() || retract {
         db::root_of(&state.db, pull.session_id).await?
     } else {
@@ -1598,8 +1628,8 @@ mod tests {
             serde_json::from_value::<Seen>(observed).unwrap()
         };
         let kept = observed().await;
-        assert_eq!(kept.stuck_owner, ["BLOCKED"]);
-        assert_eq!(kept.owner_highlight, Some(made[0].id));
+        let shown = kept.owner_highlight.clone().unwrap();
+        assert_eq!((shown.id, shown.state.as_str()), (made[0].id, "BLOCKED"));
         assert!(
             save(&db, &pull, claim, &kept, false, &OwnerAlert::default())
                 .await
@@ -1623,5 +1653,51 @@ mod tests {
         assert_eq!(taken[0].id, made[0].id);
         assert!(taken[0].retracted_at.is_some());
         assert_eq!(observed().await.owner_highlight, None);
+    }
+
+    /// The owner's highlight says the state it's stuck in now: one that alternates on the same head has the stale one
+    /// taken back and the current one offered, and one that isn't stuck any more has it taken back.
+    #[test]
+    fn the_owners_highlight_follows_the_state() {
+        let quarter = Some(chrono::Duration::minutes(15));
+        let long_after = at("2026-12-09T00:00:00Z");
+        let shown = |now: &Seen| Seen {
+            owner_highlight: Some(OwnerHighlight {
+                id: Uuid::nil(),
+                head: now.head.clone(),
+                state: now.merge_state.clone(),
+            }),
+            ..now.clone()
+        };
+        let blocked = observe(None, &blocked_without_checks());
+        let (make, retract) = owner_plan("o/r", 7, &blocked, long_after, quarter);
+        assert!(
+            make.is_some() && !retract,
+            "offered, with none to take back"
+        );
+        let blocked = shown(&blocked);
+        assert_eq!(
+            owner_plan("o/r", 7, &blocked, long_after, quarter),
+            (None, false),
+            "the one shown says it"
+        );
+        let mut behind = blocked_without_checks();
+        behind["mergeStateStatus"] = json!("BEHIND");
+        let behind = observe(Some(&blocked), &behind);
+        let (make, retract) = owner_plan("o/r", 7, &behind, long_after, quarter);
+        assert!(retract, "BLOCKED is stale");
+        assert!(make.unwrap().contains("merge the base into it"));
+        // Back to BLOCKED: the BEHIND one is stale in turn, and BLOCKED is offered again.
+        let back = observe(Some(&shown(&behind)), &blocked_without_checks());
+        let (make, retract) = owner_plan("o/r", 7, &back, long_after, quarter);
+        assert!(retract && make.is_some());
+        // Not stuck: taken back, nothing offered.
+        let mut clean = blocked_without_checks();
+        clean["mergeStateStatus"] = json!("CLEAN");
+        let clean = observe(Some(&blocked), &clean);
+        assert_eq!(
+            owner_plan("o/r", 7, &clean, long_after, quarter),
+            (None, true)
+        );
     }
 }
