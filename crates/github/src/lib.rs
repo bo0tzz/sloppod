@@ -2555,7 +2555,7 @@ pub mod tests {
             .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
             .route("/repos/{owner}/{name}/stacks", get(stacks))
             .route("/repos/{owner}/{name}/stacks/{number}", get(stack))
-            .route("/repos/{owner}/{name}/commits/{reference}", get(commit))
+            .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
             .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
             .route("/graphql", post(graphql))
