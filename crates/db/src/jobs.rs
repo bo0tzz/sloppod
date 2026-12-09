@@ -95,12 +95,17 @@ impl Lease {
 /// was never taken, was released, or its replica is dead. The replica takes a free one only while it's alive, not
 /// draining, and holds no more leases than any other live replica that isn't draining, so the jobs are shared out.
 pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<i64>> {
-    let held: Option<i64> =
-        sqlx::query_scalar("select epoch from job_leases where name = $1 and replica_id = $2")
-            .bind(job)
-            .bind(replica)
-            .fetch_optional(db)
-            .await?;
+    // Its own only while it counts as alive: one whose heartbeat lapsed runs nothing, whether or not another has
+    // taken the lease yet.
+    let held: Option<i64> = sqlx::query_scalar(
+        "select j.epoch from job_leases j join runtime_replicas r on r.id = j.replica_id
+         where j.name = $1 and j.replica_id = $2 and r.heartbeat_at > now() - make_interval(secs => $3)",
+    )
+    .bind(job)
+    .bind(replica)
+    .bind(DEAD_AFTER.as_secs_f64())
+    .fetch_optional(db)
+    .await?;
     if held.is_some() {
         return Ok(held);
     }
@@ -128,14 +133,18 @@ pub async fn take(db: &PgPool, job: &str, replica: Uuid) -> sqlx::Result<Option<
     .await
 }
 
-/// Whether `replica` still holds the lease on `job` it took at `epoch`: nobody claimed it since, and it wasn't released.
+/// Whether `replica` still holds the lease on `job` it took at `epoch`: nobody claimed it since, it wasn't released,
+/// and the replica still counts as alive.
 pub async fn current(db: &PgPool, job: &str, replica: Uuid, epoch: i64) -> sqlx::Result<bool> {
     sqlx::query_scalar(
-        "select exists (select 1 from job_leases where name = $1 and replica_id = $2 and epoch = $3)",
+        "select exists (select 1 from job_leases j join runtime_replicas r on r.id = j.replica_id
+         where j.name = $1 and j.replica_id = $2 and j.epoch = $3
+           and r.heartbeat_at > now() - make_interval(secs => $4))",
     )
     .bind(job)
     .bind(replica)
     .bind(epoch)
+    .bind(DEAD_AFTER.as_secs_f64())
     .fetch_one(db)
     .await
 }
@@ -189,6 +198,11 @@ mod tests {
         assert!(current(&db, "room", a, 1).await.unwrap());
 
         lapse(&db, a).await;
+        assert!(
+            !current(&db, "room", a, 1).await.unwrap(),
+            "a lapsed replica runs nothing"
+        );
+        assert_eq!(take(&db, "room", a).await.unwrap(), None);
         assert_eq!(take(&db, "room", b).await.unwrap(), Some(2));
         assert!(
             !current(&db, "room", a, 1).await.unwrap(),
