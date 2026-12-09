@@ -362,7 +362,8 @@ fn epoch_seconds(at: &str) -> Option<f64> {
         .map(|at| at.timestamp() as f64)
 }
 
-/// How many requests this replica's authorizer has allowed and denied since it started, and when it last decided one.
+/// How many requests this replica's authorizer has allowed and denied since it started, and when the replica last saw a
+/// session's request out: one its authorizer decided, or one to an endpoint model, which comes to the runtime instead.
 #[derive(Debug, Default)]
 struct Decisions {
     allowed: AtomicU64,
@@ -377,8 +378,8 @@ static DECISIONS: Decisions = Decisions {
     last_at: AtomicU64::new(0),
 };
 
-/// Counts one of the authorizer's decisions. A turn started after the last of them, with none since, is how an egress
-/// outage shows (`SloppodAuthorizerSilent`): Envoy then refuses every request itself, and the runtime never sees them.
+/// Counts one of the authorizer's decisions. A turn started after the last of them (or of an endpoint model's requests), with none
+/// since, is how an egress outage shows (`SloppodAuthorizerSilent`): Envoy then refuses every request itself, and the runtime never sees them.
 pub fn decided(allowed: bool) {
     let count = if allowed {
         &DECISIONS.allowed
@@ -386,6 +387,11 @@ pub fn decided(allowed: bool) {
         &DECISIONS.denied
     };
     count.fetch_add(1, Ordering::Relaxed);
+    seen();
+}
+
+/// Notes a request a session sent out that reached the runtime.
+pub fn seen() {
     let now = Utc::now().timestamp_millis().max(0) as u64;
     DECISIONS.last_at.fetch_max(now, Ordering::Relaxed);
 }
@@ -424,8 +430,8 @@ fn register_egress(
         Box::new(last_turn_started),
     );
     time(
-        "sloppod.authz.last_decided_at",
-        "When the replica's authorizer last decided an egress request, in seconds since the epoch; 0 if it hasn't",
+        "sloppod.egress.last_seen_at",
+        "When the replica last saw a session's request out, decided by its authorizer or to an endpoint model, in seconds since the epoch; 0 if it hasn't",
         Box::new(|| decisions.last_at.load(Ordering::Relaxed)),
     );
     meter
@@ -744,7 +750,7 @@ pub(crate) mod tests {
             HashMap::from([("sloppod.runtime.replica".to_owned(), replica.to_string())]);
         // Times as they happened, in seconds, whenever they're exported.
         assert_eq!(
-            metrics["sloppod.authz.last_decided_at"],
+            metrics["sloppod.egress.last_seen_at"],
             [(of_replica.clone(), 1_700_000_000.5)]
         );
         assert_eq!(
