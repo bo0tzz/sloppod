@@ -516,21 +516,45 @@ impl Failures {
 }
 
 /// Takes back the owner's highlights of stuck pull requests that nothing watches any more (#706), since no check will:
-/// the watch's last session was deleted or stopped. Taking one back and forgetting it are the same however often
-/// they're done, so replicas doing it at once need no claim.
+/// the watch's last session was deleted or stopped. Done under the pull request's watch claim, and only if, as it's
+/// done, still nothing watches it and its highlight is still the one read, so a watch that started meanwhile and made
+/// its own isn't undone (ADR 38).
 async fn retract_unwatched(state: &AppState) -> anyhow::Result<()> {
     for (repo, number, shown) in db::unwatched_owner_highlights(&state.db).await? {
         let shown: OwnerHighlight = serde_json::from_value(shown)?;
-        let why = "nothing watches the pull request any more";
-        let mut tx = state.db.begin().await?;
-        let row = db::retract_open_highlight(&mut *tx, shown.on, shown.id, why).await?;
-        db::forget_owner_highlight(&mut *tx, &repo, number).await?;
-        tx.commit().await?;
-        if let Some(row) = row {
+        let key = format!("{repo}#{number}");
+        let taken =
+            claims::take(&state.db, kinds::PULL_WATCH, &[key.clone()], state.replica).await?;
+        let Some(claim) = taken.get(&key).copied() else {
+            continue;
+        };
+        let retracted = retract_unwatched_one(state, &repo, number, &shown, &key, claim).await;
+        claims::release(&state.db, kinds::PULL_WATCH, &key, claim).await?;
+        if let Some(row) = retracted? {
             state.hub.broadcast_highlight(&row.to_api());
         }
     }
     Ok(())
+}
+
+async fn retract_unwatched_one(
+    state: &AppState,
+    repo: &str,
+    number: i64,
+    shown: &OwnerHighlight,
+    key: &str,
+    claim: i64,
+) -> anyhow::Result<Option<db::HighlightRow>> {
+    let mut tx = state.db.begin().await?;
+    if !claims::holds(&mut tx, kinds::PULL_WATCH, key, claim).await?
+        || !db::forget_unwatched_owner_highlight(&mut *tx, repo, number, shown.id).await?
+    {
+        return Ok(None);
+    }
+    let why = "nothing watches the pull request any more";
+    let row = db::retract_open_highlight(&mut *tx, shown.on, shown.id, why).await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 async fn poll(
@@ -1411,10 +1435,15 @@ mod tests {
 
     /// A pull request opened by an executed proposal of a new session's, for the watch.
     async fn opened(db: &sqlx::PgPool, number: u64) -> uuid::Uuid {
+        executed(db, "github.pr.create", number).await
+    }
+
+    /// A new session's executed proposal of `kind` that came to pull request `number`.
+    async fn executed(db: &sqlx::PgPool, kind: &str, number: u64) -> uuid::Uuid {
         use sloppod_protocol::api::ProposalStatus;
         let s = sloppod_db::test_util::session(db, "dev").await;
         let payload = json!({"repo": "o/r"});
-        let id = db::insert_proposal(db, s, "github.pr.create", ProposalStatus::Pending, &payload)
+        let id = db::insert_proposal(db, s, kind, ProposalStatus::Pending, &payload)
             .await
             .unwrap()
             .id;
@@ -1851,6 +1880,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Watched only because another session set it to merge, it's still watched once the opener goes.
+        let merger = executed(&db, "github.pr.merge", 7).await;
+        sqlx::query("update sessions set deleted_at = now() where id = $1")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            db::unwatched_owner_highlights(&db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let session = merger;
         sqlx::query("update sessions set deleted_at = now() where id = $1")
             .bind(session)
             .execute(&db)
@@ -1860,7 +1903,17 @@ mod tests {
         assert_eq!(unwatched.len(), 1);
         let shown: OwnerHighlight = serde_json::from_value(unwatched[0].2.clone()).unwrap();
         assert_eq!(shown.id, again[0].id);
-        db::forget_owner_highlight(&db, "o/r", 7).await.unwrap();
+        assert!(
+            !db::forget_unwatched_owner_highlight(&db, "o/r", 7, uuid::Uuid::now_v7())
+                .await
+                .unwrap(),
+            "not another highlight than the one read"
+        );
+        assert!(
+            db::forget_unwatched_owner_highlight(&db, "o/r", 7, shown.id)
+                .await
+                .unwrap()
+        );
         assert!(
             db::unwatched_owner_highlights(&db)
                 .await
