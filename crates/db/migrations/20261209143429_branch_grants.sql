@@ -1,7 +1,7 @@
 -- `branch` becomes a built-in capability (ADR 2, 2026-12-09). An owner's own capability already named `branch` keeps
--- working under a name of its own that's free for them, `branch-` and the start of its id: its sessions' grants of it,
--- the grant requests for it and the standing approvals of those move with it, so none of them comes to mean the
--- built-in.
+-- working under a name of its own that's free for them: `branch-` and the shortest start of its id's hex digits (8
+-- to 25) that's free, or else `branch-<first 8>-<n>` for the first n that is. Its sessions' grants of it, the grant
+-- requests for it and the standing approvals of those move with it, so none of them comes to mean the built-in.
 do $$
 declare
     d record;
@@ -13,10 +13,15 @@ begin
         hex := replace(d.id::text, '-', '');
         n := 8;
         renamed := 'branch-' || left(hex, n);
-        -- A definition's name is at most 32 characters, so up to 25 of its id's.
+        -- A definition's name is at most 32 characters, so up to 25 of its id's; past those, the first 8 and a count.
         while n < 25 and exists (select 1 from capability_definitions where owner = d.owner and name = renamed) loop
             n := n + 1;
             renamed := 'branch-' || left(hex, n);
+        end loop;
+        n := 1;
+        while exists (select 1 from capability_definitions where owner = d.owner and name = renamed) loop
+            renamed := 'branch-' || left(hex, 8) || '-' || n;
+            n := n + 1;
         end loop;
         update session_grants set capability = renamed
             where capability = 'branch' and params->>'definition' = d.id::text;

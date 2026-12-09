@@ -1961,7 +1961,7 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
     let raise = ask(json!({"repo": "o/r", "branch": "feat/y", "force": true}))
         .await
         .unwrap();
-    assert_eq!(raise["raises"], other.params);
+    assert!(raise["raises"].is_string(), "{raise}");
     let revoke = || async {
         sqlx::query(
             "delete from session_grants where session_id = $1 and params->>'branch' = 'feat/y'",
@@ -1982,12 +1982,8 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
         assert!(gone.0.contains("revoked, ran out or changed"), "{}", gone.0);
         assert_eq!(may_push(&context().await, "o/r", "feat/y"), None);
     }
-    // Granted again, by another approval: not the grant the raise was asked against.
-    let again = Grant::new(
-        "branch",
-        json!({"repo": "o/r", "branch": "feat/y", "force": false, "proposal": "another"}),
-    );
-    assert!(db::grant_branch(&db, id, &again, None).await.unwrap());
+    // Granted again just as it was: still not the grant the raise was asked against.
+    assert!(db::grant_branch(&db, id, &other, None).await.unwrap());
     let replaced = kind
         .execute(&context().await, Uuid::now_v7(), &raise)
         .await

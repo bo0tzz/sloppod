@@ -105,6 +105,23 @@ mod migration_tests {
         .await
         .unwrap();
 
+        // Another owner, with every start of its id taken already: a count follows the first 8.
+        let crowded = Uuid::parse_str("0123abcd-ef01-7000-8000-000000000001").unwrap();
+        let hex = crowded.simple().to_string();
+        let mut names = vec![(crowded, "branch".to_owned())];
+        names.extend((8..=25).map(|n| (Uuid::now_v7(), format!("branch-{}", &hex[..n]))));
+        for (definition, name) in names {
+            sqlx::query(
+                "insert into capability_definitions (id, owner, name, description, mcp_url) \
+                 values ($1, 'crowded', $2, 'theirs', 'http://mcp.example/')",
+            )
+            .bind(definition)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+
         sqlx::raw_sql(migration.sql.clone())
             .execute(&db)
             .await
@@ -135,6 +152,10 @@ mod migration_tests {
         assert_eq!(
             scalar("select target from standing_approvals").await,
             renamed
+        );
+        assert_eq!(
+            scalar("select name from capability_definitions where id = '0123abcd-ef01-7000-8000-000000000001'").await,
+            "branch-0123abcd-1"
         );
     }
 }
@@ -2917,28 +2938,48 @@ pub async fn replace_work_grant(
         > 0)
 }
 
-/// Replaces the session's grant of a branch whose params are `held`, held without force-push and not run out, with
-/// `grant`, of the same branch with force-push (ADR 2, 2026-12-09). False if there's no such grant any more, e.g. it was
-/// revoked or replaced meanwhile.
+/// The row of the session's live grant of `branch` on `repo` held without force-push, which a request to raise it to
+/// force-push names (ADR 2, 2026-12-09).
+pub async fn held_branch_grant(
+    db: &PgPool,
+    session: Uuid,
+    repo: &str,
+    branch: &str,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "select id from session_grants where session_id = $1 and capability = 'branch' \
+         and lower(params->>'repo') = lower($2) and params->>'branch' = $3 \
+         and (params->>'force') is distinct from 'true' and (expires_at is null or expires_at > now())",
+    )
+    .bind(session)
+    .bind(repo)
+    .bind(branch)
+    .fetch_optional(db)
+    .await
+}
+
+/// Replaces the session's grant `held` of a branch, still live and without force-push, with `grant`, of the same branch
+/// with force-push (ADR 2, 2026-12-09). False if that grant is gone, e.g. revoked meanwhile, even if the branch was
+/// granted again since.
 pub async fn replace_branch_grant(
     db: &PgPool,
     session: Uuid,
-    held: &Value,
+    held: Uuid,
     grant: &Grant,
     expires_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<bool> {
     Ok(sqlx::query(
-        "update session_grants set params = $4, expires_at = $5 \
-         where session_id = $1 and capability = 'branch' and lower(params->>'repo') = lower($2) \
-         and params->>'branch' = $3 and (params->>'force') is distinct from 'true' \
-         and (expires_at is null or expires_at > now()) and params = $6",
+        "update session_grants set params = $5, expires_at = $6 \
+         where id = $2 and session_id = $1 and capability = 'branch' and lower(params->>'repo') = lower($3) \
+         and params->>'branch' = $4 and (params->>'force') is distinct from 'true' \
+         and (expires_at is null or expires_at > now())",
     )
     .bind(session)
+    .bind(held)
     .bind(grant.param("repo"))
     .bind(grant.param("branch"))
     .bind(&grant.params)
     .bind(expires_at)
-    .bind(held)
     .execute(db)
     .await?
     .rows_affected()
