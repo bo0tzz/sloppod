@@ -1070,7 +1070,7 @@ async fn conflict_with_base(
 
 /// Where an open pull request onto another branch, which was approved to merge itself, stands (#531).
 #[derive(Debug, PartialEq)]
-pub(crate) enum Landing {
+pub enum Landing {
     /// Still onto another branch.
     Waiting,
     /// Merged, closed, or set to merge by someone else: nothing left to do.
@@ -1086,7 +1086,7 @@ pub(crate) enum Landing {
 /// default branch, if its change is still the one reviewed: `reviewed`, the fingerprint of its diff as opened. Its
 /// old base is followed as an undecided proposal's is, so after a squash the default branch is merged into its head.
 /// A push to its head that may still be landing holds it back until a later check (`GitHubApp::enable_auto_merge_held`).
-pub(crate) async fn land(
+pub async fn land(
     app: &GitHubApp,
     repo: &str,
     number: u64,

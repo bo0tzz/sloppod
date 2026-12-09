@@ -22,6 +22,7 @@ sloppod-github.workspace = true
 sloppod-lifecycle.workspace = true
 sloppod-observe.workspace = true
 sloppod-protocol.workspace = true
+sloppod-proposals.workspace = true
 sloppod-provisions.workspace = true
 sloppod-session.workspace = true
 sloppod-state.workspace = true

@@ -4366,6 +4366,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "sloppod-proposals"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "chrono",
+ "diffy",
+ "futures",
+ "opentelemetry",
+ "serde_json",
+ "sloppod-accounts",
+ "sloppod-base",
+ "sloppod-board",
+ "sloppod-contracts",
+ "sloppod-db",
+ "sloppod-github",
+ "sloppod-lifecycle",
+ "sloppod-observe",
+ "sloppod-protocol",
+ "sloppod-provisions",
+ "sloppod-session",
+ "sloppod-state",
+ "sloppod-work",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sloppod-protocol"
 version = "0.1.1"
 dependencies = [
@@ -4458,6 +4491,7 @@ dependencies = [
  "sloppod-github",
  "sloppod-lifecycle",
  "sloppod-observe",
+ "sloppod-proposals",
  "sloppod-protocol",
  "sloppod-provisions",
  "sloppod-session",
