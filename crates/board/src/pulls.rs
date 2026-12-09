@@ -80,6 +80,20 @@ pub struct Seen {
     pub stuck_owner: Vec<String>,
 }
 
+impl Seen {
+    /// What the ordinary notices ([`changes`]) are told from, for their receipt.
+    fn told_from(&self) -> Value {
+        serde_json::json!({
+            "state": self.state,
+            "mergeable": self.mergeable,
+            "checks": self.checks,
+            "checked": self.checked,
+            "failing": self.failing,
+            "feedback": self.feedback,
+        })
+    }
+}
+
 const STATUS: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
     pullRequest(number: $number) { state mergeable mergeStateStatus reviewDecision isDraft updatedAt headRefName baseRefName \
     reviews { totalCount } comments { totalCount } \
@@ -548,7 +562,8 @@ fn watch_key(pull: &db::WatchedPull) -> String {
 
 /// The receipt of what changed on a watched pull request, from what was seen `before` (saved at `observed_at`) to
 /// what's seen `now`, under `claim`: the same for that change however many workers tell it from the same saved
-/// observation, and new once another is saved, so the same change coming round again later is told again.
+/// observation, and new once another is saved, so the same change coming round again later is told again. Only what
+/// the ordinary notices are told from counts: activity alone (`active_at`) moving between two tries isn't a new change.
 fn change_receipt(
     pull: &db::WatchedPull,
     claim: i64,
@@ -559,8 +574,8 @@ fn change_receipt(
         .observed_at
         .map(|at| at.to_rfc3339())
         .unwrap_or_default();
-    let before = serde_json::to_string(&before)?;
-    let now = serde_json::to_string(now)?;
+    let before = serde_json::to_string(&before.map(Seen::told_from))?;
+    let now = serde_json::to_string(&now.told_from())?;
     let notice = fingerprint(&[&watch_key(pull), &since, &before, &now]);
     Ok(Receipt::claimed(kinds::PULL_WATCH, claim, notice))
 }
@@ -620,7 +635,7 @@ async fn save(
         Some(text) if db::archived_for_news(&mut *tx, pull.session_id).await? => {
             seen.stuck_owner.push(seen.merge_state.clone());
             let text = format!(
-                "The session that opened it is archived, so news doesn't wake it: wake it to have it act, or act \
+                "The session watching it is archived, so news doesn't wake it: wake it to have it act, or act \
                  yourself. {text}"
             );
             Some(db::insert_highlight(&mut *tx, pull.session_id, &text).await?)
@@ -1381,6 +1396,46 @@ mod tests {
                 .await
                 .unwrap(),
             Saved::Kept
+        );
+    }
+
+    /// A worker that told a change and died before saving is followed by one that tells it from the same saved
+    /// observation: activity alone moving in between doesn't make it a new change.
+    #[test]
+    fn a_change_keeps_its_receipt_while_only_activity_moves() {
+        let pull = db::WatchedPull {
+            session_id: uuid::Uuid::nil(),
+            owner: "dev".into(),
+            repo: "o/r".into(),
+            number: 7,
+            proposed_at: chrono::Utc::now(),
+            observed: None,
+            observed_at: None,
+        };
+        let before = seen("SUCCESS", "MERGEABLE", 0);
+        let failed = Seen {
+            checks: "FAILURE".into(),
+            active_at: Some(at("2026-12-07T20:00:00Z")),
+            ..before.clone()
+        };
+        let later = Seen {
+            active_at: Some(at("2026-12-07T20:05:00Z")),
+            ..failed.clone()
+        };
+        let receipt = |now: &Seen| {
+            change_receipt(&pull, 1, Some(&before), now)
+                .unwrap()
+                .notice_id()
+        };
+        assert_eq!(receipt(&failed), receipt(&later));
+        let reviewed = Seen {
+            feedback: 1,
+            ..later.clone()
+        };
+        assert_ne!(
+            receipt(&later),
+            receipt(&reviewed),
+            "another change is another notice"
         );
     }
 
