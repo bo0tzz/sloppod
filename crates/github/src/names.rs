@@ -28,9 +28,11 @@ pub fn is_session_branch(session_branch: &str, branch: &str) -> bool {
 
 /// Whether `branch` is a name sloppod lets a session be granted: what [`is_session_branch`] allows in a name, and `/`
 /// between non-empty parts (`renovate/rust-1.x`), so it means the same in a URL as in git. A part may not start with
-/// `.` or end in `.` or `.lock`, which git refuses.
+/// `.` or end in `.` or `.lock`, which git refuses, and none is under `refs/`.
 pub fn is_branch_name(branch: &str) -> bool {
     (1..=200).contains(&branch.len())
+        // A name under `refs/` reads as a full ref wherever a branch is named, so it would mean two branches.
+        && !branch.starts_with("refs/")
         && branch.split('/').all(|part| {
             !part.is_empty()
                 && !part.starts_with('.')
@@ -132,6 +134,8 @@ mod tests {
             "a^",
             "a:b",
             "é",
+            "refs/heads/x",
+            "refs/tags/v1",
         ] {
             assert!(!is_branch_name(bad), "{bad}");
         }

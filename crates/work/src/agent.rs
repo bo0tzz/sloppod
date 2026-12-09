@@ -261,6 +261,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "status": {"type": "string", "enum": ["open", "finished", "abandoned"]},
                     "note": {"type": "string", "description": "For wrap_up: what's done, what's left, and anything the next session should know"},
                     "branch": {"type": "string", "description": "For wrap_up: the branch you pushed the work to, if not your session branch"},
+                    "repo": {"type": "string", "description": "For wrap_up: the repository `branch` is in, if not your first"},
                 },
                 "required": ["action"],
             },
@@ -414,35 +415,7 @@ pub async fn call(
         "wrap_up" => {
             let item = in_graph(db, owner, graph, item()?).await?;
             let session_id = actor.session.ok_or("only a session wraps an item up")?;
-            let first = session.writable_repo();
-            let (pushed, branch) = match text("branch") {
-                None => (first.clone(), first.as_ref().map(|p| p.branch.to_owned())),
-                Some(branch) => {
-                    let Some(own) = first.as_ref() else {
-                        return Err("this session can't push to a repository".into());
-                    };
-                    // A granted branch is the repository's it's granted on; the session's own names are the same in
-                    // every repository, so those stay with the first.
-                    let on = session
-                        .writable_repos()
-                        .find(|r| {
-                            sloppod_github::names::granted_branch(session, r.repo, &branch)
-                                .is_some()
-                        })
-                        .or_else(|| {
-                            session.writable_repos().find(|r| {
-                                sloppod_github::names::may_push(session, r.repo, &branch).is_some()
-                            })
-                        });
-                    let Some(on) = on else {
-                        return Err(format!(
-                            "`branch` is your session branch, {}, one named after it or a branch granted to you",
-                            own.branch
-                        ));
-                    };
-                    (Some(on), Some(branch))
-                }
-            };
+            let (pushed, branch) = wrapped_on(session, text("repo"), text("branch"))?;
             let run_id: Option<Uuid> =
                 sqlx::query_scalar("select autopilot_run from sessions where id = $1")
                     .bind(session_id)
@@ -579,6 +552,65 @@ const WRAPPING_UP: &str = "Autopilot runs this session while the user is away, u
 
 pub use sloppod_db::db::linked_work as linked;
 
+/// Where a wrap-up says the work is: `repo` and `branch` as the session named them, or its first writable repository
+/// and session branch. A granted branch is the repository's it's granted on, which `repo` names when there's more than
+/// one; the session's own branch names are the same in every repository, so those stay with the first.
+fn wrapped_on<'a>(
+    session: &'a SessionContext,
+    named: Option<String>,
+    branch: Option<String>,
+) -> std::result::Result<(Option<sloppod_contracts::RepoGrant<'a>>, Option<String>), String> {
+    let first = session.writable_repo();
+    let pushed = match named.as_deref() {
+        Some(repo) => Some(
+            session
+                .writable_repo_for(repo)
+                .ok_or_else(|| format!("this session can't push to {repo}"))?,
+        ),
+        None => first.clone(),
+    };
+    let (pushed, branch) = match branch {
+        None => (pushed.clone(), pushed.as_ref().map(|p| p.branch.to_owned())),
+        Some(branch) => {
+            let Some(own) = pushed.as_ref() else {
+                return Err("this session can't push to a repository".into());
+            };
+            let refused = || {
+                format!(
+                    "`branch` is your session branch, {}, one named after it or a branch granted to you",
+                    own.branch
+                )
+            };
+            if named.is_some() {
+                if sloppod_github::names::may_push(session, own.repo, &branch).is_none() {
+                    return Err(refused());
+                }
+                (pushed.clone(), Some(branch))
+            } else {
+                let granted: Vec<_> = session
+                    .writable_repos()
+                    .filter(|r| {
+                        sloppod_github::names::granted_branch(session, r.repo, &branch).is_some()
+                    })
+                    .collect();
+                let on = match granted.as_slice() {
+                    [] if sloppod_github::names::may_push(session, own.repo, &branch).is_some() => {
+                        own.clone()
+                    }
+                    [] => return Err(refused()),
+                    [on] => on.clone(),
+                    _ => {
+                        return Err(format!(
+                            "`{branch}` is granted to you on more than one repository: say which with `repo`"
+                        ));
+                    }
+                };
+                (Some(on), Some(branch))
+            }
+        }
+    };
+    Ok((pushed, branch))
+}
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
 pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
@@ -893,6 +925,49 @@ mod tests {
             grants,
             role: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_wrap_up_names_the_repository_its_branch_is_in() {
+        let repo = |repo: &str| {
+            Grant::new(
+                "repo",
+                json!({"repo": repo, "access": "rw", "branch": "sloppod/0123abcd"}),
+            )
+        };
+        let branch = |repo: &str, branch: &str| {
+            Grant::new(
+                "branch",
+                json!({"repo": repo, "branch": branch, "force": false}),
+            )
+        };
+        let s = session(vec![
+            repo("o/a"),
+            repo("o/b"),
+            branch("o/b", "fix/x"),
+            branch("o/a", "renovate/x"),
+            branch("o/b", "renovate/x"),
+        ]);
+        let on = |named: Option<&str>, wrapped: Option<&str>| {
+            wrapped_on(&s, named.map(Into::into), wrapped.map(Into::into))
+                .map(|(pushed, branch)| (pushed.map(|p| p.repo.to_owned()), branch))
+        };
+        let at = |repo: &str, branch: &str| Ok((Some(repo.to_owned()), Some(branch.to_owned())));
+        // The session's own branches stay with the first repository unless another is named.
+        assert_eq!(on(None, None), at("o/a", "sloppod/0123abcd"));
+        assert_eq!(
+            on(None, Some("sloppod/0123abcd-2")),
+            at("o/a", "sloppod/0123abcd-2")
+        );
+        assert_eq!(on(Some("o/b"), None), at("o/b", "sloppod/0123abcd"));
+        // A branch granted on one repository is that one's.
+        assert_eq!(on(None, Some("fix/x")), at("o/b", "fix/x"));
+        assert!(on(Some("o/a"), Some("fix/x")).is_err());
+        // Granted on more than one, the session says which.
+        assert!(on(None, Some("renovate/x")).unwrap_err().contains("`repo`"));
+        assert_eq!(on(Some("o/b"), Some("renovate/x")), at("o/b", "renovate/x"));
+        assert!(on(Some("o/c"), Some("renovate/x")).is_err());
+        assert!(on(None, Some("main")).is_err());
     }
 
     async fn granted_at(db: &PgPool, graph: Uuid, level: &str) -> SessionContext {

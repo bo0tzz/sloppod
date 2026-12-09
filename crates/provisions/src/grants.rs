@@ -174,7 +174,7 @@ pub fn branch_grant(
     let branch = params["branch"].as_str().unwrap_or_default();
     if !is_branch_name(branch) {
         return Err(
-            "`branch` is a branch's name: letters, digits, `.`, `_` and `-`, in parts separated by `/`".into(),
+            "`branch` is a branch's name: letters, digits, `.`, `_` and `-`, in parts separated by `/`, not under `refs/`".into(),
         );
     }
     if is_session_branch(own.branch, branch) {

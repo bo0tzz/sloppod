@@ -2047,16 +2047,16 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
         may_push(&context().await, "o/r", "feat/y"),
         Some(MayPush { force: false })
     );
-    // A full ref names its branch once: what's approved is what's granted.
-    let full = ask(json!({"repo": "o/r", "branch": "refs/heads/refs/heads/example"}))
+    // A full ref names its branch; no branch is granted under `refs/`, which would read as another branch's full ref.
+    let full = ask(json!({"repo": "o/r", "branch": "refs/heads/example"}))
         .await
         .unwrap();
-    assert_eq!(full["params"]["branch"], "refs/heads/example");
-    kind.execute(&context().await, Uuid::now_v7(), &full)
-        .await
-        .unwrap();
-    assert!(may_push(&context().await, "o/r", "refs/heads/example").is_some());
-    assert_eq!(may_push(&context().await, "o/r", "example"), None);
+    assert_eq!(full["params"]["branch"], "example");
+    assert!(
+        refused(json!({"repo": "o/r", "branch": "refs/heads/refs/heads/example"}))
+            .await
+            .contains("branch")
+    );
     // An owner's own capability named `branch`, from before it was built in, doesn't stand in for it.
     sqlx::query(
         "insert into capability_definitions (id, owner, name, description, mcp_url) \

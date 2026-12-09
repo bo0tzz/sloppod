@@ -86,12 +86,10 @@ pub(crate) fn head_branch<'a>(
     let Some(head) = named.map(str::trim).filter(|h| !h.is_empty()) else {
         return Ok(session_branch);
     };
-    // A branch a proposal names, kept as it was named; else one the session gave as a full ref.
-    let may = |head: &str| crate::github::names::may_push(session, repo, head).is_some();
-    let stripped = head.strip_prefix("refs/heads/").filter(|h| may(h));
-    if may(head) {
-        Ok(head)
-    } else if let Some(head) = stripped {
+    // No branch a session may push is named under `refs/` (`names::is_branch_name`), so a name under `refs/heads/` is
+    // one named as a full ref, never a branch of that literal name.
+    let head = head.strip_prefix("refs/heads/").unwrap_or(head);
+    if crate::github::names::may_push(session, repo, head).is_some() {
         Ok(head)
     } else {
         Err(Error::new(format!(
@@ -1995,11 +1993,10 @@ mod tests {
             "renovate/x"
         );
         assert!(head_branch(&s, "a/c", branch, Some("renovate/x")).is_err());
-        // A name kept in a proposal is the branch it names, even one that looks like a full ref, as when its base is
-        // followed and it's prepared again.
+        // A grant of a name under `refs/` stands for nothing: the name means the branch it's a full ref of.
         assert_eq!(
             head_branch(&s, "a/b", branch, Some("refs/heads/example")).unwrap(),
-            "refs/heads/example"
+            "example"
         );
         assert_eq!(
             head_branch(&s, "a/b", branch, Some("example")).unwrap(),
