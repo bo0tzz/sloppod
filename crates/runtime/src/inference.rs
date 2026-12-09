@@ -537,7 +537,11 @@ pub(crate) fn judge_texts() -> Vec<String> {
     let mut texts = vec![MODEL.to_owned()];
     for in_flight in [InFlight::default(), in_flight] {
         texts.push(turn_end_prompt("message", &in_flight));
-        texts.push(asked_turn_end_prompt("asked", &["message".to_owned()], &in_flight));
+        texts.push(asked_turn_end_prompt(
+            "asked",
+            &["message".to_owned()],
+            &in_flight,
+        ));
         texts.push(sub_session_turn_end_prompt("task", "message", &in_flight));
     }
     texts
@@ -612,7 +616,13 @@ mod tests {
         );
         // A turn a notice started asked nothing; one with no message shows nothing.
         assert_eq!(
-            Turn::of(&[user("Earlier?", "e"), say("Earlier answer."), notice, thought, tool.clone()]),
+            Turn::of(&[
+                user("Earlier?", "e"),
+                say("Earlier answer."),
+                notice,
+                thought,
+                tool.clone()
+            ]),
             Turn::default()
         );
         // Two messages back to back, told apart by their ids; with no start in reach, nothing was asked.
@@ -633,14 +643,19 @@ mod tests {
 
     #[test]
     fn a_turn_the_user_started_is_judged_on_all_they_saw() {
-        let shown = ["Checking the runtime.".to_owned(), "Marked done.".to_owned()];
+        let shown = [
+            "Checking the runtime.".to_owned(),
+            "Marked done.".to_owned(),
+        ];
         let prompt = asked_turn_end_prompt("How long do they stay?", &shown, &InFlight::default());
         assert!(prompt.contains(
             "<user>\nHow long do they stay?\n</user>\n\n<message>\nChecking the runtime.\n</message>\n\n<message>\nMarked done.\n</message>"
         ));
         assert!(prompt.contains("isn't the agent's to start"));
-        assert!(asked_turn_end_prompt("Why?", &[], &InFlight::default())
-            .contains("(The agent wrote no message the user saw in this turn.)"));
+        assert!(
+            asked_turn_end_prompt("Why?", &[], &InFlight::default())
+                .contains("(The agent wrote no message the user saw in this turn.)")
+        );
         // The last message whole, and earlier ones only as far as the budget reaches.
         let long = "x".repeat(SHOWN_CHARS);
         let shown = ["early".to_owned(), long.clone(), long.clone()];
