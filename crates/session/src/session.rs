@@ -2046,7 +2046,17 @@ impl Hub {
                 .flatten()
                 .any(|b| uploads::linked(b).is_some())
             {
-                self.set_phase(id, Phase::Working).await;
+                // Under the lock a link's going takes, and only for the agent it was reserved on, so a link gone
+                // meanwhile keeps the session shown disconnected.
+                let live = self.live(id);
+                let state = live.state.lock().await;
+                if state
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| Arc::ptr_eq(a, &taken_for))
+                {
+                    self.set_phase(id, Phase::Working).await;
+                }
             }
             let mut delivered = true;
             for blocks in pending
