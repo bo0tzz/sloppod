@@ -6579,10 +6579,7 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
         "the supervisor wasn't asked to restart the agent"
     );
 
-    // A command started since the count: the supervisor keeps the agent and says so, and the notice is dropped. A
-    // count of commands alone, as one sent before the request, isn't a refusal.
-    h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
-    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    // A command started since the count: the supervisor keeps the agent and says so, and the notice is dropped.
     h.hub.restart_refused(h.id, &h.agent, 1, Vec::new()).await;
     assert_eq!(h.hub.take_restart_notice(h.id).await, None);
     assert_eq!(h.hub.commands(h.id).await, Some(1));
@@ -6601,6 +6598,10 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     );
     assert_eq!(h.hub.restart_turn(h.id, "restarted".into()).await, Ok(()));
     assert!(restarted(&mut h));
+    // A count of commands alone, as one sent before the request for a command that has ended since, isn't a refusal:
+    // the supervisor restarts the agent, which is told why.
+    h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
 
     // The supervisor ends the link; the next launches the agent afresh, which is told why (as the link does) and gets
     // the turn's message again.
