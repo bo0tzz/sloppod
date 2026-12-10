@@ -165,13 +165,16 @@ impl Authorizer {
                 None => session,
                 Some(why) => {
                     tracing::warn!(session = %session_id, %host, why, "request from a session that can't act");
-                    return refused(
-                        deny(&format!(
-                            "sloppod: this session is {why}, so nothing goes out in its name.\n"
-                        )),
-                        Verdict::Deny,
-                        &host,
-                    );
+                    return Checked {
+                        of: Some(of(&session)),
+                        ..refused(
+                            deny(&format!(
+                                "sloppod: this session is {why}, so nothing goes out in its name.\n"
+                            )),
+                            Verdict::Deny,
+                            &host,
+                        )
+                    };
                 }
             },
             Ok(None) => {
@@ -232,12 +235,17 @@ impl Authorizer {
             response,
             decided,
             session: Some(session_id),
-            of: Some(Of {
-                owner: session.owner.clone(),
-                kind: sloppod_observe::telemetry::session_kind(&session),
-            }),
+            of: Some(of(&session)),
             host,
         }
+    }
+}
+
+/// The few-valued attributes of `session`, which its checks are labelled by.
+fn of(session: &db::SessionRow) -> Of {
+    Of {
+        owner: session.owner.clone(),
+        kind: sloppod_observe::telemetry::session_kind(session),
     }
 }
 
@@ -373,8 +381,11 @@ impl AccessLogService for AccessLogs {
                     }
                     entries += logs.log_entry.len();
                     for entry in &logs.log_entry {
-                        self.telemetry
-                            .logged(&telemetry::samples(entry, &mut connections));
+                        let samples = telemetry::samples(entry, &mut connections);
+                        if let Some(entry) = telemetry::describe(&samples) {
+                            tracing::debug!(%entry, "an egress request");
+                        }
+                        self.telemetry.logged(&samples);
                     }
                 }
                 Ok(None) => {

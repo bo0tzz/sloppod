@@ -50,6 +50,8 @@ pub struct AccessLogCommon {
     pub time_to_first_upstream_rx_byte: Option<ProtoDuration>,
     #[prost(message, optional, tag = "12")]
     pub time_to_last_downstream_tx_byte: Option<ProtoDuration>,
+    #[prost(message, optional, tag = "13")]
+    pub upstream_remote_address: Option<Address>,
     #[prost(message, optional, tag = "14")]
     pub upstream_local_address: Option<Address>,
     #[prost(message, optional, tag = "16")]

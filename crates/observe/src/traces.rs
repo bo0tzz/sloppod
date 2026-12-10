@@ -413,7 +413,7 @@ impl Traces {
     }
 
     /// Writes `span`, which has ended, under `session`'s running turn's prompt, or as a trace of its own when none is
-    /// running.
+    /// running here: another replica's turn isn't known to this one.
     pub fn finished_in_turn(&self, session: Uuid, mut span: Written) {
         let Some(inner) = &self.0 else {
             return;

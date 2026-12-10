@@ -583,7 +583,8 @@ Sessions' egress through their listeners ([ADR 11](adr/0011-enforcement-at-the-p
 The last two also carry `sloppod.egress.status` (the response's class, `2xx` to `5xx`, or `none`) and `sloppod.egress.upstream_connection` (`new`, `reused`, or `none` for a request refused before it went out).
 Together they split a slow request into the authorizer, the upstream and the rest.
 Each listener sends its access log to the runtime's authorizer port (`envoy.service.accesslog.v3`), through the same cluster as `ext_authz`, and the authorizer stamps its decision on the request as `ext_authz` dynamic metadata, which the entry carries back; a request the authorizer never answered is `deny` or `error` by `unknown`.
-Envoy doesn't say whether a request's upstream connection was new, so the runtime tells by the connection's local address, which it remembers for each of the log's streams (one per Envoy worker, as are its connections): after the runtime restarts, the first request on each connection still open counts as new.
+Envoy doesn't say whether a request's upstream connection was new, so the runtime tells by the connection's local and remote addresses, which it remembers for each of the log's streams (one per Envoy worker, as are its connections) and takes as new again after an hour unseen, Envoy's idle timeout: a connection closed and another opened on the same pair of addresses within the hour counts as reused, and after the runtime restarts, the first request on each connection still open counts as new.
+Each entry is also logged at `debug`, as `an egress request` with its labels and total seconds.
 A session's listener gets the access log when its egress is next applied: at its start or wake, or when its grants or links change.
 
 The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values.
@@ -634,6 +635,7 @@ With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`
 A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt.
 What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
 So does `sloppod.authz.check` for an egress check the authorizer refused or took 100 ms or more over, with `sloppod.egress.decision`, `.decided_by` and `server.address`, the host; a turn's hundreds of quick allowed ones would bury the rest, and are in `sloppod.authz.duration` instead.
+Envoy spreads checks over the runtime's replicas, and only the one the session's agent is linked to knows its running turn: a check another replica answers is a trace of its own, found by its `sloppod.session.id`.
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 

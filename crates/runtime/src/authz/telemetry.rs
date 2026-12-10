@@ -3,8 +3,8 @@
 //! `sloppod.egress.request.bytes`). The authorizer stamps its decision on the request as `ext_authz` dynamic
 //! metadata, which the access log carries back, so both are labelled alike without a query per entry.
 
-use std::collections::HashSet;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
@@ -218,27 +218,36 @@ pub struct Sample {
     pub labels: Vec<KeyValue>,
 }
 
-/// The upstream connections an access-log stream has seen, by their local address: Envoy says nothing of whether a
-/// request's connection was new, but each one has its own local port. A stream is one Envoy worker's, as are its
-/// connections, so a connection first seen is a new one; after the runtime restarts, the first request on each one
-/// still open counts as new too.
+/// The upstream connections an access-log stream has seen, by their local and remote addresses: Envoy says nothing of
+/// whether a request's connection was new, but each open one has its own pair. A stream is one Envoy worker's, as are
+/// its connections, so a pair first seen is a new connection. A pair seen again after [`IDLE`] is taken as new too,
+/// Envoy having closed the connection it was by then. What's left ambiguous: a connection closed and a new one opened
+/// on the same pair within that time counts as reused, and after the runtime restarts, the first request on each
+/// connection still open counts as new.
 #[derive(Debug, Default)]
-pub struct Connections(HashSet<String>);
+pub struct Connections(HashMap<String, Instant>);
 
-/// More connections than a worker holds at once; past it the set starts over.
+/// More connections than a worker holds at once; past it, those idle for [`IDLE`] are forgotten, or all if none are.
 const REMEMBERED: usize = 8192;
 
+/// Envoy's default idle timeout for an upstream HTTP connection, after which it has closed it.
+const IDLE: Duration = Duration::from_secs(3600);
+
 impl Connections {
-    /// `new` or `reused`, for a request on the connection from `local`.
-    fn on(&mut self, local: String) -> &'static str {
-        if self.0.contains(&local) {
-            return "reused";
+    /// `new` or `reused`, for a request on the connection between `local` and `remote`, at `now`.
+    fn on(&mut self, local: &str, remote: &str, now: Instant) -> &'static str {
+        let pair = format!("{local}>{remote}");
+        let seen = self.0.insert(pair, now);
+        if self.0.len() > REMEMBERED {
+            self.0.retain(|_, at| now.duration_since(*at) < IDLE);
+            if self.0.len() > REMEMBERED {
+                self.0.clear();
+            }
         }
-        if self.0.len() >= REMEMBERED {
-            self.0.clear();
+        match seen {
+            Some(at) if now.duration_since(at) < IDLE => "reused",
+            _ => "new",
         }
-        self.0.insert(local);
-        "new"
     }
 }
 
@@ -298,14 +307,20 @@ pub fn samples(entry: &HttpAccessLogEntry, connections: &mut Connections) -> Vec
         }
     }
     labels.push(KeyValue::new("sloppod.egress.status", status_class(code)));
-    let connection = common
-        .upstream_local_address
-        .as_ref()
-        .and_then(|a| a.socket_address.as_ref())
-        .filter(|a| !a.address.is_empty())
-        .map_or("none", |a| {
-            connections.on(format!("{}:{}", a.address, a.port_value))
-        });
+    let socket = |address: &Option<super::ext_authz::Address>| {
+        address
+            .as_ref()
+            .and_then(|a| a.socket_address.as_ref())
+            .filter(|a| !a.address.is_empty())
+            .map(|a| format!("{}:{}", a.address, a.port_value))
+    };
+    let connection = match (
+        socket(&common.upstream_local_address),
+        socket(&common.upstream_remote_address),
+    ) {
+        (Some(local), Some(remote)) => connections.on(&local, &remote, Instant::now()),
+        _ => "none",
+    };
     labels.push(KeyValue::new(
         "sloppod.egress.upstream_connection",
         connection,
@@ -357,6 +372,24 @@ pub fn samples(entry: &HttpAccessLogEntry, connections: &mut Connections) -> Vec
     samples
 }
 
+/// An entry's labels and total time, as `key=value` pairs, for the runtime's log.
+pub fn describe(samples: &[Sample]) -> Option<String> {
+    let total = samples.iter().find(|s| {
+        s.name == REQUEST_DURATION
+            && s.labels
+                .iter()
+                .any(|kv| kv.key.as_str() == "sloppod.egress.phase" && kv.value.as_str() == "total")
+    })?;
+    let mut pairs: Vec<String> = total
+        .labels
+        .iter()
+        .filter(|kv| kv.key.as_str() != "sloppod.egress.phase")
+        .map(|kv| format!("{}={}", kv.key, kv.value))
+        .collect();
+    pairs.push(format!("seconds={:.3}", total.value));
+    Some(pairs.join(" "))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
@@ -399,6 +432,12 @@ pub(crate) mod tests {
                     socket_address: Some(SocketAddress {
                         address: "10.0.0.7".into(),
                         port_value: port,
+                    }),
+                }),
+                upstream_remote_address: Some(Address {
+                    socket_address: Some(SocketAddress {
+                        address: "140.82.112.3".into(),
+                        port_value: 443,
                     }),
                 }),
                 metadata: Some(Metadata {
@@ -507,6 +546,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pair_seen_again_after_the_idle_timeout_is_a_new_connection() {
+        let mut connections = Connections::default();
+        let start = Instant::now();
+        assert_eq!(connections.on("a:1", "b:443", start), "new");
+        assert_eq!(
+            connections.on("a:1", "c:443", start),
+            "new",
+            "another remote end"
+        );
+        assert_eq!(connections.on("a:1", "b:443", start + IDLE / 2), "reused");
+        assert_eq!(
+            connections.on("a:1", "b:443", start + IDLE / 2 + IDLE),
+            "new"
+        );
+    }
+
+    #[test]
     fn a_denial_has_no_upstream_phases_or_connection() {
         let mut entry = allowed(0);
         let common = entry.common_properties.as_mut().unwrap();
@@ -532,6 +588,13 @@ pub(crate) mod tests {
         assert_eq!(labels[DECIDED_BY], "no_grant");
         assert_eq!(labels["sloppod.egress.status"], "4xx");
         assert_eq!(labels["sloppod.egress.upstream_connection"], "none");
+        let described = describe(&samples).unwrap();
+        assert!(
+            described.contains("sloppod.egress.decided_by=no_grant")
+                && described.contains("sloppod.egress.status=4xx")
+                && described.ends_with("seconds=0.500"),
+            "{described}"
+        );
     }
 
     #[test]

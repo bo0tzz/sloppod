@@ -153,9 +153,11 @@ grep -q 'POST /e2e/repo on github.com is refused' <<<"$out" && grep -q 'status=4
 curl -fsS -X DELETE "$api/sessions/$id/grants/$github" >/dev/null
 
 step "the listener's access log reaches the runtime"
-# Envoy sends its entries every second, on a stream the runtime logs the opening of; one it can't read it warns of.
-until_ok 'k logs deploy/sloppod --since=15m | grep -q "a listener access-log stream opened"' 60 ||
-  fail "no access-log entries reached the runtime"
+# Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
+# it, so the refusal above shows up with what decided it and its status.
+logged='k logs deploy/sloppod --since=15m | grep "an egress request" | grep "sloppod.egress.decided_by=github" |
+  grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep -q "seconds="'
+until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
 if k logs deploy/sloppod --since=15m | grep -q "reading the listeners' access log"; then
   fail "the runtime couldn't read the listeners' access log"
 fi
