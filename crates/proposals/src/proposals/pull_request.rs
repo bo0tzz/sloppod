@@ -1697,8 +1697,8 @@ mod tests {
         #[tokio::test]
         async fn a_push_that_may_still_land_holds_it_back() {
             let pushes = LocalPushes::default();
-            // Let through before the check, with auto-merge off, so the guard had nothing to turn off.
-            pushes.admit("o/r", "sloppod/a-two").await.unwrap();
+            // Sent from `b1` before the check, with auto-merge off, so the guard had nothing to turn off.
+            pushes.admit("o/r", "sloppod/a-two", "b1").await.unwrap();
             let (seen, landed) = landing_after(
                 Fake {
                     open: opened("main"),

@@ -445,6 +445,9 @@ async fn main() -> anyhow::Result<()> {
                 storage::purge_stopped(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
+                if let Err(e) = sloppod_db::pushes::purge_sources(&state.db).await {
+                    tracing::warn!(error = %e, "forgetting where old pushes were sent from");
+                }
                 uploads::sweep(&state.db, state.blobs.as_ref()).await;
                 replicas::forget_dead(&state.db).await;
             }
