@@ -1210,7 +1210,14 @@ async fn prepare(
     env.push(("GH_STACK_NO_UPDATE_NOTIFIER".into(), "1".into()));
     let store = tools::mounted();
     if let Some(store) = &store {
-        env.extend(tools::env(store, Path::new(&home)));
+        env.extend(tools::env(Path::new(&home)));
+        // All of it until the installer says which of its entries to hide.
+        if let Err(e) = tools::build_view(store, Path::new(&home), &[]) {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "making the view of the tool store"
+            );
+        }
     }
     let mut git_config = vec![
         (
@@ -1448,6 +1455,13 @@ async fn tools_from_store(
         return Some(format!("asking the tool store failed: {e:#}"));
     }
     let (outcomes, error) = waiting.answer(STORE_WAIT).await;
+    let hidden = stale_entries(store, env, repo, &outcomes).await;
+    if let Err(e) = tools::build_view(store, home, &hidden) {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "making the view of the tool store"
+        );
+    }
     // Before making shims: rust's come from the proxies the links put in the session's `CARGO_HOME`.
     if let Err(e) = tools::link_rust(store, home) {
         tracing::warn!(
@@ -1462,6 +1476,58 @@ async fn tools_from_store(
         );
     }
     tools::report(&outcomes, error.as_deref())
+}
+
+/// Where in the store (`<tool dir>/<version>`) the entries are that the installer refused as differing from upstream,
+/// as mise finds them there: the session's view of the store leaves them out.
+async fn stale_entries(
+    store: &Path,
+    env: &[(String, String)],
+    repo: &Repo,
+    outcomes: &[sloppod_protocol::tool_store::ToolOutcome],
+) -> Vec<PathBuf> {
+    let mut env = env.to_vec();
+    env.push((
+        "MISE_SHARED_INSTALL_DIRS".into(),
+        store.display().to_string(),
+    ));
+    let mut hidden = Vec::new();
+    for outcome in outcomes {
+        let (
+            sloppod_protocol::tool_store::ToolResult::Refused {
+                reason: sloppod_protocol::tool_store::Refusal::StoreDiffers,
+                ..
+            },
+            Some(version),
+        ) = (&outcome.result, &outcome.version)
+        else {
+            continue;
+        };
+        let spec = format!("{}@{version}", outcome.tool);
+        let found = Command::new("mise")
+            .args(["where", &spec])
+            .envs(env.iter().cloned())
+            .current_dir(&repo.path)
+            .stdin(Stdio::null())
+            .output()
+            .await;
+        match found {
+            Ok(output) if output.status.success() => {
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                match Path::new(&path).strip_prefix(store) {
+                    Ok(entry) => hidden.push(entry.to_owned()),
+                    Err(_) => {
+                        tracing::warn!(%spec, %path, "a refused store entry isn't in the store")
+                    }
+                }
+            }
+            Ok(output) => {
+                tracing::warn!(%spec, stderr = %String::from_utf8_lossy(&output.stderr), "finding a refused store entry")
+            }
+            Err(e) => tracing::warn!(%spec, error = %e, "running mise where"),
+        }
+    }
+    hidden
 }
 
 /// Clones the session's repository into its path and puts it on the session's branch.

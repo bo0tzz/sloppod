@@ -29,7 +29,7 @@ blobs:
     region: garage
     pathStyle: true
     existingSecret: sloppod-blobs
-# The tool store (ADR 12), on the hostPath volumes up.sh makes (dev/tool-store.yaml).
+# The tool store (ADR 12), on the hostPath volumes deploy.sh makes (dev/tool-store.yaml).
 toolStore:
   enabled: true
   storageClass: dev-tool-store

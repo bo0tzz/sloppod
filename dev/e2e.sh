@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+grep -Eq 'mount=ro(,|$)' <<<"$out" || fail "the tool store isn't mounted read-only"#!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
@@ -117,13 +117,15 @@ ctl log "$id" | tail -3
 ctl wait "$id" --timeout 120
 
 step "the session mounts the tool store read-only"
-# dev/values.yaml turns the store on, on a hostPath volume up.sh makes (dev/tool-store.yaml). The e2e sessions have no
-# repository, so nothing asks the installer here: this checks the mount and that mise is pointed at it.
-store_check='echo "shared=$MISE_SHARED_INSTALL_DIRS"; touch "$MISE_SHARED_INSTALL_DIRS/e2e" 2>/dev/null; echo "touch=$?"'
+# dev/values.yaml turns the store on, on a hostPath volume deploy.sh makes (dev/tool-store.yaml). The e2e sessions have no
+# repository, so nothing asks the installer here: this checks the mount, and that mise is pointed at the session's view
+# of the store.
+store_check='echo "shared=$MISE_SHARED_INSTALL_DIRS"; test -d "$MISE_SHARED_INSTALL_DIRS" && echo view=made; awk "\$5 == \"/opt/sloppod/tool-store\" { print \"mount=\" \$6 }" /proc/self/mountinfo'
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'store {result}' "$(bash_tool "$store_check")")" --allow)
 echo "$out" | tail -3
-grep -q 'shared=/opt/sloppod/tool-store' <<<"$out" || fail "mise isn't pointed at the tool store"
-grep -q 'touch=1' <<<"$out" || fail "the session could write to the tool store"
+grep -q 'shared=/workspace/home/.local/share/sloppod/tool-store' <<<"$out" && grep -q 'view=made' <<<"$out" ||
+  fail "mise isn't pointed at the view of the tool store"
+grep -Eq 'mount=ro(,|$)' <<<"$out" || fail "the tool store isn't mounted read-only"
 ctl wait "$id" --timeout 120
 
 # The URL is put together in the shell: one in the message itself would be a link the user sent, which the session

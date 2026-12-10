@@ -19,6 +19,12 @@ for target in runtime session; do
   kind load docker-image --name "$name" "$image"
 done
 
+# The tool store (ADR 12) on the node's disk: kind has no ReadWriteMany storage class, so dev/values.yaml binds the
+# chart's claims to these hostPath volumes, whose directories the session pods' user (1000) owns. Here rather than in
+# up.sh, so a cluster made before them gets them too.
+docker exec "$name-control-plane" sh -c 'mkdir -p /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache && chown 1000:1000 /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache'
+kubectl --context "$ctx" apply -f "$here/tool-store.yaml"
+
 helm upgrade --install sloppod "$root/charts/sloppod" --kube-context "$ctx" -n sloppod \
   -f "$here/values.yaml" ${SLOPPOD_DEV_VALUES:+-f "$SLOPPOD_DEV_VALUES"} --wait --timeout 5m
 kubectl --context "$ctx" -n sloppod rollout restart deploy/sloppod

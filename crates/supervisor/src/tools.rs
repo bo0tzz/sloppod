@@ -37,12 +37,12 @@ const PROXIES: &[&str] = &[
     "rustfmt",
 ];
 
-/// The files a `mise.toml` can be, in the order mise reads them.
+/// The files a `mise.toml` can be, in the order mise reads them: a tool in a later one overrides an earlier one's.
 pub const MISE_CONFIGS: &[&str] = &[
+    ".mise/config.toml",
+    "mise/config.toml",
     "mise.toml",
     ".mise.toml",
-    "mise/config.toml",
-    ".mise/config.toml",
 ];
 
 /// Where the store is mounted, when the runtime gives the session one.
@@ -61,12 +61,17 @@ pub fn cargo_home(home: &Path) -> PathBuf {
     home.join(".cargo")
 }
 
-/// What the session's environment needs to use the store at `store`.
-pub fn env(store: &Path, home: &Path) -> Vec<(String, String)> {
+/// What mise is given as the store: a link to the session's view of it (see [`build_view`]).
+pub fn view_path(home: &Path) -> PathBuf {
+    home.join(".local/share/sloppod/tool-store")
+}
+
+/// What the session's environment needs to use the store.
+pub fn env(home: &Path) -> Vec<(String, String)> {
     vec![
         (
             "MISE_SHARED_INSTALL_DIRS".into(),
-            store.display().to_string(),
+            view_path(home).display().to_string(),
         ),
         (
             "RUSTUP_HOME".into(),
@@ -74,6 +79,71 @@ pub fn env(store: &Path, home: &Path) -> Vec<(String, String)> {
         ),
         ("CARGO_HOME".into(), cargo_home(home).display().to_string()),
     ]
+}
+
+/// Makes the session's view of the store: links to everything in it but the entries in `hidden` (`<tool dir>/<version>`,
+/// e.g. `jq/1.7.1`), which mise then doesn't see. That's how a store entry the installer refused (one upstream has since
+/// replaced) stays out of the session's reach rather than running from the store anyway. A tool directory with nothing
+/// hidden is one link, so versions installed into it later show; one with something hidden is a directory of links,
+/// without the hidden versions and the aliases (`latest`, `1`) that point at them. The view is replaced whole, through
+/// a link swapped in at once.
+pub fn build_view(store: &Path, home: &Path, hidden: &[PathBuf]) -> anyhow::Result<()> {
+    let link = view_path(home);
+    let parent = link.parent().expect("the view is in a directory");
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let name = format!("tool-store-{}", Uuid::new_v4().simple());
+    let view = parent.join(&name);
+    std::fs::create_dir(&view)?;
+    let symlink = |target: &Path, at: &Path| {
+        std::os::unix::fs::symlink(target, at).with_context(|| format!("linking {}", at.display()))
+    };
+    for entry in std::fs::read_dir(store).with_context(|| format!("reading {}", store.display()))? {
+        let entry = entry?;
+        let tool = PathBuf::from(entry.file_name());
+        let versions: Vec<_> = hidden
+            .iter()
+            .filter_map(|h| h.strip_prefix(&tool).ok())
+            .filter(|v| v.components().count() == 1)
+            .collect();
+        if versions.is_empty() || !entry.file_type()?.is_dir() {
+            symlink(&entry.path(), &view.join(&tool))?;
+            continue;
+        }
+        std::fs::create_dir(view.join(&tool))?;
+        for version in std::fs::read_dir(entry.path())? {
+            let version = version?;
+            let at = PathBuf::from(version.file_name());
+            // An alias is a link to `./<version>`.
+            let points_to = std::fs::read_link(version.path())
+                .ok()
+                .map(|t| t.strip_prefix(".").map(Path::to_owned).unwrap_or(t));
+            if versions.contains(&at.as_path())
+                || points_to.is_some_and(|t| versions.contains(&t.as_path()))
+            {
+                continue;
+            }
+            symlink(&version.path(), &view.join(&tool).join(&at))?;
+        }
+    }
+    let swap = parent.join(format!("{name}.link"));
+    symlink(Path::new(&name), &swap)?;
+    std::fs::rename(&swap, &link).with_context(|| format!("replacing {}", link.display()))?;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let old = entry.file_name();
+        if old.to_string_lossy() != name && old.to_string_lossy().starts_with("tool-store-") {
+            let path = entry.path();
+            let removed = if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(e) = removed {
+                tracing::warn!(path = %path.display(), error = %e, "removing an old view of the tool store");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Links the store's rust toolchains into the session's own `RUSTUP_HOME`, and rustup's proxies in its `CARGO_HOME`
@@ -125,18 +195,28 @@ pub fn link_rust(store: &Path, home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The request for the tools of the repository checked out at `dir`, which has a `mise.lock`.
+/// The request for the tools of the repository checked out at `dir`, which has a `mise.lock`. Its `mise.toml` is the
+/// `[tools]` of every config file there, merged as mise reads them; the runtime reads nothing else of it.
 pub fn request(dir: &Path, platform: &str) -> anyhow::Result<InstallRequest> {
     let read = |name: &str| {
         std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name}"))
     };
-    let config = MISE_CONFIGS
-        .iter()
-        .find(|name| dir.join(name).is_file())
-        .context("the repository has no mise.toml")?;
+    let mut tools = toml::Table::new();
+    for name in MISE_CONFIGS.iter().filter(|name| dir.join(name).is_file()) {
+        let config: toml::Table =
+            toml::from_str(&read(name)?).with_context(|| format!("{name} doesn't parse"))?;
+        match config.get("tools") {
+            Some(toml::Value::Table(more)) => tools.extend(more.clone()),
+            Some(_) => anyhow::bail!("{name}'s `tools` isn't a table"),
+            None => {}
+        }
+    }
     let rust_toolchain = dir.join("rust-toolchain.toml");
     Ok(InstallRequest {
-        mise_toml: read(config)?,
+        mise_toml: toml::to_string(&toml::Table::from_iter([(
+            "tools".to_owned(),
+            toml::Value::Table(tools),
+        )]))?,
         mise_lock: read("mise.lock")?,
         platform: platform.to_owned(),
         rust_toolchain: rust_toolchain
@@ -263,8 +343,8 @@ mod tests {
     #[test]
     fn the_sessions_rust_homes_link_to_the_stores_toolchains_and_rustup() {
         let root = scratch();
-        let store = store(root.as_path());
-        let home = root.as_path().join("home");
+        let store = store(&root);
+        let home = root.join("home");
         link_rust(&store, &home).unwrap();
 
         let link = rustup_home(&home).join("toolchains/1.90.0-x86_64-unknown-linux-gnu");
@@ -298,8 +378,8 @@ mod tests {
     #[test]
     fn linking_again_adds_new_toolchains_and_keeps_the_sessions_own() {
         let root = scratch();
-        let store = store(root.as_path());
-        let home = root.as_path().join("home");
+        let store = store(&root);
+        let home = root.join("home");
         link_rust(&store, &home).unwrap();
 
         // The session installed one the store lacked, and changed its settings.
@@ -341,30 +421,102 @@ mod tests {
     #[test]
     fn a_store_without_rust_links_nothing() {
         let root = scratch();
-        let store = root.as_path().join("store");
+        let store = root.join("store");
         std::fs::create_dir_all(&store).unwrap();
-        let home = root.as_path().join("home");
+        let home = root.join("home");
         link_rust(&store, &home).unwrap();
         assert!(!home.exists());
     }
 
     #[test]
-    fn the_environment_points_mise_at_the_store_and_rust_at_the_sessions_homes() {
-        let env: HashMap<_, _> = env(Path::new("/store"), Path::new("/workspace/home"))
-            .into_iter()
-            .collect();
-        assert_eq!(env["MISE_SHARED_INSTALL_DIRS"], "/store");
+    fn the_environment_points_mise_at_the_view_and_rust_at_the_sessions_homes() {
+        let env: HashMap<_, _> = env(Path::new("/workspace/home")).into_iter().collect();
+        assert_eq!(
+            env["MISE_SHARED_INSTALL_DIRS"],
+            "/workspace/home/.local/share/sloppod/tool-store"
+        );
         assert_eq!(env["RUSTUP_HOME"], "/workspace/home/.rustup");
         // Where the installer's was, so the store's `rust/<version>` links point into it.
         assert_eq!(env["CARGO_HOME"], "/workspace/home/.cargo");
     }
 
+    /// A store's tool directory as mise leaves it: versions, aliases to them and its backend file.
+    fn tool(store: &Path, dir: &str, versions: &[&str], aliases: &[(&str, &str)]) {
+        let dir = store.join(dir);
+        for version in versions {
+            std::fs::create_dir_all(dir.join(version)).unwrap();
+        }
+        std::fs::write(dir.join(".mise.backend.toml"), "short = \"x\"\n").unwrap();
+        for (alias, to) in aliases {
+            std::os::unix::fs::symlink(format!("./{to}"), dir.join(alias)).unwrap();
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn the_request_carries_the_repositorys_files_as_they_are() {
+    fn the_view_leaves_out_the_entries_the_installer_refused() {
+        let root = scratch();
+        let store = root.join("store");
+        tool(&store, "jq", &["1.7.1"], &[("latest", "1.7.1")]);
+        tool(
+            &store,
+            "github-burnt-sushi-ripgrep",
+            &["14.1.0", "14.1.1"],
+            &[("14", "14.1.1"), ("14.1", "14.1.1"), ("latest", "14.1.1")],
+        );
+        std::fs::write(store.join(".mise-installs.toml"), "").unwrap();
+        let home = root.join("home");
+
+        build_view(&store, &home, &[]).unwrap();
+        let view = view_path(&home);
+        assert_eq!(
+            names(&view),
+            [".mise-installs.toml", "github-burnt-sushi-ripgrep", "jq"]
+        );
+        assert_eq!(
+            std::fs::read_link(view.join("jq")).unwrap(),
+            store.join("jq")
+        );
+
+        build_view(
+            &store,
+            &home,
+            &[PathBuf::from("github-burnt-sushi-ripgrep/14.1.1")],
+        )
+        .unwrap();
+        let rg = view.join("github-burnt-sushi-ripgrep");
+        assert!(!rg.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(names(&rg), [".mise.backend.toml", "14.1.0"]);
+        assert_eq!(
+            std::fs::read_link(rg.join("14.1.0")).unwrap(),
+            store.join("github-burnt-sushi-ripgrep/14.1.0")
+        );
+        assert_eq!(
+            std::fs::read_link(view.join("jq")).unwrap(),
+            store.join("jq")
+        );
+        // The earlier view went when this one replaced it.
+        let views: Vec<_> = names(view.parent().unwrap())
+            .into_iter()
+            .filter(|n| n.starts_with("tool-store-"))
+            .collect();
+        assert_eq!(views.len(), 1, "{views:?}");
+    }
+
+    #[test]
+    fn the_request_merges_the_tools_of_every_config_as_mise_reads_them() {
         let dir = scratch();
-        std::fs::write(dir.as_path().join("mise.toml"), "[tools]\njq = \"1.7\"\n").unwrap();
-        std::fs::write(dir.as_path().join("mise.lock"), "lockfile_version = 4\n").unwrap();
-        let request = request(dir.as_path(), "linux-x64").unwrap();
+        std::fs::write(dir.join("mise.toml"), "[tools]\njq = \"1.7\"\n").unwrap();
+        std::fs::write(dir.join("mise.lock"), "lockfile_version = 4\n").unwrap();
+        let request = request(&dir, "linux-x64").unwrap();
         assert_eq!(
             request,
             InstallRequest {
@@ -375,16 +527,28 @@ mod tests {
             }
         );
 
-        std::fs::remove_file(dir.as_path().join("mise.toml")).unwrap();
-        std::fs::create_dir(dir.as_path().join(".mise")).unwrap();
-        std::fs::write(dir.as_path().join(".mise/config.toml"), "[tools]\n").unwrap();
+        // `mise.toml` overrides `.mise/config.toml`'s jq, and `.mise.toml` overrides both (as `mise ls` shows).
+        std::fs::create_dir(dir.join(".mise")).unwrap();
         std::fs::write(
-            dir.as_path().join("rust-toolchain.toml"),
+            dir.join(".mise/config.toml"),
+            "[settings]\nexperimental = true\n[tools]\njq = \"1.6\"\nyq = \"4.44.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".mise.toml"), "[tools]\nnode = \"26\"\n").unwrap();
+        std::fs::write(
+            dir.join("rust-toolchain.toml"),
             "[toolchain]\nchannel = \"1.90.0\"\n",
         )
         .unwrap();
-        let request = super::request(dir.as_path(), "linux-x64").unwrap();
-        assert_eq!(request.mise_toml, "[tools]\n");
+        let request = super::request(&dir, "linux-x64").unwrap();
+        let tools: toml::Table = toml::from_str(&request.mise_toml).unwrap();
+        assert_eq!(
+            tools,
+            toml::from_str::<toml::Table>(
+                "[tools]\njq = \"1.7\"\nnode = \"26\"\nyq = \"4.44.1\"\n"
+            )
+            .unwrap()
+        );
         assert_eq!(
             request.rust_toolchain.as_deref(),
             Some("[toolchain]\nchannel = \"1.90.0\"\n")
