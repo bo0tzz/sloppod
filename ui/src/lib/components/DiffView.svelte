@@ -48,7 +48,16 @@
 
   /** The lines rows `a` to `b` cover, on the side of the last: what a comment on them is on. */
   function target(a: number, b: number) {
-    const [from, to] = a <= b ? [a, b] : [b, a];
+    // Within the hunk of the row it ends on: the lines between hunks aren't shown, so a suggestion couldn't cover them.
+    let start = a;
+    const step = a < b ? 1 : -1;
+    for (let i = b; i !== a; i -= step) {
+      if (shown[i - step]?.type === 'hunk') {
+        start = i;
+        break;
+      }
+    }
+    const [from, to] = start <= b ? [start, b] : [b, start];
     const last = shown[b];
     const side = sideOf(last);
     const lines = shown
@@ -114,7 +123,7 @@
     if (!c) return '';
     return diff.lines
       .filter((row) => {
-        const line = row.type !== 'hunk' && row.type !== 'meta' && sideOf(row) === c.side ? lineOn(row, c.side) : undefined;
+        const line = lineOn(row, c.side);
         return line !== undefined && line >= c.line && line <= (c.end_line ?? c.line);
       })
       .map((row) => row.text)

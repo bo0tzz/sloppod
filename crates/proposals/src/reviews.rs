@@ -867,6 +867,12 @@ pub async fn request_changes(
     seen: Option<&str>,
     body: &Value,
 ) -> Result<Option<sloppod_protocol::api::Proposal>, proposals::DecideError> {
+    // The comments' lines are those of the version the user read, so they have to say which.
+    let Some(seen) = seen else {
+        return Err(proposals::DecideError::Invalid(
+            "give `seen`, the `version` whose diff the comments are on".into(),
+        ));
+    };
     use proposals::DecideError;
     let Some(row) = proposals::owned_proposal(state, id, owner).await? else {
         return Ok(None);
@@ -876,7 +882,8 @@ pub async fn request_changes(
         .get(&row.kind)
         .ok_or_else(|| anyhow::anyhow!("no executor for {}", row.kind))?
         .clone();
-    if !kind.outward() || kind.review_subject(&row.payload).is_none() {
+    // A merge proposal is the runtime's, not its session's, so there's no author to send it back to.
+    if !proposals::follows_its_branch(state, &row) || row.kind == proposals::MERGE {
         return Err(DecideError::Invalid(
             "only a change, like a pull request or a stack, can have changes requested; reject this one with a reason"
                 .into(),
@@ -885,7 +892,7 @@ pub async fn request_changes(
     if row.status != ProposalStatus::Pending {
         return Err(DecideError::Decided);
     }
-    if seen.is_some_and(|seen| seen != db::proposal_version(&row.payload)) {
+    if seen != db::proposal_version(&row.payload) {
         return Err(DecideError::Moved);
     }
     let (note, comments) = check_change_request(body).map_err(DecideError::Invalid)?;
@@ -1367,7 +1374,8 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let kind_ref = kind.as_ref();
     let was = proposal.status;
     let reviewed_at = reviewed_at.as_deref();
-    let asked_user = asked.is_some();
+    // The version the user asked changes to: what they saw, whatever following a merged base has saved since.
+    let asked_version = asked.as_ref().map(|asked| asked.version.as_str());
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
@@ -1411,15 +1419,15 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
         // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
         // After the user's request, what they saw.
-        let unchanged = if asked_user {
-            payload == current.payload
+        let unchanged = if let Some(version) = asked_version {
+            db::proposal_version(&payload) == version
         } else {
             payload == current.payload
                 && reviewed_at == Some(subject.head_sha.as_str())
                 && !edited_last
         };
         if replies.is_none() && unchanged {
-            let what = if asked_user {
+            let what = if asked_version.is_some() {
                 "the user's comments"
             } else {
                 "the findings"
@@ -1430,7 +1438,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .into());
         }
         // Only a change the user hasn't seen is reviewed before it goes back to them.
-        let to = if asked_user && (unchanged || !review_again) {
+        let to = if asked_version.is_some() && (unchanged || !review_again) {
             ProposalStatus::Pending
         } else {
             ProposalStatus::InReview
