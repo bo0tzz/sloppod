@@ -166,6 +166,10 @@ export class SessionView {
   secretRequests = $state<SecretRequest[]>([]);
   /** The files the agent showed (ADR 34), retracted ones included. */
   shown = $state<ShownFile[]>([]);
+  /** Shown-list requests started, and the latest one whose answer was taken: an older answer that comes back later is
+   * dropped, or it could bring back a card retracted since. */
+  #shownAsked = 0;
+  #shownTaken = 0;
   #loadFailures = 0;
   /** Refreshes started, and the latest one that succeeded: a failure of an older one than that isn't an error to show. */
   #refreshes = 0;
@@ -312,6 +316,7 @@ export class SessionView {
     if (this.#stopped) return;
     clearTimeout(this.#loadRetry);
     const refresh = ++this.#refreshes;
+    const shownAsk = ++this.#shownAsked;
     try {
       const [session, proposals, highlights, secretRequests, shown] = await Promise.all([
         api.getSession(this.id),
@@ -327,7 +332,7 @@ export class SessionView {
       this.#listing = false;
       for (const highlight of highlights) this.upsertHighlight(highlight);
       for (const request of secretRequests) this.upsertSecretRequest(request);
-      this.shown = shown;
+      this.#takeShown(shownAsk, shown);
       // After the proposals, so what it lists is at least as new as they are. A log beside the chat: not worth failing
       // the load for.
       await this.#fetchWorkDone().catch(() => {});
@@ -625,11 +630,18 @@ export class SessionView {
 
   /** Fetches the shown files again, as a `show_user` or `retract_shown` call completes. Missing one is shown as its tool call until the next refresh, so a failure is let go. */
   async refreshShown() {
+    const ask = ++this.#shownAsked;
     try {
-      this.shown = await api.listShown(this.id);
+      this.#takeShown(ask, await api.listShown(this.id));
     } catch {
       // Fetched again with the next refresh.
     }
+  }
+
+  #takeShown(ask: number, shown: ShownFile[]) {
+    if (ask < this.#shownTaken) return;
+    this.#shownTaken = ask;
+    this.shown = shown;
   }
 
   /** Adds a highlight or updates it; once seen or retracted, a copy that says it's open (a slow fetch's) doesn't reopen it. */

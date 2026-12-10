@@ -3786,7 +3786,7 @@ test('a shown image shows inline in the chat, opens full size, downloads, and sa
   await expect(card).toHaveAttribute('data-kind', 'image');
   await expect(card.getByTestId('shown-name')).toHaveText('chart.png');
   const image = card.getByTestId('shown-image');
-  await expect(image).toHaveAttribute('src', new RegExp(`/api/v1/sessions/${id}/shown/[0-9a-f-]+$`));
+  await expect(image).toHaveAttribute('src', new RegExp(`/api/v1/sessions/${id}/shown/[0-9a-f-]+\\?v=`));
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth)).toBe(1);
   // The call is the card, not a tool call beside it, and it isn't folded away.
   await expect(page.getByTestId('tool-call').filter({ hasText: 'show_user' })).toHaveCount(0);
@@ -3805,6 +3805,21 @@ test('a shown image shows inline in the chat, opens full size, downloads, and sa
   await page.getByRole('menuitem', { name: 'Park' }).click();
   await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
   await expect(card.getByTestId('shown-as-of')).toContainText('as of');
+});
+
+test('a shown image shown again loads its new version in the cards before', async ({ page }) => {
+  await createSession(page, 'Show: out/chart.png');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toBeVisible();
+  const first = page.getByTestId('shown-card').first().getByTestId('shown-image');
+  const before = await first.getAttribute('src');
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Show: out/chart.png');
+  await box.press('Enter');
+  await expect(page.getByTestId('shown-card')).toHaveCount(2);
+  // The same record, read again: both cards ask for it as of the new read.
+  await expect(first).not.toHaveAttribute('src', before!);
+  const srcs = await page.getByTestId('shown-image').evaluateAll((images) => images.map((img) => img.getAttribute('src')));
+  expect(srcs[0]).toBe(srcs[1]);
 });
 
 test('a shown file that is not a raster image is a card with its name, size, type and a download', async ({ page }) => {

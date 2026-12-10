@@ -1,3 +1,5 @@
+post "sessions/$id/wake" >/dev/null
+until_ok "get sessions/$id | jq -e '.phase != \"parked\"'" 120 || fail "the session didn't wake"
 #!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
@@ -245,6 +247,9 @@ grep -qi '^sloppod-copy-read-at:' "$shown_dir/copy.h" || fail "the copy didn't s
 grep -qi '^content-disposition: attachment' "$shown_dir/copy.h" || fail "the download isn't an attachment"
 [[ $(base64 -w0 <"$shown_dir/copy.png") == "$pixel" ]] || fail "the copy's bytes differ"
 rm -rf "$shown_dir"
+# Up again for the steps after, which wait for it to be idle.
+post "sessions/$id/wake" >/dev/null
+until_ok "get sessions/$id | jq -e '.phase != \"parked\"'" 120 || fail "the session didn't wake"
 
 
 # The id in a `wait_for` result, "Waiting (wait <id>) …".

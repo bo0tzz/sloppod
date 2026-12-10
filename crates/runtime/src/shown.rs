@@ -470,9 +470,11 @@ impl Shown {
         }
     }
 
+    /// Deletes a copy, and records it gone only once it is, so a delete that failed is tried again by the next trim.
     async fn drop_copy(&self, session: Uuid, id: Uuid) {
         if let Err(e) = self.blobs.delete(&BlobKey::shown(session, id)).await {
             tracing::warn!(%session, shown = %id, error = %e, "deleting a shown file's copy");
+            return;
         }
         if let Err(e) = records::unkept(&self.db, id).await {
             tracing::warn!(%session, shown = %id, error = %e, "noting a shown file's copy is gone");

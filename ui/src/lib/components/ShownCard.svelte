@@ -18,7 +18,14 @@
   const image = $derived(INLINE_TYPES.includes(file.content_type));
   const label = $derived(file.title ?? file.name);
   let open = $state(false);
-  let broken = $state(false);
+  /** What the image is as of: it's loaded again when the file is read again or the session goes up or down, and an
+   * image that failed to load is tried again then. */
+  const revision = $derived(`${file.read_at}${copy ? '-copy' : ''}`);
+  const src = $derived(`${shownUrl(file)}?v=${encodeURIComponent(revision)}`);
+  let brokenAt = $state<string | null>(null);
+  const broken = $derived(brokenAt === revision);
+  /** Parked with no copy kept (over 25 MB, or its copy gone): nothing can be opened until the session runs. */
+  const liveOnly = $derived(copy && !file.kept);
 </script>
 
 <div
@@ -41,21 +48,21 @@
     <p class="text-sm" data-testid="shown-retraction">
       Retracted{file.retraction_reason ? `: ${file.retraction_reason}` : ''}
     </p>
+  {:else if liveOnly}
+    <p class="text-sm" data-testid="shown-unavailable">No copy of it is kept, so it opens only while the session runs.</p>
   {:else}
     {#if image && !broken}
       <button type="button" class="self-start" onclick={() => (open = true)} title="Open full size">
         <img
-          src={shownUrl(file)}
+          {src}
           alt={label}
           class="max-h-96 max-w-full rounded-lg"
           data-testid="shown-image"
-          onerror={() => (broken = true)}
+          onerror={() => (brokenAt = revision)}
         />
       </button>
     {:else if image}
-      <p class="text-sm" data-testid="shown-unavailable">
-        It can't be shown now{copy && !file.kept ? ': no copy is kept, so it opens only while the session runs' : ''}.
-      </p>
+      <p class="text-sm" data-testid="shown-unavailable">It can't be shown now.</p>
     {/if}
     <a
       href={shownUrl(file, true)}
@@ -69,11 +76,11 @@
   {/if}
 </div>
 
-{#if open}
+{#if open && !retracted && !liveOnly}
   <Dialog title={label} icon={mdiImageOutline} size="giant" onClose={() => (open = false)}>
     <ModalBody>
       <div class="flex justify-center pb-4" data-testid="shown-full">
-        <img src={shownUrl(file)} alt={label} class="max-w-full" />
+        <img {src} alt={label} class="max-w-full" />
       </div>
     </ModalBody>
   </Dialog>

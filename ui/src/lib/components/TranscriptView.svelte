@@ -82,13 +82,14 @@
     ASKS.test(item.title) ||
     /(^|__|\.)(highlight|retract_highlight|retract_clipboard|retract_shown|withdraw_secret_request)$/.test(item.title);
 
-  /** A card the user acts on (a highlight, a secret to seal, text to copy, a permission to answer): it stays in the
+  /** A card the user acts on (a highlight, a secret to seal, text to copy, a shown file, a permission to answer): it stays in the
    * chat, out of an edit's fold, since what it asks for doesn't go away with the message (#47). */
   const actionable = (item: TranscriptItem) =>
     item.type === 'tool' &&
     (highlighted.has(item.toolCallId) ||
       secrets.matched.has(item.toolCallId) ||
       clips.has(item.toolCallId) ||
+      shownFiles.has(item.toolCallId) ||
       awaiting.has(item.toolCallId));
 
   /** Edited messages (#47): where each one's earlier versions begin, and the items those take, drawn only under it. */
