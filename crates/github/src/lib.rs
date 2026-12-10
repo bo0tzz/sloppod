@@ -1827,7 +1827,7 @@ impl GitHubApp {
             .collect())
     }
 
-    /// A repository's open issues, without pull requests, each as `{number, title, labels}` with its labels' names.
+    /// A repository's open issues, without pull requests, each as `{number, title, body, labels}` with its labels' names.
     pub async fn open_issues(&self, repo: &str) -> anyhow::Result<Vec<Value>> {
         let issues = all_pages(|page| async move {
             self.repo_json(
@@ -1847,7 +1847,7 @@ impl GitHubApp {
                     .flatten()
                     .map(|label| &label["name"])
                     .collect();
-                json!({"number": issue["number"], "title": issue["title"], "labels": labels})
+                json!({"number": issue["number"], "title": issue["title"], "body": issue["body"], "labels": labels})
             })
             .collect())
     }

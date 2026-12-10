@@ -190,3 +190,36 @@ mod tests {
         assert_eq!(may_push(&session(vec![repo, odd]), "o/r", "a#b"), None);
     }
 }
+
+/// A hidden mark for the `item`th thing a proposal puts on GitHub (an issue, a comment). Carrying the proposal out
+/// again (a restart before its outcome was recorded) looks for this, rather than for something that only says the
+/// same, which could be anyone's (#346).
+pub fn proposal_marker(proposal: Uuid, item: usize) -> String {
+    format!("<!-- sloppod:proposal/{proposal}/{item} -->")
+}
+
+/// The proposal and item of each [`proposal_marker`] in `text`.
+pub fn proposal_marks(text: &str) -> Vec<(Uuid, usize)> {
+    text.split("<!-- sloppod:proposal/")
+        .skip(1)
+        .filter_map(|rest| {
+            let (mark, _) = rest.split_once(" -->")?;
+            let (proposal, item) = mark.split_once('/')?;
+            Some((proposal.parse().ok()?, item.parse().ok()?))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn proposal_marks_read_back() {
+        let proposal = Uuid::now_v7();
+        let text = format!("Body\n\n{}", proposal_marker(proposal, 3));
+        assert_eq!(proposal_marks(&text), [(proposal, 3)]);
+        assert!(proposal_marks("<!-- sloppod:proposal/nope/1 -->").is_empty());
+        assert!(proposal_marks("plain").is_empty());
+    }
+}

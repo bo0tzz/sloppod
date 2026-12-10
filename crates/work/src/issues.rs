@@ -87,6 +87,24 @@ pub async fn place_issue(
                 Place::Under { parent } => *parent,
                 _ => Some(inbox(&mut tx, actor, graph).await?),
             };
+            // Checked when proposed, and again here: its parts may have gone meanwhile, and a first part would finish
+            // a parent with work of its own once the part is done. The Inbox takes its first part.
+            if let Place::Under {
+                parent: Some(parent),
+            } = place
+            {
+                let has_parts: bool = sqlx::query_scalar(
+                    "select exists (select 1 from work_items where parent_id = $1)",
+                )
+                .bind(parent)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !has_parts {
+                    return super::conflict(
+                        "the parent named for it has no parts any more, and a first part takes splitting it",
+                    );
+                }
+            }
             let title: String = title.trim().chars().take(TITLE_MAX).collect();
             let title = if title.trim().is_empty() {
                 target.clone()
@@ -228,17 +246,14 @@ pub async fn sweep(
             let Some(number) = issue["number"].as_u64() else {
                 continue;
             };
-            let skipped = issue["labels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|label| skip.iter().any(|s| s.trim().eq_ignore_ascii_case(label)));
-            if skipped {
+            if skipped(&issue, skip) {
                 continue;
             }
             let target = sloppod_github::names::pull_ref(&repo, number);
             if linked.contains(&target) {
+                continue;
+            }
+            if placing(db, issue["body"].as_str().unwrap_or_default()).await? {
                 continue;
             }
             let title = issue["title"].as_str().unwrap_or_default();
@@ -250,6 +265,42 @@ pub async fn sweep(
         }
     }
     Ok(filed)
+}
+
+/// Whether an issue has a label the deployment skips, compared without case.
+fn skipped(issue: &Value, skip: &[String]) -> bool {
+    issue["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|label| {
+            let label = label.to_lowercase();
+            skip.iter().any(|s| s.trim().to_lowercase() == label)
+        })
+}
+
+/// Whether an issue is one an approved `propose_issues` is filing with a `work` of its own, by the mark the proposal
+/// left in its body: the proposal places it itself once it has filed the rest, and the sweep leaves it to that. Once the
+/// proposal is carried out or failed, the sweep takes it if it's still unplaced.
+async fn placing(db: &PgPool, body: &str) -> sqlx::Result<bool> {
+    for (proposal, item) in sloppod_github::names::proposal_marks(body) {
+        let Ok(item) = i32::try_from(item) else {
+            continue;
+        };
+        let pending: bool = sqlx::query_scalar(
+            "select exists (select 1 from proposals where id = $1 and kind = 'github.issue.create' \
+             and status = 'approved' and payload->'issues'->$2 ? 'work')",
+        )
+        .bind(proposal)
+        .bind(item)
+        .fetch_one(db)
+        .await?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Checks where a session asks for an issue it files to go (`propose_issues`' `work`): an `item` of a graph it tracks,
@@ -640,5 +691,89 @@ mod tests {
         let (again, _) = inbox_of(&db, graph).await.unwrap().unwrap();
         assert_ne!(again, inbox);
         assert_eq!(linking(&db, "o/r#3").await.len(), 1);
+    }
+
+    /// An issue an approved proposal has filed but not yet placed, as it files the rest of its batch first, is left to
+    /// the proposal; once the proposal is done with it, failed here, the sweep takes it.
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn the_sweep_leaves_an_issue_its_proposal_is_placing(db: PgPool) {
+        use sloppod_protocol::api::ProposalStatus;
+        let session = sloppod_db::test_util::session(&db, "dev").await;
+        let payload = json!({"repo": "o/r", "issues": [
+            {"title": "Placed by its proposal", "body": "", "labels": [], "work": {"graph": Uuid::nil(), "parent_id": Uuid::nil()}},
+        ]});
+        let proposal = sloppod_db::db::insert_proposal(
+            &db,
+            session,
+            "github.issue.create",
+            ProposalStatus::Approved,
+            &payload,
+        )
+        .await
+        .unwrap()
+        .id;
+        let marked = format!(
+            "Details\n\n{}",
+            sloppod_github::names::proposal_marker(proposal, 0)
+        );
+        let app = github(json!([
+            {"number": 1, "title": "Placed by its proposal", "body": marked, "labels": []},
+        ]))
+        .await;
+        let credentials = credentials(&db, app).await;
+        let dev = Actor {
+            user: "dev",
+            session: None,
+        };
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let covered = new_item(&db, graph, "Covered", None).await;
+        let other = NewLink {
+            kind: LinkKind::Issue,
+            target: "o/r#100".into(),
+            role: Role::Completes,
+        };
+        add_link(&db, dev, covered, &other).await.unwrap();
+
+        assert_eq!(sweep(&db, &credentials, &[], |_, _| true).await.unwrap(), 0);
+        assert!(linking(&db, "o/r#1").await.is_empty());
+        sqlx::query("update proposals set status = 'failed' where id = $1")
+            .bind(proposal)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(sweep(&db, &credentials, &[], |_, _| true).await.unwrap(), 1);
+        assert_eq!(linking(&db, "o/r#1").await.len(), 1);
+    }
+
+    /// A parent whose parts went while the proposal waited takes no first part from it.
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_parent_that_lost_its_parts_takes_no_issue(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let parent = new_item(&db, graph, "Parent", None).await;
+        let part = new_item(&db, graph, "Part", Some(parent)).await;
+        let session = granted_at(graph, "track");
+        let placement = placement(&db, &session, &json!({"parent_id": parent.to_string()}))
+            .await
+            .unwrap();
+        sqlx::query("delete from work_items where id = $1")
+            .bind(part)
+            .execute(&db)
+            .await
+            .unwrap();
+        let refused = place(&db, &session, &placement, "o/r", 7, "Late")
+            .await
+            .unwrap_err();
+        assert!(refused.contains("no parts any more"), "{refused}");
+        assert!(linking(&db, "o/r#7").await.is_empty());
+    }
+
+    #[test]
+    fn skipped_labels_compare_without_case() {
+        let skip = ["équipe".to_owned(), " WontFix ".to_owned()];
+        let issue = |label: &str| json!({"labels": [label]});
+        assert!(skipped(&issue("Équipe"), &skip));
+        assert!(skipped(&issue("wontfix"), &skip));
+        assert!(!skipped(&issue("bug"), &skip));
+        assert!(!skipped(&json!({}), &skip));
     }
 }

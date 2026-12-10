@@ -157,7 +157,7 @@ Open questions:
 Now every open issue of a repository a graph covers is linked from some item, though not one item per issue: an item can link several.
 
 - **Filing places it.** `propose_issues` takes a `work` per issue: an item to link it from (`item`, completing it unless `role` says related), or the parent of a new item for it (`parent_id`), titled as the issue and completing with it.
-  It's checked when proposed and again as the issue is filed, and the item is linked or added in the same step, as the runtime.
+  It's checked when proposed and again as the issue is filed (a named parent must still have parts), and the item is linked or added in the same step.
   The prompt of a session holding a graph at `track` tells it to set it.
 - **A sweep catches the rest.** Every five minutes, and at once when GitHub's webhook tells of an issue opened, reopened, transferred or unlabelled, the runtime looks at the open issues of each graph's repositories (those its items link issues or pull requests of), as the owner's GitHub App.
   An open issue no item of the owner's links gets an item of its own, completing with it, under the graph's Inbox: a top-level item the sweep makes when it first needs one, and makes again if it's dropped.
@@ -165,4 +165,5 @@ Now every open issue of a repository a graph covers is linked from some item, th
   The Inbox shows on the graph like any item, and the home page shows how many issues wait in each graph's.
 - **What counts as placed.** An issue linked from any item, in any state, done and dropped included, is left alone: closing an issue whose item is settled is a different job ([#610](https://github.com/bo0tzz/sloppod/issues/610)).
   An issue linked in another of the owner's graphs counts too, so a repository two graphs cover files its issues once.
+  An issue an approved `propose_issues` has filed and is still placing (by the mark it leaves in the body) is left to that proposal: it files the rest of its batch first; once the proposal is carried out or failed, the sweep takes the issue if it's still unplaced.
 - **What's never swept.** Pull requests, and issues with a label the deployment lists (`work.skipLabels`, empty by default), such as `wontfix` or Renovate's Dependency Dashboard label.
