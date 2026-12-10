@@ -73,9 +73,9 @@ mod migration_tests {
         let recorded = include_str!("../latest-migration").trim();
         assert_eq!(
             recorded, newest,
-            "crates/db/latest-migration must name the newest migration: write `{newest}` into it. If it conflicts \
-             in a rebase, another migration merged first: give yours a timestamp later than main's newest and write \
-             that"
+            "crates/db/latest-migration must name the newest migration, `{newest}`. If you added a migration and \
+             that isn't it, rename yours to a timestamp later than `{newest}` and write your migration's name into \
+             the file instead; a new migration is always the newest"
         );
     }
 
