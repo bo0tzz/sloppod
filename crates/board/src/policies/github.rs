@@ -260,12 +260,13 @@ impl GitHubPolicy {
                             // through and is rechecked once it lands: auto-merge goes back on if the change is still
                             // the one reviewed (#106), and the agent hears either way. Otherwise the agent hears
                             // before the push goes through.
-                            for (name, new) in push.refs.iter().zip(&push.new) {
+                            for ((name, old), new) in push.refs.iter().zip(&push.old).zip(&push.new)
+                            {
                                 let Some(pushed) = name.strip_prefix("refs/heads/") else {
                                     continue;
                                 };
                                 landing.push((pushed.to_owned(), new.clone()));
-                                self.pushes.admit(repo, pushed).await.map_err(err)?;
+                                self.pushes.admit(repo, pushed, old).await.map_err(err)?;
                                 // Holds the branch until this push is decided, and from now on no recheck of an earlier
                                 // push turns auto-merge back on.
                                 let mut admission =

@@ -816,7 +816,7 @@ index 3333333..4444444 100644
                 .unwrap(),
             None
         );
-        one.admit("O/R", "s-2").await.unwrap();
+        one.admit("O/R", "s-2", "b0").await.unwrap();
         assert_eq!(
             other
                 .pushed_since("o/r", &["s-1", "s-2"], since, Duration::ZERO)
@@ -842,5 +842,56 @@ index 3333333..4444444 100644
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn only_a_push_from_a_branchs_commit_may_still_land_on_it(db: PgPool) {
+        use sloppod_github::PushLog as _;
+        let (one, other) = (
+            sloppod_state::rebases::PushLog(db.clone()),
+            sloppod_state::rebases::PushLog(db.clone()),
+        );
+        let settle = Duration::from_secs(600);
+        // The push that put `s-1` at `a1`, sent from `a0`: git refuses one like it once the branch is at `a1`.
+        one.admit("O/R", "s-1", "a0").await.unwrap();
+        let since = other.mark().await.unwrap();
+        let from = |layers: &'static [(&'static str, &'static str)]| {
+            let other = &other;
+            async move {
+                other
+                    .pushed_from("o/r", layers, since, settle)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(from(&[("s-1", "a1")]).await, None);
+        assert_eq!(from(&[("s-1", "a0")]).await.as_deref(), Some("s-1"));
+        // Then one sent from `a1`, which may still land on it, and one from elsewhere after it, which doesn't hide it.
+        one.admit("o/r", "s-1", "a1").await.unwrap();
+        one.admit("o/r", "s-1", "zz").await.unwrap();
+        assert_eq!(
+            from(&[("s-2", "b1"), ("s-1", "a1")]).await.as_deref(),
+            Some("s-1")
+        );
+        // Long after, it's settled.
+        assert_eq!(
+            other
+                .pushed_from("o/r", &[("s-1", "a1")], since + settle * 2, settle)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A push a replica from before sources were kept let through: its commit isn't known, so it counts.
+        sloppod_db::pushes::admit_push(&db, "o/r", "s-3", "c0")
+            .await
+            .unwrap();
+        sqlx::query(
+            "update branch_pushes set admitted_at = clock_timestamp() where branch = 's-3'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(from(&[("s-3", "c1")]).await.as_deref(), Some("s-3"));
     }
 }

@@ -1,5 +1,5 @@
 //! What the authorizer admits of pushes to branches, shared by every replica (ADR 38): when each branch was last
-//! pushed to (`branch_pushes`), and the pushes to heads of pull requests set to merge themselves that wait to be
+//! pushed to (`branch_pushes`) and from which commits (`branch_push_sources`), and the pushes to heads of pull requests set to merge themselves that wait to be
 //! rechecked (`push_rechecks`, #106). Repositories are keyed in lower case.
 
 use std::collections::BTreeMap;
@@ -9,14 +9,22 @@ use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
-/// Records that a push to `branch` is let through now.
-pub async fn admit_push(db: &PgPool, repo: &str, branch: &str) -> sqlx::Result<()> {
+/// Records that a push to `branch` from the commit `from` is let through now. Its sources older than a day are
+/// dropped: nothing asks about pushes that long ago.
+pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sqlx::Result<()> {
     sqlx::query(
-        "insert into branch_pushes (repo, branch, admitted_at) values ($1, $2, clock_timestamp()) \
-         on conflict (repo, branch) do update set admitted_at = excluded.admitted_at",
+        "with now as (select clock_timestamp() as at), \
+         latest as (insert into branch_pushes (repo, branch, admitted_at) select $1, $2, at from now \
+           on conflict (repo, branch) do update set admitted_at = excluded.admitted_at), \
+         source as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
+           select $1, $2, $3, at from now \
+           on conflict (repo, branch, from_sha) do update set admitted_at = excluded.admitted_at) \
+         delete from branch_push_sources where repo = $1 and branch = $2 \
+         and admitted_at < (select at from now) - interval '1 day'",
     )
     .bind(repo.to_lowercase())
     .bind(branch)
+    .bind(from)
     .execute(db)
     .await?;
     Ok(())
@@ -51,6 +59,41 @@ pub async fn pushed_since(
         .iter()
         .find(|branch| pushed.iter().any(|p| p == *branch))
         .map(|branch| (*branch).to_owned()))
+}
+
+/// The first of `layers`, each a branch and a commit, that a push from that commit was let through to since `settle`
+/// before `since`. git applies a push only while its branch is still at the commit it was sent from, so these are the
+/// only pushes that can still land on a branch at that commit. A branch's latest push counts too when its commit isn't
+/// known (a replica from before sources were recorded let it through).
+pub async fn pushed_from(
+    db: &PgPool,
+    repo: &str,
+    layers: &[(&str, &str)],
+    since: DateTime<Utc>,
+    settle: Duration,
+) -> sqlx::Result<Option<String>> {
+    for (branch, sha) in layers {
+        let pushed: bool = sqlx::query_scalar(
+            "with start as (select $4 - make_interval(secs => $5) as at) \
+             select exists (select 1 from branch_push_sources where repo = $1 and branch = $2 and from_sha = $3 \
+               and admitted_at >= (select at from start)) \
+             or exists (select 1 from branch_pushes p where p.repo = $1 and p.branch = $2 \
+               and p.admitted_at >= (select at from start) \
+               and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
+                 and s.admitted_at = p.admitted_at))",
+        )
+        .bind(repo.to_lowercase())
+        .bind(branch)
+        .bind(sha)
+        .bind(since)
+        .bind(settle.as_secs_f64())
+        .fetch_one(db)
+        .await?;
+        if pushed {
+            return Ok(Some((*branch).to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// A branch's pull requests waiting to have auto-merge turned back on, with the fingerprint each was reviewed with.

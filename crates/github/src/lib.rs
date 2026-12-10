@@ -40,8 +40,8 @@ const READ_PERMISSIONS: &[&str] = &[
 /// authorizer may admit a push and any replica may carry out a proposal (ADR 38); times are on the log's own clock.
 #[async_trait::async_trait]
 pub trait PushLog: Send + Sync {
-    /// Records that a push to `branch` is let through now.
-    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()>;
+    /// Records that a push to `branch` from the commit `from`, as the client saw the branch, is let through now.
+    async fn admit(&self, repo: &str, branch: &str, from: &str) -> anyhow::Result<()>;
 
     /// Now, on the log's clock: what [`PushLog::pushed_since`] is later asked about.
     async fn mark(&self) -> anyhow::Result<DateTime<Utc>>;
@@ -54,6 +54,17 @@ pub trait PushLog: Send + Sync {
         since: DateTime<Utc>,
         settle: Duration,
     ) -> anyhow::Result<Option<String>>;
+
+    /// The first of `layers`, each a branch and a commit, that a push from that commit was let through to since
+    /// `settle` before `since`. git applies a push only while its branch is still at the commit it was sent from, so
+    /// on a branch at that commit these are the only pushes that may still land. One whose commit isn't known counts.
+    async fn pushed_from(
+        &self,
+        repo: &str,
+        layers: &[(&str, &str)],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>>;
 }
 
 /// A [`PushLog`] in this process's memory, for tests.
@@ -61,17 +72,42 @@ pub trait PushLog: Send + Sync {
 #[derive(Default)]
 pub struct LocalPushes {
     admitted: Mutex<HashMap<(String, String), DateTime<Utc>>>,
+    /// When a push from each commit was let through, by repository, branch and commit.
+    sources: Mutex<HashMap<(String, String, String), DateTime<Utc>>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
 #[async_trait::async_trait]
 impl PushLog for LocalPushes {
-    async fn admit(&self, repo: &str, branch: &str) -> anyhow::Result<()> {
+    async fn admit(&self, repo: &str, branch: &str, from: &str) -> anyhow::Result<()> {
+        let now = Utc::now();
         self.admitted
             .lock()
             .unwrap()
-            .insert((repo.to_lowercase(), branch.to_owned()), Utc::now());
+            .insert((repo.to_lowercase(), branch.to_owned()), now);
+        self.sources.lock().unwrap().insert(
+            (repo.to_lowercase(), branch.to_owned(), from.to_owned()),
+            now,
+        );
         Ok(())
+    }
+
+    async fn pushed_from(
+        &self,
+        repo: &str,
+        layers: &[(&str, &str)],
+        since: DateTime<Utc>,
+        settle: Duration,
+    ) -> anyhow::Result<Option<String>> {
+        let sources = self.sources.lock().unwrap();
+        Ok(layers
+            .iter()
+            .find(|(branch, sha)| {
+                sources
+                    .get(&(repo.to_lowercase(), (*branch).to_owned(), (*sha).to_owned()))
+                    .is_some_and(|at| *at + settle >= since)
+            })
+            .map(|(branch, _)| (*branch).to_owned()))
     }
 
     async fn mark(&self) -> anyhow::Result<DateTime<Utc>> {
@@ -1713,8 +1749,9 @@ impl GitHubApp {
 
     /// Turns auto-merge on for the pull request `node_id` at `sha`, only while each of `branches` is at the commit
     /// given and no push was let through to it since `since`. The push guard only turns off auto-merge that's already
-    /// on, so a push it let through lately may still land on a head unchecked: one let through within the last few
-    /// minutes keeps it off, and one let through or landed while it went on turns it off again. GitHub can't merge
+    /// on, so a push it let through lately may still land on a head unchecked: one sent from a branch's given commit
+    /// within the last few minutes keeps it off (one sent from another commit can't land while the branch is at the
+    /// given one), and one let through or landed while it went on turns it off again. GitHub can't merge
     /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
     /// With `merge_if_clean`, one whose required checks have already passed is merged now instead ([`Held::Merged`]).
     #[allow(clippy::too_many_arguments)]
@@ -1729,13 +1766,16 @@ impl GitHubApp {
         merge_if_clean: bool,
     ) -> anyhow::Result<Held> {
         let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
-        // The authorizer sees a push start, not land, so a push it let through lately may still be on its way.
+        // The authorizer sees a push start, not land, so a push it let through lately may still be on its way. Only one
+        // sent from the commit a branch is to be at can land on it there; any other fails git's check of the branch's
+        // old commit, as long as the branch is still at the commit given, which is checked next.
         if let Some(branch) = pushes
-            .pushed_since(repo, &names, since, PUSH_SETTLE)
+            .pushed_from(repo, branches, since, PUSH_SETTLE)
             .await?
         {
             return Ok(Held::Unsettled(format!(
-                "`{branch}` was pushed to in the last few minutes, and that push may still be landing"
+                "`{branch}` was pushed to from its proposed commit in the last few minutes, and that push may still \
+                 be landing"
             )));
         }
         if let Some(branch) = self.moved_layer(repo, branches).await? {
@@ -2909,7 +2949,7 @@ pub mod tests {
         let pushes = LocalPushes::default();
         let since = Utc::now();
         // Let through after the stack started opening, its commits not on the branch yet.
-        pushes.admit("O/R", "s-2").await.unwrap();
+        pushes.admit("O/R", "s-2", "b").await.unwrap();
         let refused = app
             .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await;
@@ -2921,8 +2961,8 @@ pub mod tests {
     async fn a_recent_push_that_may_still_land_keeps_auto_merge_off() {
         let (fake, app) = serve(unmerged()).await;
         let pushes = LocalPushes::default();
-        // Let through before the stack started opening, and maybe still landing.
-        pushes.admit("o/r", "s-1").await.unwrap();
+        // Sent from `s-1`'s proposed commit before the stack started opening, and maybe still landing.
+        pushes.admit("o/r", "s-1", "a").await.unwrap();
         let since = Utc::now();
         let refused = app
             .auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
@@ -2938,6 +2978,20 @@ pub mod tests {
         // Long enough ago, with every layer at its proposed commit, it's fine.
         let settled = since + PUSH_SETTLE + Duration::from_secs(1);
         app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, settled)
+            .await
+            .unwrap();
+        assert_eq!(auto_merging(&fake), [3]);
+    }
+
+    #[tokio::test]
+    async fn a_push_from_an_earlier_commit_doesnt_hold_auto_merge_off() {
+        let (fake, app) = serve(unmerged()).await;
+        let pushes = LocalPushes::default();
+        // The push that put `s-1` at its proposed commit `a`, sent from the commit before: it has landed, and if one
+        // like it were still on its way, git would refuse it now that the branch is at `a`.
+        pushes.admit("o/r", "s-1", "a0").await.unwrap();
+        let since = Utc::now();
+        app.auto_merge_stack("o/r", &merge(&[1, 2, 3]), &pushes, since)
             .await
             .unwrap();
         assert_eq!(auto_merging(&fake), [3]);

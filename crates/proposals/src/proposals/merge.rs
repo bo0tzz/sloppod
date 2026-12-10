@@ -860,13 +860,27 @@ index 1111111..2222222 100644
     async fn a_push_that_may_still_be_landing_is_waited_out() {
         let (fake, app) = github(fake(&["a1"])).await;
         let pushes = LocalPushes::default();
-        pushes.admit("o/r", "renovate/x").await.unwrap();
+        // The push that put the approved commit there has landed; one sent from it since may still land on it.
+        pushes.admit("o/r", "renovate/x", "a0").await.unwrap();
+        pushes.admit("o/r", "renovate/x", "a1").await.unwrap();
         let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
         let failed = set_to_merge(&app, &pushes, &payload, QUICK)
             .await
             .unwrap_err();
         assert!(failed.0.contains("may still be landing"), "{}", failed.0);
         assert!(fake.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_push_that_landed_the_approved_head_isnt_waited_out() {
+        let (fake, app) = github(fake(&["a1"])).await;
+        let pushes = LocalPushes::default();
+        // Approved just after the push from `a0` to `a1` landed: nothing else can land on `a1` but a push from it.
+        pushes.admit("o/r", "renovate/x", "a0").await.unwrap();
+        let payload = json!({"repo": "o/r", "number": 12, "head": "renovate/x", "head_sha": "a1", "base": "main"});
+        let result = set_to_merge(&app, &pushes, &payload, QUICK).await.unwrap();
+        assert_eq!(result["auto_merge"], true);
+        assert_eq!(*fake.writes.lock().unwrap(), ["enable PR12 at a1"]);
     }
 }
 
