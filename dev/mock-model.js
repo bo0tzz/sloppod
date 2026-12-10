@@ -3,7 +3,9 @@
 //
 // The script is in the user's message: `e2e:{"tools": [[name, input], ...], "say": "..."}:e2e`. The answers to it
 // call each tool in turn, then say `say`, with `{result}` replaced by the last tool's result and `{prompts}` by how
-// many scripted messages the conversation holds (one after another, it shows the conversation was kept). With
+// many scripted messages the conversation holds (one after another, it shows the conversation was kept). In a tool's
+// input, `{file}` is the path of the first `file://` link in the scripted message, as the agent's adapter rendered an
+// attached file (left as it is when there's none). With
 // `"hold": true`, the first answer to the script is held until `POST /e2e/release`; `GET /e2e/held` says how many
 // answers are held. A tool is
 // named as Claude Code knows it or by its MCP name alone (`spawn_session` for `mcp__sloppod__spawn_session`).
@@ -39,7 +41,16 @@ function scriptOf(message) {
   return null;
 }
 
-/// What to answer: `{text}` or `{tool: {name, input}}`.
+/// The path of the first `file://` link in a message's text, if it has one.
+function fileLink(message) {
+  for (const text of texts(message.content)) {
+    const match = /file:\/\/(\/[^\s)\]>"']+)/.exec(text);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+/// What to answer:`{text}` or `{tool: {name, input}}`.
 function answer(body) {
   const messages = body.messages || [];
   // The classifier's prompt says which verdict format it wants; both mean "allow".
@@ -71,15 +82,17 @@ function answer(body) {
       if (block.type === "tool_result") result = resultText(block);
     }
   }
-  const reply = pick(script, steps.length > called && steps[called], tools, searched, result, messages);
+  const file = fileLink(messages[start]);
+  const reply = pick(script, steps.length > called && steps[called], tools, searched, result, messages, file);
   // Only the script's first answer in the conversation itself, not a side request carrying the same message.
   if (script.hold && start === messages.length - 1 && tools.length) reply.hold = true;
   return reply;
 }
 
-function pick(script, step, tools, searched, result, messages) {
+function pick(script, step, tools, searched, result, messages, file) {
   if (step) {
-    const [wanted, input] = step;
+    const [wanted, raw] = step;
+    const input = file ? JSON.parse(JSON.stringify(raw).replaceAll("{file}", file)) : raw;
     const known = tools.find((t) => t.name === wanted || t.name.endsWith(`__${wanted}`));
     if (known) return { tool: { name: known.name, input } };
     const full = wanted.includes("__") ? wanted : `mcp__sloppod__${wanted}`;

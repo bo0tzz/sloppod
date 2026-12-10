@@ -60,11 +60,16 @@ Each image records what it was built from, and the runtime reports it: a page's 
   - **Copies of the files sessions show the user** (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
     That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
     A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
+  - **Files users upload to a session** (`docs/api.md`), one object per file (`uploads/<upload id>`), from the upload until the session's supervisor has written it into the pod.
+    These aren't a cache: they're the only copy of a file waiting to be delivered, so losing them loses the attachments of messages not yet delivered; their agent is told each file didn't arrive, and the user uploads it again.
+    The runtime deletes each object once its file is written, and an hourly sweep deletes those nothing waits for any more (a day after a file was uploaded or last linked, unless a queued message or first message still links it, or once its session is purged).
+    They're short-lived, so backing them up buys little: a restored bucket holds only what was waiting when the backup ran, and a file missing from it is told to the agent the same way.
+    Put no lifecycle rule on `uploads/`.
 
-  Versioning can stay off: transcript segments are written once and never replaced, and everything else is a cache, so a backup of the bucket covers what versioning would.
+  Versioning can stay off: transcript segments are written once and never replaced, uploads are deleted once delivered, and everything else is a cache, so a backup of the bucket covers what versioning would.
   With versioning on, every deleted or replaced object stays behind as a noncurrent version.
   A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and copies of long-archived sessions (`shown/`, e.g. after 30 days).
-  Never add one for `transcripts/`.
+  Never add one for `transcripts/` or `uploads/`.
   S3, MinIO and Garage all take it through the S3 API:
 
   ```sh

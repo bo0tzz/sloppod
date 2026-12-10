@@ -26,6 +26,7 @@ pub mod tags;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod transcripts;
+pub mod uploads;
 pub mod waits;
 
 pub use db::MIGRATOR;

@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sloppod_contracts::blob::{BlobKey, BlobStore};
 use sloppod_protocol::api::Phase;
 use sloppod_protocol::link::{AgentReady, RunningAgent, ToSupervisor};
 use tokio::sync::mpsc;
@@ -6647,4 +6648,511 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     assert!(text.contains(&"Build it".to_owned()), "{text:?}");
     assert!(text.contains(&"restarted".to_owned()), "{text:?}");
     drop(turn);
+}
+
+/// The hub's blob store, a new one in memory if it has none.
+fn blobs(hub: &Hub) -> Arc<dyn BlobStore> {
+    let mut blobs = hub.blobs.lock().unwrap();
+    blobs
+        .get_or_insert_with(|| Arc::new(sloppod_contracts::blob::Memory::default()))
+        .clone()
+}
+
+/// Keeps a file uploaded to the harness's session, as the API would, and gives the block a prompt links it with.
+async fn uploaded(h: &Harness, name: &str, content: &[u8]) -> (Uuid, Value) {
+    let upload = Uuid::new_v4();
+    blobs(&h.hub)
+        .put(&BlobKey::upload(upload), content.to_vec())
+        .await
+        .unwrap();
+    let path = format!("/workspace/home/uploads/{name}");
+    h.store.uploads.lock().unwrap().insert(
+        upload,
+        (
+            h.id,
+            sloppod_db::uploads::Stored {
+                file_name: name.into(),
+                path: path.clone(),
+                written: false,
+            },
+        ),
+    );
+    let block = json!({"type": "resource_link", "uri": format!("file://{path}"), "name": name,
+                       "mimeType": "text/plain", "size": content.len(), "_meta": {"sloppod": {"upload": upload}}});
+    (upload, block)
+}
+
+/// The next thing sent to the pod, whatever it is.
+async fn next_to_pod(to_agent: &mut mpsc::UnboundedReceiver<ToSupervisor>) -> ToSupervisor {
+    tokio::time::timeout(Duration::from_secs(5), to_agent.recv())
+        .await
+        .expect("nothing was sent to the pod")
+        .expect("the link closed")
+}
+
+/// Takes the pieces of an upload sent to the pod, as a supervisor does, until the last; its id, name and content.
+async fn receive_upload(
+    to_agent: &mut mpsc::UnboundedReceiver<ToSupervisor>,
+) -> (Uuid, String, Vec<u8>) {
+    use base64::Engine;
+    let mut content = Vec::new();
+    loop {
+        match next_to_pod(to_agent).await {
+            ToSupervisor::Upload {
+                id,
+                name,
+                offset,
+                content_b64,
+                last,
+            } => {
+                assert_eq!(offset, content.len() as u64);
+                content.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(content_b64)
+                        .unwrap(),
+                );
+                if last {
+                    return (id, name, content);
+                }
+            }
+            ToSupervisor::Acp { message } => {
+                panic!("the agent heard {message} before the file was written")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prompt_links(request: &Value) -> Vec<Value> {
+    request["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "resource_link")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn an_uploaded_file_is_written_before_the_prompt_linking_it_reaches_the_agent() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_uploads();
+    let content: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i % 251) as u8).collect();
+    let (upload, link) = uploaded(&h, "data.bin", &content).await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let params = json!({"sessionId": id, "prompt": [{"type": "text", "text": "Read it"}, link]});
+    let turn = tokio::spawn(async move { hub.prompt(id, params).await });
+
+    let (sent, name, received) = receive_upload(&mut h.to_agent).await;
+    assert_eq!((sent, name.as_str()), (upload, "data.bin"));
+    assert_eq!(received, content, "in pieces, all of it");
+    // The supervisor found the name taken and wrote it under another.
+    h.agent.upload_written(
+        upload,
+        Some("/workspace/home/uploads/data-2.bin".into()),
+        None,
+    );
+
+    let request = h.next().await;
+    assert_eq!(request["method"], "session/prompt");
+    let links = prompt_links(&request);
+    assert_eq!(links[0]["uri"], "file:///workspace/home/uploads/data-2.bin");
+    assert_eq!(links[0]["name"], "data.bin");
+    // Written once: its content isn't kept any more.
+    let kept = h.store.uploads.lock().unwrap()[&upload].1.clone();
+    assert!(kept.written);
+    assert_eq!(
+        blobs(&h.hub).get(&BlobKey::upload(upload)).await.unwrap(),
+        None
+    );
+    assert_eq!(kept.path, "/workspace/home/uploads/data-2.bin");
+    // The user's message keeps the link, for the UI to show, and nothing of the file.
+    let recorded: Vec<Value> = h
+        .store
+        .updates(h.id)
+        .into_iter()
+        .filter(|u| {
+            u["sessionUpdate"] == "user_message_chunk" && u["content"]["type"] == "resource_link"
+        })
+        .collect();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0]["content"]["_meta"]["sloppod"]["upload"],
+        upload.to_string()
+    );
+    assert!(
+        !serde_json::to_string(&h.store.updates(h.id))
+            .unwrap()
+            .contains("data-2"),
+        "recorded as sent"
+    );
+    h.respond(&request, json!({"stopReason": "end_turn"})).await;
+    turn.await.unwrap().unwrap();
+
+    // A later message linking it again doesn't send it again.
+    let (hub, id) = (h.hub.clone(), h.id);
+    let again = json!({"sessionId": id, "prompt": [links[0].clone()]});
+    tokio::spawn(async move { hub.prompt(id, again).await });
+    let request = h.next().await;
+    assert_eq!(
+        prompt_links(&request)[0]["uri"],
+        "file:///workspace/home/uploads/data-2.bin"
+    );
+}
+
+#[tokio::test]
+async fn a_file_queued_while_the_pod_is_down_is_written_once_it_is_up_even_after_a_restart() {
+    let mut h = Harness::starting().await;
+    let (upload, link) = uploaded(&h, "notes.txt", b"remember this").await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let params = json!({"sessionId": id, "prompt": [{"type": "text", "text": "Read it"}, link]});
+    tokio::spawn(async move { hub.prompt(id, params).await });
+    for _ in 0..100 {
+        if !h
+            .store
+            .queues
+            .lock()
+            .unwrap()
+            .get(&h.id)
+            .is_none_or(Vec::is_empty)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    while let Ok(sent) = h.to_agent.try_recv() {
+        match sent {
+            ToSupervisor::Upload { .. } => panic!("a file went to a pod that isn't up"),
+            ToSupervisor::Acp { message } => assert_ne!(
+                message["method"], "session/prompt",
+                "a prompt went to a pod that isn't up"
+            ),
+            _ => {}
+        }
+    }
+
+    // The runtime restarts: the queue and the file are in the store, and a new link brings the agent up.
+    let hub = Arc::new(Hub::new(h.store.clone()));
+    hub.set_blobs(blobs(&h.hub));
+    hub.set_now(START.parse().unwrap());
+    hub.restore_queues().await.unwrap();
+    let (tx, mut to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    agent.allow_uploads();
+    hub.attach_agent(h.id, agent.clone()).await;
+    hub.agent_ready(h.id, &agent, "agent-session".into(), json!({}), None)
+        .await;
+
+    let (sent, name, content) = receive_upload(&mut to_agent).await;
+    assert_eq!(
+        (sent, name.as_str(), content.as_slice()),
+        (upload, "notes.txt", &b"remember this"[..])
+    );
+    agent.upload_written(
+        upload,
+        Some("/workspace/home/uploads/notes.txt".into()),
+        None,
+    );
+    let request = next_prompt(&mut to_agent).await;
+    assert_eq!(prompt_text(&request)[0], "Read it");
+    assert_eq!(
+        prompt_links(&request)[0]["uri"],
+        "file:///workspace/home/uploads/notes.txt"
+    );
+}
+
+#[tokio::test]
+async fn a_link_that_goes_while_a_file_is_written_keeps_the_prompt_for_the_next() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_uploads();
+    let (upload, link) = uploaded(&h, "a.txt", b"x").await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let params = json!({"sessionId": id, "prompt": [link]});
+    let turn = tokio::spawn(async move { hub.prompt(id, params).await });
+    receive_upload(&mut h.to_agent).await;
+    h.agent.close();
+    h.hub.detach_agent(h.id, &h.agent).await;
+    assert!(turn.await.unwrap().is_err(), "it waits for the next link");
+
+    let (tx, mut to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    agent.allow_uploads();
+    h.hub.attach_agent(h.id, agent.clone()).await;
+    h.hub
+        .agent_ready(h.id, &agent, "agent-session".into(), json!({}), None)
+        .await;
+    let (sent, _, _) = receive_upload(&mut to_agent).await;
+    assert_eq!(sent, upload, "sent again on the new link");
+    agent.upload_written(upload, Some("/workspace/home/uploads/a.txt".into()), None);
+    let request = next_prompt(&mut to_agent).await;
+    assert_eq!(prompt_links(&request).len(), 1);
+}
+
+#[tokio::test]
+async fn a_pod_that_cant_take_files_hears_which_didnt_arrive_and_the_log_says_why() {
+    let mut h = Harness::ready().await;
+    let (_, link) = uploaded(&h, "report.pdf", b"%PDF").await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let params =
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "Summarise it"}, link]});
+    tokio::spawn(async move { hub.prompt(id, params).await });
+    let request = h.next().await;
+    assert!(prompt_links(&request).is_empty());
+    let text = prompt_text(&request);
+    assert_eq!(text[0], "Summarise it");
+    assert!(
+        text[1].starts_with(
+            "sloppod: the user attached report.pdf, but it couldn't be put in your workspace: "
+        ),
+        "{text:?}"
+    );
+    let notice = h
+        .store
+        .updates(h.id)
+        .into_iter()
+        .find(|u| u["_meta"]["sloppod"]["notice"] == true)
+        .expect("a notice in the log");
+    assert_eq!(
+        notice["_meta"]["sloppod"]["summary"],
+        "report.pdf didn't reach the session's workspace"
+    );
+}
+
+#[tokio::test]
+async fn a_first_message_whose_file_was_being_written_when_the_link_went_is_kept_for_the_next() {
+    let mut h = Harness::starting().await;
+    h.agent.allow_uploads();
+    let (upload, link) = uploaded(&h, "brief.md", b"# Brief").await;
+    let first = vec![json!({"type": "text", "text": "Start here"}), link];
+    h.store
+        .pending_prompts
+        .lock()
+        .unwrap()
+        .insert(h.id, first.clone());
+    h.hub
+        .agent_ready(
+            h.id,
+            &h.agent,
+            "agent-session".into(),
+            json!({}),
+            Some(first.clone()),
+        )
+        .await;
+    receive_upload(&mut h.to_agent).await;
+    h.agent.close();
+    h.hub.detach_agent(h.id, &h.agent).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        h.store.cleared_prompts.lock().unwrap().is_empty(),
+        "the first message is still stored"
+    );
+
+    let (tx, mut to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    agent.allow_uploads();
+    h.hub.attach_agent(h.id, agent.clone()).await;
+    let pending = h.store.pending_prompt(h.id).await.unwrap();
+    h.hub
+        .agent_ready(h.id, &agent, "agent-session".into(), json!({}), pending)
+        .await;
+    let (sent, _, _) = receive_upload(&mut to_agent).await;
+    assert_eq!(sent, upload);
+    agent.upload_written(
+        upload,
+        Some("/workspace/home/uploads/brief.md".into()),
+        None,
+    );
+    let request = next_prompt(&mut to_agent).await;
+    assert_eq!(prompt_text(&request)[0], "Start here");
+    assert_eq!(
+        prompt_links(&request)[0]["uri"],
+        "file:///workspace/home/uploads/brief.md"
+    );
+    assert_eq!(*h.store.cleared_prompts.lock().unwrap(), [h.id]);
+}
+
+#[tokio::test]
+async fn a_file_linked_by_a_prompt_and_a_steer_at_once_is_written_once() {
+    let mut h = Harness::ready().await;
+    h.agent.allow_uploads();
+    let (upload, link) = uploaded(&h, "shared.txt", b"both").await;
+    let (hub, id) = (h.hub.clone(), h.id);
+    let params = json!({"sessionId": id, "prompt": [link.clone()]});
+    tokio::spawn(async move { hub.prompt(id, params).await });
+    receive_upload(&mut h.to_agent).await;
+    // A steer linking the same file while it's being written waits for that write rather than starting another.
+    let (hub, id) = (h.hub.clone(), h.id);
+    let steer = json!({"sessionId": id, "prompt": [link]});
+    tokio::spawn(async move { hub.steer(id, steer).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.agent.upload_written(
+        upload,
+        Some("/workspace/home/uploads/shared.txt".into()),
+        None,
+    );
+    let mut uploads = 0;
+    let mut sent = Vec::new();
+    while sent.len() < 2 {
+        match next_to_pod(&mut h.to_agent).await {
+            ToSupervisor::Upload { .. } => uploads += 1,
+            ToSupervisor::Acp { message } if message.get("method").is_some() => sent.push(message),
+            _ => {}
+        }
+    }
+    assert_eq!(uploads, 0, "written once");
+    for request in &sent {
+        assert_eq!(
+            prompt_links(request)[0]["uri"],
+            "file:///workspace/home/uploads/shared.txt"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_first_message_and_one_queued_behind_it_both_wait_for_a_link_that_went_mid_write() {
+    let mut h = Harness::starting().await;
+    h.agent.allow_uploads();
+    let (first_upload, first_link) = uploaded(&h, "brief.md", b"# Brief").await;
+    let (second_upload, second_link) = uploaded(&h, "data.csv", b"a,b").await;
+    let first = vec![json!({"type": "text", "text": "Start here"}), first_link];
+    h.store
+        .pending_prompts
+        .lock()
+        .unwrap()
+        .insert(h.id, first.clone());
+    let (hub, id) = (h.hub.clone(), h.id);
+    let queued =
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": "And this"}, second_link]});
+    tokio::spawn(async move { hub.prompt(id, queued).await });
+    for _ in 0..100 {
+        if !h
+            .store
+            .queues
+            .lock()
+            .unwrap()
+            .get(&h.id)
+            .is_none_or(Vec::is_empty)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.hub
+        .agent_ready(
+            h.id,
+            &h.agent,
+            "agent-session".into(),
+            json!({}),
+            Some(first),
+        )
+        .await;
+    let (sent, _, _) = receive_upload(&mut h.to_agent).await;
+    assert_eq!(sent, first_upload);
+    h.agent.upload_written(
+        first_upload,
+        Some("/workspace/home/uploads/brief.md".into()),
+        None,
+    );
+    let (sent, _, _) = receive_upload(&mut h.to_agent).await;
+    assert_eq!(sent, second_upload);
+    h.agent.close();
+    h.hub.detach_agent(h.id, &h.agent).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        h.store.cleared_prompts.lock().unwrap().is_empty(),
+        "the first message is still stored"
+    );
+
+    let (tx, mut to_agent) = mpsc::unbounded_channel();
+    let agent = Arc::new(AgentConn::new(tx));
+    agent.allow_uploads();
+    h.hub.attach_agent(h.id, agent.clone()).await;
+    let pending = h.store.pending_prompt(h.id).await.unwrap();
+    h.hub
+        .agent_ready(h.id, &agent, "agent-session".into(), json!({}), pending)
+        .await;
+    // The first file is written already; only the second goes again.
+    let (sent, _, _) = receive_upload(&mut to_agent).await;
+    assert_eq!(sent, second_upload);
+    agent.upload_written(
+        second_upload,
+        Some("/workspace/home/uploads/data.csv".into()),
+        None,
+    );
+    let request = next_prompt(&mut to_agent).await;
+    let text = prompt_text(&request);
+    assert!(
+        text.contains(&"Start here".to_owned()) && text.contains(&"And this".to_owned()),
+        "{text:?}"
+    );
+    let uris: Vec<Value> = prompt_links(&request)
+        .iter()
+        .map(|l| l["uri"].clone())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            json!("file:///workspace/home/uploads/brief.md"),
+            json!("file:///workspace/home/uploads/data.csv")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and_runs_what_waits_behind_it()
+ {
+    let mut h = Harness::starting().await;
+    h.agent.allow_uploads();
+    let (upload, link) = uploaded(&h, "brief.md", b"# Brief").await;
+    let (_, second) = uploaded(&h, "data.csv", b"a,b").await;
+    let first = vec![json!({"type": "text", "text": "Start here"}), link, second];
+    h.store
+        .pending_prompts
+        .lock()
+        .unwrap()
+        .insert(h.id, first.clone());
+    h.hub
+        .agent_ready(
+            h.id,
+            &h.agent,
+            "agent-session".into(),
+            json!({}),
+            Some(first),
+        )
+        .await;
+    receive_upload(&mut h.to_agent).await;
+    // Working while its file is written, so UIs offer Stop.
+    assert_eq!(h.phase().await, "working");
+    // A follow-up sent meanwhile waits behind the first turn, and runs once that ends stopped.
+    let follow_up = h.prompt("And then this");
+    wait_for_queue(&h, 1).await;
+    h.hub.cancel(h.id, "test").await;
+    h.agent.upload_written(
+        upload,
+        Some("/workspace/home/uploads/brief.md".into()),
+        None,
+    );
+    // The file after the one in flight isn't sent once stopped.
+    let prompt = loop {
+        match next_to_pod(&mut h.to_agent).await {
+            ToSupervisor::Upload { name, .. } => panic!("{name} was sent after Stop"),
+            ToSupervisor::Acp { message } if message["method"] == "session/prompt" => {
+                break message;
+            }
+            _ => {}
+        }
+    };
+    let sent = prompt["params"]["prompt"].to_string();
+    assert!(sent.contains("And then this"), "{sent}");
+    assert!(
+        !sent.contains("Start here"),
+        "the stopped first message was sent: {sent}"
+    );
+    assert_eq!(*h.store.cleared_prompts.lock().unwrap(), [h.id]);
+    h.respond(&prompt, json!({"stopReason": "end_turn"})).await;
+    assert_eq!(follow_up.await.unwrap().unwrap()["stopReason"], "end_turn");
 }

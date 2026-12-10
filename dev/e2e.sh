@@ -3,9 +3,9 @@
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
 # authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
-# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34; in
-# Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file it shows served live and from its
-# copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
+# decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
+# through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
+# it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
@@ -188,6 +188,16 @@ child=$(get sessions | jq -r --arg id "$id" '[.[] | select(.parent_id == $id)][0
 echo "$child"
 report="get 'proposals?session=$child&status=executed' | jq -e '.[] | select(.kind == \"sloppod.session.report\" and .payload.summary == \"e2e child report\")'"
 until_ok "$report" 600 || fail "the sub-session's report didn't reach its parent"
+
+step "an uploaded file is in the workspace when the agent reads its link"
+ctl wait "$id" --timeout 120
+files=$(mktemp -d)
+note="e2e upload $RANDOM$RANDOM"
+echo "$note" >"$files/e2e note.txt"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'file: {result}' "$(bash_tool 'cat {file}')")" \
+  --allow --file "$files/e2e note.txt")
+echo "$out" | tail -3
+grep -q "file: $note" <<<"$out" || fail "the agent didn't find the uploaded file at its link"
 
 step "the session parks and wakes"
 ctl wait "$id" --timeout 120

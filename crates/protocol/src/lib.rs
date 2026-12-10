@@ -39,6 +39,23 @@ pub mod api {
         /// Images sent with the first message; with any, `prompt` may be empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub images: Vec<PromptImage>,
+        /// Files uploaded for the first message (`POST /api/v1/uploads`), by id; with any, `prompt` may be empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub uploads: Vec<Uuid>,
+    }
+
+    /// A file uploaded to a session, kept by the runtime until the session's supervisor has written it to `path` in
+    /// the pod. A prompt links to it with a `resource_link` block naming its id.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Upload {
+        pub id: Uuid,
+        /// The name it was uploaded with, for showing.
+        pub name: String,
+        /// Where it's written in the pod: the uploads directory, under a name made safe there.
+        pub path: String,
+        pub mime_type: String,
+        pub size: u64,
     }
 
     /// An image in a prompt, as an ACP `image` block carries it: base64 `data`, and the link it came from as `uri`.
@@ -962,6 +979,54 @@ pub mod link {
                 .all(|part| !part.is_empty() && part != "." && part != ".." && part.len() <= 255)
     }
 
+    /// The directory in the agent's home that files uploaded to the session are written to, each in a directory of its
+    /// own named by its upload id, so one never takes another's name: `uploads/<id>/<name>`.
+    pub const UPLOADS_DIR: &str = "uploads";
+    /// The longest name an uploaded file has, in bytes.
+    pub const MAX_UPLOAD_NAME: usize = 100;
+    /// How much of an uploaded file goes in one `Upload` piece, before base64.
+    pub const UPLOAD_PIECE: usize = 1 << 20;
+
+    /// The name an uploaded file called `raw` gets in [`UPLOADS_DIR`]: one plain path segment of ASCII letters,
+    /// digits, `.`, `-` and `_`, so it can't reach outside the directory, isn't hidden or taken for an option, and
+    /// needs no escaping in a `file://` URI. Anything else becomes `_`; a long name keeps its extension. The runtime
+    /// names uploads with it, and the supervisor writes only names it leaves as they are ([`is_upload_file_name`]).
+    pub fn upload_file_name(raw: &str) -> String {
+        let mut name = String::with_capacity(raw.len().min(MAX_UPLOAD_NAME));
+        for c in raw.chars() {
+            let c = if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            };
+            // Runs of `.` or `_` count as one, so there's no `..` anywhere.
+            if matches!(c, '.' | '_') && name.ends_with(c) {
+                continue;
+            }
+            name.push(c);
+        }
+        let name = name
+            .trim_start_matches(['.', '_', '-'])
+            .trim_end_matches(['.', '_']);
+        let name = if name.len() <= MAX_UPLOAD_NAME {
+            name.to_owned()
+        } else {
+            let ext = name
+                .rfind('.')
+                .map(|at| &name[at..])
+                .filter(|ext| ext.len() <= 16)
+                .unwrap_or("");
+            let stem = name[..MAX_UPLOAD_NAME - ext.len()].trim_end_matches(['.', '_']);
+            format!("{stem}{ext}")
+        };
+        if name.is_empty() { "file".into() } else { name }
+    }
+
+    /// Whether `name` is one [`upload_file_name`] would give: safe to write in [`UPLOADS_DIR`].
+    pub fn is_upload_file_name(name: &str) -> bool {
+        upload_file_name(name) == name
+    }
+
     /// Path of the supervisor link WebSocket on the runtime.
     pub const PATH: &str = "/link/v1";
     /// Where a supervisor fetches a transcript file the runtime has: `GET {TRANSCRIPT_PATH}/{name}`, with the pod's
@@ -1238,6 +1303,17 @@ pub mod link {
             #[serde(flatten)]
             target: StreamTarget,
         },
+        /// A piece of a file uploaded to the session, to write as `name` (an [`upload_file_name`]) in the directory named
+        /// by `id` in [`UPLOADS_DIR`]. Pieces come in order from offset 0, the last
+        /// says so, and the file is answered with `UploadWritten`. Only to supervisors that say they take them
+        /// (`uploads` in their hello).
+        Upload {
+            id: Uuid,
+            name: String,
+            offset: u64,
+            content_b64: String,
+            last: bool,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1277,6 +1353,9 @@ pub mod link {
             /// The supervisor opens streams to ports and files when asked (`OpenStream`); older ones don't.
             #[serde(default)]
             streams: bool,
+            /// The supervisor writes files uploaded to the session (`Upload`); older ones don't.
+            #[serde(default)]
+            uploads: bool,
         },
         Status {
             message: String,
@@ -1359,6 +1438,14 @@ pub mod link {
         ShutdownReport {
             running: Vec<RunningProcess>,
         },
+        /// An uploaded file is written (`Upload`): where, or why it couldn't be.
+        UploadWritten {
+            id: Uuid,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            path: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        },
         /// A `RestartInTurn` refused, as these of the agent's commands run: the agent goes on as it was.
         RestartRefused {
             running: usize,
@@ -1433,6 +1520,48 @@ mod transcript_name_tests {
         ] {
             assert!(!is_transcript_file_name(refused), "{refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_name_tests {
+    use super::link::{MAX_UPLOAD_NAME, is_upload_file_name, upload_file_name};
+
+    #[test]
+    fn an_uploaded_files_name_stays_in_its_directory() {
+        for (raw, safe) in [
+            ("report.pdf", "report.pdf"),
+            ("../../x", "x"),
+            ("a/b", "a_b"),
+            ("a\\b.txt", "a_b.txt"),
+            ("..", "file"),
+            (".", "file"),
+            ("", "file"),
+            (".bashrc", "bashrc"),
+            ("-rf", "rf"),
+            ("a..b", "a.b"),
+            ("evil\0name.txt", "evil_name.txt"),
+            ("line\nbreak\u{1b}[31m.txt", "line_break_31m.txt"),
+            ("my report (final).xlsx", "my_report_final_.xlsx"),
+            ("Überblick.csv", "berblick.csv"),
+        ] {
+            assert_eq!(upload_file_name(raw), safe, "{raw:?}");
+            assert!(is_upload_file_name(safe), "{safe:?}");
+        }
+        for refused in ["../x", "a/b", "..", ".hidden", "", "a b", "x\0", "-x"] {
+            assert!(!is_upload_file_name(refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_keeps_its_extension() {
+        let long = format!("{}.pdf", "a".repeat(500));
+        let safe = upload_file_name(&long);
+        assert_eq!(safe.len(), MAX_UPLOAD_NAME);
+        assert!(safe.ends_with("a.pdf"));
+        assert_eq!(upload_file_name(&"é".repeat(300)), "file");
+        let mixed = upload_file_name(&"aé".repeat(300));
+        assert!(mixed.len() <= MAX_UPLOAD_NAME && is_upload_file_name(&mixed));
     }
 }
 
