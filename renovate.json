@@ -15,6 +15,7 @@
   "automergeType": "pr",
   "platformAutomerge": true,
   "automergeStrategy": "squash",
+  "rebaseWhen": "conflicted",
   "ignorePaths": [
     "**/node_modules/**",
     "**/target/**",
