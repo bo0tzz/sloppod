@@ -3130,6 +3130,95 @@ pub async fn grant_branch(
     Ok(true)
 }
 
+/// Grants a session one host it reaches directly (a `host` grant), unless it holds that host already; says whether it
+/// was granted. A grant of the host that ran out but wasn't swept yet makes way for it.
+pub async fn grant_host(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "delete from session_grants where session_id = $1 and capability = 'host' \
+         and params->>'host' = $2 and expires_at <= now()",
+    )
+    .bind(session)
+    .bind(grant.param("host"))
+    .execute(&mut *tx)
+    .await?;
+    let expires_at = expires_at.map(|at| at.to_rfc3339());
+    match insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// One of the hosts an owner lets all their sessions reach directly (#95).
+#[derive(Debug, Clone, PartialEq, FromRow, serde::Serialize)]
+pub struct OwnerHost {
+    pub host: String,
+    /// The grant request it was approved from, if it was.
+    pub proposal_id: Option<Uuid>,
+    pub added_at: DateTime<Utc>,
+}
+
+/// The hosts `owner` lets all their sessions reach directly, by name.
+pub async fn owner_hosts(db: &PgPool, owner: &str) -> sqlx::Result<Vec<OwnerHost>> {
+    sqlx::query_as(
+        "select host, proposal_id, added_at from owner_hosts where owner = $1 order by host",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await
+}
+
+/// Adds a host for all of `owner`'s sessions; says whether it's new.
+pub async fn add_owner_host(
+    db: &PgPool,
+    owner: &str,
+    host: &str,
+    proposal: Option<Uuid>,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "insert into owner_hosts (owner, host, proposal_id) values ($1, $2, $3) on conflict do nothing",
+    )
+    .bind(owner)
+    .bind(host)
+    .bind(proposal)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Removes one of `owner`'s hosts; says whether they had it.
+pub async fn remove_owner_host(db: &PgPool, owner: &str, host: &str) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("delete from owner_hosts where owner = $1 and host = $2")
+            .bind(owner)
+            .bind(host)
+            .execute(db)
+            .await?
+            .rows_affected()
+            > 0,
+    )
+}
+
+/// `owner`'s sessions that are acting (not deleted, stopped or parked), of every kind: those whose egress follows a
+/// change to the owner's hosts. The others get theirs when they're placed.
+pub async fn owner_acting_session_ids(db: &PgPool, owner: &str) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "select id from sessions where owner = $1 and deleted_at is null and phase not in ('stopped', 'parked')",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await
+}
+
 pub async fn add_grant(db: &PgPool, session: Uuid, grant: &Grant) -> sqlx::Result<()> {
     insert_grant(db, session, grant, None).await.map(|_| ())
 }

@@ -23,11 +23,17 @@ pub const GRANT_REQUEST: &str = "sloppod.grant.request";
 pub struct GrantRequest {
     db: PgPool,
     credentials: Arc<Credentials>,
+    /// The hosts a request policy handles, which no `host` grant reaches directly.
+    reserved: Vec<String>,
 }
 
 impl GrantRequest {
-    pub fn new(db: PgPool, credentials: Arc<Credentials>) -> Self {
-        Self { db, credentials }
+    pub fn new(db: PgPool, credentials: Arc<Credentials>, reserved: Vec<String>) -> Self {
+        Self {
+            db,
+            credentials,
+            reserved,
+        }
     }
 
     /// The grant a request asks for, checked against the session as it is now.
@@ -37,9 +43,17 @@ impl GrantRequest {
         capability: &str,
         params: &Value,
     ) -> Result<Giving> {
-        match grants::to_give(&self.db, &session.owner, session, capability, params, None)
-            .await
-            .map_err(err)?
+        match grants::to_give(
+            &self.db,
+            &session.owner,
+            session,
+            capability,
+            params,
+            None,
+            &self.reserved,
+        )
+        .await
+        .map_err(err)?
         {
             Ok(giving) => Ok(giving),
             Err(Refusal::NotGrantable(_)) => Err(Error::new(format!(
@@ -48,6 +62,15 @@ impl GrantRequest {
             Err(Refusal::Invalid(why)) => Err(Error::new(why)),
             Err(Refusal::Held(why)) => Err(Error::new(why)),
         }
+    }
+
+    /// Whether `owner` lets all their sessions reach `host` already.
+    async fn owner_has(&self, owner: &str, host: &str) -> Result<bool> {
+        Ok(db::owner_hosts(&self.db, owner)
+            .await
+            .map_err(err)?
+            .iter()
+            .any(|h| h.host == host))
     }
 
     /// What a request for a `branch` grant asks for, from what the session gave: a branch by name, or an open pull
@@ -162,6 +185,21 @@ impl ProposalKind for GrantRequest {
     fn summary(&self, payload: &Value) -> String {
         let capability = payload["capability"].as_str().unwrap_or_default();
         let params = &payload["params"];
+        if capability == capability::HOST {
+            let to = if payload[SCOPE] == OWNER_SCOPE {
+                "all the user's sessions"
+            } else {
+                "this session"
+            };
+            let until = match expires_at(payload) {
+                Some(at) => format!(" until {}", at.format("%Y-%m-%d %H:%M UTC")),
+                None => String::new(),
+            };
+            return format!(
+                "the grant of {capability} {} for {to}{until}",
+                params["host"].as_str().unwrap_or_default()
+            );
+        }
         let on = match (
             params["name"].as_str(),
             params["level"].as_str(),
@@ -194,8 +232,9 @@ impl ProposalKind for GrantRequest {
         ToolSpec {
             name: "request_grant".into(),
             description: "Ask for a capability this session lacks, e.g. `packages` when a package registry's host \
-                          doesn't resolve (a host that doesn't resolve is blocked), or `branch` to push to a branch \
-                          that isn't yours, such as an open pull request's head. `list_grants` lists what you can \
+                          doesn't resolve (a host that doesn't resolve is blocked), `host` for one host nothing else \
+                          reaches, or `branch` to push to a branch that isn't yours, such as an open pull request's \
+                          head. `list_grants` lists what you can \
                           ask for. A human reviews the request; you're told when it's decided, and once granted it \
                           works at once. For write access to a repository, use `request_repository`."
                 .into(),
@@ -205,7 +244,7 @@ impl ProposalKind for GrantRequest {
                     "capability": {"type": "string", "description": "The capability's name, as `list_grants` gives it"},
                     "params": {
                         "type": "object",
-                        "description": "What the capability needs: for `work`, `{\"graph\": id, \"level\": \"read\" | \"track\" | \"plan\"}`; for `branch`, `{\"repo\", \"branch\"}` or `{\"repo\", \"pull\": N}` for an open pull request's head, with `\"force\": true` only to rewrite its history",
+                        "description": "What the capability needs: for `work`, `{\"graph\": id, \"level\": \"read\" | \"track\" | \"plan\"}`; for `host`, `{\"host\": name}`; for `branch`, `{\"repo\", \"branch\"}` or `{\"repo\", \"pull\": N}` for an open pull request's head, with `\"force\": true` only to rewrite its history",
                     },
                     "reason": {"type": "string", "description": "What you need it for, shown to the reviewer"},
                     "expires_in": {
@@ -296,14 +335,25 @@ impl ProposalKind for GrantRequest {
                 }
             },
         };
-        Ok(json!({
+        let mut payload = json!({
             "capability": giving.grant.capability,
             "params": giving.grant.params,
             "description": grants::describe(&giving.grant),
             "reason": arguments["reason"].as_str().unwrap_or_default(),
             "expires_at": expires_at.map(|at| at.to_rfc3339()),
             "raises": raises,
-        }))
+        });
+        if wanted == capability::HOST {
+            let host = giving.grant.param("host").unwrap_or_default();
+            if self.owner_has(&session.owner, host).await? {
+                return Err(Error::new(format!(
+                    "the user lets all their sessions reach {host} already; `list_grants` lists those hosts"
+                )));
+            }
+            // This session only, unless whoever approves it chooses all the user's sessions.
+            payload[SCOPE] = json!(SESSION_SCOPE);
+        }
+        Ok(payload)
     }
 
     async fn detail(&self, _session: &SessionContext, _payload: &Value) -> Result<Value> {
@@ -332,12 +382,27 @@ impl ProposalKind for GrantRequest {
                         "`expires_at` is an RFC 3339 time, or null for none",
                     ));
                 }
+                ("scope", Value::String(scope))
+                    if payload["capability"] == capability::HOST
+                        && (scope == SESSION_SCOPE || scope == OWNER_SCOPE) =>
+                {
+                    edited[SCOPE] = json!(scope);
+                }
+                ("scope", _) => {
+                    return Err(Error::new(
+                        "`scope` is `session` or `owner`, and only for a request for a `host`",
+                    ));
+                }
                 _ => {
                     return Err(Error::new(
-                        "the only edit a grant request takes is `expires_at`",
+                        "the only edits a grant request takes are `expires_at`, and `scope` for a `host`",
                     ));
                 }
             }
+        }
+        // The user's hosts for all their sessions don't run out: they're removed.
+        if edited[SCOPE] == OWNER_SCOPE {
+            edited["expires_at"] = Value::Null;
         }
         Ok(edited)
     }
@@ -361,6 +426,25 @@ impl ProposalKind for GrantRequest {
         let expires_at = expires_at(payload);
         if expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(Error::new("it was to run out before it was approved"));
+        }
+        if capability == capability::HOST && payload[SCOPE] == OWNER_SCOPE {
+            let host = grants::direct_host(
+                payload["params"]["host"].as_str().unwrap_or_default(),
+                &self.reserved,
+            )
+            .map_err(Error::new)?;
+            // Already there, e.g. carried out again after a restart, is as good as added.
+            db::add_owner_host(&self.db, &session.owner, &host, Some(proposal))
+                .await
+                .map_err(err)?;
+            return Ok(json!({
+                "message": format!(
+                    "All the user's sessions, this one included, now reach {host} directly: {}",
+                    grants::describe(&Grant::new(capability::HOST, json!({"host": host})))
+                ),
+                "grants_changed": true,
+                "owner_hosts_changed": true,
+            }));
         }
         // Checked again: the session may have been granted it meanwhile, or the definition removed.
         let mut giving = self.giving(session, capability, &payload["params"]).await?;
@@ -386,6 +470,13 @@ impl ProposalKind for GrantRequest {
                 } else {
                     "the grant of the branch it was to raise was revoked, ran out or changed meanwhile"
                 }));
+            }
+        } else if capability == capability::HOST {
+            if !db::grant_host(&self.db, id, &giving.grant, expires_at)
+                .await
+                .map_err(err)?
+            {
+                return Err(Error::new("the session was granted that host meanwhile"));
             }
         } else if giving.raises {
             db::replace_work_grant(&self.db, id, &giving.grant, expires_at)
@@ -418,3 +509,9 @@ fn granted(grant: &Grant, expires_at: Option<DateTime<Utc>>) -> Value {
         "grants_changed": true,
     })
 }
+
+/// The payload's field saying whom a `host` request reaches the host for: this session (`session`, as asked), or
+/// all its owner's sessions (`owner`), which whoever approves it chooses.
+const SCOPE: &str = "scope";
+const SESSION_SCOPE: &str = "session";
+const OWNER_SCOPE: &str = "owner";

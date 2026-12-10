@@ -153,7 +153,12 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
-    let proposals = proposals::builtin(&db, &credentials, &pushes);
+    let proposals = proposals::builtin(
+        &db,
+        &credentials,
+        &pushes,
+        crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
+    );
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));

@@ -246,6 +246,9 @@ pub mod capability {
     /// `{repo, branch, force}`, and `{pull, title, author}` when it was asked for as an open pull request's head.
     /// `force` allows pushes that rewrite the branch's history; without it only fast-forwards go through.
     pub const BRANCH: &str = "branch";
+    /// One host the session reaches directly, as it does the deployment's package hosts (ADR 11, 2026-12-10):
+    /// `{host}`.
+    pub const HOST: &str = "host";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of

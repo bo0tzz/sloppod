@@ -217,7 +217,7 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     - For write access to another repository, call `request_repository`.\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
-    reaches it rather than working around it.\n";
+    reaches it, or for `host` with the host when none does, rather than working around it.\n";
 
 /// The repository's board (ADR 33): when to post a plan, and what a delivered one is.
 const BOARD: &str = "\n# The repository's board\n\

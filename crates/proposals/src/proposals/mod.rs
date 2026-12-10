@@ -53,10 +53,12 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 /// The proposal kinds the runtime has.
+/// `reserved_hosts` are the hosts the request policies handle, which no grant reaches directly.
 pub fn builtin(
     db: &sqlx::PgPool,
     credentials: &Arc<crate::credentials::Credentials>,
     pushes: &Arc<dyn crate::github::PushLog>,
+    reserved_hosts: Vec<String>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
@@ -69,7 +71,11 @@ pub fn builtin(
     proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
-    proposals.register(Arc::new(GrantRequest::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(GrantRequest::new(
+        db.clone(),
+        credentials.clone(),
+        reserved_hosts,
+    )));
     proposals.register(Arc::new(SessionTag::adding(db.clone())));
     proposals.register(Arc::new(SessionTag::removing(db.clone())));
     proposals.register(Arc::new(NewTag::new(db.clone())));
@@ -1355,6 +1361,14 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     }
     // A proposal that changed the session's grants, like a granted request: its egress, tools and agent follow them
     // before it hears the outcome.
+    // One that changed the hosts the owner lets all their sessions reach: each acting one's egress follows.
+    if proposal
+        .result
+        .as_ref()
+        .is_some_and(|result| result["owner_hosts_changed"] == true)
+    {
+        lifecycle::owner_hosts_changed(state, &session.owner);
+    }
     if changed_grants(&proposal) {
         lifecycle::follow_grants(state, session_id).await;
     }
