@@ -227,7 +227,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
             "name": UPDATE,
             "description": "Track work in the graph, applied at once and recorded in the item's history, which the \
                 user can undo: add an item (`add_item`, last among its siblings; with `unattended: true` it also \
-                proposes marking it `unattended` as described, which the user decides; an item's first part \
+                proposes the `unattended` mark, which the user decides; an item's first part \
                 needs `split: true`, since one with parts and no links of its own is done once they are), edit one (`edit_item`; changing \
                 the description clears the item's `unattended` mark), move it \
                 between open, active and done (`set_state`), say one blocks another (`block`, `unblock`; with a \
@@ -251,7 +251,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "description": {"type": "string"},
                     "parent_id": {"type": "string", "description": "For add_item: the item it's part of"},
                     "split": {"type": "boolean", "description": "For add_item: the parent has no parts yet, and you're splitting all of its remaining work into parts"},
-                    "unattended": {"type": "boolean", "description": "For add_item: also propose marking it ready to run unattended; its description says what done looks like, and nothing in it waits on the user"},
+                    "unattended": {"type": "boolean", "description": "For add_item: also propose marking it unattended: its description says what done looks like"},
                     "state": {"type": "string", "enum": ["open", "active", "done"]},
                     "blocks": {"type": "string", "description": "For block and unblock: the item that `item` blocks"},
                     "delay": {"type": "string", "description": "For block: how long `blocks` waits after `item` is done, e.g. \"7d\", \"12h\" or \"2w\"; given again it changes, and left out it clears"},
