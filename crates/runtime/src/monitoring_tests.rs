@@ -65,6 +65,7 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
     )
     .await;
     metrics.extend(emitted.metrics);
+    metrics.extend(crate::authz::telemetry::tests::emitted());
     for (name, keys) in metrics {
         // A histogram is queried by its series: VictoriaMetrics keeps OTLP's names, adding these.
         for suffix in ["_bucket", "_sum", "_count"] {
@@ -109,6 +110,15 @@ async fn the_charts_dashboards_and_alerts_query_what_is_emitted(db: PgPool) {
     };
     traces.write(crate::autopilot::run_span(&run, &[]));
     traces.write(crate::session::question_span(now, now, "accept"));
+    // A refused egress check's span.
+    crate::authz::telemetry::span(
+        &traces,
+        uuid::Uuid::now_v7(),
+        &crate::authz::telemetry::Decided::new(crate::authz::telemetry::Verdict::Deny, "no_policy"),
+        "example.com",
+        now,
+        std::time::Duration::from_millis(3),
+    );
     for span in exporter.get_finished_spans().unwrap() {
         known.insert(span.name.to_string());
         known.extend(span.attributes.iter().map(|kv| kv.key.to_string()));

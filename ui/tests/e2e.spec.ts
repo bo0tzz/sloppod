@@ -219,6 +219,42 @@ test('consecutive tool calls fold into one block between two messages, and expan
   await expect(page.getByTestId('tool-call')).toHaveCount(0);
 });
 
+test('the calls of a response being written say how much of their input has come, until the response is written', async ({ page }) => {
+  const id = await createSession(page, 'Write several calls in one response');
+  await expect(permissionCard(page)).toBeVisible();
+  const update = (data: object) => page.request.post(`/_mock/update?session=${id}`, { data });
+  const note = page.getByTestId('writing-calls');
+  const call = (toolCallId: string) => ({ sessionUpdate: 'tool_call', toolCallId, title: 'mcp__sloppod__update_work', kind: 'other', status: 'pending', rawInput: {} });
+
+  // claude-agent-acp sends a call as soon as the model starts writing it, with no input, then the input each time a
+  // field of it is complete, and a usage_update as the response starts and ends.
+  await update({ sessionUpdate: 'usage_update', used: 1000, size: 200000 });
+  await update(call('w-1'));
+  await expect(note).toHaveAttribute('data-count', '1');
+  await expect(note.getByTestId('writing-calls-summary')).toContainText('Writing 1 tool call: 0 characters so far');
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'w-1', rawInput: { action: 'add_item', title: 'Show calls being written' } });
+  await expect(note.getByTestId('writing-call')).toHaveText('update work: add_item · Show calls being written');
+  await expect(note).toContainText('It runs once the model has written its whole response.');
+  const input = { action: 'add_item', title: 'Show calls being written', description: 'A long one.' };
+  // A rate limit heard of mid-response comes as a usage_update with the count unchanged: the response goes on.
+  await update({ sessionUpdate: 'usage_update', used: 1000, size: 200000, _meta: { '_claude/rateLimit': { status: 'allowed' } } });
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'w-1', rawInput: input });
+  // Text between two calls of one response, and a subagent's call, which isn't part of it.
+  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'And another.' } });
+  await update({ ...call('sub-1'), title: 'Read src/lib.rs', _meta: { claudeCode: { parentToolUseId: 'agent-1' } } });
+  await update(call('w-2'));
+  await expect(note).toHaveAttribute('data-count', '2');
+  await expect(note.getByTestId('writing-calls-summary')).toContainText(
+    `Writing 2 tool calls: ${JSON.stringify(input).length} characters so far`,
+  );
+  await expect(note).toContainText('They run, one after another, once the model has written its whole response.');
+
+  // The response is written: its calls wait their turn to run, or run, and aren't being written any more.
+  await update({ sessionUpdate: 'usage_update', used: 3000, size: 200000 });
+  await expect(note).toHaveCount(0);
+  await expect(page.getByTestId('tool-fold').last()).toHaveAttribute('data-running', 'true');
+});
+
 test('the thoughts between tool calls fold with them, the ones before and after stay out', async ({ page }) => {
   await createSession(page, 'Think between tools');
   await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
@@ -1319,27 +1355,45 @@ test("the sidebar says what's happening: the plan, the running turn and what's q
 });
 
 test('a running turn with no word from its agent for minutes says so, unless its commands run', async ({ page }) => {
+  await page.clock.install();
   await page.setViewportSize({ width: 1920, height: 1000 });
   const id = await createSession(page, 'Add backoff to the reconnect logic in sloppod');
+  await finishTurn(page);
+  // A turn sent from the composer, whose prompt is still waiting on the agent when it's restarted.
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Add backoff to the reconnect logic in sloppod');
+  await page.getByRole('button', { name: 'Send' }).click();
   await expect(permissionCard(page)).toBeVisible();
   const quiet = page.getByTestId('agent-quiet');
   const activity = page.getByTestId('side-panel').getByTestId('session-activity');
 
-  // A couple of quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
-  await page.request.post(`/_mock/quiet?session=${id}&minutes=2`);
+  // A few quiet minutes is a model call thinking, or a slow tool: nothing to say yet.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=4.5`);
   await expect(activity.getByTestId('activity-turn')).toBeVisible();
   await expect(quiet).toBeHidden();
 
-  await page.request.post(`/_mock/quiet?session=${id}&minutes=7`);
-  await expect(quiet).toContainText('No word from the agent for 7 minutes');
-  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 7 minutes');
-  await expect(quiet.getByRole('button', { name: 'Stop' })).toBeVisible();
+  // The page's own clock tells it when the quiet has gone on long enough, with no more word from the runtime.
+  await page.clock.fastForward('01:00');
+  await expect(quiet).toContainText('No word from the agent for 5 minutes');
+  await expect(activity.getByTestId('activity-quiet')).toHaveText('No word from the agent for 5 minutes');
+  // The composer's own Stop is the one there is.
+  await expect(page.getByRole('button', { name: 'Stop' })).toHaveCount(1);
 
   // A long command is the agent waiting on it, not gone quiet.
   await page.request.post(`/_mock/quiet?session=${id}&minutes=7&commands=1`);
   await expect(activity.getByTestId('activity-commands')).toBeVisible();
   await expect(quiet).toBeHidden();
   await expect(activity.getByTestId('activity-quiet')).toBeHidden();
+
+  // An agent that has stopped answering may not take a Stop either: restarting it gets the turn going again.
+  await page.request.post(`/_mock/quiet?session=${id}&minutes=12`);
+  // The page's clock is ahead of the mock's by the minute it was moved on, so the count isn't checked here.
+  await expect(quiet).toBeVisible();
+  await quiet.getByRole('button', { name: 'Restart the agent' }).click();
+  await expect(quiet).toBeHidden();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'working');
+  // Its prompt failed as the link dropped, but the message is kept for the agent's return: not a failed send.
+  // Counted once, as a toast that did show would be gone again soon.
+  expect(await page.getByText("Couldn't send the prompt").count()).toBe(0);
 });
 
 test("the sidebar's details: repository and branch, grants, model and account, agent, review, pod and times", async ({ page }) => {
@@ -5734,8 +5788,12 @@ test('grants a session one of the work graphs at a level', async ({ page }) => {
   await createSession(page, 'Fix the build in bo0tzz/sloppod');
   await (await sessionDetails(page)).getByRole('button', { name: 'Manage grants' }).click();
   const grants = page.getByTestId('grants');
-  // With the one graph there is, it started with it; revoked, it can be granted again at a level.
-  await grants.getByTestId('grant-work').getByRole('button', { name: 'Revoke' }).click();
+  // While the user has one graph it starts with it; once other tests in the same worker have made more, it starts
+  // with none. Revoked, it can be granted again at a level.
+  await expect(grants.getByTestId('grant-memory')).toBeVisible();
+  if ((await grants.getByTestId('grant-work').count()) > 0) {
+    await grants.getByTestId('grant-work').getByRole('button', { name: 'Revoke' }).click();
+  }
   await expect(grants.getByTestId('grant-work')).toHaveCount(0);
   const add = grants.getByTestId('add-grant');
   await add.getByRole('combobox', { name: 'Grant' }).click();
@@ -9371,4 +9429,60 @@ test('a server whose authorization server takes no client sloppod can make asks 
   } finally {
     await page.request.delete(`/api/v1/capabilities/${made.id}`);
   }
+});
+
+test('approves a request for a host for all the user\'s sessions, which Settings then lists', async ({ page }) => {
+  await createSession(page, 'Please ask for a host');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.grant.request');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Grant host to reach git.example.com');
+  await expect(card.getByTestId('proposal-reason')).toContainText("git.example.com fails: it doesn't resolve");
+  await card.getByTestId('proposal-host-scope').getByRole('checkbox').check();
+  await expect(card).toContainText('remove it under Hosts in Settings');
+  const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
+  await card.getByRole('button', { name: 'Approve' }).click();
+  expect((await approving).postDataJSON()).toMatchObject({ scope: 'owner' });
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('All your sessions now reach git.example.com directly');
+
+  await page.goto('/settings');
+  const hosts = page.getByTestId('hosts-section');
+  const listed = hosts.getByTestId('owner-host').filter({ hasText: 'git.example.com' });
+  await expect(listed).toHaveCount(1);
+  await listed.getByRole('button', { name: 'Remove git.example.com' }).click();
+  await expect(listed).toHaveCount(0);
+});
+
+test('adds and removes a host for all sessions in Settings', async ({ page }) => {
+  await page.goto('/settings');
+  const hosts = page.getByTestId('hosts-section');
+  await hosts.getByRole('textbox', { name: 'Host' }).fill('charts.example.net');
+  await hosts.getByRole('button', { name: 'Add host' }).click();
+  const listed = hosts.getByTestId('owner-host').filter({ hasText: 'charts.example.net' });
+  await expect(listed).toHaveCount(1);
+  // The same host again is refused, and says why.
+  await hosts.getByRole('textbox', { name: 'Host' }).fill('charts.example.net');
+  await hosts.getByRole('button', { name: 'Add host' }).click();
+  await expect(hosts).toContainText('reach charts.example.net already');
+  await hosts.getByRole('button', { name: /Show the \d+ package hosts/ }).click();
+  await expect(hosts.getByTestId('package-hosts')).toContainText('crates.io');
+  await listed.getByRole('button', { name: 'Remove charts.example.net' }).click();
+  await expect(listed).toHaveCount(0);
+});
+
+test('grants a running session one host, and revokes it', async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'host', exact: true }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+  await add.getByRole('textbox', { name: 'Host' }).fill('forgejo.example.org');
+  const granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  expect((await granting).postDataJSON()).toMatchObject({ capability: 'host', params: { host: 'forgejo.example.org' } });
+  const host = grants.getByTestId('grant-host');
+  await expect(host).toContainText('forgejo.example.org');
+  await host.getByRole('button', { name: 'Revoke' }).click();
+  await expect(host).toHaveCount(0);
 });

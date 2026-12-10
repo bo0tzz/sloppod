@@ -50,13 +50,16 @@ jobs:
               echo "$1=false" >> "$GITHUB_OUTPUT"
             fi
           }
-          common='mise\.(toml|lock)|\.github/workflows/ci\.yml'
+          common='mise\.(toml|lock)|\.github/workflows/ci\.yml|\.github/actions/'
           rust='crates/|Cargo\.(toml|lock)|rust-toolchain\.toml'
           scope rust "^($rust|dev/with-db\.sh|dev/pgvector\.sh|$common)"
           scope ui "^(ui/|$common)"
           scope images "^($rust|ui/|charts/|Containerfile|\.dockerignore|\.github/workflows/publish\.yml|dev/|$common)"
           scope e2e "^($rust|charts/|Containerfile|\.dockerignore|dev/|$common)"
 
+  # Only main writes the tool and cargo caches; pull requests restore main's. Entries a pull request saves are visible
+  # only to it, and with 1.7 GB per pull request they pushed the repository past GitHub's 10 GB, which then evicted
+  # publish.yml's image build cache and left the images job cooking every dependency cold.
   check:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
@@ -64,7 +67,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: mise exec -- dev/pgvector.sh
       - run: mise run check
         env:
@@ -82,7 +89,8 @@ jobs:
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
         with:
           install_args: node go sops
-      - run: npm ci
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/ui-deps
       - run: npm run check
       # The sops sealer's browser half (ADR 36), tested natively against the real sops.
       - run: test -z "$(gofmt -l .)" && go vet ./... && go test ./...
@@ -106,8 +114,10 @@ jobs:
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
         with:
           install_args: node go sops
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/ui-deps
+        with:
+          browser: chromium
       # The scripts build the page the way the tests expect it — with a build of its own (`SLOPPOD_BUILD=e2e`) — so CI
       # and a developer's run can't drift (#448).
       - run: npm run test:e2e -- --shard=${{ matrix.shard }}/5
@@ -125,8 +135,10 @@ jobs:
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
         with:
           install_args: node
-      - run: npm ci
-      - run: npx playwright install --with-deps firefox
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/ui-deps
+        with:
+          browser: firefox
       - run: npm run test:e2e:firefox
 
   # The one check to require for the UI: it keeps the name `ui`, and passes when the jobs above were skipped.
@@ -158,6 +170,9 @@ jobs:
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
         with:
           install_args: helm kind kubectl node
+          # This job runs only on pull requests, so its tools are never cached: saving them per pull request is what
+          # filled the cache.
+          cache_save: false
       - name: Start the kind cluster
         if: env.E2E == 'true'
         env:
@@ -165,6 +180,13 @@ jobs:
         run: |
           # In the background, with its output in a file: the step ends while it runs.
           nohup sh -c 'dev/up.sh > "$RUNNER_TEMP/up.log" 2>&1; echo $? > "$RUNNER_TEMP/up.status"' > /dev/null 2>&1 &
+      # The preview step's browser half (dev/e2e-browser.mjs) runs the UI's Playwright. Its system libraries install
+      # in the background, and the end-to-end step waits for them.
+      - name: Install Playwright's Chromium
+        if: env.E2E == 'true'
+        uses: ./.github/actions/ui-deps
+        with:
+          browser: chromium
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -247,19 +269,15 @@ jobs:
           cat "$RUNNER_TEMP/up.log"
           [ "$(cat "$RUNNER_TEMP/up.status")" = 0 ]
           dev/deploy.sh
-      # The preview step's browser half (dev/e2e-browser.mjs) runs the UI's Playwright.
-      - name: Install Playwright's Chromium
-        if: env.E2E == 'true'
-        working-directory: ui
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
       - name: End-to-end tests
         if: env.E2E == 'true'
         env:
           SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
           SLOPPOD_E2E_BROWSER: 1
-        run: dev/e2e.sh
+        run: |
+          while [ ! -f "$SLOPPOD_SYSTEM_LIBRARIES.status" ]; do sleep 1; done
+          [ "$(cat "$SLOPPOD_SYSTEM_LIBRARIES.status")" = 0 ] || { cat "$SLOPPOD_SYSTEM_LIBRARIES.log"; exit 1; }
+          dev/e2e.sh
       - name: What the cluster was doing
         if: failure() && env.E2E == 'true'
         run: |

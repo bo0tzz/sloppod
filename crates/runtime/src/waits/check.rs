@@ -29,7 +29,6 @@ use sloppod_protocol::api::{Phase, WaitCheckRun};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::capabilities::{Part, holds};
 use crate::fetch::is_public;
 use crate::{AppState, db};
 
@@ -653,19 +652,26 @@ impl Egress for SessionEgress {
             }
         };
         let context = session.context();
-        // The deployment's package hosts, which the pod reaches without the authorizer and without credentials,
-        // unless a policy intercepts the host.
+        // The hosts the pod reaches directly, without the authorizer and without credentials, unless a policy
+        // intercepts the host.
         let intercepted = self
             .state
             .policies
             .hosts_for(&context)
             .contains(&request.host);
+        let direct = match crate::lifecycle::direct_hosts(&self.state, &context).await {
+            Ok(direct) => direct,
+            Err(e) => {
+                tracing::error!(session = %self.session, error = %e, "reading the hosts a check reaches directly");
+                return Decision::Deny {
+                    status: 503,
+                    message: "sloppod: couldn't read the session's hosts.\n".into(),
+                    content_type: None,
+                };
+            }
+        };
         if !intercepted
-            && holds(&context, &Part::Egress)
-            && self
-                .state
-                .config
-                .direct_hosts
+            && direct
                 .iter()
                 .any(|pattern| crate::sent_links::host_matches(pattern, &request.host))
         {
