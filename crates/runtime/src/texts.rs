@@ -99,8 +99,8 @@ mod tests {
     /// What a fully granted work session is given in every turn, in characters (#447): its session prompt, and its
     /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
     /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
-    const PROMPT_BUDGET: usize = 16_955;
-    const TOOLS_BUDGET: usize = 53_560;
+    const PROMPT_BUDGET: usize = 17_011;
+    const TOOLS_BUDGET: usize = 53_643;
 
     #[tokio::test]
     async fn what_every_session_is_given_stays_within_its_budget() {
