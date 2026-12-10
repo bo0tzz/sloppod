@@ -1054,6 +1054,8 @@ test('Esc in the review modal undoes one step, and unsaved edits are asked about
   await expect(confirm).toBeHidden();
   await expect(title).toHaveValue('Back off when reconnecting');
 
+  // Focus is back on ✕, whose tooltip (@immich/ui 0.96) takes the next Esc for itself; go on from the title.
+  await title.focus();
   // Discarding leaves editing; then Esc closes the modal.
   await page.keyboard.press('Escape');
   await confirm.getByRole('button', { name: 'Discard edits' }).click();
