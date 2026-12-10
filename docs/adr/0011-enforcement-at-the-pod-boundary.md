@@ -205,7 +205,9 @@ What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities
   It goes out with `Authorization` replaced by a token for the session's ServiceAccount.
   The token comes from TokenRequest, with the API server's default audience, valid for 10 minutes, and is cached until two minutes before it expires.
   The identity is shared by all of the session's `kube` grants, so RBAC alone would let an expired `write` go on writing beside a live `read` until its binding is deleted.
-  So the bindings the runtime has applied are recorded in Postgres, each with its grant, and their deletion is recorded once the API server confirms it.
+  So each binding is recorded in Postgres, with its grant, before the runtime asks the API server to make it.
+  A binding whose creation didn't come back counts as made.
+  Its record is cleared only once the API server says the binding isn't there.
   The authorizer refuses every one of the session's requests while any binding is still recorded for a grant that is expired, revoked, narrowed or suspended.
   It compares expiry with the time of the request, so an expiry needs no event to take effect.
   Every replica reads the same rows ([ADR 38](0038-several-runtime-replicas.md)), so a reconcile that's late, failing or running on another replica only refuses more, never allows more.

@@ -147,15 +147,20 @@ How it's enforced, through a listener of the session's own with no token in the 
   It reaches the runtime's own cluster only for now; other clusters come later, as ADR 11's note says.
   Requests, expiry, extending, revoking and narrowing work as for every grant: e.g. "`write` on `app-staging` for 2h, to test the chart change".
   - **Levels** are the operator's, in chart values (`kube.levels`): a name and the ClusterRole it binds.
-    The chart ships `read` (the built-in `view`, which leaves out Secrets, `exec` and proxying), `write` (`edit`) and `admin` (`admin`).
+    The chart ships `read` (`view`'s rules, which leave out Secrets, `exec` and proxying), `write` (`edit`'s) and `admin` (`admin`'s), as ClusterRoles of its own (below).
     An operator adds levels backed by their own ClusterRoles, e.g. `read-with-secrets` or `flux-reconcile`.
     Whether a level writes isn't configured: the runtime reads it from the ClusterRole's rules (any verb but `get`, `list` and `watch`), so the operator can't mislabel one.
     The runtime gets `get` and `watch` on the levels' ClusterRoles (`resourceNames`), and a level whose rules it can't read can't be granted.
-  - **A grant is tied to the rules approved.** A ClusterRole can change under a live binding: the operator edits it, or aggregation adds rules to `view`, `edit` or `admin` when a CRD's chart installs.
-    Kubernetes applies those rules at once, so a `read` granted under a standing approval could start writing.
-    So a grant records a hash of its level's rules as approved.
+  - **A grant is tied to the rules approved.** A ClusterRole can change under a live binding, and Kubernetes applies the new rules at once, so a `read` granted under a standing approval could start writing.
+    Aggregation is the change nobody makes on purpose: `view`, `edit` and `admin` gain rules whenever a chart with CRDs installs.
+    So a level can't name an aggregated ClusterRole: the runtime refuses one with an `aggregationRule`.
+    The chart's three levels are ClusterRoles of its own (`sloppod-kube-read`, `-write`, `-admin`), with `view`'s, `edit`'s and `admin`'s rules for Kubernetes' built-in API groups written out, and no aggregation.
+    Rights to CRDs (Flux's, say) come from levels the operator adds or edits.
+    That leaves edits to a level's ClusterRole, which only the operator makes, as they set the levels in the first place.
+    A grant records a hash of its level's rules as approved.
     When the runtime's watch shows different rules, the grant is suspended, which takes access away as a revocation does ([ADR 11](0011-enforcement-at-the-pod-boundary.md)).
     Until its bindings are gone, the authorizer refuses all of the session's API requests.
+    Between the operator's edit and the watch event, live grants have the edited rules: that window is the operator's own change, and it isn't closed.
     The grants list then says the level changed since approval, and the grant needs approving again under the rules for its new rules (which may now mean one at a time).
   - **Scope** is a list of namespaces (a RoleBinding in each) or `cluster`.
     The operator says which namespaces may be granted (`kube.namespaces`: a list or a label selector) and whether `cluster` is offered at all (`kube.cluster`, off by default).
