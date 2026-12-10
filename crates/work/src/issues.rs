@@ -73,6 +73,21 @@ pub async fn place_issue(
     let (item, role) = match place {
         Place::Item { id, role } => (*id, *role),
         Place::Under { parent } => {
+            // Checked when proposed, and again here: its parts may have gone meanwhile, and a first part would finish
+            // a parent with work of its own once the part is done.
+            if let Some(parent) = parent {
+                let has_parts: bool = sqlx::query_scalar(
+                    "select exists (select 1 from work_items where parent_id = $1)",
+                )
+                .bind(parent)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !has_parts {
+                    return super::conflict(
+                        "the parent named for it has no parts any more, and a first part takes splitting it",
+                    );
+                }
+            }
             let title: String = title.trim().chars().take(TITLE_MAX).collect();
             let title = if title.trim().is_empty() {
                 target.clone()
@@ -367,5 +382,27 @@ mod tests {
             .contains("either")
         );
         assert!(refused(json!("x"), tracking).await.contains("object"));
+    }
+
+    /// A parent whose parts went while the proposal waited takes no first part from it.
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_parent_that_lost_its_parts_takes_no_issue(db: PgPool) {
+        let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+        let parent = new_item(&db, graph, "Parent", None).await;
+        let part = new_item(&db, graph, "Part", Some(parent)).await;
+        let session = granted_at(graph, "track");
+        let placement = placement(&db, &session, &json!({"parent_id": parent.to_string()}))
+            .await
+            .unwrap();
+        sqlx::query("delete from work_items where id = $1")
+            .bind(part)
+            .execute(&db)
+            .await
+            .unwrap();
+        let refused = place(&db, &session, &placement, "o/r", 7, "Late")
+            .await
+            .unwrap_err();
+        assert!(refused.contains("no parts any more"), "{refused}");
+        assert!(linking(&db, "o/r#7").await.is_empty());
     }
 }

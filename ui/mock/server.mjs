@@ -1716,7 +1716,12 @@ function createIssues(session, issues) {
       repo: session.data.repo,
       issues: issues ?? [
         { title: 'Steers should land at the next tool boundary', body: 'Steering interrupts the running generation.', labels: ['dogfood'] },
-        { title: 'Fail fast on blocked egress', body: 'Blocked connections hang until the client times out.', labels: ['dogfood', 'enforcement'] },
+        {
+          title: 'Fail fast on blocked egress',
+          body: 'Blocked connections hang until the client times out.',
+          labels: ['dogfood', 'enforcement'],
+          work: { graph: '0192f000-0000-7000-8000-000000000001', item: '0192f000-0000-7000-8000-0000000000aa', role: 'completes' },
+        },
         { title: 'Show the version in the UI', body: '', labels: [] },
       ],
     },

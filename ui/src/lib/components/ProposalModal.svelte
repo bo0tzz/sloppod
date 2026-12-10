@@ -36,6 +36,7 @@
   } from '#lib/api.ts';
   import { diffStats, diffTexts, parseUnifiedDiff } from '#lib/diff.ts';
   import { readStored, writeStored } from '#lib/storage.ts';
+  import { workHref, workTitle } from '#lib/work-refs.svelte.ts';
   import { absoluteTime } from '#lib/format.ts';
   import {
     actingAs,
@@ -657,6 +658,21 @@
             <Heading tag="h3" size="tiny" data-testid="issue-title">{draft.title}</Heading>
           {/if}
         </div>
+        {#if draft.work}
+          {@const work = draft.work as { item?: string; role?: string; parent_id?: string }}
+          {@const target = work.item ?? work.parent_id}
+          {#if target}
+            <!-- Where filing it puts it in the work graph (#611), which approving it approves too. -->
+            <Text size="small" color="muted" data-testid="issue-work">
+              {#if work.item}
+                Linked from <a class="underline" href={workHref(target)}>{workTitle(target) ?? target}</a>, which it
+                {work.role === 'related' ? 'relates to' : 'completes'}
+              {:else}
+                A new item of its own, part of <a class="underline" href={workHref(target)}>{workTitle(target) ?? target}</a>
+              {/if}
+            </Text>
+          {/if}
+        {/if}
         {#if editing && draft.file}
           <!-- Labels a reviewer can change, so a wrong one doesn't mean rejecting the whole proposal (#108). -->
           <div class="flex flex-wrap items-center gap-2" data-testid="issue-labels">

@@ -684,7 +684,7 @@ Kinds:
 - `github.issue.create`: issues to file in a repository the session can push to; payload `{repo, issues: {title, body, labels, work?}[]}`; the detail adds nothing.
   Labels that don't exist yet are created.
   An issue's `work` is where it goes in a work graph the session holds at `track` once it's filed ([#611](https://github.com/bo0tzz/sloppod/issues/611)), as the proposal keeps it: `{graph, item, role}` links it from an item, `{graph, parent_id}` makes it a new item of its own, titled as the issue, that's part of that one and completes with it.
-  It's checked when proposed and again when filed, in the same step; an issue an item of the owner's links already, in any state, is left where it is, so carrying the proposal out again doesn't place it twice.
+  It's checked when proposed and again when filed (a named parent must still have parts), in the same step; an issue an item of the owner's links already, in any state, is left where it is, so carrying the proposal out again doesn't place it twice.
   The result lists the issues filed, and any that failed; its message says where each placed issue went, or why it wasn't placed.
 - `github.issue.update`: changes to existing issues in a repository the session can push to; payload `{repo, updates: {number, comment?, close?, reopen?, title?, body?, add_labels?, remove_labels?}[]}`, with `close` one of `completed`, `not_planned` or `duplicate`; the detail adds `current: {number, title, body}[]`, every issue the updates touch as it is on GitHub now (once, however many updates name it), so a UI can name it and show a rewritten one as a diff.
   Each update posts its comment first, then relabels, then edits and closes or reopens.

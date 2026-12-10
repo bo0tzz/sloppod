@@ -1208,6 +1208,9 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
   const drafts = page.getByTestId('issue-draft');
   await expect(drafts).toHaveCount(3);
   await expect(drafts.nth(1)).toContainText('enforcement');
+  // Where filing it puts it in the work graph (#611) shows, since approving it approves that too.
+  await expect(drafts.nth(1).getByTestId('issue-work')).toContainText('Linked from 0192f000-0000-7000-8000-0000000000aa, which it completes');
+  await expect(drafts.nth(0).getByTestId('issue-work')).toHaveCount(0);
   // Labels are the agent's until the reviewer edits, which is when they become changeable (#108).
   await expect(drafts.nth(1).getByTestId('issue-labels')).toHaveCount(0);
   await drafts.nth(2).getByRole('checkbox', { name: 'File this issue' }).click();
@@ -1238,6 +1241,7 @@ test('files issues, leaving one out and editing another', async ({ page }) => {
     ['dogfood'],
     ['dogfood', 'priority'],
   ]);
+  expect((filed.payload.issues as { work?: { item: string } }[])[1].work?.item).toBe('0192f000-0000-7000-8000-0000000000aa');
 });
 
 test('the sidebar does not scroll sideways', async ({ page }) => {
