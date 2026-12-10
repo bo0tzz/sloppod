@@ -98,10 +98,12 @@ pub async fn lens(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<(String, i64)>
     .await
 }
 
-/// How long a transcript file is, if the session has it.
-pub async fn len(db: &PgPool, session: Uuid, name: &str) -> sqlx::Result<Option<i64>> {
-    sqlx::query_scalar(
-        "select sealed + octet_length(content)::bigint from transcripts where session_id = $1 and name = $2",
+/// How long a transcript file is and which generation of it that is, if the session has it: what a [`at`] reading
+/// the whole file is held to.
+pub async fn head(db: &PgPool, session: Uuid, name: &str) -> sqlx::Result<Option<(i64, i64)>> {
+    sqlx::query_as(
+        "select sealed + octet_length(content)::bigint, generation from transcripts \
+         where session_id = $1 and name = $2",
     )
     .bind(session)
     .bind(name)
@@ -126,14 +128,22 @@ pub enum At {
     Segment(Segment),
     /// The session has no such file.
     Missing,
-    /// Before the tail, with no live segment holding them: the file was replaced meanwhile.
+    /// The file isn't the generation asked for any more: it was replaced.
     Gone,
 }
 
-/// Where the bytes of a transcript file from `offset` on are: up to `max` of them if in the tail.
-pub async fn at(db: &PgPool, session: Uuid, name: &str, offset: i64, max: i64) -> sqlx::Result<At> {
+/// Where the bytes of generation `generation` of a transcript file from `offset` on are: up to `max` of them if in
+/// the tail. Each answer is read in one statement, so it's of that generation or [`At::Gone`].
+pub async fn at(
+    db: &PgPool,
+    session: Uuid,
+    name: &str,
+    generation: i64,
+    offset: i64,
+    max: i64,
+) -> sqlx::Result<At> {
     let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
-        "select sealed, case when $3 >= sealed \
+        "select generation, case when $3 >= sealed \
              then substring(content from ($3 - sealed + 1)::int for $4::int) end \
          from transcripts where session_id = $1 and name = $2",
     )
@@ -145,14 +155,19 @@ pub async fn at(db: &PgPool, session: Uuid, name: &str, offset: i64, max: i64) -
     .await?;
     match row {
         None => Ok(At::Missing),
+        Some((current, _)) if current != generation => Ok(At::Gone),
         Some((_, Some(tail))) => Ok(At::Tail(tail)),
+        // A file's live segments are its current generation's: a replacement drops them in the step that replaces it.
         Some((_, None)) => Ok(sqlx::query_as(
-            "select id, start, len from transcript_segments \
-             where session_id = $1 and name = $2 and live and start <= $3 and start + len > $3",
+            "select s.id, s.start, s.len from transcript_segments s \
+             join transcripts t on t.session_id = s.session_id and t.name = s.name \
+             where s.session_id = $1 and s.name = $2 and s.live and t.generation = $4 \
+               and s.start <= $3 and s.start + s.len > $3",
         )
         .bind(session)
         .bind(name)
         .bind(offset)
+        .bind(generation)
         .fetch_optional(db)
         .await?
         .map_or(At::Gone, At::Segment)),

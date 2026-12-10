@@ -29,7 +29,8 @@ pub struct Settings {
     /// How many files, and dropped segments, one pass takes.
     pub batch: i64,
     /// How long a segment that never went live, or was dropped, stays before its blob is deleted: longer than any move
-    /// takes, and than a pod takes to fetch the file it was part of.
+    /// takes or a pod takes to fetch the file it was part of, and long enough that a database restored from a backup up to
+    /// this old still finds every segment it counts as live (`docs/deploy.md`).
     pub grace: Duration,
 }
 
@@ -38,40 +39,75 @@ pub const SETTINGS: Settings = Settings {
     idle: Duration::from_secs(10 * 60),
     segment: 16 << 20,
     batch: 50,
-    grace: Duration::from_secs(3600),
+    grace: Duration::from_secs(7 * 86_400),
 };
 
-/// Reads a transcript file a piece at a time, wherever its bytes are.
+/// Reads one generation of a transcript file a piece at a time, wherever its bytes are: a read after the file was
+/// replaced fails rather than mixing the two.
 pub struct Reader {
     db: PgPool,
     blobs: Arc<dyn BlobStore>,
     session: Uuid,
     name: String,
+    generation: i64,
+    len: i64,
     /// The last segment read, as one read of a segment is one blob and a pod's fetch reads it in smaller pieces.
     cached: Option<(Segment, Arc<Vec<u8>>)>,
 }
 
 impl Reader {
-    pub fn new(db: PgPool, blobs: Arc<dyn BlobStore>, session: Uuid, name: &str) -> Self {
-        Self {
-            db,
-            blobs,
-            session,
-            name: name.to_owned(),
-            cached: None,
-        }
+    /// A reader of the file as it is now; none if the session has no such file.
+    pub async fn open(
+        db: &PgPool,
+        blobs: &Arc<dyn BlobStore>,
+        session: Uuid,
+        name: &str,
+    ) -> sqlx::Result<Option<Self>> {
+        Ok(transcripts::head(db, session, name)
+            .await?
+            .map(|(len, generation)| Self {
+                db: db.clone(),
+                blobs: blobs.clone(),
+                session,
+                name: name.to_owned(),
+                generation,
+                len,
+                cached: None,
+            }))
     }
 
-    /// Up to `max` bytes of the file from `offset` on; empty at its end, or if there's no such file.
+    /// How long the file was when the reader was opened: all it reads.
+    pub fn len(&self) -> i64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Up to `max` bytes of the file from `offset` on; empty at its end. Fails if the file was replaced since the reader
+    /// was opened, or ends early.
     pub async fn read(&mut self, offset: i64, max: i64) -> anyhow::Result<Vec<u8>> {
+        let max = max.min(self.len - offset);
+        if max <= 0 {
+            return Ok(Vec::new());
+        }
         if let Some(bytes) = self.cached_piece(offset, max) {
             return Ok(bytes);
         }
-        let segment = match transcripts::at(&self.db, self.session, &self.name, offset, max).await?
-        {
-            At::Tail(bytes) => return Ok(bytes),
-            At::Missing => return Ok(Vec::new()),
-            At::Gone => anyhow::bail!(
+        let at = transcripts::at(
+            &self.db,
+            self.session,
+            &self.name,
+            self.generation,
+            offset,
+            max,
+        )
+        .await?;
+        let segment = match at {
+            At::Tail(bytes) if !bytes.is_empty() => return Ok(bytes),
+            At::Tail(_) => anyhow::bail!("the transcript file {} ended early", self.name),
+            At::Missing | At::Gone => anyhow::bail!(
                 "the transcript file {} was replaced while being read",
                 self.name
             ),
@@ -109,23 +145,19 @@ impl Reader {
     }
 }
 
-/// The whole of a transcript file, if the session has it.
+/// The whole of a transcript file, one generation of it, if the session has it.
 pub async fn read_all(
     db: &PgPool,
     blobs: &Arc<dyn BlobStore>,
     session: Uuid,
     name: &str,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    let Some(len) = transcripts::len(db, session, name).await? else {
+    let Some(mut reader) = Reader::open(db, blobs, session, name).await? else {
         return Ok(None);
     };
-    let mut reader = Reader::new(db.clone(), blobs.clone(), session, name);
-    let mut content = Vec::with_capacity(len as usize);
-    while (content.len() as i64) < len {
+    let mut content = Vec::with_capacity(reader.len() as usize);
+    while (content.len() as i64) < reader.len() {
         let piece = reader.read(content.len() as i64, SETTINGS.segment).await?;
-        if piece.is_empty() {
-            break;
-        }
         content.extend(piece);
     }
     Ok(Some(content))

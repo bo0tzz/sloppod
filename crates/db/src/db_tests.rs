@@ -598,18 +598,18 @@ async fn a_transcript_reads_a_chunk_at_a_time(db: PgPool) {
         [("a.jsonl".to_owned(), 1), ("b.jsonl".to_owned(), 10)]
     );
     assert_eq!(
-        crate::transcripts::len(&db, s, "b.jsonl").await.unwrap(),
-        Some(10)
+        crate::transcripts::head(&db, s, "b.jsonl").await.unwrap(),
+        Some((10, 0))
     );
     assert_eq!(
-        crate::transcripts::len(&db, s, "c.jsonl").await.unwrap(),
+        crate::transcripts::head(&db, s, "c.jsonl").await.unwrap(),
         None
     );
     let mut read = Vec::new();
     let mut offset = 0;
     loop {
         let crate::transcripts::At::Tail(chunk) =
-            crate::transcripts::at(&db, s, "b.jsonl", offset, 4)
+            crate::transcripts::at(&db, s, "b.jsonl", 0, offset, 4)
                 .await
                 .unwrap()
         else {

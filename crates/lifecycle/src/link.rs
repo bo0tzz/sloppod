@@ -101,33 +101,28 @@ pub async fn transcript(
     if !sloppod_protocol::link::is_transcript_file_name(&name) {
         return (StatusCode::BAD_REQUEST, "not a transcript file name").into_response();
     }
-    let len = match transcripts::len(&state.db, session, &name).await {
-        Ok(Some(len)) => len,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
     let reader =
-        crate::transcripts::Reader::new(state.db.clone(), state.blobs.clone(), session, &name);
+        match crate::transcripts::Reader::open(&state.db, &state.blobs, session, &name).await {
+            Ok(Some(reader)) => reader,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     (
-        [(axum::http::header::CONTENT_LENGTH, len.to_string())],
-        Body::from_stream(transcript_stream(reader, len)),
+        [(axum::http::header::CONTENT_LENGTH, reader.len().to_string())],
+        Body::from_stream(transcript_stream(reader)),
     )
         .into_response()
 }
 
-/// A transcript file of `len` bytes, read a chunk at a time, from the database or the blob store.
+/// A transcript file, read a chunk at a time, from the database or the blob store.
 pub fn transcript_stream(
     reader: crate::transcripts::Reader,
-    len: i64,
 ) -> impl futures::Stream<Item = anyhow::Result<bytes::Bytes>> {
     futures::stream::try_unfold((reader, 0), move |(mut reader, offset)| async move {
-        if offset >= len {
+        if offset >= reader.len() {
             return Ok(None);
         }
         let chunk = reader.read(offset, TRANSCRIPT_CHUNK).await?;
-        if chunk.is_empty() {
-            return Ok(None);
-        }
         let next = offset + chunk.len() as i64;
         Ok(Some((bytes::Bytes::from(chunk), (reader, next))))
     })

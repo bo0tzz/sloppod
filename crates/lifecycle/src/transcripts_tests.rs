@@ -42,9 +42,12 @@ async fn whole(db: &PgPool, blobs: &Arc<dyn BlobStore>, session: Uuid, name: &st
 
 /// What a resumed pod fetches: the file streamed as the link serves it.
 async fn fetched(db: &PgPool, blobs: &Arc<dyn BlobStore>, session: Uuid, name: &str) -> Vec<u8> {
-    let len = db::len(db, session, name).await.unwrap().unwrap();
-    let reader = Reader::new(db.clone(), blobs.clone(), session, name);
-    let chunks: Vec<_> = crate::link::transcript_stream(reader, len)
+    let reader = Reader::open(db, blobs, session, name)
+        .await
+        .unwrap()
+        .unwrap();
+    let len = reader.len();
+    let chunks: Vec<_> = crate::link::transcript_stream(reader)
         .try_collect()
         .await
         .unwrap();
@@ -284,4 +287,34 @@ async fn a_lost_segment_fails_the_read(db: PgPool) {
         blobs.delete(&entry.key).await.unwrap();
     }
     assert!(read_all(&db, &blobs, s, "t.jsonl").await.is_err());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_read_across_a_replacement_fails_rather_than_mixing_them(db: PgPool) {
+    let (s, blobs) = (session(&db, "dev").await, store());
+    db::replace(&db, s, "t.jsonl", b"0123456789").await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    let mut reader = Reader::open(&db, &blobs, s, "t.jsonl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reader.read(0, 4).await.unwrap(), b"0123");
+    db::replace(&db, s, "t.jsonl", b"abcdefghijkl")
+        .await
+        .unwrap();
+    assert!(
+        reader.read(4, 4).await.is_err(),
+        "a segment of the new file"
+    );
+    assert!(reader.read(8, 4).await.is_err(), "the new file's tail");
+
+    // A shorter replacement doesn't read as the old file ending early.
+    let mut reader = Reader::open(&db, &blobs, s, "t.jsonl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reader.read(0, 4).await.unwrap(), b"abcd");
+    db::replace(&db, s, "t.jsonl", b"ab").await.unwrap();
+    assert!(reader.read(4, 4).await.is_err());
+    assert_eq!(whole(&db, &blobs, s, "t.jsonl").await, b"ab");
 }
