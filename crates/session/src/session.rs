@@ -4852,8 +4852,10 @@ impl Hub {
                 "the agent's commands are running, or its supervisor hasn't said whether they are",
             );
         }
-        // A command it started since it was last heard from (as a tool call) may not be in the count yet.
-        let heard = *live.heard_at.lock().expect("hub lock");
+        // A command it started since it was last heard from (as a tool call), or since its turn started or carried
+        // on, may not be in the count yet.
+        let heard = (*live.heard_at.lock().expect("hub lock"))
+            .max(*live.heard_shown.lock().expect("hub lock"));
         if heard.is_some_and(|at| self.now() - at < settle_after()) {
             return Err(
                 "the agent was heard from just now; the count of its commands may not cover what it started",

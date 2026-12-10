@@ -6455,6 +6455,17 @@ async fn when_the_agent_was_last_heard_from_is_shown_to_half_a_minute() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(shown(&h).await.heard_at, at(7240), "stored as it's pushed");
 
+    // The link coming back with the same turn open isn't word from the agent: its quiet goes on.
+    h.hub.set_now(start + chrono::TimeDelta::seconds(7500));
+    let (tx, to_agent) = mpsc::unbounded_channel();
+    h.agent = Arc::new(AgentConn::new(tx));
+    h.to_agent = to_agent;
+    h.hub.attach_agent(h.id, h.agent.clone()).await;
+    h.hub
+        .adopt_agent(h.id, &h.agent, running(vec![request.clone()]))
+        .await;
+    assert_eq!(heard(&h), at(7240));
+
     // A command the agent runs is word from it too: it waits on the command.
     h.hub.set_now(start + chrono::TimeDelta::seconds(7600));
     h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
@@ -6467,8 +6478,8 @@ async fn when_the_agent_was_last_heard_from_is_shown_to_half_a_minute() {
     h.hub.set_now(start + chrono::TimeDelta::seconds(9000));
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
     assert_eq!(heard(&h), at(8000));
-    h.respond(&request, json!({"stopReason": "end_turn"})).await;
-    turn.await.unwrap().unwrap();
+    // The prompt the user sent waits under the old link; the turn goes on under the new one.
+    drop(turn);
 }
 
 #[tokio::test]
@@ -6503,6 +6514,10 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     );
     assert!(!restarted(&mut h));
     h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    assert!(
+        h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
+        "nor one whose turn started just now, before the agent said anything"
+    );
     let thought = agent_update(
         json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Hmm."}}),
     );
