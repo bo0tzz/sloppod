@@ -48,9 +48,12 @@
   const shownTags = (session: Session) => session.tags.filter((tag) => tag.name.toLowerCase() !== session.repo?.toLowerCase());
   // A session at work is active at every tool call, so going by its last activity, as the rest of the list does, would
   // shuffle the running ones (and the row under the pointer) all the time. They go by when they were started instead,
-  // the newest first, pinned ones still leading, and sub-sessions under their parent the same.
+  // the newest first, pinned ones still leading, and sub-sessions under their parent the same, in every group. The id
+  // settles a tie, as sub-sessions spawned together can have, so activity can't.
   const steady = (a: Session, b: Session): number =>
-    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || Date.parse(b.created_at) - Date.parse(a.created_at);
+    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+    Date.parse(b.created_at) - Date.parse(a.created_at) ||
+    a.id.localeCompare(b.id);
   // Sub-sessions are listed under their parent, and a tree counts as running while any of it is.
   const children = $derived.by(() => {
     const ids = new Set(sessions.map((session) => session.id));

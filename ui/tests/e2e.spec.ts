@@ -4800,7 +4800,7 @@ test('sessions at work keep their places as they carry on', async ({ page }) => 
   const setPhase = (id: string, phase: string) => page.request.post(`/_mock/phase?session=${id}&phase=${phase}`);
   const activeAt = async (id: string) => {
     const sessions: { id: string; active_at: string }[] = await (await page.request.get('/api/v1/sessions')).json();
-    return Date.parse(sessions.find((session) => session.id === id)?.active_at ?? '');
+    return sessions.find((session) => session.id === id)?.active_at ?? '';
   };
   const olderId = await createSession(page, 'Keep at it, the older one at work');
   await finishTurn(page);
@@ -4818,7 +4818,11 @@ test('sessions at work keep their places as they carry on', async ({ page }) => 
 
     // The older one does something, so its last activity is the latest: it stays where it was.
     await page.request.post(`/_mock/say?session=${olderId}&text=Still%20going`);
-    expect(await activeAt(olderId)).toBeGreaterThan(await activeAt(newerId));
+    const olderActive = await activeAt(olderId);
+    expect(Date.parse(olderActive)).toBeGreaterThan(Date.parse(await activeAt(newerId)));
+    // As the open list hears of it, and after a reload.
+    await expect(rows.filter({ hasText: 'the older one at work' }).locator('time').first()).toHaveAttribute('datetime', olderActive);
+    expect(await above('the newer one at work', 'the older one at work')).toBe(true);
     await page.reload();
     await expect.poll(() => above('the newer one at work', 'the older one at work')).toBe(true);
   } finally {
