@@ -377,6 +377,10 @@ struct AddRepo {
     /// One of the owner's GitHub tokens to act with on it (ADR 29), by id; none for the GitHub App.
     #[serde(default)]
     credential: Option<String>,
+    /// `named` to have the session name its own branches there, each granted by a person (ADR 2, 2026-12-10), rather
+    /// than push its session branch (`session`, the default). Only for a repository it can't push to yet.
+    #[serde(default)]
+    branches: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -515,13 +519,25 @@ async fn add_repo(
         .ok_or_else(not_found)?;
     let wanted = body.repo.trim();
     if let Some(credential) = body.credential.as_deref() {
-        return add_repo_as(&state, &user, id, wanted, credential).await;
+        return add_repo_as(
+            &state,
+            &user,
+            id,
+            wanted,
+            credential,
+            body.branches.as_deref(),
+        )
+        .await;
     }
     let accessible = accessible_repos(&state, &user).await;
     let repo = find_repo(&accessible, wanted)
         .cloned()
         .ok_or_else(|| bad_request(format!("{wanted} isn't accessible to your GitHub App")))?;
-    if proposals::grant_repo(&state.db, &session.context(), &repo).await? {
+    let branches = body.branches.as_deref();
+    crate::github::names::writable_repo_params(&repo, id, branches).map_err(bad_request)?;
+    let branches = proposals::effective_branches(&session.context(), &repo, branches)
+        .map_err(|e| bad_request(e.0))?;
+    if proposals::grant_repo(&state.db, &session.context(), &repo, branches).await? {
         state.hub.broadcast_session(id).await;
         state
             .hub
@@ -529,7 +545,7 @@ async fn add_repo(
                 id,
                 format!(
                     "sloppod: the user gave this session write access to {repo}. {}",
-                    proposals::repo_granted(&repo, id)
+                    proposals::repo_granted(&repo, id, branches)
                 ),
             )
             .await;
@@ -548,7 +564,9 @@ async fn add_repo_as(
     id: Uuid,
     wanted: &str,
     credential: &str,
+    branches: Option<&str>,
 ) -> ApiResult<Json<sloppod_protocol::api::Session>> {
+    crate::github::names::writable_repo_params(wanted, id, branches).map_err(bad_request)?;
     let row = state
         .credentials
         .github_user(user, credential)
@@ -559,7 +577,9 @@ async fn add_repo_as(
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(not_found)?;
-    proposals::grant_repo_as(&state.db, &session.context(), &repo, &row).await?;
+    let branches = proposals::effective_branches(&session.context(), &repo, branches)
+        .map_err(|e| bad_request(e.0))?;
+    proposals::grant_repo_as(&state.db, &session.context(), &repo, &row, branches).await?;
     state.hub.broadcast_session(id).await;
     state
         .hub
@@ -567,7 +587,7 @@ async fn add_repo_as(
             id,
             format!(
                 "sloppod: the user gave this session write access to {repo}. {}",
-                proposals::repo_granted_as(&repo, &row, id)
+                proposals::repo_granted_as(&repo, &row, id, branches)
             ),
         )
         .await;
@@ -631,8 +651,19 @@ async fn add_grant(
             .map_err(ApiError::conflict)?;
     }
     if grant.capability == sloppod_contracts::capability::BRANCH {
-        if !db::grant_branch(&state.db, id, &grant, body.expires_at).await? {
-            return Err(ApiError::conflict("the session already has that branch"));
+        let named = grant
+            .param("repo")
+            .is_some_and(|repo| session.context().names_branches(repo));
+        match db::grant_branch_once(&state.db, id, &grant, body.expires_at, named).await? {
+            db::BranchGranted::Granted => {}
+            db::BranchGranted::Held => {
+                return Err(ApiError::conflict("the session already has that branch"));
+            }
+            db::BranchGranted::HeldElsewhere(holder) => {
+                return Err(ApiError::conflict(format!(
+                    "another session ({holder}) holds that branch"
+                )));
+            }
         }
     } else if grant.capability == sloppod_contracts::capability::HOST {
         if !db::grant_host(&state.db, id, &grant, body.expires_at).await? {

@@ -105,7 +105,9 @@ Research and design (studying another project, reading a paper, working out an i
 - **Sub-sessions can't message each other;** the parent passes on what one needs from another, word for word where it's a design.
 - **Migrations are named by UTC timestamp** (`YYYYMMDDHHMMSS_name.sql`), so sub-sessions working at the same time don't pick the same version and the parent doesn't hand out numbers.
   A migration that depends on another (alters its table, say) needs a later timestamp, since a fresh database runs them in version order, and the two changes are proposed as a stack so the prerequisite merges first.
-  Independent migrations can merge in any order: sqlx applies any migration not yet applied, whatever its version.
+  A new migration is always the newest: its timestamp is later than the one `crates/db/latest-migration` names, and it writes its own name there.
+  So two open at once conflict in that file, and whichever merges second rebases and takes a timestamp later than the first's.
+  That conflict is the point: CI on each branch alone doesn't see the other's migration (#811 and #818 merged with one version).
 
 ## Proposals and merging
 

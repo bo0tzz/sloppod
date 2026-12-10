@@ -2109,6 +2109,197 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
     }
 }
 
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(db: PgPool) {
+    use crate::github::names::{MayPush, is_own_branch, may_push, writable_repo_params};
+    use sloppod_contracts::{Grant, NAMED_BRANCHES, ProposalKind};
+
+    let credentials = grant_credentials(&db).await;
+    let (fake, app) = crate::github::tests::fake_github().await;
+    fake.set_head("feat/there", "abc1234");
+    credentials
+        .add_github_client("dev", crate::credentials::GITHUB_APP, json!({}), app)
+        .await;
+    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials.clone(), Vec::new());
+    let (id, other) = (session(&db, "dev").await, session(&db, "dev").await);
+    for session in [id, other] {
+        let params = writable_repo_params("o/r", session, Some(NAMED_BRANCHES)).unwrap();
+        db::add_grant(&db, session, &Grant::new("repo", params))
+            .await
+            .unwrap();
+    }
+    let context = |of: Uuid| {
+        let db = &db;
+        async move { db::get_session(db, of).await.unwrap().unwrap().context() }
+    };
+    let ask = |of: Uuid, params: Value| {
+        let (kind, context) = (&kind, &context);
+        async move {
+            kind.prepare(
+                &context(of).await,
+                json!({"capability": "branch", "params": params, "reason": "the feature"}),
+            )
+            .await
+        }
+    };
+
+    // Nothing is pushed before a branch is granted, and never a `sloppod/*` one.
+    let session_branch = crate::github::names::session_branch(id);
+    assert_eq!(may_push(&context(id).await, "o/r", &session_branch), None);
+    let refusal = ask(id, json!({"repo": "o/r", "branch": session_branch}))
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.0.contains("names its own branches"),
+        "{}",
+        refusal.0
+    );
+
+    // A new branch says so, and once granted it's the session's own work.
+    let new = ask(id, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap();
+    assert_eq!(new["params"]["exists"], json!(false));
+    assert!(
+        kind.summary(&new).contains("a new branch"),
+        "{}",
+        kind.summary(&new)
+    );
+    kind.execute(&context(id).await, Uuid::now_v7(), &new)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_push(&context(id).await, "o/r", "feat/x"),
+        Some(MayPush { force: false })
+    );
+    assert!(is_own_branch(&context(id).await, "o/r", "feat/x"));
+    // Raised to force-push, by then it's on GitHub, but it stays the session's own.
+    fake.set_head("feat/x", "def5678");
+    let forced = ask(
+        id,
+        json!({"repo": "o/r", "branch": "feat/x", "force": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forced["params"]["exists"], json!(false));
+
+    // One that's there already says so, so whoever approves sees they'd push to existing work.
+    let there = ask(id, json!({"repo": "o/r", "branch": "feat/there"}))
+        .await
+        .unwrap();
+    assert_eq!(there["params"]["exists"], json!(true));
+    assert!(kind.summary(&there).contains("exists already"));
+
+    // Another session can't have a branch this one holds.
+    let held = ask(other, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap_err();
+    assert!(held.0.contains("held by another session"), "{}", held.0);
+    // A session on its session branch there is kept off a branch one naming its branches holds.
+    let plain = session(&db, "dev").await;
+    let params = writable_repo_params("o/r", plain, None).unwrap();
+    db::add_grant(&db, plain, &Grant::new("repo", params))
+        .await
+        .unwrap();
+    let mixed = ask(plain, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap_err();
+    assert!(mixed.0.contains("held by another session"), "{}", mixed.0);
+    assert!(
+        ask(other, json!({"repo": "o/r", "branch": "feat/other"}))
+            .await
+            .is_ok()
+    );
+
+    // Approved as new, a branch created meanwhile isn't granted: the approval didn't show existing work.
+    let late = ask(id, json!({"repo": "o/r", "branch": "feat/late"}))
+        .await
+        .unwrap();
+    assert_eq!(late["params"]["exists"], json!(false));
+    fake.set_head("feat/late", "0123abc");
+    let created = kind
+        .execute(&context(id).await, Uuid::now_v7(), &late)
+        .await
+        .unwrap_err();
+    assert!(created.0.contains("was created"), "{}", created.0);
+
+    // A session's parent can be granted the branch its sub-session holds, to propose the work reported on it.
+    sqlx::query("update sessions set parent_id = $1 where id = $2")
+        .bind(other)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let parent = ask(other, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap();
+    assert_eq!(parent["params"]["exists"], json!(true));
+    kind.execute(&context(other).await, Uuid::now_v7(), &parent)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_push(&context(other).await, "o/r", "feat/x"),
+        Some(MayPush { force: false })
+    );
+
+    // A branch is held only while its holder can push there: narrowed to read-only, or its repository grant removed,
+    // the branch is free for another session.
+    let third = session(&db, "dev").await;
+    let params = writable_repo_params("o/r", third, Some(NAMED_BRANCHES)).unwrap();
+    db::add_grant(&db, third, &Grant::new("repo", params))
+        .await
+        .unwrap();
+    sqlx::query("delete from session_grants where session_id = $1 and capability = 'repo'")
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+    let still = ask(third, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap_err();
+    assert!(still.0.contains("held by another session"), "{}", still.0);
+    sqlx::query(
+        "update session_grants set params = jsonb_set(params, '{access}', '\"ro\"') \
+         where session_id = $1 and capability = 'repo'",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(
+        ask(third, json!({"repo": "o/r", "branch": "feat/x"}))
+            .await
+            .is_ok()
+    );
+
+    // An archived session can be woken, so it still holds its branches; once deleted and purged, it doesn't.
+    let mine = ask(third, json!({"repo": "o/r", "branch": "feat/y"}))
+        .await
+        .unwrap();
+    kind.execute(&context(third).await, Uuid::now_v7(), &mine)
+        .await
+        .unwrap();
+    let fourth = session(&db, "dev").await;
+    let params = writable_repo_params("o/r", fourth, Some(NAMED_BRANCHES)).unwrap();
+    db::add_grant(&db, fourth, &Grant::new("repo", params))
+        .await
+        .unwrap();
+    for (step, update) in [
+        (
+            "archived",
+            "update sessions set archived_at = now() where id = $1",
+        ),
+        (
+            "purged",
+            "update sessions set deleted_at = now(), purged_at = now() where id = $1",
+        ),
+    ] {
+        sqlx::query(update).bind(third).execute(&db).await.unwrap();
+        let asked = ask(fourth, json!({"repo": "o/r", "branch": "feat/y"})).await;
+        assert_eq!(asked.is_ok(), step == "purged", "{step}");
+    }
+}
+
 /// A session asks for a host no capability reaches (#95): approved for it alone, it's a grant of its own; approved for
 /// all the owner's sessions, it reaches each of theirs and no one else's; removed, it's refused again. The sessions
 /// whose egress follows the owner's hosts are their acting ones.

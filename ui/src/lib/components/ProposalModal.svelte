@@ -464,7 +464,11 @@
           </Alert>
         {:else if shown.status === 'executed' && grant}
           <Alert color="success" size="small" title="Access granted">
-            The session can now push to <span class="font-mono">{grant.branch}</span> on {grant.repo}.
+            {#if grant.branches === 'named'}
+              The session can now push to {grant.repo}: each branch it names, once you grant it.
+            {:else}
+              The session can now push to <span class="font-mono">{grant.branch}</span> on {grant.repo}.
+            {/if}
           </Alert>
         {:else if shown.status === 'executed' && issues && shown.result?.issues}
           <Alert color="success" size="small" title="Issues filed">
@@ -584,8 +588,13 @@
               </p>
             </div>
             <Text color="muted" size="small">
-              Approving lets the session push to <span class="font-mono">{grant.branch}</span> on {grant.repo} and propose
-              pull requests from it. Merging stays with you.
+              {#if grant.branches === 'named'}
+                Approving lets the session push to {grant.repo} the branches it names, each of which you approve, never a
+                <span class="font-mono">sloppod/*</span> branch, and propose pull requests from them. Merging stays with you.
+              {:else}
+                Approving lets the session push to <span class="font-mono">{grant.branch}</span> on {grant.repo} and propose
+                pull requests from it. Merging stays with you.
+              {/if}
             </Text>
           </div>
         {:else if newTag}

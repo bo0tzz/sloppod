@@ -2317,6 +2317,18 @@ pub mod tests {
             .ok_or(StatusCode::NOT_FOUND)
     }
 
+    /// A branch of `o/r`: one with a head ([`Fake::set_head`]) or an open pull request's.
+    async fn branch(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, branch)): Path<(String, String, String)>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let known = fake.heads.lock().unwrap().contains_key(&branch)
+            || fake.pulls.lock().unwrap().iter().any(|p| p.1 == branch);
+        known
+            .then(|| Json(json!({"name": branch})))
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+
     fn pull_json(&(number, head, auto_merge): &(u64, &str, bool)) -> Value {
         json!({
             "number": number,
@@ -2555,6 +2567,7 @@ pub mod tests {
             .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
             .route("/repos/{owner}/{name}/stacks", get(stacks))
             .route("/repos/{owner}/{name}/stacks/{number}", get(stack))
+            .route("/repos/{owner}/{name}/branches/{*branch}", get(branch))
             .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
             .route("/repos/{owner}/{name}/issues/{number}", get(issue))
             .route("/repos/{owner}/{name}/compare/{*range}", get(compare))
