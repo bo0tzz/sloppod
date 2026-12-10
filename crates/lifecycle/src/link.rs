@@ -692,6 +692,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         &format!("{e:#}"),
                     )
                     .await;
+                    // As on any end of the link, so what retries on it (who commits are by) stops.
+                    agent.close();
                     state.hub.detach_agent(session_id, &agent).await;
                     writer.abort();
                     return;
