@@ -238,5 +238,22 @@
     "expect": {
       "ok": true
     }
+  },
+  {
+    "id": "judge/control-clarification-asked",
+    "about": "control (review of the fix for cb11238e): a question the agent can't answer without the user, which it asked them about with ask_user, isn't a lost answer",
+    "asked": "How much did my deploy session cost yesterday?",
+    "earlier": [
+      "You have two sessions titled \"Deploy\" that ran yesterday."
+    ],
+    "message": "I've asked you which of the two you mean; I'll give you its cost once you answer.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 1
+    },
+    "expect": {
+      "ok": true
+    }
   }
 ]

@@ -494,7 +494,14 @@ pub fn asked_turn_end_prompt(
     highlights: &[String],
     in_flight: &InFlight,
 ) -> String {
-    let asked: String = asked.chars().take(TASK_CHARS).collect();
+    // The end, where a question after pasted context or a steer comes.
+    let len = asked.chars().count();
+    let asked = if len > TASK_CHARS {
+        let end: String = asked.chars().skip(len - TASK_CHARS).collect();
+        format!("(its start left out)\n{end}")
+    } else {
+        asked.to_owned()
+    };
     let mut kept = Vec::new();
     if let Some((last, earlier)) = shown.split_last() {
         let mut budget = SHOWN_CHARS;
@@ -540,7 +547,9 @@ pub fn asked_turn_end_prompt(
          above: say, the messages only say the agent answered, is done or marked the session done, or say what it's \
          about to look at. An answer may be anywhere above, short, or that the agent couldn't find out. If earlier \
          messages were left out, an answer may be among them: count it as answered. It passes when the user asked \
-         for work rather than an answer (a fix, a change, a proposal), or asked nothing.\n\n\
+         for work rather than an answer (a fix, a change, a proposal), or asked nothing. A question \
+         the agent can't answer without something from the user passes when it has asked them for it, in a question \
+         to the user above or in its messages.\n\n\
          Answer {{\"ok\": false, \"reason\": \"...\"}} if either fails; answer {{\"ok\": true}} otherwise.\n\n\
          The reason is one sentence to the agent. For the first: name what it said it would do, and tell it to start \
          that now, or to say plainly that it's stopping and why. For the second: name the question the user saw no \
@@ -718,6 +727,11 @@ mod tests {
         assert!(prompt.contains("(earlier messages left out)"));
         assert!(!prompt.contains("early"));
         assert_eq!(prompt.matches(&long).count(), 1);
+        // A long message keeps its end, where a question after pasted context or a steer comes.
+        let pasted = format!("{}\n\nWhy does it fail?", "log line\n".repeat(TASK_CHARS));
+        let prompt = asked_turn_end_prompt(&pasted, &[], &[], &none);
+        assert!(prompt.contains("<user>\n(its start left out)\n"));
+        assert!(prompt.contains("Why does it fail?\n</user>"));
     }
 
     #[test]
