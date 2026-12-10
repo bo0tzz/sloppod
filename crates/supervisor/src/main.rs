@@ -342,6 +342,7 @@ async fn run(
             fetch_transcript: true,
             restart: true,
             git_identities: true,
+            late_git_identities: true,
             write_files: true,
             streams: true,
         },
@@ -509,9 +510,11 @@ async fn run(
                             Some(keeper) => {
                                 keeper.send_replace(identities);
                             }
-                            // An agent launched by a runtime that didn't send them: its environment names the
-                            // identity, which outranks the config.
-                            None => tracing::info!("not writing who commits are by for an agent started without"),
+                            // Launched before the runtime could read them: its git includes the file they go in.
+                            None => {
+                                a.git_identities =
+                                    Some(git_identity::keep(args.workdir.clone(), a.env.clone(), identities));
+                            }
                         },
                         Ok(ToSupervisor::WriteFile { id, dir, path, content }) => {
                             let (replaced, error) = match sealed::write(Path::new(&dir), &path, &content) {
@@ -1163,13 +1166,21 @@ async fn prepare(
         ),
         ("push.default".to_owned(), "current".to_owned()),
     ];
+    // Without identities yet, the runtime sends them once it can read them (`late_git_identities`); until then git
+    // refuses to commit rather than make one up from the pod's user and host. A missing include is skipped.
     if let Some(identities) = &launch.git_identities {
         git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
-        git_config.push((
+    } else {
+        // An earlier launch's, which may name someone the session no longer acts as.
+        let _ = std::fs::remove_file(git_identity::main_file(&args.workdir));
+    }
+    git_config.extend([
+        (
             "include.path".to_owned(),
             git_identity::main_file(&args.workdir).display().to_string(),
-        ));
-    }
+        ),
+        ("user.useConfigOnly".to_owned(), "true".to_owned()),
+    ]);
     env.push(("GIT_CONFIG_COUNT".into(), git_config.len().to_string()));
     for (i, (key, value)) in git_config.into_iter().enumerate() {
         env.push((format!("GIT_CONFIG_KEY_{i}"), key));
