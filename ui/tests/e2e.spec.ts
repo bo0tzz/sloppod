@@ -219,6 +219,42 @@ test('consecutive tool calls fold into one block between two messages, and expan
   await expect(page.getByTestId('tool-call')).toHaveCount(0);
 });
 
+test('the calls of a response being written say how much of their input has come, until the response is written', async ({ page }) => {
+  const id = await createSession(page, 'Write several calls in one response');
+  await expect(permissionCard(page)).toBeVisible();
+  const update = (data: object) => page.request.post(`/_mock/update?session=${id}`, { data });
+  const note = page.getByTestId('writing-calls');
+  const call = (toolCallId: string) => ({ sessionUpdate: 'tool_call', toolCallId, title: 'mcp__sloppod__update_work', kind: 'other', status: 'pending', rawInput: {} });
+
+  // claude-agent-acp sends a call as soon as the model starts writing it, with no input, then the input each time a
+  // field of it is complete, and a usage_update as the response starts and ends.
+  await update({ sessionUpdate: 'usage_update', used: 1000, size: 200000 });
+  await update(call('w-1'));
+  await expect(note).toHaveAttribute('data-count', '1');
+  await expect(note.getByTestId('writing-calls-summary')).toContainText('Writing 1 tool call: 0 characters so far');
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'w-1', rawInput: { action: 'add_item', title: 'Show calls being written' } });
+  await expect(note.getByTestId('writing-call')).toHaveText('update work: add_item · Show calls being written');
+  await expect(note).toContainText('It runs once the model has written its whole response.');
+  const input = { action: 'add_item', title: 'Show calls being written', description: 'A long one.' };
+  // A rate limit heard of mid-response comes as a usage_update with the count unchanged: the response goes on.
+  await update({ sessionUpdate: 'usage_update', used: 1000, size: 200000, _meta: { '_claude/rateLimit': { status: 'allowed' } } });
+  await update({ sessionUpdate: 'tool_call_update', toolCallId: 'w-1', rawInput: input });
+  // Text between two calls of one response, and a subagent's call, which isn't part of it.
+  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'And another.' } });
+  await update({ ...call('sub-1'), title: 'Read src/lib.rs', _meta: { claudeCode: { parentToolUseId: 'agent-1' } } });
+  await update(call('w-2'));
+  await expect(note).toHaveAttribute('data-count', '2');
+  await expect(note.getByTestId('writing-calls-summary')).toContainText(
+    `Writing 2 tool calls: ${JSON.stringify(input).length} characters so far`,
+  );
+  await expect(note).toContainText('They run, one after another, once the model has written its whole response.');
+
+  // The response is written: its calls wait their turn to run, or run, and aren't being written any more.
+  await update({ sessionUpdate: 'usage_update', used: 3000, size: 200000 });
+  await expect(note).toHaveCount(0);
+  await expect(page.getByTestId('tool-fold').last()).toHaveAttribute('data-running', 'true');
+});
+
 test('the thoughts between tool calls fold with them, the ones before and after stay out', async ({ page }) => {
   await createSession(page, 'Think between tools');
   await expect(agentMessages(page).filter({ hasText: 'Here is the answer.' })).toBeVisible();
