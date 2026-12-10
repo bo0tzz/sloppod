@@ -260,7 +260,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "link": {"type": "string", "description": "The link's id, for unlink and link_status"},
                     "status": {"type": "string", "enum": ["open", "finished", "abandoned"]},
                     "note": {"type": "string", "description": "For wrap_up: what's done, what's left, and anything the next session should know"},
-                    "branch": {"type": "string", "description": "For wrap_up: the branch you pushed the work to, if not your session branch (or your only branch where you name your own)"},
+                    "branch": {"type": "string", "description": "For wrap_up: the branch you pushed the work to, if not your session branch"},
                     "repo": {"type": "string", "description": "For wrap_up: the repository `branch` is in, if not your first"},
                 },
                 "required": ["action"],
@@ -618,6 +618,35 @@ fn wrapped_on<'a>(
     };
     Ok((pushed, branch))
 }
+/// The branch a wrap-up on `pushed` is on when it names none: its own branch there, if it has exactly one. Where the
+/// session names its branches and holds several, or only ones it didn't ask for as new, it has to say which.
+fn default_branch(
+    session: &SessionContext,
+    pushed: &sloppod_contracts::RepoGrant<'_>,
+) -> std::result::Result<Option<String>, String> {
+    if let [only] = sloppod_github::names::own_branches(session, pushed.repo).as_slice() {
+        return Ok(Some((*only).to_owned()));
+    }
+    let held: Vec<String> = session
+        .grants
+        .iter()
+        .filter(|g| {
+            g.capability == sloppod_contracts::capability::BRANCH
+                && g.param("repo")
+                    .is_some_and(|r| sloppod_contracts::same_repo(r, pushed.repo))
+        })
+        .filter_map(|g| g.param("branch"))
+        .map(|b| format!("`{b}`"))
+        .collect();
+    if held.is_empty() {
+        return Ok(None);
+    }
+    Err(format!(
+        "say which branch the work is on with `branch`: {}",
+        held.join(", ")
+    ))
+}
+
 /// What a session is told about its work: the graphs it's granted, the items it's linked to, and that the plan is
 /// one call away. `None` when it has neither.
 pub async fn prompt(db: &PgPool, session: &SessionContext) -> Option<String> {
@@ -1560,33 +1589,4 @@ mod tests {
             .unwrap();
         assert_eq!(parts, 2);
     }
-}
-
-/// The branch a wrap-up on `pushed` is on when it names none: its own branch there, if it has exactly one. Where the
-/// session names its branches and holds several, or only ones it didn't ask for as new, it has to say which.
-fn default_branch(
-    session: &SessionContext,
-    pushed: &sloppod_contracts::RepoGrant<'_>,
-) -> std::result::Result<Option<String>, String> {
-    if let [only] = sloppod_github::names::own_branches(session, pushed.repo).as_slice() {
-        return Ok(Some((*only).to_owned()));
-    }
-    let held: Vec<String> = session
-        .grants
-        .iter()
-        .filter(|g| {
-            g.capability == sloppod_contracts::capability::BRANCH
-                && g.param("repo")
-                    .is_some_and(|r| sloppod_contracts::same_repo(r, pushed.repo))
-        })
-        .filter_map(|g| g.param("branch"))
-        .map(|b| format!("`{b}`"))
-        .collect();
-    if held.is_empty() {
-        return Ok(None);
-    }
-    Err(format!(
-        "say which branch the work is on with `branch`: {}",
-        held.join(", ")
-    ))
 }
