@@ -776,7 +776,7 @@ async fn file(
     }
     let carried = match (&from_sub_session, &subject) {
         (Some(child), Some(subject)) => {
-            reviews::carried_over(state, &session, child, subject).await?
+            reviews::carried_over(state, session, child, subject).await?
         }
         (Some(_), None) => {
             return Err(
@@ -816,7 +816,7 @@ async fn file(
         events::proposal_made(row.id, &row.kind, subject.is_some()),
     );
     let Some(subject) = subject else {
-        return settle(state, &session, kind.as_ref(), proposal, None)
+        return settle(state, session, kind.as_ref(), proposal, None)
             .await
             .map_err(|e| e.to_string());
     };
@@ -836,7 +836,7 @@ async fn file(
         if !kind.outward() {
             settle(
                 state,
-                &session,
+                session,
                 kind.as_ref(),
                 row.to_api(),
                 Some(json!({"verdict": "stalled"})),
