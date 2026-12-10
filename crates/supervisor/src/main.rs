@@ -1382,7 +1382,7 @@ async fn prepare(
             run_cmd(&env, &repo.path, "git", &["checkout", "--detach", commit]).await?;
             stages.done("checkout");
         }
-        if launch.install_tools && has_mise_config(dir) {
+        let problem = if launch.install_tools && has_mise_config(dir) {
             let _ = send(
                 sink,
                 &FromSupervisor::Status {
@@ -1415,11 +1415,22 @@ async fn prepare(
                     .err()
                     .map(|e| format!("mise install failed: {e:#}"))
             };
-            if let Some(message) = problem {
-                let _ = send(sink, &FromSupervisor::Status { message }).await;
+            if let Some(message) = &problem {
+                let _ = send(
+                    sink,
+                    &FromSupervisor::Status {
+                        message: message.clone(),
+                    },
+                )
+                .await;
             }
             stages.done("tools");
-        }
+            problem
+        } else {
+            None
+        };
+        // Kept past the agent being ready, so a problem stays shown, and one a start before had is cleared.
+        let _ = send(sink, &FromSupervisor::Tools { problem }).await;
     }
     // Toolchains land in the store while sessions run, so the links are made again on every start.
     if let Some(store) = &store

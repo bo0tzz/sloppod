@@ -49,6 +49,8 @@ export type Session = {
   finished?: { at: string; summary: string };
   /** Why the agent last failed to start or exited; it's started again meanwhile. */
   agent_error?: string;
+  /** Why the repository's tools weren't installed as its pod last started; it stays once the agent is ready, until a start reports no problem. */
+  tools_problem?: string;
   /** The session that spawned it, for a sub-session. */
   parent_id?: string;
   /** When the session, waiting for its usage limit to reset, carries on by itself. */

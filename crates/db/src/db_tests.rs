@@ -331,6 +331,29 @@ async fn an_agent_failure_is_news_once_until_the_agent_is_ready(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_tools_problem_outlasts_the_agent_being_ready_until_a_start_installs_them(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let problem = "mise install failed: node@22 wasn't found";
+    assert_eq!(
+        db::set_tools_problem(&db, s, Some(problem)).await.unwrap(),
+        None
+    );
+    db::clear_agent_status(&db, s).await.unwrap();
+    let row = db::get_session(&db, s).await.unwrap().unwrap().to_api();
+    assert_eq!(row.tools_problem.as_deref(), Some(problem));
+
+    assert_eq!(
+        db::set_tools_problem(&db, s, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(problem)
+    );
+    let row = db::get_session(&db, s).await.unwrap().unwrap().to_api();
+    assert_eq!(row.tools_problem, None);
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
 async fn parked_sessions_are_left_alone_on_startup(db: PgPool) {
     let running = session(&db, "dev").await;
     let parked = session(&db, "dev").await;

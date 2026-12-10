@@ -21,6 +21,7 @@
     mdiSourcePull,
     mdiSourceRepository,
     mdiTimerSandComplete,
+    mdiToolboxOutline,
   } from '@mdi/js';
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
@@ -1003,6 +1004,18 @@
           ({countdown(session.limited_until, now)}). Messages wait until then; steer one in to try now.
         </span>
       </div>
+    {/if}
+
+    {#if session?.tools_problem}
+      <details class="bg-warning-100 text-warning-800 shrink-0 px-3 py-1 text-xs" role="status" data-testid="tools-problem">
+        <summary class="flex cursor-pointer items-center justify-center gap-2 text-center">
+          <Icon icon={mdiToolboxOutline} size="1.2em" class="shrink-0" aria-hidden />
+          Some of the repository's tools weren't installed as the session started. Why?
+        </summary>
+        <p class="mx-auto max-h-40 max-w-3xl overflow-y-auto py-1 break-words whitespace-pre-wrap" data-testid="tools-problem-detail"
+          >{session.tools_problem}. They're set up again each time the session starts.</p
+        >
+      </details>
     {/if}
 
     <div class="relative flex min-h-0 grow" bind:clientWidth={width}>

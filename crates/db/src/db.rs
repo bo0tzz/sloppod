@@ -249,6 +249,8 @@ pub struct SessionRow {
     pub deleted_at: Option<DateTime<Utc>>,
     pub agent_status: Option<String>,
     pub agent_error: Option<String>,
+    /// Why the repository's tools weren't installed as its pod last started; kept once the agent is ready.
+    pub tools_problem: Option<String>,
     /// The session that spawned this one, for a sub-session (ADR 27).
     pub parent_id: Option<Uuid>,
     /// When the session, which hit its usage limit, carries on by itself (#251).
@@ -361,6 +363,7 @@ impl SessionRow {
             deleted_at: None,
             agent_status: None,
             agent_error: None,
+            tools_problem: None,
             parent_id: None,
             limited_until: None,
             image_nudged: None,
@@ -474,6 +477,7 @@ impl SessionRow {
             deleted_at: self.deleted_at.map(|d| d.to_rfc3339()),
             agent_status: self.agent_status.clone(),
             agent_error: self.agent_error.clone(),
+            tools_problem: self.tools_problem.clone(),
             parent_id: self.parent_id,
             limited_until: self.limited_until.map(|d| d.to_rfc3339()),
             commands: live.commands,
@@ -563,7 +567,7 @@ impl SessionRow {
     }
 }
 
-pub(crate) const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, condition_wakes, \
+pub(crate) const SESSION_COLUMNS: &str = "id, owner, title, custom_title, phase, agent, kind, review, agent_session_id, agent_state, model, pending_model, repo, created_at, updated_at, active_at, deleted_at, agent_status, agent_error, tools_problem, parent_id, limited_until, image_nudged, disk_used, disk_size, disk_seen_at, context_used, context_size, volume_kept, workspace_copied_from, workspace_copy_stage, settled_at, finished_at, finish_summary, pinned, checkouts, checkouts_complete, checkouts_final, archived_at, archive_requested_at, archive_started_at, reply_seq, status, status_at, plan, condition_wakes, \
      (select count(*) from session_waits w where w.session_id = sessions.id and w.ended_at is null) as open_waits, \
      coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'capability', g.capability, 'params', g.params, \
      'created_at', g.created_at, 'expires_at', g.expires_at) order by g.created_at) \
@@ -1391,6 +1395,24 @@ pub async fn set_agent_error(db: &PgPool, id: Uuid, error: &str) -> sqlx::Result
     .fetch_one(db)
     .await?;
     Ok(news)
+}
+
+/// Keeps why the repository's tools weren't installed as the pod started, or that they were (`None`); returns the
+/// problem it had before.
+pub async fn set_tools_problem(
+    db: &PgPool,
+    id: Uuid,
+    problem: Option<&str>,
+) -> sqlx::Result<Option<String>> {
+    let (before,): (Option<String>,) = sqlx::query_as(
+        "update sessions s set tools_problem = $2 from sessions old \
+         where s.id = $1 and old.id = s.id returning old.tools_problem",
+    )
+    .bind(id)
+    .bind(problem)
+    .fetch_one(db)
+    .await?;
+    Ok(before)
 }
 
 /// The agent is ready: what it was doing and why it failed before no longer apply.
