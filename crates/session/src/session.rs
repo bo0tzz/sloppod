@@ -2040,6 +2040,14 @@ impl Hub {
             // meanwhile leaves it, and the rest of the batch, for the next agent rather than losing it.
             let (mut pending, mut queued) = (pending, queued);
             let originals: Vec<Vec<Value>> = queued.iter().map(|q| q.blocks.clone()).collect();
+            // A first message waiting on its files is the turn under way, which UIs offer to stop.
+            if pending
+                .iter()
+                .flatten()
+                .any(|b| uploads::linked(b).is_some())
+            {
+                self.set_phase(id, Phase::Working).await;
+            }
             let mut delivered = true;
             for blocks in pending
                 .iter_mut()
@@ -2048,12 +2056,6 @@ impl Hub {
                 if self.deliver_uploads(id, &taken_for, blocks).await.is_err() {
                     delivered = false;
                     break;
-                }
-            }
-            // What goes back to the queue is as it came, so a file that failed this time is tried again with it.
-            if !delivered {
-                for (q, blocks) in queued.iter_mut().zip(originals) {
-                    q.blocks = blocks;
                 }
             }
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
@@ -2133,7 +2135,13 @@ impl Hub {
                         // recorded already so not shown as waiting behind a turn. A newer agent that's up and idle
                         // runs it now. The first message isn't requeued: it's still stored, and the next agent to
                         // be ready reads it from there.
-                        let requeued = queued.into_iter().map(|q| Queued { id: None, ..q });
+                        // As they came, so a file that failed or was refused this time is tried again with them.
+                        let requeued =
+                            queued.into_iter().zip(originals).map(|(q, blocks)| Queued {
+                                id: None,
+                                blocks,
+                                ..q
+                            });
                         let rest = std::mem::take(&mut state.queue);
                         state.queue = requeued.chain(rest).collect();
                         self.release(id, &mut state, held).await;

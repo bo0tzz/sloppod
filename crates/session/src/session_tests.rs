@@ -6940,6 +6940,8 @@ async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and
         )
         .await;
     receive_upload(&mut h.to_agent).await;
+    // Working while its file is written, so UIs offer Stop.
+    assert_eq!(h.phase().await, "working");
     // A follow-up sent meanwhile waits behind the first turn, and runs once that ends stopped.
     let follow_up = h.prompt("And then this");
     wait_for_queue(&h, 1).await;
