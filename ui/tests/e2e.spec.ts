@@ -7358,7 +7358,8 @@ test('the home page says how many swept issues wait in a graph’s Inbox, and op
   await page.reload();
   await expect(frontier.getByTestId('work-inbox')).toHaveText('Inbox: 2 issues to triage');
   await frontier.getByTestId('work-inbox').click();
-  await expect(page.getByTestId('work-item-detail')).toContainText('Inbox');
+  await expect(page.getByRole('dialog')).toContainText('Inbox');
+  await expect(page.getByTestId('work-item-detail')).toContainText('Flaky test');
 });
 
 test('work graphs are a click away in the sidebar', async ({ page }) => {
