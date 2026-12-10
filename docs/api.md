@@ -2032,6 +2032,8 @@ The agent reaches them through its supervisor, which serves them on localhost an
     `graph` and `frontier` answer 100 lines by default (`limit`, at most 500) and end with how many more there are and the `offset` to carry on from; `sessions_list` and `list_sessions` page the same way, by the shared `paging` module.
     `update_work` answers with the item's line, or a link's id and what it points to.
     `update_work {graph?, action, …}`, from `track`, adds and edits items, moves them between open, active and done, adds and removes blocks (`delay`, e.g. `7d`, holds the blocked item that long after its blocker is done; `block` with `until` and no `blocks` holds an item until a date, `2026-12-20` being midnight UTC, and `unblock` without `blocks` clears it), and links and unlinks issues, pull requests, sessions (this one by default) and proposals, applied at once and recorded as the session's, so the user sees and can undo them.
+    `add_item` with `unattended: true` also works from `track`: it adds the item unmarked and, in the same call, files a `sloppod.work.plan` proposal marking it, with the description as written, which only the user decides; the answer gives the item's line and id and the proposal's id.
+    Marking an item that already exists stays a `plan` change.
     Ranking, reparenting, dropping and reopening are `plan` changes: `propose_work_plan`, shown only at `plan`, makes a `sloppod.work.plan` proposal.
     A session without a `work` grant gets none of these.
     A sub-session's grant of its parent's graph is at most `track`.
