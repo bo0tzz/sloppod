@@ -245,7 +245,7 @@ async fn the_controller_leaves_a_held_session_woken_for_its_own_work_up(db: PgPo
 
     // A conflict on its pull request wakes the parked one; starting, then in its turn, it's left alone.
     assert!(
-        sloppod_db::autopilot::take_held_wake(&db, woken)
+        sloppod_db::autopilot::note_held_wake(&db, woken)
             .await
             .unwrap()
     );

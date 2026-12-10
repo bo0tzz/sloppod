@@ -68,7 +68,7 @@ pub struct Queued {
     /// itself.
     pub ride_along: bool,
     /// News about the session's own work: a pull request it opened, or its proposal decided. It wakes a session held
-    /// after its autopilot run, within a bound, where other news waits (ADR 32's note of 2026-12-10).
+    /// after its autopilot run, where other news waits (ADR 32's note of 2026-12-10).
     pub own_work: bool,
     pub reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
     /// The user's message this one replaces, when it's an edit of it (#47): recorded as such, and led by a line telling
@@ -876,7 +876,7 @@ pub enum WakeFor {
     /// News it has to act on (#539): it parks again once it has dealt with it, if it raised nothing for the user.
     News,
     /// News it has to act on about its own work (`Queued::own_work`): woken as for [`WakeFor::News`], and also when
-    /// it's held after its autopilot run, within a bound (ADR 32's note of 2026-12-10).
+    /// it's held after its autopilot run (ADR 32's note of 2026-12-10).
     OwnWork,
 }
 
@@ -3555,7 +3555,7 @@ impl Hub {
     }
 
     /// News about the session's own work it has to act on, as [`Hub::notify`] tells it: its proposal decided. It wakes
-    /// the session even when it's held after its autopilot run, within a bound (ADR 32's note of 2026-12-10).
+    /// the session even when it's held after its autopilot run (ADR 32's note of 2026-12-10).
     pub async fn notify_own_work(self: &Arc<Self>, id: Uuid, text: String) -> bool {
         self.tell(id, text, None, Tell::OwnWork).await
     }
