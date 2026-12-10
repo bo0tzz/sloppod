@@ -104,29 +104,29 @@ pub async fn pushed_from(
     since: DateTime<Utc>,
     settle: Duration,
 ) -> sqlx::Result<Option<String>> {
-    for (branch, sha) in layers {
-        let pushed: bool = sqlx::query_scalar(
-            "with start as (select $4 - make_interval(secs => $5) as at) \
-             select exists (select 1 from branch_push_sources where repo = $1 and branch = $2 \
-               and from_sha in ($3, $6) and admitted_at >= (select at from start)) \
-             or exists (select 1 from branch_pushes p where p.repo = $1 and p.branch = $2 \
-               and p.admitted_at >= (select at from start) \
-               and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
-                 and s.admitted_at = p.admitted_at))",
-        )
-        .bind(repo.to_lowercase())
-        .bind(branch)
-        .bind(sha.to_ascii_lowercase())
-        .bind(since)
-        .bind(settle.as_secs_f64())
-        .bind(UNKNOWN_SOURCE)
-        .fetch_one(db)
-        .await?;
-        if pushed {
-            return Ok(Some((*branch).to_owned()));
-        }
-    }
-    Ok(None)
+    let (branches, shas): (Vec<&str>, Vec<String>) = layers
+        .iter()
+        .map(|(branch, sha)| (*branch, sha.to_ascii_lowercase()))
+        .unzip();
+    sqlx::query_scalar(
+        "with start as (select $4 - make_interval(secs => $5) as at) \
+         select l.branch from unnest($2::text[], $3::text[]) with ordinality as l(branch, sha, n) \
+         where exists (select 1 from branch_push_sources where repo = $1 and branch = l.branch \
+           and from_sha in (l.sha, $6) and admitted_at >= (select at from start)) \
+         or exists (select 1 from branch_pushes p where p.repo = $1 and p.branch = l.branch \
+           and p.admitted_at >= (select at from start) \
+           and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
+             and s.admitted_at = p.admitted_at)) \
+         order by l.n limit 1",
+    )
+    .bind(repo.to_lowercase())
+    .bind(&branches)
+    .bind(&shas)
+    .bind(since)
+    .bind(settle.as_secs_f64())
+    .bind(UNKNOWN_SOURCE)
+    .fetch_optional(db)
+    .await
 }
 
 /// A branch's pull requests waiting to have auto-merge turned back on, with the fingerprint each was reviewed with.
