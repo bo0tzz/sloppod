@@ -368,3 +368,34 @@ async fn a_long_name_taken_already_is_numbered_within_the_cap(db: PgPool) {
     );
     assert_ne!(names[0], names[1]);
 }
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_purged_sessions_files_go_though_its_first_message_still_links_them(db: PgPool) {
+    let blobs = Memory::default();
+    let id = session(&db, "alice").await;
+    let first = keep(&db, &blobs, "alice", Some(id), "f", b"x").await;
+    let mut links = [link(first.id)];
+    resolve(&db, "alice", id, &mut links).await.unwrap();
+    db::set_pending_images(&db, id, &links).await.unwrap();
+    sweep(&db, &blobs).await;
+    assert!(stored(&db, id, first.id).await.unwrap().is_some());
+    // Deleted, and purged once its restore window is over: the row stays, so nothing cascades.
+    db::finish_purge(&db, id).await.unwrap();
+    sweep(&db, &blobs).await;
+    assert!(stored(&db, id, first.id).await.unwrap().is_none());
+    assert!(blobs.list(&BlobKey::uploads()).await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_start_refused_after_claiming_files_gives_them_back(db: PgPool) {
+    let blobs = Memory::default();
+    let draft = keep(&db, &blobs, "alice", None, "plan.md", b"# Plan").await;
+    let id = session(&db, "alice").await;
+    assert!(
+        sloppod_db::uploads::attach(&db, "alice", id, &[draft.id])
+            .await
+            .unwrap()
+    );
+    sloppod_db::uploads::detach(&db, id).await.unwrap();
+    assert!(for_new_session(&db, "alice", &[draft.id]).await.is_ok());
+}

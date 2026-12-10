@@ -139,6 +139,15 @@ pub async fn attach(db: &PgPool, owner: &str, session: Uuid, ids: &[Uuid]) -> sq
     Ok(true)
 }
 
+/// Gives back the files a new session claimed ([`attach`]) when it isn't started after all, for the user's retry.
+pub async fn detach(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query("update uploads set session_id = null where session_id = $1 and written_at is null")
+        .bind(session)
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// An upload a prompt links to, as delivery needs it: its name in the uploads directory, where it is (or will be),
 /// and whether the supervisor has written it there.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,10 +184,13 @@ pub async fn written(db: &PgPool, id: Uuid, path: &str) -> sqlx::Result<()> {
 
 /// Forgets files still to be written that nothing waits to deliver: no prompt referred to them within a day of their
 /// upload, or the prompts that did, a day or more ago, are neither in their session's kept queue nor its first message
-/// any more (refused, taken back out of the queue). Their ids, for their content to go too.
+/// any more (refused, taken back out of the queue). And every file of a purged session, whose row stays (so no
+/// cascade). Their ids, for their content to go too.
 pub async fn sweep_unreferenced(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
-        "delete from uploads u where u.written_at is null and ( \
+        "delete from uploads u where exists (select 1 from sessions s where s.id = u.session_id \
+                                             and s.purged_at is not null) \
+         or u.written_at is null and ( \
            (u.referenced_at is null and u.created_at < now() - interval '1 day') \
            or (u.referenced_at < now() - interval '1 day' \
              and not exists (select 1 from session_queues q where q.session_id = u.session_id \

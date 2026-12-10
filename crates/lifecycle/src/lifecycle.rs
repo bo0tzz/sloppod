@@ -193,20 +193,8 @@ async fn record_and_place(
     if let Some(from) = new.workspace_copied_from {
         db::set_workspace_copied_from(&state.db, id, from).await?;
     }
-    // Claimed before its pod is placed, so its agent's prompt names the item from the first turn, and the item is off
-    // the frontier meanwhile. A session that can't have it isn't started at all.
-    if let Some(item) = new.work_item {
-        let actor = crate::work::Actor {
-            user: new.owner,
-            session: None,
-        };
-        if let Err(e) = crate::work::claim(&state.db, actor, item, id).await {
-            db::mark_deleted(&state.db, id).await?;
-            return Err(ClaimFailed(e).into());
-        }
-    }
     // Claimed with the session, so two sessions started from one file can't both link it: the one that can't have
-    // them all isn't started.
+    // them all isn't started. Before the work item, whose claim can't be taken back as simply.
     if !new.uploads.is_empty()
         && !sloppod_db::uploads::attach(&state.db, new.owner, id, new.uploads).await?
     {
@@ -215,6 +203,21 @@ async fn record_and_place(
             "a file for the first message is another session's already, or was forgotten; upload it again",
         )
         .into());
+    }
+    // Claimed before its pod is placed, so its agent's prompt names the item from the first turn, and the item is off
+    // the frontier meanwhile. A session that can't have it isn't started at all, and its files wait for a retry.
+    if let Some(item) = new.work_item {
+        let actor = crate::work::Actor {
+            user: new.owner,
+            session: None,
+        };
+        if let Err(e) = crate::work::claim(&state.db, actor, item, id).await {
+            if !new.uploads.is_empty() {
+                sloppod_db::uploads::detach(&state.db, id).await?;
+            }
+            db::mark_deleted(&state.db, id).await?;
+            return Err(ClaimFailed(e).into());
+        }
     }
     if let Some(run) = &new.run {
         sloppod_db::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;
