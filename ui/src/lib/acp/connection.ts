@@ -1,5 +1,8 @@
 export type ConnectionState = 'connecting' | 'open' | 'closed';
 
+/** The runtime's code for something unavailable for now, as when the agent's link dropped. */
+export const UNAVAILABLE = -32006;
+
 export class RpcError extends Error {
   constructor(
     public code: number,

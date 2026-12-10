@@ -341,6 +341,7 @@ async fn run(
             local_proxy: true,
             fetch_transcript: true,
             restart: true,
+            restart_in_turn: true,
             git_identities: true,
             late_git_identities: true,
             write_files: true,
@@ -509,6 +510,23 @@ async fn run(
                             });
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
+                        Ok(ToSupervisor::RestartInTurn) => {
+                            // Stopping the agent stops only its own process: a command it started since the runtime
+                            // last heard would run on beside the next agent. It stays, and the runtime hears why.
+                            let lines = match (a.child.id(), &a.helpers) {
+                                (Some(pid), Some(helpers)) => shutdown::command_lines(pid, helpers),
+                                _ => Vec::new(),
+                            };
+                            if lines.is_empty() {
+                                break Event::Restart;
+                            }
+                            tracing::info!(commands = lines.len(), "not restarting the agent: its commands are running");
+                            let told = FromSupervisor::RestartRefused { running: lines.len(), lines: lines.clone() };
+                            if send(&mut sink, &told).await.is_err() {
+                                break Event::LinkEnded;
+                            }
+                            commands_told = Some(lines);
+                        }
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {
@@ -668,7 +686,8 @@ async fn run(
             let _ = send(&mut sink, &report).await;
             Ending::Terminate
         }
-        // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.
+        // The runtime asks when the agent is quiet, or when its owner restarts it mid-turn, having gone quiet. The next
+        // link launches it again.
         Event::Restart => {
             tracing::info!("restarting the agent");
             let mut a = agent.take().expect("an agent is running");

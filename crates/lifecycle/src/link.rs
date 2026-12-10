@@ -589,6 +589,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         local_proxy,
         fetch_transcript,
         restart,
+        restart_in_turn,
         git_identities: takes_identities,
         late_git_identities,
         write_files: writes_files,
@@ -615,6 +616,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     let agent = Arc::new(AgentConn::new(tx.clone()));
     if restart {
         agent.allow_restart();
+    }
+    if restart_in_turn {
+        agent.allow_restart_in_turn();
     }
     if takes_identities {
         agent.allow_git_identities();
@@ -881,6 +885,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 state
                     .hub
                     .set_commands(session_id, &agent, running, lines)
+                    .await;
+            }
+            FromSupervisor::RestartRefused { running, lines } => {
+                state
+                    .hub
+                    .restart_refused(session_id, &agent, running, lines)
                     .await;
             }
             FromSupervisor::Checkouts {

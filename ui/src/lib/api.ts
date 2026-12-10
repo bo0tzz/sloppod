@@ -1173,6 +1173,8 @@ export const api = {
   listDeletedSessions: () => call<Session[]>('GET', '/sessions/deleted'),
   restoreSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restore`, {}),
   parkSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/park`, {}),
+  /** Restarts the agent in its running turn, which has gone quiet; it's told, and carries on. */
+  restartAgent: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restart`, {}),
   /** Every session volume the cluster holds that the user should see (#455): their sessions', and unknown ones. */
   getStorage: () => call<Storage>('GET', '/storage'),
   /** The user's word that a session's history may be read by their other sessions on the same repositories (#506). */
