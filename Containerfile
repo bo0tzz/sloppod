@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Two images from one build: `--target runtime` and `--target session`.
 
-FROM rust:1.99.1-trixie AS chef
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS chef
 ARG CARGO_CHEF_VERSION=0.1.78
 RUN cargo install cargo-chef --locked --version ${CARGO_CHEF_VERSION}
 WORKDIR /src
