@@ -1,8 +1,9 @@
-//! What of the session's work is only in its workspace (ADR 25): changes not committed, and commits not on any remote.
-//! Archiving a session removes its volume, so the runtime holds back one whose checkouts have such work, and nudges
-//! the agent to push it when a turn ends with some.
+//! What of the session's work is only in its workspace (ADR 25): changes not committed, commits not on any remote (on
+//! a checkout's HEAD, or on a local branch no worktree has checked out), and stashes. Archiving a session removes its
+//! volume, so the runtime holds back one whose checkouts have such work, and nudges the agent to push it when a turn
+//! ends with some.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -49,11 +50,22 @@ pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
         return Report::default();
     };
     let mut checkouts = Vec::new();
-    for tree in trees {
-        match state(env, workdir, &tree).await {
-            Some(checkout) => checkouts.push(checkout),
-            None => complete = false,
+    for (tree, main) in trees {
+        let Some(mut checkout) = state(env, workdir, &tree).await else {
+            complete = false;
+            continue;
+        };
+        // Branches and the stash are the repository's, shared by its worktrees: reported once, with its main one.
+        if main {
+            match (branches(env, &tree).await, stashes(env, &tree).await) {
+                (Some(branches), Some(stashes)) => {
+                    checkout.branches = branches;
+                    checkout.stashes = stashes;
+                }
+                _ => complete = false,
+            }
         }
+        checkouts.push(checkout);
     }
     Report {
         checkouts,
@@ -62,8 +74,12 @@ pub async fn report(env: &[(String, String)], workdir: &Path) -> Report {
 }
 
 /// The session's checkouts: each repository directly under `workdir` and each of its worktrees, wherever they are,
-/// with whether all of them could be listed. `None` when `workdir` can't be read.
-pub async fn trees(env: &[(String, String)], workdir: &Path) -> Option<(BTreeSet<PathBuf>, bool)> {
+/// each with whether it's its repository's main worktree, and whether all of them could be listed. `None` when
+/// `workdir` can't be read.
+pub async fn trees(
+    env: &[(String, String)],
+    workdir: &Path,
+) -> Option<(BTreeMap<PathBuf, bool>, bool)> {
     let entries = std::fs::read_dir(workdir).ok()?;
     let mut repos: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -73,7 +89,7 @@ pub async fn trees(env: &[(String, String)], workdir: &Path) -> Option<(BTreeSet
     repos.sort();
     let mut complete = true;
     // A worktree directly under `workdir` is listed by its repository too.
-    let mut trees = BTreeSet::new();
+    let mut trees = BTreeMap::new();
     for repo in repos {
         match worktrees(env, &repo).await {
             Some(listed) => trees.extend(listed),
@@ -83,16 +99,62 @@ pub async fn trees(env: &[(String, String)], workdir: &Path) -> Option<(BTreeSet
     Some((trees, complete))
 }
 
-/// The repository's worktrees, its main one included; `None` when git can't list them.
-async fn worktrees(env: &[(String, String)], repo: &Path) -> Option<Vec<PathBuf>> {
+/// The repository's worktrees, each with whether it's the main one (which git lists first); `None` when git can't
+/// list them.
+async fn worktrees(env: &[(String, String)], repo: &Path) -> Option<Vec<(PathBuf, bool)>> {
     let list = git(env, repo, &["worktree", "list", "--porcelain"]).await?;
     Some(
         list.lines()
             .filter_map(|line| line.strip_prefix("worktree "))
-            .map(PathBuf::from)
-            .filter(|path| path.exists())
+            .enumerate()
+            .map(|(i, path)| (PathBuf::from(path), i == 0))
+            .filter(|(path, _)| path.exists())
             .collect(),
     )
+}
+
+/// The repository's local branches that no worktree has checked out and that have commits on no remote-tracking
+/// branch, such as one an agent committed on and switched away from; a checked-out one counts as its worktree's HEAD.
+async fn branches(env: &[(String, String)], tree: &Path) -> Option<Vec<String>> {
+    let refs = git(
+        env,
+        tree,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(refname:short)%00%(worktreepath)",
+            "refs/heads",
+        ],
+    )
+    .await?;
+    let mut found = Vec::new();
+    for line in refs.lines() {
+        let mut fields = line.split('\0');
+        let (Some(full), Some(short)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if fields.next().is_some_and(|worktree| !worktree.is_empty()) {
+            continue;
+        }
+        let count: u32 = git(
+            env,
+            tree,
+            &["rev-list", "--count", full, "--not", "--remotes"],
+        )
+        .await?
+        .trim()
+        .parse()
+        .ok()?;
+        if count > 0 {
+            found.push(short.to_owned());
+        }
+    }
+    Some(found)
+}
+
+/// How many entries the repository's stash has.
+async fn stashes(env: &[(String, String)], tree: &Path) -> Option<u32> {
+    let list = git(env, tree, &["stash", "list", "--format=%H"]).await?;
+    Some(list.lines().filter(|line| !line.is_empty()).count() as u32)
 }
 
 async fn state(env: &[(String, String)], workdir: &Path, tree: &Path) -> Option<Checkout> {
@@ -124,6 +186,8 @@ async fn state(env: &[(String, String)], workdir: &Path, tree: &Path) -> Option<
         head,
         uncommitted: !status.trim().is_empty(),
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     })
 }
 
@@ -251,6 +315,80 @@ mod tests {
         assert_eq!(
             summary(&report().await),
             [("repo", false, 0), ("wt/other", false, 0)]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reports_branches_not_checked_out_and_stashes_with_the_main_worktree() {
+        let root = scratch("checkouts-side");
+        let origin = root.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-b", "main"]).await;
+        std::fs::write(origin.join("file"), "one\n").unwrap();
+        run(&origin, &["add", "."]).await;
+        run(&origin, &["commit", "-m", "first"]).await;
+        let workdir = root.join("workspace");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let repo = workdir.join("repo");
+        run(
+            &root,
+            &["clone", origin.to_str().unwrap(), repo.to_str().unwrap()],
+        )
+        .await;
+        let env = env();
+        let side = || async {
+            let report = report(&env, &workdir).await;
+            assert!(report.complete, "{report:?}");
+            report
+                .checkouts
+                .iter()
+                .map(|c| (c.path.clone(), c.unpushed, c.branches.clone(), c.stashes))
+                .collect::<Vec<_>>()
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(side().await, [("repo".to_owned(), 0, none.clone(), 0)]);
+
+        // Committed on a branch, then switched away: HEAD is clean, the branch isn't.
+        run(&repo, &["checkout", "-b", "side"]).await;
+        std::fs::write(repo.join("file"), "two\n").unwrap();
+        run(&repo, &["commit", "-am", "two"]).await;
+        run(&repo, &["checkout", "main"]).await;
+        let report = report(&env, &workdir).await;
+        assert!(report.checkouts[0].has_unpushed_work());
+        assert_eq!(
+            side().await,
+            [("repo".to_owned(), 0, vec!["side".to_owned()], 0)]
+        );
+
+        // A change stashed leaves the checkout clean.
+        std::fs::write(repo.join("file"), "three\n").unwrap();
+        run(&repo, &["stash"]).await;
+        assert_eq!(
+            side().await,
+            [("repo".to_owned(), 0, vec!["side".to_owned()], 1)]
+        );
+
+        // Checked out in a worktree, the branch is that worktree's HEAD; branches and stash aren't repeated there.
+        let tree = workdir.join("wt");
+        run(&repo, &["worktree", "add", tree.to_str().unwrap(), "side"]).await;
+        assert_eq!(
+            side().await,
+            [
+                ("repo".to_owned(), 0, none.clone(), 1),
+                ("wt".to_owned(), 1, none.clone(), 0)
+            ]
+        );
+
+        // Pushed and dropped, nothing is left.
+        run(&tree, &["push", "origin", "side"]).await;
+        run(&repo, &["stash", "drop"]).await;
+        assert_eq!(
+            side().await,
+            [
+                ("repo".to_owned(), 0, none.clone(), 0),
+                ("wt".to_owned(), 0, none, 0)
+            ]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

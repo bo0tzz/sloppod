@@ -1486,12 +1486,23 @@ pub mod link {
         pub uncommitted: bool,
         /// How many commits of its HEAD aren't on any remote-tracking branch.
         pub unpushed: u32,
+        /// The repository's local branches that no worktree has checked out and that have commits on no
+        /// remote-tracking branch. Reported with its main worktree only, since they're the repository's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub branches: Vec<String>,
+        /// How many entries the repository's stash has; reported with its main worktree only.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        pub stashes: u32,
+    }
+
+    fn is_zero(n: &u32) -> bool {
+        *n == 0
     }
 
     impl Checkout {
         /// Whether it has work that removing the workspace would lose.
         pub fn has_unpushed_work(&self) -> bool {
-            self.uncommitted || self.unpushed > 0
+            self.uncommitted || self.unpushed > 0 || !self.branches.is_empty() || self.stashes > 0
         }
     }
 

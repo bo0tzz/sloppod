@@ -2590,6 +2590,8 @@ async fn an_idle_work_session_with_nothing_at_stake_is_due_for_parking_sooner(db
         head: Some("abc".into()),
         uncommitted,
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let later = Utc::now() + Duration::minutes(1);
     let s = session(&db, "dev").await;
@@ -3020,6 +3022,8 @@ async fn a_sessions_checkouts_are_kept_and_each_state_is_nudged_once(db: PgPool)
         head: Some("abc".to_owned()),
         uncommitted,
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let s = session(&db, "dev").await;
     let unpushed = |db: PgPool| async move {
@@ -3125,6 +3129,8 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
         head: Some("abc".to_owned()),
         uncommitted,
         unpushed,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let s = session(&db, "dev").await;
     db::set_phase(&db, s, Phase::Parked).await.unwrap();
