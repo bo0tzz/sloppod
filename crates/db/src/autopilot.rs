@@ -27,6 +27,26 @@ pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
     .await
 }
 
+/// How many times news about its own work (a pull request it opened, its proposal decided) wakes a held session, per
+/// hold (ADR 32's note of 2026-12-10): enough for a conflict, a failed check and review findings, while a pull request
+/// that keeps failing can't keep spending the account after the run's time.
+pub const HELD_WAKES: i32 = 3;
+
+/// Takes one of a held session's [`HELD_WAKES`] for news about its own work; whether there was one left. Counted on the
+/// session's row of the run it's held to, so a later run that takes it over and holds it again starts afresh.
+pub async fn take_held_wake(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    let taken = sqlx::query(
+        "update autopilot_run_sessions set held_wakes = held_wakes + 1 \
+         where session_id = $1 and run_id = (select autopilot_run from sessions where id = $1) \
+         and held_wakes < $2",
+    )
+    .bind(session)
+    .bind(HELD_WAKES)
+    .execute(db)
+    .await?;
+    Ok(taken.rows_affected() == 1)
+}
+
 /// Lets go of a held session: the owner woke it, so it's theirs again.
 pub async fn release_held(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     sqlx::query(

@@ -1072,7 +1072,7 @@ pub async fn decide(
             .unwrap_or_default();
         state
             .hub
-            .notify(
+            .notify_own_work(
                 row.session_id,
                 format!("sloppod: the user rejected your proposal ({summary}).{reason}"),
             )
@@ -1388,7 +1388,7 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     };
     let text = format!("sloppod: your proposal ({summary}) was {outcome}");
     if outcome_wakes(&proposal) {
-        state.hub.notify(session_id, text).await;
+        state.hub.notify_own_work(session_id, text).await;
     } else {
         state.hub.notify_info(session_id, text).await;
     }

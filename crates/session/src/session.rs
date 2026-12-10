@@ -67,6 +67,9 @@ pub struct Queued {
     /// waits with the rest of the queue and survives a restart with it, but it starts no turn and wakes no session by
     /// itself.
     pub ride_along: bool,
+    /// News about the session's own work: a pull request it opened, or its proposal decided. It wakes a session held
+    /// after its autopilot run, within a bound, where other news waits (ADR 32's note of 2026-12-10).
+    pub own_work: bool,
     pub reply: Option<oneshot::Sender<Result<Value, RpcError>>>,
     /// The user's message this one replaces, when it's an edit of it (#47): recorded as such, and led by a line telling
     /// the agent so.
@@ -100,7 +103,7 @@ fn has_queued(state: &LiveState, id: Uuid) -> bool {
 
 /// How a queued prompt is kept in the store.
 fn stored(q: &Queued) -> Value {
-    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "edits": q.edits, "seq": q.seq})
+    json!({"id": q.id, "blocks": q.blocks, "notice": q.notice, "rideAlong": q.ride_along, "ownWork": q.own_work, "edits": q.edits, "seq": q.seq})
 }
 
 /// A queued prompt from how it's kept in the store.
@@ -110,6 +113,7 @@ fn unstored(q: &Value) -> Queued {
         blocks: q["blocks"].as_array().cloned().unwrap_or_default(),
         notice: q["notice"] == true,
         ride_along: q["rideAlong"] == true,
+        own_work: q["ownWork"] == true,
         reply: None,
         edits: q["edits"].as_str().and_then(|s| s.parse().ok()),
         seq: q["seq"].as_u64().unwrap_or_default(),
@@ -137,6 +141,7 @@ fn notice_queued(text: &str) -> Queued {
         blocks: vec![json!({"type": "text", "text": text})],
         notice: true,
         ride_along: false,
+        own_work: false,
         reply: None,
         edits: None,
         seq: 0,
@@ -282,10 +287,19 @@ enum Take {
     Steer,
 }
 
+/// How a notice asks for the agent: information only, news to act on, or news to act on about the session's own work,
+/// which wakes it even held after its autopilot run (ADR 32's note of 2026-12-10).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tell {
+    Info,
+    Act,
+    OwnWork,
+}
+
 /// How a notice gets to the agent.
 enum Delivery {
-    /// Queued for the agent to be up; whether to wake the session for it.
-    Queued(bool),
+    /// Queued for the agent to be up; what to wake the session for, if anything.
+    Queued(Option<WakeFor>),
     Turn(Option<Arc<AgentConn>>, Queued, Option<Uuid>),
     Steer(Option<Uuid>),
 }
@@ -861,6 +875,9 @@ pub enum WakeFor {
     Message,
     /// News it has to act on (#539): it parks again once it has dealt with it, if it raised nothing for the user.
     News,
+    /// News it has to act on about its own work (`Queued::own_work`): woken as for [`WakeFor::News`], and also when
+    /// it's held after its autopilot run, within a bound (ADR 32's note of 2026-12-10).
+    OwnWork,
 }
 
 /// Brings a parked session back; the runtime's is `lifecycle::wake`, or `lifecycle::wake_for_news` for news, which
@@ -1151,6 +1168,7 @@ impl Hub {
                 blocks: notes,
                 notice: false,
                 ride_along: true,
+                own_work: false,
                 reply: None,
                 edits: None,
                 seq: 0,
@@ -1244,12 +1262,12 @@ impl Hub {
     }
 
     /// Wakes the session, in the background, if it's parked, for news queued for it (#539).
-    fn wake_for_news(&self, id: Uuid) {
+    fn wake_for_news(&self, id: Uuid, why: WakeFor) {
         let Some(waker) = self.waker.lock().unwrap().clone() else {
             return;
         };
         tokio::spawn(async move {
-            if let Err(e) = waker(id, WakeFor::News).await {
+            if let Err(e) = waker(id, why).await {
                 tracing::warn!(session = %id, error = %e, "waking a session for news; it stays queued");
             }
         });
@@ -2400,6 +2418,11 @@ impl Hub {
             let asks = asks_for_agent(&restored);
             let on_its_way = !held.is_empty();
             let messages = restored.iter().any(|q| !q.notice && !q.ride_along);
+            let news = if restored.iter().any(|q| q.own_work) {
+                WakeFor::OwnWork
+            } else {
+                WakeFor::News
+            };
             {
                 let live = self.live(id);
                 let mut state = live.state.lock().await;
@@ -2424,7 +2447,7 @@ impl Hub {
                 continue;
             }
             if !messages && !on_its_way {
-                self.wake_for_news(id);
+                self.wake_for_news(id, news);
                 continue;
             }
             if let Err(e) = self.wake_for_message(id).await {
@@ -2968,6 +2991,7 @@ impl Hub {
                     blocks: blocks.clone(),
                     notice: false,
                     ride_along: false,
+                    own_work: false,
                     reply: None,
                     edits,
                     seq: 0,
@@ -2983,6 +3007,7 @@ impl Hub {
                     blocks: blocks.clone(),
                     notice: false,
                     ride_along: false,
+                    own_work: false,
                     reply: Some(reply),
                     edits,
                     seq: 0,
@@ -3487,7 +3512,7 @@ impl Hub {
     /// it's up, waking it if it's parked (#539). Kept in the stored queue until it reaches the agent, so a restart
     /// doesn't lose it (#237); says whether it was kept.
     pub async fn notify(self: &Arc<Self>, id: Uuid, text: String) -> bool {
-        self.tell(id, text, None, true).await
+        self.tell(id, text, None, Tell::Act).await
     }
 
     /// Tells the agent news that's information only, which nothing has to be done about: like [`Hub::notify`] while
@@ -3495,7 +3520,7 @@ impl Hub {
     /// declared itself done (`finish_session`) given a turn for it. It waits for whatever next reaches the agent, and
     /// rides along with that (#462).
     pub async fn notify_info(self: &Arc<Self>, id: Uuid, text: String) -> bool {
-        self.tell(id, text, None, false).await
+        self.tell(id, text, None, Tell::Info).await
     }
 
     /// A notice the UI shows folded as `summary`, e.g. a message from another session; the agent gets all of it. It
@@ -3506,7 +3531,7 @@ impl Hub {
         text: String,
         summary: Option<String>,
     ) -> bool {
-        self.tell(id, text, summary, true).await
+        self.tell(id, text, summary, Tell::Act).await
     }
 
     async fn tell(
@@ -3514,9 +3539,9 @@ impl Hub {
         id: Uuid,
         text: String,
         summary: Option<String>,
-        act: bool,
+        tell: Tell,
     ) -> bool {
-        self.tell_once(id, text, summary, act, None).await
+        self.tell_once(id, text, summary, tell, None).await
     }
 
     /// Tells the agent news it has to act on, as [`Hub::notify`] does, that must land once however many times it's sent
@@ -3525,7 +3550,26 @@ impl Hub {
     /// told. Says whether the session has it, in its queue and its log: `false` when keeping the queue failed, which leaves
     /// nothing behind, or the log couldn't be made to have it; either way for the producer to try again.
     pub async fn notify_once(self: &Arc<Self>, id: Uuid, text: String, receipt: &Receipt) -> bool {
-        self.tell_once(id, text, None, true, Some(receipt)).await
+        self.tell_once(id, text, None, Tell::Act, Some(receipt))
+            .await
+    }
+
+    /// News about the session's own work it has to act on, as [`Hub::notify`] tells it: its proposal decided. It wakes
+    /// the session even when it's held after its autopilot run, within a bound (ADR 32's note of 2026-12-10).
+    pub async fn notify_own_work(self: &Arc<Self>, id: Uuid, text: String) -> bool {
+        self.tell(id, text, None, Tell::OwnWork).await
+    }
+
+    /// News about a pull request the session opened, as [`Hub::notify_own_work`] tells it, that must land once, as
+    /// [`Hub::notify_once`] says.
+    pub async fn notify_own_work_once(
+        self: &Arc<Self>,
+        id: Uuid,
+        text: String,
+        receipt: &Receipt,
+    ) -> bool {
+        self.tell_once(id, text, None, Tell::OwnWork, Some(receipt))
+            .await
     }
 
     /// News the agent needn't act on, as [`Hub::notify_info`] tells it, that must land once, as [`Hub::notify_once`]
@@ -3536,7 +3580,8 @@ impl Hub {
         text: String,
         receipt: &Receipt,
     ) -> bool {
-        self.tell_once(id, text, None, false, Some(receipt)).await
+        self.tell_once(id, text, None, Tell::Info, Some(receipt))
+            .await
     }
 
     async fn tell_once(
@@ -3544,10 +3589,12 @@ impl Hub {
         id: Uuid,
         text: String,
         summary: Option<String>,
-        act: bool,
+        tell: Tell,
         receipt: Option<&Receipt>,
     ) -> bool {
+        let act = tell != Tell::Info;
         let mut notice = notice_queued(&text);
+        notice.own_work = tell == Tell::OwnWork;
         let blocks = notice.blocks.clone();
         // A turn of its own would take back a session's finish for news it has nothing to do about, so the session
         // wouldn't settle.
@@ -3562,7 +3609,10 @@ impl Hub {
                 || (finished && !state.turn_running)
             {
                 // One waiting for its usage limit is woken when that ends.
-                let wake = act && !up && !state.held_for_limit();
+                let wake = (act && !up && !state.held_for_limit()).then_some(match tell {
+                    Tell::OwnWork => WakeFor::OwnWork,
+                    _ => WakeFor::News,
+                });
                 if !act {
                     notice.notice = false;
                     notice.ride_along = true;
@@ -3665,9 +3715,9 @@ impl Hub {
         kept: bool,
     ) -> bool {
         match delivery {
-            Delivery::Queued(false) => {}
+            Delivery::Queued(None) => {}
             // In the background, so whoever tells it doesn't wait for its pod. A no-op unless it's parked.
-            Delivery::Queued(true) => self.wake_for_news(id),
+            Delivery::Queued(Some(why)) => self.wake_for_news(id, why),
             Delivery::Turn(agent, notice, held) => {
                 if let Some(agent) = agent {
                     tokio::spawn(self.clone().run_queued(id, agent, None, vec![notice], held));
@@ -3746,6 +3796,7 @@ impl Hub {
                 blocks: vec![json!({"type": "text", "text": line})],
                 notice: false,
                 ride_along: true,
+                own_work: false,
                 reply: None,
                 edits: None,
                 seq: 0,
@@ -3831,6 +3882,7 @@ impl Hub {
                     blocks,
                     notice,
                     ride_along: false,
+                    own_work: false,
                     reply: None,
                     edits: None,
                     seq: 0,
@@ -3885,6 +3937,7 @@ impl Hub {
                     blocks,
                     notice: false,
                     ride_along: false,
+                    own_work: false,
                     reply: None,
                     edits: None,
                     seq: 0,
@@ -3906,6 +3959,7 @@ impl Hub {
                 blocks: blocks.clone(),
                 notice: false,
                 ride_along: false,
+                own_work: false,
                 reply: None,
                 edits: None,
                 seq: 0,
