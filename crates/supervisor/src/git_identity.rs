@@ -33,15 +33,34 @@ pub struct Destination {
     pub url: String,
 }
 
-/// Keeps the config up to date with the identities sent on the returned sender and the checkouts' destinations,
-/// until the sender is dropped.
-pub fn keep(
-    workdir: PathBuf,
-    env: Vec<(String, String)>,
-    identities: GitIdentities,
-) -> watch::Sender<GitIdentities> {
+/// Keeps the config up to date with the identities it's given and the checkouts' destinations, until it's stopped or
+/// dropped.
+pub struct Keeper {
+    tx: watch::Sender<GitIdentities>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Keeper {
+    pub fn set(&self, identities: GitIdentities) {
+        self.tx.send_replace(identities);
+    }
+
+    /// Stops it once a write in progress is done, so nothing it writes comes after this.
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub fn keep(workdir: PathBuf, env: Vec<(String, String)>, identities: GitIdentities) -> Keeper {
     let (tx, mut rx) = watch::channel(identities);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let dir = workdir.join(DIR);
         let mut every =
             tokio::time::interval_at(tokio::time::Instant::now() + RESOLVE_EVERY, RESOLVE_EVERY);
@@ -57,7 +76,7 @@ pub fn keep(
             }
         }
     });
-    tx
+    Keeper { tx, task }
 }
 
 /// Where each of the session's checkouts pushes: the URL of the remote git pushes its branch to, or `origin`.
@@ -150,9 +169,9 @@ fn render(
     identities: &GitIdentities,
     destinations: &[Destination],
 ) -> (String, Vec<(PathBuf, String)>) {
-    let mut main = user_section(&identities.default);
+    let mut main = user_section(identities.default.as_ref());
     let default = dir.join(DEFAULT);
-    let mut files = vec![(default.clone(), user_section(&identities.default))];
+    let mut files = vec![(default.clone(), user_section(identities.default.as_ref()))];
     let repos: Vec<&RepoIdentity> = identities
         .repos
         .iter()
@@ -177,7 +196,7 @@ fn render(
                 path.display()
             ));
         }
-        files.push((path.clone(), user_section(&repo.identity)));
+        files.push((path.clone(), user_section(Some(&repo.identity))));
         paths.push(path);
     }
     // After the remotes' sections, so a checkout's destination decides over any other remote it has.
@@ -217,7 +236,11 @@ fn github_repo(url: &str) -> Option<String> {
     is_plain_repo(path).then(|| path.to_owned())
 }
 
-fn user_section(identity: &GitIdentity) -> String {
+fn user_section(identity: Option<&GitIdentity>) -> String {
+    // Empty rather than absent, so it overrides a repository's identity included before it, and git refuses to commit.
+    let Some(identity) = identity else {
+        return "[user]\n\tname = \"\"\n\temail = \"\"\n".to_owned();
+    };
     format!(
         "[user]\n\tname = {}\n\temail = {}\n",
         quoted(&identity.name),
@@ -285,13 +308,27 @@ mod tests {
 
     fn identities() -> GitIdentities {
         GitIdentities {
-            default: identity("app[bot]"),
+            default: Some(identity("app[bot]")),
             repos: vec![
                 repo("Ada/Mine", "ada"),
                 repo("../x\"]\n[core]", "evil"),
                 repo("bea/second", "bea"),
             ],
         }
+    }
+
+    #[test]
+    fn without_a_default_only_the_repositories_name_anyone() {
+        let dir = Path::new("/w/.sloppod/git");
+        let identities = GitIdentities {
+            default: None,
+            repos: vec![repo("ada/mine", "ada")],
+        };
+        let (main, files) = render(dir, &identities, &[]);
+        let empty = "[user]\n\tname = \"\"\n\temail = \"\"\n";
+        assert!(main.starts_with(empty), "{main}");
+        assert_eq!(files[0], (dir.join("default.gitconfig"), empty.to_owned()));
+        assert!(files[1].1.contains("name = \"ada\""), "{:?}", files[1]);
     }
 
     #[test]
@@ -389,6 +426,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_a_default_a_fork_of_a_token_repository_names_no_one() {
+        let root = std::env::temp_dir().join(format!("git-no-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(DIR);
+        let include = dir.join(MAIN);
+        let identities = GitIdentities {
+            default: None,
+            repos: vec![repo("ada/mine", "ada")],
+        };
+        let checkout = |name: &str, remotes: &[(&str, &str)]| {
+            let repo = root.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"], &include);
+            for (remote, url) in remotes {
+                git(&repo, &["remote", "add", remote, url], &include);
+            }
+            repo
+        };
+        let mine = checkout("mine", &[("origin", "https://github.com/ada/mine.git")]);
+        let fork = checkout(
+            "fork",
+            &[
+                ("origin", "https://github.com/fork/project.git"),
+                ("upstream", "https://github.com/ada/mine.git"),
+            ],
+        );
+        write(&dir, &identities, &resolve(&env(&include), &root).await).unwrap();
+        let commits = |repo: &Path| {
+            std::process::Command::new("git")
+                .args(["commit", "-q", "--allow-empty", "-m", "x"])
+                .current_dir(repo)
+                .envs(env(&include))
+                .env_remove("GIT_AUTHOR_NAME")
+                .env_remove("GIT_AUTHOR_EMAIL")
+                .env_remove("GIT_COMMITTER_NAME")
+                .env_remove("GIT_COMMITTER_EMAIL")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(commits(&mine));
+        assert_eq!(
+            git(&mine, &["log", "-1", "--format=%an"], &include),
+            "ada\n"
+        );
+        // The upstream's identity would apply by its remote; the fork it pushes to has none.
+        assert!(!commits(&fork));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn a_commit_names_the_identity_of_the_repository_it_goes_to() {
         let root = std::env::temp_dir().join(format!("git-identity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -480,7 +569,7 @@ mod tests {
 
         // Rewritten without the repositories: commits are the default's again, and their files are gone.
         let none = GitIdentities {
-            default: identity("app[bot]"),
+            default: Some(identity("app[bot]")),
             repos: Vec::new(),
         };
         write(&dir, &none, &resolve(&env(&include), &root).await).unwrap();
