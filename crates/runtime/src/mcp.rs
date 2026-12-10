@@ -604,7 +604,7 @@ pub(crate) fn listed(
     tools.push(list_grants());
     tools.push(json!({
         "name": "get_proposal",
-        "description": "Check the status of a proposal you made: in_review (another model is reviewing it), changes_requested (by that review), pending (waiting for a human), approved, rejected (with the reviewer's reason), withdrawn, executed (with the result, e.g. the PR URL) or failed.",
+        "description": "Check the status of a proposal you made: in_review (another model is reviewing it), changes_requested (by that review or the user), pending (waiting for a human), approved, rejected (with the reviewer's reason), withdrawn, executed (with the result, e.g. the PR URL) or failed.",
         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
     }));
     tools.push(json!({
@@ -681,13 +681,13 @@ pub(crate) fn listed(
     tools.push(tag_tool(REMOVE_TAG, "Take one of the user's tags off this session, e.g. when the work turned out not to be about it. Taking off one that carries instructions is a proposal the user decides."));
     tools.push(json!({
         "name": "request_review",
-        "description": "Ask for the next review round once your proposal is the version you mean: after a review asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
+        "description": "Ask for the next review round once your proposal is the version you mean: after a review or the user asked for changes (to it, or to a branch from `request_code_review`) and you've met its findings by a fix, by narrowing the change or its claims, or by a reply; or after a push to a reviewed proposal waiting for the user, which holds it from them until you call this. It's re-pinned to your branch's new head. During a round, a pull request's `update` alone applies at once, and that round sends it back to you.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
                 "update": {"type": "object", "description": "A new title or description when they no longer describe the change: {title?, body?} for a pull request, {pull_requests: [{title?, body?}]} by position for a stack, {title?, summary?} for a report, {focus} for a code review. What's proposed (repository, branches) can't change; withdraw and propose again for that"},
-                "replies": {"type": "string", "description": "By finding id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
+                "replies": {"type": "string", "description": "By finding or comment id: why one doesn't apply or isn't worth fixing here, or how you met it otherwise"},
             },
             "required": ["id"],
         },

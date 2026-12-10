@@ -752,6 +752,18 @@ The runtime parks a review session only when its agent has no commands running; 
 A round that stalls doesn't keep the proposal in review: a reviewer that ends its turn without calling `submit_review` is reminded once, and if it does so again, or the round takes over 30 minutes, the proposal goes to `pending` unreviewed (the author is told, and no standing approval matches it).
 `GET /api/v1/proposals/{id}/reviews` lists the rounds.
 
+**Requesting changes** ([#52](https://github.com/bo0tzz/sloppod/issues/52), ADR 24): the user can send a pull request or stack that waits for them (`pending`) back to its agent instead of approving or rejecting it, with a note and comments on lines of its diff.
+`POST /api/v1/proposals/{id}/request-changes?seen=<version>` takes `{note?, comments?: {path, side?, line, end_line?, body, suggestion?, head?}[]}`, at least a note or one comment: `side` is `new` (the default) for lines of the change as proposed and `old` for removed lines, `line` to `end_line` the lines on that side, `suggestion` code to replace them with (empty to drop them), and `head` a stack's branch the diff is of.
+`seen` is required: it applies only to the proposal at that `version`, since the lines are that version's (400 without it, 409 once it moved).
+It's 400 for any other kind, a merge proposal included (reject those with a reason), and for comments that don't check, 409 once the proposal isn't `pending`.
+The proposal moves to `changes_requested`, held from the user and standing approvals, and the request is kept with the comments numbered `c1`, `c2`, …; the agent is told the note and each comment at its lines (`- [c1] src/a.rs:3-5: …`, a suggestion as `Fix:`), as a review's findings are, and asked to meet them and call `request_review`, with `replies` by comment id.
+That `request_review` re-pins the proposal to its branch's new head; refused, as after a review, when it's still the version the user commented on (followed onto a merged base or not) and there are no replies.
+The user's next look is at what changed: a proposal that was reviewed before, whose author's login for the reviewer is still there, gets a review round of what changed first (the reviewer isn't given the user's comments or the replies, which are the user's to judge), and one whose change didn't move, that wasn't reviewed, or whose login is gone goes straight back to `pending`.
+The replies are kept with the request for the user, and `GET /api/v1/proposals/{id}/change-requests` lists a proposal's requests, first to last.
+The web UI's proposal modal has a **+** beside each line of a pull request's or stack's diff: a click comments on that line, and a drag across the buttons or a shift-click a range; a comment can carry a suggested change, starting from the lines' text.
+Comments are kept as drafts in the browser for the proposal at its `version`, so a push that moves the lines drops them, and **Request changes**, beside Reject, sends them with a note.
+The modal shows the last review round's findings at their lines when that round reviewed the commit shown, and the user's earlier requests, with the agent's replies, above the change.
+
 When a proposal is decided or carried out, the runtime tells the agent: the notice is recorded as a `user_message_chunk` with `_meta.sloppod.notice: true`, and, for one a UI should show folded, a one-line `_meta.sloppod.summary` (messages and reports from other sessions; the agent gets the full text), and, for one that must land once however many times it's sent (a wait's, ADR 38), its stable id in `_meta.sloppod.noticeId` (e.g. `wait:<id>`) and delivered as a new turn when the agent is idle, steered into a running turn once the agent has no tool call in flight and no permission request open (steering cancels either, [ADR 4](adr/0004-asynchronous-interaction.md)), or queued until the agent is up.
 Either way it's kept with the session's queue until the agent answers the request that carries it (the turn's, or the steer's).
 After a runtime restart, the supervisor reports the requests the agent still has open: what was kept and is among them isn't sent again, and the rest is.
@@ -810,6 +822,8 @@ GET  /api/v1/proposals/{id}                          -> ProposalDetail
 GET  /api/v1/proposals/{id}/reviews                  -> Review[]   its review rounds, first to last
 POST /api/v1/proposals/{id}/approve?seen=<version>   -> Proposal   body: {} or edits, per kind (below); 400 for edits that don't apply, 409 once decided, or when `seen` is given and the proposal isn't at that `version` any more; a pull request or stack (which follows its branch while it waits) needs `seen`, 400 without
 POST /api/v1/proposals/{id}/reject                   -> Proposal   body: {reason?: string}; 409 once decided
+POST /api/v1/proposals/{id}/request-changes?seen=<version> -> Proposal   body: {note?, comments?}; sends a pending pull request or stack back to its agent (Requesting changes, above)
+GET  /api/v1/proposals/{id}/change-requests          -> ChangeRequest[]   the user's requests for changes, first to last
 ```
 
 ```ts
@@ -828,6 +842,17 @@ type Proposal = {
   review_session_id?: string;                  // the session reviewing it, or that did
   version?: string;                            // a digest of `payload`; it changes as an undecided proposal follows its base or its branch. An approval that gives it as `seen` applies only to the proposal at that version (409 otherwise), and one of a pull request or stack has to give it (400 otherwise; `sloppodctl approve --seen`, with `sloppodctl proposals` listing versions), and every approval, given it or not, only to the payload it read (a rejection keeps whatever payload the proposal has by then): the web UI sends what it showed, and a standing approval what it matched
   summary?: string;                            // what it does, in a line: its kind's own summary, as notices give it; a UI shows it for kinds it doesn't render
+};
+
+type ChangeRequest = {
+  id: string;
+  version: string;        // the proposal's version the comments are on
+  note?: string;
+  comments: { id: string; path: string; side: "old" | "new"; line: number; end_line?: number; body: string; suggestion?: string; head?: string }[];
+  requested_by: string;
+  created_at: string;
+  answered_at?: string;   // when its agent sent the proposal back with request_review
+  replies?: string;       // what its agent replied, by comment id
 };
 
 type Review = {
@@ -862,7 +887,7 @@ Then what GitHub refuses to repeat is done again (an open pull request from the 
 Each one a proposal posts carries a hidden marker (`<!-- sloppod:proposal/<id>/<n> -->`, the proposal and the item's position in it): one found by it, however long ago and whatever else says the same, counts as done, and one not found fails with "it may have been filed already …; check" (for a comment, "its comment may have been posted already"), for the user to propose again or not.
 Approving with edits changes the payload first: `github.pr.create` takes `{title?, body?, auto_merge?}`; `github.stack.create` takes `{pull_requests?: {title?, body?}[], auto_merge?}`, the pull requests' edits by position; `github.issue.create` takes `{issues}`, the issues to file, so leaving one out drops it; `github.issue.update` and `github.pr.update` take `{updates}` the same way; `github.pr.merge` takes no edits.
 `sloppod.repo.grant` takes no edits; `sloppod.repo.act_as_owner` takes `{credential}`; `sloppod.grant.request` takes `{expires_at}`, and for a `host` `{scope}` (`session` or `owner`, which clears `expires_at`); `sloppod.skill.save` takes no edits.
-A proposal's status only moves forward (`in_review` and `changes_requested`, back and forth between review rounds; then `pending`, which goes back to `in_review` when a reviewed change moved by itself (#141); then `approved` or `rejected`; then `executed` or `failed`), so a UI can ignore a copy, e.g. from a slow refetch, that is behind the one it has.
+A proposal's status only moves forward (`in_review` and `changes_requested`, back and forth between review rounds; then `pending`, which goes back to `in_review` when a reviewed change moved by itself (#141), or to `changes_requested` when the user asks for changes (#52); then `approved` or `rejected`; then `executed` or `failed`), so a UI can ignore a copy, e.g. from a slow refetch, that is behind the one it has.
 Undecided proposals, in review or not, can be withdrawn.
 
 ### Standing approvals
