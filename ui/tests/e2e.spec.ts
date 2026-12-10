@@ -4795,6 +4795,38 @@ test('a folded working group can always be unfolded, even once no other group is
   }
 });
 
+test('sessions at work keep their places as they carry on', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const setPhase = (id: string, phase: string) => page.request.post(`/_mock/phase?session=${id}&phase=${phase}`);
+  const activeAt = async (id: string) => {
+    const sessions: { id: string; active_at: string }[] = await (await page.request.get('/api/v1/sessions')).json();
+    return Date.parse(sessions.find((session) => session.id === id)?.active_at ?? '');
+  };
+  const olderId = await createSession(page, 'Keep at it, the older one at work');
+  await finishTurn(page);
+  const newerId = await createSession(page, 'Keep at it, the newer one at work');
+  await finishTurn(page);
+  try {
+    await setPhase(olderId, 'working');
+    await setPhase(newerId, 'working');
+    const rows = page.getByTestId('sidebar').getByTestId('session-row');
+    const above = async (first: string, second: string) => {
+      const texts = await rows.evaluateAll((nodes) => nodes.map((node) => node.textContent ?? ''));
+      return texts.findIndex((text) => text.includes(first)) < texts.findIndex((text) => text.includes(second));
+    };
+    await expect.poll(() => above('the newer one at work', 'the older one at work')).toBe(true);
+
+    // The older one does something, so its last activity is the latest: it stays where it was.
+    await page.request.post(`/_mock/say?session=${olderId}&text=Still%20going`);
+    expect(await activeAt(olderId)).toBeGreaterThan(await activeAt(newerId));
+    await page.reload();
+    await expect.poll(() => above('the newer one at work', 'the older one at work')).toBe(true);
+  } finally {
+    await setPhase(olderId, 'idle');
+    await setPhase(newerId, 'idle');
+  }
+});
+
 test('lists sub-sessions under their parent', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 900 });
   await createSession(page, 'Fan out the work in sloppod');

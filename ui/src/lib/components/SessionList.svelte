@@ -46,6 +46,11 @@
   const sessions = $derived(only ? all : tagFilter.apply(all));
   // The repository's tag says what the line under the title already does.
   const shownTags = (session: Session) => session.tags.filter((tag) => tag.name.toLowerCase() !== session.repo?.toLowerCase());
+  // A session at work is active at every tool call, so going by its last activity, as the rest of the list does, would
+  // shuffle the running ones (and the row under the pointer) all the time. They go by when they were started instead,
+  // the newest first, pinned ones still leading, and sub-sessions under their parent the same.
+  const steady = (a: Session, b: Session): number =>
+    Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || Date.parse(b.created_at) - Date.parse(a.created_at);
   // Sub-sessions are listed under their parent, and a tree counts as running while any of it is.
   const children = $derived.by(() => {
     const ids = new Set(sessions.map((session) => session.id));
@@ -55,14 +60,14 @@
         byParent.set(session.parent_id, [...(byParent.get(session.parent_id) ?? []), session]);
       }
     }
+    for (const list of byParent.values()) list.sort(steady);
     return byParent;
   });
   const roots = $derived(sessions.filter((session) => !session.parent_id || !sessions.some((s) => s.id === session.parent_id)));
   const isRunning = (session: Session): boolean =>
     session.phase !== 'parked' || (children.get(session.id) ?? []).some(isRunning);
   // What the user does first: a session with something open for them (a question, a permission request, a proposal, a
-  // highlight), then one at work, then the rest, the most recent first within each (#445). A tree goes by its most
-  // urgent session.
+  // highlight), then one at work, then the rest (#445). A tree goes by its most urgent session.
   const rank = (session: Session): number => {
     const own =
       session.phase === 'waiting' ||
@@ -76,7 +81,9 @@
   // A parked or settled session that something waits in, such as a snoozed highlight come back, or whose agent's last
   // reply the user hasn't read, is listed with the running ones rather than put aside, or it would wait out of sight.
   const isListed = (session: Session): boolean => isRunning(session) || rank(session) === 0 || unread(session);
-  const running = $derived(roots.filter(isListed).sort((a, b) => rank(a) - rank(b)));
+  const running = $derived(
+    roots.filter(isListed).sort((a, b) => rank(a) - rank(b) || (rank(a) < 2 ? steady(a, b) : 0)),
+  );
   // Declared done by their agents, they're on their way to Done once quiet with their pull requests landed; settled
   // ones kept here until read are done already.
   const isFinished = (session: Session): boolean => Boolean(finishing(session) || session.settled_at);
