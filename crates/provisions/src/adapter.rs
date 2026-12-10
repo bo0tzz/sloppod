@@ -349,7 +349,8 @@ const HIGHLIGHT: &str = "\n# Highlighting for the user\n\
     chat wouldn't easily turn up. Each one costs them too: the session waits on them until they mark it seen. So:\n\
     - something they have to do that isn't a decision and that nothing else shows them: merge by hand, re-run a job, \
     add a credential;\n\
-    - a finding with serious consequences they didn't ask about: a security hole, data at risk;\n\
+    - a finding with serious consequences they didn't ask about: a security hole, a leaked secret, data at risk. \
+    Highlight it when you find it, even mid-task, not only in your reply, which scrolls away;\n\
     - the answer to something they asked, when other work has buried it or will. In a session about one thing, your \
     last reply is the answer; don't highlight it.\n\
     \n\
