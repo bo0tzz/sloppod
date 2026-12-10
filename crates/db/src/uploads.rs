@@ -91,7 +91,7 @@ pub async fn reference(
     id: Uuid,
 ) -> sqlx::Result<Option<Value>> {
     let row: Option<(String, String, String, i64)> = sqlx::query_as(
-        "update uploads set referenced_at = coalesce(referenced_at, now()) \
+        "update uploads set referenced_at = now() \
          where id = $1 and owner = $2 and session_id = $3 returning name, path, mime_type, size",
     )
     .bind(id)
@@ -122,7 +122,7 @@ pub async fn attach(db: &PgPool, owner: &str, session: Uuid, ids: &[Uuid]) -> sq
     unique.sort();
     unique.dedup();
     let done = sqlx::query(
-        "update uploads set session_id = $3, referenced_at = coalesce(referenced_at, now()) \
+        "update uploads set session_id = $3, referenced_at = now() \
          where id = any($1) and owner = $2 and session_id is null",
     )
     .bind(&unique)
