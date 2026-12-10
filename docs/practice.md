@@ -9,7 +9,8 @@ It changes through pull requests like anything else, and the durable parts are m
 - **The work order lives in sloppod's own work graph,** "sloppod" ([ADR 30](adr/0030-work-items.md)), not in a session's context, which compaction erodes.
   The parent session holds it at `plan`, sub-sessions at `track`.
   Read the frontier (`list_work`, `view: "frontier"`) before picking up work and after every compaction, and say so when switching away from it.
-  New work gets an item linked to its issue; reordering is a plan proposal. (#255, the old Priorities issue, is closed.)
+  New work gets an item linked to its issue; reordering is a plan proposal.
+  (#255, the old Priorities issue, is closed.)
 - **Standing rule:** work that speeds up development, in and on sloppod, comes first.
 - **A new idea becomes a labelled issue, not work.**
   Start on something at once only when it's called urgent ("first priority", "fix this now").

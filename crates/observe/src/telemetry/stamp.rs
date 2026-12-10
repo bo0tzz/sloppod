@@ -10,6 +10,7 @@ use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use sloppod_contracts::MetricExport;
 
 use super::Signal;
 
@@ -115,11 +116,13 @@ fn stamp_resource(resource: &mut Option<Resource>, session: &[(String, String)],
 }
 
 /// Decodes an OTLP/HTTP protobuf export of `signal`, stamps the session's resource on it, and encodes it again.
-/// `session` is [`super::resource`] for the calling session.
+/// `session` is [`super::resource`] for the calling session, and `exported` says how much of each of its metrics, by
+/// name, to pass on: its agent's [`exported_metric`](sloppod_contracts::AgentAdapter::exported_metric).
 pub fn stamp(
     signal: Signal,
     body: &[u8],
     session: &[(String, String)],
+    exported: impl Fn(&str) -> MetricExport,
 ) -> Result<Vec<u8>, prost::DecodeError> {
     let agent = session
         .iter()
@@ -135,7 +138,9 @@ pub fn stamp(
                         strip(&mut scope.attributes);
                     }
                     // The runtime's metrics are named `sloppod.*`; a session's can't be.
-                    scope.metrics.retain(|metric| !stamped(&metric.name));
+                    scope.metrics.retain(|metric| {
+                        !stamped(&metric.name) && exported(&metric.name) != MetricExport::Dropped
+                    });
                     for metric in &mut scope.metrics {
                         strip(&mut metric.metadata);
                         match &mut metric.data {
@@ -151,7 +156,12 @@ pub fn stamp(
                                 });
                             }
                             Some(Data::Histogram(histogram)) => {
+                                let totals = exported(&metric.name) == MetricExport::Totals;
                                 histogram.data_points.iter_mut().for_each(|p| {
+                                    if totals {
+                                        p.explicit_bounds.clear();
+                                        p.bucket_counts = vec![p.count];
+                                    }
                                     strip_point(
                                         &mut p.attributes,
                                         histogram.aggregation_temporality,
@@ -159,7 +169,13 @@ pub fn stamp(
                                 })
                             }
                             Some(Data::ExponentialHistogram(histogram)) => {
+                                let totals = exported(&metric.name) == MetricExport::Totals;
                                 histogram.data_points.iter_mut().for_each(|p| {
+                                    if totals {
+                                        p.positive = None;
+                                        p.negative = None;
+                                        p.zero_count = 0;
+                                    }
                                     strip_point(
                                         &mut p.attributes,
                                         histogram.aggregation_temporality,
@@ -219,7 +235,8 @@ mod tests {
     use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValueList};
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::metrics::v1::{
-        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+        Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics,
+        ScopeMetrics, Sum,
     };
     use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, span};
 
@@ -232,6 +249,64 @@ mod tests {
             ("sloppod.session.owner".into(), "bo0tzz".into()),
             ("sloppod.agent".into(), "claude-code".into()),
         ]
+    }
+
+    fn whole(_: &str) -> MetricExport {
+        MetricExport::Whole
+    }
+
+    #[test]
+    fn an_agents_metrics_are_kept_dropped_or_cut_to_their_totals() {
+        let histogram = |name: &str| Metric {
+            name: name.into(),
+            data: Some(Data::Histogram(Histogram {
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+                data_points: vec![HistogramDataPoint {
+                    count: 5,
+                    sum: Some(12.0),
+                    bucket_counts: vec![1, 3, 1],
+                    explicit_bounds: vec![1.0, 10.0],
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        };
+        let export = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![histogram("kept"), histogram("totals"), histogram("dropped")],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let stamped = stamp(
+            Signal::Metrics,
+            &export.encode_to_vec(),
+            &session(),
+            |name| match name {
+                "kept" => MetricExport::Whole,
+                "totals" => MetricExport::Totals,
+                _ => MetricExport::Dropped,
+            },
+        )
+        .unwrap();
+        let stamped = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
+        let metrics = &stamped.resource_metrics[0].scope_metrics[0].metrics;
+        let points: Vec<(&str, &HistogramDataPoint)> = metrics
+            .iter()
+            .map(|m| match &m.data {
+                Some(Data::Histogram(h)) => (m.name.as_str(), &h.data_points[0]),
+                _ => panic!("not a histogram"),
+            })
+            .collect();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].0, "kept");
+        assert_eq!(points[0].1.bucket_counts, [1, 3, 1]);
+        assert_eq!(points[1].0, "totals");
+        assert_eq!(points[1].1.bucket_counts, [5]);
+        assert!(points[1].1.explicit_bounds.is_empty());
+        assert_eq!((points[1].1.count, points[1].1.sum), (5, Some(12.0)));
     }
 
     fn attributes(attributes: &[KeyValue]) -> Vec<(String, String)> {
@@ -318,7 +393,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session()).unwrap();
+        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session(), whole).unwrap();
         let export = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
         let resource = &export.resource_metrics[0];
         assert_eq!(
@@ -375,7 +450,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session()).unwrap();
+        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session(), whole).unwrap();
         let export = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
         let labels: Vec<_> = export.resource_metrics[0].scope_metrics[0]
             .metrics
@@ -428,7 +503,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session()).unwrap();
+        let stamped = stamp(Signal::Metrics, &export.encode_to_vec(), &session(), whole).unwrap();
         let export = ExportMetricsServiceRequest::decode(stamped.as_slice()).unwrap();
         let resource = attributes(
             &export.resource_metrics[0]
@@ -458,7 +533,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let stamped = stamp(Signal::Logs, &export.encode_to_vec(), &session()).unwrap();
+        let stamped = stamp(Signal::Logs, &export.encode_to_vec(), &session(), whole).unwrap();
         let export = ExportLogsServiceRequest::decode(stamped.as_slice()).unwrap();
         let resource = &export.resource_logs[0];
         assert_eq!(
@@ -498,7 +573,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let stamped = stamp(Signal::Traces, &export.encode_to_vec(), &session()).unwrap();
+        let stamped = stamp(Signal::Traces, &export.encode_to_vec(), &session(), whole).unwrap();
         let export = ExportTraceServiceRequest::decode(stamped.as_slice()).unwrap();
         let resource = &export.resource_spans[0];
         assert!(
@@ -514,6 +589,14 @@ mod tests {
 
     #[test]
     fn what_isnt_otlp_protobuf_is_refused() {
-        assert!(stamp(Signal::Metrics, b"{\"resourceMetrics\": []}", &session()).is_err());
+        assert!(
+            stamp(
+                Signal::Metrics,
+                b"{\"resourceMetrics\": []}",
+                &session(),
+                whole
+            )
+            .is_err()
+        );
     }
 }

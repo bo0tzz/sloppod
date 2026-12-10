@@ -236,7 +236,9 @@ impl Authorization for Authorizer {
         &self,
         request: Request<CheckRequest>,
     ) -> Result<Response<CheckResponse>, Status> {
-        Ok(Response::new(self.decide(request.into_inner()).await))
+        let response = self.decide(request.into_inner()).await;
+        crate::metrics::decided(matches!(response.http_response, Some(HttpResponse::Ok(_))));
+        Ok(Response::new(response))
     }
 }
 
@@ -300,6 +302,16 @@ mod tests {
         assert_eq!(http.body, "");
         assert_eq!(http.raw_body, b"{\"a\":1}");
         assert_eq!(destination(&check), Some("140.82.112.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn no_refusal_uses_the_status_of_an_authorizer_that_cant_be_asked() {
+        // The listener rewrites that status, as Envoy's own, to say the authorizer is down.
+        let code = |status| deny_with(status, "no", None).http_response;
+        let Some(HttpResponse::Denied(denied)) = code(sloppod_enforcer::AUTHZ_UNAVAILABLE) else {
+            panic!("not a denial");
+        };
+        assert_eq!(denied.status.unwrap().code, 403);
     }
 
     #[test]

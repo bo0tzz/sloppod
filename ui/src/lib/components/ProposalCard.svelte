@@ -27,8 +27,13 @@
       login?: string;
       description?: string;
       expires_at?: string | null;
+      capability?: string;
+      params?: { host?: string };
     },
   );
+  /** For a request for a `host`: whether it's for all the user's sessions rather than this one. */
+  const hostRequest = $derived(grantRequest && payload.capability === 'host');
+  let everywhere = $state(false);
   /** For a grant request: whether it's granted for good, rather than until the expiry the session asked for. */
   let forGood = $state(false);
   /** For acting as the user: the GitHub tokens to pick from, and the one picked (the agent's suggestion at first). */
@@ -58,9 +63,11 @@
       const edits =
         actAsOwner && credential !== payload.credential
           ? { credential }
-          : grantRequest && forGood && payload.expires_at
-            ? { expires_at: null }
-            : {};
+          : hostRequest && everywhere
+            ? { scope: 'owner' as const }
+            : grantRequest && forGood && payload.expires_at
+              ? { expires_at: null }
+              : {};
       onChange(verdict === 'approve' ? await api.approveProposal(proposal.id, edits, proposal.version) : await api.rejectProposal(proposal.id));
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
@@ -134,14 +141,24 @@
       {#if payload.description}
         <p class="text-muted text-xs" data-testid="proposal-grant-description">{payload.description}</p>
       {/if}
-      {#if payload.expires_at}
+      {#if hostRequest}
+        <label class="text-muted flex items-center gap-2 text-xs" data-testid="proposal-host-scope">
+          <input type="checkbox" bind:checked={everywhere} />
+          For all your sessions, not just this one: listed under Hosts in Settings, and it doesn't run out
+        </label>
+      {/if}
+      {#if payload.expires_at && !everywhere}
         <label class="text-muted flex items-center gap-2 text-xs" data-testid="proposal-grant-expiry">
           <input type="checkbox" bind:checked={forGood} />
           Without the expiry it asked for ({new Date(payload.expires_at).toLocaleString()})
         </label>
       {/if}
       <p class="text-muted text-xs">
-        Approving grants it to the session at once; you can revoke it from its grants list.
+        {#if everywhere}
+          Approving lets all your sessions reach it at once; you can remove it under Hosts in Settings.
+        {:else}
+          Approving grants it to the session at once; you can revoke it from its grants list.
+        {/if}
       </p>
     {:else}
       <p class="text-muted text-xs">

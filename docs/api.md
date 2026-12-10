@@ -52,7 +52,7 @@ DELETE /api/v1/previews/logins -> 204  ends all of the user's preview logins, an
 POST   /api/v1/sessions/{id}/archive -> Session    parks it if it isn't (409 during a turn) and archives it once its pod is gone (ADR 25): its Sandbox and volume, keys and egress policy go, and its transcript, grants and proposals stay; `archiving` is true until then. Pinned or with work unpushed, it's archived all the same: the web UI warns first; no-op for one archived already
 POST   /api/v1/sessions/{id}/repos  -> Session     body: {repo: string, credential?: string}; grants write access to another repository and tells the agent (no-op if it has it); with `credential`, one of the user's `github-user` tokens, the session acts on it with that token (see below)
 POST   /api/v1/sessions/{id}/history/verify -> Session; the owner's word that a session from before migration 0048 (#506) held no repositories but the ones it names, which opens its history to the `history` tools of their other sessions; 409 if it wasn't waiting for it
-POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
+POST   /api/v1/sessions/{id}/grants -> Session (201) body: {capability, expires_at?, params?}; grants model, github, packages, docs, history, subsessions or codex, `work` with `params: {graph, level?}` (one of the user's work graphs, at `read`, `track` (the default) or `plan`; one grant per graph), `branch` with `params: {repo, branch, force?}` (a branch other than the session's own on a repository it can push to, which it may push from then on; with `force: true` it may also rewrite its history; one grant per branch, see the `sloppod.grant.request` kind), `host` with `params: {host}` (one host the session reaches directly, see Hosts below; one grant per host), or one of the user's own capabilities by name (below), or an offered server with `params: {offered}` (below); 409 if the session has it
 PATCH  /api/v1/sessions/{id}/grants/{grant} -> Session  body: {expires_at?: string | null, narrow?: true, credentials?: string[]}; changes when it runs out (null: never), narrows it (a repository it can push to becomes read only), or, for a `model` or `codex` grant, sets the accounts it acts with, in order (below)
 DELETE /api/v1/sessions/{id}/grants/{grant} -> Session  revokes it
 PUT    /api/v1/sessions/{id}/review -> Session     body: {review: "off" | "required"}
@@ -286,7 +286,7 @@ type Phase =
 
 `POST /api/v1/sessions` derives the repository and grants before it returns.
 The owner changes a session's grants while it runs ([ADR 2](adr/0002-capabilities.md)): grant a capability it lacks, change when one runs out, narrow it, or revoke it.
-A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`) is applied again, and the agent is told what changed.
+A grant that has run out or been revoked stops counting at once, wherever the session's grants are read (the authorizer reads them on every request); egress that depends on grants (direct access to package hosts with `packages`, and to a `host` grant's host) is applied again, and the agent is told what changed.
 A minute's sweep removes grants that have run out and tells their agents.
 Memory can't be granted mid-session, since its key is minted when the pod is placed.
 An agent gets its MCP servers when its session starts, so when a grant change gives the session other ones (`docs`, or a capability the user defined, granted, revoked or run out), the runtime restarts the agent in its pod once the session is quiet: no turn, nothing queued, no open request and none of its commands running by a report from after its last turn ended, so a busy one shortly after its turn ends.
@@ -643,6 +643,11 @@ Kinds:
   One held without force can be asked for again with it, which raises it in place: the payload's `raises` is the id of the grant the session holds as it asks (`null` for a new grant), and approving fails if that grant was revoked, ran out or changed meanwhile.
   No standing approval covers `branch` (`400` for one naming it): each request waits for the user.
   A session holds one grant per branch.
+  A `host` request (#95) names `{host}`, checked as Hosts below says, and its payload adds `scope`: `session` as asked, or `owner`, which only the user's approval sets (edit `{scope}`).
+  With `session`, approving grants the session `host` like any other grant (one per host, so a host it holds already fails).
+  With `owner`, it adds the host to the user's hosts for all their sessions instead (no grant, no expiry: the edit clears `expires_at`), and the result has `owner_hosts_changed: true`, after which every acting session of the user's has its egress applied again.
+  Refused when proposed, besides held: a host the user's sessions all reach already.
+  A standing approval naming `host` approves requests as asked, for the session only.
 - `sloppod.skill.save`: a skill for the user's skills (Skills, below), proposed with `propose_skill`; payload `{name, description, reason, git, files, contents, replaces}`, `files` the file list (`{path, size, executable}`), and either `contents`, the files the session wrote into the proposal (as `SkillFile`s, at most 1 MiB together, since every list of proposals carries the payload), or `git`, a directory of a GitHub repository pinned to the commit its `ref` named when it was proposed (`{repo, path, commit}`).
   Validated when proposed by the rules Settings applies, so one they refuse is refused at once with why, as is one the same as the user's skill of that name.
   `replaces` is the id of the user's skill of its name when it was proposed, which makes it an update of that skill; `null` for a new one.
@@ -867,7 +872,7 @@ If it was claimed before, that attempt may have acted.
 Then what GitHub refuses to repeat is done again (an open pull request from the same head into the same base is reused), but issues and comments aren't posted again, since the cut-off attempt's request may still land.
 Each one a proposal posts carries a hidden marker (`<!-- sloppod:proposal/<id>/<n> -->`, the proposal and the item's position in it): one found by it, however long ago and whatever else says the same, counts as done, and one not found fails with "it may have been filed already …; check" (for a comment, "its comment may have been posted already"), for the user to propose again or not.
 Approving with edits changes the payload first: `github.pr.create` takes `{title?, body?, auto_merge?}`; `github.stack.create` takes `{pull_requests?: {title?, body?}[], auto_merge?}`, the pull requests' edits by position; `github.issue.create` takes `{issues}`, the issues to file, so leaving one out drops it; `github.issue.update` and `github.pr.update` take `{updates}` the same way; `github.pr.merge` takes no edits.
-`sloppod.repo.grant` takes no edits; `sloppod.repo.act_as_owner` takes `{credential}`; `sloppod.grant.request` takes `{expires_at}`; `sloppod.skill.save` takes no edits.
+`sloppod.repo.grant` takes no edits; `sloppod.repo.act_as_owner` takes `{credential}`; `sloppod.grant.request` takes `{expires_at}`, and for a `host` `{scope}` (`session` or `owner`, which clears `expires_at`); `sloppod.skill.save` takes no edits.
 A proposal's status only moves forward (`in_review` and `changes_requested`, back and forth between review rounds; then `pending`, which goes back to `in_review` when a reviewed change moved by itself (#141), or to `changes_requested` when the user asks for changes (#52); then `approved` or `rejected`; then `executed` or `failed`), so a UI can ignore a copy, e.g. from a slow refetch, that is behind the one it has.
 Undecided proposals, in review or not, can be withdrawn.
 
@@ -894,6 +899,29 @@ type StandingApproval = {
   expires_at?: string;   // RFC 3339; absent means until revoked
   created_at: string;
   excluded_paths?: string[];  // paths it leaves out, e.g. "docs/adr/"; absent leaves out none
+};
+```
+
+### Hosts
+
+What sessions reach directly, without the authorizer and without credentials, on ports 443 and 80 ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md), 2026-12-10, #95): the deployment's package hosts (`SLOPPOD_DIRECT_HOSTS`, the chart's `session.directHosts`, or the built-in list without it) for a session holding `packages`; the user's own hosts, for all their sessions whatever they hold; and the host of each `host` grant a session holds.
+A sub-session gets its parent's `host` grants only when the parent names `host` among the grants it passes on, since the child's copy outlives a revoke of the parent's.
+Every acting session of the user's has its egress applied again when their hosts change, so a host added reaches them at once and one removed is refused again at once, unless a session holds a `host` grant of it, which is revoked from its grants list like any other.
+A host is one name: lowercase letters, digits and dashes in at least two labels (stored lowercase, without a trailing dot), not a URL, port, pattern or address; not a name only a local network or the cluster answers (ending in `.local`, `.localhost`, `.internal`, `.svc`, `.home`, `.lan` or `.arpa`, or under the cluster's domain, `SLOPPOD_CLUSTER_DOMAIN`); and not one a request policy handles (GitHub's, the model APIs'), which is reached through its capability with its credentials.
+Those are `400`.
+A host a policy handles is never applied as a direct one, whatever was stored.
+
+```
+GET    /api/v1/hosts           -> {packages: string[], own: OwnerHost[]}   the deployment's package hosts, and the user's
+POST   /api/v1/hosts           -> OwnerHost[] (201)    body: {host}; adds one for all the user's sessions; 409 if it's there
+DELETE /api/v1/hosts/{host}    -> 204                  removes one; 404 if it isn't the user's
+```
+
+```ts
+type OwnerHost = {
+  host: string;
+  proposal_id: string | null;  // the grant request it was approved from, if it was
+  added_at: string;
 };
 ```
 
@@ -1861,7 +1889,7 @@ A check is a WebAssembly module of the session's that the runtime runs on a sche
   Its first run is made as the wait is set, and the result says how it went: what it said (one that already says to wake doesn't fire the wait: the agent is told, and the next run fires it if it still says so), or why it failed, which counts as the first failure.
 - **Requests.**
   The module's HTTP is its PDK's own (`Http.request` in JS, `extism_pdk::http::request` in Rust), with the runtime's functions in place of Extism's: each request is decided by the same decision as the session pod's egress (the authorizer, ADR 11, `authz::decide`) and goes out with the headers it sets, credentials included, so a check reaches what the session's pod could and nothing else.
-  The deployment's package hosts (`directHosts`) are reached without credentials when the session holds `packages`, as its pod would.
+  The hosts its pod reaches directly (Hosts, above: the package hosts with `packages`, the user's, its `host` grants') are reached without credentials, as its pod would.
   On top of what the pod is held to: https only, on port 443, to a public address (the name is resolved, decided and connected to as that address, so it can't move in between), redirects returned rather than followed, a request body of up to 1 MB, at most `session.waits.checks.requests` (10) requests a run and `session.waits.checks.responseKiB` (1024) of each answer.
   A request the decision refuses fails the run with sloppod's reason.
   A parked session's checks are decided as a running one's are; a stopped or deleted one's are refused.
@@ -1966,7 +1994,8 @@ The agent reaches them through its supervisor, which serves them on localhost an
   - `request_repository {repo, reason}` creates a `sloppod.repo.grant` proposal; a sub-session can't, as it works only where its parent can push, and is told to say in its report that it needs the repository.
     A refusal for a repository the session can't push to, and `list_grants`, point to this tool only where the session can use it.
   - `request_grant {capability, params?, reason, expires_in?}` creates a `sloppod.grant.request` proposal for a capability the session lacks, `expires_in` in hours; refused as that kind says.
-    `list_grants` lists, after what the session holds, what it could ask for this way: each requestable built-in it lacks (those needing a credential only when the user has one), with what it reaches (`packages`, its hosts, `SLOPPOD_DIRECT_HOSTS`), each of the user's work graphs it doesn't hold at `plan`, with the params to give, a `branch` line with its params when the session can push to a repository, and the user's own capabilities it lacks.
+    `list_grants` lists, after what the session holds, what it could ask for this way: each requestable built-in it lacks (those needing a credential only when the user has one), with what it reaches (`packages`, its hosts, `SLOPPOD_DIRECT_HOSTS`), a `host` line with its params, each of the user's work graphs it doesn't hold at `plan`, with the params to give, a `branch` line with its params when the session can push to a repository, and the user's own capabilities it lacks.
+    Among what it holds, it lists the user's hosts for all their sessions (Hosts, above).
     A host that isn't granted fails at its DNS lookup, which can't say why, so a session's instructions say a host that doesn't resolve is blocked, and to ask for what reaches it with `list_grants` and `request_grant`.
   - `propose_skill {files?: {path, content, executable?}[], git?: {repo, path?, ref?}, reason}` creates a `sloppod.skill.save` proposal: a skill the session wrote, or a directory of a repository (one it pushed to its session branch, say), for the user to add to their skills or, by its name, to update one of theirs with.
   - `request_owner_identity {repo, reason}` creates a `sloppod.repo.act_as_owner` proposal, to act on a repository with one of the user's GitHub tokens ([ADR 29](adr/0029-grants-name-their-credential.md)); refused for a sub-session, when the user has no token, when none reaches the repository, or when the session already acts as the user there.
