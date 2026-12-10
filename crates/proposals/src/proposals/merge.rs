@@ -141,7 +141,7 @@ impl ProposalKind for Merge {
         let app = self.app(session, repo).await?;
         let mut result = set_to_merge(&app, &*self.pushes, payload, SETTLING).await?;
         let head = payload["head"].as_str().unwrap_or_default();
-        result["watch_head"] = json!(watches_head(session, repo, head));
+        result["watch_head"] = json!(result["merged"] != true && watches_head(session, repo, head));
         Ok(result)
     }
 }
@@ -397,10 +397,21 @@ pub async fn set_to_merge(
                 approved,
                 pushes,
                 since,
+                true,
             )
             .await
             .map_err(err)?;
         match held {
+            // Merged at `approved` already: its base was read just before, and a merged pull request can't be
+            // retargeted.
+            Held::Merged => {
+                result["merged"] = json!(true);
+                result["message"] = json!(format!(
+                    "{} merged: its required checks had already passed.",
+                    pull["html_url"].as_str().unwrap_or_default()
+                ));
+                return Ok(result);
+            }
             Held::Enabled => {
                 // GitHub pins the head it merges, not the base: one retargeted meanwhile, or whose base can't be read
                 // again, has it turned off again.
