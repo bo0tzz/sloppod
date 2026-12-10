@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use sloppod_contracts::{Decision, HttpRequest, header_ops};
 use tonic::{Request, Response, Status};
 
-use crate::{AppState, db, sent_links};
+use crate::{AppState, db, events, sent_links};
 
 mod ext_authz;
 
@@ -209,7 +209,11 @@ pub async fn decide(
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow")
         }
         Decision::Deny { status, .. } => {
-            tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, "deny")
+            tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, "deny");
+            state.events.emit(
+                session.id,
+                events::egress_denied(host, &request.method, request.path_only(), *status),
+            );
         }
     }
     decision

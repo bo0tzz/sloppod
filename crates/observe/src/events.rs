@@ -1,7 +1,7 @@
 //! What only sloppod knows, as it happens (#487): turn-end judgements, proposals and their reviews, pull requests'
 //! checks and merges, sub-sessions' reports, and sessions parking, waking, restarting, waiting for room and growing
 //! their volumes, autopilot's pacing at each pass, and accounts' quota windows starting over and their limits starting
-//! and ending. Each is an OTel log event to where the deployment collects
+//! and ending, requests from sessions the authorizer refused, and the runtime starting. Each is an OTel log event to where the deployment collects
 //! logs, carrying the attributes of the session it's about (the same keys its agent's telemetry has), and a count in `sloppod.events` to where it collects
 //! metrics, by the event's name and its few-valued attributes. Postgres keeps proposals, reviews and transcripts
 //! already, so nothing here is stored twice.
@@ -332,6 +332,27 @@ pub fn fell_back(kind: &str, from: Uuid, to: Uuid) -> Event {
         .label("sloppod.credential.to", to.to_string())
 }
 
+/// The runtime started: a deploy marker, about no session, labelled by its version and the versions of the texts it
+/// gives agents.
+pub fn runtime_started(texts: &Texts) -> Event {
+    let mut event = Event::new("sloppod.runtime.started")
+        .label("sloppod.prompt.judge", texts.judge.clone())
+        .label("sloppod.prompt.review", texts.review.clone());
+    for (key, value) in texts.resource() {
+        event = event.label(key, value);
+    }
+    event
+}
+
+/// A request from a session that the authorizer refused, with the status it answered. The path stays off the count.
+pub fn egress_denied(host: &str, method: &str, path: &str, status: u16) -> Event {
+    Event::new("sloppod.egress.denied")
+        .label("sloppod.egress.host", host.to_owned())
+        .label("sloppod.egress.method", method.to_owned())
+        .label("sloppod.egress.status", i64::from(status))
+        .detail("sloppod.egress.path", path.to_owned())
+}
+
 /// Where events go: nowhere when the deployment collects neither logs nor metrics. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct Events(Option<Arc<Sink>>);
@@ -611,6 +632,57 @@ mod tests {
             .expect("the judgement is counted");
         assert_eq!(judged.0["sloppod.prompt.judge"], "1a1a");
     }
+
+    #[test]
+    fn a_runtime_start_carries_its_version_and_texts_and_a_denial_keeps_its_path_off_the_count() {
+        let texts = Texts {
+            session: "5e55".into(),
+            tools: "7001".into(),
+            judge: "1a1a".into(),
+            review: "2b2b".into(),
+            version: Some("v1.0.0".into()),
+        };
+        let started = runtime_started(&texts);
+        let labels: HashMap<String, String> = started
+            .labels
+            .iter()
+            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+            .collect();
+        assert_eq!(
+            labels,
+            HashMap::from(
+                [
+                    ("sloppod.version", "v1.0.0"),
+                    ("sloppod.prompt.session", "5e55"),
+                    ("sloppod.prompt.tools", "7001"),
+                    ("sloppod.prompt.judge", "1a1a"),
+                    ("sloppod.prompt.review", "2b2b"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            )
+        );
+        let unversioned = runtime_started(&Texts::default()).attributes();
+        assert!(!unversioned.contains_key("sloppod.version"));
+
+        let denied = egress_denied("example.com", "POST", "/a/b", 403);
+        let labels: Vec<_> = denied.labels.iter().map(|kv| kv.key.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "sloppod.egress.host",
+                "sloppod.egress.method",
+                "sloppod.egress.status"
+            ]
+        );
+        assert_eq!(
+            denied.attributes()["sloppod.egress.path"],
+            Value::from("/a/b")
+        );
+        assert_eq!(
+            denied.attributes()["sloppod.egress.status"],
+            Value::I64(403)
+        );
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -725,6 +797,7 @@ pub mod test_util {
             review: "2b2b".into(),
             version: Some("v1.0.0".into()),
         });
+        let started = runtime_started(&texts);
         let events = Events::with(
             db,
             texts,
@@ -755,12 +828,14 @@ pub mod test_util {
             unschedulable(&["cpu".to_owned()], "short of cpu".to_owned()),
             volume_grown(1, 2),
             fell_back("claude", id, id),
+            egress_denied("example.com", "GET", "/x", 403),
         ] {
             events.record(session, event).await;
         }
         for event in unattached {
             events.emit_unattached(event);
         }
+        events.emit_unattached(started);
         events.emit_unattached(quota_reset("dev", id, "claude", "Work", "five_hour"));
         events.emit_unattached(quota_limited(
             "dev",

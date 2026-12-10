@@ -200,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
     let meters = metrics::provider(&config);
     let texts = Arc::new(texts::registry(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
+    events.emit_unattached(events::runtime_started(&texts));
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     replicas::register(&db, replica, config.pod_ip).await;
     let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
