@@ -555,7 +555,7 @@ spec:
           port: 8082
 ```
 
-- **The gateway's cookies stay host-only, with `__Host-` names.** Preview hosts are same-site with the UI. A cookie the gateway sets for a parent domain (`cookieDomain`) would reach preview hosts, and with them the app a session serves, so leave `cookieDomain` unset. A preview can also set a cookie for the shared parent domain, which the browser then sends to the UI, so it could plant one named like the gateway's and disrupt or fix the user's login. Browsers refuse a `__Host-` cookie that names a domain, so a prefixed name can't be planted from a sibling host. With Envoy Gateway, name every OIDC cookie that way:
+- **The gateway's cookies stay host-only, with `__Host-` names.** Preview hosts are same-site with the UI. A cookie the gateway sets for a parent domain (`cookieDomain`) would reach preview hosts, and with them the app a session serves, so leave `cookieDomain` unset. A preview can also set a cookie for the shared parent domain, which the browser then sends to the UI, so it could plant one named like the gateway's and disrupt or fix the user's login. Browsers refuse a `__Host-` cookie that names a domain, so a prefixed name can't be planted from a sibling host. With Envoy Gateway, name the OIDC cookies that hold the login that way:
 
 ```yaml
   oidc:
@@ -565,9 +565,9 @@ spec:
       refreshToken: __Host-RefreshToken-sloppod
       oauthHmac: __Host-OauthHMAC-sloppod
       oauthExpires: __Host-OauthExpires-sloppod
-      oauthNonce: __Host-OauthNonce-sloppod
-      codeVerifier: __Host-CodeVerifier-sloppod
 ```
+
+Leave out `oauthNonce` and `codeVerifier`, so they keep Envoy Gateway's default names. They can't be protected this way: Envoy sets them with `Path=/oauth2/callback`, and browsers drop a `__Host-` cookie whose path isn't `/`. With the prefix on them, every login fails at the callback: Envoy answers `401` "OAuth flow failed" and logs "CSRF token validation failed". They only carry the round trip to the provider, not the login itself. A bad cookie name isn't caught when the `SecurityPolicy` is applied, only at the next login, so log in once after changing them.
 
 On a gateway without `forwardIDToken`, `auth.oidc.tokenCookie` is then `__Host-IdToken-sloppod`. Renaming the cookies logs everyone out once.
 
