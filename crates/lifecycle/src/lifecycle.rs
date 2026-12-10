@@ -1146,7 +1146,7 @@ enum By {
 /// Whether a wake `by` gets past autopilot's hold (ADR 32). Once its run has ended, only the owner or the next run wakes
 /// a session, and news waits for then; but news about its own work (a pull request it opened or set to merge, its
 /// proposal decided) wakes it anyway (the note of 2026-12-10), and the session stays held. Asked once the session is
-/// sure to wake otherwise, so only a wake that happens is counted.
+/// sure to wake otherwise, so only a wake that's attempted is counted.
 async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Result<bool> {
     if !matches!(by, By::News | By::OwnWork) || !sloppod_db::autopilot::held(db, id).await? {
         return Ok(true);
