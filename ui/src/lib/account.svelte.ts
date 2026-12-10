@@ -10,6 +10,8 @@ class Account {
   version = $state<string | null>(null);
   /** The commit or release tag the runtime was built from. */
   build = $state<string | null>(null);
+  /** Whether the deployment has a preview domain (ADR 34): ports and the pane for shown files need one. */
+  previews = $state(false);
   #loaded = false;
   #watching = false;
   #inFlight = false;
@@ -44,10 +46,11 @@ class Account {
     this.#inFlight = true;
     api
       .me()
-      .then(({ user, version, build }) => {
+      .then(({ user, version, build, previews }) => {
         this.user = user;
         this.version = version;
         this.build = build;
+        this.previews = previews ?? false;
         this.#loaded = true;
       })
       .catch(() => {})

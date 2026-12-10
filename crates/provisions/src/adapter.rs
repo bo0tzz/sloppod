@@ -302,7 +302,7 @@ const ASYNC: &str = "\n# Working asynchronously\n\
     - What you write before a tool call may reach the user only as a short summary. Put what they must read (an \
     answer, a finding, what waits on them) in your turn's last message, after your last tool call: make the \
     closing calls first, then write it.\n\
-    - To show the user a file (a screenshot, a chart, a page you built), call `show_user`.\n\
+    - To show the user a file (a screenshot, a chart, a page you built) or a port you serve, call `show_user`.\n\
     - If you have `name_session`, nobody chose this session's title: once you've established what it's about, name \
     it, so the user finds it in their list.\n\
     - If you have `set_status`, it's the line the user reads on this session's card to know what it's working on \
