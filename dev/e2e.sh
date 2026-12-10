@@ -1,4 +1,4 @@
-grep -Eq 'mount=ro(,|$)' <<<"$out" || fail "the tool store isn't mounted read-only"#!/usr/bin/env bash
+#!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the

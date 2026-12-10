@@ -131,7 +131,7 @@ pub fn build_view(store: &Path, home: &Path, hidden: &[PathBuf]) -> anyhow::Resu
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
         let old = entry.file_name();
-        if old.to_string_lossy() != name && old.to_string_lossy().starts_with("tool-store-") {
+        if old.to_string_lossy() != name && generated(&old.to_string_lossy()) {
             let path = entry.path();
             let removed = if entry.file_type()?.is_dir() {
                 std::fs::remove_dir_all(&path)
@@ -144,6 +144,13 @@ pub fn build_view(store: &Path, home: &Path, hidden: &[PathBuf]) -> anyhow::Resu
         }
     }
     Ok(())
+}
+
+/// Whether `name` is one [`build_view`] makes: a view (`tool-store-<uuid>`) or the link it swaps in (`<view>.link`).
+fn generated(name: &str) -> bool {
+    let name = name.strip_suffix(".link").unwrap_or(name);
+    name.strip_prefix("tool-store-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Links the store's rust toolchains into the session's own `RUSTUP_HOME`, and rustup's proxies in its `CARGO_HOME`
@@ -201,7 +208,12 @@ pub fn request(dir: &Path, platform: &str) -> anyhow::Result<InstallRequest> {
     let read = |name: &str| {
         std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name}"))
     };
-    let mut tools = toml::Table::new();
+    // `.tool-versions` first: mise reads it before, and below, every `mise.toml`.
+    let mut tools = match std::fs::read_to_string(dir.join(".tool-versions")) {
+        Ok(file) => tool_versions(&file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(e).context("reading .tool-versions"),
+    };
     for name in MISE_CONFIGS.iter().filter(|name| dir.join(name).is_file()) {
         let config: toml::Table =
             toml::from_str(&read(name)?).with_context(|| format!("{name} doesn't parse"))?;
@@ -224,6 +236,26 @@ pub fn request(dir: &Path, platform: &str) -> anyhow::Result<InstallRequest> {
             .then(|| read("rust-toolchain.toml"))
             .transpose()?,
     })
+}
+
+/// A `.tool-versions` file's tools as `[tools]` has them: `tool version...` per line, with `#` comments.
+fn tool_versions(file: &str) -> toml::Table {
+    let mut tools = toml::Table::new();
+    for line in file.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let Some(tool) = words.next() else {
+            continue;
+        };
+        let versions: Vec<toml::Value> = words.map(|v| toml::Value::String(v.to_owned())).collect();
+        let value = match <[_; 1]>::try_from(versions) {
+            Ok([one]) => one,
+            Err(versions) if versions.is_empty() => continue,
+            Err(versions) => toml::Value::Array(versions),
+        };
+        tools.insert(tool.to_owned(), value);
+    }
+    tools
 }
 
 /// What the session is told of an answer: nothing when every tool is there, else why each that isn't, isn't.
@@ -511,6 +543,57 @@ mod tests {
         assert_eq!(views.len(), 1, "{views:?}");
     }
 
+    #[test]
+    fn only_the_views_it_made_are_cleared() {
+        let root = scratch();
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let home = root.join("home");
+        let parent = view_path(&home).parent().unwrap().to_owned();
+        std::fs::create_dir_all(parent.join("tool-store-mine")).unwrap();
+        build_view(&store, &home, &[]).unwrap();
+        build_view(&store, &home, &[]).unwrap();
+        let names = names(&parent);
+        assert!(names.contains(&"tool-store-mine".to_owned()), "{names:?}");
+        assert_eq!(
+            names.len(),
+            3,
+            "the link, the current view and what it didn't make: {names:?}"
+        );
+        assert!(!generated("tool-store-mine"));
+        assert!(generated(&format!(
+            "tool-store-{}",
+            Uuid::new_v4().simple()
+        )));
+        assert!(generated(&format!(
+            "tool-store-{}.link",
+            Uuid::new_v4().simple()
+        )));
+    }
+
+    #[test]
+    fn the_request_takes_tool_versions_below_every_mise_toml() {
+        let dir = scratch();
+        std::fs::write(dir.join("mise.lock"), "lockfile_version = 4\n").unwrap();
+        std::fs::write(
+            dir.join(".tool-versions"),
+            "# pinned\njq 1.6\nyq 4.44.1 4.40.0  # two\n\nshellcheck 0.10.0\n",
+        )
+        .unwrap();
+        let only = request(&dir, "linux-x64").unwrap();
+        assert_eq!(
+            toml::from_str::<toml::Table>(&only.mise_toml).unwrap(),
+            toml::from_str::<toml::Table>(
+                "[tools]\njq = \"1.6\"\nyq = [\"4.44.1\", \"4.40.0\"]\nshellcheck = \"0.10.0\"\n"
+            )
+            .unwrap()
+        );
+        std::fs::write(dir.join("mise.toml"), "[tools]\njq = \"1.7.1\"\n").unwrap();
+        let both = request(&dir, "linux-x64").unwrap();
+        let tools: toml::Table = toml::from_str(&both.mise_toml).unwrap();
+        assert_eq!(tools["tools"]["jq"].as_str(), Some("1.7.1"));
+        assert_eq!(tools["tools"]["shellcheck"].as_str(), Some("0.10.0"));
+    }
     #[test]
     fn the_request_merges_the_tools_of_every_config_as_mise_reads_them() {
         let dir = scratch();
