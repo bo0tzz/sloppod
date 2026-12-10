@@ -400,8 +400,12 @@ struct LiveState {
     /// Prompts taken from the queue, and notices, on their way to the agent: kept in the stored queue until the
     /// request carrying them is answered, so a restart before then doesn't lose them (#237).
     in_flight: Vec<Held>,
-    /// For an agent a runtime restart cut off, if it has to be launched again rather than attached to.
+    /// For an agent a runtime restart cut off, or its owner restarted in its turn, if it has to be launched again
+    /// rather than attached to.
     restart_notice: Option<String>,
+    /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then
+    /// (`RestartRefused`).
+    restart_asked: bool,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -1406,8 +1410,17 @@ impl Hub {
     /// Saves the session's phase and tells its UIs, or says why it couldn't.
     pub async fn save_phase(&self, id: Uuid, phase: Phase) -> sqlx::Result<()> {
         // A turn that starts, or carries on after a question, starts its quiet afresh (`Session::heard_at`).
-        if phase == Phase::Working {
-            self.live(id).heard(self.now(), true);
+        self.save_phase_as(id, phase, phase == Phase::Working).await
+    }
+
+    /// [`Hub::save_phase`], starting the turn's quiet afresh if `fresh`; otherwise it's kept, or begins now if this
+    /// runtime knows of none.
+    async fn save_phase_as(&self, id: Uuid, phase: Phase, fresh: bool) -> sqlx::Result<()> {
+        let live = self.live(id);
+        if fresh
+            || (phase == Phase::Working && live.heard_shown.lock().expect("hub lock").is_none())
+        {
+            live.heard(self.now(), true);
         }
         // A phase goes out at once; live fields that can't be stored yet follow within a second.
         self.store_live(id).await;
@@ -1816,12 +1829,38 @@ impl Hub {
         state.background.in_process(Instant::now())
     }
 
+    /// The supervisor refused the owner's restart (`RestartInTurn`), as these of the agent's commands run: the agent
+    /// goes on, so the notice for the next one goes.
+    pub async fn restart_refused(
+        &self,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        running: usize,
+        lines: Vec<String>,
+    ) {
+        {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if std::mem::take(&mut state.restart_asked) {
+                state.restart_notice = None;
+            }
+        }
+        tracing::info!(session = %id, running, "the supervisor kept the agent its owner restarted: its commands run");
+        self.set_commands(id, agent, running, lines).await;
+    }
+
     pub async fn set_restart_notice(&self, id: Uuid, notice: String) {
-        self.live(id).state.lock().await.restart_notice = Some(notice);
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.restart_notice = Some(notice);
+        state.restart_asked = false;
     }
 
     pub async fn take_restart_notice(&self, id: Uuid) -> Option<String> {
-        self.live(id).state.lock().await.restart_notice.take()
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.restart_asked = false;
+        state.restart_notice.take()
     }
 
     /// Notes that the agent is told its pod's container ended `at`, and says whether that's news: a container end is
@@ -1947,7 +1986,10 @@ impl Hub {
                     {
                         state.stopped_prompt = Some((agent.clone(), request));
                     }
-                    self.set_phase(id, Phase::Working).await;
+                    // The same turn goes on: the link coming back isn't word from the agent.
+                    if let Err(e) = self.save_phase_as(id, Phase::Working, false).await {
+                        tracing::error!(session = %id, error = %e, "setting phase");
+                    }
                 }
                 let (hub, agent) = (self.clone(), agent.clone());
                 tokio::spawn(async move {
@@ -4890,10 +4932,55 @@ impl Hub {
             let Some(agent) = agent else {
                 anyhow::bail!("the session has no agent");
             };
-            agent.restart();
+            if !agent.restart() {
+                anyhow::bail!("the agent's link has gone");
+            }
             Ok(())
         })
         .await
+    }
+
+    /// Restarts the agent in its pod in the middle of its turn, as its owner asks when it has gone quiet: one that has
+    /// stopped answering may not take a cancel either. The agent loads the session again and is told `notice`; the
+    /// turn's messages go to it again, as after a runtime restart, since it may not have taken them. Refused, with why,
+    /// without a running turn, an agent whose supervisor restarts it, or a count from that supervisor of none of the
+    /// agent's commands running: the supervisor stops only the agent's own process, and a command it leaves behind
+    /// would go on beside the next agent.
+    pub async fn restart_turn(&self, id: Uuid, notice: String) -> Result<(), &'static str> {
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        if !state.turn_running {
+            return Err("no turn is running");
+        }
+        let Some(agent) = state.agent.clone() else {
+            return Err("the session's agent isn't linked");
+        };
+        if !agent.restarts_in_turn() {
+            return Err(
+                "the session's pod is too old to restart its agent; it gets a newer one when it's next recreated",
+            );
+        }
+        if live.running_commands() != Some(0) {
+            return Err(
+                "the agent's commands are running, or its supervisor hasn't said whether they are",
+            );
+        }
+        // A command it started since it was last heard from (as a tool call), or since its turn started or carried
+        // on, may not be in the count yet.
+        let heard = (*live.heard_at.lock().expect("hub lock"))
+            .max(*live.heard_shown.lock().expect("hub lock"));
+        if heard.is_some_and(|at| self.now() - at < settle_after()) {
+            return Err(
+                "the agent was heard from just now; the count of its commands may not cover what it started",
+            );
+        }
+        if !agent.restart_in_turn() {
+            return Err("the session's agent isn't linked");
+        }
+        tracing::info!(session = %id, "restarting the agent in its turn, as its owner asked");
+        state.restart_notice = Some(notice);
+        state.restart_asked = true;
+        Ok(())
     }
 
     /// Restarts a quiet session's agent like [`Hub::restart_agent`] if it's out of date for `servers`, the MCP servers

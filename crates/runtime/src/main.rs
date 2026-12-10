@@ -288,7 +288,15 @@ async fn main() -> anyhow::Result<()> {
     let limited = state.clone();
     state.hub.set_limit_hit(Arc::new(move |id| {
         let state = limited.clone();
-        Box::pin(async move { limits::hit(&state, id).await })
+        Box::pin(async move {
+            let next = limits::hit(&state, id).await;
+            if let limits::Next::Wait(reset) = next
+                && let Err(e) = autopilot::digest::limited(&state.db, id, limits::wait_until(reset, chrono::Utc::now())).await
+            {
+                tracing::warn!(session = %id, error = %e, "recording that a digest session hit its usage limit");
+            }
+            next
+        })
     }));
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
@@ -509,7 +517,7 @@ async fn main() -> anyhow::Result<()> {
         .semantic
         .clone()
         .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
-    metrics::start(&state, meters);
+    metrics::start(&state, meters.clone());
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -548,7 +556,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone()));
+    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
     let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()
         .nest("/api/v1", api::routes())
