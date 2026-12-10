@@ -916,7 +916,10 @@ async fn check(state: &AppState, pull: &db::WatchedPull, claim: i64) -> anyhow::
         let text = format!("sloppod: {}", texts.join(" "));
         let receipt = change_receipt(pull, claim, before.as_ref(), &now)?;
         let kept = if changes.iter().any(|c| c.act) {
-            state.hub.notify_once(pull.session_id, text, &receipt).await
+            state
+                .hub
+                .notify_own_work_once(pull.session_id, text, &receipt)
+                .await
         } else {
             state
                 .hub

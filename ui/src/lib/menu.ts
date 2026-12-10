@@ -10,7 +10,7 @@ export async function openMenu(target: HTMLElement, items: MenuItems, fromKeyboa
   let chosen: (() => void) | null = null;
   const deferred = items.map((item) =>
     typeof item === 'object' && 'onAction' in item
-      ? ({ ...item, onAction: (...args) => (chosen = () => item.onAction(...args)) } satisfies ActionItem)
+      ? ({ ...item, onAction: (...args) => (chosen = () => item.onAction?.(...args)) } satisfies ActionItem)
       : item,
   );
   const closed = menuManager.show({ target, position, items: deferred });

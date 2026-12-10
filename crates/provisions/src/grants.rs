@@ -80,7 +80,8 @@ pub enum Refusal {
 /// What granting `capability` with `params` would give a session of `owner`'s, checked the same way whoever asks: the
 /// owner from its grants list, or the session itself with `request_grant`. It's a built-in the owner can grant, a
 /// `work` grant of one of their graphs at a level, or one of their own definitions (`defined`, when it's been found
-/// already). Held already is refused: for `work`, at that level or higher.
+/// already). Held already is refused: for `work`, at that level or higher. A `host` is checked by [`direct_host`]
+/// against `reserved`, the hosts a request policy handles.
 pub async fn to_give(
     db: &sqlx::PgPool,
     owner: &str,
@@ -88,6 +89,7 @@ pub async fn to_give(
     capability: &str,
     params: &Value,
     defined: Option<crate::definitions::Definition>,
+    reserved: &[String],
 ) -> anyhow::Result<Result<Giving, Refusal>> {
     let defined = match defined {
         Some(definition) => Some(definition),
@@ -111,6 +113,12 @@ pub async fn to_give(
             Ok(grant) => grant,
             Err(why) => return Ok(Err(Refusal::Invalid(why))),
         },
+        (None, capability::HOST) => {
+            match direct_host(params["host"].as_str().unwrap_or_default(), reserved) {
+                Ok(host) => Grant::new(capability::HOST, json!({"host": host})),
+                Err(why) => return Ok(Err(Refusal::Invalid(why))),
+            }
+        }
         (None, _) => Grant::new(capability, json!({})),
     };
     let mut raises = false;
@@ -136,6 +144,16 @@ pub async fn to_give(
             grant.param("repo").unwrap_or_default(),
             grant.param("branch").unwrap_or_default(),
         );
+        // Where sessions name their branches, a branch is one session's: two pushing it would undo each other. A session
+        // on its session branch there is kept off one too.
+        if let Ok(id) = session.session_id.parse()
+            && let Some(holder) =
+                crate::db::branch_holder(db, id, repo, branch, session.names_branches(repo)).await?
+        {
+            return Ok(Err(Refusal::Invalid(format!(
+                "`{branch}` on {repo} is held by another session ({holder}); pick another name"
+            ))));
+        }
         if let Some(held) = sloppod_github::names::granted_branch(session, repo, branch) {
             if held.params["force"].as_bool() == Some(true)
                 || grant.params["force"].as_bool() != Some(true)
@@ -145,6 +163,17 @@ pub async fn to_give(
                 ))));
             }
             raises = true;
+        }
+    } else if capability == capability::HOST {
+        let host = grant.param("host").unwrap_or_default();
+        if session
+            .grants
+            .iter()
+            .any(|g| g.capability == capability::HOST && g.param("host") == Some(host))
+        {
+            return Ok(Err(Refusal::Held(format!(
+                "the session already reaches {host} directly"
+            ))));
         }
     } else if session.has(capability) {
         return Ok(Err(Refusal::Held(format!(
@@ -162,7 +191,7 @@ pub fn branch_grant(
     session: &sloppod_contracts::SessionContext,
     params: &Value,
 ) -> Result<Grant, String> {
-    use sloppod_github::names::{is_branch_name, is_session_branch};
+    use sloppod_github::names::{SESSION_PREFIX, is_branch_name, is_session_branch};
 
     let wanted = params["repo"].as_str().unwrap_or_default();
     let Some(own) = session.writable_repo_for(wanted) else {
@@ -177,10 +206,19 @@ pub fn branch_grant(
             "`branch` is a branch's name: letters, digits, `.`, `_` and `-`, in parts separated by `/`, not under `refs/`".into(),
         );
     }
-    if is_session_branch(own.branch, branch) {
-        return Err(format!(
-            "`{branch}` is one of this session's own branches, which it can push already"
-        ));
+    match own.branch {
+        Some(own) if is_session_branch(own, branch) => {
+            return Err(format!(
+                "`{branch}` is one of this session's own branches, which it can push already"
+            ));
+        }
+        None if branch.starts_with(SESSION_PREFIX) => {
+            return Err(format!(
+                "on {} this session names its own branches, and none is pushed under `{SESSION_PREFIX}` there",
+                own.repo
+            ));
+        }
+        _ => {}
     }
     let force = match &params["force"] {
         Value::Null => false,
@@ -195,6 +233,11 @@ pub fn branch_grant(
                 granted[field] = json!(text);
             }
         }
+    }
+    // Where the session names its branches, whether the branch was there when it asked, which the runtime looked up:
+    // one that wasn't is the session's own work (`names::is_own_branch`).
+    if let Some(exists) = params["exists"].as_bool() {
+        granted["exists"] = json!(exists);
     }
     Ok(Grant::new(capability::BRANCH, granted))
 }
@@ -238,6 +281,7 @@ pub async fn requestable_lines(
         if !requestable(name)
             || name == capability::WORK
             || name == capability::BRANCH
+            || name == capability::HOST
             || session.has(name)
             || builtin
                 .needs
@@ -256,10 +300,14 @@ pub async fn requestable_lines(
     }
     if session.writable_repo().is_some() {
         lines.push(format!(
-            "- {}: push a branch other than your own on a repository you can push to, with params {{\"repo\", \"branch\"}}, or {{\"repo\", \"pull\": N}} for an open pull request's head; add \"force\": true only if you must rewrite its history (without it, only fast-forwards go through).",
+            "- {}: push a branch other than your own on a repository you can push to (where you name your own branches, every branch you push), with params {{\"repo\", \"branch\"}}, or {{\"repo\", \"pull\": N}} for an open pull request's head; add \"force\": true only if you must rewrite its history (without it, only fast-forwards go through).",
             capability::BRANCH
         ));
     }
+    lines.push(format!(
+        "- {}: one host nothing above reaches (a private registry or forge, a chart repository), reached directly, with params {{\"host\": \"git.example.com\"}}; the user chooses whether it's for this session or all of theirs.",
+        capability::HOST
+    ));
     let held = crate::work::agent::granted(session);
     for graph in crate::work::list_graphs(db, &session.owner).await? {
         let level = held.iter().find(|(id, _)| *id == graph.id).map(|(_, l)| *l);
@@ -322,9 +370,158 @@ pub async fn reach_warning(
         },
     }
 }
+/// A host someone asks a session to reach directly (a `host` grant, or one of the owner's hosts for all their
+/// sessions), as it's stored: lowercase, without a trailing dot. One name, not a pattern, address, port or URL, and
+/// none a request policy handles (`reserved`, e.g. GitHub's, which go through the authorizer with their credentials),
+/// nor a name only the cluster or a local network answers.
+pub fn direct_host(raw: &str, reserved: &[String]) -> Result<String, String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("name the `host`, e.g. git.example.com".into());
+    }
+    if host.contains(['/', ':', '@', '*', ' ']) {
+        return Err(format!(
+            "`host` is a host's name alone, e.g. git.example.com: not a URL, port or pattern ({raw:?})"
+        ));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let well_formed = host.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    if !well_formed {
+        return Err(format!(
+            "{raw:?} isn't a host's name: labels of letters, digits and dashes, separated by dots"
+        ));
+    }
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!("{raw:?} is an address; name the host instead"));
+    }
+    if [
+        "local",
+        "localhost",
+        "internal",
+        "svc",
+        "home",
+        "lan",
+        "arpa",
+    ]
+    .iter()
+    .any(|private| labels.last() == Some(private))
+        || host.ends_with(".cluster.local")
+    {
+        return Err(format!(
+            "{host} is a name only a local network or the cluster answers, which sessions don't reach"
+        ));
+    }
+    if is_reserved(reserved, &host) {
+        return Err(format!(
+            "{host} is never reached directly: it's the cluster's, or reached through a capability of its own, with \
+             its credentials and rules (`list_grants` says which)"
+        ));
+    }
+    Ok(host)
+}
+
+/// What no host reaches directly: the hosts the request policies handle (`policy_hosts`), and every name under the
+/// cluster's domain, as `**.<domain>`.
+pub fn reserved_hosts(policy_hosts: Vec<String>, cluster_domain: &str) -> Vec<String> {
+    let mut reserved = policy_hosts;
+    let domain = cluster_domain.trim_matches('.');
+    if !domain.is_empty() {
+        reserved.push(format!("**.{domain}"));
+    }
+    reserved
+}
+
+/// Whether `host` is one of `reserved`: a name exactly, or under the domain of a `**.` entry, or that domain itself.
+fn is_reserved(reserved: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    reserved.iter().any(|r| match r.strip_prefix("**.") {
+        Some(domain) => {
+            let domain = domain.to_ascii_lowercase();
+            host == domain || host.ends_with(&format!(".{domain}"))
+        }
+        None => r.eq_ignore_ascii_case(&host),
+    })
+}
+
+/// The hosts a session reaches directly (ADR 11): the deployment's package hosts (`deployment`) when it holds a
+/// grant with an egress part (`packages`), its owner's hosts for all their sessions (`owner`), and the host of each
+/// of its `host` grants. None a request policy handles (`reserved`) is among them, whatever was stored: those go
+/// through the authorizer.
+pub fn direct_hosts(
+    session: &sloppod_contracts::SessionContext,
+    deployment: &[String],
+    owner: &[String],
+    reserved: &[String],
+) -> Vec<String> {
+    use crate::capabilities::{Part, holds};
+    let packages = if holds(session, &Part::Egress) {
+        deployment
+    } else {
+        &[]
+    };
+    let granted = session
+        .grants
+        .iter()
+        .filter(|g| crate::capabilities::has_part(&g.capability, &Part::Host))
+        .filter_map(|g| g.param("host"));
+    let mut hosts: Vec<String> = Vec::new();
+    for host in packages
+        .iter()
+        .map(String::as_str)
+        .chain(owner.iter().map(String::as_str))
+        .chain(granted)
+    {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) && !is_reserved(reserved, host) {
+            hosts.push(host.to_owned());
+        }
+    }
+    hosts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_direct_host_is_one_public_name_no_policy_handles() {
+        let reserved = reserved_hosts(vec!["api.github.com".to_owned()], "k8s.example.net");
+        let host = |raw: &str| direct_host(raw, &reserved);
+        assert_eq!(host(" Git.Sable.moe. ").as_deref(), Ok("git.sable.moe"));
+        assert_eq!(
+            host("forgejo.ellis.link").as_deref(),
+            Ok("forgejo.ellis.link")
+        );
+        for refused in [
+            "localhost",
+            "example",
+            "registry.local",
+            "db.default.svc",
+            "x.internal",
+            "1.2.3.4",
+            "[::1]",
+            "example.com:8443",
+            "*.example.com",
+            "-bad.example.com",
+            "under_score.example.com",
+            "API.GitHub.com",
+            "k8s.example.net",
+            "sloppod.sloppod.svc.k8s.example.net",
+        ] {
+            assert!(host(refused).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn only_a_writable_repository_narrows() {

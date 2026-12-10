@@ -5,7 +5,9 @@ use opentelemetry::KeyValue;
 use opentelemetry::trace::SpanContext;
 use serde_json::{Value, json};
 use sloppod_base::locks::{Held, LOCKS, Locks};
-use sloppod_contracts::{Grant, READ_WRITE, capability, operation, same_repo};
+use sloppod_contracts::{
+    Grant, NAMED_BRANCHES, READ_WRITE, SessionContext, capability, operation, same_repo,
+};
 use sloppod_protocol::api::{Phase, ProposalStatus, Session, SessionKind};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -76,22 +78,50 @@ fn child_grants(
         // Reading other sessions' histories reaches what the user pasted and what was read in their repositories, so
         // only a parent that names it passes it on (#506), and only if it holds it itself.
         // A branch granted to the parent, say someone else's pull request, is the parent's to push unless it passes it on.
-        if capability == capability::HISTORY || capability == capability::BRANCH {
+        // So is a host granted to it: the child's copy outlives a revoke of the parent's, so it goes only where named.
+        if capability == capability::HISTORY
+            || capability == capability::BRANCH
+            || capability == capability::HOST
+        {
             return keep.is_some_and(|keep| keep.iter().any(|k| k == capability));
         }
         crate::capabilities::always_inherited(capability)
             || keep.is_none_or(|keep| keep.iter().any(|k| k == capability))
     };
+    let held = SessionContext {
+        session_id: String::new(),
+        owner: String::new(),
+        grants: parent.to_vec(),
+        role: Default::default(),
+    };
+    // Where branches are named, each is one session's, granted by a person: a child asks for its own even when its
+    // parent passes `branch` on (ADR 2, 2026-12-10).
+    let named_branch = |grant: &Grant| {
+        grant.capability == capability::BRANCH
+            && grant
+                .param("repo")
+                .is_some_and(|repo| held.names_branches(repo))
+    };
     parent
         .iter()
-        .filter(|grant| kept(&grant.capability))
+        .filter(|grant| kept(&grant.capability) && !named_branch(grant))
         .map(|grant| {
             let mut grant = grant.clone();
             if grant.capability == capability::WORK {
                 crate::work::agent::inherited(&mut grant);
             }
             if grant.capability == capability::REPO {
-                if let Some(branch) = grant.param("branch").map(str::to_owned) {
+                if grant.param("branches") == Some(NAMED_BRANCHES) {
+                    // Where branches are named, the child asks for its own (ADR 2, 2026-12-10), starting from the
+                    // parent's own one if it has exactly one.
+                    let repo = grant.param("repo").unwrap_or_default().to_owned();
+                    if let Some(params) = grant.params.as_object_mut() {
+                        params.remove("from");
+                    }
+                    if let [only] = crate::github::names::own_branches(&held, &repo).as_slice() {
+                        grant.params["from"] = json!(only);
+                    }
+                } else if let Some(branch) = grant.param("branch").map(str::to_owned) {
                     grant.params["branch"] = json!(format!("{branch}-{}", child_name(child)));
                     grant.params["from"] = json!(branch);
                 }
@@ -295,6 +325,7 @@ pub async fn spawn(
             run: None,
             started_from: None,
             images: &[],
+            uploads: &[],
             requested_at: None,
         },
     )
@@ -712,6 +743,52 @@ mod tests {
     }
 
     #[test]
+    fn where_branches_are_named_a_child_asks_for_its_own() {
+        let repo = grant(
+            capability::REPO,
+            json!({"repo": "o/r", "access": "rw", "branches": "named"}),
+        );
+        let feat = grant(
+            capability::BRANCH,
+            json!({"repo": "o/r", "branch": "feat/x", "force": false, "exists": false}),
+        );
+        let child = Uuid::parse_str("0123456789abcdef0123456789abcdef").unwrap();
+        let kept = child_grants(&[repo.clone(), feat.clone()], None, child, false);
+        // No `sloppod/*` branch, and the parent's branch stays the parent's: the child starts from it.
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].param("branch"), None);
+        assert_eq!(kept[0].param("branches"), Some("named"));
+        assert_eq!(kept[0].param("from"), Some("feat/x"));
+        // A child's own child starts from its parent's branch, not the one its parent started from.
+        let started = grant(
+            capability::REPO,
+            json!({"repo": "o/r", "access": "rw", "branches": "named", "from": "feat/grand"}),
+        );
+        assert_eq!(
+            child_grants(&[started], None, child, false)[0].param("from"),
+            None
+        );
+        // With no branch of the parent's, or several, it starts from the default branch.
+        let other = grant(
+            capability::BRANCH,
+            json!({"repo": "o/r", "branch": "feat/y", "force": false, "exists": false}),
+        );
+        // A parent passing `branch` on doesn't pass on a named branch: the child asks for its own.
+        let keep = ["repo".to_owned(), "branch".to_owned()];
+        let passed = child_grants(&[repo.clone(), feat.clone()], Some(&keep), child, false);
+        assert!(
+            passed.iter().all(|g| g.capability != capability::BRANCH),
+            "{passed:?}"
+        );
+        for parent in [vec![repo.clone()], vec![repo, feat, other]] {
+            assert_eq!(
+                child_grants(&parent, None, child, false)[0].param("from"),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn a_child_gets_at_most_its_parents_grants_and_a_branch_of_its_own() {
         let parent = [
             grant(capability::MODEL, json!({})),
@@ -827,6 +904,29 @@ mod tests {
         // A parent that doesn't hold it can't pass it on.
         let without = [grant(capability::MODEL, json!({}))];
         assert_eq!(names(child_grants(&without, None, child, true)), ["model"]);
+    }
+
+    /// A host granted to the parent goes to a child only when the parent names `host`: the child's copy outlives a
+    /// revoke of the parent's.
+    #[test]
+    fn a_child_reaches_its_parents_hosts_only_when_passed_on() {
+        let parent = [
+            grant(capability::MODEL, json!({})),
+            grant(capability::HOST, json!({"host": "git.example.com"})),
+        ];
+        let child = Uuid::parse_str("0123456789abcdef0123456789abcdef").unwrap();
+        let names =
+            |grants: Vec<Grant>| grants.into_iter().map(|g| g.capability).collect::<Vec<_>>();
+        assert_eq!(names(child_grants(&parent, None, child, false)), ["model"]);
+        assert_eq!(
+            names(child_grants(
+                &parent,
+                Some(&["host".to_owned()]),
+                child,
+                false
+            )),
+            ["model", "host"]
+        );
     }
 
     /// A child reads other sessions' histories only when its parent names the grant (#506), and only if the parent holds

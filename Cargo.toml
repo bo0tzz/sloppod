@@ -59,9 +59,9 @@ wat = "1.264.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
 graphql-parser = "0.4.1"
-jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
-k8s-openapi = { version = "0.28.0", features = ["v1_35"] }
-kube = { version = "4.2.0", default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+k8s-openapi = { version = "0.29.0", features = ["v1_35"] }
+kube = { version = "5.3.0", default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
 rand = "0.10.3"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 percent-encoding = "2.3.2"

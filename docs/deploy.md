@@ -38,14 +38,38 @@ Each image records what it was built from, and the runtime reports it: a page's 
 - **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below).
   Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`).
   The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise.
-  It keeps the copies of files sessions show the user there (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
-  That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
-  A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
   The access key needs to read, write, list and delete objects in it.
   `dev/blobs.yaml` is a single-node Garage with its bucket and key, for the dev cluster.
+  The bucket holds:
+  - **The agents' raw transcript files** (`transcripts/<session>/<segment>`): Claude Code's JSONL, which a resumed session's pod is given back ([ADR 1](adr/0001-sessions-decoupled-from-directories.md)).
+    The supervisor's syncs go to Postgres first, and a job moves each file's tail onto the bucket in segments of up to 16 MiB once it passes 4 MiB or the file has been idle for 10 minutes.
+    Rows from before this, kept whole in Postgres, move the same way, a batch at a time, after an upgrade.
+    These are not a cache: a session whose segment is gone can't be resumed with its agent's context.
+    **Back the bucket up as you back up Postgres**, and put no lifecycle rule on `transcripts/`.
+    Take the Postgres backup first and the bucket's after it: segments are never rewritten, and the runtime deletes one the database stopped counting (its file was replaced, or its move was cut off) only 7 days later, so a bucket copied after the database, within 7 days, has every segment that database counts on.
+    Bytes moved in between are still in the restored database's tails; their objects stay in the bucket, unused by the restored database, and the runtime moves those bytes again under new keys.
+    Nothing deletes those objects, and don't delete anything under `transcripts/` by hand: another backup or restore point may count on it.
+    A restored database also brings back moves that were under way when it was taken, and the runtime deletes their objects once they're 7 days old, though a later backup may have them as live segments.
+    So when you restore Postgres and you might still want a later backup or restore point after it, copy the bucket first and point the restored runtime at the copy, keeping the original for those.
+    The same 7 days cover a point-in-time restore of Postgres against the bucket as it is: restoring to further back needs the bucket's objects as they were then too (from a bucket backup taken after that point, or versioning that keeps deleted objects that long).
+    They stay as long as the session's row does, deleted and purged sessions included, as they did in Postgres.
+    For size, expect what the `transcripts` table held before (`select pg_size_pretty(sum(octet_length(content))) from transcripts;`) and growing at its rate: a few MB for a short session, tens of MB for a long one.
+    After the move, the table keeps only tails under about 4 MiB per active file, and Postgres frees the space as it vacuums.
+    **Upgrade without overlap:** an older runtime reads a row as the whole file, so no runtime from before this release may run alongside one from it.
+    The chart's `Recreate` strategy does that; a deployment that rolls runtime pods has to stop the old ones first.
+  - **Copies of the files sessions show the user** (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
+    That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
+    A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
+  - **Files users upload to a session** (`docs/api.md`), one object per file (`uploads/<upload id>`), from the upload until the session's supervisor has written it into the pod.
+    These aren't a cache: they're the only copy of a file waiting to be delivered, so losing them loses the attachments of messages not yet delivered; their agent is told each file didn't arrive, and the user uploads it again.
+    The runtime deletes each object once its file is written, and an hourly sweep deletes those nothing waits for any more (a day after a file was uploaded or last linked, unless a queued message or first message still links it, or once its session is purged).
+    They're short-lived, so backing them up buys little: a restored bucket holds only what was waiting when the backup ran, and a file missing from it is told to the agent the same way.
+    Put no lifecycle rule on `uploads/`.
 
-  Leave versioning off on the bucket: everything in it is a cache, and with versioning on, every deleted or replaced object stays behind as a noncurrent version.
-  A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and, once shown files are kept, copies of long-archived sessions (`shown/`, e.g. after 30 days).
+  Versioning can stay off: transcript segments are written once and never replaced, uploads are deleted once delivered, and everything else is a cache, so a backup of the bucket covers what versioning would.
+  With versioning on, every deleted or replaced object stays behind as a noncurrent version.
+  A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and copies of long-archived sessions (`shown/`, e.g. after 30 days).
+  Never add one for `transcripts/` or `uploads/`.
   S3, MinIO and Garage all take it through the S3 API:
 
   ```sh
@@ -55,13 +79,14 @@ Each image records what it was built from, and the runtime reports it: a page's 
   ```
 
   On a bucket that has to keep versioning on, give both rules `"NoncurrentVersionExpiration": {"NoncurrentDays": 1}`, and a rule with `"Expiration": {"ExpiredObjectDeleteMarker": true}` for the delete markers.
+  Segments of transcripts that were replaced are deleted too, so `transcripts/` can have a rule with only `NoncurrentVersionExpiration`, never `Expiration`.
 - **A default StorageClass** with `ReadWriteOnce` volumes, or set `session.storage.storageClass`.
   Each session gets its own volume.
   Set `allowVolumeExpansion: true` on it so a session's volume can grow before it fills up (#479, below); without it, sessions that run out of room are told so and keep working until they're full.
   Have it support **cloning** (`PersistentVolumeClaim` volume data sources, `CloneVolume` on a CSI driver) so a sub-session can start from a copy of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478), below); where it doesn't, those children are placed with a fresh volume — which the parent is told when it spawns them — and install their own tools and caches.
 - **Network policies:** if the namespace has default-deny policies, allow:
   - session pods → the runtime on port 8080
-  - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz`, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
+  - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz` and the listeners' access log, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
@@ -183,6 +208,10 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   - Everything else is read as raw JSON, or falls back to a default.
 
   So the previous release survives rows written by the newer one only while the newer one adds no new values to these columns.
+- **Transcripts on the blob store** (`20261210020500_transcript_segments`).
+  A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket.
+  Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them.
+  Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
 - **The shared CiliumEnvoyConfig is rewritten by the runtime that writes it.**
   A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped.
   A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
@@ -197,7 +226,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   So an old runtime works with a newer supervisor, and a new one with an older supervisor.
 - **Helm.**
   `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests.
-  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port. (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
+  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
+  (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
   Nothing in the chart is `helm.sh/resource-policy: keep`.
   If the rolled-back runtime never gets ready, the rollback fails too, so Flux's remediation doesn't help with the migration problem above.
 - **Rolling forward again** after a rollback works: the newer release's migrations are already recorded, so nothing runs twice.
@@ -450,7 +480,7 @@ What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-
 - **Parked:** its Sandbox (suspended) and volume.
   A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself, a work session with nothing at stake (its last checkout report shows its work all pushed, no pull request open, nothing in review or waiting on the user) sooner, after `session.parkClearAfter` (default `30m`, `off` to leave it to `session.parkAfter`), and one waiting on a time or an event (`wait_for`, #72) once it has been quiet for a minute; a wait's timer is at least `session.waits.minimum` (default `10m`) and at most `session.waits.maximum` (`30d`) away, and `session.waits.default` (`7d`) when the agent gives none.
   A wait's check, a wasm module the runtime runs, is bounded by `session.waits.checks` (how often it may run, and the time, memory, requests and answer size of a run, and how many run at once; docs/api.md has the details): agent-written code runs in the runtime, so its requests go only through the session's egress decision.
-  The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
+  The policy fences the pod in while it stops (nothing but the link to the runtime it has open, so its supervisor's last report arrives) and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
 - **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed.
   A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned, its last report shows work not pushed, or it has a wait open (its quiet counts from when its last wait ended).
   One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report.
@@ -461,7 +491,7 @@ What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-
 - **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes.
   A review session that's done goes at once.
 
-In every phase the transcript, proposals and branch stay: they live in the database and on GitHub.
+In every phase the transcript, proposals and branch stay: the searchable history and proposals live in the database, the agent's raw transcript files in the database and the bucket (a tail in Postgres, the rest moved onto the bucket), and branches on GitHub.
 Every 5 minutes the runtime also sets each session's pod and egress right against the database: an active session missing its Sandbox or its policy and listener gets them back, and a parked or stopped one whose pod runs again is suspended (logged as `putting back an active session's pod`, `putting back an active session's egress` and `suspending the pod of a session that's parked or stopped`).
 An hourly sweep removes Sandboxes, volume claims, policies and listeners whose session the database knows and has purged, such as ones whose removal failed, and logs each (`removed the objects of a purged session`).
 Objects of sessions the database doesn't know at all are left alone: started against an empty or restored database, a wrong `sloppod-db` Secret, or one shared with another install in the namespace, every session would look unknown, and removing them would lose their work.
@@ -525,6 +555,7 @@ embeddings:
 ## Telemetry
 
 Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too.
+Of Codex's metrics the runtime passes on only those about its turns, model requests and tool and MCP calls (`codex.turn.token_usage`, `codex.api_request`, `codex.tool.call` and a few more), and of its histograms only their sums, counts and an `le="+Inf"` bucket holding the count: it exports some 170 more about its own workings, mostly histograms with many buckets, which came to 12,000 series a review session.
 Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
 
 ```yaml
@@ -572,7 +603,24 @@ Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) als
 - `sloppod.runtime.links`: how many supervisor links are open to it;
 - `sloppod.runtime.acp_connections`: how many UI connections (`/acp`) are open to it;
 - `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it;
-- `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it.
+- `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it;
+- `sloppod.authz.decisions`: a counter of the requests its egress authorizer has decided since it started, by `sloppod.authz.decision` (`allow` or `deny`). It reports zeros too, so a replica whose authorizer Envoy can't reach shows as a series that stops rising.
+- `sloppod.egress.last_seen_at` and `sloppod.turns.last_started_at`: when it last saw a session's request out (one its authorizer decided, or one to an endpoint model through `/inference`), and when it last started a turn (including one that failed within seconds), in seconds since the epoch, `0` if never.
+
+Sessions' egress through their listeners ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)) has, with `sloppod.egress.decision` (`allow`, `deny`, or `error` for a refusal that's the runtime's own, a query or a request policy failing), `sloppod.egress.decided_by` (what decided it: the request policy's name, such as `github`, `model-anthropic`, `model-codex`, `model-endpoint` or `memory-memini`; `link` for a link the user sent; `no_grant` or `no_policy` for a host the session reaches by neither; `session` for a session that can't act or wasn't named) and the session's `sloppod.session.owner` and `.kind` when it's known, and no hosts or paths:
+
+- `sloppod.authz.duration`: how long the authorizer took to decide each request, in seconds;
+- `sloppod.egress.request.duration`: each request's time, in seconds, from the listeners' access log, by `sloppod.egress.phase`: `total`, `before_upstream` (from the request to its first byte sent upstream: the authorizer, a new upstream connection and Envoy) and `upstream` (from that byte to the upstream's first byte back);
+- `sloppod.egress.request.bytes`: each request's headers and body, by `sloppod.egress.direction`, `sent` or `received`.
+
+The last two also carry `sloppod.egress.status` (the response's class, `2xx` to `5xx`, or `none`) and `sloppod.egress.upstream_connection` (`new`, `reused`, or `none` for a request refused before it went out).
+All three also carry `sloppod.runtime.replica`, as each replica records its own; the dashboards sum them after `rate` or `increase`.
+`sloppod.authz.duration` counts the checks the authorizer finished: one Envoy gave up on (its 10-second deadline) or couldn't send isn't in it, but its request is in `sloppod.egress.request.duration` as `error` (or `deny`) by `unknown`.
+Together they split a slow request into the authorizer, the upstream and the rest.
+Each listener sends its access log to the runtime's authorizer port (`envoy.service.accesslog.v3`), through the same cluster as `ext_authz`, and the authorizer stamps its decision on the request as `ext_authz` dynamic metadata, which the entry carries back; a request the authorizer never answered is `deny` or `error` by `unknown`.
+Envoy doesn't say whether a request's upstream connection was new, so the runtime tells by the connection's local and remote addresses, which it remembers for each of the log's streams (one per Envoy worker, as are its connections) and takes as new again after an hour unseen, Envoy's idle timeout: a connection closed and another opened on the same pair of addresses within the hour counts as reused, and after the runtime restarts, the first request on each connection still open counts as new.
+Each entry is also logged at `debug`, as `an egress request` with its labels and total seconds.
+A session's listener gets the access log when its egress is next applied: at its start or wake, or when its grants or links change.
 
 The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values.
 Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too.
@@ -593,7 +641,7 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `idle`, `idle_clear`, `waiting`, `sub_session_finished`, …) |
 | `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
 | `sloppod.session.wait`: a session's wait (#72) set or ended, or a run of its check | `sloppod.wait.what` (`set`; how it ended: `time`, `event`, `check`, `check_failed` after three failed runs, `stopped` by the agent, `ended` by the user, `archived`; or a run: `check_ran`, `check_failed_run`) |
-| `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
+| `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`, `user`: its owner asked for the agent to restart mid-turn, recorded as the request goes to the supervisor) |
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
 | `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
@@ -605,7 +653,7 @@ Those that end something that took a while also record it in `sloppod.event.dura
 The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters.
 A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
 
-Postgres keeps proposals, reviews and transcripts already; these aren't stored there again.
+Postgres keeps proposals, reviews and sessions' searchable history already, and Postgres and the bucket the agents' raw transcripts; these aren't stored again.
 
 Autopilot records each pass of its controller (every minute) for each run going, so a pacing decision can be checked afterwards against what happened: a `sloppod.autopilot.paced` event, about the run rather than a session, counted in `sloppod.events` by `sloppod.credential.id`, `.owner`, `sloppod.pace.waiting_for` and `sloppod.pace.rate_by`.
 The runtime keeps only the last pace of each run, in memory; the events are the history.
@@ -623,6 +671,8 @@ How long they're kept is VictoriaLogs' retention (`-retentionPeriod`, 7 days by 
 With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`.
 A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt.
 What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
+So does `sloppod.authz.check` for an egress check the authorizer refused or took 100 ms or more over, with `sloppod.egress.decision`, `.decided_by` and `server.address`, the host; a turn's hundreds of quick allowed ones would bury the rest, and are in `sloppod.authz.duration` instead.
+Envoy spreads checks over the runtime's replicas, and only the one the session's agent is linked to knows its running turn: a check another replica answers is a trace of its own, found by its `sloppod.session.id`.
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
@@ -670,7 +720,7 @@ telemetry:
 
 - **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, and each account's quota windows, sessions in a turn and refusals, and each autopilot run's pace over time (rate, others, need, target, slots taken).
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
-- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host.
+- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host; and sessions' egress: the authorizer's p50 and p99 and its checks per second by what decided them, and requests' p99 through the listeners beside the authorizer's and the upstream's, and by new or reused upstream connection.
 
 Each marks the quota events on its graphs as annotations, so spend and pacing can be read against them: an account's limit starting and ending (red), a session falling back to another account (orange), and, off by default since a five-hour window starts over often, windows resetting (blue; turn it on in the dashboard's annotation toggles).
 They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
@@ -678,7 +728,9 @@ Each also marks the runtime starting (purple), titled with its version and listi
 Denied egress is a panel on the health dashboard, by host, rather than an annotation, since denials come in bursts.
 
 Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces.
-Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then.
+Each export, about once a minute, is labelled with the items linked to the session when it's sent, and a later link leaves earlier exports under their labels: an item linked later misses that session's spend from before, except what the first export after the link carries.
+The Spend by work item panel counts each export once under its whole label, so a session linked to several items counts under all of them together (`a|b`), not under each, and one whose links changed over the range counts under each label it had; the panels for one selected item match any label containing it.
+Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
@@ -696,7 +748,12 @@ Their labels have plain names (`owner`, `session`, `window`), not the series' do
 | `SloppodQuotaNearlyUsed` | an account's window is at least this used, for 5 minutes | `alerts.quotaUsed` (0.9) |
 | `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
+| `SloppodAuthorizerSilent` | a turn started (`sloppod.turns.last_started_at`) more than 5 seconds after the last request out the runtime saw (`sloppod.egress.last_seen_at`), on any replica, and none has been seen since, for this long | `alerts.authorizer.silentFor` (5m) |
+| `SloppodAuthorizerUnreachable` | off by default: Envoy failed to ask the authorizer more than this many times in 5 minutes, from its `envoy_http_ext_authz_error`; needs Cilium's Envoy metrics scraped | `alerts.authorizer.envoyErrors.enabled`, `.above` (5) |
 | `SloppodChecksFlaky` | this share of pull requests' checks passed only on retry over the window, once at least `min` settled | `alerts.flaky.share` (0.2), `.window` (1d), `.min` (5) |
+| `SloppodAuthorizerSlow` | the egress authorizer's p99 over the window is above this, for as long | `alerts.authzSlow.seconds` (0.25), `.window` (10m) |
+
+The two authorizer alerts are for an egress outage: when Envoy can't ask the authorizer, it refuses every request itself and the runtime never sees them, so nothing else shows it. Sessions get a `503` whose body says it's sloppod's authorizer that didn't answer, not the upstream (Envoy refuses with `502`, which the authorizer never uses, and the listener rewrites that). `SloppodAuthorizerSilent` relies on every turn's first request reaching the runtime, through the authorizer or, for an endpoint model, to `/inference`. It misses an outage in two cases. One is an outage that starts partway through a turn, after that turn's requests have been seen, when no turn starts after it: the agent's retries then fail without a sign until some session starts a turn. The other is an outage whose only new turns start within 5 seconds of the last request seen. `SloppodAuthorizerUnreachable`, from Envoy's own count, covers both, where Cilium's Envoy metrics are scraped.
 
 ## Exposing the UI
 
@@ -796,7 +853,7 @@ For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a r
 It serves only sloppod's public client metadata document and acts as no user.
 
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
-Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer.
+Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer and its listeners' access log.
 The chart's network policy enforces this inside the cluster.
 
 ## Previews

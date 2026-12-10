@@ -32,6 +32,7 @@ mod shown;
 mod streams;
 mod tags;
 mod texts;
+mod uploads;
 mod waits;
 mod webhooks;
 mod work;
@@ -54,7 +55,7 @@ use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_lifecycle::{
     endpoint, inference, lifecycle, link, litellm, room, sent_links, starting, storage,
-    subsessions, telemetry,
+    subsessions, telemetry, transcripts,
 };
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
@@ -153,7 +154,12 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
-    let proposals = proposals::builtin(&db, &credentials, &pushes);
+    let proposals = proposals::builtin(
+        &db,
+        &credentials,
+        &pushes,
+        crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
+    );
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));
@@ -251,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
     state.hub.set_fanout(outbox.clone());
+    state.hub.set_blobs(state.blobs.clone());
     state.quotas.set_fanout(outbox.clone());
     state.spending.set_fanout(outbox.clone());
     state.github_events.set_fanout(outbox);
@@ -283,7 +290,15 @@ async fn main() -> anyhow::Result<()> {
     let limited = state.clone();
     state.hub.set_limit_hit(Arc::new(move |id| {
         let state = limited.clone();
-        Box::pin(async move { limits::hit(&state, id).await })
+        Box::pin(async move {
+            let next = limits::hit(&state, id).await;
+            if let limits::Next::Wait(reset) = next
+                && let Err(e) = autopilot::digest::limited(&state.db, id, limits::wait_until(reset, chrono::Utc::now())).await
+            {
+                tracing::warn!(session = %id, error = %e, "recording that a digest session hit its usage limit");
+            }
+            next
+        })
     }));
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
@@ -414,6 +429,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::purge_stopped(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
+                uploads::sweep(&state.db, state.blobs.as_ref()).await;
                 replicas::forget_dead(&state.db).await;
             }
         });
@@ -452,6 +468,12 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::LitellmSpend,
         Duration::from_secs(300),
         |state, lease| async move { spend::poll(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::Transcripts,
+        Duration::from_secs(60),
+        |state, lease| async move { transcripts::sweep(&state.db, state.blobs.as_ref(), &lease).await },
     );
     jobs::every(
         &state,
@@ -498,7 +520,7 @@ async fn main() -> anyhow::Result<()> {
         .semantic
         .clone()
         .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
-    metrics::start(&state, meters);
+    metrics::start(&state, meters.clone());
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -537,7 +559,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone()));
+    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
     let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()
         .nest("/api/v1", api::routes())
@@ -565,7 +587,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/mcp", post(mcp::handler).get(mcp::stream))
         .route(
             &format!("{}/{{*path}}", endpoint::PREFIX),
-            any(endpoint::proxy),
+            any(endpoint_proxy),
         )
         .route(
             &format!("{}/v1/{{signal}}", telemetry::PREFIX),
@@ -643,6 +665,17 @@ async fn main() -> anyhow::Result<()> {
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
+}
+
+/// A session's request to its endpoint model, which comes to the runtime rather than through the egress authorizer, so
+/// a turn on one doesn't look like egress refused (`SloppodAuthorizerSilent`).
+async fn endpoint_proxy(
+    state: axum::extract::State<AppState>,
+    peer: axum::extract::ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    metrics::seen();
+    endpoint::proxy(state, peer, request).await
 }
 
 /// Writes the shared egress listener under the listener job's `lease` (ADR 38); says whether it did, which it doesn't

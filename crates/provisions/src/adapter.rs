@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, NeededCredential, RepoGrant,
-    SessionRole, TelemetryContext, capability,
+    AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, MetricExport, NeededCredential,
+    RepoGrant, SessionRole, TelemetryContext, capability,
 };
 use sloppod_protocol::link::RUNTIME_INFO;
 
@@ -110,6 +110,31 @@ pub fn session_prompt(context: &AgentContext, subagents: bool, memory: bool) -> 
     prompt.trim_end().to_owned()
 }
 
+/// What a session that names its own branches on `repo` is told about them (ADR 2, 2026-12-10), and which it holds.
+fn named_branches(session: &sloppod_contracts::SessionContext, repo: &str) -> String {
+    let held: Vec<String> = session
+        .grants
+        .iter()
+        .filter(|g| {
+            g.capability == sloppod_contracts::capability::BRANCH
+                && g.param("repo")
+                    .is_some_and(|r| sloppod_contracts::same_repo(r, repo))
+        })
+        .filter_map(|g| g.param("branch"))
+        .map(|b| format!("`{b}`"))
+        .collect();
+    let held = match held.as_slice() {
+        [] => String::new(),
+        held => format!(" Granted to you there: {}.", held.join(", ")),
+    };
+    format!(
+        "You name your own branches there, and `sloppod/*` is never pushed to it: ask for each branch, like \
+         `feat/<topic>`, with `request_grant` (`branch`, {{\"repo\": \"{repo}\", \"branch\"}}); a person approves \
+         it. Once granted, `git switch -c <branch>` (or check it out, if it exists) and push with `git push origin \
+         HEAD:<branch>`.{held}\n"
+    )
+}
+
 /// Where the agent works and what it can reach.
 fn environment(context: &AgentContext, acts: bool) -> String {
     let session = &context.session;
@@ -120,11 +145,16 @@ fn environment(context: &AgentContext, acts: bool) -> String {
         repo.and_then(|r| session.writable_repo_for(r)),
         repo.and_then(|r| session.readable_repo_for(r)),
     ) {
-        (Some(RepoGrant { repo, branch }), _) => lines.push_str(&format!(
+        (Some(RepoGrant { repo, branch: Some(branch) }), _) => lines.push_str(&format!(
             "- Your working copy of {repo} is at {dir}, on your session branch `{branch}`. Commit there and push \
              with `git push origin HEAD:{branch}`.\n"
         )),
+        (Some(RepoGrant { repo, branch: None }), _) => {
+            lines.push_str(&format!("- Your working copy of {repo} is at {dir}. "));
+            lines.push_str(&named_branches(session, repo));
+        }
         (None, Some(RepoGrant { repo, branch })) => {
+            let branch = branch.unwrap_or_default();
             lines.push_str(&format!(
                 "- A read-only copy of {repo} is at {dir}, with `{branch}` checked out; `git fetch` gets newer \
                  commits. You can't push to it"
@@ -141,11 +171,20 @@ fn environment(context: &AgentContext, acts: bool) -> String {
         )),
     }
     for RepoGrant { repo, branch } in session.writable_repos().filter(|g| repo != Some(g.repo)) {
-        lines.push_str(&format!(
-            "- You can also push to {repo}: clone it to {}/{repo} if it isn't there yet, and push your session \
-             branch `{branch}`.\n",
+        let clone = format!(
+            "- You can also push to {repo}: clone it to {}/{repo} if it isn't there yet",
             context.repos_dir
-        ));
+        );
+        lines.push_str(&clone);
+        match branch {
+            Some(branch) => {
+                lines.push_str(&format!(", and push your session branch `{branch}`.\n"))
+            }
+            None => {
+                lines.push_str(". ");
+                lines.push_str(&named_branches(session, repo));
+            }
+        }
     }
     lines.push_str(&format!(
         "- To read another repository, clone it shallowly into `$TMPDIR` ({}/tmp), e.g. `git clone --depth 1 \
@@ -159,7 +198,8 @@ fn environment(context: &AgentContext, acts: bool) -> String {
              ({workdir}/tmp) rather than /tmp for scratch files and worktrees.\n\
              - In each repository, you can push only your session branch and branches named after it \
              (`<session branch>-<name>`, e.g. for a second pull request; the name has only letters, digits, `.`, \
-             `_` and `-`); for another, such as an open pull request's head, ask with `request_grant` (`branch`).\n\
+             `_` and `-`), unless you name your own branches there (as said above); for another, such as an open \
+             pull request's head, ask with `request_grant` (`branch`).\n\
              - Don't credit yourself in commits, pull requests or issues: no `Co-Authored-By` trailers or \
              \"Generated with\" lines.\n",
             workdir = context.workdir
@@ -217,7 +257,7 @@ const OUTWARD: &str = "\n# Acting outside the pod\n\
     - For write access to another repository, call `request_repository`.\n\
     - For a capability this session lacks, call `request_grant`; `list_grants` lists what you can ask for. A host \
     that doesn't resolve is blocked, e.g. a package registry while you lack `packages`: ask for the capability that \
-    reaches it rather than working around it.\n";
+    reaches it, or for `host` with the host when none does, rather than working around it.\n";
 
 /// The repository's board (ADR 33): when to post a plan, and what a delivered one is.
 const BOARD: &str = "\n# The repository's board\n\
@@ -431,7 +471,8 @@ fn auto_mode_environment(context: &AgentContext) -> Vec<String> {
          session's own branches: its session branch and branches named after it (`<session branch>-<name>`), which \
          only this session and the sessions in its tree push to, so force-pushing or deleting them changes only \
          their work; and to a branch the user granted it (a `branch` grant, e.g. another pull request's head), \
-         whose history it can rewrite only if the grant includes force-push. It refuses pushes to any other \
+         whose history it can rewrite only if the grant includes force-push. On a repository where the session names \
+         its own branches it has no session branch, and pushes only branches granted to it. It refuses pushes to any other \
          branch, and direct GitHub writes (creating or merging pull requests, issues, comments, other API writes, \
          GraphQL mutations)."
             .to_owned(),
@@ -726,6 +767,24 @@ fn toml_string(s: &str) -> String {
     Value::String(s.to_owned()).to_string()
 }
 
+/// The metrics of Codex's that the runtime passes on: what its turns cost in tokens and time, and its model, tool and
+/// MCP calls. It exports some 170 more about its own workings, mostly histograms whose many buckets each became a
+/// series of every session's: 12,000 series a review session, half the store's.
+const CODEX_METRICS: &[&str] = &[
+    "codex.api_request",
+    "codex.api_request.duration_ms",
+    "codex.conversation.turn.count",
+    "codex.mcp.call",
+    "codex.mcp.call.duration_ms",
+    "codex.tool.call",
+    "codex.tool.call.duration_ms",
+    "codex.turn.e2e_duration_ms",
+    "codex.turn.token_usage",
+    "codex.turn.tool.call",
+    "codex.turn.ttfm.duration_ms",
+    "codex.turn.ttft.duration_ms",
+];
+
 /// No sandbox or approvals inside the pod: like Claude Code's auto mode, the pod and its grants are the boundary.
 const CODEX_MODE: &str = "agent-full-access";
 
@@ -755,6 +814,15 @@ impl AgentAdapter for Codex {
             "{}/.agents/skills",
             crate::placement::home_dir(workdir)
         ))
+    }
+
+    /// Their histograms' sums and counts are enough to read averages and totals by.
+    fn exported_metric(&self, name: &str) -> MetricExport {
+        if CODEX_METRICS.contains(&name) {
+            MetricExport::Totals
+        } else {
+            MetricExport::Dropped
+        }
     }
 
     fn launch(&self, context: &AgentContext) -> AgentLaunch {

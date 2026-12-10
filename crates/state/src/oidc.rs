@@ -452,8 +452,8 @@ pub(crate) mod tests {
         // HS256 keyed with the public key's bytes, as a confused verifier would accept.
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(signer.kid.to_owned());
-        let hmac =
-            jsonwebtoken::encode(&header, &claims(), &EncodingKey::from_secret(b"n")).unwrap();
+        let key = EncodingKey::from_secret(b"n").unwrap();
+        let hmac = jsonwebtoken::encode(&header, &claims(), &key).unwrap();
         assert_eq!(
             verifier.verify(&hmac).await,
             refused("algorithm not allowed")

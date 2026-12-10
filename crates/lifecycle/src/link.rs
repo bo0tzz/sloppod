@@ -30,6 +30,7 @@ use crate::placement::WORKDIR;
 use crate::session::{CONTAINER_END_NEWS_FOR, Hub};
 use crate::traces::StartStage;
 use crate::{AppState, db};
+use sloppod_db::transcripts;
 
 pub use sloppod_session::agent::{AgentConn, RpcError, from_agent};
 pub use sloppod_state::identity::authenticate;
@@ -100,37 +101,67 @@ pub async fn transcript(
     if !sloppod_protocol::link::is_transcript_file_name(&name) {
         return (StatusCode::BAD_REQUEST, "not a transcript file name").into_response();
     }
-    let len = match db::transcript_len(&state.db, session, &name).await {
-        Ok(Some(len)) => len,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let chunks = futures::stream::try_unfold(0, move |offset| {
-        let (state, name) = (state.clone(), name.clone());
-        async move {
-            if offset >= len {
-                return Ok(None);
-            }
-            let chunk =
-                db::transcript_chunk(&state.db, session, &name, offset, TRANSCRIPT_CHUNK).await?;
-            if chunk.is_empty() {
-                return Ok(None);
-            }
-            let next = offset + chunk.len() as i64;
-            Ok::<_, sqlx::Error>(Some((bytes::Bytes::from(chunk), next)))
-        }
-    });
+    let reader =
+        match crate::transcripts::Reader::open(&state.db, &state.blobs, session, &name).await {
+            Ok(Some(reader)) => reader,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     (
-        [(axum::http::header::CONTENT_LENGTH, len.to_string())],
-        Body::from_stream(chunks),
+        [(axum::http::header::CONTENT_LENGTH, reader.len().to_string())],
+        Body::from_stream(transcript_stream(reader)),
     )
         .into_response()
 }
 
+/// A transcript file, read a chunk at a time, from the database or the blob store.
+pub fn transcript_stream(
+    reader: crate::transcripts::Reader,
+) -> impl futures::Stream<Item = anyhow::Result<bytes::Bytes>> {
+    futures::stream::try_unfold((reader, 0), move |(mut reader, offset)| async move {
+        if offset >= reader.len() {
+            return Ok(None);
+        }
+        let chunk = reader.read(offset, TRANSCRIPT_CHUNK).await?;
+        let next = offset + chunk.len() as i64;
+        Ok(Some((bytes::Bytes::from(chunk), (reader, next))))
+    })
+}
 /// Who the session's commits are by (ADR 29): whoever it acts as on each repository. That's the owner's GitHub App,
 /// but on a repository its grant has it act on with one of the owner's GitHub tokens, the token's user. An identity
-/// that can't be read leaves that repository's commits to the App's.
-pub async fn git_identities(state: &AppState, session: &db::SessionRow) -> GitIdentities {
+/// that can't be read leaves that repository's commits to the App's. The App's own is never made up, which would stay
+/// on the session's commits until the next change: without it, commits elsewhere name no one.
+pub struct IdentityLookup {
+    pub identities: GitIdentities,
+    /// Why the App's identity is missing when the owner has an App: it's worth trying again.
+    pub app_error: Option<anyhow::Error>,
+}
+
+impl IdentityLookup {
+    /// The identities for a supervisor that can't take them without a default: with no App, [`no_one`].
+    fn for_older_supervisor(self) -> anyhow::Result<GitIdentities> {
+        if let Some(e) = self.app_error {
+            return Err(e);
+        }
+        Ok(with_default(self.identities))
+    }
+}
+
+fn with_default(mut identities: GitIdentities) -> GitIdentities {
+    identities.default.get_or_insert_with(no_one);
+    identities
+}
+
+/// The App's identity where there's no App, for a supervisor that can't go without one: empty, so git refuses the
+/// commits it would name.
+fn no_one() -> GitIdentity {
+    GitIdentity {
+        name: String::new(),
+        email: String::new(),
+    }
+}
+
+pub async fn git_identities(state: &AppState, session: &db::SessionRow) -> IdentityLookup {
     identities_for(
         &state.credentials,
         &session.owner,
@@ -145,8 +176,11 @@ async fn identities_for(
     owner: &str,
     session: Uuid,
     grants: &[sloppod_contracts::Grant],
-) -> GitIdentities {
-    let default = git_identity(credentials, owner).await;
+) -> IdentityLookup {
+    let (default, app_error) = match git_identity(credentials, owner).await {
+        Ok(default) => (default, None),
+        Err(e) => (None, Some(e)),
+    };
     let mut repos = Vec::new();
     for grant in grants {
         if grant.capability != capability::REPO {
@@ -177,39 +211,117 @@ async fn identities_for(
             }
         }
     }
-    GitIdentities { default, repos }
+    IdentityLookup {
+        identities: GitIdentities { default, repos },
+        app_error,
+    }
 }
 
 /// Tells a session's supervisor who its commits are by now, e.g. after its grants changed.
 pub async fn refresh_git_identities(state: &AppState, id: Uuid) {
-    let Some(agent) = state.hub.agent(id).await else {
-        return;
-    };
-    if !agent.takes_git_identities() {
-        return;
-    }
-    match db::get_session(&state.db, id).await {
-        Ok(Some(session)) => agent.set_git_identities(git_identities(state, &session).await),
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(session = %id, error = %e, "reading a session for its git identities")
-        }
+    if let Some(agent) = state.hub.agent(id).await {
+        send_git_identities(state, &agent, id);
     }
 }
 
-/// Commits are by whoever pushes them: the owner's GitHub App.
-async fn git_identity(credentials: &crate::credentials::Credentials, owner: &str) -> GitIdentity {
-    let identity = match credentials.github(owner).await {
-        Ok(app) => app.identity().await,
-        Err(e) => Err(e),
-    };
-    identity.unwrap_or_else(|e| {
-        tracing::warn!(%owner, error = %e, "no git identity from a GitHub App");
-        GitIdentity {
-            name: "sloppod".to_owned(),
-            email: "sloppod@localhost".to_owned(),
+/// The first wait before reading who a session's commits are by again, and the longest.
+const IDENTITY_RETRY: Duration = Duration::from_secs(5);
+const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Sends the supervisor who the session's commits are by, from the session as it is then, once the App's identity can
+/// be read: until then the supervisor keeps what it has. Gives up when the link goes or a later lookup starts.
+fn send_git_identities(state: &AppState, agent: &Arc<AgentConn>, id: Uuid) {
+    if !agent.takes_git_identities() {
+        return;
+    }
+    let lookup = agent.git_identities_lookup();
+    let (state, agent) = (state.clone(), agent.clone());
+    tokio::spawn(async move {
+        let read = || async {
+            let session = db::get_session(&state.db, id)
+                .await?
+                .context("the session is gone")?;
+            Ok(git_identities(&state, &session).await)
+        };
+        deliver_git_identities(&agent, id, lookup, read, IDENTITY_RETRY).await;
+    });
+}
+
+async fn deliver_git_identities<F, Fut>(
+    agent: &AgentConn,
+    session: Uuid,
+    lookup: u64,
+    mut read: F,
+    mut delay: Duration,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<IdentityLookup>>,
+{
+    while !agent.is_closed() && agent.is_latest_git_identities_lookup(lookup) {
+        let error = match read().await {
+            Ok(IdentityLookup {
+                identities,
+                app_error: None,
+            }) => {
+                let identities = if agent.takes_late_git_identities() {
+                    identities
+                } else {
+                    with_default(identities)
+                };
+                agent.set_git_identities(lookup, identities);
+                return;
+            }
+            Ok(IdentityLookup {
+                app_error: Some(e), ..
+            })
+            | Err(e) => e,
+        };
+        tracing::warn!(%session, error = format!("{error:#}"), retry_in = ?delay, "can't tell the supervisor who commits are by yet");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(IDENTITY_RETRY_MAX);
+    }
+}
+
+/// Reads who the session's commits are by for a launch that can't go without, trying a few times.
+async fn identities_before_launch<T, F, Fut>(session: Uuid, mut lookup: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut delay = Duration::from_secs(2);
+    for _ in 0..3 {
+        match lookup().await {
+            Ok(found) => return Ok(found),
+            Err(e) => {
+                tracing::warn!(%session, error = format!("{e:#}"), retry_in = ?delay, "no git identity to launch with yet");
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
         }
-    })
+    }
+    lookup()
+        .await
+        .context("reading who the session's commits are by")
+}
+
+/// Commits are by whoever pushes them: the owner's GitHub App, if they have one.
+async fn git_identity(
+    credentials: &crate::credentials::Credentials,
+    owner: &str,
+) -> anyhow::Result<Option<GitIdentity>> {
+    if !credentials
+        .has_default(owner, crate::credentials::GITHUB_APP)
+        .await?
+    {
+        return Ok(None);
+    }
+    let identity = credentials
+        .github(owner)
+        .await?
+        .identity()
+        .await
+        .context("no git identity from the GitHub App")?;
+    Ok(Some(identity))
 }
 
 async fn launch_for(
@@ -218,7 +330,8 @@ async fn launch_for(
     context: &AgentContext,
     fetch_transcript: bool,
     takes_git_identities: bool,
-) -> anyhow::Result<(Launch, sloppod_contracts::AgentLaunch)> {
+    late_git_identities: bool,
+) -> anyhow::Result<(Launch, sloppod_contracts::AgentLaunch, bool)> {
     let adapter = state
         .agents
         .get(&session.agent)
@@ -233,7 +346,7 @@ async fn launch_for(
     )
     .await;
     let (transcript, transcript_files) = if fetch_transcript {
-        let files = db::transcript_lens(&state.db, session.id)
+        let files = transcripts::lens(&state.db, session.id)
             .await?
             .into_iter()
             .map(|(name, len)| TranscriptRef {
@@ -243,7 +356,7 @@ async fn launch_for(
             .collect();
         (Vec::new(), files)
     } else {
-        let files = db::transcripts(&state.db, session.id)
+        let files = crate::transcripts::files(&state.db, &state.blobs, session.id)
             .await?
             .into_iter()
             .map(|(name, content)| TranscriptFile {
@@ -259,11 +372,30 @@ async fn launch_for(
         ("GITHUB_TOKEN".to_owned(), PLACEHOLDER.to_owned()),
     ]);
     // In the environment, an identity would override the config's, so it goes there only for a supervisor that
-    // doesn't write the config.
-    let git_identities = if takes_git_identities {
-        Some(git_identities(state, session).await)
+    // doesn't write the config. A supervisor that takes them late is launched with what can be read now, the App's
+    // identity sent once it can be; any other has to have the App's.
+    let mut identities_owed = false;
+    let git_identities = if takes_git_identities && late_git_identities {
+        let found = git_identities(state, session).await;
+        if let Some(e) = &found.app_error {
+            tracing::warn!(session = %session.id, error = format!("{e:#}"), "launching without the App's git identity, to send once it can be read");
+            identities_owed = true;
+        }
+        Some(found.identities)
+    } else if takes_git_identities {
+        Some(
+            identities_before_launch(session.id, || async {
+                git_identities(state, session).await.for_older_supervisor()
+            })
+            .await?,
+        )
     } else {
-        let identity = git_identity(&state.credentials, &session.owner).await;
+        let identity = identities_before_launch(session.id, || async {
+            Ok(git_identity(&state.credentials, &session.owner)
+                .await?
+                .unwrap_or_else(no_one))
+        })
+        .await?;
         env.extend([
             ("GIT_AUTHOR_NAME".to_owned(), identity.name.clone()),
             ("GIT_AUTHOR_EMAIL".to_owned(), identity.email.clone()),
@@ -303,7 +435,7 @@ async fn launch_for(
             })
             .map(|grant| Repo {
                 clone_url: format!("https://github.com/{}.git", grant.repo),
-                branch: grant.branch.to_owned(),
+                branch: grant.branch.map(str::to_owned),
                 path: REPO_DIR.to_owned(),
                 commit: context
                     .session
@@ -339,7 +471,7 @@ async fn launch_for(
         skills,
         git_identities,
     };
-    Ok((launch, agent))
+    Ok((launch, agent, identities_owed))
 }
 
 /// What the agent connects to as it starts, and wouldn't try again if it were down then: the MCP servers of the
@@ -468,9 +600,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         local_proxy,
         fetch_transcript,
         restart,
+        restart_in_turn,
         git_identities: takes_identities,
+        late_git_identities,
         write_files: writes_files,
         streams,
+        uploads,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -494,8 +629,14 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if restart {
         agent.allow_restart();
     }
+    if restart_in_turn {
+        agent.allow_restart_in_turn();
+    }
     if takes_identities {
         agent.allow_git_identities();
+    }
+    if late_git_identities {
+        agent.allow_late_git_identities();
     }
     if writes_files {
         agent.allow_write_files();
@@ -503,10 +644,13 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if streams {
         agent.allow_streams();
     }
+    if uploads {
+        agent.allow_uploads();
+    }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
 
-    let agent_launch = match running {
+    let (agent_launch, identities_owed) = match running {
         Some(running) => {
             let _ = tx.send(ToSupervisor::Attach {
                 runtime_build: state.config.build.clone(),
@@ -517,13 +661,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             agent.set_up();
             crate::sealed::deliver(&state, session_id).await;
             // The grants may have changed while the link was down.
-            if agent.takes_git_identities() {
-                let (state, agent, session) = (state.clone(), agent.clone(), session.clone());
-                tokio::spawn(async move {
-                    agent.set_git_identities(git_identities(&state, &session).await);
-                });
-            }
-            None
+            send_git_identities(&state, &agent, session_id);
+            (None, false)
         }
         None => {
             state
@@ -536,6 +675,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             if let Some(notice) = restart_notice {
                 state.hub.notify(session_id, notice).await;
             }
+            // Read again now the link is attached: a change of grants before it isn't in the row read above, and one
+            // after it asks the supervisor for a fresh launch (`RetryLaunch`).
+            let session = match db::get_session(&state.db, session_id).await {
+                Ok(Some(fresh)) => fresh,
+                _ => session.clone(),
+            };
             let context = agent_context(&state, &session).await;
             match launch_for(
                 &state,
@@ -543,14 +688,15 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 &context,
                 fetch_transcript,
                 agent.takes_git_identities(),
+                late_git_identities,
             )
             .await
             {
-                Ok((launch, agent_launch)) => {
+                Ok((launch, agent_launch, identities_owed)) => {
                     let _ = tx.send(ToSupervisor::Launch(Box::new(launch)));
                     state.traces.reached(session_id, StartStage::LaunchSent);
                     let servers = crate::definitions::server_names(&context.session.grants);
-                    Some((agent_launch, servers))
+                    (Some((agent_launch, servers)), identities_owed)
                 }
                 Err(e) => {
                     tracing::error!(session = %session_id, error = %e, "building launch spec");
@@ -561,6 +707,8 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         &format!("{e:#}"),
                     )
                     .await;
+                    // As on any end of the link, so what retries on it (who commits are by) stops.
+                    agent.close();
                     state.hub.detach_agent(session_id, &agent).await;
                     writer.abort();
                     return;
@@ -622,6 +770,10 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                 agent.started_without(missing);
                 agent.set_up();
                 crate::sealed::deliver(&state, session_id).await;
+                // Not before: the supervisor doesn't hear them while it prepares the pod.
+                if identities_owed {
+                    send_git_identities(&state, &agent, session_id);
+                }
                 let Some((agent_launch, servers)) = agent_launch.clone() else {
                     continue;
                 };
@@ -660,7 +812,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         continue;
                     };
                     if let Err(e) =
-                        db::upsert_transcript(&state.db, session_id, &file.name, &content).await
+                        transcripts::replace(&state.db, session_id, &file.name, &content).await
                     {
                         tracing::error!(session = %session_id, error = %e, "storing transcript");
                     }
@@ -733,20 +885,29 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     );
                 }
             }
-            FromSupervisor::Error { message } => {
-                tracing::error!(session = %session_id, %message, "supervisor error");
-                agent_failed(
-                    &state,
-                    session_id,
-                    "The session's pod couldn't start the agent",
-                    &message,
-                )
-                .await;
+            FromSupervisor::Error {
+                message,
+                retry_in_secs,
+            } => {
+                tracing::error!(session = %session_id, %message, ?retry_in_secs, "supervisor error");
+                // The supervisor's status that follows says when it tries next; the notice is only news once.
+                let title = if retry_in_secs.is_some() {
+                    "The session's pod couldn't start the agent yet; it keeps trying"
+                } else {
+                    "The session's pod couldn't start the agent"
+                };
+                agent_failed(&state, session_id, title, &message).await;
             }
             FromSupervisor::Commands { running, lines } => {
                 state
                     .hub
                     .set_commands(session_id, &agent, running, lines)
+                    .await;
+            }
+            FromSupervisor::RestartRefused { running, lines } => {
+                state
+                    .hub
+                    .restart_refused(session_id, &agent, running, lines)
                     .await;
             }
             FromSupervisor::Checkouts {
@@ -784,6 +945,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
+            }
+            FromSupervisor::UploadWritten { id, path, error } => {
+                agent.upload_written(id, path, error);
             }
             FromSupervisor::FileWritten {
                 id,
@@ -870,26 +1034,26 @@ pub async fn store_transcript_piece(
     if offset == 0 {
         match replaces {
             Some(total) if total > len => {
-                db::upsert_transcript(db, session, &db::staged_transcript(name), content).await?;
+                transcripts::replace(db, session, &transcripts::staged(name), content).await?;
                 staging.insert(name.to_owned(), total);
             }
             _ => {
                 staging.remove(name);
-                db::upsert_transcript(db, session, name, content).await?;
+                transcripts::replace(db, session, name, content).await?;
             }
         }
         return Ok(true);
     }
     let Some(&total) = staging.get(name) else {
-        return db::append_transcript(db, session, name, offset, content).await;
+        return transcripts::append(db, session, name, offset, content).await;
     };
-    if !db::append_transcript(db, session, &db::staged_transcript(name), offset, content).await? {
+    if !transcripts::append(db, session, &transcripts::staged(name), offset, content).await? {
         staging.remove(name);
         return Ok(false);
     }
     if offset + len >= total {
         staging.remove(name);
-        db::promote_transcript(db, session, name).await?;
+        transcripts::promote(db, session, name).await?;
     }
     Ok(true)
 }
@@ -1351,9 +1515,11 @@ mod shutdown_tests {
 #[cfg(test)]
 mod git_identity_tests {
     use base64::Engine;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use serde_json::json;
     use sloppod_contracts::{Grant, capability};
-    use sloppod_protocol::link::{GitIdentities, GitIdentity, RepoIdentity};
+    use sloppod_protocol::link::{GitIdentities, GitIdentity, RepoIdentity, ToSupervisor};
     use uuid::Uuid;
 
     use crate::credentials::{Credentials, GITHUB_APP, GITHUB_USER};
@@ -1393,14 +1559,15 @@ mod git_identity_tests {
             repo("ada/gone", Some(&Uuid::new_v4().to_string())),
             Grant::new(capability::GITHUB, json!({})),
         ];
-        let identities = super::identities_for(&credentials, "dev", Uuid::new_v4(), &grants).await;
+        let found = super::identities_for(&credentials, "dev", Uuid::new_v4(), &grants).await;
+        assert!(found.app_error.is_none());
         assert_eq!(
-            identities,
+            found.identities,
             GitIdentities {
-                default: GitIdentity {
+                default: Some(GitIdentity {
                     name: "sloppod-test[bot]".into(),
                     email: "3+sloppod-test[bot]@users.noreply.github.com".into(),
-                },
+                }),
                 repos: vec![RepoIdentity {
                     repo: "ada/mine".into(),
                     identity: GitIdentity {
@@ -1410,6 +1577,173 @@ mod git_identity_tests {
                 }],
             }
         );
+
+        // An owner without a GitHub App has no default, rather than a made-up one, and nothing to try again; the
+        // repositories it acts on with a token still name the token's user.
+        let solo = credentials
+            .add_github_client(
+                "solo",
+                GITHUB_USER,
+                json!({"login": "ada"}),
+                GitHubApp::for_user_with_api(&api, "github_pat_y".into(), "ada".into()).unwrap(),
+            )
+            .await
+            .to_string();
+        let found = super::identities_for(
+            &credentials,
+            "solo",
+            Uuid::new_v4(),
+            &[repo("ada/mine", Some(&solo))],
+        )
+        .await;
+        assert!(found.app_error.is_none());
+        assert_eq!(found.identities.default, None);
+        assert_eq!(found.identities.repos.len(), 1);
+        // An older supervisor, which can't go without a default, gets one that names no one.
+        let older = found.for_older_supervisor().unwrap();
+        assert_eq!(older.default, Some(super::no_one()));
+        assert_eq!(older.repos.len(), 1);
+    }
+
+    fn identities(name: &str) -> GitIdentities {
+        GitIdentities {
+            default: Some(GitIdentity {
+                name: name.into(),
+                email: format!("{name}@example.com"),
+            }),
+            repos: Vec::new(),
+        }
+    }
+
+    fn found(name: &str) -> anyhow::Result<super::IdentityLookup> {
+        Ok(super::IdentityLookup {
+            identities: identities(name),
+            app_error: None,
+        })
+    }
+
+    fn app_down() -> anyhow::Result<super::IdentityLookup> {
+        Ok(super::IdentityLookup {
+            identities: GitIdentities {
+                default: None,
+                repos: Vec::new(),
+            },
+            app_error: Some(anyhow::anyhow!("GitHub is down")),
+        })
+    }
+
+    fn linked() -> (
+        std::sync::Arc<super::AgentConn>,
+        tokio::sync::mpsc::UnboundedReceiver<ToSupervisor>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = super::AgentConn::new(tx);
+        agent.allow_git_identities();
+        (std::sync::Arc::new(agent), rx)
+    }
+
+    fn sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ToSupervisor>) -> Vec<GitIdentities> {
+        let mut sent = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                ToSupervisor::GitIdentities(identities) => sent.push(identities),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        sent
+    }
+
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_lookup_sends_nothing_until_one_succeeds() {
+        let (agent, mut rx) = linked();
+        let tries = AtomicU32::new(0);
+        let read = || async {
+            match tries.fetch_add(1, Ordering::Relaxed) {
+                0 => app_down(),
+                1 => Err(anyhow::anyhow!("the database is down")),
+                _ => found("sl0pz[bot]"),
+            }
+        };
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+        assert_eq!(sent(&mut rx), [identities("sl0pz[bot]")]);
+
+        // Once the link is gone it stops trying.
+        let (agent, mut rx) = linked();
+        let closing = agent.clone();
+        let read = move || {
+            closing.close();
+            async { app_down() }
+        };
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert!(sent(&mut rx).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_lookup_that_ends_later_sends_nothing() {
+        let (agent, mut rx) = linked();
+        let older = agent.git_identities_lookup();
+        // A later lookup, after the grants changed again, starts and ends while the older one reads.
+        let newer = agent.clone();
+        let read = move || {
+            let newer = newer.clone();
+            async move {
+                let lookup = newer.git_identities_lookup();
+                assert!(newer.set_git_identities(lookup, identities("ada")));
+                found("sl0pz[bot]")
+            }
+        };
+        super::deliver_git_identities(&agent, Uuid::new_v4(), older, read, RETRY).await;
+        assert_eq!(sent(&mut rx), [identities("ada")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_an_app_an_older_supervisor_gets_a_default_that_names_no_one() {
+        let none = || async {
+            Ok(super::IdentityLookup {
+                identities: GitIdentities {
+                    default: None,
+                    repos: Vec::new(),
+                },
+                app_error: None,
+            })
+        };
+        let (agent, mut rx) = linked();
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, none, RETRY).await;
+        let no_one = GitIdentities {
+            default: Some(super::no_one()),
+            repos: Vec::new(),
+        };
+        assert_eq!(sent(&mut rx), [no_one]);
+
+        agent.allow_late_git_identities();
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, none, RETRY).await;
+        assert_eq!(sent(&mut rx)[0].default, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_that_needs_identities_tries_again_then_fails() {
+        let tries = AtomicU32::new(0);
+        let found = super::identities_before_launch(Uuid::new_v4(), || async {
+            match tries.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(anyhow::anyhow!("GitHub is down")),
+                _ => Ok(identities("sl0pz[bot]")),
+            }
+        })
+        .await;
+        assert_eq!(found.unwrap(), identities("sl0pz[bot]"));
+
+        let failed = super::identities_before_launch(Uuid::new_v4(), || async {
+            Err::<GitIdentities, _>(anyhow::anyhow!("GitHub is down"))
+        })
+        .await;
+        assert!(failed.is_err());
     }
 }
 
