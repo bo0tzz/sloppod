@@ -28,6 +28,10 @@ k apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releas
 k create namespace sloppod --dry-run=client -o yaml | k apply -f -
 k apply -n sloppod -f "$here/postgres.yaml"
 k apply -n sloppod -f "$here/blobs.yaml"
+# The tool store (ADR 12) on the node's disk: kind has no ReadWriteMany storage class, so dev/values.yaml binds the
+# chart's claims to these hostPath volumes, whose directories the session pods' user (1000) owns.
+docker exec "$name-control-plane" sh -c 'mkdir -p /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache && chown 1000:1000 /var/local/sloppod/tool-store /var/local/sloppod/tool-store-cache'
+k apply -f "$here/tool-store.yaml"
 k -n sloppod get secret sloppod-master-key >/dev/null 2>&1 ||
   k -n sloppod create secret generic sloppod-master-key --from-literal=master-key="$(openssl rand -base64 32)"
 k -n agent-sandbox-system rollout status deploy --timeout 5m

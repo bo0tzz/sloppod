@@ -13,8 +13,8 @@ use std::process::Stdio;
 
 use serde_json::json;
 use sloppod_protocol::tool_store::{
-    self, ANSWER_PREFIX, InstallJob, JOB_ENV, LockEntry, OWN_DIR, RUST, Refusal, ToolOutcome,
-    ToolResult, Wanted,
+    self, ANSWER_PREFIX, InstallJob, JOB_ENV, LockEntry, OWN_DIR, RUST, RUSTUP_BIN, Refusal,
+    ToolOutcome, ToolResult, Wanted,
 };
 use tokio::process::Command;
 
@@ -431,7 +431,7 @@ async fn rust_extras(
     // The rustup mise installed in this pod's `CARGO_HOME`; for a toolchain already in the store, which this pod
     // installed nothing for, the one kept there.
     let fresh = store.cargo_home.join("bin").join("rustup");
-    let kept = store.installs.join(OWN_DIR).join("bin").join("rustup");
+    let kept = store.installs.join(RUSTUP_BIN);
     if fresh.exists() {
         let keep = || -> std::io::Result<()> {
             std::fs::create_dir_all(kept.parent().expect("in a directory"))?;
@@ -753,7 +753,7 @@ backend = "core:rust"
         job.rust_targets = vec!["wasm32-unknown-unknown".into()];
         let out = install(&job, &store, &fake, "linux-x64").await;
         assert_eq!(out[0].result, ToolResult::Installed);
-        let kept = store.installs.join(OWN_DIR).join("bin/rustup");
+        let kept = store.installs.join(RUSTUP_BIN);
         assert!(kept.exists(), "rustup is kept in the store");
         let rustup = kept.display().to_string();
         assert_eq!(

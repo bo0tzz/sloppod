@@ -477,11 +477,17 @@ When a sign-in lapses (its refresh token was revoked or expired), the owner sees
 The tool store ([ADR 12](adr/0012-tooling-via-mise.md)) is one volume of the tools sessions' `mise.toml` files ask for, so each tool and version is downloaded and installed once for every session rather than once per session.
 Only the runtime's installer writes it: on a session's request it runs a Job (`sloppod-tool-install-…`, with the session image) that mounts the store read-write, one at a time across the runtime's replicas.
 The installer locks the requested versions itself, from mise's registry and upstream, and refuses a tool whose entry in the session's `mise.lock` disagrees, so one session can't poison a tool for the others.
-It takes aqua, `github:` and core tools (node, rust and the like) without tool options; others keep installing into the session's own volume.
-Sessions don't use the store yet.
+It takes aqua, `github:` and core tools (node, rust and the like) without tool options.
+Sessions mount the store read-only.
+At start, a session on a repository with a `mise.lock` asks the installer for the repository's tools instead of installing them into its own volume, and mise runs them from the store (`MISE_SHARED_INSTALL_DIRS`).
+A tool the installer refuses (one it doesn't take, a lock that disagrees with upstream, a failed download) isn't installed into the session's volume either: the session starts without it, and its status says why, per tool.
+Tools the agent adds later, and versions the store lacks, install into the session's own volume as before.
+Rust toolchains in the store are linked into each session's own `RUSTUP_HOME`, so a toolchain the store lacks still installs there.
+Without the store, sessions install their locked tools into their own volume.
 
 It's off by default.
-Turn it on with ReadWriteMany storage, since sessions on every node will mount it:
+Turn it on with ReadWriteMany storage, since sessions on every node mount it.
+Rook's CephFS class, `ceph-filesystem`, is one; a ReadWriteOnce class such as a plain block-storage one won't do:
 
 ```yaml
 toolStore:

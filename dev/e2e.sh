@@ -116,6 +116,16 @@ until_ok "ctl log $id | grep -q p1ng" 600 || fail "the first message wasn't answ
 ctl log "$id" | tail -3
 ctl wait "$id" --timeout 120
 
+step "the session mounts the tool store read-only"
+# dev/values.yaml turns the store on, on a hostPath volume up.sh makes (dev/tool-store.yaml). The e2e sessions have no
+# repository, so nothing asks the installer here: this checks the mount and that mise is pointed at it.
+store_check='echo "shared=$MISE_SHARED_INSTALL_DIRS"; touch "$MISE_SHARED_INSTALL_DIRS/e2e" 2>/dev/null; echo "touch=$?"'
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'store {result}' "$(bash_tool "$store_check")")" --allow)
+echo "$out" | tail -3
+grep -q 'shared=/opt/sloppod/tool-store' <<<"$out" || fail "mise isn't pointed at the tool store"
+grep -q 'touch=1' <<<"$out" || fail "the session could write to the tool store"
+ctl wait "$id" --timeout 120
+
 # The URL is put together in the shell: one in the message itself would be a link the user sent, which the session
 # may fetch without a grant (#507).
 curl_npm='host=registry.npmjs.org; curl -sS -o /dev/null -w "status=%{http_code}" --max-time 15 "https://$host/"; echo " exit=$?"'

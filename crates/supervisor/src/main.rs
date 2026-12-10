@@ -11,6 +11,7 @@ mod sealed;
 mod shutdown;
 mod streams;
 mod tool_store;
+mod tools;
 mod uploads;
 
 use std::collections::HashMap;
@@ -248,8 +249,9 @@ async fn send(sink: &mut Sink, message: &FromSupervisor) -> anyhow::Result<()> {
 }
 
 /// Reads the link while the supervisor is busy preparing the pod, until the runtime asks for a fresh launch
-/// (`RetryLaunch`); fails once it closes. With `heard`, which it keeps, also once it's silent for [`LINK_TIMEOUT`]
-/// since then: while waiting to try again, when nothing would be cut off.
+/// (`RetryLaunch`), handing over the tool store's answers meanwhile; fails once it closes. With `heard`, which it
+/// keeps, also once it's silent for [`LINK_TIMEOUT`] since then: while waiting to try again, when nothing would be
+/// cut off.
 async fn listen(
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     mut heard: Option<&mut tokio::time::Instant>,
@@ -267,11 +269,13 @@ async fn listen(
         };
         heartbeat();
         match message {
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(ToSupervisor::RetryLaunch) = serde_json::from_str(&text) {
-                    return Ok(());
+            Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                Ok(ToSupervisor::RetryLaunch) => return Ok(()),
+                Ok(ToSupervisor::ToolsInstalled { id, tools, error }) => {
+                    tools::answered(id, tools, error);
                 }
-            }
+                _ => {}
+            },
             Some(Ok(Message::Close(_))) | None => bail!("the link closed"),
             Some(Err(e)) => return Err(e.into()),
             Some(Ok(_)) => {}
@@ -584,8 +588,7 @@ async fn run(
                                 }
                             });
                         }
-                        // Nothing asks the tool store yet: the next part of ADR 12 does.
-                        Ok(ToSupervisor::ToolsInstalled { .. }) => {}
+                        Ok(ToSupervisor::ToolsInstalled { id, tools, error }) => tools::answered(id, tools, error),
                         Ok(ToSupervisor::Upload { id, name, offset, content_b64, last }) => {
                             if let Some(answer) = uploads.piece(id, &name, offset, &content_b64, last)
                                 && send(&mut sink, &answer).await.is_err()
@@ -1205,6 +1208,10 @@ async fn prepare(
     ));
     env.push(("MISE_YES".into(), "1".into()));
     env.push(("GH_STACK_NO_UPDATE_NOTIFIER".into(), "1".into()));
+    let store = tools::mounted();
+    if let Some(store) = &store {
+        env.extend(tools::env(store, Path::new(&home)));
+    }
     let mut git_config = vec![
         (
             "credential.helper".to_owned(),
@@ -1372,39 +1379,89 @@ async fn prepare(
             let _ = send(
                 sink,
                 &FromSupervisor::Status {
-                    message: "installing tools with mise".into(),
+                    message: match store {
+                        Some(_) => "getting tools from the tool store".into(),
+                        None => "installing tools with mise".into(),
+                    },
                 },
             )
             .await;
-            // Only locked versions, verified against the lockfile's checksums and provenance (ADR 12). Only for this
-            // install: the agent may still add tools and lock them.
-            let mut install_env = env.clone();
-            install_env.push(("MISE_LOCKED".into(), "1".into()));
-            install_env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
-            let result = if dir.join("mise.lock").exists() {
-                async {
-                    run_cmd(&env, &repo.path, "mise", &["trust", "--yes", "--all"]).await?;
-                    run_cmd(&install_env, &repo.path, "mise", &["install"]).await
-                }
-                .await
-            } else {
-                Err(anyhow::anyhow!(
+            let problem = if !dir.join("mise.lock").exists() {
+                Some(
                     "the repository has no mise.lock, so its tools weren't installed; add one with `mise lock`"
-                ))
-            };
-            if let Err(e) = result {
-                let _ = send(
-                    sink,
-                    &FromSupervisor::Status {
-                        message: format!("mise install failed: {e:#}"),
-                    },
+                        .to_owned(),
                 )
-                .await;
+            } else if let Err(e) =
+                run_cmd(&env, &repo.path, "mise", &["trust", "--yes", "--all"]).await
+            {
+                Some(format!("mise install failed: {e:#}"))
+            } else if let Some(store) = &store {
+                tools_from_store(store, &env, Path::new(&home), repo, sink).await
+            } else {
+                // Only locked versions, verified against the lockfile's checksums and provenance (ADR 12). Only for
+                // this install: the agent may still add tools and lock them.
+                let mut install_env = env.clone();
+                install_env.push(("MISE_LOCKED".into(), "1".into()));
+                install_env.push(("MISE_LOCKED_VERIFY_PROVENANCE".into(), "1".into()));
+                run_cmd(&install_env, &repo.path, "mise", &["install"])
+                    .await
+                    .err()
+                    .map(|e| format!("mise install failed: {e:#}"))
+            };
+            if let Some(message) = problem {
+                let _ = send(sink, &FromSupervisor::Status { message }).await;
             }
             stages.done("tools");
         }
     }
+    // Toolchains land in the store while sessions run, so the links are made again on every start.
+    if let Some(store) = &store
+        && let Err(e) = tools::link_rust(store, Path::new(&home))
+    {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "linking the tool store's rust toolchains"
+        );
+    }
     Ok(env)
+}
+
+/// How long a session waits for the tool store's installer, which may first wait for other sessions' installs.
+const STORE_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// Asks the runtime's installer for the repository's locked tools (ADR 12), and makes shims for what the store holds;
+/// why any tool isn't there, if one isn't. Nothing is installed into the session's own volume instead.
+async fn tools_from_store(
+    store: &Path,
+    env: &[(String, String)],
+    home: &Path,
+    repo: &Repo,
+    sink: &mut Sink,
+) -> Option<String> {
+    let request = match tools::request(Path::new(&repo.path), &tool_store::platform()) {
+        Ok(request) => request,
+        Err(e) => return Some(format!("the repository's tools weren't installed: {e:#}")),
+    };
+    let id = uuid::Uuid::new_v4();
+    let waiting = tools::expect(id);
+    if let Err(e) = send(sink, &FromSupervisor::InstallTools { id, request }).await {
+        return Some(format!("asking the tool store failed: {e:#}"));
+    }
+    let (outcomes, error) = waiting.answer(STORE_WAIT).await;
+    // Before making shims: rust's come from the proxies the links put in the session's `CARGO_HOME`.
+    if let Err(e) = tools::link_rust(store, home) {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "linking the tool store's rust toolchains"
+        );
+    }
+    if let Err(e) = run_cmd(env, &repo.path, "mise", &["reshim"]).await {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "making shims for the tool store's tools"
+        );
+    }
+    tools::report(&outcomes, error.as_deref())
 }
 
 /// Clones the session's repository into its path and puts it on the session's branch.

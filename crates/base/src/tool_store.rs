@@ -136,6 +136,11 @@ impl Installer {
         }
     }
 
+    /// The store's claim, which session pods mount read-only.
+    pub fn claim(&self) -> &str {
+        &self.settings.claim
+    }
+
     /// Runs one installer on `job`, and gives its log once it has finished. The caller holds the store's lock, but an
     /// installer an earlier runtime started can outlive that runtime and its lock, so the installers left over are
     /// waited out first; and this one's pod is gone before it returns, so the lock outlives it.

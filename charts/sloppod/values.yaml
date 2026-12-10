@@ -188,7 +188,7 @@ networkPolicy:
 
 # The tool store (ADR 12): one volume of the tools sessions' mise.toml files ask for, installed once for every session.
 # Only the runtime's installer writes it, one install at a time, from its own lock of the versions a session asks for;
-# sessions will mount it read-only. It needs ReadWriteMany storage, such as CephFS (Rook's `ceph-filesystem`); the
+# sessions mount it read-only. It needs ReadWriteMany storage, such as CephFS (Rook's `ceph-filesystem`); the
 # installer's download cache sits on the same class. Off by default.
 toolStore:
   enabled: false
