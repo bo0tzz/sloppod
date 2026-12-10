@@ -6739,7 +6739,8 @@ async fn a_first_message_whose_file_was_being_written_when_the_link_went_is_kept
     let mut h = Harness::starting().await;
     h.agent.allow_uploads();
     let (upload, link) = uploaded(&h, "brief.md", b"# Brief").await;
-    let first = vec![json!({"type": "text", "text": "Start here"}), link];
+    let (_, second) = uploaded(&h, "data.csv", b"a,b").await;
+    let first = vec![json!({"type": "text", "text": "Start here"}), link, second];
     h.store
         .pending_prompts
         .lock()
@@ -6951,11 +6952,14 @@ async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and
         Some("/workspace/home/uploads/brief.md".into()),
         None,
     );
+    // The file after the one in flight isn't sent once stopped.
     let prompt = loop {
-        if let ToSupervisor::Acp { message } = next_to_pod(&mut h.to_agent).await
-            && message["method"] == "session/prompt"
-        {
-            break message;
+        match next_to_pod(&mut h.to_agent).await {
+            ToSupervisor::Upload { name, .. } => panic!("{name} was sent after Stop"),
+            ToSupervisor::Acp { message } if message["method"] == "session/prompt" => {
+                break message;
+            }
+            _ => {}
         }
     };
     let sent = prompt["params"]["prompt"].to_string();

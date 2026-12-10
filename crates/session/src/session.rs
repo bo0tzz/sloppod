@@ -2058,12 +2058,17 @@ impl Hub {
                     self.set_phase(id, Phase::Working).await;
                 }
             }
+            let pending_first = pending.is_some();
             let mut delivered = true;
             for blocks in pending
                 .iter_mut()
                 .chain(queued.iter_mut().map(|q| &mut q.blocks))
             {
-                if self.deliver_uploads(id, &taken_for, blocks).await.is_err() {
+                if self
+                    .deliver_uploads(id, &taken_for, blocks, Some((pending_first, held)))
+                    .await
+                    .is_err()
+                {
                     delivered = false;
                     break;
                 }
@@ -3150,7 +3155,12 @@ impl Hub {
         self.unfinish(id).await;
         let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
         // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
-        if !delivered && self.deliver_uploads(id, agent, &mut prompt).await.is_err() {
+        if !delivered
+            && self
+                .deliver_uploads(id, agent, &mut prompt, Some((false, held)))
+                .await
+                .is_err()
+        {
             trace.end("unsent", None);
             self.return_riding_notes(id, riding).await;
             return Err(self.unsent(id, held).await);
@@ -3758,12 +3768,15 @@ impl Hub {
     /// Has the session's supervisor write the files a prompt links to into the pod, before the agent reads it: one
     /// written already isn't sent again, and its link names where it went. Once written, its content leaves the blob
     /// store. A file the pod can't take is named in the prompt as one that didn't arrive, and the log shows why. `Err`
-    /// when the link goes meanwhile, for the prompt to wait for the next one.
+    /// when the link goes meanwhile, for the prompt to wait for the next one. `turn`, for a turn Stop can cancel
+    /// before it's sent (whether it carries the first message, and its held batch): once stopped, no further file is
+    /// sent, and the caller cancels the turn.
     async fn deliver_uploads(
         &self,
         id: Uuid,
         agent: &Arc<AgentConn>,
         prompt: &mut [Value],
+        turn: Option<(bool, Option<Uuid>)>,
     ) -> Result<(), RpcError> {
         if !prompt.iter().any(|b| uploads::linked(b).is_some()) {
             return Ok(());
@@ -3774,6 +3787,14 @@ impl Hub {
             let Some(upload) = uploads::linked(block) else {
                 continue;
             };
+            if let Some((first, held)) = turn {
+                let state = live.state.lock().await;
+                let stopped = (first && state.cancel_first)
+                    || (held.is_some() && state.cancel_unsent == held);
+                if stopped {
+                    return Ok(());
+                }
+            }
             let name = block["name"].as_str().unwrap_or("a file").to_owned();
             let written = match self.store.upload(id, upload).await {
                 Ok(Some(stored)) if stored.written => Ok(stored.path),
@@ -3933,7 +3954,11 @@ impl Hub {
             let mut prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;
-            if self.deliver_uploads(id, &agent, &mut prompt).await.is_err() {
+            if self
+                .deliver_uploads(id, &agent, &mut prompt, None)
+                .await
+                .is_err()
+            {
                 self.return_riding_notes(id, riding).await;
                 return Err(RpcError::disconnected());
             }
