@@ -5226,7 +5226,8 @@ test('parks a session and wakes it by sending a message', async ({ page }) => {
   await box.fill('Carry on');
   await box.press('Enter');
   await expect(phase(page)).not.toHaveAttribute('data-phase', 'parked');
-  await expect(parked).toHaveCount(0);
+  // Other tests' sessions may be parked meanwhile: this one isn't any more.
+  await expect(parked.getByTestId('session-row').filter({ hasText: 'Park me' })).toHaveCount(0);
 });
 
 test('an archived session is read-only, listed apart, and resumed from its menu or the banner', async ({ page }) => {
