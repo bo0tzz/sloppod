@@ -1553,7 +1553,7 @@ mod tests {
 
         narrow(chrono::TimeDelta::minutes(5)).await;
         let (_, reached) = credentials
-            .github_user_reaching("dev", &id, "octo/r9")
+            .github_user_reaching("dev", &id, "octo/r2")
             .await
             .unwrap()
             .unwrap();
