@@ -138,16 +138,26 @@ pub struct IdentityLookup {
 }
 
 impl IdentityLookup {
-    /// The identities for a supervisor that can't take them without a default.
-    fn with_default(self) -> anyhow::Result<GitIdentities> {
+    /// The identities for a supervisor that can't take them without a default: with no App, [`no_one`].
+    fn for_older_supervisor(self) -> anyhow::Result<GitIdentities> {
         if let Some(e) = self.app_error {
             return Err(e);
         }
-        anyhow::ensure!(
-            self.identities.default.is_some(),
-            "no GitHub App to name commits by"
-        );
-        Ok(self.identities)
+        Ok(with_default(self.identities))
+    }
+}
+
+fn with_default(mut identities: GitIdentities) -> GitIdentities {
+    identities.default.get_or_insert_with(no_one);
+    identities
+}
+
+/// The App's identity where there's no App, for a supervisor that can't go without one: empty, so git refuses the
+/// commits it would name.
+fn no_one() -> GitIdentity {
+    GitIdentity {
+        name: String::new(),
+        email: String::new(),
     }
 }
 
@@ -253,11 +263,12 @@ async fn deliver_git_identities<F, Fut>(
                 identities,
                 app_error: None,
             }) => {
-                if identities.default.is_none() && !agent.takes_late_git_identities() {
-                    tracing::info!(%session, "no GitHub App to name commits by, for a supervisor that needs one");
+                let identities = if agent.takes_late_git_identities() {
+                    identities
                 } else {
-                    agent.set_git_identities(lookup, identities);
-                }
+                    with_default(identities)
+                };
+                agent.set_git_identities(lookup, identities);
                 return;
             }
             Ok(IdentityLookup {
@@ -374,15 +385,15 @@ async fn launch_for(
     } else if takes_git_identities {
         Some(
             identities_before_launch(session.id, || async {
-                git_identities(state, session).await.with_default()
+                git_identities(state, session).await.for_older_supervisor()
             })
             .await?,
         )
     } else {
         let identity = identities_before_launch(session.id, || async {
-            git_identity(&state.credentials, &session.owner)
+            Ok(git_identity(&state.credentials, &session.owner)
                 .await?
-                .context("no GitHub App to name commits by")
+                .unwrap_or_else(no_one))
         })
         .await?;
         env.extend([
@@ -1581,7 +1592,10 @@ mod git_identity_tests {
         assert!(found.app_error.is_none());
         assert_eq!(found.identities.default, None);
         assert_eq!(found.identities.repos.len(), 1);
-        assert!(found.with_default().is_err());
+        // An older supervisor, which can't go without a default, gets one that names no one.
+        let older = found.for_older_supervisor().unwrap();
+        assert_eq!(older.default, Some(super::no_one()));
+        assert_eq!(older.repos.len(), 1);
     }
 
     fn identities(name: &str) -> GitIdentities {
@@ -1681,7 +1695,7 @@ mod git_identity_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn identities_without_a_default_go_only_to_a_supervisor_that_takes_them() {
+    async fn without_an_app_an_older_supervisor_gets_a_default_that_names_no_one() {
         let none = || async {
             Ok(super::IdentityLookup {
                 identities: GitIdentities {
@@ -1694,12 +1708,16 @@ mod git_identity_tests {
         let (agent, mut rx) = linked();
         let lookup = agent.git_identities_lookup();
         super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, none, RETRY).await;
-        assert!(sent(&mut rx).is_empty());
+        let no_one = GitIdentities {
+            default: Some(super::no_one()),
+            repos: Vec::new(),
+        };
+        assert_eq!(sent(&mut rx), [no_one]);
 
         agent.allow_late_git_identities();
         let lookup = agent.git_identities_lookup();
         super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, none, RETRY).await;
-        assert_eq!(sent(&mut rx).len(), 1);
+        assert_eq!(sent(&mut rx)[0].default, None);
     }
 
     #[tokio::test(start_paused = true)]
