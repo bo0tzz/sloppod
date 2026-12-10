@@ -956,8 +956,9 @@ pub trait AgentAdapter: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricExport {
     Whole,
-    /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own; other
-    /// metrics whole.
+    /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own: an
+    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one none. Other metrics
+    /// whole.
     Totals,
     Dropped,
 }
