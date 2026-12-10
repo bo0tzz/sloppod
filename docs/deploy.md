@@ -680,7 +680,9 @@ Each also marks the runtime starting (purple), titled with its version and listi
 Denied egress is a panel on the health dashboard, by host, rather than an annotation, since denials come in bursts.
 
 Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces.
-Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then.
+Each export, about once a minute, is labelled with the items linked to the session when it's sent, and a later link leaves earlier exports under their labels: an item linked later misses that session's spend from before, except what the first export after the link carries.
+The Spend by work item panel counts each export once under its whole label, so a session linked to several items counts under all of them together (`a|b`), not under each, and one whose links changed over the range counts under each label it had; the panels for one selected item match any label containing it.
+Work items' costs (ADR 37) don't depend on the labels: they count each linked session's whole spend, from before its link too, split evenly between the items it was ever linked to.
 Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 
 The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
