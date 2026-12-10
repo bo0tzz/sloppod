@@ -621,7 +621,7 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.session.parked` | `sloppod.park.why` (`user`, `make_room`, `pull_requests_landed`, `finished`, `news_dealt_with`, `idle`, `idle_clear`, `waiting`, `sub_session_finished`, …) |
 | `sloppod.session.woken` | `sloppod.wake.why`, `.news` |
 | `sloppod.session.wait`: a session's wait (#72) set or ended, or a run of its check | `sloppod.wait.what` (`set`; how it ended: `time`, `event`, `check`, `check_failed` after three failed runs, `stopped` by the agent, `ended` by the user, `archived`; or a run: `check_ran`, `check_failed_run`) |
-| `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`) |
+| `sloppod.session.restarted` | `sloppod.restart.what` (`agent`, `pod`), `.why` (`mcp_servers`, `agent_exited`, `image`, `user`: its owner asked for the agent to restart mid-turn, recorded as the request goes to the supervisor) |
 | `sloppod.session.unschedulable`: a pod the cluster can't place, once it's said so | `sloppod.room.short_of` (the resources, empty when it waits for something else), `.reason` |
 | `sloppod.session.volume_grown` | `sloppod.volume.from`, `.to` (bytes) |
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
