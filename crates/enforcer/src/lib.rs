@@ -139,9 +139,22 @@ impl Cilium {
     }
 }
 
+/// The runtime's gRPC services, the authorizer and the access log, through the shared cluster.
+fn authz_service(namespace: &str) -> Value {
+    // The authority must not contain the qualified name's slashes: HTTP/2 servers reject it.
+    json!({
+        "envoy_grpc": {
+            "cluster_name": shared(namespace, "sloppod-authz"),
+            "authority": "sloppod-authz",
+        },
+    })
+}
+
 /// The HTTP side of a session's listener: paths normalised, every request authorized by the runtime with the
 /// session named in `context_extensions`, then sent on to its original destination.
 fn connection_manager(namespace: &str, session_id: &str) -> Value {
+    let mut authz_check_service = authz_service(namespace);
+    authz_check_service["timeout"] = json!("10s");
     json!({
         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
         "stat_prefix": listener_name(session_id),
@@ -152,6 +165,20 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
         "merge_slashes": true,
         "stream_idle_timeout": "900s",
         "request_timeout": "0s",
+        // Each request's times and sizes, to the runtime's access-log service beside the authorizer, which reads the
+        // authorizer's decision back from the `ext_authz` dynamic metadata. One log name for every listener, so each
+        // Envoy worker keeps one stream for them all.
+        "access_log": [{
+            "name": "envoy.access_loggers.http_grpc",
+            "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                "common_config": {
+                    "log_name": "sloppod-egress",
+                    "transport_api_version": "V3",
+                    "grpc_service": authz_service(namespace),
+                },
+            },
+        }],
         "route_config": {
             "name": listener_name(session_id),
             "virtual_hosts": [{
@@ -184,14 +211,7 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
                         "allow_partial_message": true,
                         "pack_as_bytes": true,
                     },
-                    "grpc_service": {
-                        // The authority must not contain the qualified name's slashes: HTTP/2 servers reject it.
-                        "envoy_grpc": {
-                            "cluster_name": shared(namespace, "sloppod-authz"),
-                            "authority": "sloppod-authz",
-                        },
-                        "timeout": "10s",
-                    },
+                    "grpc_service": authz_check_service,
                 },
             },
             {
@@ -668,6 +688,12 @@ mod tests {
             manager["http_filters"][0]["typed_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
             "slop/sloppod-egress/sloppod-authz"
         );
+        let logger = &manager["access_log"][0]["typed_config"]["common_config"];
+        assert_eq!(
+            logger["grpc_service"]["envoy_grpc"],
+            json!({"cluster_name": "slop/sloppod-egress/sloppod-authz", "authority": "sloppod-authz"})
+        );
+        assert_eq!(logger["log_name"], "sloppod-egress");
     }
 
     #[test]

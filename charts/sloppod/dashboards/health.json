@@ -1721,6 +1721,295 @@
         "x": 16,
         "y": 57
       }
+    },
+    {
+      "type": "row",
+      "title": "Egress",
+      "collapsed": false,
+      "panels": [],
+      "id": 29,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 65
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Authorizer time by kind",
+      "description": "How long the authorizer took to decide a request, by what decided it: a request policy, a link the user sent, or a refusal (no_grant, no_policy, session).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, sloppod.egress.decided_by) (increase(sloppod.authz.duration_bucket{sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "A",
+          "legendFormat": "p50 {{sloppod.egress.decided_by}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, sloppod.egress.decided_by) (increase(sloppod.authz.duration_bucket{sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "B",
+          "legendFormat": "p99 {{sloppod.egress.decided_by}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 30,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 66
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Checks per second by kind",
+      "description": "The authorizer's checks, by what decided them and the decision.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.egress.decided_by, sloppod.egress.decision) (rate(sloppod.authz.duration_count{sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.egress.decided_by}} {{sloppod.egress.decision}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 31,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 66
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Egress p99: authorizer and upstream",
+      "description": "A request's p99 through its session's listener, from the listeners' access log, beside the authorizer's own p99. Before upstream is from the request to its first byte sent upstream: the authorizer, a new upstream connection and Envoy.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (increase(sloppod.egress.request.duration_bucket{sloppod.egress.phase=\"total\", sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "A",
+          "legendFormat": "total",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (increase(sloppod.authz.duration_bucket{sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "B",
+          "legendFormat": "authorizer",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (increase(sloppod.egress.request.duration_bucket{sloppod.egress.phase=\"before_upstream\", sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "C",
+          "legendFormat": "before upstream (authorizer, connection, Envoy)",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (increase(sloppod.egress.request.duration_bucket{sloppod.egress.phase=\"upstream\", sloppod.session.owner=~\"$owner\"}[$__interval])))",
+          "refId": "D",
+          "legendFormat": "upstream to first byte",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 32,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 66
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Egress requests by upstream connection",
+      "description": "Requests through the listeners per second, by whether their upstream connection was new or reused (none for a request refused before it went out) and status class.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.egress.upstream_connection, sloppod.egress.status) (rate(sloppod.egress.request.duration_count{sloppod.egress.phase=\"total\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.egress.upstream_connection}} {{sloppod.egress.status}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 33,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 66
+      }
     }
   ]
 }

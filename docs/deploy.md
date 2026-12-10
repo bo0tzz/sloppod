@@ -61,7 +61,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   Have it support **cloning** (`PersistentVolumeClaim` volume data sources, `CloneVolume` on a CSI driver) so a sub-session can start from a copy of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478), below); where it doesn't, those children are placed with a fresh volume — which the parent is told when it spawns them — and install their own tools and caches.
 - **Network policies:** if the namespace has default-deny policies, allow:
   - session pods → the runtime on port 8080
-  - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz`, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
+  - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz` and the listeners' access log, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
@@ -574,6 +574,18 @@ Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) als
 - `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it;
 - `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it.
 
+Sessions' egress through their listeners ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)) has, with `sloppod.egress.decision` (`allow`, `deny`, or `error` for a refusal that's the runtime's own, a query or a request policy failing), `sloppod.egress.decided_by` (what decided it: the request policy's name, such as `github`, `model-anthropic`, `model-codex`, `model-endpoint` or `memory-memini`; `link` for a link the user sent; `no_grant` or `no_policy` for a host the session reaches by neither; `session` for a session that can't act or wasn't named) and the session's `sloppod.session.owner` and `.kind` when it's known, and no hosts or paths:
+
+- `sloppod.authz.duration`: how long the authorizer took to decide each request, in seconds;
+- `sloppod.egress.request.duration`: each request's time, in seconds, from the listeners' access log, by `sloppod.egress.phase`: `total`, `before_upstream` (from the request to its first byte sent upstream: the authorizer, a new upstream connection and Envoy) and `upstream` (from that byte to the upstream's first byte back);
+- `sloppod.egress.request.bytes`: each request's headers and body, by `sloppod.egress.direction`, `sent` or `received`.
+
+The last two also carry `sloppod.egress.status` (the response's class, `2xx` to `5xx`, or `none`) and `sloppod.egress.upstream_connection` (`new`, `reused`, or `none` for a request refused before it went out).
+Together they split a slow request into the authorizer, the upstream and the rest.
+Each listener sends its access log to the runtime's authorizer port (`envoy.service.accesslog.v3`), through the same cluster as `ext_authz`, and the authorizer stamps its decision on the request as `ext_authz` dynamic metadata, which the entry carries back; a request the authorizer never answered is `deny` or `error` by `unknown`.
+Envoy doesn't say whether a request's upstream connection was new, so the runtime tells by the connection's local address, which it remembers for each of the log's streams (one per Envoy worker, as are its connections): after the runtime restarts, the first request on each connection still open counts as new.
+A session's listener gets the access log when its egress is next applied: at its start or wake, or when its grants or links change.
+
 The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values.
 Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too.
 The judge's misfire rate under a version of its prompt is the share of its nudges answered by `nothing_started`.
@@ -621,6 +633,7 @@ How long they're kept is VictoriaLogs' retention (`-retentionPeriod`, 7 days by 
 With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`.
 A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt.
 What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
+So does `sloppod.authz.check` for an egress check the authorizer refused or took 100 ms or more over, with `sloppod.egress.decision`, `.decided_by` and `server.address`, the host; a turn's hundreds of quick allowed ones would bury the rest, and are in `sloppod.authz.duration` instead.
 Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
 A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
@@ -668,7 +681,7 @@ telemetry:
 
 - **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, and each account's quota windows, sessions in a turn and refusals, and each autopilot run's pace over time (rate, others, need, target, slots taken).
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
-- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes.
+- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes; and sessions' egress: the authorizer's p50 and p99 and its checks per second by what decided them, and requests' p99 through the listeners beside the authorizer's and the upstream's, and by new or reused upstream connection.
 
 Each marks the quota events on its graphs as annotations, so spend and pacing can be read against them: an account's limit starting and ending (red), a session falling back to another account (orange), and, off by default since a five-hour window starts over often, windows resetting (blue; turn it on in the dashboard's annotation toggles).
 They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
@@ -693,6 +706,7 @@ Their labels have plain names (`owner`, `session`, `window`), not the series' do
 | `SloppodSpendingWithoutCommits` | a work session or sub-session spent at least this much of Claude Code's estimated cost over the window without a commit | `alerts.idleSpend.dollars` (5), `.window` (2h) |
 | `SloppodPodUnschedulable` | a session's pod has been unschedulable this long, from kube-state-metrics | `alerts.unschedulableFor` (15m) |
 | `SloppodChecksFlaky` | this share of pull requests' checks passed only on retry over the window, once at least `min` settled | `alerts.flaky.share` (0.2), `.window` (1d), `.min` (5) |
+| `SloppodAuthorizerSlow` | the egress authorizer's p99 over the window is above this, for as long | `alerts.authzSlow.seconds` (0.25), `.window` (10m) |
 
 ## Exposing the UI
 
@@ -792,7 +806,7 @@ For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a r
 It serves only sloppod's public client metadata document and acts as no user.
 
 Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
-Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer.
+Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer and its listeners' access log.
 The chart's network policy enforces this inside the cluster.
 
 ## Previews

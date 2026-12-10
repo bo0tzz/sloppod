@@ -248,3 +248,7 @@ telemetry:
       window: 1d
       share: 0.2
       min: 5
+    # The egress authorizer's p99 above `seconds` over `window`, for as long.
+    authzSlow:
+      window: 10m
+      seconds: 0.25

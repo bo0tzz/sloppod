@@ -90,5 +90,14 @@ spec:
           annotations:
             summary: >-
               {{`{{ $value | humanizePercentage }}`}} of pull requests' checks passed only on retry over {{ .flaky.window }}
+        - alert: SloppodAuthorizerSlow
+          expr: |-
+            histogram_quantile(0.99, sum by (le) (increase(sloppod.authz.duration_bucket[{{ .authzSlow.window }}]))) > {{ .authzSlow.seconds }}
+          for: {{ .authzSlow.window }}
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              The egress authorizer's p99 has been {{`{{ $value | humanizeDuration }}`}} over {{ .authzSlow.window }}, above {{ .authzSlow.seconds }}s
 {{- end }}
 {{- end }}
