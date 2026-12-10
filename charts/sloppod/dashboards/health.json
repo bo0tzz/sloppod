@@ -1,7 +1,7 @@
 {
   "uid": "sloppod-health",
   "title": "sloppod: Health",
-  "description": "The turn-end judge, reviews, proposals, pull requests' checks, and sessions parking, waking, restarting and waiting for room.",
+  "description": "The turn-end judge, reviews, proposals, pull requests' checks, and sessions parking, waking, restarting, waiting for room and being denied egress.",
   "tags": [
     "sloppod"
   ],
@@ -114,6 +114,22 @@
         "titleFormat": "A session fell back to another account",
         "textFormat": "{{sloppod.credential.kind}} account {{sloppod.credential.from}} to {{sloppod.credential.to}}, of {{sloppod.session.owner}}",
         "tagKeys": "sloppod.credential.kind",
+        "useValueForTime": false
+      },
+      {
+        "name": "Deploys",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "purple",
+        "expr": "sum by (sloppod.version, sloppod.prompt.session, sloppod.prompt.tools, sloppod.prompt.judge, sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.runtime.started\"}[1m])) > 0",
+        "step": "1m",
+        "titleFormat": "sloppod started {{sloppod.version}}",
+        "textFormat": "Prompts: session {{sloppod.prompt.session}}, tools {{sloppod.prompt.tools}}, judge {{sloppod.prompt.judge}}, review {{sloppod.prompt.review}}",
+        "tagKeys": "sloppod.version",
         "useValueForTime": false
       }
     ]
@@ -1721,6 +1737,69 @@
         "x": 16,
         "y": 57
       }
+    },
+    {
+      "type": "timeseries",
+      "title": "Egress denied, by host",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "interval": "5m",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${metrics}"
+          },
+          "expr": "sum by (sloppod.egress.host) (increase(sloppod.events{event.name=\"sloppod.egress.denied\", sloppod.session.owner=~\"$owner\"}[$__interval]))",
+          "refId": "A",
+          "legendFormat": "{{sloppod.egress.host}}",
+          "range": true,
+          "instant": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            },
+            "barAlignment": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "sum"
+          ],
+          "sortBy": "Total",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 30,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 65
+      },
+      "description": "Requests from sessions that the authorizer's decision refused (sloppod.egress.denied), by host. Why each was refused is sloppod.egress.reason on the event in the logs."
     }
   ]
 }
