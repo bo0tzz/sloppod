@@ -1,0 +1,203 @@
+<script lang="ts">
+  import { Icon, IconButton, LoadingSpinner, Text } from '@immich/ui';
+  import { mdiClose, mdiDownload, mdiOpenInNew, mdiReload } from '@mdi/js';
+  import { api } from '#lib/api.ts';
+  import { clockTime } from '#lib/format.ts';
+  import { paneLogin, paneTitle, shownUrl, type PaneTarget } from '#lib/shown.ts';
+  import { readStored, writeStored } from '#lib/storage.ts';
+  import { untrack } from 'svelte';
+
+  /**
+   * The pane beside the chat (ADR 34): a shown port, or a shown file that isn't a raster image shown inline, in a
+   * sandboxed frame on the preview origin. Opening it, reloading it and "open in new tab" each mint a fresh one-time
+   * login, which the frame (or tab) trades for the preview host's cookie. The frame keeps the preview host's own origin
+   * (`allow-same-origin`, which is what lets its login cookie go with its requests) but can't navigate the UI, open
+   * windows or modals, and gets no permission-gated features. On a wide screen it's a column the user can widen; on a
+   * narrow one, it covers the chat.
+   */
+  let {
+    sessionId,
+    target,
+    copy = false,
+    docked,
+    onClose,
+  }: {
+    sessionId: string;
+    target: PaneTarget;
+    /** The session isn't running, so a file is served from its copy, as of when it was read. */
+    copy?: boolean;
+    /** Wide enough to sit beside the chat; otherwise it covers it. */
+    docked: boolean;
+    onClose: () => void;
+  } = $props();
+
+  const WIDTH_KEY = 'sloppod.pane.width';
+  const MIN_WIDTH = 320;
+  let width = $state(Number(readStored(WIDTH_KEY)) || 560);
+
+  let src = $state<string | null>(null);
+  let error = $state<string | null>(null);
+  /** Which login the frame is on: an answer to an older request, for a target since left, is dropped. */
+  let asked = 0;
+
+  const title = $derived(paneTitle(target));
+  const file = $derived(target.kind === 'file' ? target.file : null);
+  const pdf = $derived(file?.content_type === 'application/pdf');
+  /**
+   * Whether the browser's PDF viewer shows a PDF in the sandboxed frame: Firefox's (pdf.js) does. Chromium's refuses to
+   * run in any sandboxed frame, whatever its flags, though `pdfViewerEnabled` says it has one; Safari's is untried. The
+   * others are offered a new tab instead.
+   */
+  const pdfInFrame =
+    typeof navigator !== 'undefined' && navigator.pdfViewerEnabled === true && /\bFirefox\//.test(navigator.userAgent);
+  const framed = $derived(!pdf || pdfInFrame);
+
+  async function login(): Promise<string> {
+    const { url } = await api.mintPreview(sessionId, paneLogin(target));
+    return url;
+  }
+
+  async function load() {
+    const mine = ++asked;
+    src = null;
+    error = null;
+    if (!framed) return;
+    try {
+      const url = await login();
+      if (mine === asked) src = url;
+    } catch (e) {
+      if (mine === asked) error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  /** What it shows: a newer copy of the same record (read again, retitled) isn't something else to load. */
+  const key = $derived(target.kind === 'port' ? `port:${target.port.id}` : `file:${target.file.id}`);
+  // Loaded again whenever it's pointed at something else.
+  $effect(() => {
+    void key;
+    untrack(() => void load());
+  });
+
+  async function openInTab() {
+    try {
+      window.open(await login(), '_blank', 'noopener,noreferrer');
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  function startResize(event: PointerEvent) {
+    const handle = event.currentTarget as HTMLElement;
+    handle.setPointerCapture(event.pointerId);
+    const startX = event.clientX;
+    const startWidth = width;
+    const move = (e: PointerEvent) => {
+      const room = (handle.parentElement?.parentElement?.clientWidth ?? window.innerWidth) - MIN_WIDTH;
+      width = Math.round(Math.min(Math.max(startWidth + startX - e.clientX, MIN_WIDTH), Math.max(room, MIN_WIDTH)));
+    };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      writeStored(WIDTH_KEY, String(width));
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  }
+
+  function resizeByKey(event: KeyboardEvent) {
+    const step = event.shiftKey ? 80 : 20;
+    if (event.key === 'ArrowLeft') width += step;
+    else if (event.key === 'ArrowRight') width = Math.max(MIN_WIDTH, width - step);
+    else return;
+    event.preventDefault();
+    writeStored(WIDTH_KEY, String(width));
+  }
+</script>
+
+<section
+  class={[
+    'bg-light flex min-h-0 flex-col',
+    docked ? 'border-light-200 relative shrink-0 border-s' : 'absolute inset-0 z-20',
+  ]}
+  style:width={docked ? `${width}px` : undefined}
+  aria-label="Pane: {title}"
+  data-testid="pane"
+  data-docked={docked ? 'true' : 'false'}
+>
+  {#if docked}
+    <!-- A focusable separator is a widget: it moves with the arrow keys. -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
+    <div
+      class="hover:bg-primary/30 absolute inset-y-0 -start-1 z-10 w-2 cursor-col-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the pane"
+      aria-valuenow={width}
+      tabindex="0"
+      onpointerdown={startResize}
+      onkeydown={resizeByKey}
+      data-testid="pane-resize"
+    ></div>
+  {/if}
+  <div class="border-light-200 flex h-11 shrink-0 items-center gap-1 border-b ps-3 pe-1">
+    <div class="flex min-w-0 grow flex-col">
+      <span class="truncate text-sm font-medium" data-testid="pane-title">{title}</span>
+      {#if file && copy}
+        <span class="text-muted truncate text-xs" title={file.read_at} data-testid="pane-as-of">as of {clockTime(file.read_at)}</span>
+      {/if}
+    </div>
+    {#if framed}
+      <IconButton icon={mdiReload} aria-label="Reload" size="small" variant="ghost" shape="round" color="secondary" onclick={load} />
+    {/if}
+    {#if file}
+      <IconButton
+        icon={mdiDownload}
+        aria-label="Download"
+        size="small"
+        variant="ghost"
+        shape="round"
+        color="secondary"
+        href={shownUrl(file, true)}
+        download={file.name}
+      />
+    {/if}
+    <IconButton
+      icon={mdiOpenInNew}
+      aria-label="Open in new tab"
+      size="small"
+      variant="ghost"
+      shape="round"
+      color="secondary"
+      onclick={openInTab}
+    />
+    <IconButton icon={mdiClose} aria-label="Close the pane" size="small" variant="ghost" shape="round" color="secondary" onclick={onClose} />
+  </div>
+  <div class="relative min-h-0 grow">
+    {#if error}
+      <div class="flex h-full items-center justify-center p-6 text-center" data-testid="pane-error">
+        <Text color="muted" size="small">Couldn't open it: {error}</Text>
+      </div>
+    {:else if !framed}
+      <div class="flex h-full flex-col items-center justify-center gap-3 p-6 text-center" data-testid="pane-pdf-link">
+        <Text color="muted" size="small">This browser can't show a PDF in the pane.</Text>
+        <button type="button" class="text-primary flex items-center gap-1 text-sm" onclick={openInTab}>
+          <Icon icon={mdiOpenInNew} size="1.1em" aria-hidden />
+          Open the PDF in a new tab
+        </button>
+      </div>
+    {:else if src}
+      {#key src}
+        <iframe
+          {src}
+          {title}
+          class="h-full w-full border-0 bg-white"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+          referrerpolicy="no-referrer"
+          data-testid="pane-frame"
+        ></iframe>
+      {/key}
+    {:else}
+      <div class="flex h-full items-center justify-center"><LoadingSpinner /></div>
+    {/if}
+  </div>
+</section>

@@ -3792,10 +3792,12 @@ test('a shown image shows inline in the chat, opens full size, downloads, and sa
   await expect(page.getByTestId('tool-call').filter({ hasText: 'show_user' })).toHaveCount(0);
   await expect(card.getByTestId('shown-as-of')).toHaveCount(0);
 
+  // Full size in the pane, from the files host.
   await image.click();
-  await expect(page.getByTestId('shown-full').locator('img')).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(page.getByTestId('shown-full')).toHaveCount(0);
+  await expect(page.getByTestId('pane-title')).toHaveText('chart.png');
+  await expect.poll(() => paneFrame(page).locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
+  await page.getByRole('button', { name: 'Close the pane' }).click();
+  await expect(page.getByTestId('pane')).toHaveCount(0);
 
   const download = page.waitForEvent('download');
   await card.getByTestId('shown-download').click();
@@ -3846,6 +3848,185 @@ test('a shown file the agent took back stays in the chat, muted with the reason,
   await page.reload();
   await expect(page).toHaveURL(new RegExp(id));
   await expect(page.getByTestId('shown-card')).toHaveAttribute('data-retracted', 'true');
+});
+
+/** What the pane beside the chat shows: its sandboxed frame on the preview origin (ADR 34). */
+const paneFrame = (page: Page) => page.frameLocator('[data-testid="pane-frame"]');
+
+/** Turns the mock deployment's preview domain off for one test, and on again after it. */
+async function previewsOff(page: Page, run: () => Promise<void>) {
+  await page.request.post('/_mock/previews?off=1');
+  try {
+    await run();
+  } finally {
+    await page.request.post('/_mock/previews?off=0');
+  }
+}
+
+test('without previews a shown image opens full size in a dialog, and a port says it can not open', async ({ page }) => {
+  await previewsOff(page, async () => {
+    await createSession(page, 'Show: out/chart.png, :5173');
+    const image = page.getByTestId('shown-image');
+    await image.click();
+    await expect(page.getByTestId('shown-full').locator('img')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('shown-full')).toHaveCount(0);
+    await expect(page.getByTestId('pane')).toHaveCount(0);
+    const port = page.locator('[data-testid="shown-card"][data-kind="port"]');
+    await expect(port.getByTestId('shown-unavailable')).toContainText('previews');
+    await expect(page.getByTestId('shown-ports')).toHaveCount(0);
+  });
+});
+
+test('a shown port opens in a sandboxed pane beside the chat', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: :5173 Dev server');
+  const card = page.locator('[data-testid="shown-card"][data-kind="port"]');
+  await expect(card.getByTestId('shown-name')).toHaveText('Dev server');
+  await expect(card.getByTestId('shown-meta')).toHaveText('port 5173');
+  await card.getByTestId('shown-open').click();
+
+  const pane = page.getByTestId('pane');
+  await expect(pane).toHaveAttribute('data-docked', 'true');
+  await expect(page.getByTestId('pane-title')).toHaveText('Dev server');
+  // Beside the chat, not over it.
+  const chat = (await page.getByTestId('transcript-scroller').boundingBox())!;
+  const box = (await pane.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(chat.x + chat.width - 1);
+  const frame = page.getByTestId('pane-frame');
+  await expect(frame).toHaveAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
+  await expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(await frame.getAttribute('allow')).toBeNull();
+  await expect(paneFrame(page).locator('#served')).toHaveText(`Served on port 5173 of ${id.slice(0, 8)}`);
+  // The frame is the preview host's own origin, not the UI's: its script can't reach the page around it.
+  await expect(paneFrame(page).locator('#parent')).toHaveText('blocked');
+  await expect(page.getByTestId('pane-as-of')).toHaveCount(0);
+  await expect(pane.getByRole('link', { name: 'Download' })).toHaveCount(0);
+
+  // A fresh login each time: reloading mints another.
+  const before = await frame.getAttribute('src');
+  await pane.getByRole('button', { name: 'Reload' }).click();
+  await expect(page.getByTestId('pane-frame')).not.toHaveAttribute('src', before!);
+  await expect(paneFrame(page).locator('#served')).toBeVisible();
+
+  // Wider by dragging its edge.
+  const handle = page.getByTestId('pane-resize');
+  const edge = (await handle.boundingBox())!;
+  await page.mouse.move(edge.x + edge.width / 2, edge.y + 100);
+  await page.mouse.down();
+  await page.mouse.move(edge.x - 100, edge.y + 100, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(box.width + 50);
+
+  await pane.getByRole('button', { name: 'Close the pane' }).click();
+  await expect(pane).toHaveCount(0);
+});
+
+test('the session header lists the ports shown, to open again, and drops one taken back', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show: :5173 Dev server, :8000');
+  await expect(agentMessages(page).filter({ hasText: 'Those are the files.' })).toBeVisible();
+  await page.getByTestId('shown-ports').click();
+  await expect(page.getByRole('menuitem')).toHaveText(['Dev server (port 5173)', 'Port 8000']);
+  await page.getByRole('menuitem', { name: 'Port 8000' }).click();
+  await expect(page.getByTestId('pane-title')).toHaveText('Port 8000');
+  await expect(paneFrame(page).locator('#served')).toContainText('Served on port 8000');
+
+  // Taken back: out of the list, and the pane showing it closes rather than minting for it again.
+  const box = page.getByRole('textbox', { name: 'Prompt' });
+  await box.fill('Show (retract): :8000 | The server stopped');
+  await box.press('Enter');
+  await expect(page.locator('[data-testid="shown-card"][data-kind="port"][data-retracted="true"]')).toHaveCount(2);
+  await expect(page.getByTestId('pane')).toHaveCount(0);
+  await page.getByTestId('shown-ports').click();
+  await expect(page.getByRole('menuitem')).toHaveText(['Dev server (port 5173)']);
+  await page.keyboard.press('Escape');
+});
+
+test('a shown HTML file opens in the pane, where its script can not reach the UI', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show: out/page.html');
+  const card = page.locator('[data-testid="shown-card"][data-kind="file"]');
+  await expect(card.getByTestId('shown-meta')).toContainText('text/html');
+  await card.getByTestId('shown-open').click();
+  await expect(page.getByTestId('pane-title')).toHaveText('page.html');
+  await expect(paneFrame(page).locator('#served')).toHaveText('page.html');
+  await expect(paneFrame(page).locator('#parent')).toHaveText('blocked');
+  const download = page.waitForEvent('download');
+  await page.getByTestId('pane').getByRole('link', { name: 'Download' }).click();
+  expect((await download).suggestedFilename()).toBe('page.html');
+});
+
+test('a shown SVG opens in the pane, and says how old it is once parked', async ({ page }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show: out/chart.svg');
+  const card = page.locator('[data-testid="shown-card"][data-kind="file"]');
+  await expect(card.getByTestId('shown-meta')).toContainText('image/svg+xml');
+  await card.getByTestId('shown-open').click();
+  await expect(paneFrame(page).locator('#shape')).toHaveAttribute('fill', 'teal');
+  await expect(page.getByTestId('pane-as-of')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Session actions' }).click();
+  await page.getByRole('menuitem', { name: 'Park' }).click();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
+  await expect(page.getByTestId('pane-as-of')).toContainText('as of');
+  await expect(paneFrame(page).locator('#shape')).toBeVisible();
+});
+
+test('open in new tab opens what the pane shows with a fresh login and no opener', async ({ page, context }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const id = await createSession(page, 'Show: :5173');
+  await page.locator('[data-testid="shown-card"][data-kind="port"]').getByTestId('shown-open').click();
+  await expect(paneFrame(page).locator('#served')).toBeVisible();
+  const framed = await page.getByTestId('pane-frame').getAttribute('src');
+  const opened = context.waitForEvent('page');
+  await page.getByTestId('pane').getByRole('button', { name: 'Open in new tab' }).click();
+  const tab = await opened;
+  await tab.waitForLoadState();
+  await expect(tab.locator('#served')).toHaveText(`Served on port 5173 of ${id.slice(0, 8)}`);
+  expect(await tab.evaluate(() => window.opener)).toBeNull();
+  // Not the frame's login, which was used up: one of its own.
+  expect(framed).toMatch(/token=/);
+  await tab.close();
+});
+
+test('the pane covers the chat on a narrow screen, and closes back to it', async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 800 });
+  await createSession(page, 'Show: out/page.html');
+  await page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open').click();
+  const pane = page.getByTestId('pane');
+  await expect(pane).toHaveAttribute('data-docked', 'false');
+  await expect(page.getByTestId('pane-resize')).toHaveCount(0);
+  const box = (await pane.boundingBox())!;
+  const screen = (await page.getByTestId('session-screen').boundingBox())!;
+  expect(Math.round(box.width)).toBe(Math.round(screen.width));
+  await expect(paneFrame(page).locator('#parent')).toHaveText('blocked');
+  await pane.getByRole('button', { name: 'Close the pane' }).click();
+  await expect(pane).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
+});
+
+test('a shown PDF opens in the pane, or in a new tab where the browser can not show it framed @firefox', async ({ page, context, browserName }) => {
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await createSession(page, 'Show: out/report.pdf');
+  await page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open').click();
+  await expect(page.getByTestId('pane-title')).toHaveText('report.pdf');
+  // Firefox's viewer runs in the sandboxed frame; Chromium's refuses to, so it gets a new tab, as does a Firefox whose
+  // viewer is off (Playwright's may be).
+  const framed = await page.evaluate(() => navigator.pdfViewerEnabled && /\bFirefox\//.test(navigator.userAgent));
+  if (browserName !== 'firefox') expect(framed).toBe(false);
+  if (framed) {
+    await expect(page.getByTestId('pane-pdf-link')).toHaveCount(0);
+    await expect.poll(() => page.frames().some((frame) => /\/files\/[0-9a-f-]+\/report\.pdf/.test(frame.url()))).toBe(true);
+  } else {
+    await expect(page.getByTestId('pane-frame')).toHaveCount(0);
+    // The new tab goes to the files host through a login of its own; a browser without a viewer may download it there.
+    const fetched = context.waitForEvent('request', (request) => /\/files\/[0-9a-f-]+\/report\.pdf/.test(request.url()));
+    const opened = context.waitForEvent('page');
+    await page.getByTestId('pane-pdf-link').getByRole('button', { name: 'Open the PDF in a new tab' }).click();
+    await fetched;
+    await (await opened).close();
+  }
 });
 
 test('several highlights are open at once, each until it is marked seen, and marking one starts no turn', async ({ page }) => {

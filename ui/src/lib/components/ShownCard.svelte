@@ -1,62 +1,90 @@
 <script lang="ts">
   import { Icon, ModalBody } from '@immich/ui';
-  import { mdiDownload, mdiFileOutline, mdiImageOutline } from '@mdi/js';
-  import type { ShownFile } from '#lib/api.ts';
+  import { mdiDownload, mdiFileOutline, mdiImageOutline, mdiLanConnect, mdiOpenInApp } from '@mdi/js';
+  import type { Shown } from '#lib/api.ts';
   import { bytes, clockTime } from '#lib/format.ts';
-  import { INLINE_TYPES, shownUrl } from '#lib/shown.ts';
+  import { INLINE_TYPES, isPort, shownUrl, type PaneTarget } from '#lib/shown.ts';
   import Dialog from './Dialog.svelte';
 
   /**
-   * A file the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route for it,
-   * and opens full size on click; any other kind is a card with its name, size and type. Both can be downloaded. While
-   * the session isn't running, what's served is the copy kept from the last read, so the card says when that was. A
-   * retracted one stays, muted, with the agent's reason, and offers nothing to open.
+   * A file or port the agent showed with `show_user` (ADR 34). A raster image shows inline, from the runtime's route
+   * for it, and opens full size on click; any other file is a card with its name, size and type. Both can be
+   * downloaded, and with previews on (`onOpen`), open in the pane beside the chat. A port is a card that opens it there.
+   * While the session isn't running, what's served of a file is the copy kept from the last read, so the card says when
+   * that was. A retracted one stays, muted, with the agent's reason, and offers nothing to open.
    */
-  let { file, copy = false }: { file: ShownFile; copy?: boolean } = $props();
+  let { shown, copy = false, onOpen }: { shown: Shown; copy?: boolean; onOpen?: (target: PaneTarget) => void } = $props();
 
-  const retracted = $derived(file.retracted_at !== undefined);
-  const image = $derived(INLINE_TYPES.includes(file.content_type));
-  const label = $derived(file.title ?? file.name);
+  const port = $derived(isPort(shown) ? shown : null);
+  const file = $derived(isPort(shown) ? null : shown);
+  const retracted = $derived(shown.retracted_at !== undefined);
+  const image = $derived(file !== null && INLINE_TYPES.includes(file.content_type));
+  const label = $derived(shown.title ?? (port ? `Port ${port.port}` : file!.name));
   let open = $state(false);
   /** What the image is as of: it's loaded again when the file is read again or the session goes up or down, and an
    * image that failed to load is tried again then. */
-  const revision = $derived(`${file.read_at}${copy ? '-copy' : ''}`);
-  const src = $derived(`${shownUrl(file)}?v=${encodeURIComponent(revision)}`);
+  const revision = $derived(file ? `${file.read_at}${copy ? '-copy' : ''}` : '');
+  const src = $derived(file ? `${shownUrl(file)}?v=${encodeURIComponent(revision)}` : '');
   let brokenAt = $state<string | null>(null);
   const broken = $derived(brokenAt === revision);
   /** Parked with no copy kept (over 25 MB, or its copy gone): nothing can be opened until the session runs. */
-  const liveOnly = $derived(copy && !file.kept);
+  const liveOnly = $derived(file !== null && copy && !file.kept);
   // Closed for good once there's nothing to show, not reopened when there is again.
   $effect(() => {
     if (retracted || liveOnly) open = false;
   });
+
+  function openImage() {
+    if (onOpen && file) onOpen({ kind: 'file', file });
+    else open = true;
+  }
 </script>
 
 <div
   class="border-light-200 bg-light-50 flex flex-col gap-2 rounded-2xl border px-4 py-3 text-left {retracted ? 'text-muted' : ''}"
   data-testid="shown-card"
-  data-kind={image ? 'image' : 'file'}
+  data-kind={port ? 'port' : image ? 'image' : 'file'}
   data-retracted={retracted ? 'true' : 'false'}
 >
   <div class="text-muted flex items-center gap-2 text-xs">
-    <Icon icon={image ? mdiImageOutline : mdiFileOutline} size="1.1em" aria-hidden />
-    <span class="min-w-0 truncate font-medium {retracted ? 'line-through' : ''}" title={file.path} data-testid="shown-name"
-      >{label}</span
+    <Icon icon={port ? mdiLanConnect : image ? mdiImageOutline : mdiFileOutline} size="1.1em" aria-hidden />
+    <span
+      class="min-w-0 truncate font-medium {retracted ? 'line-through' : ''}"
+      title={file ? file.path : `Port ${port!.port}`}
+      data-testid="shown-name">{label}</span
     >
-    <span class="shrink-0" data-testid="shown-meta">{bytes(file.size)} · {file.content_type.split(';')[0]}</span>
-    {#if copy && !retracted}
-      <span class="shrink-0" title={file.read_at} data-testid="shown-as-of">as of {clockTime(file.read_at)}</span>
+    {#if file}
+      <span class="shrink-0" data-testid="shown-meta">{bytes(file.size)} · {file.content_type.split(';')[0]}</span>
+      {#if copy && !retracted}
+        <span class="shrink-0" title={file.read_at} data-testid="shown-as-of">as of {clockTime(file.read_at)}</span>
+      {/if}
+    {:else if port!.title}
+      <span class="shrink-0" data-testid="shown-meta">port {port!.port}</span>
     {/if}
   </div>
   {#if retracted}
     <p class="text-sm" data-testid="shown-retraction">
-      Retracted{file.retraction_reason ? `: ${file.retraction_reason}` : ''}
+      Retracted{shown.retraction_reason ? `: ${shown.retraction_reason}` : ''}
     </p>
+  {:else if port}
+    {#if onOpen}
+      <button
+        type="button"
+        class="text-primary flex items-center gap-1 self-start text-sm"
+        onclick={() => onOpen({ kind: 'port', port })}
+        data-testid="shown-open"
+      >
+        <Icon icon={mdiOpenInApp} size="1.1em" aria-hidden />
+        Open
+      </button>
+    {:else}
+      <p class="text-sm" data-testid="shown-unavailable">Ports open only on a deployment with previews.</p>
+    {/if}
   {:else if liveOnly}
     <p class="text-sm" data-testid="shown-unavailable">No copy of it is kept, so it opens only while the session runs.</p>
-  {:else}
+  {:else if file}
     {#if image && !broken}
-      <button type="button" class="self-start" onclick={() => (open = true)} title="Open full size">
+      <button type="button" class="self-start" onclick={openImage} title="Open full size">
         <img
           {src}
           alt={label}
@@ -68,19 +96,32 @@
     {:else if image}
       <p class="text-sm" data-testid="shown-unavailable">It can't be shown now.</p>
     {/if}
-    <a
-      href={shownUrl(file, true)}
-      download={file.name}
-      class="text-primary flex items-center gap-1 self-start text-sm"
-      data-testid="shown-download"
-    >
-      <Icon icon={mdiDownload} size="1.1em" aria-hidden />
-      Download
-    </a>
+    <div class="flex flex-wrap gap-4">
+      {#if onOpen && !image}
+        <button
+          type="button"
+          class="text-primary flex items-center gap-1 text-sm"
+          onclick={() => onOpen({ kind: 'file', file })}
+          data-testid="shown-open"
+        >
+          <Icon icon={mdiOpenInApp} size="1.1em" aria-hidden />
+          Open
+        </button>
+      {/if}
+      <a
+        href={shownUrl(file, true)}
+        download={file.name}
+        class="text-primary flex items-center gap-1 text-sm"
+        data-testid="shown-download"
+      >
+        <Icon icon={mdiDownload} size="1.1em" aria-hidden />
+        Download
+      </a>
+    </div>
   {/if}
 </div>
 
-{#if open}
+{#if open && file}
   <Dialog title={label} icon={mdiImageOutline} size="giant" onClose={() => (open = false)}>
     <ModalBody>
       <div class="flex justify-center pb-4" data-testid="shown-full">

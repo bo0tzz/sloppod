@@ -36,6 +36,39 @@ impl Pods for FakePods {
     }
 }
 
+/// Stands in for the session's workspace, for the files host: a file read from it, or one that isn't there.
+#[derive(Default)]
+struct FakeFiles {
+    files: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+#[async_trait]
+impl crate::shown::Pods for FakeFiles {
+    async fn read(
+        &self,
+        _session: Uuid,
+        path: &str,
+        _unless: Option<sloppod_protocol::link::FileStamp>,
+    ) -> Result<crate::shown::Live, crate::shown::Unread> {
+        let Some(bytes) = self.lock().get(path).cloned() else {
+            return Err(crate::shown::Unread::Failed(format!(
+                "{path} doesn't exist"
+            )));
+        };
+        let stamp = sloppod_protocol::link::FileStamp {
+            size: bytes.len() as u64,
+            mtime: 1,
+        };
+        Ok(crate::shown::Live::Changed {
+            stamp,
+            bytes: futures::stream::once(async move { Ok(bytes::Bytes::from(bytes)) }).boxed(),
+        })
+    }
+
+    async fn listens(&self, _session: Uuid, _port: u16) -> Result<(), String> {
+        Ok(())
+    }
+}
 /// What the session serves: an echo of what reached it, a WebSocket echo, and a script.
 async fn app_server() -> SocketAddr {
     async fn echo(headers: HeaderMap) -> Response {
@@ -127,6 +160,8 @@ struct Setup {
     _turn: tokio::sync::SemaphorePermit<'static>,
     pool: PgPool,
     pods: Arc<FakePods>,
+    files: Arc<FakeFiles>,
+    shown: crate::shown::Shown,
     previews: Previews,
     addr: SocketAddr,
     session: Uuid,
@@ -141,7 +176,13 @@ async fn setup(pool: PgPool) -> Setup {
         opens: AtomicUsize::new(0),
         woken: Mutex::default(),
     });
-    let previews = Previews::new(DOMAIN.into(), pool.clone(), pods.clone())
+    let files = Arc::new(FakeFiles::default());
+    let shown = crate::shown::Shown::new(
+        pool.clone(),
+        Arc::new(sloppod_contracts::blob::Memory::default()),
+        files.clone(),
+    );
+    let previews = Previews::new(DOMAIN.into(), pool.clone(), pods.clone(), shown.clone())
         .rechecking(Duration::from_millis(100));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -151,6 +192,8 @@ async fn setup(pool: PgPool) -> Setup {
         _turn: turn,
         pool,
         pods,
+        files,
+        shown,
         previews,
         addr,
         session,
@@ -237,7 +280,7 @@ fn a_host_names_a_session_prefix_and_a_port() {
     assert_eq!(host, "705ea9ba665f-5173.preview.sloppod.example");
     let named = Named {
         prefix: "705ea9ba665f".into(),
-        port: 5173,
+        target: Target::Port(5173),
     };
     assert_eq!(
         parse_host("preview.sloppod.example", &host),
@@ -260,11 +303,22 @@ fn a_host_names_a_session_prefix_and_a_port() {
         "705ea9ba665f-0.preview.sloppod.example",
         "705ea9ba665f-05173.preview.sloppod.example",
         "705ea9ba665f-70000.preview.sloppod.example",
-        "705ea9ba665f-files.preview.sloppod.example",
+        "705ea9ba665f-filez.preview.sloppod.example",
+        "705ea9ba665f-files-1.preview.sloppod.example",
         "sloppod.example",
     ] {
         assert_eq!(parse_host("preview.sloppod.example", bad), None, "{bad}");
     }
+    assert_eq!(
+        parse_host(
+            "preview.sloppod.example",
+            &files_host("preview.sloppod.example", session)
+        ),
+        Some(Named {
+            prefix: "705ea9ba665f".into(),
+            target: Target::Files,
+        })
+    );
 }
 
 #[test]
@@ -764,7 +818,12 @@ async fn a_port_nothing_listens_on_gets_its_own_page(pool: PgPool) {
         opens: AtomicUsize::new(0),
         woken: Mutex::default(),
     });
-    let previews = Previews::new(DOMAIN.into(), s.pool.clone(), s.pods.clone());
+    let previews = Previews::new(
+        DOMAIN.into(),
+        s.pool.clone(),
+        s.pods.clone(),
+        s.shown.clone(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     s.addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, previews.router()).await });
@@ -942,4 +1001,127 @@ async fn a_wake_whose_login_ends_while_its_form_is_sent_wakes_nothing(pool: PgPo
     let answer = waking.await.unwrap().unwrap();
     assert_eq!(answer.status(), StatusCode::FORBIDDEN);
     assert!(s.pods.woken.lock().unwrap().is_empty());
+}
+
+impl Setup {
+    /// Has the session show `path`, with `bytes` in its workspace, returning the shown id.
+    async fn show(&self, path: &str, bytes: &[u8]) -> Uuid {
+        self.files
+            .lock()
+            .insert(format!("work/{path}"), bytes.to_vec());
+        let row = db::get_session(&self.pool, self.session)
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = self.shown.show(&row, path, None).await.unwrap();
+        let start = answer.find("(shown ").unwrap() + "(shown ".len();
+        answer[start..start + 36].parse().unwrap()
+    }
+}
+
+impl FakeFiles {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<u8>>> {
+        self.files.lock().unwrap()
+    }
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_files_host_serves_each_shown_file_with_its_type_and_the_preview_policy(pool: PgPool) {
+    let s = setup(pool).await;
+    let html = s
+        .show("out/page.html", b"<script>parent.document</script>")
+        .await;
+    let svg = s
+        .show(
+            "out/chart.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .await;
+    let notes = s.show("notes.md", b"# notes").await;
+    let blob = s.show("data.bin", b"\x00\x01").await;
+    let host = files_host(DOMAIN, s.session);
+    let cookie = s.login(&host).await;
+
+    let page = s.get(&host, &format!("/{html}/page.html"), &cookie).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CONTENT_TYPE], "text/html");
+    assert_eq!(page.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
+    let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(
+        policy.contains(&format!("frame-ancestors {UI}")),
+        "{policy}"
+    );
+    assert!(policy.contains("connect-src 'self'"), "{policy}");
+    assert_eq!(
+        page.text().await.unwrap(),
+        "<script>parent.document</script>"
+    );
+
+    let chart = s.get(&host, &format!("/{svg}/chart.svg"), &cookie).await;
+    assert_eq!(chart.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    let text = s.get(&host, &format!("/{notes}/notes.md"), &cookie).await;
+    assert_eq!(
+        text.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    let other = s.get(&host, &format!("/{blob}/data.bin"), &cookie).await;
+    assert_eq!(
+        other.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert!(
+        other.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+
+    // Only the file itself: a page's links to files beside it, or another name, find nothing.
+    let beside = s.get(&host, &format!("/{html}/style.css"), &cookie).await;
+    assert_eq!(beside.status(), StatusCode::NOT_FOUND);
+    let unknown = s
+        .get(&host, &format!("/{}/page.html", Uuid::new_v4()), &cookie)
+        .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let root = s.get(&host, "/", &cookie).await;
+    assert_eq!(root.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_files_host_needs_its_own_login_and_answers_a_retracted_file_with_410(pool: PgPool) {
+    let s = setup(pool).await;
+    let id = s.show("page.html", b"<p>hi</p>").await;
+    let host = files_host(DOMAIN, s.session);
+    let path = format!("/{id}/page.html");
+
+    // A port's login doesn't open the files host.
+    let port_cookie = s.login(&s.host(5173)).await;
+    let refused = s.get(&host, &path, &port_cookie).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    let cookie = s.login(&host).await;
+    assert_eq!(s.get(&host, &path, &cookie).await.status(), StatusCode::OK);
+    s.shown.retract(s.session, id, "wrong page").await.unwrap();
+    let gone = s.get(&host, &path, &cookie).await;
+    assert_eq!(gone.status(), StatusCode::GONE);
+    assert!(gone.text().await.unwrap().contains("wrong page"));
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_parked_sessions_files_are_served_from_their_copies(pool: PgPool) {
+    let s = setup(pool).await;
+    let id = s.show("page.html", b"<p>kept</p>").await;
+    s.files.lock().clear();
+    db::set_phase(&s.pool, s.session, Phase::Parked)
+        .await
+        .unwrap();
+    let host = files_host(DOMAIN, s.session);
+    let cookie = s.login(&host).await;
+    let page = s.get(&host, &format!("/{id}/page.html"), &cookie).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.headers().contains_key(crate::shown::COPY_HEADER));
+    assert_eq!(page.text().await.unwrap(), "<p>kept</p>");
 }
