@@ -197,7 +197,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   So an old runtime works with a newer supervisor, and a new one with an older supervisor.
 - **Helm.**
   `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests.
-  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port. (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
+  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
+  (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
   Nothing in the chart is `helm.sh/resource-policy: keep`.
   If the rolled-back runtime never gets ready, the rollback fails too, so Flux's remediation doesn't help with the migration problem above.
 - **Rolling forward again** after a rollback works: the newer release's migrations are already recorded, so nothing runs twice.
