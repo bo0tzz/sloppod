@@ -2085,13 +2085,22 @@ impl Hub {
                 match (&state.agent_session_id, current) {
                     (Some(_), true) if cancel_first => {
                         // Stopped while its files were written: the first message isn't sent at all.
-                        if let Err(e) = self.store.clear_pending_prompt(id).await {
-                            tracing::error!(session = %id, error = %e, "clearing a stopped first message");
-                        }
                         self.release(id, &mut state, held).await;
-                        live.end_work(&mut state);
-                        let next = self.take_queue_to_run(id, &mut state).await;
-                        Start::Cancelled(queued, next)
+                        match self.store.clear_pending_prompt(id).await {
+                            Ok(()) => {
+                                live.end_work(&mut state);
+                                let next = self.take_queue_to_run(id, &mut state).await;
+                                Start::Cancelled(queued, next)
+                            }
+                            // Still stored, so it'd run on the next start: its callers hear the stop didn't hold,
+                            // and nothing queued overtakes it.
+                            Err(e) => {
+                                tracing::error!(session = %id, error = %e, "clearing a stopped first message");
+                                state.turn_running = false;
+                                self.set_phase(id, Phase::Idle).await;
+                                Start::Failed(queued)
+                            }
+                        }
                     }
                     (Some(agent_session_id), true) => {
                         let agent_session_id = agent_session_id.clone();
@@ -2182,7 +2191,7 @@ impl Hub {
             };
             let agent = taken_for;
             let result = self
-                .turn_on(id, &agent, &agent_session_id, blocks, notice, held)
+                .turn_on(id, &agent, &agent_session_id, blocks, notice, held, true)
                 .await;
             if let Err(e) = &result {
                 tracing::warn!(session = %id, error = %e, "queued prompt failed");
@@ -3066,7 +3075,7 @@ impl Hub {
             self.live(id).state.lock().await.turn_running = false;
             return Err(self.unsent(id, held).await);
         };
-        self.turn_on(id, &agent, &agent_session_id, blocks, false, held)
+        self.turn_on(id, &agent, &agent_session_id, blocks, false, held, false)
             .await
     }
 
@@ -3102,7 +3111,10 @@ impl Hub {
         Some(started)
     }
 
-    /// Runs a turn on `agent`; `held`, what it carries, stays kept until the agent answers.
+    /// Runs a turn on `agent`; `held`, what it carries, stays kept until the agent answers. `delivered`: the files
+    /// `blocks` link to are in the pod already, so nothing stands between a first message cleared from the store and
+    /// its sending.
+    #[allow(clippy::too_many_arguments)]
     async fn turn_on(
         self: &Arc<Self>,
         id: Uuid,
@@ -3111,6 +3123,7 @@ impl Hub {
         blocks: Vec<Value>,
         notice: bool,
         held: Option<Uuid>,
+        delivered: bool,
     ) -> Result<Value, RpcError> {
         // Taken for this turn, and put back if it turns out not to be sent: the agent hears them with whatever goes
         // after it instead (#462).
@@ -3119,7 +3132,7 @@ impl Hub {
         self.unfinish(id).await;
         let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
         // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
-        if self.deliver_uploads(id, agent, &mut prompt).await.is_err() {
+        if !delivered && self.deliver_uploads(id, agent, &mut prompt).await.is_err() {
             trace.end("unsent", None);
             self.return_riding_notes(id, riding).await;
             return Err(self.unsent(id, held).await);
