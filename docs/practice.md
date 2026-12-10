@@ -25,7 +25,7 @@ It changes through pull requests like anything else, and the durable parts are m
   Check `gh label list`; don't invent labels.
 - **Design first where it's needed:** a change that contradicts or extends an ADR gets the ADR (or an amendment) proposed and discussed before it's built.
   Work that needs a design first doesn't get a "Build X as the ADR says" item up front, since nobody knows its steps yet: the design item's done-when includes adding the build's items, because the design session knows the steps.
-  That's a parent with a part per pull request or small stack, each with its own done-when, each blocked by the one before it in build order.
+  That's a parent with a part per pull request or small stack, each with its own done-when, each blocked by the one before it in build order, and the parent blocked by the design item, so none of it is ready until the design merges.
   The replicas build (#139) began as one unsplit unattended item before its design existed, and autopilot started a session on all of it, some twenty pull requests, once the design merged.
 - **Look before adding:** search the issues before filing one, and the ADRs before proposing one.
   A new ADR that restates an existing one is a dated amendment to that one instead, with only what's new.
