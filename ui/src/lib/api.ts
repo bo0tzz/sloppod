@@ -389,7 +389,8 @@ export type BoardPlan = { id: string; text: string; paths: string[]; branch: str
 export type Board = { repo: string; sessions: BoardSession[] };
 
 /** One of the user's work graphs (ADR 30). */
-export type WorkGraph = { id: string; name: string; created_at: string };
+/** `inbox_id` and `inbox_waiting` (#611) come with the list of graphs, once the sweep has made an Inbox. */
+export type WorkGraph = { id: string; name: string; created_at: string; inbox_id?: string; inbox_waiting?: number };
 /** What a `work` grant lets a session do with its graph. */
 export type WorkLevel = 'read' | 'track' | 'plan';
 

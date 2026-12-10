@@ -885,6 +885,9 @@ An item links the issues, pull requests, sessions and proposals that carry it ou
 Every change is an event in the item's history, and a change can be undone from there.
 Owners see and change only their own graphs.
 The runtime also moves links as what they point at moves, recorded as `sloppod`'s changes: pull requests as the PR watcher sees them, issues and other pull requests polled every minute while their link is open, sessions by whether they act, have reported or have settled (a session autopilot parked keeps its link open, see Autopilot), proposals by their status (finished once executed; abandoned once rejected, withdrawn or failed), and a proposal's pull request joins the items its session is linked to (ADR 30, 2026-10-29, stage 3, and 2026-12-04, #533).
+And the runtime sweeps each graph's repositories (those its items link issues or pull requests of) every five minutes, and as an `issues` delivery tells of an issue opened, reopened, transferred or unlabelled, for open issues no item of the owner's links in any state ([#611](https://github.com/bo0tzz/sloppod/issues/611)): each gets an item of its own, completing with it, under the graph's Inbox, a top-level item made when first needed (again if it's dropped).
+Pull requests, and issues with a label the deployment skips (`work.skipLabels`, `docs/deploy.md`), are left alone; a repository two of the owner's graphs cover files into the first.
+The list of graphs gives each one's `inbox_id` and `inbox_waiting` (how many of its parts are open or active) once it has an Inbox that isn't dropped; the home page shows the count.
 The owner can also set a link's `status` here.
 
 ```
@@ -912,7 +915,7 @@ POST   /api/v1/work/events/{id}/undo           -> WorkEvent (201)  the inverse c
 ```
 
 ```ts
-type WorkGraph = { id: string; name: string; created_at: string };
+type WorkGraph = { id: string; name: string; created_at: string; inbox_id?: string; inbox_waiting?: number };
 
 type WorkItem = {
   id: string;

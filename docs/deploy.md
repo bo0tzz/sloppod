@@ -442,6 +442,19 @@ An authorization server that takes neither a client ID metadata document nor dyn
 Tokens are refreshed only when a session needs one.
 When a sign-in lapses (its refresh token was revoked or expired), the owner sees it in Settings and on the dashboard, and sessions are told to ask them to sign in again.
 
+## Work graphs' Inbox
+
+Every few minutes, and as GitHub's `issues` deliveries tell of a change, the runtime sweeps the repositories each work graph's items link issues or pull requests of, as the owner's GitHub App ([#611](https://github.com/bo0tzz/sloppod/issues/611), [ADR 30](adr/0030-work-items.md)).
+An open issue no item links, in any state, gets an item in the graph's Inbox, for triage; pull requests are never swept.
+Issues with a label listed under `work.skipLabels` are left alone; the list is empty by default.
+Labels compare without case.
+For example, to leave out what won't be done, and Renovate's Dependency Dashboard once its `dependencyDashboardLabels` gives it a label such as `dependency-dashboard`:
+
+```yaml
+work:
+  skipLabels: [wontfix, dependency-dashboard]
+```
+
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):

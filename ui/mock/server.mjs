@@ -18,7 +18,7 @@ import { handleBoards, setBoardPosts } from './boards.mjs';
 import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
-import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
+import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, sweepIntoInbox, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
 
 const { values: args } = parseArgs({
   options: {
@@ -4024,6 +4024,11 @@ const server = http.createServer(async (req, res) => {
       // What a graph's items cost, as the runtime reads them: { graph, ...WorkCosts }.
       const { graph, ...costs } = await readBody(req);
       return json(res, 200, setCosts(graph, costs));
+    }
+    if (url.pathname === '/_mock/inbox' && req.method === 'POST') {
+      // The sweep filing open issues into a graph's Inbox (#611): { graph, titles }.
+      const { graph, titles } = await readBody(req);
+      return json(res, 200, sweepIntoInbox(graph, titles));
     }
     if (url.pathname === '/_mock/groomers-done' && req.method === 'POST') {
       groomersDone();

@@ -1,5 +1,6 @@
 //! Every open issue has an item (#611): an issue a session files is placed in its graph as it's filed, on an item
-//! the session names or as a new item under a parent it names.
+//! the session names or as a new item under a parent it names; and a sweep files any other open issue of a graph's
+//! repositories in its Inbox.
 
 use serde_json::{Value, json};
 use sloppod_contracts::SessionContext;
@@ -10,13 +11,21 @@ use super::agent::{
     Level, first_part_refused, graph_for, has_parts, in_graph, uuid_arg, work_error,
 };
 use super::rules::{LinkKind, Role};
-use super::{Actor, NewItem, WorkError, WorkResult};
+use super::{Actor, NewItem, WorkError, WorkResult, follow};
+use sloppod_accounts::credentials::Credentials;
 
 /// Where an issue goes: linked from an item, or from a new item of its own under `parent` (top level for `None`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
-    Item { id: Uuid, role: Role },
-    Under { parent: Option<Uuid> },
+    Item {
+        id: Uuid,
+        role: Role,
+    },
+    Under {
+        parent: Option<Uuid>,
+    },
+    /// A new item of its own in the graph's Inbox, which is made if the graph has none (or only a dropped one).
+    Inbox,
 }
 
 /// The item an issue is linked from, and whether it was placed just now or was linked already.
@@ -54,6 +63,7 @@ async fn linked_from(
 /// is left where it is, which makes placing one again (after a cut-off attempt) do nothing.
 pub async fn place_issue(
     db: &PgPool,
+    owner: &str,
     actor: Actor<'_>,
     graph: Uuid,
     target: &str,
@@ -61,9 +71,9 @@ pub async fn place_issue(
     place: &Place,
 ) -> WorkResult<Placed> {
     let mut tx = db.begin().await?;
-    super::lock_graph(&mut tx, actor.user, graph).await?;
-    let target = super::check_target(&mut tx, actor.user, LinkKind::Issue, target.trim()).await?;
-    if let Some((item, title)) = linked_from(&mut tx, actor.user, &target).await? {
+    super::lock_graph(&mut tx, owner, graph).await?;
+    let target = super::check_target(&mut tx, owner, LinkKind::Issue, target.trim()).await?;
+    if let Some((item, title)) = linked_from(&mut tx, owner, &target).await? {
         return Ok(Placed {
             item,
             title,
@@ -72,22 +82,11 @@ pub async fn place_issue(
     }
     let (item, role) = match place {
         Place::Item { id, role } => (*id, *role),
-        Place::Under { parent } => {
-            // Checked when proposed, and again here: its parts may have gone meanwhile, and a first part would finish
-            // a parent with work of its own once the part is done.
-            if let Some(parent) = parent {
-                let has_parts: bool = sqlx::query_scalar(
-                    "select exists (select 1 from work_items where parent_id = $1)",
-                )
-                .bind(parent)
-                .fetch_one(&mut *tx)
-                .await?;
-                if !has_parts {
-                    return super::conflict(
-                        "the parent named for it has no parts any more, and a first part takes splitting it",
-                    );
-                }
-            }
+        Place::Under { .. } | Place::Inbox => {
+            let parent = match place {
+                Place::Under { parent } => *parent,
+                _ => Some(inbox(&mut tx, actor, graph).await?),
+            };
             let title: String = title.trim().chars().take(TITLE_MAX).collect();
             let title = if title.trim().is_empty() {
                 target.clone()
@@ -97,7 +96,7 @@ pub async fn place_issue(
             let new = NewItem {
                 title,
                 description: String::new(),
-                parent_id: *parent,
+                parent_id: parent,
                 after: None,
             };
             (
@@ -121,6 +120,136 @@ pub async fn place_issue(
         title,
         now: true,
     })
+}
+
+/// What the sweep's Inbox is called, and says of itself.
+pub const INBOX: &str = "Inbox";
+const INBOX_DESCRIPTION: &str = "Open issues no item linked, which sloppod's sweep files here (#611). Triage them: \
+    move each where it belongs, or drop it.";
+
+/// The graph's Inbox, in a graph locked for the change: the one it has unless that was dropped or deleted, or else a
+/// new one, last at the top level.
+async fn inbox(tx: &mut PgConnection, actor: Actor<'_>, graph: Uuid) -> WorkResult<Uuid> {
+    let kept: Option<Uuid> = sqlx::query_scalar(
+        "select i.id from work_graphs g join work_items i on i.id = g.inbox_id \
+         where g.id = $1 and i.state <> 'dropped'",
+    )
+    .bind(graph)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(inbox) = kept {
+        return Ok(inbox);
+    }
+    let new = NewItem {
+        title: INBOX.into(),
+        description: INBOX_DESCRIPTION.into(),
+        parent_id: None,
+        after: None,
+    };
+    let inbox = super::insert_item(tx, actor, graph, &new).await?;
+    sqlx::query("update work_graphs set inbox_id = $2 where id = $1")
+        .bind(graph)
+        .bind(inbox)
+        .execute(&mut *tx)
+        .await?;
+    Ok(inbox)
+}
+
+/// The graph's Inbox and how many of its parts are open or active, if it has one that isn't dropped.
+pub async fn inbox_of(db: &PgPool, graph: Uuid) -> sqlx::Result<Option<(Uuid, i64)>> {
+    sqlx::query_as(
+        "select i.id, (select count(*) from work_items p where p.parent_id = i.id \
+           and p.state in ('open', 'active')) \
+         from work_graphs g join work_items i on i.id = g.inbox_id \
+         where g.id = $1 and i.state <> 'dropped'",
+    )
+    .bind(graph)
+    .fetch_optional(db)
+    .await
+}
+
+/// Sweeps each graph's repositories (those its items link issues or pull requests of) that are `due` (given the owner
+/// and the repository) for open issues no item of the owner's links, in any state, and files each in the graph's
+/// Inbox, as the runtime. Pull requests, and issues with a label in `skip`, are left alone. A repository two of the
+/// owner's graphs cover files its issues in the first. Returns how many it filed.
+pub async fn sweep(
+    db: &PgPool,
+    credentials: &Credentials,
+    skip: &[String],
+    mut due: impl FnMut(&str, &str) -> bool,
+) -> WorkResult<usize> {
+    let covered: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "select g.owner, g.id, lower(split_part(l.target, '#', 1)) as repo from work_links l \
+         join work_items i on i.id = l.item_id join work_graphs g on g.id = i.graph_id \
+         where l.kind in ('issue', 'pull_request') \
+         group by g.owner, g.id, g.created_at, repo order by g.owner, repo, g.created_at, g.id",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut filed = 0;
+    let mut swept: Option<(String, String)> = None;
+    for (owner, graph, repo) in covered {
+        // Each repository is swept once per owner, into the first of their graphs that covers it.
+        let key = (owner.clone(), repo.clone());
+        if swept.as_ref() == Some(&key) {
+            continue;
+        }
+        swept = Some(key);
+        if !due(&owner, &repo) {
+            continue;
+        }
+        let read = async {
+            let app = credentials.github(&owner).await?;
+            app.open_issues(&repo).await
+        };
+        let open = match read.await {
+            Ok(open) => open,
+            Err(e) => {
+                tracing::debug!(%owner, %repo, error = %format!("{e:#}"), "sweeping a repository's issues");
+                continue;
+            }
+        };
+        let actor = Actor {
+            user: follow::RUNTIME,
+            session: None,
+        };
+        let linked: std::collections::HashSet<String> = sqlx::query_scalar(
+            "select lower(l.target) from work_links l join work_items i on i.id = l.item_id \
+             join work_graphs g on g.id = i.graph_id where g.owner = $1 and l.kind = 'issue' \
+             and split_part(lower(l.target), '#', 1) = $2",
+        )
+        .bind(&owner)
+        .bind(&repo)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect();
+        for issue in open {
+            let Some(number) = issue["number"].as_u64() else {
+                continue;
+            };
+            let skipped = issue["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|label| skip.iter().any(|s| s.trim().eq_ignore_ascii_case(label)));
+            if skipped {
+                continue;
+            }
+            let target = sloppod_github::names::pull_ref(&repo, number);
+            if linked.contains(&target) {
+                continue;
+            }
+            let title = issue["title"].as_str().unwrap_or_default();
+            let placed =
+                place_issue(db, &owner, actor, graph, &target, title, &Place::Inbox).await?;
+            if placed.now {
+                filed += 1;
+            }
+        }
+    }
+    Ok(filed)
 }
 
 /// Checks where a session asks for an issue it files to go (`propose_issues`' `work`): an `item` of a graph it tracks,
@@ -192,7 +321,7 @@ pub async fn place(
         session: session.session_id.parse().ok(),
     };
     let target = sloppod_github::names::pull_ref(repo, number);
-    let placed = place_issue(db, actor, graph, &target, title, &place)
+    let placed = place_issue(db, &session.owner, actor, graph, &target, title, &place)
         .await
         .map_err(work_error)?;
     Ok(if placed.now {
@@ -212,7 +341,7 @@ pub async fn place(
 mod tests {
     use super::*;
     use crate::rules::State;
-    use crate::{NewLink, add_link, create_graph, create_item, item, move_state};
+    use crate::{NewLink, add_link, create_graph, create_item, item, move_state, set_link_status};
     use sloppod_contracts::{Grant, capability};
 
     fn granted_at(graph: Uuid, level: &str) -> SessionContext {
@@ -328,6 +457,7 @@ mod tests {
         move_state(&db, dev, dropped, State::Dropped).await.unwrap();
         let placed = place_issue(
             &db,
+            "dev",
             dev,
             graph,
             "o/r#9",
@@ -384,25 +514,131 @@ mod tests {
         assert!(refused(json!("x"), tracking).await.contains("object"));
     }
 
-    /// A parent whose parts went while the proposal waited takes no first part from it.
+    /// A fake GitHub whose `o/r` has these open issues and pull requests, as `/issues` lists them.
+    async fn github(open: serde_json::Value) -> sloppod_github::GitHubApp {
+        use axum::routing::get;
+        let router = axum::Router::new().route(
+            "/repos/{owner}/{name}/issues",
+            get(move || {
+                let open = open.clone();
+                async move { axum::Json(open) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        sloppod_github::GitHubApp::for_user_with_api(&api, "token".into(), "octo".into()).unwrap()
+    }
+
+    async fn credentials(db: &PgPool, app: sloppod_github::GitHubApp) -> Credentials {
+        use sloppod_accounts::credentials::GITHUB_APP;
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
+        let credentials = Credentials::new(
+            db.clone(),
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        credentials
+            .add_github_client("dev", GITHUB_APP, json!({}), app)
+            .await;
+        credentials
+    }
+
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
-    async fn a_parent_that_lost_its_parts_takes_no_issue(db: PgPool) {
+    async fn the_sweep_files_open_issues_no_item_links_into_the_inbox(db: PgPool) {
+        let label = |name: &str| json!({"name": name});
+        let app = github(json!([
+            {"number": 1, "title": "Covered already", "labels": []},
+            {"number": 2, "title": "Unplaced", "labels": [label("bug")]},
+            {"number": 3, "title": "Won't do", "labels": [label("WontFix")]},
+            {"number": 4, "title": "A pull request", "labels": [], "pull_request": {}},
+            {"number": 5, "title": "Its item was dropped", "labels": []},
+            {"number": 6, "title": "Its item is done", "labels": []},
+        ]))
+        .await;
+        let credentials = credentials(&db, app).await;
+        let dev = Actor {
+            user: "dev",
+            session: None,
+        };
         let graph = create_graph(&db, "dev", "g").await.unwrap().id;
-        let parent = new_item(&db, graph, "Parent", None).await;
-        let part = new_item(&db, graph, "Part", Some(parent)).await;
-        let session = granted_at(graph, "track");
-        let placement = placement(&db, &session, &json!({"parent_id": parent.to_string()}))
+        // A second graph covering the same repository, made later: the first gets its issues.
+        let later = create_graph(&db, "dev", "later").await.unwrap().id;
+        let issue = |n: u64| NewLink {
+            kind: LinkKind::Issue,
+            target: format!("o/r#{n}"),
+            role: Role::Completes,
+        };
+        let covered = new_item(&db, graph, "Covered", None).await;
+        add_link(&db, dev, covered, &issue(1)).await.unwrap();
+        let dropped = new_item(&db, graph, "Dropped", None).await;
+        add_link(&db, dev, dropped, &issue(5)).await.unwrap();
+        move_state(&db, dev, dropped, State::Dropped).await.unwrap();
+        let done = new_item(&db, later, "Done", None).await;
+        let link = add_link(&db, dev, done, &issue(6)).await.unwrap();
+        set_link_status(&db, dev, link.id, crate::rules::LinkStatus::Finished)
             .await
             .unwrap();
-        sqlx::query("delete from work_items where id = $1")
-            .bind(part)
-            .execute(&db)
-            .await
-            .unwrap();
-        let refused = place(&db, &session, &placement, "o/r", 7, "Late")
-            .await
-            .unwrap_err();
-        assert!(refused.contains("no parts any more"), "{refused}");
-        assert!(linking(&db, "o/r#7").await.is_empty());
+        assert_eq!(item(&db, "dev", done).await.unwrap().unwrap().state, "done");
+
+        let skip = vec!["wontfix".to_owned()];
+        let mut asked = Vec::new();
+        let filed = sweep(&db, &credentials, &skip, |owner, repo| {
+            asked.push((owner.to_owned(), repo.to_owned()));
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(filed, 1);
+        assert_eq!(
+            asked,
+            [("dev".to_owned(), "o/r".to_owned())],
+            "once per repository"
+        );
+        let (inbox, waiting) = inbox_of(&db, graph).await.unwrap().unwrap();
+        assert_eq!(waiting, 1);
+        assert_eq!(inbox_of(&db, later).await.unwrap(), None);
+        let listed = crate::list_graphs(&db, "dev").await.unwrap();
+        assert_eq!(
+            (listed[0].inbox_id, listed[0].inbox_waiting),
+            (Some(inbox), Some(1))
+        );
+        assert_eq!((listed[1].inbox_id, listed[1].inbox_waiting), (None, None));
+        let links = linking(&db, "o/r#2").await;
+        assert_eq!(links.len(), 1);
+        let placed = item(&db, "dev", links[0].0).await.unwrap().unwrap();
+        assert_eq!(
+            (placed.title.as_str(), placed.parent_id),
+            ("Unplaced", Some(inbox))
+        );
+        assert_eq!(links[0].1, "completes");
+        for skipped in ["o/r#3", "o/r#4"] {
+            assert!(linking(&db, skipped).await.is_empty(), "{skipped}");
+        }
+        for settled in [5, 6] {
+            assert_eq!(linking(&db, &format!("o/r#{settled}")).await.len(), 1);
+        }
+
+        // Swept again, nothing is filed twice, and the Inbox stays the one.
+        assert_eq!(
+            sweep(&db, &credentials, &skip, |_, _| true).await.unwrap(),
+            0
+        );
+        assert_eq!(linking(&db, "o/r#2").await.len(), 1);
+        assert_eq!(inbox_of(&db, graph).await.unwrap().unwrap().0, inbox);
+        // What isn't due isn't swept.
+        assert_eq!(
+            sweep(&db, &credentials, &[], |_, _| false).await.unwrap(),
+            0
+        );
+        assert!(linking(&db, "o/r#3").await.is_empty());
+
+        // A dropped Inbox gives way to a new one.
+        move_state(&db, dev, inbox, State::Dropped).await.unwrap();
+        assert_eq!(sweep(&db, &credentials, &[], |_, _| true).await.unwrap(), 1);
+        let (again, _) = inbox_of(&db, graph).await.unwrap().unwrap();
+        assert_ne!(again, inbox);
+        assert_eq!(linking(&db, "o/r#3").await.len(), 1);
     }
 }

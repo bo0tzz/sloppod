@@ -251,6 +251,11 @@ pub struct Config {
     #[arg(long, env = "SLOPPOD_TOOLHIVE_NAMESPACES", value_delimiter = ',')]
     pub toolhive_namespaces: Vec<String>,
 
+    /// Issue labels the work graphs' sweep leaves alone (#611), separated by commas, e.g. `wontfix`: an open issue with
+    /// one of them gets no item in the Inbox. Unset or empty, none.
+    #[arg(long, env = "SLOPPOD_WORK_SKIP_LABELS", value_delimiter = ',')]
+    pub work_skip_labels: Vec<String>,
+
     /// User for requests without the header, for dev clusters: it can't be set with an OIDC issuer (ADR 23). Unset,
     /// such requests are refused.
     #[arg(long, env = "SLOPPOD_DEFAULT_USER")]

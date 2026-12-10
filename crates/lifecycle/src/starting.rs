@@ -562,6 +562,8 @@ mod tests {
             id: Uuid::from_u128(7),
             name: "sloppod".into(),
             created_at: chrono::Utc::now(),
+            inbox_id: None,
+            inbox_waiting: None,
         };
         let graphs = [plan];
         let build =

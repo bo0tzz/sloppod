@@ -203,6 +203,13 @@ litellm:
 toolhive:
   namespaces: []
 
+# Work graphs (ADR 30, #611): every few minutes, and as GitHub's `issues` deliveries tell of a change, each graph's
+# repositories (those its items link issues or pull requests of) are swept for open issues no item links, and each gets
+# an item in the graph's Inbox. Issues with one of these labels are left alone, e.g. `wontfix`, or Renovate's
+# Dependency Dashboard's, which its `dependencyDashboardLabels` sets.
+work:
+  skipLabels: []
+
 # Sessions' OpenTelemetry (#487): an OTLP/HTTP URL for each signal, where the runtime forwards what sessions' agents
 # export, and sends its own metrics and events. Agents send to the runtime's sessions port, so session pods need no egress
 # for it. A signal left empty isn't collected. For the Victoria stack, see docs/deploy.md.

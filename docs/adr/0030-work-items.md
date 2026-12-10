@@ -23,7 +23,7 @@ Agents do most of the planning and bookkeeping, and a parent session's context i
 - **Items:** a title, a short description, a state (`open`, `active`, `done`, `dropped`), a rank among its siblings, and links. An item can stand for a piece of design, a bug, or a group of other items (a parent).
 - **Edges:** `blocks` (B can't start until A is done) and `part of` (A is a child of B). Both are acyclic; adding an edge that would close a cycle is refused. Order among items that are ready at once is their rank, so the graph says what *can* go next and the rank what *should*.
 - **Several graphs.** An owner keeps as many graphs as they have separate lines of work, e.g. one per project or effort. Sessions on unrelated projects work in different graphs and don't see each other's items. An item and its edges belong to one graph, and a `work` grant names the graph it covers.
-- **A layer over issues, not a replacement.** An item should usually link a GitHub issue, which stays the record of what's wanted: its body, its discussion, outside contributors. The item holds what the issue can't: where it sits in the graph, its state, and what's working on it. An item needn't have an issue (a design step, a check), and an issue needn't have an item (the long tail).
+- **A layer over issues, not a replacement.** An item should usually link a GitHub issue, which stays the record of what's wanted: its body, its discussion, outside contributors. The item holds what the issue can't: where it sits in the graph, its state, and what's working on it. An item needn't have an issue (a design step, a check), but every open issue has an item, so none is forgotten (2026-12-10 below).
 - **Not tied to a session.** Graphs belong to their owner ([ADR 23](0023-users-and-ownership.md)), and later to a project ([ADR 1](0001-sessions-decoupled-from-directories.md)); sessions come and go while an item stays. A session that works on an item is linked to it, as are the pull requests and proposals that carry it out.
 - **State follows what happens.** The runtime already watches pull requests ([ADR 4](0004-asynchronous-interaction.md), #107), sub-sessions' reports ([ADR 27](0027-sub-sessions.md)) and proposals ([ADR 3](0003-proposals-and-trusted-executor.md)), so items move with what's linked to them, and nobody has to rewrite a list for it to be true. A link either *completes* the item (the pull request or issue that finishes it) or is only *related* (earlier attempts, background, a session that looked into it). Then:
   - An item is `active` while a linked session works on it or a completing pull request is open.
@@ -151,3 +151,18 @@ Open questions:
 - **Proposals** follow on each change of status, as before.
 - **Issues and pull requests no watcher covers** are looked at when GitHub's webhook ([#204](https://github.com/bo0tzz/sloppod/issues/204)) tells of them (an `issues` delivery, a pull request's, or one about the whole repository), and otherwise polled as the PR watches are: every minute for a repository that sends no deliveries, every five minutes as a backstop once it does.
 - **A reconcile pass** at start and every 15 minutes follows every link to a session or a proposal and links what executed pull request and stack proposals opened where that was missed. It's what keeps stage 3's guarantee that a failure or a restart in between loses nothing, now that nothing else goes over them all.
+
+2026-12-10: every open issue has an item ([#611](https://github.com/bo0tzz/sloppod/issues/611)).
+"An issue needn't have an item" let issues be forgotten: nothing in the graph linked them, so nobody came back to them (on 2026-12-05 #343, #585 and #610 had none; on 2026-12-08 #47 and #633).
+Now every open issue of a repository a graph covers is linked from some item, though not one item per issue: an item can link several.
+
+- **Filing places it.** `propose_issues` takes a `work` per issue: an item to link it from (`item`, completing it unless `role` says related), or the parent of a new item for it (`parent_id`), titled as the issue and completing with it.
+  It's checked when proposed and again as the issue is filed, and the item is linked or added in the same step, as the runtime.
+  The prompt of a session holding a graph at `track` tells it to set it.
+- **A sweep catches the rest.** Every five minutes, and at once when GitHub's webhook tells of an issue opened, reopened, transferred or unlabelled, the runtime looks at the open issues of each graph's repositories (those its items link issues or pull requests of), as the owner's GitHub App.
+  An open issue no item of the owner's links gets an item of its own, completing with it, under the graph's Inbox: a top-level item the sweep makes when it first needs one, and makes again if it's dropped.
+  Triage is moving each where it belongs, or dropping it.
+  The Inbox shows on the graph like any item, and the home page shows how many issues wait in each graph's.
+- **What counts as placed.** An issue linked from any item, in any state, done and dropped included, is left alone: closing an issue whose item is settled is a different job ([#610](https://github.com/bo0tzz/sloppod/issues/610)).
+  An issue linked in another of the owner's graphs counts too, so a repository two graphs cover files its issues once.
+- **What's never swept.** Pull requests, and issues with a label the deployment lists (`work.skipLabels`, empty by default), such as `wontfix` or Renovate's Dependency Dashboard label.

@@ -7346,6 +7346,21 @@ test('items rerank by dragging, and the home page shows what is ready', async ({
   await expect(page.getByTestId('work-item-detail')).toBeVisible();
 });
 
+test('the home page says how many swept issues wait in a graph’s Inbox, and opens it', async ({ page }) => {
+  const name = await workGraph(page, ['Planned']);
+  const graph = (await (await page.request.get('/api/v1/work/graphs')).json()).find((g: { name: string }) => g.name === name).id;
+  await page.goto('/');
+  const frontier = page.locator(`[data-testid="work-frontier-graph"][data-graph="${name}"]`);
+  await expect(frontier.getByRole('link', { name: 'Planned' })).toBeVisible();
+  await expect(frontier.getByTestId('work-inbox')).toHaveCount(0);
+
+  await page.request.post('/_mock/inbox', { data: { graph, titles: ['Flaky test', 'Unpruned deliveries'] } });
+  await page.reload();
+  await expect(frontier.getByTestId('work-inbox')).toHaveText('Inbox: 2 issues to triage');
+  await frontier.getByTestId('work-inbox').click();
+  await expect(page.getByTestId('work-item-detail')).toContainText('Inbox');
+});
+
 test('work graphs are a click away in the sidebar', async ({ page }) => {
   await page.goto('/settings');
   await page.getByTestId('sidebar').getByRole('link', { name: 'Work', exact: true }).click();

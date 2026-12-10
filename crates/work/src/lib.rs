@@ -54,6 +54,14 @@ pub struct WorkGraph {
     pub id: Uuid,
     pub name: String,
     pub created_at: DateTime<Utc>,
+    /// Its Inbox (#611), where the sweep files open issues no item linked, as the list of graphs gives it.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_id: Option<Uuid>,
+    /// How many of the Inbox's parts are open or active.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_waiting: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -281,7 +289,13 @@ async fn check_target(
 }
 
 pub async fn list_graphs(db: &PgPool, owner: &str) -> sqlx::Result<Vec<WorkGraph>> {
-    sqlx::query_as("select id, name, created_at from work_graphs where owner = $1 order by name")
+    sqlx::query_as(
+        "select g.id, g.name, g.created_at, i.id as inbox_id, \
+           case when i.id is not null then (select count(*) from work_items p where p.parent_id = i.id \
+             and p.state in ('open', 'active')) end as inbox_waiting \
+         from work_graphs g left join work_items i on i.id = g.inbox_id and i.state <> 'dropped' \
+         where g.owner = $1 order by g.name",
+    )
         .bind(owner)
         .fetch_all(db)
         .await
