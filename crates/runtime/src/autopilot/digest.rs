@@ -441,11 +441,13 @@ pub async fn hold_past_end(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     .await
 }
 
-/// [`hold_past_end`]; the controller's [`super::park_held`] parks them.
+/// [`hold_past_end`], dropping the held ones' wait for a usage limit's reset, as the run's own sessions' are: a quota
+/// update may have moved it past the end since it was recorded. The controller's [`super::park_held`] parks them.
 pub async fn hold_due(state: &AppState) {
     match hold_past_end(&state.db).await {
         Ok(held) => {
             for id in held {
+                state.hub.drop_limit(id).await;
                 tracing::info!(session = %id, "held an autopilot run's digest session at the run's end");
             }
         }
