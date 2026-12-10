@@ -195,9 +195,9 @@ fn environment(context: &AgentContext, acts: bool) -> String {
     if acts {
         lines.push_str(&format!(
             "- Only {workdir} survives a restart of the pod: keep your work there, and use `$TMPDIR` \
-             ({workdir}/tmp) rather than /tmp for scratch files and worktrees. A session parked for long is \
-             archived, which deletes {workdir}: only what you pushed or gave sloppod's tools outlasts that (a \
-             file you `show_user`, only for a while), so keep anything worth having there.\n\
+             ({workdir}/tmp) rather than /tmp for scratch files and worktrees. A parked session may be \
+             archived, which deletes {workdir}: only what you pushed and sloppod's own records outlast that (a \
+             file you `show_user` may not), so keep anything worth having there.\n\
              - In each repository, you can push only your session branch and branches named after it \
              (`<session branch>-<name>`, e.g. for a second pull request; the name has only letters, digits, `.`, \
              `_` and `-`), unless you name your own branches there (as said above); for another, such as an open \
