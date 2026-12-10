@@ -65,7 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
 FROM node:24.22.1-trixie-slim AS session
-ARG MISE_VERSION=2026.10.18
+ARG MISE_VERSION=2026.12.4
 ARG MISE_SHA256=e97c38973336aa2ff350fea50f47b412b266fe263b102b7200ff1e9b118c6942
 ARG ADAPTER_VERSION=0.115.1
 ARG CODEX_ADAPTER_VERSION=2.13.0
