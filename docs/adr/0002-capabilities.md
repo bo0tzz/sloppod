@@ -138,3 +138,50 @@ Considered: pointing one definition at a gateway that aggregates every server (a
 2026-12-06: an agent restarted for MCP servers it didn't have gets a turn once it's back, with a notice naming them. A session asks for a server (`request_grant`) to use it now, but after the restart nothing started a turn, so an agent that ended its turn to get the tools sat idle until someone wrote to it. A restart that only takes servers away (a revoked grant) starts none. A new server that was down as the agent started stays due until the restart once it answers: the supervisor's `AgentStarted` now names the endpoints it started without (`missing`).
 
 2026-12-09: a session can be granted a branch that isn't its own, as the `branch` capability (`{repo, branch, force}`). Until now it pushed only `sloppod/<id>` and branches named after it, so fixing a pull request someone else opened, say Renovate's `renovate/*` (#640, #641, #644, #645), meant opening a replacement and closing theirs, after which Renovate ignores that version. The session asks with `request_grant`, naming the branch (`{repo, branch}`) or an open pull request (`{repo, pull: N}`), whose head branch the runtime looks up; one whose head is on a fork is refused, since the session can push only to the repository itself. The approval then shows the pull request's title, author and link, which the runtime fills in from GitHub, never from the session. `force` (default false) says whether the grant allows pushes that rewrite the branch's history, and the approval says so plainly ("it can rewrite this branch's history"). Without it, only fast-forwards go through ([ADR 11](0011-enforcement-at-the-pod-boundary.md), same date), and a session that later needs to rewrite asks again with `force: true`, which raises the grant in place. The repository has to be one the session can push to: the grant only widens which refs a repository grant pushes, so it has no parts of its own, like `repo`. A branch name has the character rule session branch names have, plus `/` between parts, because names go into GitHub API URLs, and none is under `refs/`, since such a name would also read as the full ref of another branch (`refs/heads/x` is `x`). Once granted, the branch counts as the session's own wherever that's decided: the git proxy's push check, the `head` a pull request, stack, code review or report names, a plan's branch, and a wrap-up's branch. All of these call one predicate, `names::may_push(session, repo, branch)`, which also says whether the session may force. A sub-session doesn't inherit the parent's branch grants unless the parent names `branch` in its grants: someone else's pull request stays the parent's to push. A pull request the session pushes to but didn't open is handled like this. The board shows its branch as the session's, from the push ([ADR 33](0033-coordination-board.md)). The PR watcher doesn't follow it, so it doesn't hold the session from settling ([ADR 25](0025-session-lifecycle.md)). A push to its head turns its auto-merge off, as it does for the session's own pull requests. The session sets it to merge with `propose_merge` (#769), not with `auto_merge` on the pull request or stack it proposes from that branch, which is refused, and one set to merge that way stays watched for pushes made on GitHub, since others push to it there too ([ADR 3](0003-proposals-and-trusted-executor.md)). Each branch grant, and each raise to force-push, waits for a person: no standing approval covers `branch`, a new one naming it is refused, and the migration removed any that named it. A session holds one grant per branch (a unique index, so racing approvals can't make two), and a raise is of the grant the session holds as the request is made, read from the database with its row rather than from the session as it was read earlier: one revoked, run out or replaced meanwhile fails, rather than granting force-push afresh. An owner's own capability already named `branch` was renamed to a name free for its owner, which neither another of their capabilities nor a standing approval of theirs names (`branch-` and the shortest free start of its id, or else that and a count), with its grants, the requests for it and their standing approvals, and a built-in's name is never looked up as a definition.
+
+2026-12-10: the `kube` capability, access to the Kubernetes API ([#585](https://github.com/bo0tzz/sloppod/issues/585)), replaces the `kube:<cluster>:ro` example above.
+Its main use is working on the owner's own cluster: reading and changing app namespaces, and testing charts.
+How it's enforced, through a listener of the session's own with no token in the pod, is [ADR 11](0011-enforcement-at-the-pod-boundary.md)'s note of the same date.
+
+- **A grant names a level and a scope.** It's a built-in with a `kube` part, and its params are `{level, namespaces: [...]}` or `{level, cluster: true}`.
+  It reaches the runtime's own cluster only for now; other clusters come later, as ADR 11's note says.
+  Requests, expiry, extending, revoking and narrowing work as for every grant: e.g. "`write` on `app-staging` for 2h, to test the chart change".
+  - **Levels** are the operator's, in chart values (`kube.levels`): a name, the ClusterRole it binds, and whether `cluster` scope may use it.
+    The chart ships `read` (the built-in `view`, which leaves out Secrets, `exec` and proxying), `write` (`edit`) and `admin` (`admin`).
+    Only `read` allows `cluster` scope by default.
+    An operator adds levels backed by their own ClusterRoles, e.g. `read-with-secrets`, `flux-reconcile` or a `cluster-admin` for charts that install CRDs.
+    Whether a level writes isn't configured: the runtime reads it from the ClusterRole's rules (any verb but `get`, `list` and `watch`), so the operator can't mislabel one.
+  - **Scope** is a list of namespaces (a RoleBinding in each) or `cluster` (a ClusterRoleBinding).
+    The operator says which namespaces may be granted (`kube.namespaces`: a list or a label selector) and whether `cluster` is offered at all (`kube.cluster`, off by default).
+    The identity namespace, where the sessions' ServiceAccounts are, can never be granted: a binding there could mint other sessions' tokens.
+  - **Containing the runtime:** it binds roles and never impersonates.
+    RBAC's escalation check means it needs `bind` on a ClusterRole to bind it, and the chart gives it `bind` only on the configured levels' ClusterRoles (`resourceNames`).
+    So it can never grant more than the operator listed.
+    It also gets create and delete on `rolebindings` in the grantable namespaces (or cluster-wide with a selector), and on `clusterrolebindings` when `cluster` is offered.
+    In the identity namespace it gets create and delete on `serviceaccounts` and create on `serviceaccounts/token`.
+    That namespace holds nothing else, so the token permission reaches no other account.
+- **Some grants reach around sloppod, so the approval says so in plain words.** Nothing is refused for where it points: a session troubleshooting the runtime, or reading its own pod's events, needs sloppod's namespace, and broad cluster access is a normal thing to grant.
+  The runtime knows its sensitive namespaces: its own (the runtime's and the sessions'), the LiteLLM operator's and the MCP definition source's (above, #405).
+  For a grant whose scope covers one, `cluster` included, it checks what the level's ClusterRole allows there and names what would get around sloppod:
+  - Secrets in sloppod's namespace: "can read sloppod's database password and master key";
+  - writes in the sessions' namespace: "can change other sessions' pods and network policies";
+  - `services/proxy`, `pods/proxy`, `pods/portforward` or `pods/exec` in an MCP namespace: "can reach the ToolHive servers without a grant of them";
+  - Secrets in an MCP or LiteLLM namespace: "can read the servers' credentials" or "can read the model keys".
+
+  A grant with any of these is approved one at a time, by a human, with them shown.
+  The session's grants list keeps showing them while the grant is live.
+  A level that crosses none of them, like `read` on sloppod's namespace for troubleshooting, is approved like any other grant.
+- **Writing outside the session's own namespace is approved one grant at a time too.** This answers #585's open question.
+  A grant whose level writes, in any namespace the runtime didn't make for the session, changes shared state directly rather than through a proposal ([ADR 3](0003-proposals-and-trusted-executor.md)).
+  The grant is therefore where the human reviews it.
+  So no standing approval or `auto` policy covers it, and it must have an expiry: by default at most 8 hours (`kube.maxWriteHours`), which the owner can extend from the grants list.
+  `read` grants that cross no line above follow the ordinary rules, standing approvals included.
+  The starting set never offers `kube` at all: it's off by default, like `codex`, and a session that needs it asks with `request_grant`.
+- **The per-session namespace is a `kube` grant on a namespace made for the session** ([ADR 13](0013-container-workloads.md), [#74](https://github.com/bo0tzz/sloppod/issues/74)).
+  The `namespace` capability makes `sloppod-s-<id8>` with ADR 13's quota, LimitRange, PodSecurity `baseline` and network policy.
+  It then grants the session a chart-shipped level there: `namespace`, a ClusterRole with `edit`'s rights except NetworkPolicy writes.
+  The identity, bindings, listener and authorizer are the ones above, so the second capability adds only the namespace's lifecycle: it's deleted with the session, or when the grant ends.
+  Writes there are the session's own workloads, like files in its workspace, so that grant may be standing or `auto`.
+  Image builds ([#37](https://github.com/bo0tzz/sloppod/issues/37)) can then run a builder there.
+- **The session's ServiceAccount may become its identity to ToolHive too** (the 2026-12-05 note above): it gives each session a distinct `sub`, where the pod's shared ServiceAccount doesn't.
+  That's for #196 to decide; this capability only makes it exist.
