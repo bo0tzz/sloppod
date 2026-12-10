@@ -793,14 +793,14 @@ fn copy_to_clipboard_tool() -> Value {
 fn show_user_tool() -> Value {
     json!({
         "name": SHOW_USER,
-        "description": "Show the user a file from your workspace (a screenshot, a chart, a page you built) as a card in the chat to open or download; a PNG, JPEG, GIF or WebP image shows inline. It's read now (a missing file is refused) and again whenever they open it while this session runs; a copy up to 25 MB stays for when the session is parked. Showing a path again updates its record. Nothing waits on it; `retract_shown` takes it back.",
+        "description": "Show the user a file from your workspace (a screenshot, a chart, a page you built) or a port you serve, as a card in the chat; a PNG, JPEG, GIF or WebP image shows inline, the rest open beside the chat. A file is read now (a missing one is refused) and again whenever they open it while this session runs; a copy up to 25 MB stays for when the session is parked. Only that one file is served, so make an HTML page self-contained, or serve a site on a port. Showing it again updates its record. Nothing waits on it; `retract_shown` takes it back.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "The file: absolute under /workspace, or relative to your working directory"},
-                "title": {"type": "string", "description": "A few words the card shows instead of the file's name"},
+                "port": {"type": "integer", "description": "Instead of `path`: a port your server listens on"},
+                "title": {"type": "string", "description": "A few words the card shows instead of the name"},
             },
-            "required": ["path"],
         },
     })
 }
@@ -808,7 +808,7 @@ fn show_user_tool() -> Value {
 fn retract_shown_tool() -> Value {
     json!({
         "name": RETRACT_SHOWN,
-        "description": "Take back a file you showed with `show_user` that turned out wrong or no longer matters, saying why. Its card stays in the chat, muted, with \"Retracted: <reason>\", and the file can't be opened from it any more. Showing the path again makes a new card.",
+        "description": "Take back what you showed with `show_user` that turned out wrong or no longer matters, saying why. Its card stays in the chat, muted, with \"Retracted: <reason>\", and it can't be opened from it any more. Showing it again makes a new card.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1081,17 +1081,37 @@ async fn show_user(
     row: &db::SessionRow,
     arguments: &Value,
 ) -> Result<String, String> {
-    let path = arguments["path"]
-        .as_str()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("give the `path` of the file to show")?;
+    let path = match arguments.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if p.trim().is_empty() => None,
+        Some(Value::String(p)) => Some(p.as_str()),
+        Some(_) => return Err("`path` is the file's path, as text".into()),
+    };
+    let port = match arguments.get("port") {
+        None | Some(Value::Null) => None,
+        Some(port) => Some(
+            port.as_u64()
+                .or_else(|| port.as_str().and_then(|p| p.trim().parse().ok()))
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p != 0)
+                .ok_or("`port` is a port number, 1 to 65535")?,
+        ),
+    };
     let title = match arguments.get("title") {
         None | Some(Value::Null) => None,
         Some(Value::String(t)) if t.trim().is_empty() => None,
         Some(Value::String(t)) if t.chars().count() <= 200 => Some(t.trim()),
         Some(_) => return Err("`title` is a few words of text".into()),
     };
-    crate::shown::Shown::of(state).show(row, path, title).await
+    let shown = crate::shown::Shown::of(state);
+    match (path, port) {
+        (Some(path), None) => shown.show(row, path, title).await,
+        (None, Some(port)) => shown.show_port(row.id, port, title).await,
+        (Some(_), Some(_)) => {
+            Err("give `path` or `port`, not both: show each with its own call".into())
+        }
+        (None, None) => Err("give the `path` of the file to show, or the `port` you serve".into()),
+    }
 }
 
 async fn retract_shown(

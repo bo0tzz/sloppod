@@ -1,11 +1,11 @@
 <script lang="ts">
   import { editableMessage, editFolds, type MessageItem, type ToolItem, type TranscriptItem } from '#lib/acp/transcript.svelte.ts';
   import { SvelteSet } from 'svelte/reactivity';
-  import type { Highlight, SecretRequest, ShownFile } from '#lib/api.ts';
+  import type { Highlight, SecretRequest, Shown } from '#lib/api.ts';
   import { clipboardCards } from '#lib/clipboard.ts';
   import { matchHighlights } from '#lib/highlights.ts';
   import { matchSecretRequests } from '#lib/secrets.ts';
-  import { matchShown } from '#lib/shown.ts';
+  import { matchShown, type PaneTarget } from '#lib/shown.ts';
   import ClipboardCard from './ClipboardCard.svelte';
   import CompactionView from './CompactionView.svelte';
   import HighlightCard from './HighlightCard.svelte';
@@ -30,6 +30,7 @@
     secretRequests = [],
     shown = [],
     copies = false,
+    onOpenShown,
     onSeal,
     onDecline,
     onResume,
@@ -48,10 +49,12 @@
     onSnooze?: (highlight: Highlight, until: Date) => Promise<void>;
     /** The secrets the agent asked for (ADR 36): a `request_secret` call that made one shows as its form. */
     secretRequests?: SecretRequest[];
-    /** The files the agent showed (ADR 34): a `show_user` call whose record is loaded shows as its card. */
-    shown?: ShownFile[];
+    /** The files and ports the agent showed (ADR 34): a `show_user` call whose record is loaded shows as its card. */
+    shown?: Shown[];
     /** Whether what's served of shown files is their copies, as of when they were read: the session isn't running. */
     copies?: boolean;
+    /** Opens a shown port or file in the pane beside the chat; without it, cards offer only what the UI origin serves. */
+    onOpenShown?: (target: PaneTarget) => void;
     onSeal?: (request: SecretRequest, sealed: string) => Promise<void>;
     onDecline?: (request: SecretRequest, reason: string) => Promise<void>;
     onResume?: () => void;
@@ -239,7 +242,7 @@
         {:else if item.type === 'tool' && clips.has(item.toolCallId)}
           <ClipboardCard clip={clips.get(item.toolCallId)!} />
         {:else if item.type === 'tool' && shownFiles.has(item.toolCallId)}
-          <ShownCard file={shownFiles.get(item.toolCallId)!} copy={copies} />
+          <ShownCard shown={shownFiles.get(item.toolCallId)!} copy={copies} onOpen={onOpenShown} />
         {:else if item.type === 'tool'}
           <ToolCallView tool={item} />
         {:else if item.type === 'plan'}

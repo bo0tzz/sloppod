@@ -15,6 +15,7 @@
     mdiArrowDown,
     mdiChevronDown,
     mdiCogOutline,
+    mdiLanConnect,
     mdiPageLayoutSidebarRight,
     mdiShieldKeyOutline,
     mdiSourcePull,
@@ -30,10 +31,12 @@
   import { boardHref } from '#lib/repos.ts';
   import { isSnoozed } from '#lib/snooze.ts';
   import { sessionView, type ReaderPlace } from '#lib/session.svelte.ts';
-  import { shownCalls } from '#lib/shown.ts';
+  import { isPort, shownCalls, shownPorts, type PaneTarget } from '#lib/shown.ts';
+  import { account } from '#lib/account.svelte.ts';
   import { sessionSidebar } from '#lib/session-sidebar.svelte.ts';
   import { sessionActions } from '#lib/session-actions.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
+  import { openMenu } from '#lib/menu.ts';
   import AddRepoModal from './AddRepoModal.svelte';
   import ChatHeader from './ChatHeader.svelte';
   import MenuButton from './MenuButton.svelte';
@@ -41,6 +44,7 @@
   import PermissionCard from './PermissionCard.svelte';
   import QuestionCard from './QuestionCard.svelte';
   import PhaseBadge from './PhaseBadge.svelte';
+  import PreviewPane from './PreviewPane.svelte';
   import HighlightCard from './HighlightCard.svelte';
   import ProposalCard from './ProposalCard.svelte';
   import ProposalListModal from './ProposalListModal.svelte';
@@ -168,6 +172,26 @@
   // while a question or a permission request waits, so the chat stays readable; what the user chose holds until
   // nothing waits any more.
   const small = $derived(width > 0 && width < 640);
+
+  // The pane beside the chat (ADR 34): what it shows is named by its record, and found again in each fresh list, so a
+  // file read again shows its new "as of"; one taken back closes it, and nothing more is minted for it.
+  let paneId = $state<string | null>(null);
+  const paneTarget = $derived.by((): PaneTarget | null => {
+    const record = paneId === null ? undefined : view.shown.find((item) => item.id === paneId);
+    if (!record || record.retracted_at !== undefined) return null;
+    return isPort(record) ? { kind: 'port', port: record } : { kind: 'file', file: record };
+  });
+  /** Ports and files open in the pane only on a deployment with a preview domain, and not once archived. */
+  const openShown = $derived(
+    account.previews && !session?.archived_at
+      ? (target: PaneTarget) => (paneId = target.kind === 'port' ? target.port.id : target.file.id)
+      : undefined,
+  );
+  const ports = $derived(shownPorts(view.shown));
+  // Beside the chat when there's room for both, over it otherwise.
+  const paneDocked = $derived(width >= 900);
+  /** What the pane may take beside the chat: all but 480 px for the chat, and the docked sidebar's 384 (`w-96`). */
+  const paneRoom = $derived(width - 480 - (sidebarOpen && docked ? 384 : 0));
   let foldChoice = $state<boolean | null>(null);
   $effect(() => {
     if (!waiting) foldChoice = null;
@@ -898,6 +922,31 @@
             </span>
           {/if}
         {/if}
+        {#if ports.length > 0 && openShown}
+          <!-- The ports the session has shown, to open again (ADR 34). -->
+          <IconButton
+            icon={mdiLanConnect}
+            aria-label="Shown ports"
+            title="Shown ports"
+            variant="ghost"
+            shape="round"
+            color="secondary"
+            data-testid="shown-ports"
+            onclick={(event: MouseEvent) => {
+              const open = openShown;
+              void openMenu(
+                event.currentTarget as HTMLElement,
+                ports.map((port) => ({
+                  title: port.title ? `${port.title} (port ${port.port})` : `Port ${port.port}`,
+                  icon: mdiLanConnect,
+                  onAction: () => open?.({ kind: 'port', port }),
+                })),
+                event.detail === 0,
+                'top-right',
+              );
+            }}
+          />
+        {/if}
         <IconButton
           icon={mdiPageLayoutSidebarRight}
           aria-label={sidebarOpen ? 'Hide details' : 'Show details'}
@@ -1007,6 +1056,7 @@
                   secretRequests={view.secretRequests}
                   shown={view.shown}
                   {copies}
+                  onOpenShown={openShown}
                   onSeal={(request, sealed) => view.sealSecretRequest(request, sealed)}
                   onDecline={(request, reason) => view.declineSecretRequest(request, reason)}
                   onResume={view.unsent.length > 0 ? undefined : resume}
@@ -1101,6 +1151,9 @@
         />
         {/if}
       </div>
+      {#if paneTarget && openShown}
+        <PreviewPane sessionId={id} target={paneTarget} copy={copies} docked={paneDocked} room={paneRoom} onClose={() => (paneId = null)} onLoaded={() => void view.refreshShown()} />
+      {/if}
       {#if sidebarOpen}
         <SessionSidebar
           waiting={waitingItems}

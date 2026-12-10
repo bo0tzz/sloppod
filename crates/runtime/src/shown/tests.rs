@@ -14,6 +14,7 @@ struct FakePods {
     files: Mutex<HashMap<String, (Vec<u8>, i64)>>,
     down: AtomicBool,
     asked: Mutex<Vec<Option<FileStamp>>>,
+    listening: Mutex<Vec<u16>>,
 }
 
 impl FakePods {
@@ -60,6 +61,13 @@ impl Pods for FakePods {
             stamp,
             bytes: futures::stream::iter(chunks).boxed(),
         })
+    }
+
+    async fn listens(&self, _session: Uuid, port: u16) -> Result<(), String> {
+        match self.listening.lock().unwrap().contains(&port) {
+            true => Ok(()),
+            false => Err(format!("nothing is listening on port {port}")),
+        }
     }
 }
 
@@ -527,4 +535,102 @@ async fn the_sweep_removes_copies_whose_record_has_gone(pool: PgPool) {
             .is_some()
     );
     assert!(s.blobs.get(&stray).await.unwrap().is_some());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_port_is_shown_only_with_previews_on_and_something_listening(pool: PgPool) {
+    let s = setup(&pool).await;
+    let off = s.shown.show_port(s.session.id, 5173, None).await;
+    assert!(off.unwrap_err().contains("previews are off"));
+
+    let shown = s.shown.clone().with_previews(true);
+    let closed = shown.show_port(s.session.id, 5173, None).await;
+    assert!(
+        closed
+            .unwrap_err()
+            .contains("nothing is listening on port 5173")
+    );
+    assert!(
+        shown
+            .list_all("dev", s.session.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    s.pods.listening.lock().unwrap().push(5173);
+    let first = shown_id(
+        &shown
+            .show_port(s.session.id, 5173, Some("Dev server"))
+            .await
+            .unwrap(),
+    );
+    // Shown again: the same record, its title kept when none is given.
+    let again = shown_id(&shown.show_port(s.session.id, 5173, None).await.unwrap());
+    assert_eq!(first, again);
+    let listed = shown.list_all("dev", s.session.id).await.unwrap();
+    let [api::Shown::Port(port)] = listed.as_slice() else {
+        panic!("one port: {listed:?}");
+    };
+    assert_eq!((port.id, port.port), (first, 5173));
+    assert_eq!(port.title.as_deref(), Some("Dev server"));
+    assert!(shown.list_all("mallory", s.session.id).await.is_err());
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn retracting_a_port_keeps_its_record_and_showing_it_again_makes_a_new_one(pool: PgPool) {
+    let s = setup(&pool).await;
+    let shown = s.shown.clone().with_previews(true);
+    s.pods.listening.lock().unwrap().push(8000);
+    s.pods.write("work/chart.png", PNG, 1);
+    let file = shown_id(&shown.show(&s.session, "chart.png", None).await.unwrap());
+    let port = shown_id(&shown.show_port(s.session.id, 8000, None).await.unwrap());
+
+    let answer = shown
+        .retract(s.session.id, port, "server stopped")
+        .await
+        .unwrap();
+    assert!(answer.contains("leaves the session's header"), "{answer}");
+    assert_eq!(
+        shown
+            .retract(s.session.id, port, "again")
+            .await
+            .unwrap_err(),
+        "it's retracted already"
+    );
+    assert_eq!(
+        shown
+            .retract(Uuid::new_v4(), port, "not mine")
+            .await
+            .unwrap_err(),
+        "no such shown item of yours"
+    );
+    let again = shown_id(&shown.show_port(s.session.id, 8000, None).await.unwrap());
+    assert_ne!(again, port);
+
+    // Oldest first, files and ports together.
+    let listed = shown.list_all("dev", s.session.id).await.unwrap();
+    let ids: Vec<(Uuid, bool)> = listed
+        .iter()
+        .map(|item| match item {
+            api::Shown::File(f) => (f.id, f.retracted_at.is_some()),
+            api::Shown::Port(p) => (p.id, p.retracted_at.is_some()),
+        })
+        .collect();
+    assert_eq!(ids, vec![(file, false), (port, true), (again, false)]);
+}
+
+#[test]
+fn the_files_host_shows_what_a_browser_renders_and_sends_the_rest_as_attachments() {
+    assert_eq!(pane_type("image/png"), Some("image/png"));
+    assert_eq!(pane_type("image/svg+xml"), Some("image/svg+xml"));
+    assert_eq!(pane_type("text/html"), Some("text/html"));
+    assert_eq!(pane_type("application/pdf"), Some("application/pdf"));
+    assert_eq!(
+        pane_type("text/markdown"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(pane_type("text/csv"), Some("text/plain; charset=utf-8"));
+    assert_eq!(pane_type("application/zip"), None);
+    assert_eq!(pane_type("application/octet-stream"), None);
 }
