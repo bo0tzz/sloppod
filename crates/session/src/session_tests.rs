@@ -3959,7 +3959,7 @@ async fn a_session_parked_while_a_limit_came_to_nothing_is_woken_for_what_queued
     assert_eq!(*woken.lock().unwrap(), [h.id]);
 }
 
-/// As a digest held after its autopilot run is: parked while it waits, its wait isn't dropped, and the reset wakes it.
+/// As an autopilot run's digest the limit stopped is (ADR 32): parked while it waits, the reset still wakes it.
 #[tokio::test]
 async fn a_session_parked_while_it_waits_for_its_limit_is_woken_at_the_reset() {
     let mut h = Harness::ready().await;

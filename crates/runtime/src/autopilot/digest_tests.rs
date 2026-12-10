@@ -382,7 +382,7 @@ async fn new_run_after(db: &PgPool, run: &Run) -> Run {
 }
 
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
-async fn a_digest_limited_at_its_run_s_end_carries_on_at_the_reset(db: PgPool) {
+async fn a_digest_the_usage_limit_stopped_is_not_held_and_carries_on_at_the_reset(db: PgPool) {
     let run = run_ending_in(&db, Duration::minutes(5)).await;
     let worker = adopt_session(&db, &run, "parked").await;
     let writer = session(&db, "working").await;
@@ -392,13 +392,15 @@ async fn a_digest_limited_at_its_run_s_end_carries_on_at_the_reset(db: PgPool) {
         .execute(&db)
         .await
         .unwrap();
-    // Both stopped at the account's usage limit, which resets after the run's end.
+    // Both stop at the account's usage limit, which resets after the run's end; only the digest's is recorded on it.
     let reset = chrono::SubsecRound::trunc_subsecs(Utc::now() + Duration::hours(2), 0);
     for id in [worker, writer] {
+        digest::limited(&db, id).await.unwrap();
         db::set_limited_until(&db, id, Some(reset)).await.unwrap();
     }
 
-    // The run ends: its stop drops its own sessions' waits, not its digest's.
+    // Past the run's end, the digest isn't held: it keeps its wait, which the reset (or a restart's restored wait)
+    // carries on, and nothing parks it or drops its wait as a held session's.
     sqlx::query(
         "update autopilot_runs set stopped_at = now(), stop_reason = 'spent', \
            ends_at = now() - interval '1 minute' where id = $1",
@@ -407,19 +409,15 @@ async fn a_digest_limited_at_its_run_s_end_carries_on_at_the_reset(db: PgPool) {
     .execute(&db)
     .await
     .unwrap();
-    let run = run_by_id(&db, run.id).await;
-    assert_eq!(limits_to_drop(&db, &run).await.unwrap(), [worker]);
-
-    // Held past the end, the digest keeps its wait, so the reset (or a restart's restored wait) carries it on.
-    assert_eq!(digest::hold_past_end(&db).await.unwrap(), [writer]);
-    assert!(held(&db, writer).await.unwrap());
-    assert_eq!(limits_to_drop(&db, &run).await.unwrap(), [worker]);
+    assert!(digest::hold_past_end(&db).await.unwrap().is_empty());
+    assert!(!held(&db, writer).await.unwrap());
+    assert!(held(&db, worker).await.unwrap());
     let limited = db::limited_sessions(&db).await.unwrap();
     assert!(limited.contains(&(writer, reset)), "{limited:?}");
+    // Nor later.
+    assert!(digest::hold_past_end(&db).await.unwrap().is_empty());
 
-    // The reset wakes it as a message does, which lets go of a held session; it writes the digest after the run's end.
-    release_held(&db, writer).await.unwrap();
-    assert!(!held(&db, writer).await.unwrap());
+    // Carried on after the run's end, it writes the digest.
     digest::write(&db, writer, &json!({"text": "Merge #12 first."}))
         .await
         .unwrap();
