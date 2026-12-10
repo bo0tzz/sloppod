@@ -39,7 +39,7 @@ pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sq
         "with now as (select clock_timestamp() as at), \
          unknown as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
            select p.repo, p.branch, $4, p.admitted_at from branch_pushes p where p.repo = $1 and p.branch = $2 \
-           and p.admitted_at > '-infinity' \
+           and p.admitted_at >= (select at from now) - interval '1 day' \
            and not exists (select 1 from branch_push_sources s where s.repo = p.repo and s.branch = p.branch \
              and s.admitted_at = p.admitted_at) \
            on conflict (repo, branch, from_sha) \

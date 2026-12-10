@@ -922,6 +922,14 @@ index 3333333..4444444 100644
     async fn a_push_an_older_replica_admits_alongside_isnt_lost(db: PgPool) {
         use sloppod_github::PushLog as _;
         let log = sloppod_state::rebases::PushLog(db.clone());
+        // The branch was pushed to long ago, so its row is there to update rather than insert.
+        sqlx::query(
+            "insert into branch_pushes (repo, branch, admitted_at) \
+             values ('o/r', 's-1', clock_timestamp() - interval '1 hour')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
         let since = log.mark().await.unwrap();
         // An older replica admits a push, which records no source, and hasn't committed yet.
         let mut older = db.begin().await.unwrap();
