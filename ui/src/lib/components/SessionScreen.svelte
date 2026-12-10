@@ -1007,16 +1007,15 @@
     {/if}
 
     {#if session?.tools_problem}
-      <div
-        class="bg-warning-100 text-warning-800 flex shrink-0 items-center justify-center gap-2 px-3 py-1 text-center text-xs"
-        role="status"
-        data-testid="tools-problem"
-      >
-        <Icon icon={mdiToolboxOutline} size="1.2em" class="shrink-0" aria-hidden />
-        <span class="line-clamp-3 min-w-0 break-words" title={session.tools_problem}>
-          Tools: {session.tools_problem}. They're installed again each time the session starts.
-        </span>
-      </div>
+      <details class="bg-warning-100 text-warning-800 shrink-0 px-3 py-1 text-xs" role="status" data-testid="tools-problem">
+        <summary class="flex cursor-pointer items-center justify-center gap-2 text-center">
+          <Icon icon={mdiToolboxOutline} size="1.2em" class="shrink-0" aria-hidden />
+          Some of the repository's tools weren't installed as the session started. Why?
+        </summary>
+        <p class="mx-auto max-h-40 max-w-3xl overflow-y-auto py-1 break-words whitespace-pre-wrap" data-testid="tools-problem-detail"
+          >{session.tools_problem}. They're set up again each time the session starts.</p
+        >
+      </details>
     {/if}
 
     <div class="relative flex min-h-0 grow" bind:clientWidth={width}>

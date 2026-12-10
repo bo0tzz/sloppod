@@ -2204,6 +2204,13 @@ function failStart(session) {
   }, 2500);
 }
 
+/** Like a pod whose repository's tools the tool store refused as it was prepared, before the agent is up. */
+function refuseTools(session) {
+  const problem = "the tool store refused some of the repository's tools, so the session starts without them: node@22: not locked (no checksum)";
+  session.data.agent_status = problem;
+  session.data.tools_problem = problem;
+}
+
 /** Like a pod the cluster can't place for a while for lack of memory (#454). */
 function waitForRoom(session) {
   session.data.unschedulable = 'waiting for room (insufficient memory)';
@@ -2774,6 +2781,7 @@ async function handleApi(req, res, url) {
       startAgent(session, startupDelay(body.prompt));
       if (/failing start/i.test(body.prompt)) failStart(session);
       if (/no room/i.test(body.prompt)) waitForRoom(session);
+      if (/missing tools/i.test(body.prompt)) refuseTools(session);
       return json(res, 201, session.data);
     }
     if (parts.length === 2 && parts[1] === 'deleted' && method === 'GET') {

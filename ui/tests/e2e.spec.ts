@@ -6967,13 +6967,16 @@ test('a session at its usage limit says when it carries on', async ({ page }) =>
   await expect(page.getByTestId('session-limited')).toBeHidden();
 });
 
-test("why the repository's tools weren't installed stays shown after the agent is up, until a start installs them", async ({ page }) => {
+test("why the repository's tools weren't installed stays shown after the agent is up, until a start reports no problem", async ({ page }) => {
+  // The mock's pod reports the problem as it's prepared, before the agent is up.
   const id = await createSession(page, 'Missing tools');
   await finishTurn(page);
-  const problem = "the tool store refused some of the repository's tools, so the session starts without them: node@22: not locked (no checksum)";
-  await page.request.post(`/_mock/tools-problem?session=${id}&problem=${encodeURIComponent(problem)}`);
   const banner = page.getByTestId('tools-problem');
-  await expect(banner).toContainText('node@22: not locked');
+  await expect(banner).toContainText("Some of the repository's tools weren't installed");
+  const detail = banner.getByTestId('tools-problem-detail');
+  await expect(detail).toBeHidden();
+  await banner.getByText('Why?').click();
+  await expect(detail).toContainText('node@22: not locked');
 
   await page.request.post(`/_mock/tools-problem?session=${id}`);
   await expect(banner).toBeHidden();
