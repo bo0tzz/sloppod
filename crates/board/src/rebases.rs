@@ -153,7 +153,9 @@ impl Pulls for GitHubApp {
     }
 
     async fn enable(&self, repo: &str, node_id: &str, sha: &str) -> anyhow::Result<()> {
-        self.enable_auto_merge(repo, node_id, sha).await
+        self.enable_auto_merge(repo, node_id, sha, true)
+            .await
+            .map(|_| ())
     }
 }
 
