@@ -6942,7 +6942,7 @@ async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and
     receive_upload(&mut h.to_agent).await;
     // A follow-up sent meanwhile waits behind the first turn, and runs once that ends stopped.
     let follow_up = h.prompt("And then this");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_queue(&h, 1).await;
     h.hub.cancel(h.id, "test").await;
     h.agent.upload_written(
         upload,
