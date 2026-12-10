@@ -191,6 +191,10 @@ step "the session parks and wakes"
 ctl wait "$id" --timeout 120
 post "sessions/$id/park" >/dev/null
 until_ok "get sessions/$id | jq -e '.phase == \"parked\"'" 120 || fail "the session didn't park"
+# Its supervisor's report as the pod stopped reached the runtime through the fence parking puts up (ADR 25): what
+# archiving goes by.
+final="k exec deploy/postgres -- psql -U sloppod -tAc \"select checkouts_final from sessions where id = '$id'\" | grep -qx t"
+until_ok "$final" 120 || fail "the parked session has no final checkout report"
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'awake after {prompts}')" --allow)
 echo "$out" | tail -3
 grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't wake with its conversation"
