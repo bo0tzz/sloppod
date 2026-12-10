@@ -389,7 +389,8 @@ struct LiveState {
     /// For an agent a runtime restart cut off, or its owner restarted in its turn, if it has to be launched again
     /// rather than attached to.
     restart_notice: Option<String>,
-    /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then.
+    /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then
+    /// (`RestartRefused`).
     restart_asked: bool,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
@@ -1691,12 +1692,6 @@ impl Hub {
             }
             if running == 0 {
                 *live.commands_asked.lock().expect("hub lock") = None;
-            } else {
-                // A restart asked for since won't happen: the supervisor keeps an agent whose commands run, and
-                // says so with this count.
-                if std::mem::take(&mut state.restart_asked) {
-                    state.restart_notice = None;
-                }
             }
             let now = Some(RunningCommands { running, lines });
             let mut commands = live.commands.lock().expect("hub lock");
@@ -1814,6 +1809,26 @@ impl Hub {
         let live = self.live(id);
         let mut state = live.state.lock().await;
         state.background.in_process(Instant::now())
+    }
+
+    /// The supervisor refused the owner's restart (`RestartInTurn`), as these of the agent's commands run: the agent
+    /// goes on, so the notice for the next one goes.
+    pub async fn restart_refused(
+        &self,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        running: usize,
+        lines: Vec<String>,
+    ) {
+        {
+            let live = self.live(id);
+            let mut state = live.state.lock().await;
+            if std::mem::take(&mut state.restart_asked) {
+                state.restart_notice = None;
+            }
+        }
+        tracing::info!(session = %id, running, "the supervisor kept the agent its owner restarted: its commands run");
+        self.set_commands(id, agent, running, lines).await;
     }
 
     pub async fn set_restart_notice(&self, id: Uuid, notice: String) {
@@ -4886,7 +4901,7 @@ impl Hub {
         let Some(agent) = state.agent.clone() else {
             return Err("the session's agent isn't linked");
         };
-        if !agent.restarts() {
+        if !agent.restarts_in_turn() {
             return Err(
                 "the session's pod is too old to restart its agent; it gets a newer one when it's next recreated",
             );
@@ -4905,7 +4920,7 @@ impl Hub {
                 "the agent was heard from just now; the count of its commands may not cover what it started",
             );
         }
-        if !agent.restart() {
+        if !agent.restart_in_turn() {
             return Err("the session's agent isn't linked");
         }
         tracing::info!(session = %id, "restarting the agent in its turn, as its owner asked");

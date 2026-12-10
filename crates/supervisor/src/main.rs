@@ -341,6 +341,7 @@ async fn run(
             local_proxy: true,
             fetch_transcript: true,
             restart: true,
+            restart_in_turn: true,
             git_identities: true,
             write_files: true,
             streams: true,
@@ -503,7 +504,8 @@ async fn run(
                                 let _ = results.send((id, result));
                             });
                         }
-                        Ok(ToSupervisor::Restart) => {
+                        Ok(ToSupervisor::Restart) => break Event::Restart,
+                        Ok(ToSupervisor::RestartInTurn) => {
                             // Stopping the agent stops only its own process: a command it started since the runtime
                             // last heard would run on beside the next agent. It stays, and the runtime hears why.
                             let lines = match (a.child.id(), &a.helpers) {
@@ -514,7 +516,7 @@ async fn run(
                                 break Event::Restart;
                             }
                             tracing::info!(commands = lines.len(), "not restarting the agent: its commands are running");
-                            let told = FromSupervisor::Commands { running: lines.len(), lines: lines.clone() };
+                            let told = FromSupervisor::RestartRefused { running: lines.len(), lines: lines.clone() };
                             if send(&mut sink, &told).await.is_err() {
                                 break Event::LinkEnded;
                             }

@@ -6530,7 +6530,7 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
     let restarted = |h: &mut Harness| {
         let mut asked = false;
         while let Ok(message) = h.to_agent.try_recv() {
-            asked |= matches!(message, ToSupervisor::Restart);
+            asked |= matches!(message, ToSupervisor::RestartInTurn);
         }
         asked
     };
@@ -6541,6 +6541,11 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
         "a supervisor that can't restart its agent isn't asked to"
     );
     h.agent.allow_restart();
+    assert!(
+        h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
+        "nor one that restarts it without looking for its commands first, as before 2026-12-10"
+    );
+    h.agent.allow_restart_in_turn();
     assert!(
         h.hub.restart_turn(h.id, "restarted".into()).await.is_err(),
         "nor one that hasn't said none of its commands run"
@@ -6574,13 +6579,17 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
         "the supervisor wasn't asked to restart the agent"
     );
 
-    // A command started since the count: the supervisor keeps the agent and reports it, and the notice is dropped.
+    // A command started since the count: the supervisor keeps the agent and says so, and the notice is dropped. A
+    // count of commands alone, as one sent before the request, isn't a refusal.
     h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    h.hub.restart_refused(h.id, &h.agent, 1, Vec::new()).await;
     assert_eq!(h.hub.take_restart_notice(h.id).await, None);
+    assert_eq!(h.hub.commands(h.id).await, Some(1));
     h.hub
         .set_restart_notice(h.id, "the runtime restarted".into())
         .await;
-    h.hub.set_commands(h.id, &h.agent, 2, Vec::new()).await;
+    h.hub.restart_refused(h.id, &h.agent, 2, Vec::new()).await;
     assert_eq!(
         h.hub.take_restart_notice(h.id).await.as_deref(),
         Some("the runtime restarted"),
