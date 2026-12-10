@@ -16,7 +16,7 @@
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
-  import { refreshedToken, stillReached, tokenChoice, withToken } from '#lib/repos.ts';
+  import { reachedAs, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import { costSentence, costShort, linkedRepositories } from '#lib/work.ts';
 
@@ -250,13 +250,13 @@
     suggestRepo(null);
   }
 
-  /** A token read again: a repository picked with it before that it no longer reaches is unpicked, rather than kept
-   * out of sight and asked for. */
+  /** A token read again: a repository picked with it before is spelled as it lists it, or unpicked if it no longer
+   * reaches it, rather than kept out of sight and asked for. */
   function applyRefreshed(fresh: TokenChoice | null) {
     if (!fresh) return;
     tokens = withToken(tokens, fresh);
     rows = rows.map((row) =>
-      row.credential === fresh.id && row.repo && !stillReached(fresh, row.repo) ? { ...row, repo: '' } : row,
+      row.credential === fresh.id && row.repo ? { ...row, repo: reachedAs(fresh, row.repo) ?? '' } : row,
     );
   }
 

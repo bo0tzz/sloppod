@@ -299,7 +299,7 @@ When the restart brings it servers it didn't have, it's told which and gets a tu
 A new server that doesn't answer within the two minutes the agent waits stays due, kept with the session through a reconnect or a runtime restart: the turn comes with the restart once it answers.
 An agent whose supervisor started it without servers or memory that didn't answer within two minutes is restarted the same way once they do.
 A session gains more repositories later through `POST /api/v1/sessions/{id}/repos`.
-Given a `credential`, the session acts on that repository with the user's own GitHub token instead of the GitHub App ([ADR 29](adr/0029-grants-name-their-credential.md)): the token has to reach it (one of the repositories it listed when it was added, or any when it listed more than a thousand), and the grant gains `credential` (its id) and `as` (whose it is).
+Given a `credential`, the session acts on that repository with the user's own GitHub token instead of the GitHub App ([ADR 29](adr/0029-grants-name-their-credential.md)): the token has to reach it (one of the repositories it listed when it was last read from GitHub, or any when it listed more than a thousand; one it doesn't list is read again first, unless it was read within the last minute, see Credentials below), and the grant gains `credential` (its id) and `as` (whose it is).
 The authorizer then attaches the token for git reads and pushes there and for API reads of `/repos/<that repository>/…`; the App's tokens never cover it, a token that's gone is refused rather than replaced by the App, and every request made with it is logged with the session and credential.
 Pushes are still limited to the session's branches and the branches granted it (`branch`, below).
 Only the user does this.

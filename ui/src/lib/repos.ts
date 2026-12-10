@@ -55,7 +55,11 @@ export function withToken(tokens: TokenChoice[], fresh: TokenChoice | null): Tok
   return fresh ? tokens.map((token) => (token.id === fresh.id ? fresh : token)) : tokens;
 }
 
-/** Whether `repo` can still be picked with `token`: it lists it, or reaches more than it lists. */
-export function stillReached(token: TokenChoice, repo: string): boolean {
-  return token.more || token.repositories.includes(repo);
+/**
+ * `repo` as `token` lists it (GitHub's names are case-insensitive), `repo` itself if the token reaches more than it
+ * lists, or null if it can't be picked with the token.
+ */
+export function reachedAs(token: TokenChoice, repo: string): string | null {
+  const listed = token.repositories.find((candidate) => candidate.toLowerCase() === repo.toLowerCase());
+  return listed ?? (token.more ? repo : null);
 }
