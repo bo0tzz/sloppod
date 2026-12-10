@@ -176,6 +176,8 @@ What's left out: clients that ignore `HTTPS_PROXY` (Java, which also ignores the
 
 2026-12-09: the git proxy's push check takes branches granted to the session ([ADR 2](0002-capabilities.md), same date). A push may update the session's own branches or a branch a `branch` grant names on that repository; anything else is refused as before. A granted branch without `force` only moves forward: the proxy refuses a push that deletes it, or that moves it to a commit that doesn't have its current head in its history. Creating it is allowed, since there's no history to rewrite. To tell, the proxy reads the commits in the pushed pack. It parses the pack's entries, resolving deltas against objects earlier in the pack, and names each commit by its SHA-1, so a commit the walk trusts is the one GitHub will store. From the new head it walks those commits. If the walk reaches the old head, the push is a fast-forward. If it reaches commits that weren't pushed, it asks GitHub's compare API whether each of them has the old head in its history: at most 20 across the whole push, 5 at a time, and within 4 seconds, since Envoy gives up on the decision after 10; what isn't answered by then counts as unknown. When it can't tell, the push is refused with a message saying what to try: `--no-thin`, or fewer commits at a time. That happens with a commit stored as a delta of an object the pack doesn't carry, a commit GitHub doesn't know, or a pack cut short. The egress listener forwards only the first 64 KiB of a body, but pack-objects writes commits first, so this is rare. The session's own branches may still be force-pushed.
 
+2026-12-10: the direct hosts are no longer only the deployment's ([#95](https://github.com/bo0tzz/sloppod/issues/95)). On top of `SLOPPOD_DIRECT_HOSTS`, which a session reaches with `packages` as before, a session reaches directly the hosts its owner lets all their sessions reach (stored per owner in the database, added from Settings or by approving a request for all their sessions), and the host of each `host` grant it holds (a built-in capability with the host as its param, asked for with `request_grant`). There is no admin role ([ADR 23](0023-users-and-ownership.md)), so "all sessions" is all of one owner's: one user can't widen another's egress. A change to the owner's hosts applies every acting session's egress policy again at once, through the enforcer, without a deploy. A host is one exact name, so Cilium matches it with `matchName`; patterns stay the deployment's. A host a request policy handles (GitHub's, the model APIs') is refused when asked for and never applied as a direct one, so nothing reaches those hosts around the authorizer's credentials and rules. Names only the cluster or a local network answers are refused too. The checks a session waits on reach the same direct hosts its pod does.
+
 2026-12-10: a session reaches the Kubernetes API through a listener of its own, with the token attached outside the pod ([#585](https://github.com/bo0tzz/sloppod/issues/585)).
 The "Kubernetes" bullet above stays true in spirit, but its mechanism changes.
 #585 proposed a token in the pod, because it expected the listener to struggle with `exec`, `attach`, `port-forward` and long watches.
@@ -185,7 +187,8 @@ It added about 0.1 ms per request on a kept-alive connection, and about 68 KiB o
 So credentials still never enter the pod.
 What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities.md)'s note of the same date; this is how it's enforced.
 
-- **An identity per session, outside the pod.** The first `kube` grant makes a ServiceAccount for the session, `session-<id>`, in a namespace that holds nothing else (the chart's `kube.identityNamespace`, `<release>-identities` by default).
+- **An identity per session, outside the pod.** The first `kube` grant makes a ServiceAccount for the session, `sloppod-session-<id>`, in sloppod's own namespace, beside the runtime's (ADR 2's note says why there).
+  The pod never runs as it.
   The grant's scope becomes RoleBindings (or a ClusterRoleBinding) of its level's ClusterRole to that ServiceAccount, labelled with the session.
   They are deleted when the grant ends, and the ServiceAccount when the session's last `kube` grant does, which also invalidates every token minted for it.
   The bindings live in other namespaces, so they can't be owned by the ServiceAccount: the runtime reconciles them against live grants at startup and on every grant change, as it does a session's egress (under the same lock).
@@ -211,7 +214,13 @@ What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities
   The authorizer refuses every one of the session's requests while any binding is still recorded for a grant that is expired, revoked, narrowed or suspended.
   It compares expiry with the time of the request, so an expiry needs no event to take effect.
   Every replica reads the same rows ([ADR 38](0038-several-runtime-replicas.md)), so a reconcile that's late, failing or running on another replica only refuses more, never allows more.
-  What the request may do is RBAC's to decide: the authorizer doesn't judge verbs or paths, as this note's Limits above already said it couldn't for `exec` and friends.
+  For a plain level, what the request may do is RBAC's to decide: the authorizer doesn't judge verbs or paths.
+  For a grant with `rules` (ADR 2), it does: it parses the request's path into its API group, resource, subresource, namespace and name, and its method into a verb (with `watch` and `list` told apart by the `watch` parameter).
+  It allows only what one of the session's grants' rules match.
+  Kubernetes' paths are regular enough for this, and the parse is one shared function, as request paths are elsewhere.
+  Discovery (`/api`, `/apis`, `/version`, `/openapi`) is always allowed, since clients need it before anything else and it reveals nothing a grant protects.
+  A refusal names the rule it would need, so the agent can ask for exactly that.
+  This note's Limits above said path rules can't judge `exec`; with the subresource parsed, they can at least allow or refuse it as a whole.
   It logs each request's method and path with the session, which a token in the pod couldn't give; the API server's audit log names the session's ServiceAccount.
 - **The pod gets a kubeconfig, not in-cluster files.** The supervisor writes `~/.kube/config` with one context per cluster the session's grants reach.
   For the runtime's own cluster, the server is `https://kubernetes.default.svc.<cluster domain>`, checked against the runtime's CA bundle the pod already trusts.

@@ -119,6 +119,22 @@
         "textFormat": "{{sloppod.credential.kind}} account {{sloppod.credential.from}} to {{sloppod.credential.to}}, of {{sloppod.session.owner}}",
         "tagKeys": "sloppod.credential.kind",
         "useValueForTime": false
+      },
+      {
+        "name": "Deploys",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${metrics}"
+        },
+        "enable": true,
+        "hide": false,
+        "iconColor": "purple",
+        "expr": "sum by (sloppod.version, sloppod.prompt.session, sloppod.prompt.tools, sloppod.prompt.judge, sloppod.prompt.review) (increase(sloppod.events{event.name=\"sloppod.runtime.started\"}[1m])) > 0",
+        "step": "1m",
+        "titleFormat": "sloppod started {{sloppod.version}}",
+        "textFormat": "Prompts: session {{sloppod.prompt.session}}, tools {{sloppod.prompt.tools}}, judge {{sloppod.prompt.judge}}, review {{sloppod.prompt.review}}",
+        "tagKeys": "sloppod.version",
+        "useValueForTime": false
       }
     ]
   },

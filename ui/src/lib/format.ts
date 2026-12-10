@@ -118,3 +118,11 @@ export function plainLine(markdown: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+/** A length of time, to the second: "45 s", "3 min 5 s", "1 h 2 min". */
+export function minutesSeconds(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  if (whole >= 3600) return hoursMinutes(whole);
+  const minutes = Math.floor(whole / 60);
+  return minutes === 0 ? `${whole} s` : `${minutes} min ${whole % 60} s`;
+}

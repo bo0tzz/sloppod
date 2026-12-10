@@ -162,29 +162,36 @@ How it's enforced, through a listener of the session's own with no token in the 
     Until its bindings are gone, the authorizer refuses all of the session's API requests.
     Between the operator's edit and the watch event, live grants have the edited rules: that window is the operator's own change, and it isn't closed.
     The grants list then says the level changed since approval, and the grant needs approving again under the rules for its new rules (which may now mean one at a time).
+  - **Specific requests, besides plain levels.** A grant can also carry `rules`: the requests it allows, each naming verbs, a resource (with its API group and optionally a subresource, such as `pods/exec`), and optionally names and namespaces.
+    For example: "`patch` `deployments` named `web` in `app`", or "`create` `pods/exec` in `app-staging`".
+    The level's ClusterRole stays the ceiling, bound as for any grant, and the authorizer allows only requests that match a rule ([ADR 11](0011-enforcement-at-the-pod-boundary.md)).
+    So nothing new is made in RBAC: a Role of the runtime's own with these rules would need `escalate`, which the runtime doesn't get.
+    The approval shows the rules in plain words, beside the level, and the agent can ask for them in `request_grant`.
+    Whether the grant writes, and which warnings below apply, is judged from its rules where it has them, not its level.
+    So a grant of one narrow write under the `admin` level is judged as that one write.
   - **Scope** is a list of namespaces (a RoleBinding in each) or `cluster`.
     The operator says which namespaces may be granted (`kube.namespaces`: a list or a label selector) and whether `cluster` is offered at all (`kube.cluster`, off by default).
-    The identity namespace, where the sessions' ServiceAccounts are, can never be granted: a binding there could mint other sessions' tokens.
-    `cluster` is a ClusterRoleBinding only for a level that doesn't write; that includes the identity namespace, where reading finds only ServiceAccounts with no tokens to read.
+    `cluster` is a ClusterRoleBinding only for a level that doesn't write.
     A level that writes, asked for at `cluster` scope, is bound instead as RoleBindings in every namespace grantable when it's approved, which the approval lists.
-    A ClusterRoleBinding would include the identity namespace, and with `edit` or `admin` that means impersonating any session's ServiceAccount.
-    A level whose rules write cluster-scoped objects (CRDs, ClusterRoles, `cluster-admin`) is root on the cluster: it can rewrite the RBAC that fences the identities.
+    A ClusterRoleBinding with `edit` or `admin` would include sloppod's namespace, where that means acting as the runtime and as every session (below), with no chance to warn.
+    A level whose rules write cluster-scoped objects (CRDs, ClusterRoles, `cluster-admin`) is root on the cluster: it can rewrite the RBAC that fences everything else.
     This capability doesn't offer it; a chart that installs CRDs is installed outside sloppod, or by a later break-glass grant of its own.
   - **Containing the runtime:** it binds roles and never impersonates.
     RBAC's escalation check means it needs `bind` on a ClusterRole to bind it, unless it already holds that role's permissions itself.
     The chart gives it `bind` only on the configured levels' ClusterRoles (`resourceNames`).
     It also gets create and delete on `rolebindings` in the grantable namespaces (or cluster-wide with a selector), and on `clusterrolebindings` when `cluster` is offered.
-    In the identity namespace it gets create and delete on `serviceaccounts` and create on `serviceaccounts/token`.
-    That namespace holds nothing else, so the token permission reaches no other account.
+    The sessions' ServiceAccounts live in sloppod's own namespace, beside the runtime's, rather than in a namespace of their own, to keep sloppod from spreading across the cluster.
+    There the runtime gets create and delete on `serviceaccounts` and create on `serviceaccounts/token`.
+    That reaches the runtime's own account and the pods' shared one with no permissions, neither of which gives it anything it lacks.
     The escalation check's exception means `bind` alone doesn't keep it to the listed roles: it could bind `system:auth-delegator`, which it holds through the chart.
     So the chart also ships a ValidatingAdmissionPolicy on bindings the runtime's ServiceAccount writes.
-    Their `roleRef` must be a listed level's ClusterRole, and their subjects ServiceAccounts in the identity namespace.
+    Their `roleRef` must be a listed level's ClusterRole, and their subjects the sessions' ServiceAccounts (`sloppod-session-*` in sloppod's namespace).
     That makes the list a boundary the runtime can't cross, even if it's compromised.
 - **Some grants reach around sloppod, so the approval says so in plain words.** Nothing is refused for where it points: a session troubleshooting the runtime, or reading its own pod's events, needs sloppod's namespace, and broad cluster access is a normal thing to grant.
   The runtime knows its sensitive namespaces: its own (the runtime's and the sessions'), the LiteLLM operator's and the MCP definition source's (above, #405).
   For a grant whose scope covers one, `cluster` included, it checks what the level's ClusterRole allows there and names what would get around sloppod:
   - Secrets in sloppod's namespace: "can read sloppod's database password and master key";
-  - creating or changing workloads (pods or anything that makes them), impersonating ServiceAccounts or minting their tokens (`serviceaccounts/token`) in sloppod's namespace: "can act as the runtime";
+  - creating or changing workloads (pods or anything that makes them), impersonating ServiceAccounts or minting their tokens (`serviceaccounts/token`) in sloppod's namespace: "can act as the runtime and as any session's Kubernetes identity";
   - writes in the sessions' namespace: "can change other sessions' pods and network policies";
   - `services/proxy`, `pods/proxy`, `pods/portforward` or `pods/exec` in an MCP namespace: "can reach the ToolHive servers without a grant of them";
   - Secrets in an MCP or LiteLLM namespace: "can read the servers' credentials" or "can read the model keys";

@@ -325,6 +325,13 @@ impl AgentConn {
                 .is_ok()
     }
 
+    /// Asks the supervisor to prepare the pod again now, if it's waiting to after it failed; until the agent is up.
+    pub fn retry_launch(&self) {
+        if !self.up.load(Ordering::SeqCst) {
+            let _ = self.tx.send(ToSupervisor::RetryLaunch);
+        }
+    }
+
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
     pub fn restart(&self) {
         let _ = self.tx.send(ToSupervisor::Restart);

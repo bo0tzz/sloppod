@@ -54,7 +54,7 @@ use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_lifecycle::{
     endpoint, inference, lifecycle, link, litellm, room, sent_links, starting, storage,
-    subsessions, telemetry,
+    subsessions, telemetry, transcripts,
 };
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
@@ -153,7 +153,12 @@ async fn main() -> anyhow::Result<()> {
         )),
     );
 
-    let proposals = proposals::builtin(&db, &credentials, &pushes);
+    let proposals = proposals::builtin(
+        &db,
+        &credentials,
+        &pushes,
+        crate::grants::reserved_hosts(policies.hosts(), &config.cluster_domain),
+    );
 
     let mut agents = adapter::Agents::default();
     agents.register(Arc::new(adapter::ClaudeCode));
@@ -200,6 +205,7 @@ async fn main() -> anyhow::Result<()> {
     let meters = metrics::provider(&config);
     let texts = Arc::new(texts::registry(&proposals, config.version.clone()));
     let events = events::Events::new(db.clone(), texts.clone(), &config, meters.clone());
+    events.emit_unattached(events::runtime_started(replica, &texts));
     let semantic = semantic::Semantic::start(&db, config.embeddings.settings()).await;
     replicas::register(&db, replica, config.pod_ip).await;
     let heartbeat = tokio::spawn(replicas::heartbeat(db.clone(), replica, config.pod_ip));
@@ -454,6 +460,12 @@ async fn main() -> anyhow::Result<()> {
     );
     jobs::every(
         &state,
+        jobs::Job::Transcripts,
+        Duration::from_secs(60),
+        |state, lease| async move { transcripts::sweep(&state.db, state.blobs.as_ref(), &lease).await },
+    );
+    jobs::every(
+        &state,
         jobs::Job::Leftovers,
         Duration::from_secs(3600),
         |state, lease| async move { storage::sweep_leftovers(&state, &lease).await },
@@ -564,7 +576,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/mcp", post(mcp::handler).get(mcp::stream))
         .route(
             &format!("{}/{{*path}}", endpoint::PREFIX),
-            any(endpoint::proxy),
+            any(endpoint_proxy),
         )
         .route(
             &format!("{}/v1/{{signal}}", telemetry::PREFIX),
@@ -642,6 +654,17 @@ async fn main() -> anyhow::Result<()> {
     // After the model answers in flight have finished, so their spans go too.
     state.traces.shutdown().await;
     Ok(())
+}
+
+/// A session's request to its endpoint model, which comes to the runtime rather than through the egress authorizer, so
+/// a turn on one doesn't look like egress refused (`SloppodAuthorizerSilent`).
+async fn endpoint_proxy(
+    state: axum::extract::State<AppState>,
+    peer: axum::extract::ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    metrics::seen();
+    endpoint::proxy(state, peer, request).await
 }
 
 /// Writes the shared egress listener under the listener job's `lease` (ADR 38); says whether it did, which it doesn't
