@@ -137,6 +137,31 @@ impl GrantRequest {
                 ));
             }
         }
+        // Where the session names its branches, whoever approves sees whether the branch is there already, and so
+        // whether they'd let it push to existing work; one that isn't becomes the session's own. A raise to force-push
+        // keeps what the grant it raises found, since by then the session has pushed the branch.
+        if session.names_branches(wanted) {
+            let branch = asked["branch"].as_str().unwrap_or_default().to_owned();
+            let id: Uuid = session.session_id.parse().map_err(err)?;
+            let held = db::live_branch_grant(&self.db, id, wanted, &branch)
+                .await
+                .map_err(err)?;
+            asked["exists"] = match held {
+                Some((_, held)) => json!(held["exists"] != false),
+                None if asked["pull"].is_u64() => json!(true),
+                None => {
+                    let Some(own) = session.writable_repo_for(wanted) else {
+                        return Err(Error::new(format!(
+                            "`repo` is a repository this session can push to, and it can't push to {wanted:?}"
+                        )));
+                    };
+                    let app = super::github_for(&self.credentials, session, own.repo).await?;
+                    json!(app.branch_exists(own.repo, &branch).await.map_err(|e| {
+                        Error::new(format!("couldn't look `{branch}` up on {}: {e}", own.repo))
+                    })?)
+                }
+            };
+        }
         Ok(asked)
     }
 }
@@ -217,7 +242,12 @@ impl ProposalKind for GrantRequest {
                 } else {
                     ""
                 };
-                format!(" `{branch}` on {repo}{pull}{force}")
+                let exists = match params["exists"].as_bool() {
+                    Some(true) if pull.is_empty() => ", a branch that exists already",
+                    Some(false) => ", a new branch",
+                    _ => "",
+                };
+                format!(" `{branch}` on {repo}{pull}{exists}{force}")
             }
             _ => String::new(),
         };
@@ -451,12 +481,37 @@ impl ProposalKind for GrantRequest {
         giving.grant.params[PROPOSAL] = json!(marker);
         let id: Uuid = session.session_id.parse().map_err(err)?;
         if capability == capability::BRANCH {
+            let repo = giving.grant.param("repo").unwrap_or_default().to_owned();
+            let branch = giving.grant.param("branch").unwrap_or_default().to_owned();
+            let named = session.names_branches(&repo);
+            // Approved as a new branch, it has to be new still: one created meanwhile is someone's work, which the
+            // approval didn't show. A raise keeps what the grant it raises found.
+            if named && payload[RAISES].is_null() && giving.grant.params["exists"] == false {
+                let app = super::github_for(&self.credentials, session, &repo).await?;
+                if app.branch_exists(&repo, &branch).await.map_err(err)? {
+                    return Err(Error::new(format!(
+                        "`{branch}` was created on {repo} since it was asked for as a new branch; the session can ask \
+                         again, and the request will say it exists"
+                    )));
+                }
+            }
             // A raise is of the very grant it was asked against, so one revoked, run out or replaced meanwhile isn't
             // raised, nor granted afresh with force-push in its place.
             let held: Option<Uuid> = payload[RAISES].as_str().and_then(|held| held.parse().ok());
             let made = match (held, giving.raises) {
                 (None, false) if payload[RAISES].is_null() => {
-                    db::grant_branch(&self.db, id, &giving.grant, expires_at).await
+                    match db::grant_branch_once(&self.db, id, &giving.grant, expires_at, named)
+                        .await
+                        .map_err(err)?
+                    {
+                        db::BranchGranted::Granted => Ok(true),
+                        db::BranchGranted::Held => Ok(false),
+                        db::BranchGranted::HeldElsewhere(holder) => {
+                            return Err(Error::new(format!(
+                                "`{branch}` on {repo} was granted to another session ({holder}) meanwhile"
+                            )));
+                        }
+                    }
                 }
                 (Some(held), true) => {
                     db::replace_branch_grant(&self.db, id, held, &giving.grant, expires_at).await

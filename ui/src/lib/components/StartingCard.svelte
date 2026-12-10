@@ -1,6 +1,8 @@
 <script module lang="ts">
   /** A repository the new session gets write access to, and who it acts as there: the GitHub App, or one of the user's tokens. */
-  export type RepoRow = { id: number; repo: string; credential: string | null };
+  /** A repository the session starts with; `named`: it names its own branches there, each approved, and pushes no
+   * `sloppod/*` branch (ADR 2, 2026-12-10). */
+  export type RepoRow = { id: number; repo: string; credential: string | null; named?: boolean };
   /** One of the user's GitHub tokens, with the repositories it reaches (`more`: it reaches others it doesn't list) and
    * which of them it can push to (`writable`, absent on a credential added before the runtime kept it). */
   export type TokenChoice = { id: string; label: string; repositories: string[]; writable?: string[]; more: boolean };
@@ -34,6 +36,7 @@
     onRemoveRepo,
     onRepo,
     onIdentity,
+    onNamed = () => {},
     onCapability,
     onOwn,
     onGraph = () => {},
@@ -60,6 +63,7 @@
     onRemoveRepo: (id: number) => void;
     onRepo: (id: number, repo: string) => void;
     onIdentity: (id: number, credential: string | null) => void;
+    onNamed?: (id: number, named: boolean) => void;
     onCapability: (capability: string, on: boolean) => void;
     onOwn: (name: string, on: boolean) => void;
     onGraph?: (id: string, on: boolean) => void;
@@ -147,6 +151,21 @@
       </div>
       {#if token}
         <Text color="muted" size="tiny">What the session pushes there is attributed to that person.</Text>
+      {/if}
+      {#if row.repo}
+        <label
+          class="flex items-center gap-2 text-xs"
+          data-testid="starting-repo-named"
+          title="For a repository where no sloppod/* branch may appear: the session asks for each branch it pushes, and you approve each one."
+        >
+          <Checkbox
+            size="tiny"
+            checked={row.named ?? false}
+            aria-label="Name branches on {row.repo}"
+            onCheckedChange={(on) => onNamed(row.id, on)}
+          />
+          The session names its own branches here, each approved by you (no <span class="font-mono">sloppod/*</span>)
+        </label>
       {/if}
     {/each}
     <div>
