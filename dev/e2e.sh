@@ -154,13 +154,18 @@ curl -fsS -X DELETE "$api/sessions/$id/grants/$github" >/dev/null
 
 step "the listener's access log reaches the runtime"
 # Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
-# it, so the refusal above shows up with what decided it and its status.
-logged='k logs deploy/sloppod --since=15m | grep "an egress request" | grep "sloppod.egress.decided_by=github" |
-  grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep -q "seconds="'
+# it, so the refusal above shows up with what decided it and its status. The logs are captured before matching, so a
+# match that stops reading early can't fail the pipe.
+runtime_log=$(mktemp)
+runtime_logs() { k logs deploy/sloppod --since=15m >"$runtime_log"; }
+logged='runtime_logs && grep "an egress request" "$runtime_log" | grep "sloppod.egress.decided_by=github" |
+  grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep "seconds=" >/dev/null'
 until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
-if k logs deploy/sloppod --since=15m | grep -q "reading the listeners' access log"; then
+runtime_logs
+if grep -q "reading the listeners' access log" "$runtime_log"; then
   fail "the runtime couldn't read the listeners' access log"
 fi
+rm -f "$runtime_log"
 
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
