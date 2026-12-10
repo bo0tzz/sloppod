@@ -1420,7 +1420,7 @@ mod tests {
         let zero = "0".repeat(40);
         let push = |branch: &str| {
             let mut body = pkt(&format!(
-                "{zero} {} refs/heads/{branch}\0report-status\n",
+                "{zero} {} refs/heads/{branch}\0report-status side-band-64k\n",
                 "a".repeat(40)
             ));
             body.extend(b"0000");

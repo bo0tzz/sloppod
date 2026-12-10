@@ -211,7 +211,7 @@ pub static BRANCHES_PARAM: std::sync::LazyLock<Value> = std::sync::LazyLock::new
     json!({
         "type": "string",
         "enum": [SESSION_BRANCHES, NAMED_BRANCHES],
-        "description": "`named` where no `sloppod/*` branch may appear (e.g. a project the user maintains): you then ask for each branch you push with request_grant (`branch`). Default `session`"
+        "description": "`named` where no `sloppod/*` branch may appear; you then ask for each branch with request_grant (`branch`)"
     })
 });
 
