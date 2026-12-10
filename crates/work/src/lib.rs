@@ -636,38 +636,55 @@ async fn never_linked(tx: &mut PgConnection, item: Uuid) -> sqlx::Result<bool> {
 
 /// Tells the owner that the rules made `item` done when its parts were, though nothing was ever linked to it: the work
 /// of its own it may have had was never done ("Map the second tier", 2026-12-06). A highlight goes on the root of the
-/// tree of the session at hand: the one making the change, or else the one linked last to a part of it, whose finishing
-/// is what closed it. With neither, the owner made the change themselves, and the line in its history says it.
+/// tree of the first of these whose root is the owner's and not deleted: the session making the change; those linked to
+/// its parts, newest first, whose finishing closed it; those that changed it or its parts, newest first (such as the one
+/// that filed a part an issue closed). With none, the owner did it all by hand, and the line in its history says it.
 async fn tell_unworked(tx: &mut PgConnection, actor: Actor<'_>, item: Uuid) -> sqlx::Result<()> {
-    let session = match actor.session {
-        Some(session) => Some(session),
-        None => sqlx::query_scalar::<_, String>(
-            "with recursive down as (select id from work_items where parent_id = $1 \
-               union all select i.id from work_items i join down on i.parent_id = down.id) \
-             select l.target from work_links l where l.item_id in (select id from down) and l.kind = 'session' \
-             order by l.created_at desc, l.id desc limit 1",
-        )
-        .bind(item)
-        .fetch_optional(&mut *tx)
-        .await?
-        .and_then(|target| target.parse().ok()),
-    };
-    let Some(session) = session else {
-        return Ok(());
-    };
-    let root = sloppod_db::db::root_of(&mut *tx, session).await?;
-    let title: Option<String> = sqlx::query_scalar(
-        "select i.title from work_items i join work_graphs g on g.id = i.graph_id join sessions s on s.owner = g.owner \
-         where i.id = $1 and s.id = $2 and s.deleted_at is null",
+    let linked_or_involved: Vec<String> = sqlx::query_scalar(
+        "with recursive down as (select $1::uuid as id \
+           union all select i.id from work_items i join down on i.parent_id = down.id) \
+         select target from ( \
+           select l.target, 0 as tier, l.created_at as at from work_links l \
+             where l.item_id in (select id from down) and l.item_id <> $1 and l.kind = 'session' \
+           union all select e.session_id::text, 1, e.at from work_events e \
+             where e.item_id in (select id from down) and e.session_id is not null \
+         ) c order by tier, at desc limit 50",
     )
     .bind(item)
-    .bind(root)
-    .fetch_optional(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    let Some(title) = title else {
+    let candidates = actor
+        .session
+        .into_iter()
+        .chain(linked_or_involved.iter().filter_map(|t| t.parse().ok()));
+    let mut tried = Vec::new();
+    let mut found = None;
+    for session in candidates {
+        if tried.contains(&session) {
+            continue;
+        }
+        tried.push(session);
+        let root = sloppod_db::db::root_of(&mut *tx, session).await?;
+        let title: Option<String> = sqlx::query_scalar(
+            "select i.title from work_items i join work_graphs g on g.id = i.graph_id \
+             join sessions s on s.owner = g.owner where i.id = $1 and s.id = $2 and s.deleted_at is null",
+        )
+        .bind(item)
+        .bind(root)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(title) = title {
+            found = Some((root, title));
+            break;
+        }
+    }
+    let Some((root, title)) = found else {
         return Ok(());
     };
-    let title = title.replace('[', "\\[").replace(']', "\\]");
+    let title = title
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
     let text = format!(
         "[{title}](/work/{item}) was made done by the rules once all its parts were, but nothing was ever linked to \
          it: no session, pull request or issue worked on it itself. If it had work of its own, reopen it."

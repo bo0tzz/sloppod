@@ -815,3 +815,56 @@ async fn the_owner_hears_when_the_rules_finish_an_item_nothing_was_linked_to(db:
     assert!(highlights(&db, child).await.is_empty());
     assert_eq!(highlights(&db, parent).await.len(), 1);
 }
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn without_a_session_linked_the_one_that_filed_a_part_is_told(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    let filer = session(&db).await;
+    let gone = session(&db).await;
+    let by = |session| Actor {
+        user: "dev",
+        session: Some(session),
+    };
+    let tier = add(&db, graph, "ends in \\", None).await;
+    // Filed by a session, then closed by its issue as the runtime follows it, with no session linked to any part.
+    let part = create_item(&db, by(filer), graph, &new_item("part", Some(tier.id)))
+        .await
+        .unwrap();
+    let issue = NewLink {
+        kind: LinkKind::Issue,
+        target: "o/r#5".into(),
+        role: Role::Completes,
+    };
+    let link = add_link(&db, DEV, part.id, &issue).await.unwrap();
+    // A later session that touched it but is deleted now is passed over.
+    edit_item(
+        &db,
+        by(gone),
+        part.id,
+        &ItemEdit {
+            title: Some("the part".into()),
+            description: None,
+            unattended: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("update sessions set deleted_at = now() where id = $1")
+        .bind(gone)
+        .execute(&db)
+        .await
+        .unwrap();
+    set_link_status(&db, DEV, link.id, LinkStatus::Finished)
+        .await
+        .unwrap();
+    assert_eq!(state(&db, tier.id).await, "done");
+    let told = highlights(&db, filer).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    // A title ending in a backslash still makes a link.
+    assert!(
+        told[0].starts_with(&format!("[ends in \\\\](/work/{})", tier.id)),
+        "{}",
+        told[0]
+    );
+    assert!(highlights(&db, gone).await.is_empty());
+}

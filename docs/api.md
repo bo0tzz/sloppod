@@ -1035,9 +1035,9 @@ The rules move them as their links and parts change, and each such move is an `a
   An abandoned completing link no longer counts.
   An item without completing links is done this way only if it has children.
   When the rules make done an item that nothing was ever linked to (it has no links, and its history no `link`), its own work, if it had any, was never done ("Map the second tier", 2026-12-06), so the event says so with `after: {state: "done", never_linked: true}`.
-  The runtime also tells the owner with a highlight on the root of the tree of the session at hand: the one making the change, or else the one linked last to a part of the item.
+  The runtime also tells the owner with a highlight on the root of the tree of the first of these sessions whose root isn't deleted: the one making the change, those linked to the item's parts (newest first), and those that changed the item or its parts (newest first, such as the one that filed a part an issue closed).
   It reads "[<title>](/work/<id>) was made done by the rules once all its parts were, but nothing was ever linked to it: …", and is pushed as `_sloppod/highlight` once the change commits.
-  With no session at hand (the owner made the change), only the history says it.
+  With none (the owner did it all by hand), only the history says it.
 - An item that the rules made done or active, and that nothing makes so any more, goes back to `open`: for instance when its completing link is removed or abandoned, its last part is moved away, or the session working on it ends.
   An item made done by hand goes back to `open` when it gains an unfinished part or a completing link.
 - An item is `active` while a linked session is open (working), or a completing pull request or proposal is open.
