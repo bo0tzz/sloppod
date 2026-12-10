@@ -139,23 +139,38 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
             }
         }
     }
-    if plan.job.tools.iter().any(|w| w.entry.backend == RUST) {
-        let extras = match &request.rust_toolchain {
-            Some(toolchain) => rust_extras(toolchain),
-            None => Ok((Vec::new(), Vec::new())),
-        }
-        .and_then(|(c, t)| {
-            components.extend(c);
-            targets.extend(t);
-            for name in components.iter().chain(&targets) {
-                if !rust_name(name) {
-                    return Err(format!(
-                        "rust's components and targets name {name:?}, which isn't a name"
-                    ));
+    let rust_versions = plan
+        .job
+        .tools
+        .iter()
+        .filter(|w| w.entry.backend == RUST)
+        .map(|w| w.entry.version.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    // The components and targets apply to every rust version of the job, so it has one.
+    let one_rust = if rust_versions > 1 {
+        Err("the tool store takes one rust version per request".to_owned())
+    } else {
+        Ok(())
+    };
+    if rust_versions > 0 {
+        let extras = one_rust
+            .and_then(|()| match &request.rust_toolchain {
+                Some(toolchain) => rust_extras(toolchain),
+                None => Ok((Vec::new(), Vec::new())),
+            })
+            .and_then(|(c, t)| {
+                components.extend(c);
+                targets.extend(t);
+                for name in components.iter().chain(&targets) {
+                    if !rust_name(name) {
+                        return Err(format!(
+                            "rust's components and targets name {name:?}, which isn't a name"
+                        ));
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         match extras {
             Ok(()) => {
                 for list in [&mut components, &mut targets] {
@@ -493,6 +508,25 @@ rust = "1.90.0"
                 .any(|w| w.entry.backend == "core:node"),
             "{:?}",
             plan.job.tools
+        );
+    }
+
+    #[test]
+    fn two_rust_versions_in_one_request_are_refused() {
+        let lock =
+            format!("{LOCK}\n[[tools.rust]]\nversion = \"1.89.0\"\nbackend = \"core:rust\"\n");
+        let mut req = with_toolchain(request(
+            "[tools]\nrust = [\"1.90.0\", \"1.89.0\"]\njq = \"1.7\"\n",
+        ));
+        req.mise_lock = lock;
+        let plan = plan(&req).unwrap();
+        assert_eq!(plan.job.tools.len(), 1, "jq");
+        assert_eq!(
+            reasons(&plan),
+            [
+                ("rust", Refusal::Unsupported),
+                ("rust", Refusal::Unsupported)
+            ]
         );
     }
 
