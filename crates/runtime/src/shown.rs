@@ -344,7 +344,8 @@ impl Shown {
         Ok("Retracted: its card stays in the chat, muted, with your reason, and the file can't be opened from it. Showing the path again makes a new card.".into())
     }
 
-    /// The owner's list of a session's shown files.
+    /// The owner's list of a session's shown files alone, for the tests of files.
+    #[cfg(test)]
     pub async fn list(&self, owner: &str, session: Uuid) -> Result<Vec<api::ShownFile>, ApiError> {
         owned(&self.db, owner, session).await?;
         Ok(records::list(&self.db, session)
