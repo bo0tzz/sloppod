@@ -100,7 +100,12 @@
               repo = undefined;
               typed = '';
               // It may reach repositories now that it didn't when it was last read.
-              if (value !== APP) void refreshedToken(value).then((fresh) => (tokens = withToken(tokens, fresh)));
+              if (value !== APP)
+                void refreshedToken(value).then((fresh) => {
+                  tokens = withToken(tokens, fresh);
+                  // A repository picked before that it no longer reaches is unpicked, rather than kept out of sight.
+                  if (fresh && fresh.id === actAs && repo && !fresh.repositories.includes(repo)) repo = undefined;
+                });
             }} />
         </Field>
         {#if token}

@@ -16,7 +16,7 @@
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
-  import { refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
+  import { refreshedToken, stillReached, tokenChoice, withToken } from '#lib/repos.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import { costSentence, costShort, linkedRepositories } from '#lib/work.ts';
 
@@ -250,6 +250,16 @@
     suggestRepo(null);
   }
 
+  /** A token read again: a repository picked with it before that it no longer reaches is unpicked, rather than kept
+   * out of sight and asked for. */
+  function applyRefreshed(fresh: TokenChoice | null) {
+    if (!fresh) return;
+    tokens = withToken(tokens, fresh);
+    rows = rows.map((row) =>
+      row.credential === fresh.id && row.repo && !stillReached(fresh, row.repo) ? { ...row, repo: '' } : row,
+    );
+  }
+
   function changeRow(id: number, change: Partial<RepoRow>) {
     touchRepos();
     rows = rows.map((row) => (row.id === id ? { ...row, ...change } : row));
@@ -408,7 +418,7 @@
             onIdentity={(id, credential) => {
               changeRow(id, { credential, repo: '' });
               // It may reach repositories now that it didn't when it was last read.
-              if (credential) void refreshedToken(credential).then((fresh) => (tokens = withToken(tokens, fresh)));
+              if (credential) void refreshedToken(credential).then(applyRefreshed);
             }}
             onNamed={(id, named) => changeRow(id, { named })}
             onCapability={toggle}

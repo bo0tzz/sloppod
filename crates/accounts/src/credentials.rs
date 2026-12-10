@@ -168,6 +168,9 @@ pub struct Credentials {
     /// The account last attached to each session's requests, by session and kind: what a quota report or a failed
     /// turn is about, whichever account would be chosen now (#252). Lost on a restart, when the choice stands in.
     attached: std::sync::Mutex<HashMap<(String, String), Uuid>>,
+    /// When this replica last started reading each `github-user` token's reach again for a miss, whether or not it
+    /// succeeded: a refused token or GitHub being down records no `checked_at`, and concurrent misses would each read it.
+    reach_tries: std::sync::Mutex<HashMap<Uuid, DateTime<Utc>>>,
     http: reqwest::Client,
     /// GitHub's REST API, as the GitHub Apps and tokens call it: a fake one for end-to-end tests (`SLOPPOD_GITHUB_API`).
     github_api: String,
@@ -312,6 +315,7 @@ impl Credentials {
             vault,
             github: Mutex::default(),
             attached: Default::default(),
+            reach_tries: Default::default(),
             github_api: sloppod_github::API.to_owned(),
             // The refresh runs while a session's request waits on the authorizer, which Envoy gives 10 s.
             http: reqwest::Client::builder()
@@ -1033,9 +1037,9 @@ impl Credentials {
     }
 
     /// `token`, with the repository it reaches that's `wanted` ([`token_reaches`]), if it does. One it doesn't is read
-    /// again from GitHub first, since it may have been widened there since it was read, unless it was read within
-    /// [`REACH_FRESH_FOR`]: a session naming a repository the token doesn't reach can't have GitHub asked at every try.
-    /// A failed read leaves the token as it was.
+    /// again from GitHub first, since it may have been widened there since it was read, unless it was read, or this
+    /// replica tried to, within [`REACH_FRESH_FOR`]: a session naming a repository the token doesn't reach can't have
+    /// GitHub asked at every try, nor concurrent misses each ask. A failed read leaves the token as it was.
     pub async fn reaching(
         &self,
         token: CredentialRow,
@@ -1044,10 +1048,21 @@ impl Credentials {
         if let Some(repo) = token_reaches(&token, wanted) {
             return (token, Some(repo));
         }
-        if !sloppod_contracts::is_repo_name(wanted)
-            || reach_read_at(&token) > Utc::now() - REACH_FRESH_FOR
+        let now = Utc::now();
+        if !sloppod_contracts::is_repo_name(wanted) || reach_read_at(&token) > now - REACH_FRESH_FOR
         {
             return (token, None);
+        }
+        {
+            let mut tries = self.reach_tries.lock().unwrap();
+            if tries
+                .get(&token.id)
+                .is_some_and(|at| *at > now - REACH_FRESH_FOR)
+            {
+                return (token, None);
+            }
+            tries.retain(|_, at| *at > now - REACH_FRESH_FOR);
+            tries.insert(token.id, now);
         }
         match self.refresh_github_user(&token.owner, token.id).await {
             Ok(Some(Ok(fresh))) => {
@@ -1542,7 +1557,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(reached, None, "read again, and still not reached");
+        assert_eq!(
+            reached, None,
+            "not read again: this replica tried within the minute, though nothing records it on the token"
+        );
 
         assert!(
             credentials

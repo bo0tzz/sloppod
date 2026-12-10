@@ -54,3 +54,8 @@ export async function refreshedToken(id: string): Promise<TokenChoice | null> {
 export function withToken(tokens: TokenChoice[], fresh: TokenChoice | null): TokenChoice[] {
   return fresh ? tokens.map((token) => (token.id === fresh.id ? fresh : token)) : tokens;
 }
+
+/** Whether `repo` can still be picked with `token`: it lists it, or reaches more than it lists. */
+export function stillReached(token: TokenChoice, repo: string): boolean {
+  return token.more || token.repositories.includes(repo);
+}
