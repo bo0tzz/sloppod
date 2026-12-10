@@ -5,6 +5,7 @@
 //! its per-session rate back from the quotas, rather than the runtime keeping a history of its own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -121,6 +122,12 @@ pub fn start(state: &AppState, provider: Option<SdkMeterProvider>) {
     let held = HOLDING.clone();
     register(&provider.meter("sloppod"), readings.clone(), held.clone());
     register_replica(&provider.meter("sloppod"), state);
+    register_egress(
+        &provider.meter("sloppod"),
+        state.replica,
+        &DECISIONS,
+        crate::session::last_turn_started,
+    );
     let state = state.clone();
     tokio::spawn(async move {
         // Held here: dropping the provider would stop the export.
@@ -355,6 +362,98 @@ fn epoch_seconds(at: &str) -> Option<f64> {
         .map(|at| at.timestamp() as f64)
 }
 
+/// How many requests this replica's authorizer has allowed and denied since it started, and when the replica last saw a
+/// session's request out: one its authorizer decided, or one to an endpoint model, which comes to the runtime instead.
+#[derive(Debug, Default)]
+struct Decisions {
+    allowed: AtomicU64,
+    denied: AtomicU64,
+    /// In milliseconds since the epoch, or 0.
+    last_at: AtomicU64,
+}
+
+static DECISIONS: Decisions = Decisions {
+    allowed: AtomicU64::new(0),
+    denied: AtomicU64::new(0),
+    last_at: AtomicU64::new(0),
+};
+
+/// Counts one of the authorizer's decisions. A turn started after the last of them (or of an endpoint model's requests), with none
+/// since, is how an egress outage shows (`SloppodAuthorizerSilent`): Envoy then refuses every request itself, and the runtime never sees them.
+pub fn decided(allowed: bool) {
+    let count = if allowed {
+        &DECISIONS.allowed
+    } else {
+        &DECISIONS.denied
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+    seen();
+}
+
+/// Notes a request a session sent out that reached the runtime.
+pub fn seen() {
+    let now = Utc::now().timestamp_millis().max(0) as u64;
+    DECISIONS.last_at.fetch_max(now, Ordering::Relaxed);
+}
+
+/// What an egress outage shows in (`SloppodAuthorizerSilent`): the authorizer's decisions, by whether it allowed the
+/// request, when it last decided one, and when the replica last started a turn, which would have asked it. The times
+/// are taken as things happen, not as they're exported, so replicas exporting at different moments compare fairly.
+/// Every replica reports its own, by its id, zeros included.
+fn register_egress(
+    meter: &Meter,
+    replica: Uuid,
+    decisions: &'static Decisions,
+    last_turn_started: fn() -> u64,
+) {
+    let time = |name: &'static str,
+                description: &'static str,
+                read: Box<dyn Fn() -> u64 + Send + Sync>| {
+        meter
+            .f64_observable_gauge(name)
+            .with_description(description)
+            .with_unit("s")
+            .with_callback(move |observer| {
+                observer.observe(
+                    read() as f64 / 1000.0,
+                    &[KeyValue::new(
+                        "sloppod.runtime.replica",
+                        replica.to_string(),
+                    )],
+                );
+            })
+            .build()
+    };
+    time(
+        "sloppod.turns.last_started_at",
+        "When the replica last started a turn, in seconds since the epoch; 0 if it hasn't",
+        Box::new(last_turn_started),
+    );
+    time(
+        "sloppod.egress.last_seen_at",
+        "When the replica last saw a session's request out, decided by its authorizer or to an endpoint model, in seconds since the epoch; 0 if it hasn't",
+        Box::new(|| decisions.last_at.load(Ordering::Relaxed)),
+    );
+    meter
+        .u64_observable_counter("sloppod.authz.decisions")
+        .with_description(
+            "How many egress requests the authorizer has decided, by whether it allowed them",
+        )
+        .with_unit("{request}")
+        .with_callback(move |observer| {
+            for (decision, count) in [("allow", &decisions.allowed), ("deny", &decisions.denied)] {
+                observer.observe(
+                    count.load(Ordering::Relaxed),
+                    &[
+                        KeyValue::new("sloppod.runtime.replica", replica.to_string()),
+                        KeyValue::new("sloppod.authz.decision", decision),
+                    ],
+                );
+            }
+        })
+        .build();
+}
+
 /// The gauges of what this replica holds (ADR 38): its hub's entries and its open connections, each with the
 /// replica's id, so replicas can be told apart and their spread of sessions seen.
 fn register_replica(meter: &Meter, state: &AppState) {
@@ -557,21 +656,107 @@ pub(crate) mod tests {
         exported(&exporter)
     }
 
-    /// Each gauge's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
+    /// Each metric's name and attribute keys, for checking what the chart's dashboards and alert rules query (#563).
     pub(crate) async fn emitted(db: &PgPool) -> Vec<(String, Vec<String>)> {
         let (credential, _) = reported(db).await;
         crate::autopilot::pace::tests::a_pace_going();
-        gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
-            .await
-            .into_iter()
-            .map(|(name, points)| {
-                let keys = points
+        let mut emitted: Vec<(String, Vec<String>)> =
+            gauges(db, &HashMap::new(), &HashMap::from([(credential, 1)]))
+                .await
+                .into_iter()
+                .map(|(name, points)| {
+                    let keys = points
+                        .into_iter()
+                        .flat_map(|(a, _)| a.into_keys())
+                        .collect();
+                    (name, keys)
+                })
+                .collect();
+        for (name, points) in egress(Uuid::now_v7(), Box::leak(Box::default()), || 0) {
+            emitted.push((
+                name,
+                points
                     .into_iter()
                     .flat_map(|(a, _)| a.into_keys())
-                    .collect();
-                (name, keys)
-            })
-            .collect()
+                    .collect(),
+            ));
+        }
+        emitted
+    }
+
+    /// What the egress metrics export from `decisions` and `last_turn_started`, by name.
+    fn egress(
+        replica: Uuid,
+        decisions: &'static Decisions,
+        last_turn_started: fn() -> u64,
+    ) -> HashMap<String, Points> {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        register_egress(
+            &provider.meter("sloppod"),
+            replica,
+            decisions,
+            last_turn_started,
+        );
+        provider.force_flush().unwrap();
+        fn attributes<'a>(kvs: impl Iterator<Item = &'a KeyValue>) -> HashMap<String, String> {
+            kvs.map(|kv| (kv.key.to_string(), kv.value.to_string()))
+                .collect()
+        }
+        let mut metrics = HashMap::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for scope in resource.scope_metrics() {
+                for metric in scope.metrics() {
+                    let points: Points = match metric.data() {
+                        AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                            assert!(sum.is_monotonic());
+                            sum.data_points()
+                                .map(|p| (attributes(p.attributes()), p.value() as f64))
+                                .collect()
+                        }
+                        AggregatedMetrics::F64(MetricData::Gauge(gauge)) => gauge
+                            .data_points()
+                            .map(|p| (attributes(p.attributes()), p.value()))
+                            .collect(),
+                        _ => panic!("{} isn't a counter or a gauge", metric.name()),
+                    };
+                    metrics.insert(metric.name().to_owned(), points);
+                }
+            }
+        }
+        metrics
+    }
+
+    #[test]
+    fn the_authorizers_decisions_and_the_last_turn_are_reported_by_replica() {
+        let counts: &'static Decisions = Box::leak(Box::default());
+        counts.allowed.fetch_add(2, Ordering::Relaxed);
+        counts.last_at.store(1_700_000_000_500, Ordering::Relaxed);
+        let replica = Uuid::now_v7();
+        let mut metrics = egress(replica, counts, || 1_700_000_001_000);
+        let points = metrics.get_mut("sloppod.authz.decisions").unwrap();
+        points.sort_by(|a, b| a.0["sloppod.authz.decision"].cmp(&b.0["sloppod.authz.decision"]));
+        let of = |decision: &str| {
+            HashMap::from([
+                ("sloppod.runtime.replica".to_owned(), replica.to_string()),
+                ("sloppod.authz.decision".to_owned(), decision.to_owned()),
+            ])
+        };
+        // A replica that has denied nothing still says so.
+        assert_eq!(*points, [(of("allow"), 2.0), (of("deny"), 0.0)]);
+        let of_replica =
+            HashMap::from([("sloppod.runtime.replica".to_owned(), replica.to_string())]);
+        // Times as they happened, in seconds, whenever they're exported.
+        assert_eq!(
+            metrics["sloppod.egress.last_seen_at"],
+            [(of_replica.clone(), 1_700_000_000.5)]
+        );
+        assert_eq!(
+            metrics["sloppod.turns.last_started_at"],
+            [(of_replica, 1_700_000_001.0)]
+        );
     }
 
     #[sqlx::test(migrator = "db::MIGRATOR")]

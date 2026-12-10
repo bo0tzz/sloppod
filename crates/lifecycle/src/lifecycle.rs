@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use sloppod_contracts::capability;
 use sloppod_contracts::{EgressSpec, Grant, PlacementSpec};
 
-use crate::capabilities::Part;
 use crate::memini::MeminiAdmin;
 use crate::placement::{TOKEN_DIR, WORKDIR};
 use crate::pods::SESSION_LABEL;
@@ -105,8 +104,10 @@ pub struct NewSession<'a> {
     pub run: Option<sloppod_db::autopilot::RunStart>,
     /// The span its turns link to, as a traceparent, kept before its pod is placed so its first turn links to it too.
     pub started_from: Option<String>,
-    /// Images sent with the first message, as ACP image blocks.
+    /// The first message's blocks after its text, as ACP blocks: its images, and links to files uploaded for it.
     pub images: &'a [Value],
+    /// The files uploaded for the first message, which become the session's.
+    pub uploads: &'a [Uuid],
     /// When it was asked for, if before it's started: the user's request, for the trace of its start.
     pub requested_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -191,14 +192,28 @@ async fn record_and_place(
     if let Some(from) = new.workspace_copied_from {
         db::set_workspace_copied_from(&state.db, id, from).await?;
     }
+    // Claimed with the session, so two sessions started from one file can't both link it: the one that can't have
+    // them all isn't started. Before the work item, whose claim can't be taken back as simply.
+    if !new.uploads.is_empty()
+        && !sloppod_db::uploads::attach(&state.db, new.owner, id, new.uploads).await?
+    {
+        db::mark_deleted(&state.db, id).await?;
+        return Err(sloppod_base::api_error::ApiError::invalid(
+            "a file for the first message is another session's already, or was forgotten; upload it again",
+        )
+        .into());
+    }
     // Claimed before its pod is placed, so its agent's prompt names the item from the first turn, and the item is off
-    // the frontier meanwhile. A session that can't have it isn't started at all.
+    // the frontier meanwhile. A session that can't have it isn't started at all, and its files wait for a retry.
     if let Some(item) = new.work_item {
         let actor = crate::work::Actor {
             user: new.owner,
             session: None,
         };
         if let Err(e) = crate::work::claim(&state.db, actor, item, id).await {
+            if !new.uploads.is_empty() {
+                sloppod_db::uploads::detach(&state.db, id).await?;
+            }
             db::mark_deleted(&state.db, id).await?;
             return Err(ClaimFailed(e).into());
         }
@@ -238,21 +253,17 @@ async fn record_and_place(
     Ok(row)
 }
 
-/// The egress policy a session's grants call for: the deployment's `direct` package hosts for a grant with an egress
-/// part (`packages`), and every `intercepted` host through its listener, as are the `linked` hosts of links the user
-/// sent it (#507) that it doesn't reach either way already.
+/// The egress policy a session's grants call for: its `direct` hosts ([`direct_hosts`]), and every `intercepted` host
+/// through its listener, as are the `linked` hosts of links the user sent it (#507) that it doesn't reach either way
+/// already.
 pub fn egress_spec(
     session: &db::SessionRow,
     intercepted: Vec<String>,
-    direct: &[String],
+    direct: Vec<String>,
     linked: Vec<String>,
 ) -> EgressSpec {
     let id = session.id.to_string();
-    let direct_hosts = if crate::capabilities::holds(&session.context(), &Part::Egress) {
-        direct.to_vec()
-    } else {
-        Vec::new()
-    };
+    let direct_hosts = direct;
     let linked_hosts = linked
         .into_iter()
         .filter(|host| {
@@ -271,18 +282,70 @@ pub fn egress_spec(
     }
 }
 
+/// The hosts a session reaches directly, as they are now (ADR 11): the deployment's package hosts with `packages`,
+/// the hosts its owner lets all their sessions reach, and its own `host` grants'. What its pod's egress allows, and
+/// what its checks reach as the pod would.
+pub async fn direct_hosts(
+    state: &AppState,
+    session: &sloppod_contracts::SessionContext,
+) -> anyhow::Result<Vec<String>> {
+    let owner: Vec<String> = db::owner_hosts(&state.db, &session.owner)
+        .await?
+        .into_iter()
+        .map(|h| h.host)
+        .collect();
+    Ok(crate::grants::direct_hosts(
+        session,
+        &state.config.direct_hosts,
+        &owner,
+        &reserved_hosts(state),
+    ))
+}
+
+/// What no host reaches directly ([`crate::grants::reserved_hosts`]): the request policies' hosts and the cluster's names.
+pub fn reserved_hosts(state: &AppState) -> Vec<String> {
+    crate::grants::reserved_hosts(state.policies.hosts(), &state.config.cluster_domain)
+}
+
+/// After the hosts `owner` lets all their sessions reach changed: each of their acting sessions' egress follows at
+/// once, through the enforcer. The others get theirs when they're placed.
+pub fn owner_hosts_changed(state: &AppState, owner: &str) {
+    // Listed until it works, like each session's own reapply: a change that committed has to reach the pods.
+    let (state, owner) = (state.clone(), owner.to_owned());
+    tokio::spawn(async move {
+        let mut wait = std::time::Duration::from_secs(5);
+        loop {
+            match db::owner_acting_session_ids(&state.db, &owner).await {
+                Ok(ids) => {
+                    for id in ids {
+                        reapply_egress(&state, id);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(%owner, error = %e, "listing the sessions whose egress follows the owner's hosts; trying again");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                }
+            }
+        }
+    });
+}
+
 /// Applies the egress policy an acting session's grants call for, from its grants, phase and links as they are when
 /// the write's turn comes (ADR 11). Says whether it did: a session that isn't acting gets none. Run when its pod is
-/// placed, and again when its grants change or the user sends it a link to a new host.
+/// placed, and again when its grants or its owner's hosts change or the user sends it a link to a new host.
 pub async fn apply_egress(state: &AppState, id: Uuid) -> anyhow::Result<bool> {
     state
         .hub
         .apply_egress(id, &*state.enforcer, |session| async move {
             let linked = db::linked_hosts(&state.db, id).await?;
+            let context = session.context();
+            let direct = direct_hosts(state, &context).await?;
             Ok(egress_spec(
                 &session,
-                state.policies.hosts_for(&session.context()),
-                &state.config.direct_hosts,
+                state.policies.hosts_for(&context),
+                direct,
                 linked,
             ))
         })
@@ -305,6 +368,7 @@ pub async fn grants_changed(state: &AppState, id: Uuid, what: &str) {
 pub async fn follow_grants(state: &AppState, id: Uuid) {
     reapply_egress(state, id);
     crate::link::refresh_git_identities(state, id).await;
+    state.hub.retry_launch(id).await;
     state.tool_streams.tools_changed(state, id).await;
     restart_if_due(state, id).await;
     state.hub.broadcast_session(id).await;
@@ -1055,6 +1119,19 @@ pub async fn wake_for_news(
         .map(|_| ())
 }
 
+/// Wakes a parked session for news about its own work, as [`wake_for_news`] does: a pull request it opened or its
+/// proposal decided. Unlike other news, it wakes one held after its autopilot run, so the work the run left all but
+/// done can be seen through; the session stays held (ADR 32's note of 2026-12-10).
+pub async fn wake_for_own_work(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+) -> anyhow::Result<()> {
+    wake_as(state, session, why, By::OwnWork, None)
+        .await
+        .map(|_| ())
+}
+
 /// Wakes a parked session for its owner's press of Wake on a preview's parked page (ADR 34), unless, by the row read
 /// under the transition lock, it's deleted or archived or being archived, or, checked under that lock too, `login` no
 /// longer holds: a preview never resumes an archive, which ends its logins, nor wakes for a login ended while it
@@ -1078,7 +1155,27 @@ pub async fn wake_from_preview(
 enum By {
     Hand,
     News,
+    OwnWork,
     Preview,
+}
+
+/// Whether a wake `by` gets past autopilot's hold (ADR 32). Once its run has ended, only the owner or the next run wakes
+/// a session, and news waits for then; but news about its own work (a pull request it opened or set to merge, its
+/// proposal decided) wakes it anyway (the note of 2026-12-10), and the session stays held. Asked once the session is
+/// sure to wake otherwise, so only a wake that's attempted is counted.
+async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Result<bool> {
+    if !matches!(by, By::News | By::OwnWork) || !sloppod_db::autopilot::held(db, id).await? {
+        return Ok(true);
+    }
+    if by != By::OwnWork {
+        tracing::info!(session = %id, why, "not waking a session held after its autopilot run");
+        return Ok(false);
+    }
+    let noted = sloppod_db::autopilot::note_held_wake(db, id).await?;
+    if !noted {
+        tracing::info!(session = %id, why, "not waking a held session that isn't one of its run's");
+    }
+    Ok(noted)
 }
 
 async fn wake_as(
@@ -1088,13 +1185,8 @@ async fn wake_as(
     by: By,
     login: Option<&sloppod_db::previews::Login>,
 ) -> anyhow::Result<bool> {
-    let news = by == By::News;
+    let news = matches!(by, By::News | By::OwnWork);
     let requested = chrono::Utc::now();
-    // Once its autopilot run has ended, only the owner or the next run wakes it (ADR 32); the news waits for then.
-    if news && sloppod_db::autopilot::held(&state.db, session.id).await? {
-        tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
-        return Ok(false);
-    }
     // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. A preview
     // wakes none whose archiving was even asked for: archiving ends its logins. Decided
     // on the row under the transition lock, so an archive that begins after `session` was read holds it back too.
@@ -1103,7 +1195,7 @@ async fn wake_as(
         let archived = current.archived_for_news();
         let may = match by {
             By::Hand => true,
-            By::News => !archived,
+            By::News | By::OwnWork => !archived,
             By::Preview => {
                 !archived && current.archive_requested_at.is_none() && current.deleted_at.is_none()
             }
@@ -1116,7 +1208,7 @@ async fn wake_as(
     let check = || async {
         let holds = match login {
             Some(login) => sloppod_db::previews::holds(&state.db, login).await?,
-            None => true,
+            None => past_hold(&state.db, session.id, by, why).await?,
         };
         woke.store(holds, std::sync::atomic::Ordering::Relaxed);
         Ok(holds)
@@ -1181,13 +1273,17 @@ pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Re
     if session.phase() != sloppod_protocol::api::Phase::Parked || session.deleted_at.is_some() {
         return Ok(());
     }
+    let news = || async {
+        if why == WakeFor::OwnWork {
+            wake_for_own_work(state, &session, "news about its own work").await
+        } else {
+            wake_for_news(state, &session, "news it has to act on").await
+        }
+    };
     if session.parent_id.is_none() {
-        return wake_for_news(state, &session, "news it has to act on").await;
+        return news().await;
     }
-    let woke = within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, id, || {
-        wake_for_news(state, &session, "news it has to act on")
-    })
-    .await?;
+    let woke = within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, id, news).await?;
     if !woke {
         tracing::info!(session = %id, "not waking a sub-session for news: its tree runs as many as it may");
     }
@@ -1217,6 +1313,11 @@ where
 
 /// The user wrote to the session: it's theirs again, not one woken for news (#539) to park once it's dealt with it.
 pub async fn user_spoke(state: &AppState, id: Uuid) {
+    // Nor held after its autopilot run (ADR 32), as waking it would have let it go: one up for news about its own work
+    // is written to without a wake.
+    if let Err(e) = sloppod_db::autopilot::release_held(&state.db, id).await {
+        tracing::warn!(session = %id, error = %e, "letting go of a held session the user wrote to");
+    }
     if let Err(e) = db::set_woken_for_news(&state.db, id, false).await {
         tracing::warn!(session = %id, error = %e, "noting the user wrote to a session");
     }
@@ -2205,7 +2306,7 @@ mod tests {
             Arc::new(Hosts(&["api.github.com", "github.com"])),
         );
         let direct = ["crates.io".to_owned()];
-        let spec = |grants: &[&str]| {
+        let spec = |grants: &[&str], owner: &[String]| {
             let mut session = crate::db::SessionRow::for_test(uuid::Uuid::new_v4(), "dev");
             let grants: Vec<Grant> = grants
                 .iter()
@@ -2213,25 +2314,32 @@ mod tests {
                     capability::REPO => {
                         Grant::new(name, serde_json::json!({"repo": "o/r", "access": "rw"}))
                     }
+                    capability::HOST => {
+                        Grant::new(name, serde_json::json!({"host": "git.example.com"}))
+                    }
                     _ => Grant::new(name, serde_json::json!({})),
                 })
                 .collect();
             session.set_grants(&grants);
+            let context = session.context();
             let spec = super::egress_spec(
                 &session,
-                policies.hosts_for(&session.context()),
-                &direct,
+                policies.hosts_for(&context),
+                crate::grants::direct_hosts(&context, &direct, owner, &policies.hosts()),
                 Vec::new(),
             );
             (spec.intercepted_hosts, spec.direct_hosts)
         };
 
         assert_eq!(
-            spec(&[capability::MODEL, capability::DOCS]),
+            spec(&[capability::MODEL, capability::DOCS], &[]),
             (vec!["api.anthropic.com".to_owned()], vec![])
         );
         assert_eq!(
-            spec(&[capability::MODEL, capability::GITHUB, capability::REPO]),
+            spec(
+                &[capability::MODEL, capability::GITHUB, capability::REPO],
+                &[]
+            ),
             (
                 vec![
                     "api.anthropic.com".to_owned(),
@@ -2243,14 +2351,25 @@ mod tests {
         );
         // A repository without github reaches no GitHub host: the repository is a param of github.
         assert_eq!(
-            spec(&[capability::MODEL, capability::REPO]),
+            spec(&[capability::MODEL, capability::REPO], &[]),
             (vec!["api.anthropic.com".to_owned()], vec![])
         );
         assert_eq!(
-            spec(&[capability::CODEX, capability::PACKAGES]),
+            spec(&[capability::CODEX, capability::PACKAGES], &[]),
             (vec!["chatgpt.com".to_owned()], vec!["crates.io".to_owned()])
         );
-        assert_eq!(spec(&[]), (vec![], vec![]));
+        assert_eq!(spec(&[], &[]), (vec![], vec![]));
+        // A host granted to the session, and the owner's hosts for all their sessions, with or without packages. One a
+        // policy handles never goes direct, however it was stored.
+        let owner = ["forgejo.example.org".to_owned(), "github.com".to_owned()];
+        assert_eq!(
+            spec(&[capability::HOST], &owner).1,
+            ["forgejo.example.org", "git.example.com"]
+        );
+        assert_eq!(
+            spec(&[capability::PACKAGES], &owner).1,
+            ["crates.io", "forgejo.example.org"]
+        );
         // The listeners' certificate still covers every policy's hosts.
         assert_eq!(policies.hosts().len(), 4);
     }
@@ -2527,5 +2646,68 @@ mod tests {
                 .await
         );
         assert!(fresh.deleted.lock().unwrap().is_empty());
+    }
+
+    /// A session held after its autopilot run is woken for news about its own work (a conflict on a pull request it
+    /// opened, its proposal decided), each time, but not for other news, and each such wake is counted on its row of
+    /// the run, which the controller reads (ADR 32's note of 2026-12-10).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_held_session_wakes_for_its_own_work_but_not_other_news(db: sqlx::PgPool) {
+        use super::{By, past_hold};
+        use sloppod_db::autopilot::{RunStart, adopt, held};
+        let id = sloppod_db::test_util::session(&db, "dev").await;
+        let graph = uuid::Uuid::now_v7();
+        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'g')")
+            .bind(graph)
+            .execute(&db)
+            .await
+            .unwrap();
+        let run = async || {
+            let run = uuid::Uuid::now_v7();
+            sqlx::query(
+                "insert into autopilot_runs (id, graph_id, owner, account, ends_at) \
+                 values ($1, $2, 'dev', $3, now() + interval '1 hour')",
+            )
+            .bind(run)
+            .bind(graph)
+            .bind(uuid::Uuid::now_v7())
+            .execute(&db)
+            .await
+            .unwrap();
+            let start = RunStart {
+                id: run,
+                excluded_paths: vec![],
+            };
+            adopt(&db, "dev", id, &start, None).await.unwrap();
+            sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+                .bind(run)
+                .execute(&db)
+                .await
+                .unwrap();
+        };
+        let wakes = async || -> i32 {
+            sqlx::query_scalar(
+                "select held_wakes from autopilot_run_sessions where session_id = $1 order by added_at desc limit 1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        // While nothing holds it, news wakes it as any parked session.
+        assert!(past_hold(&db, id, By::News, "test").await.unwrap());
+
+        run().await;
+        assert!(held(&db, id).await.unwrap());
+        assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        for woken in 1..=5 {
+            assert!(past_hold(&db, id, By::OwnWork, "test").await.unwrap());
+            assert_eq!(wakes().await, woken);
+            // Woken for its own work, it stays held: other news still waits.
+            assert!(held(&db, id).await.unwrap());
+            assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        }
+        assert!(past_hold(&db, id, By::Hand, "test").await.unwrap());
+        assert_eq!(wakes().await, 5);
     }
 }

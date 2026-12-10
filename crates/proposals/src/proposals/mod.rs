@@ -53,10 +53,12 @@ fn err(e: impl std::fmt::Display) -> Error {
 }
 
 /// The proposal kinds the runtime has.
+/// `reserved_hosts` are the hosts the request policies handle, which no grant reaches directly.
 pub fn builtin(
     db: &sqlx::PgPool,
     credentials: &Arc<crate::credentials::Credentials>,
     pushes: &Arc<dyn crate::github::PushLog>,
+    reserved_hosts: Vec<String>,
 ) -> ProposalKinds {
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
@@ -69,7 +71,11 @@ pub fn builtin(
     proposals.register(Arc::new(Report::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(RepoAccess::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(ActAsOwner::new(db.clone(), credentials.clone())));
-    proposals.register(Arc::new(GrantRequest::new(db.clone(), credentials.clone())));
+    proposals.register(Arc::new(GrantRequest::new(
+        db.clone(),
+        credentials.clone(),
+        reserved_hosts,
+    )));
     proposals.register(Arc::new(SessionTag::adding(db.clone())));
     proposals.register(Arc::new(SessionTag::removing(db.clone())));
     proposals.register(Arc::new(NewTag::new(db.clone())));
@@ -176,21 +182,21 @@ pub async fn github_for(
 /// A hidden mark for the `item`th thing a proposal puts on GitHub (an issue, a comment). Carrying the proposal out
 /// again (a restart before its outcome was recorded) looks for this, rather than for something that only says the
 /// same, which could be anyone's (#346).
-pub fn marker(proposal: Uuid, item: usize) -> String {
+pub(crate) fn marker(proposal: Uuid, item: usize) -> String {
     format!("<!-- sloppod:proposal/{proposal}/{item} -->")
 }
 
 /// Whether a proposal is being carried out for the first time, or after an attempt whose outcome isn't known
 /// (ADR 38): then a kind whose creates GitHub would repeat looks for what its marks say it made, and creates nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attempt {
+pub(crate) enum Attempt {
     First,
     AfterUncertain,
 }
 
 /// Why something GitHub would create twice wasn't created after an uncertain attempt, and nothing carrying its mark
 /// was found: `what` may have been done, e.g. "it may have been filed".
-pub fn may_have_been(what: &str) -> String {
+pub(crate) fn may_have_been(what: &str) -> String {
     format!(
         "{what} already, by an attempt that was cut off before its outcome was recorded, so it isn't tried again; \
          check, and propose it again if it's missing"
@@ -198,7 +204,7 @@ pub fn may_have_been(what: &str) -> String {
 }
 
 /// `text` with `marker` under it, out of sight in rendered Markdown.
-pub fn marked(text: &str, marker: &str) -> String {
+pub(crate) fn marked(text: &str, marker: &str) -> String {
     if text.trim().is_empty() {
         marker.to_owned()
     } else {
@@ -208,7 +214,7 @@ pub fn marked(text: &str, marker: &str) -> String {
 
 /// From when to look for what a proposal put on GitHub: an hour before it was made, for clocks that disagree.
 /// Proposal ids are UUIDv7, so they say when; any other id looks from the start.
-pub fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn made_since(proposal: Uuid) -> chrono::DateTime<chrono::Utc> {
     proposal
         .get_timestamp()
         .and_then(|at| {
@@ -697,13 +703,58 @@ pub async fn propose(
     // The session's policy covers every kind that can be reviewed; asking for a review of one that can't is an
     // error, as is asking when the owner has no login for the reviewer. Under the policy those just skip review.
     let asked = arguments["review"].as_bool() == Some(true) || kind.is_review();
-    let required = session.review == ReviewPolicy::Required;
     // A sub-session's passed report whose review this one carries over (#247).
     let from_sub_session = arguments["from_sub_session"].as_str().map(str::to_owned);
-    let context = session.context();
-    let payload = prepared(kind.as_ref(), &context, arguments)
+    let payload = prepared(kind.as_ref(), &session.context(), arguments)
         .await
         .map_err(|e| e.0)?;
+    file(
+        state,
+        &session,
+        kind,
+        payload,
+        asked,
+        from_sub_session,
+        trace_parent,
+    )
+    .await
+}
+
+/// Creates a proposal of `kind` from a payload the runtime prepared itself rather than from an agent's arguments.
+/// It isn't reviewed, and goes to the user or a standing approval like any other.
+pub async fn propose_prepared(
+    state: &AppState,
+    session_id: Uuid,
+    kind: &str,
+    payload: Value,
+    trace_parent: Option<String>,
+) -> std::result::Result<Proposal, String> {
+    let kind = state
+        .proposals
+        .get(kind)
+        .ok_or_else(|| format!("unknown proposal kind {kind}"))?
+        .clone();
+    let session = db::get_session(&state.db, session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown session")?;
+    let payload = acting_as(kind.as_ref(), &session.context(), payload);
+    file(state, &session, kind, payload, false, None, trace_parent).await
+}
+
+/// Files a prepared proposal: into review when it's asked for or the session's policy requires one, else to settle.
+async fn file(
+    state: &AppState,
+    session: &db::SessionRow,
+    kind: Arc<dyn ProposalKind>,
+    payload: Value,
+    asked: bool,
+    from_sub_session: Option<String>,
+    trace_parent: Option<String>,
+) -> std::result::Result<Proposal, String> {
+    let session_id = session.id;
+    let required = session.review == ReviewPolicy::Required;
+    let context = session.context();
     may_propose(&context, kind.as_ref(), kind.target(&payload).as_deref()).map_err(|e| e.0)?;
     let mut subject = kind.review_subject(&payload).filter(|_| asked || required);
     if asked && subject.is_none() {
@@ -731,7 +782,7 @@ pub async fn propose(
     }
     let carried = match (&from_sub_session, &subject) {
         (Some(child), Some(subject)) => {
-            reviews::carried_over(state, &session, child, subject).await?
+            reviews::carried_over(state, session, child, subject).await?
         }
         (Some(_), None) => {
             return Err(
@@ -771,7 +822,7 @@ pub async fn propose(
         events::proposal_made(row.id, &row.kind, subject.is_some()),
     );
     let Some(subject) = subject else {
-        return settle(state, &session, kind.as_ref(), proposal, None)
+        return settle(state, session, kind.as_ref(), proposal, None)
             .await
             .map_err(|e| e.to_string());
     };
@@ -791,7 +842,7 @@ pub async fn propose(
         if !kind.outward() {
             settle(
                 state,
-                &session,
+                session,
                 kind.as_ref(),
                 row.to_api(),
                 Some(json!({"verdict": "stalled"})),
@@ -1066,7 +1117,7 @@ pub async fn decide(
             .unwrap_or_default();
         state
             .hub
-            .notify(
+            .notify_own_work(
                 row.session_id,
                 format!("sloppod: the user rejected your proposal ({summary}).{reason}"),
             )
@@ -1355,6 +1406,14 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     }
     // A proposal that changed the session's grants, like a granted request: its egress, tools and agent follow them
     // before it hears the outcome.
+    // One that changed the hosts the owner lets all their sessions reach: each acting one's egress follows.
+    if proposal
+        .result
+        .as_ref()
+        .is_some_and(|result| result["owner_hosts_changed"] == true)
+    {
+        lifecycle::owner_hosts_changed(state, &session.owner);
+    }
     if changed_grants(&proposal) {
         lifecycle::follow_grants(state, session_id).await;
     }
@@ -1374,7 +1433,7 @@ async fn announce(state: &AppState, kind: &dyn ProposalKind, carried: Carried) {
     };
     let text = format!("sloppod: your proposal ({summary}) was {outcome}");
     if outcome_wakes(&proposal) {
-        state.hub.notify(session_id, text).await;
+        state.hub.notify_own_work(session_id, text).await;
     } else {
         state.hub.notify_info(session_id, text).await;
     }

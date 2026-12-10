@@ -88,6 +88,8 @@ pub struct AgentConn {
     closed: std::sync::atomic::AtomicBool,
     /// The supervisor restarts the agent when asked; older ones don't.
     restarts: std::sync::atomic::AtomicBool,
+    /// It also restarts the agent in its turn, looking for the agent's commands first (`RestartInTurn`); older ones don't.
+    restarts_in_turn: std::sync::atomic::AtomicBool,
     /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
     servers: Mutex<Option<Vec<String>>>,
     /// Those of them that didn't answer when it started, so it runs without them.
@@ -96,10 +98,18 @@ pub struct AgentConn {
     late: std::sync::atomic::AtomicBool,
     /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
     git_identities: std::sync::atomic::AtomicBool,
+    /// It also takes an agent launched without them, and identities without a default (`late_git_identities`).
+    late_git_identities: std::sync::atomic::AtomicBool,
+    /// Which lookup of who commits are by is the latest: an earlier one that ends later doesn't send what it found.
+    identities_lookup: Mutex<u64>,
     /// The supervisor writes sealed files into checkouts (ADR 36); older ones don't.
     write_files: std::sync::atomic::AtomicBool,
     /// The supervisor opens streams to ports and files (ADR 34); older ones don't.
     streams: std::sync::atomic::AtomicBool,
+    /// The supervisor writes files uploaded to the session; older ones don't.
+    uploads: std::sync::atomic::AtomicBool,
+    /// Uploaded files sent to the supervisor (`ToSupervisor::Upload`), waiting to hear where they were written.
+    writes: Mutex<HashMap<Uuid, oneshot::Sender<Result<String, String>>>>,
     /// The supervisor has its agent up (attached, or started), so what it's sent now isn't dropped while it prepares.
     up: std::sync::atomic::AtomicBool,
 }
@@ -114,12 +124,17 @@ impl AgentConn {
             next_run: std::sync::atomic::AtomicU64::new(1),
             closed: std::sync::atomic::AtomicBool::new(false),
             restarts: std::sync::atomic::AtomicBool::new(false),
+            restarts_in_turn: std::sync::atomic::AtomicBool::new(false),
             servers: Mutex::default(),
             missing: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
+            late_git_identities: std::sync::atomic::AtomicBool::new(false),
+            identities_lookup: Mutex::new(0),
             write_files: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::atomic::AtomicBool::new(false),
+            uploads: std::sync::atomic::AtomicBool::new(false),
+            writes: Mutex::default(),
             up: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -182,6 +197,20 @@ impl AgentConn {
 
     pub fn allow_restart(&self) {
         self.restarts.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether its supervisor restarts the agent when asked (`restart`).
+    pub fn restarts(&self) -> bool {
+        self.restarts.load(Ordering::Relaxed)
+    }
+
+    pub fn allow_restart_in_turn(&self) {
+        self.restarts_in_turn.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether its supervisor restarts the agent in its turn, if none of its commands run (`restart_in_turn`).
+    pub fn restarts_in_turn(&self) -> bool {
+        self.restarts_in_turn.load(Ordering::Relaxed)
     }
 
     /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
@@ -269,11 +298,37 @@ impl AgentConn {
         self.git_identities.load(Ordering::Relaxed)
     }
 
-    /// Tells the supervisor who commits are by now, if it takes that.
-    pub fn set_git_identities(&self, identities: GitIdentities) {
-        if self.takes_git_identities() {
-            let _ = self.tx.send(ToSupervisor::GitIdentities(identities));
+    pub fn allow_late_git_identities(&self) {
+        self.late_git_identities.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the supervisor takes an agent launched without who commits are by, and identities without a default.
+    pub fn takes_late_git_identities(&self) -> bool {
+        self.late_git_identities.load(Ordering::Relaxed)
+    }
+
+    /// Starts a lookup of who commits are by, which [`Self::set_git_identities`] is given; any earlier one is stale.
+    pub fn git_identities_lookup(&self) -> u64 {
+        let mut latest = self.identities_lookup.lock().unwrap();
+        *latest += 1;
+        *latest
+    }
+
+    /// Whether `lookup` is still the latest.
+    pub fn is_latest_git_identities_lookup(&self, lookup: u64) -> bool {
+        *self.identities_lookup.lock().unwrap() == lookup
+    }
+
+    /// Tells the supervisor who commits are by now, as `lookup` found, if it takes that and no later lookup has started.
+    /// Says whether it was sent.
+    pub fn set_git_identities(&self, lookup: u64, identities: GitIdentities) -> bool {
+        let latest = self.identities_lookup.lock().unwrap();
+        if !self.takes_git_identities() || *latest != lookup {
+            return false;
         }
+        self.tx
+            .send(ToSupervisor::GitIdentities(identities))
+            .is_ok()
     }
 
     pub fn allow_write_files(&self) {
@@ -325,9 +380,22 @@ impl AgentConn {
                 .is_ok()
     }
 
+    /// Asks the supervisor to prepare the pod again now, if it's waiting to after it failed; until the agent is up.
+    pub fn retry_launch(&self) {
+        if !self.up.load(Ordering::SeqCst) {
+            let _ = self.tx.send(ToSupervisor::RetryLaunch);
+        }
+    }
+
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
-    pub fn restart(&self) {
-        let _ = self.tx.send(ToSupervisor::Restart);
+    /// Says whether it was asked: not once the link has gone.
+    pub fn restart(&self) -> bool {
+        self.tx.send(ToSupervisor::Restart).is_ok()
+    }
+
+    /// As [`AgentConn::restart`], unless the supervisor finds a command of the agent running (`RestartRefused`).
+    pub fn restart_in_turn(&self) -> bool {
+        self.tx.send(ToSupervisor::RestartInTurn).is_ok()
     }
 
     pub fn handle_response(&self, message: &Value) {
@@ -383,15 +451,80 @@ impl AgentConn {
         }
     }
 
+    pub fn allow_uploads(&self) {
+        self.uploads.store(true, Ordering::Relaxed);
+    }
+
+    /// Has the supervisor write an uploaded file to the uploads directory as `name`; where it was written, which is
+    /// another name when that one is taken there.
+    pub async fn write_upload(
+        &self,
+        id: Uuid,
+        name: &str,
+        data: &[u8],
+    ) -> Result<String, UploadFailed> {
+        use base64::Engine;
+        use sloppod_protocol::link::UPLOAD_PIECE;
+        if !self.uploads.load(Ordering::Relaxed) {
+            return Err(UploadFailed::Refused(
+                "the session's pod runs an older sloppod that can't take files; it takes them once it's recreated".into(),
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            // Under the lock `close` clears writes with, so a write is either refused here or failed there.
+            let mut writes = self.writes.lock().expect("writes lock");
+            if self.is_closed() {
+                return Err(UploadFailed::Gone);
+            }
+            writes.insert(id, tx);
+        }
+        let count = data.len().div_ceil(UPLOAD_PIECE).max(1);
+        let pieces = data
+            .chunks(UPLOAD_PIECE)
+            .chain(data.is_empty().then_some(&[][..]));
+        for (i, piece) in pieces.enumerate() {
+            let sent = self.tx.send(ToSupervisor::Upload {
+                id,
+                name: name.to_owned(),
+                offset: (i * UPLOAD_PIECE) as u64,
+                content_b64: base64::engine::general_purpose::STANDARD.encode(piece),
+                last: i + 1 == count,
+            });
+            if sent.is_err() {
+                self.writes.lock().expect("writes lock").remove(&id);
+                return Err(UploadFailed::Gone);
+            }
+        }
+        match tokio::time::timeout(UPLOAD_TIMEOUT, rx).await {
+            Ok(Ok(Ok(path))) => Ok(path),
+            Ok(Ok(Err(error))) => Err(UploadFailed::Refused(error)),
+            Ok(Err(_)) => Err(UploadFailed::Gone),
+            Err(_) => {
+                self.writes.lock().expect("writes lock").remove(&id);
+                Err(UploadFailed::Refused(
+                    "the session's pod didn't say it wrote the file".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn upload_written(&self, id: Uuid, path: Option<String>, error: Option<String>) {
+        if let Some(tx) = self.writes.lock().expect("writes lock").remove(&id) {
+            let _ = tx.send(path.ok_or_else(|| error.unwrap_or_default()));
+        }
+    }
+
     /// Whether the link this connection was on has gone.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Fails every outstanding request and run; the link is gone.
+    /// Fails every outstanding request, run and write; the link is gone.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.pending.lock().expect("pending lock").clear();
+        self.writes.lock().expect("writes lock").clear();
         let mut runs = self.runs.lock().expect("runs lock");
         runs.clear();
     }
@@ -408,6 +541,18 @@ pub async fn from_agent(hub: &Arc<Hub>, session_id: Uuid, agent: &Arc<AgentConn>
     } else {
         agent.handle_response(&message);
     }
+}
+
+/// How long the supervisor may take to say it wrote an uploaded file, once all of it is sent.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Why an uploaded file isn't in the pod.
+#[derive(Debug)]
+pub enum UploadFailed {
+    /// The link went: the file goes with the prompt on the next one.
+    Gone,
+    /// The supervisor can't or didn't write it, and why.
+    Refused(String),
 }
 
 /// Why the supervisor wasn't asked to open a stream.

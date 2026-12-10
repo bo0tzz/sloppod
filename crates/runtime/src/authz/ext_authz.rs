@@ -46,6 +46,9 @@ pub struct Address {
 pub struct SocketAddress {
     #[prost(string, tag = "2")]
     pub address: String,
+    /// The `port_specifier` oneof's `port_value`.
+    #[prost(uint32, tag = "3")]
+    pub port_value: u32,
 }
 
 /// `AttributeContext.Request`.
@@ -78,6 +81,50 @@ pub struct CheckResponse {
     pub status: Option<RpcStatus>,
     #[prost(oneof = "HttpResponse", tags = "2, 3")]
     pub http_response: Option<HttpResponse>,
+    /// Set on the request as the filter's dynamic metadata, which its access log carries.
+    #[prost(message, optional, tag = "4")]
+    pub dynamic_metadata: Option<ProtoStruct>,
+}
+
+/// `google.protobuf.Struct`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProtoStruct {
+    #[prost(map = "string, message", tag = "1")]
+    pub fields: HashMap<String, ProtoValue>,
+}
+
+impl ProtoStruct {
+    pub fn strings<'a>(fields: impl IntoIterator<Item = (&'a str, String)>) -> Self {
+        ProtoStruct {
+            fields: fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let kind = Some(ProtoValueKind::StringValue(value));
+                    (key.to_owned(), ProtoValue { kind })
+                })
+                .collect(),
+        }
+    }
+
+    /// The string field `key`, if it's one.
+    pub fn string(&self, key: &str) -> Option<&str> {
+        match self.fields.get(key)?.kind.as_ref()? {
+            ProtoValueKind::StringValue(value) => Some(value),
+        }
+    }
+}
+
+/// `google.protobuf.Value`, whose `kind` is read only for a string: the others decode as none.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProtoValue {
+    #[prost(oneof = "ProtoValueKind", tags = "3")]
+    pub kind: Option<ProtoValueKind>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum ProtoValueKind {
+    #[prost(string, tag = "3")]
+    StringValue(String),
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]
@@ -247,7 +294,7 @@ mod tests {
                 .unwrap_or_default();
             Ok(Response::new(CheckResponse {
                 status: Some(Status::ok(host).into()),
-                http_response: None,
+                ..Default::default()
             }))
         }
     }

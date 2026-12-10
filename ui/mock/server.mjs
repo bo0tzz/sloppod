@@ -51,6 +51,7 @@ const MODELS = [
 /** The user's defaults for new sessions. `models` fills in once a session has offered them. */
 const settings = { model: null, sub_session_model: null, models: [], review: 'off', timezone: null, instructions: null, session_budget: null, autopilot_suggest_hours: 24 };
 const CANCELLED = Symbol('cancelled');
+const LINK_DROPPED = Symbol('link dropped');
 
 /** @type {Map<string, MockSession>} */
 const sessions = new Map();
@@ -478,6 +479,14 @@ const grantable = {
 };
 
 
+/** What the runtime says of a `host` grant (`capabilities::describe`). */
+const hostDescription = (host) => `${host}, reached directly on ports 443 and 80: uninspected, and without credentials.`;
+
+/** The hosts the user lets all their sessions reach directly (`owner_hosts`). */
+const ownerHosts = [];
+/** The deployment's package hosts, a few of them. */
+const PACKAGE_HOSTS = ['crates.io', 'registry.npmjs.org', 'pypi.org'];
+
 /** What the runtime says of a `work` grant (`grants::describe`). */
 const workDescription = (graph, level) =>
   `The work graph ${graph.name} (${graph.id}): ${
@@ -688,6 +697,9 @@ async function runTurn(session, text, { echo = true, messageId, images = [], edi
     }
     return 'end_turn';
   } catch (error) {
+    // Restarted (`/sessions/{id}/restart`): the runtime keeps the message for the next agent, and the prompt fails as
+    // its link dropped.
+    if (error === CANCELLED && turn.restarted) throw LINK_DROPPED;
     if (error === CANCELLED) {
       for (const params of [...session.log]) {
         const update = params.update;
@@ -1409,6 +1421,30 @@ async function agentScript(session, turn, prompt) {
     proposals.set(proposal.id, proposal);
     broadcastProposal(proposal);
     await say("You have no tag that fits, so I've proposed **photos**.");
+    return;
+  }
+
+  if (/ask for a host/i.test(prompt)) {
+    await step(2);
+    const proposal = {
+      id: randomUUID(),
+      session_id: session.data.id,
+      kind: 'sloppod.grant.request',
+      status: 'pending',
+      payload: {
+        capability: 'host',
+        params: { host: 'git.example.com' },
+        description: hostDescription('git.example.com'),
+        reason: "Cloning from git.example.com fails: it doesn't resolve.",
+        expires_at: null,
+        scope: 'session',
+      },
+      summary: 'the grant of host git.example.com for this session',
+      created_at: now(),
+    };
+    proposals.set(proposal.id, proposal);
+    broadcastProposal(proposal);
+    await say("I've asked for **git.example.com**. I'll carry on once you approve it.");
     return;
   }
 
@@ -2369,7 +2405,10 @@ function handleCall(conn, message) {
       const images = (params.prompt ?? []).filter((block) => block?.type === 'image');
       runTurn(session, promptText(params.prompt), { messageId, images }).then(
         (stopReason) => conn.respond(id, { stopReason }),
-        (error) => conn.error(id, -32603, String(error)),
+        (error) => 
+          error === LINK_DROPPED
+            ? conn.error(id, -32006, "the agent's link dropped; the message is kept, and runs once the agent is back if it didn't get it")
+            : conn.error(id, -32603, String(error)),
       );
       return;
     }
@@ -2588,6 +2627,24 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'spend' && parts.length === 1 && method === 'GET') return json(res, 200, spend);
   if (parts[0] === 'standing-approvals') return handleStandingApprovals(req, res, parts);
+  if (parts[0] === 'hosts') {
+    if (parts.length === 1 && method === 'GET') return json(res, 200, { packages: PACKAGE_HOSTS, own: ownerHosts });
+    if (parts.length === 1 && method === 'POST') {
+      const host = String((await readBody(req)).host ?? '').trim().toLowerCase();
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return json(res, 400, { error: `${JSON.stringify(host)} isn't a host's name` });
+      if (ownerHosts.some((h) => h.host === host)) return json(res, 409, { error: `your sessions reach ${host} already` });
+      ownerHosts.push({ host, proposal_id: null, added_at: now() });
+      ownerHosts.sort((a, b) => a.host.localeCompare(b.host));
+      return json(res, 201, ownerHosts);
+    }
+    if (parts.length === 2 && method === 'DELETE') {
+      const index = ownerHosts.findIndex((h) => h.host === decodeURIComponent(parts[1]));
+      if (index < 0) return json(res, 404, { error: 'not found' });
+      ownerHosts.splice(index, 1);
+      res.writeHead(204).end();
+      return;
+    }
+  }
   if (parts[0] === 'tags') return handleTags(req, res, parts, { json, readBody, sessions });
   if (parts[0] === 'skills') return handleSkills(req, res, parts, { json, readBody });
   if (parts[0] === 'boards') return handleBoards(req, res, parts, { json, sessions });
@@ -2894,6 +2951,23 @@ async function handleApi(req, res, url) {
       session.setPhase('parked');
       return json(res, 200, session.data);
     }
+    // The agent restarts in its turn: its link goes, and the agent comes back and carries on, as the runtime tells it.
+    if (parts.length === 3 && parts[2] === 'restart' && method === 'POST') {
+      if (session.data.phase !== 'working' && session.data.phase !== 'waiting') {
+        return json(res, 409, { error: 'no turn is running' });
+      }
+      if ((session.data.commands ?? 0) > 0) return json(res, 409, { error: "the agent's commands are running" });
+      if (session.turn) {
+        session.turn.restarted = true;
+        cancelTurn(session);
+      }
+      session.setPhase('disconnected');
+      setTimeout(() => {
+        session.data.heard_at = now();
+        session.setPhase('working');
+      }, 200);
+      return json(res, 200, session.data);
+    }
     if (parts.length === 3 && parts[2] === 'archive' && method === 'POST') {
       if (session.data.phase === 'working' || session.data.phase === 'waiting') {
         return json(res, 409, { error: 'the session is in a turn; stop it or let it finish before parking' });
@@ -2950,6 +3024,17 @@ async function handleApi(req, res, url) {
         session.data.grants.push(newGrant('work', { graph: graph.id, name: graph.name, level }, workDescription(graph, level), body.expires_at));
         session.broadcast();
         void notifyAgent(session, 'sloppod: the user granted this session work.', 'Thanks, I can see the work graph now.');
+        return json(res, 201, session.data);
+      }
+      if (body.capability === 'host') {
+        const host = String(body.params?.host ?? '').trim().toLowerCase();
+        if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)) return json(res, 400, { error: `${JSON.stringify(host)} isn't a host's name` });
+        if (session.data.grants.some((grant) => grant.capability === 'host' && grant.params.host === host)) {
+          return json(res, 409, { error: `the session already reaches ${host} directly` });
+        }
+        session.data.grants.push(newGrant('host', { host }, hostDescription(host), body.expires_at));
+        session.broadcast();
+        void notifyAgent(session, `sloppod: the user granted this session host ${host}.`, `Thanks, I reach ${host} now.`);
         return json(res, 201, session.data);
       }
       if (!grantable[body.capability] && !own) {
@@ -3359,14 +3444,23 @@ function approve(proposal, body, decidedBy) {
     }
   } else if (proposal.kind === 'sloppod.grant.request') {
     if ('expires_at' in body) proposal.payload.expires_at = body.expires_at;
-    const { capability, params, description, expires_at } = proposal.payload;
-    proposal.status = 'executed';
-    if (session) {
-      session.data.grants.push(newGrant(capability, params, description, expires_at ?? undefined));
-      session.broadcast();
+    if (body.scope === 'owner' && proposal.payload.capability === 'host') {
+      proposal.payload.scope = 'owner';
+      const host = proposal.payload.params.host;
+      if (!ownerHosts.some((h) => h.host === host)) ownerHosts.push({ host, proposal_id: proposal.id, added_at: now() });
+      proposal.status = 'executed';
+      notice = `All your sessions now reach ${host} directly.`;
+      ack = `Thanks, I reach ${host} now.`;
+    } else {
+      const { capability, params, description, expires_at } = proposal.payload;
+      proposal.status = 'executed';
+      if (session) {
+        session.data.grants.push(newGrant(capability, params, description, expires_at ?? undefined));
+        session.broadcast();
+      }
+      notice = `This session now has ${capability}: ${description}`;
+      ack = `Thanks, I have ${capability} now.`;
     }
-    notice = `This session now has ${capability}: ${description}`;
-    ack = `Thanks, I have ${capability} now.`;
   } else if (proposal.kind === 'sloppod.skill.save') {
     const saved = saveProposedSkill(proposal.payload);
     if (saved.error) {

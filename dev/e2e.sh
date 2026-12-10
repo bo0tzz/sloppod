@@ -2,10 +2,10 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
-# authorizer decides (ext_authz, through the session's Envoy listener), a proposal
-# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34; in
-# Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file it shows served live and from its
-# copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
+# authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
+# decided, a sub-session's report, an uploaded file read at its link, parking and waking, a port it serves opened
+# through its preview host (ADR 34; in Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file
+# it shows served live and from its copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
@@ -152,6 +152,19 @@ grep -q 'POST /e2e/repo on github.com is refused' <<<"$out" && grep -q 'status=4
   fail "the authorizer didn't decide a request to github.com"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$github" >/dev/null
 
+step "the listener's access log reaches the runtime"
+# Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
+# it, so the refusal above shows up with what decided it and its status. The logs are captured in a variable before
+# matching, so a match that stops reading early can't fail the pipe, and nothing is left on disk.
+runtime_logs() { runtime_log=$(k logs deploy/sloppod --since=15m); }
+logged='runtime_logs && grep "an egress request" <<<"$runtime_log" | grep "sloppod.egress.decided_by=github" |
+  grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep "seconds=" >/dev/null'
+until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
+runtime_logs || fail "reading the runtime's logs"
+if grep -q "reading the listeners' access log" <<<"$runtime_log"; then
+  fail "the runtime couldn't read the listeners' access log"
+fi
+
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
 tools=$(jq -nc --arg item "$item" '[["propose_work_plan", {changes: [{item: $item, action: "drop"}], reason: "e2e"}]]')
@@ -176,10 +189,24 @@ echo "$child"
 report="get 'proposals?session=$child&status=executed' | jq -e '.[] | select(.kind == \"sloppod.session.report\" and .payload.summary == \"e2e child report\")'"
 until_ok "$report" 600 || fail "the sub-session's report didn't reach its parent"
 
+step "an uploaded file is in the workspace when the agent reads its link"
+ctl wait "$id" --timeout 120
+files=$(mktemp -d)
+note="e2e upload $RANDOM$RANDOM"
+echo "$note" >"$files/e2e note.txt"
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'file: {result}' "$(bash_tool 'cat {file}')")" \
+  --allow --file "$files/e2e note.txt")
+echo "$out" | tail -3
+grep -q "file: $note" <<<"$out" || fail "the agent didn't find the uploaded file at its link"
+
 step "the session parks and wakes"
 ctl wait "$id" --timeout 120
 post "sessions/$id/park" >/dev/null
 until_ok "get sessions/$id | jq -e '.phase == \"parked\"'" 120 || fail "the session didn't park"
+# Its supervisor's report as the pod stopped reached the runtime through the fence parking puts up (ADR 25): what
+# archiving goes by.
+final="k exec deploy/postgres -- psql -U sloppod -tAc \"select checkouts_final from sessions where id = '$id'\" | grep -qx t"
+until_ok "$final" 120 || fail "the parked session has no final checkout report"
 out=$(timeout 600 "$ctlbin" prompt "$id" "$(script 'awake after {prompts}')" --allow)
 echo "$out" | tail -3
 grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't wake with its conversation"

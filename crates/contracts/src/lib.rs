@@ -246,6 +246,9 @@ pub mod capability {
     /// `{repo, branch, force}`, and `{pull, title, author}` when it was asked for as an open pull request's head.
     /// `force` allows pushes that rewrite the branch's history; without it only fast-forwards go through.
     pub const BRANCH: &str = "branch";
+    /// One host the session reaches directly, as it does the deployment's package hosts (ADR 11, 2026-12-10):
+    /// `{host}`.
+    pub const HOST: &str = "host";
 }
 
 /// Whether two names are the same GitHub repository: GitHub's names are case-insensitive. Every comparison of
@@ -786,7 +789,8 @@ pub struct EgressSpec {
 pub trait Enforcer: Send + Sync {
     fn manifest(&self) -> Manifest;
     async fn apply(&self, egress: &EgressSpec) -> Result<()>;
-    /// For a session whose pod is stopping: its pod is denied all egress, and what it held for it is freed.
+    /// For a session whose pod is stopping: its pod is denied all egress but its link to the runtime, and what it
+    /// held for it is freed.
     /// `apply` restores it.
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()>;
     async fn remove(&self, session_id: &str) -> Result<()>;
@@ -945,6 +949,22 @@ pub trait AgentAdapter: Send + Sync {
     fn refuses_skill(&self, _skill: &Skill) -> Option<String> {
         None
     }
+    /// How much of a metric its OpenTelemetry export (#487) the runtime passes on to the deployment's store, by the
+    /// metric's name: all of it unless the agent exports more than is worth keeping a series of per session.
+    fn exported_metric(&self, _name: &str) -> MetricExport {
+        MetricExport::Whole
+    }
+}
+
+/// What the runtime passes on of one of an agent's metrics ([`AgentAdapter::exported_metric`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricExport {
+    Whole,
+    /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own: an
+    /// explicit histogram keeps one bucket, `+Inf`, holding its count, and an exponential one none. Other metrics
+    /// whole.
+    Totals,
+    Dropped,
 }
 
 /// A skill in the open Agent Skills format (#403): the files of a directory named after it, `SKILL.md` among them,

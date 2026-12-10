@@ -80,6 +80,32 @@ spec:
           annotations:
             summary: >-
               Session pod {{`{{ $labels.pod }}`}} has been unschedulable for more than {{ .unschedulableFor }}
+        # A turn's first request goes out through the egress listener, or to an endpoint model through the runtime, so a
+        # turn started after the last request the runtime saw, with none since, means Envoy can't ask the authorizer and
+        # refuses everything itself (2026-12-09), which nothing else shows. The times are when things happened, on any
+        # replica, so exports' timing doesn't matter; 5 seconds allow for replicas' clocks. It holds until a request is
+        # seen, however briefly the turns failed; `for` gives a healthy turn's first request time to arrive. The hour
+        # keeps a replica that's gone counted for a while.
+        - alert: SloppodAuthorizerSilent
+          expr: |-
+            max(max_over_time(sloppod.turns.last_started_at[1h]))
+              > (max(max_over_time(sloppod.egress.last_seen_at[1h])) or vector(0)) + 5
+          for: {{ .authorizer.silentFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              Sessions started turns but the egress authorizer has decided no request for at least {{ .authorizer.silentFor }}: Envoy is probably refusing all egress
+        {{- if .authorizer.envoyErrors.enabled }}
+        - alert: SloppodAuthorizerUnreachable
+          expr: |-
+            sum(increase(envoy_http_ext_authz_error{envoy_http_conn_manager_prefix=~"sloppod-egress-.+"}[5m])) > {{ .authorizer.envoyErrors.above }}
+          labels:
+            severity: critical
+          annotations:
+            summary: >-
+              Envoy couldn't ask the egress authorizer {{`{{ $value | printf "%.0f" }}`}} times in 5 minutes, and refused those requests
+        {{- end }}
         - alert: SloppodChecksFlaky
           expr: |-
             sum(increase(sloppod.events{event.name="sloppod.pull_request.checks", sloppod.checks.result="flaky"}[{{ .flaky.window }}]))
@@ -90,5 +116,18 @@ spec:
           annotations:
             summary: >-
               {{`{{ $value | humanizePercentage }}`}} of pull requests' checks passed only on retry over {{ .flaky.window }}
+        {{- /* Defaulted here too: an upgrade with --reuse-values keeps the values of a chart that had none. */}}
+        {{- $authzSlow := .authzSlow | default dict }}
+        {{- $authzWindow := $authzSlow.window | default "10m" }}
+        {{- $authzSeconds := $authzSlow.seconds | default 0.25 }}
+        - alert: SloppodAuthorizerSlow
+          expr: |-
+            histogram_quantile(0.99, sum by (le) (increase(sloppod.authz.duration_bucket[{{ $authzWindow }}]))) > {{ $authzSeconds }}
+          for: {{ $authzWindow }}
+          labels:
+            severity: warning
+          annotations:
+            summary: >-
+              The egress authorizer's p99 has been {{`{{ $value | humanizeDuration }}`}} over {{ $authzWindow }}, above {{ $authzSeconds }}s
 {{- end }}
 {{- end }}
