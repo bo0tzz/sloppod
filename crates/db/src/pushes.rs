@@ -13,9 +13,9 @@ use sqlx::{PgConnection, PgPool};
 /// through, kept when a later push replaces it as the branch's latest. No commit's id is empty.
 const UNKNOWN_SOURCE: &str = "";
 
-/// Records that a push to `branch` from the commit `from` is let through now. Sources older than a day, of any branch,
-/// are dropped: nothing asks about pushes that long ago. If the branch's latest push has no source (see
-/// [`UNKNOWN_SOURCE`]), it's kept as one of unknown source, since this push replaces it as the latest.
+/// Records that a push to `branch` from the commit `from` is let through now. If the branch's latest push has no
+/// source (see [`UNKNOWN_SOURCE`]), it's kept as one of unknown source, since this push replaces it as the latest.
+/// [`purge_sources`] drops old ones.
 pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sqlx::Result<()> {
     let repo = repo.to_lowercase();
     let mut tx = db.begin().await?;
@@ -45,11 +45,10 @@ pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sq
            on conflict (repo, branch, from_sha) \
            do update set admitted_at = greatest(branch_push_sources.admitted_at, excluded.admitted_at)), \
          latest as (insert into branch_pushes (repo, branch, admitted_at) select $1, $2, at from now \
-           on conflict (repo, branch) do update set admitted_at = excluded.admitted_at), \
-         source as (insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
+           on conflict (repo, branch) do update set admitted_at = excluded.admitted_at) \
+         insert into branch_push_sources (repo, branch, from_sha, admitted_at) \
            select $1, $2, $3, at from now \
-           on conflict (repo, branch, from_sha) do update set admitted_at = excluded.admitted_at) \
-         delete from branch_push_sources where admitted_at < (select at from now) - interval '1 day'",
+           on conflict (repo, branch, from_sha) do update set admitted_at = excluded.admitted_at",
     )
     .bind(&repo)
     .bind(branch)
@@ -59,6 +58,17 @@ pub async fn admit_push(db: &PgPool, repo: &str, branch: &str, from: &str) -> sq
     .execute(&mut *tx)
     .await?;
     tx.commit().await
+}
+
+/// Forgets which commits pushes were sent from, a day after they were let through: nothing asks about pushes that
+/// long ago. Run every so often, apart from admitting pushes, so they don't wait on it.
+pub async fn purge_sources(db: &PgPool) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "delete from branch_push_sources where admitted_at < clock_timestamp() - interval '1 day'",
+    )
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Now, on the database's clock, which [`admit_push`] records with.

@@ -901,7 +901,7 @@ index 3333333..4444444 100644
         one.admit("o/r", "s-4", "D1E2").await.unwrap();
         assert_eq!(from(&[("s-4", "d1e2")]).await.as_deref(), Some("s-4"));
 
-        // Sources a day old go, whichever branch the next push is to.
+        // Sources a day old go when they are purged, whichever branch they were on.
         sqlx::query(
             "update branch_push_sources set admitted_at = admitted_at - interval '2 days' \
              where branch = 's-4'",
@@ -909,7 +909,7 @@ index 3333333..4444444 100644
         .execute(&db)
         .await
         .unwrap();
-        one.admit("o/r", "s-1", "a1").await.unwrap();
+        assert_eq!(sloppod_db::pushes::purge_sources(&db).await.unwrap(), 1);
         let left: i64 =
             sqlx::query_scalar("select count(*) from branch_push_sources where branch = 's-4'")
                 .fetch_one(&db)

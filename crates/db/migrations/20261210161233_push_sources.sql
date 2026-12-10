@@ -11,5 +11,5 @@ create table branch_push_sources (
     primary key (repo, branch, from_sha)
 );
 
--- Sources older than a day are dropped on each admission, across every branch.
+-- Sources older than a day are dropped every hour (`pushes::purge_sources`).
 create index branch_push_sources_admitted_at on branch_push_sources (admitted_at);
