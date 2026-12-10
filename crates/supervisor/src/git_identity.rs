@@ -85,7 +85,7 @@ pub async fn resolve(env: &[(String, String)], workdir: &Path) -> Vec<Destinatio
     // The session's own repository is directly in the workspace, others it was given in `repos`.
     for root in [workdir.to_owned(), workdir.join("repos")] {
         if let Some((found, _)) = checkouts::trees(env, &root).await {
-            trees.extend(found);
+            trees.extend(found.into_keys());
         }
     }
     let mut destinations = Vec::new();

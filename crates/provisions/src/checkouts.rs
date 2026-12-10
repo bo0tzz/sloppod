@@ -118,11 +118,13 @@ fn fingerprint(unpushed: &[Checkout]) -> String {
         .iter()
         .map(|c| {
             format!(
-                "{}@{}:{}:{}",
+                "{}@{}:{}:{}:{}:{}",
                 c.path,
                 c.head.as_deref().unwrap_or("-"),
                 c.uncommitted,
-                c.unpushed
+                c.unpushed,
+                c.branches.join("|"),
+                c.stashes
             )
         })
         .collect::<Vec<_>>()
@@ -141,6 +143,23 @@ fn nudge_text(unpushed: &[Checkout]) -> String {
                 0 => {}
                 1 => parts.push("a commit on no remote".to_owned()),
                 n => parts.push(format!("{n} commits on no remote")),
+            }
+            if !c.branches.is_empty() {
+                let names: Vec<String> = c.branches.iter().map(|b| format!("`{b}`")).collect();
+                let word = if names.len() == 1 {
+                    "branch"
+                } else {
+                    "branches"
+                };
+                parts.push(format!(
+                    "{word} {} not checked out, with commits on no remote",
+                    names.join(", ")
+                ));
+            }
+            match c.stashes {
+                0 => {}
+                1 => parts.push("a stash entry".to_owned()),
+                n => parts.push(format!("{n} stash entries")),
             }
             format!("`{}` ({})", c.path, parts.join(", "))
         })
@@ -164,6 +183,8 @@ mod tests {
             head: Some(head.to_owned()),
             uncommitted,
             unpushed,
+            branches: Vec::new(),
+            stashes: 0,
         }
     }
 
@@ -173,6 +194,28 @@ mod tests {
         assert_eq!(dirty, fingerprint(&[checkout("repo", "abc", true, 0)]));
         assert_ne!(dirty, fingerprint(&[checkout("repo", "def", true, 1)]));
         assert_ne!(dirty, fingerprint(&[checkout("repo", "abc", false, 1)]));
+        let stashed = Checkout {
+            stashes: 1,
+            ..checkout("repo", "abc", true, 0)
+        };
+        assert_ne!(dirty, fingerprint(std::slice::from_ref(&stashed)));
+        let branched = Checkout {
+            branches: vec!["side".to_owned()],
+            ..stashed.clone()
+        };
+        assert_ne!(fingerprint(&[stashed]), fingerprint(&[branched]));
+    }
+
+    #[test]
+    fn the_nudge_names_branches_not_checked_out_and_stashes() {
+        let text = nudge_text(&[Checkout {
+            branches: vec!["a".to_owned(), "b".to_owned()],
+            stashes: 2,
+            ..checkout("repo", "abc", false, 0)
+        }]);
+        assert!(text.contains(
+            "`repo` (branches `a`, `b` not checked out, with commits on no remote, 2 stash entries)"
+        ), "{text}");
     }
 
     #[test]
