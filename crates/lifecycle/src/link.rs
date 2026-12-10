@@ -956,6 +956,26 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             } => {
                 crate::sealed::written(&state, session_id, id, replaced, error).await;
             }
+            FromSupervisor::InstallTools { id, request } => {
+                let (state, agent) = (state.clone(), agent.clone());
+                tokio::spawn(async move {
+                    let (tools, error) = match crate::tool_store::install(
+                        &sloppod_base::locks::LOCKS,
+                        &state.db,
+                        state.placement.as_ref(),
+                        &request,
+                    )
+                    .await
+                    {
+                        Ok(tools) => (tools, None),
+                        Err(e) => {
+                            tracing::warn!(session = %session_id, error = %e, "installing tools into the store");
+                            (Vec::new(), Some(e))
+                        }
+                    };
+                    agent.tools_installed(id, tools, error);
+                });
+            }
             FromSupervisor::StreamFailed { id, reason } => {
                 state.dialbacks.failed(id, session_id, reason);
             }

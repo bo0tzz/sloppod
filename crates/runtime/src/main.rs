@@ -190,13 +190,29 @@ async fn main() -> anyhow::Result<()> {
         port: config.authz_listen.port(),
     };
 
-    let placement = Arc::new(placement::AgentSandbox::new(
+    let mut placement = placement::AgentSandbox::new(
         kube.clone(),
         &config.namespace,
         config.session_service_account.clone(),
         config.session_image_pull_policy.clone(),
         pods.clone(),
-    ));
+    );
+    if let (Some(claim), Some(cache_claim)) =
+        (&config.tool_store_claim, &config.tool_store_cache_claim)
+    {
+        placement = placement.with_tool_store(sloppod_base::tool_store::Installer::new(
+            kube.clone(),
+            &config.namespace,
+            sloppod_base::tool_store::Settings {
+                claim: claim.clone(),
+                cache_claim: cache_claim.clone(),
+                image: config.session_image.clone(),
+                pull_policy: config.session_image_pull_policy.clone(),
+                service_account: config.session_service_account.clone(),
+            },
+        ));
+    }
+    let placement = Arc::new(placement);
 
     // The runtime's own addresses, which servers an owner names can't point back at.
     let own: Vec<std::net::IpAddr> = [Some(cluster_ip), config.pod_ip]

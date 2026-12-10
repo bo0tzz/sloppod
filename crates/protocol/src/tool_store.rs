@@ -1,0 +1,452 @@
+//! The tool store (ADR 12): what a session asks its installer for over the supervisor link, what the runtime has the
+//! installer do, and what comes of each tool. The installer never installs from a session's `mise.lock`: it locks the
+//! requested versions itself and refuses a tool whose entry in the session's lock disagrees with its own.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The backends whose tools the store takes: they lock a URL and checksum per platform, or (rust) a version rustup
+/// checks against its channel manifest. Others (`npm:`, `cargo:`, `go:`, `pipx:`, `http:`, plugins) keep installing
+/// into the session's own volume.
+pub const BACKENDS: &[&str] = &["aqua", "github", "core"];
+
+/// Rust's backend: its lock entry is only a version, and the installer also adds the components and targets the
+/// session's `rust-toolchain.toml` lists.
+pub const RUST: &str = "core:rust";
+
+/// The supervisor's subcommand that runs the installer, in the pod the runtime starts for it.
+pub const INSTALL_COMMAND: &str = "install-tools";
+/// The environment variable that carries the installer's [`InstallJob`], as JSON.
+pub const JOB_ENV: &str = "SLOPPOD_INSTALL_JOB";
+/// What starts the installer's answer on its standard output: a line of this and the outcomes as a JSON list.
+pub const ANSWER_PREFIX: &str = "sloppod-tool-store-answer: ";
+/// Where in the store the installer keeps what isn't mise's: what each entry was installed from (`records`), and the
+/// rustup binary rustup's proxies are links to (`bin/rustup`).
+pub const OWN_DIR: &str = ".sloppod";
+/// Where in the store rust's toolchains are: the installer's `RUSTUP_HOME`.
+pub const RUSTUP_DIR: &str = ".rustup";
+
+/// A session's request: its files as they are, which the runtime reads only for the tools and locked versions it asks
+/// for, never for settings or tool options to install with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallRequest {
+    pub mise_toml: String,
+    pub mise_lock: String,
+    /// mise's name for the session's platform, e.g. `linux-x64`.
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_toolchain: Option<String>,
+}
+
+/// What came of one tool of a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutcome {
+    /// The tool as the session's `mise.toml` names it, e.g. `jq` or `github:cli/cli`.
+    pub tool: String,
+    /// The version its lock asks for, when it asks for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(flatten)]
+    pub result: ToolResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ToolResult {
+    /// Installed into the store now.
+    Installed,
+    /// The store had it, installed from what the installer's lock still names.
+    InStore,
+    Refused {
+        reason: Refusal,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// The session's lock has no entry (or none for its platform) for it.
+    NotLocked,
+    /// The session's lock entry differs from the installer's own lock of the same version.
+    LockDisagrees,
+    /// The store's entry was installed from another URL or checksum than upstream names now.
+    StoreDiffers,
+    /// A backend, tool options or platform the store doesn't take.
+    Unsupported,
+    /// Locking, downloading, the provenance check or installing failed.
+    Failed,
+}
+
+impl ToolOutcome {
+    pub fn refused(
+        tool: &str,
+        version: Option<&str>,
+        reason: Refusal,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            version: version.map(str::to_owned),
+            result: ToolResult::Refused {
+                reason,
+                detail: detail.into(),
+            },
+        }
+    }
+}
+
+/// What the runtime has the installer do: the tools and versions to install, each with the session's lock entry for
+/// them to check against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallJob {
+    pub platform: String,
+    pub tools: Vec<Wanted>,
+    /// From the session's `rust-toolchain.toml`, for the rust versions among `tools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust_components: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wanted {
+    pub tool: String,
+    /// The session's lock entry for it.
+    pub entry: LockEntry,
+}
+
+/// What of a lock entry the installer compares, for one platform; `url_api`, `checksum_source` and `provenance` aren't
+/// compared, and `provenance` is checked as the installer installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockEntry {
+    pub backend: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+    /// Tool options (`asset_pattern`, `bin`, ...), which change what's installed but not where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+}
+
+/// A lock entry as `mise.lock` has it, before it's known to name a backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEntry {
+    pub backend: Option<String>,
+    pub version: String,
+    pub url: Option<String>,
+    pub checksum: Option<String>,
+    pub options: Option<Value>,
+}
+
+impl RawEntry {
+    pub fn entry(&self) -> Option<LockEntry> {
+        Some(LockEntry {
+            backend: self.backend.clone()?,
+            version: self.version.clone(),
+            url: self.url.clone(),
+            checksum: self.checksum.clone(),
+            options: self.options.clone(),
+        })
+    }
+}
+
+/// A `mise.lock`'s entries for `platform`, by the tool name they're under. An entry's platform part is a table
+/// `"platforms.<platform>"` in it, or `<platform>` in a `platforms` table.
+pub fn lock_entries(lock: &str, platform: &str) -> Result<BTreeMap<String, Vec<RawEntry>>, String> {
+    let lock: toml::Table =
+        toml::from_str(lock).map_err(|e| format!("mise.lock doesn't parse: {e}"))?;
+    let mut out = BTreeMap::new();
+    let Some(tools) = lock.get("tools") else {
+        return Ok(out);
+    };
+    let tools = tools
+        .as_table()
+        .ok_or("mise.lock's `tools` isn't a table")?;
+    for (name, entries) in tools {
+        let entries = match entries {
+            toml::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),
+            one @ toml::Value::Table(_) => vec![one],
+            _ => return Err(format!("mise.lock's entry for {name} isn't a table")),
+        };
+        let mut parsed = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .as_table()
+                .ok_or_else(|| format!("mise.lock's entry for {name} isn't a table"))?;
+            let Some(version) = entry.get("version").and_then(|v| v.as_str()) else {
+                return Err(format!("mise.lock's entry for {name} has no version"));
+            };
+            let platform_part = entry
+                .get(&format!("platforms.{platform}"))
+                .or_else(|| entry.get("platforms").and_then(|p| p.get(platform)));
+            let field = |key: &str| {
+                platform_part
+                    .and_then(|p| p.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            };
+            let options = entry
+                .get("options")
+                .filter(|o| o.as_table().is_none_or(|t| !t.is_empty()))
+                .map(|o| serde_json::to_value(o).unwrap_or(Value::Null));
+            parsed.push(RawEntry {
+                backend: entry
+                    .get("backend")
+                    .and_then(|b| b.as_str())
+                    .map(str::to_owned),
+                version: version.to_owned(),
+                url: field("url"),
+                checksum: field("checksum"),
+                options,
+            });
+        }
+        out.insert(name.clone(), parsed);
+    }
+    Ok(out)
+}
+
+/// How the installer's own lock entry and the session's differ, field by field; empty when they agree.
+pub fn disagreements(own: &LockEntry, session: &LockEntry) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut compare = |field: &str, own: Option<String>, session: Option<String>| {
+        if own != session {
+            let show = |v: Option<String>| v.unwrap_or_else(|| "nothing".to_owned());
+            out.push(format!(
+                "{field}: the session's lock has {}, upstream {}",
+                show(session),
+                show(own)
+            ));
+        }
+    };
+    compare(
+        "backend",
+        Some(own.backend.clone()),
+        Some(session.backend.clone()),
+    );
+    compare(
+        "version",
+        Some(own.version.clone()),
+        Some(session.version.clone()),
+    );
+    compare("url", own.url.clone(), session.url.clone());
+    compare("checksum", own.checksum.clone(), session.checksum.clone());
+    compare(
+        "options",
+        own.options.as_ref().map(Value::to_string),
+        session.options.as_ref().map(Value::to_string),
+    );
+    out
+}
+
+/// The backend part of a tool or backend name (`github` of `github:cli/cli`), if it names one.
+pub fn backend_kind(name: &str) -> Option<&str> {
+    name.split_once(':').map(|(kind, _)| kind)
+}
+
+/// Whether the store takes tools of this backend, e.g. `aqua:jqlang/jq`. A backend with options in brackets
+/// (`github:cli/cli[bin=gh]`) isn't taken: options don't change the store's path.
+pub fn supported_backend(backend: &str) -> bool {
+    backend_kind(backend).is_some_and(|kind| BACKENDS.contains(&kind))
+        && backend
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+}
+
+/// Whether a version is one the installer passes to mise as it is: an exact version, not a prefix, path or reference.
+pub fn plain_version(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.+".contains(c))
+        && !version.contains(':')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCK: &str = r#"
+lockfile_version = 4
+
+[[tools.jq]]
+version = "1.7.1"
+backend = "aqua:jqlang/jq"
+
+[tools.jq."platforms.linux-x64"]
+checksum = "sha256:aaa"
+url = "https://example.com/jq-linux-x64"
+url_api = "https://api.example.com/1"
+checksum_source = "mise-versions"
+provenance = "github-attestations"
+
+[[tools.ripgrep]]
+version = "14.1.1"
+backend = "github:BurntSushi/ripgrep"
+options = { asset_pattern = "*i686*" }
+
+[tools.ripgrep.platforms.linux-x64]
+checksum = "sha256:bbb"
+url = "https://example.com/rg"
+
+[[tools.rust]]
+version = "1.90.0"
+backend = "core:rust"
+"#;
+
+    #[test]
+    fn reads_each_entry_for_the_platform() {
+        let entries = lock_entries(LOCK, "linux-x64").unwrap();
+        let jq = &entries["jq"][0];
+        assert_eq!(jq.backend.as_deref(), Some("aqua:jqlang/jq"));
+        assert_eq!(jq.url.as_deref(), Some("https://example.com/jq-linux-x64"));
+        assert_eq!(jq.checksum.as_deref(), Some("sha256:aaa"));
+        assert_eq!(jq.options, None);
+        let rg = &entries["ripgrep"][0];
+        assert_eq!(
+            rg.checksum.as_deref(),
+            Some("sha256:bbb"),
+            "nested platforms tables"
+        );
+        assert_eq!(
+            rg.options,
+            Some(serde_json::json!({"asset_pattern": "*i686*"}))
+        );
+        let rust = &entries["rust"][0];
+        assert_eq!((rust.url.as_ref(), rust.version.as_str()), (None, "1.90.0"));
+        let other = lock_entries(LOCK, "macos-arm64").unwrap();
+        assert_eq!(
+            other["jq"][0].url, None,
+            "nothing for a platform it doesn't lock"
+        );
+    }
+
+    #[test]
+    fn entries_that_differ_only_in_what_isnt_compared_agree() {
+        let own = lock_entries(LOCK, "linux-x64").unwrap()["jq"][0]
+            .entry()
+            .unwrap();
+        let session = LOCK
+            .replace("https://api.example.com/1", "https://elsewhere")
+            .replace("mise-versions", "github")
+            .replace("github-attestations", "none");
+        let session = lock_entries(&session, "linux-x64").unwrap()["jq"][0]
+            .entry()
+            .unwrap();
+        assert!(disagreements(&own, &session).is_empty());
+    }
+
+    #[test]
+    fn a_changed_url_checksum_or_options_disagrees() {
+        let own = lock_entries(LOCK, "linux-x64").unwrap();
+        for (from, to, field) in [
+            (
+                "https://example.com/jq-linux-x64",
+                "https://evil.example/jq",
+                "url",
+            ),
+            ("sha256:aaa", "sha256:fff", "checksum"),
+        ] {
+            let session = lock_entries(&LOCK.replace(from, to), "linux-x64").unwrap();
+            let found = disagreements(
+                &own["jq"][0].entry().unwrap(),
+                &session["jq"][0].entry().unwrap(),
+            );
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with(field), "{found:?}");
+        }
+        let mut plain = own["ripgrep"][0].entry().unwrap();
+        plain.options = None;
+        let found = disagreements(&plain, &own["ripgrep"][0].entry().unwrap());
+        assert!(found[0].starts_with("options"), "{found:?}");
+    }
+
+    #[test]
+    fn only_the_stores_backends_and_plain_versions_are_taken() {
+        assert!(supported_backend("aqua:jqlang/jq"));
+        assert!(supported_backend("github:cli/cli"));
+        assert!(supported_backend("core:node"));
+        for backend in [
+            "npm:prettier",
+            "cargo:ripgrep",
+            "http:tool",
+            "github:cli/cli[bin=gh]",
+            "jq",
+        ] {
+            assert!(!supported_backend(backend), "{backend}");
+        }
+        assert!(plain_version("1.7.1"));
+        assert!(plain_version("2.0.0-rc.1+build"));
+        for version in ["", "latest\"", "ref:main", "path:/x", "../1", "1 2"] {
+            assert!(!plain_version(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn outcomes_say_what_came_of_each_tool() {
+        let refused = ToolOutcome::refused("jq", Some("1.7.1"), Refusal::LockDisagrees, "url");
+        let json = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"tool": "jq", "version": "1.7.1", "result": "refused", "reason": "lock_disagrees", "detail": "url"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolOutcome>(json).unwrap(),
+            refused
+        );
+    }
+
+    #[test]
+    fn a_request_and_its_answer_cross_the_link() {
+        use crate::link::{FromSupervisor, ToSupervisor};
+        let id = uuid::Uuid::nil();
+        let ask = FromSupervisor::InstallTools {
+            id,
+            request: InstallRequest {
+                mise_toml: "[tools]\njq = \"1.7\"\n".into(),
+                mise_lock: LOCK.into(),
+                platform: "linux-x64".into(),
+                rust_toolchain: None,
+            },
+        };
+        let wire = serde_json::to_value(&ask).unwrap();
+        assert_eq!(wire["type"], "install_tools");
+        assert_eq!(wire["platform"], "linux-x64");
+        assert!(wire.get("rust_toolchain").is_none());
+        let FromSupervisor::InstallTools { id: back, request } =
+            serde_json::from_value(wire).unwrap()
+        else {
+            panic!("not a request");
+        };
+        assert_eq!((back, request.mise_lock.as_str()), (id, LOCK));
+
+        let answer = ToSupervisor::ToolsInstalled {
+            id,
+            tools: vec![ToolOutcome {
+                tool: "jq".into(),
+                version: Some("1.7.1".into()),
+                result: ToolResult::Installed,
+            }],
+            error: None,
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "tools_installed", "id": id, "tools": [{"tool": "jq", "version": "1.7.1", "result": "installed"}]})
+        );
+        let ToSupervisor::ToolsInstalled { tools, error, .. } =
+            serde_json::from_value(wire).unwrap()
+        else {
+            panic!("not an answer");
+        };
+        assert_eq!((tools.len(), error), (1, None));
+    }
+}

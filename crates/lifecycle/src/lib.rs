@@ -18,6 +18,7 @@ pub mod starting;
 pub mod storage;
 pub mod subsessions;
 pub mod telemetry;
+pub mod tool_store;
 pub mod transcripts;
 
 // The paths the modules had in the runtime, where they were written.

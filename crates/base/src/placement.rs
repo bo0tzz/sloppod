@@ -94,6 +94,8 @@ pub struct AgentSandbox {
     claims: Api<k8s_openapi::api::core::v1::PersistentVolumeClaim>,
     service_account: String,
     pull_policy: String,
+    /// The tool store's installer (ADR 12), where the chart provisions a store.
+    tool_store: Option<crate::tool_store::Installer>,
     /// What's known of session pods, e.g. whether one can't be scheduled.
     index: crate::pods::PodIndex,
 }
@@ -115,7 +117,14 @@ impl AgentSandbox {
             service_account,
             pull_policy,
             index,
+            tool_store: None,
         }
+    }
+
+    /// With the tool store's installer (ADR 12).
+    pub fn with_tool_store(mut self, installer: crate::tool_store::Installer) -> Self {
+        self.tool_store = Some(installer);
+        self
     }
 }
 
@@ -237,6 +246,15 @@ impl PlacementBackend for AgentSandbox {
             .await
             .map_err(err)?;
         Ok(())
+    }
+
+    async fn run_installer(&self, job: &str) -> Result<String> {
+        match &self.tool_store {
+            Some(installer) => installer.run(job).await,
+            None => Err(Error::new(
+                "the runtime has no tool store (the chart's `toolStore.enabled`)",
+            )),
+        }
     }
 
     /// Whether the session's Sandbox and its claim are both gone (#478). A Sandbox being deleted still answers, and a

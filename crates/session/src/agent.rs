@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use sloppod_base::api_error::{ApiError, ErrorKind};
 use sloppod_protocol::link::{AgentReady, GitIdentities, StreamTarget, ToSupervisor};
+use sloppod_protocol::tool_store::ToolOutcome;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -179,6 +180,13 @@ impl AgentConn {
 
     pub fn resync_transcript(&self, name: String) {
         let _ = self.tx.send(ToSupervisor::ResyncTranscript { name });
+    }
+
+    /// Answers the supervisor's `InstallTools` (ADR 12).
+    pub fn tools_installed(&self, id: Uuid, tools: Vec<ToolOutcome>, error: Option<String>) {
+        let _ = self
+            .tx
+            .send(ToSupervisor::ToolsInstalled { id, tools, error });
     }
 
     /// Takes over a request an earlier link sent the agent, so its answer still reaches someone.

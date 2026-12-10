@@ -4175,6 +4175,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sloppod-contracts",
+ "sloppod-protocol",
  "sqlx",
  "tokio",
  "tracing",
@@ -4333,6 +4334,7 @@ dependencies = [
  "sloppod-work",
  "sqlx",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "url",
  "uuid",
@@ -4403,6 +4405,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sloppod-contracts",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
 ]
 
@@ -4582,6 +4585,7 @@ dependencies = [
  "sloppod-protocol",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "uuid",

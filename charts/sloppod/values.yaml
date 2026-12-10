@@ -186,6 +186,18 @@ networkPolicy:
   enabled: true
   httpFrom: [cluster, ingress]
 
+# The tool store (ADR 12): one volume of the tools sessions' mise.toml files ask for, installed once for every session.
+# Only the runtime's installer writes it, one install at a time, from its own lock of the versions a session asks for;
+# sessions will mount it read-only. It needs ReadWriteMany storage, such as CephFS (Rook's `ceph-filesystem`); the
+# installer's download cache sits on the same class. Off by default.
+toolStore:
+  enabled: false
+  # Empty for the cluster's default StorageClass.
+  storageClass: ""
+  size: 50Gi
+  cache:
+    size: 20Gi
+
 # The LiteLLM operator (home-operations/litellm-operator, #461): sessions are offered the models of the LiteLLMProxy
 # resources in these namespaces, and each session on one gets a LiteLLMVirtualKey of its own in the release's
 # namespace. Left unset, it's the release's own namespace; `[]` leaves the operator alone. Where the operator isn't

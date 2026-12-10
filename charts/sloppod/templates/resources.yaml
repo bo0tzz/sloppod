@@ -74,6 +74,15 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch, delete, deletecollection]
+  {{- if .Values.toolStore.enabled }}
+  # The tool store's installer runs as a Job of its own, whose log holds its answer (ADR 12).
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, create, delete]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  {{- end }}
   - apiGroups: [""]
     resources: [services]
     verbs: [get]
@@ -190,4 +199,38 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "sloppod.serviceAccountName" $ }}
     namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- if .Values.toolStore.enabled }}
+---
+# The tool store (ADR 12): only the runtime's installer mounts it read-write; sessions will mount it read-only.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sloppod.fullname" . }}-tool-store
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteMany]
+  {{- with .Values.toolStore.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.toolStore.size | quote }}
+---
+# The installer's own download cache, which no session mounts.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "sloppod.fullname" . }}-tool-store-cache
+  labels:
+    {{- include "sloppod.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadWriteMany]
+  {{- with .Values.toolStore.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.toolStore.cache.size | quote }}
 {{- end }}

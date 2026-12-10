@@ -472,6 +472,29 @@ An authorization server that takes neither a client ID metadata document nor dyn
 Tokens are refreshed only when a session needs one.
 When a sign-in lapses (its refresh token was revoked or expired), the owner sees it in Settings and on the dashboard, and sessions are told to ask them to sign in again.
 
+## The tool store (optional)
+
+The tool store ([ADR 12](adr/0012-tooling-via-mise.md)) is one volume of the tools sessions' `mise.toml` files ask for, so each tool and version is downloaded and installed once for every session rather than once per session.
+Only the runtime's installer writes it: on a session's request it runs a Job (`sloppod-tool-install-…`, with the session image) that mounts the store read-write, one at a time across the runtime's replicas.
+The installer locks the requested versions itself, from mise's registry and upstream, and refuses a tool whose entry in the session's `mise.lock` disagrees, so one session can't poison a tool for the others.
+It takes aqua, `github:` and core tools (node, rust and the like) without tool options; others keep installing into the session's own volume.
+Sessions don't use the store yet.
+
+It's off by default.
+Turn it on with ReadWriteMany storage, since sessions on every node will mount it:
+
+```yaml
+toolStore:
+  enabled: true
+  storageClass: ceph-filesystem   # Rook's CephFS class; empty for the cluster's default
+  size: 50Gi
+  cache:
+    size: 20Gi                    # the installer's own download cache, on the same class
+```
+
+The chart then makes both claims and grants the runtime `get`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
+If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
+
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):
