@@ -945,6 +945,21 @@ pub trait AgentAdapter: Send + Sync {
     fn refuses_skill(&self, _skill: &Skill) -> Option<String> {
         None
     }
+    /// How much of a metric its OpenTelemetry export (#487) the runtime passes on to the deployment's store, by the
+    /// metric's name: all of it unless the agent exports more than is worth keeping a series of per session.
+    fn exported_metric(&self, _name: &str) -> MetricExport {
+        MetricExport::Whole
+    }
+}
+
+/// What the runtime passes on of one of an agent's metrics ([`AgentAdapter::exported_metric`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricExport {
+    Whole,
+    /// A histogram's sum and count without its buckets, each of which a store keeps as a series of its own; other
+    /// metrics whole.
+    Totals,
+    Dropped,
 }
 
 /// A skill in the open Agent Skills format (#403): the files of a directory named after it, `SKILL.md` among them,

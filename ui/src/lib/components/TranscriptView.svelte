@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { editableMessage, editFolds, type MessageItem, type ToolItem, type TranscriptItem } from '#lib/acp/transcript.svelte.ts';
+  import { editableMessage, editFolds, writingCalls, type MessageItem, type ToolItem, type TranscriptItem } from '#lib/acp/transcript.svelte.ts';
   import { SvelteSet } from 'svelte/reactivity';
   import type { Highlight, SecretRequest, Shown } from '#lib/api.ts';
   import { clipboardCards } from '#lib/clipboard.ts';
@@ -19,6 +19,7 @@
   import ToolCallView from './ToolCallView.svelte';
   import ToolFold from './ToolFold.svelte';
   import TranscriptView from './TranscriptView.svelte';
+  import WritingCalls from './WritingCalls.svelte';
 
   let {
     items,
@@ -106,6 +107,11 @@
   /** The edited messages whose earlier versions are shown, by key: folded again by default. */
   const unfolded = new SvelteSet<string>();
   const editable = $derived(onEdit ? editableMessage(items) : null);
+  /** The calls of the response the model is writing; none while one of them waits on the user instead. */
+  const writing = $derived.by(() => {
+    const calls = running ? writingCalls(items) : [];
+    return calls.some((call) => awaiting.has(call.toolCallId)) ? [] : calls;
+  });
 
   /**
    * What's drawn: each item as it is, except that a run with two or more tool calls folds into one block (#446). A run is
@@ -256,6 +262,9 @@
       {/if}
     </div>
   {/each}
+  {#if writing.length > 0}
+    <WritingCalls calls={writing} />
+  {/if}
   <!-- An open request no call in the transcript claims (an agent that doesn't pass results on) still shows, after it. -->
   {#if onSeal && onDecline}
     {#each secrets.unmatched.filter((request) => request.state === 'open') as request (request.id)}
