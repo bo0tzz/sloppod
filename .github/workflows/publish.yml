@@ -86,6 +86,8 @@ jobs:
           cache-from: |
             type=gha,scope=runtime
             type=gha,scope=session
+          # mode=max for both: blobs are stored by digest, shared between scopes, so the session scope's max only adds the
+          # layers of the stages the runtime doesn't build (memini), and min would rebuild those.
           cache-to: type=gha,mode=max,scope=session
 
   chart:
