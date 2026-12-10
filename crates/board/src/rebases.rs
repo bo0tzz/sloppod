@@ -942,8 +942,29 @@ index 3333333..4444444 100644
                     .unwrap()
             }
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!admitting.is_finished(), "the branch's row should hold it");
+        // Commit only once Postgres shows the admission waiting on the older transaction, so it has started.
+        let older_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *older)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "select exists (select 1 from pg_stat_activity where $1 = any(pg_blocking_pids(pid)))",
+                )
+                .bind(older_pid)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the admission should wait on the older replica's transaction");
+        assert!(!admitting.is_finished());
         older.commit().await.unwrap();
         admitting.await.unwrap();
         // The older replica's push may land on any commit, so it still holds a merge at `a1` off.
