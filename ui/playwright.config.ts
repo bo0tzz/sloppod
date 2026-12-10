@@ -12,6 +12,7 @@ export default defineConfig({
   // No retries: a test that fails sometimes is a test to fix, and a retry hides it.
   retries: 0,
   fullyParallel: true,
+  globalSetup: './tests/system-libraries.ts',
   timeout: 45_000,
   expect: { timeout: 15_000 },
   reporter: [['list']],

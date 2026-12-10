@@ -36,17 +36,29 @@ runs:
       with:
         path: ui/node_modules
         key: ${{ steps.modules.outputs.cache-primary-key }}
+    # The system libraries a cache can't hold, in the background: they take 10-35s, mostly apt, and the tests' build
+    # takes about as long. Playwright's tests wait for them (ui/tests/system-libraries.ts); anything else that needs
+    # them waits for `$SLOPPOD_SYSTEM_LIBRARIES.status` itself.
+    - if: inputs.browser != ''
+      shell: bash
+      working-directory: ui
+      env:
+        BROWSER: ${{ inputs.browser }}
+      run: |
+        at="$RUNNER_TEMP/system-libraries"
+        nohup sh -c 'npx playwright install-deps "$BROWSER" > "$1.log" 2>&1; echo $? > "$1.status"' sh "$at" > /dev/null 2>&1 &
+        echo "SLOPPOD_SYSTEM_LIBRARIES=$at" >> "$GITHUB_ENV"
     - id: browser
       if: inputs.browser != ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/ms-playwright
         key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.playwright }}-${{ inputs.browser }}
-    # With the browser restored this only installs its system libraries, which a cache can't hold.
+    # A no-op when the browser was restored.
     - if: inputs.browser != ''
       shell: bash
       working-directory: ui
-      run: npx playwright install --with-deps ${{ inputs.browser }}
+      run: npx playwright install ${{ inputs.browser }}
     - if: inputs.browser != '' && steps.browser.outputs.cache-hit != 'true' && steps.keys.outputs.save == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

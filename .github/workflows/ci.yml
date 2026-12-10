@@ -167,6 +167,13 @@ jobs:
         run: |
           # In the background, with its output in a file: the step ends while it runs.
           nohup sh -c 'dev/up.sh > "$RUNNER_TEMP/up.log" 2>&1; echo $? > "$RUNNER_TEMP/up.status"' > /dev/null 2>&1 &
+      # The preview step's browser half (dev/e2e-browser.mjs) runs the UI's Playwright. Its system libraries install
+      # in the background, and the end-to-end step waits for them.
+      - name: Install Playwright's Chromium
+        if: env.E2E == 'true'
+        uses: ./.github/actions/ui-deps
+        with:
+          browser: chromium
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -249,18 +256,15 @@ jobs:
           cat "$RUNNER_TEMP/up.log"
           [ "$(cat "$RUNNER_TEMP/up.status")" = 0 ]
           dev/deploy.sh
-      # The preview step's browser half (dev/e2e-browser.mjs) runs the UI's Playwright.
-      - name: Install Playwright's Chromium
-        if: env.E2E == 'true'
-        uses: ./.github/actions/ui-deps
-        with:
-          browser: chromium
       - name: End-to-end tests
         if: env.E2E == 'true'
         env:
           SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
           SLOPPOD_E2E_BROWSER: 1
-        run: dev/e2e.sh
+        run: |
+          while [ ! -f "$SLOPPOD_SYSTEM_LIBRARIES.status" ]; do sleep 1; done
+          [ "$(cat "$SLOPPOD_SYSTEM_LIBRARIES.status")" = 0 ] || { cat "$SLOPPOD_SYSTEM_LIBRARIES.log"; exit 1; }
+          dev/e2e.sh
       - name: What the cluster was doing
         if: failure() && env.E2E == 'true'
         run: |
