@@ -54,7 +54,7 @@ use sloppod_enforcer::{self as enforcer, tls};
 use sloppod_github as github;
 use sloppod_lifecycle::{
     endpoint, inference, lifecycle, link, litellm, room, sent_links, starting, storage,
-    subsessions, telemetry,
+    subsessions, telemetry, transcripts,
 };
 use sloppod_observe::{config, events, traces};
 use sloppod_proposals::{proposals, reviews};
@@ -457,6 +457,12 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::LitellmSpend,
         Duration::from_secs(300),
         |state, lease| async move { spend::poll(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::Transcripts,
+        Duration::from_secs(60),
+        |state, lease| async move { transcripts::sweep(&state.db, state.blobs.as_ref(), &lease).await },
     );
     jobs::every(
         &state,

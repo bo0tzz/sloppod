@@ -30,6 +30,7 @@ use crate::placement::WORKDIR;
 use crate::session::{CONTAINER_END_NEWS_FOR, Hub};
 use crate::traces::StartStage;
 use crate::{AppState, db};
+use sloppod_db::transcripts;
 
 pub use sloppod_session::agent::{AgentConn, RpcError, from_agent};
 pub use sloppod_state::identity::authenticate;
@@ -100,31 +101,31 @@ pub async fn transcript(
     if !sloppod_protocol::link::is_transcript_file_name(&name) {
         return (StatusCode::BAD_REQUEST, "not a transcript file name").into_response();
     }
-    let len = match db::transcript_len(&state.db, session, &name).await {
-        Ok(Some(len)) => len,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    let chunks = futures::stream::try_unfold(0, move |offset| {
-        let (state, name) = (state.clone(), name.clone());
-        async move {
-            if offset >= len {
-                return Ok(None);
-            }
-            let chunk =
-                db::transcript_chunk(&state.db, session, &name, offset, TRANSCRIPT_CHUNK).await?;
-            if chunk.is_empty() {
-                return Ok(None);
-            }
-            let next = offset + chunk.len() as i64;
-            Ok::<_, sqlx::Error>(Some((bytes::Bytes::from(chunk), next)))
-        }
-    });
+    let reader =
+        match crate::transcripts::Reader::open(&state.db, &state.blobs, session, &name).await {
+            Ok(Some(reader)) => reader,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
     (
-        [(axum::http::header::CONTENT_LENGTH, len.to_string())],
-        Body::from_stream(chunks),
+        [(axum::http::header::CONTENT_LENGTH, reader.len().to_string())],
+        Body::from_stream(transcript_stream(reader)),
     )
         .into_response()
+}
+
+/// A transcript file, read a chunk at a time, from the database or the blob store.
+pub fn transcript_stream(
+    reader: crate::transcripts::Reader,
+) -> impl futures::Stream<Item = anyhow::Result<bytes::Bytes>> {
+    futures::stream::try_unfold((reader, 0), move |(mut reader, offset)| async move {
+        if offset >= reader.len() {
+            return Ok(None);
+        }
+        let chunk = reader.read(offset, TRANSCRIPT_CHUNK).await?;
+        let next = offset + chunk.len() as i64;
+        Ok(Some((bytes::Bytes::from(chunk), (reader, next))))
+    })
 }
 
 /// Who the session's commits are by (ADR 29): whoever it acts as on each repository. That's the owner's GitHub App,
@@ -233,7 +234,7 @@ async fn launch_for(
     )
     .await;
     let (transcript, transcript_files) = if fetch_transcript {
-        let files = db::transcript_lens(&state.db, session.id)
+        let files = transcripts::lens(&state.db, session.id)
             .await?
             .into_iter()
             .map(|(name, len)| TranscriptRef {
@@ -243,7 +244,7 @@ async fn launch_for(
             .collect();
         (Vec::new(), files)
     } else {
-        let files = db::transcripts(&state.db, session.id)
+        let files = crate::transcripts::files(&state.db, &state.blobs, session.id)
             .await?
             .into_iter()
             .map(|(name, content)| TranscriptFile {
@@ -666,7 +667,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                         continue;
                     };
                     if let Err(e) =
-                        db::upsert_transcript(&state.db, session_id, &file.name, &content).await
+                        transcripts::replace(&state.db, session_id, &file.name, &content).await
                     {
                         tracing::error!(session = %session_id, error = %e, "storing transcript");
                     }
@@ -879,26 +880,26 @@ pub async fn store_transcript_piece(
     if offset == 0 {
         match replaces {
             Some(total) if total > len => {
-                db::upsert_transcript(db, session, &db::staged_transcript(name), content).await?;
+                transcripts::replace(db, session, &transcripts::staged(name), content).await?;
                 staging.insert(name.to_owned(), total);
             }
             _ => {
                 staging.remove(name);
-                db::upsert_transcript(db, session, name, content).await?;
+                transcripts::replace(db, session, name, content).await?;
             }
         }
         return Ok(true);
     }
     let Some(&total) = staging.get(name) else {
-        return db::append_transcript(db, session, name, offset, content).await;
+        return transcripts::append(db, session, name, offset, content).await;
     };
-    if !db::append_transcript(db, session, &db::staged_transcript(name), offset, content).await? {
+    if !transcripts::append(db, session, &transcripts::staged(name), offset, content).await? {
         staging.remove(name);
         return Ok(false);
     }
     if offset + len >= total {
         staging.remove(name);
-        db::promote_transcript(db, session, name).await?;
+        transcripts::promote(db, session, name).await?;
     }
     Ok(true)
 }

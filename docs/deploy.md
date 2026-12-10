@@ -38,14 +38,33 @@ Each image records what it was built from, and the runtime reports it: a page's 
 - **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below).
   Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`).
   The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise.
-  It keeps the copies of files sessions show the user there (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
-  That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
-  A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
   The access key needs to read, write, list and delete objects in it.
   `dev/blobs.yaml` is a single-node Garage with its bucket and key, for the dev cluster.
+  The bucket holds:
+  - **The agents' raw transcript files** (`transcripts/<session>/<segment>`): Claude Code's JSONL, which a resumed session's pod is given back ([ADR 1](adr/0001-sessions-decoupled-from-directories.md)).
+    The supervisor's syncs go to Postgres first, and a job moves each file's tail onto the bucket in segments of up to 16 MiB once it passes 4 MiB or the file has been idle for 10 minutes.
+    Rows from before this, kept whole in Postgres, move the same way, a batch at a time, after an upgrade.
+    These are not a cache: a session whose segment is gone can't be resumed with its agent's context.
+    **Back the bucket up as you back up Postgres**, and put no lifecycle rule on `transcripts/`.
+    Take the Postgres backup first and the bucket's after it: segments are never rewritten, and the runtime deletes one the database stopped counting (its file was replaced, or its move was cut off) only 7 days later, so a bucket copied after the database, within 7 days, has every segment that database counts on.
+    Bytes moved in between are still in the restored database's tails; their objects stay in the bucket, unused by the restored database, and the runtime moves those bytes again under new keys.
+    Nothing deletes those objects, and don't delete anything under `transcripts/` by hand: another backup or restore point may count on it.
+    A restored database also brings back moves that were under way when it was taken, and the runtime deletes their objects once they're 7 days old, though a later backup may have them as live segments.
+    So when you restore Postgres and you might still want a later backup or restore point after it, copy the bucket first and point the restored runtime at the copy, keeping the original for those.
+    The same 7 days cover a point-in-time restore of Postgres against the bucket as it is: restoring to further back needs the bucket's objects as they were then too (from a bucket backup taken after that point, or versioning that keeps deleted objects that long).
+    They stay as long as the session's row does, deleted and purged sessions included, as they did in Postgres.
+    For size, expect what the `transcripts` table held before (`select pg_size_pretty(sum(octet_length(content))) from transcripts;`) and growing at its rate: a few MB for a short session, tens of MB for a long one.
+    After the move, the table keeps only tails under about 4 MiB per active file, and Postgres frees the space as it vacuums.
+    **Upgrade without overlap:** an older runtime reads a row as the whole file, so no runtime from before this release may run alongside one from it.
+    The chart's `Recreate` strategy does that; a deployment that rolls runtime pods has to stop the old ones first.
+  - **Copies of the files sessions show the user** (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
+    That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
+    A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
 
-  Leave versioning off on the bucket: everything in it is a cache, and with versioning on, every deleted or replaced object stays behind as a noncurrent version.
-  A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and, once shown files are kept, copies of long-archived sessions (`shown/`, e.g. after 30 days).
+  Versioning can stay off: transcript segments are written once and never replaced, and everything else is a cache, so a backup of the bucket covers what versioning would.
+  With versioning on, every deleted or replaced object stays behind as a noncurrent version.
+  A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and copies of long-archived sessions (`shown/`, e.g. after 30 days).
+  Never add one for `transcripts/`.
   S3, MinIO and Garage all take it through the S3 API:
 
   ```sh
@@ -55,6 +74,7 @@ Each image records what it was built from, and the runtime reports it: a page's 
   ```
 
   On a bucket that has to keep versioning on, give both rules `"NoncurrentVersionExpiration": {"NoncurrentDays": 1}`, and a rule with `"Expiration": {"ExpiredObjectDeleteMarker": true}` for the delete markers.
+  Segments of transcripts that were replaced are deleted too, so `transcripts/` can have a rule with only `NoncurrentVersionExpiration`, never `Expiration`.
 - **A default StorageClass** with `ReadWriteOnce` volumes, or set `session.storage.storageClass`.
   Each session gets its own volume.
   Set `allowVolumeExpansion: true` on it so a session's volume can grow before it fills up (#479, below); without it, sessions that run out of room are told so and keep working until they're full.
@@ -183,6 +203,10 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   - Everything else is read as raw JSON, or falls back to a default.
 
   So the previous release survives rows written by the newer one only while the newer one adds no new values to these columns.
+- **Transcripts on the blob store** (`20261210020500_transcript_segments`).
+  A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket.
+  Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them.
+  Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
 - **The shared CiliumEnvoyConfig is rewritten by the runtime that writes it.**
   A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped.
   A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
@@ -462,7 +486,7 @@ What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-
 - **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes.
   A review session that's done goes at once.
 
-In every phase the transcript, proposals and branch stay: they live in the database and on GitHub.
+In every phase the transcript, proposals and branch stay: the searchable history and proposals live in the database, the agent's raw transcript files in the database and the bucket (a tail in Postgres, the rest moved onto the bucket), and branches on GitHub.
 Every 5 minutes the runtime also sets each session's pod and egress right against the database: an active session missing its Sandbox or its policy and listener gets them back, and a parked or stopped one whose pod runs again is suspended (logged as `putting back an active session's pod`, `putting back an active session's egress` and `suspending the pod of a session that's parked or stopped`).
 An hourly sweep removes Sandboxes, volume claims, policies and listeners whose session the database knows and has purged, such as ones whose removal failed, and logs each (`removed the objects of a purged session`).
 Objects of sessions the database doesn't know at all are left alone: started against an empty or restored database, a wrong `sloppod-db` Secret, or one shared with another install in the namespace, every session would look unknown, and removing them would lose their work.
@@ -609,7 +633,7 @@ Those that end something that took a while also record it in `sloppod.event.dura
 The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters.
 A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
 
-Postgres keeps proposals, reviews and transcripts already; these aren't stored there again.
+Postgres keeps proposals, reviews and sessions' searchable history already, and Postgres and the bucket the agents' raw transcripts; these aren't stored again.
 
 Autopilot records each pass of its controller (every minute) for each run going, so a pacing decision can be checked afterwards against what happened: a `sloppod.autopilot.paced` event, about the run rather than a session, counted in `sloppod.events` by `sloppod.credential.id`, `.owner`, `sloppod.pace.waiting_for` and `sloppod.pace.rate_by`.
 The runtime keeps only the last pace of each run, in memory; the events are the history.
