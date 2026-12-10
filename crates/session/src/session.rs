@@ -833,8 +833,9 @@ enum Start {
     /// The first message couldn't be marked as taken, so running it could run it twice: nothing runs, its callers
     /// get an error, and the first message stays stored for the agent's next start.
     Failed(Vec<Queued>),
-    /// Someone stopped the first message's turn before it was sent: it isn't sent, and ends stopped.
-    Cancelled(Vec<Queued>),
+    /// Someone stopped the first message's turn before it was sent: it isn't sent, and ends stopped. What was
+    /// queued behind it, taken to run next as after any turn.
+    Cancelled(Vec<Queued>, Option<(Vec<Queued>, Option<Uuid>)>),
 }
 
 /// Why a session couldn't be parked.
@@ -2088,9 +2089,9 @@ impl Hub {
                             tracing::error!(session = %id, error = %e, "clearing a stopped first message");
                         }
                         self.release(id, &mut state, held).await;
-                        state.turn_running = false;
-                        self.set_phase(id, Phase::Idle).await;
-                        Start::Cancelled(queued)
+                        live.end_work(&mut state);
+                        let next = self.take_queue_to_run(id, &mut state).await;
+                        Start::Cancelled(queued, next)
                     }
                     (Some(agent_session_id), true) => {
                         let agent_session_id = agent_session_id.clone();
@@ -2155,10 +2156,11 @@ impl Hub {
                     }
                     return;
                 }
-                Start::Cancelled(queued) => {
+                Start::Cancelled(queued, next) => {
                     for reply in queued.into_iter().filter_map(|q| q.reply) {
                         let _ = reply.send(Ok(json!({"stopReason": "cancelled"})));
                     }
+                    self.run_taken(id, &taken_for, next).await;
                     return;
                 }
                 Start::Failed(queued) => {

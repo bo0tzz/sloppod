@@ -153,8 +153,11 @@ impl Uploads {
             return Ok(None);
         }
         let partial = self.partial.remove(&id).expect("just found");
-        partial.file.sync_all()?;
-        let placed = place(&partial.dir, &part(id), name);
+        let placed = partial
+            .file
+            .sync_all()
+            .map_err(Into::into)
+            .and_then(|()| place(&partial.dir, &part(id), name));
         if placed.is_err() {
             partial.discard(id);
         }

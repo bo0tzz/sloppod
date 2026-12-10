@@ -6919,7 +6919,8 @@ async fn a_first_message_and_one_queued_behind_it_both_wait_for_a_link_that_went
 }
 
 #[tokio::test]
-async fn stop_while_a_first_messages_file_is_written_keeps_the_first_message_from_the_agent() {
+async fn stop_while_a_first_messages_file_is_written_keeps_it_from_the_agent_and_runs_what_waits_behind_it()
+ {
     let mut h = Harness::starting().await;
     h.agent.allow_uploads();
     let (upload, link) = uploaded(&h, "brief.md", b"# Brief").await;
@@ -6939,25 +6940,29 @@ async fn stop_while_a_first_messages_file_is_written_keeps_the_first_message_fro
         )
         .await;
     receive_upload(&mut h.to_agent).await;
+    // A follow-up sent meanwhile waits behind the first turn, and runs once that ends stopped.
+    let follow_up = h.prompt("And then this");
+    tokio::time::sleep(Duration::from_millis(50)).await;
     h.hub.cancel(h.id, "test").await;
     h.agent.upload_written(
         upload,
         Some("/workspace/home/uploads/brief.md".into()),
         None,
     );
-    for _ in 0..50 {
-        if !h.store.cleared_prompts.lock().unwrap().is_empty() {
-            break;
+    let prompt = loop {
+        if let ToSupervisor::Acp { message } = next_to_pod(&mut h.to_agent).await
+            && message["method"] == "session/prompt"
+        {
+            break message;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    };
+    let sent = prompt["params"]["prompt"].to_string();
+    assert!(sent.contains("And then this"), "{sent}");
+    assert!(
+        !sent.contains("Start here"),
+        "the stopped first message was sent: {sent}"
+    );
     assert_eq!(*h.store.cleared_prompts.lock().unwrap(), [h.id]);
-    while let Ok(sent) = h.to_agent.try_recv() {
-        if let ToSupervisor::Acp { message } = sent {
-            assert_ne!(
-                message["method"], "session/prompt",
-                "the stopped first message was sent"
-            );
-        }
-    }
+    h.respond(&prompt, json!({"stopReason": "end_turn"})).await;
+    assert_eq!(follow_up.await.unwrap().unwrap()["stopReason"], "end_turn");
 }
