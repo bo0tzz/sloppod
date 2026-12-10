@@ -1499,6 +1499,10 @@ mod tests {
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
     async fn a_github_token_s_reach_is_read_again_when_it_misses(db: PgPool) {
         let api = sloppod_github::tests::user_github(3).await;
+        // Another replica, which hasn't tried to read it.
+        let other = credentials(db.clone())
+            .await
+            .with_github_api(Some(api.clone()));
         let credentials = credentials(db.clone()).await.with_github_api(Some(api));
         let token = credentials
             .create(
@@ -1544,7 +1548,7 @@ mod tests {
 
         // Read within the last minute: a miss is trusted, rather than GitHub asked at every try.
         narrow(chrono::TimeDelta::seconds(10)).await;
-        let (_, reached) = credentials
+        let (_, reached) = other
             .github_user_reaching("dev", &id, "octo/r2")
             .await
             .unwrap()

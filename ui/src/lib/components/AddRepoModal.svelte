@@ -3,7 +3,7 @@
   import Dialog from './Dialog.svelte';
   import RepoPicker from './RepoPicker.svelte';
   import type { TokenChoice } from './StartingCard.svelte';
-  import { offeredRepositories, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
+  import { offeredRepositories, reachedAs, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
   import { mdiSourceRepository } from '@mdi/js';
   import { onMount } from 'svelte';
   import { api, type Session } from '#lib/api.ts';
@@ -102,9 +102,14 @@
               // It may reach repositories now that it didn't when it was last read.
               if (value !== APP)
                 void refreshedToken(value).then((fresh) => {
+                  const before = wanted;
                   tokens = withToken(tokens, fresh);
-                  // A repository picked before that it no longer reaches is unpicked, rather than kept out of sight.
-                  if (fresh && fresh.id === actAs && repo && !fresh.repositories.includes(repo)) repo = undefined;
+                  if (!fresh || fresh.id !== actAs || !before) return;
+                  // What was picked or typed before stays, in the field that shows it now, if the token still reaches it.
+                  const reached = reachedAs(fresh, before);
+                  const listed = reached !== null && fresh.repositories.includes(reached);
+                  repo = listed ? reached : undefined;
+                  typed = reached !== null && !listed ? reached : '';
                 });
             }} />
         </Field>
