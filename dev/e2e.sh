@@ -2,7 +2,7 @@
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
-# authorizer decides (ext_authz, through the session's Envoy listener), a proposal
+# authorizer decides (ext_authz, through the session's Envoy listener) and its access log, a proposal
 # decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34; in
 # Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file it shows served live and from its
 # copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
@@ -152,6 +152,16 @@ echo "$out" | tail -3
 grep -q 'POST /e2e/repo on github.com is refused' <<<"$out" && grep -q 'status=403' <<<"$out" ||
   fail "the authorizer didn't decide a request to github.com"
 curl -fsS -X DELETE "$api/sessions/$id/grants/$github" >/dev/null
+
+step "the listener's access log reaches the runtime"
+# Envoy sends its entries every second; the runtime logs each one it decodes with the labels the authorizer stamped on
+# it, so the refusal above shows up with what decided it and its status.
+logged='k logs deploy/sloppod --since=15m | grep "an egress request" | grep "sloppod.egress.decided_by=github" |
+  grep "sloppod.egress.decision=deny" | grep "sloppod.egress.status=4xx" | grep -q "seconds="'
+until_ok "$logged" 60 || fail "the refusal's access-log entry didn't reach the runtime with its labels"
+if k logs deploy/sloppod --since=15m | grep -q "reading the listeners' access log"; then
+  fail "the runtime couldn't read the listeners' access log"
+fi
 
 step "a proposal is made and decided"
 ctl wait "$id" --timeout 120
