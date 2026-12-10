@@ -54,6 +54,31 @@ mod migration_tests {
         }
     }
 
+    /// `crates/db/latest-migration` names the newest migration. Every pull request that adds one changes that line,
+    /// so two open at once conflict in git, and the second can't merge until it's rebased on the first and these
+    /// tests have run on both. Without it, two pull requests that each passed CI against an older main merged with
+    /// one version between them (#811 and #818, both `20261210120000`).
+    #[test]
+    fn latest_migration_names_the_newest_migration() {
+        let newest = MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .max_by_key(|m| m.version)
+            .expect("there are migrations");
+        let newest = format!(
+            "{}_{}",
+            newest.version,
+            newest.description.replace(' ', "_")
+        );
+        let recorded = include_str!("../latest-migration").trim();
+        assert_eq!(
+            recorded, newest,
+            "crates/db/latest-migration must name the newest migration: write `{newest}` into it. If it conflicts \
+             in a rebase, another migration merged first: give yours a timestamp later than main's newest and write \
+             that"
+        );
+    }
+
     /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
     /// moves its grants, the grant requests for it and their standing approvals with it. It's run again here on rows
     /// made the way they were before it.
