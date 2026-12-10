@@ -525,7 +525,7 @@ embeddings:
 ## Telemetry
 
 Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too.
-Of Codex's metrics the runtime passes on only those about its turns, model requests and tool and MCP calls (`codex.turn.token_usage`, `codex.api_request`, `codex.tool.call` and a few more), and of its histograms only their sums and counts: it exports some 170 more about its own workings, mostly histograms with many buckets, which came to 12,000 series a review session.
+Of Codex's metrics the runtime passes on only those about its turns, model requests and tool and MCP calls (`codex.turn.token_usage`, `codex.api_request`, `codex.tool.call` and a few more), and of its histograms only their sums, counts and an `le="+Inf"` bucket holding the count: it exports some 170 more about its own workings, mostly histograms with many buckets, which came to 12,000 series a review session.
 Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
 
 ```yaml
