@@ -8,6 +8,7 @@ use serde_json::json;
 use sloppod_contracts::{
     Error, Manifest, PlacementBackend, PlacementSpec, Result, Unschedulable, Volume,
 };
+use sloppod_protocol::tool_store;
 
 pub const WORKDIR: &str = "/workspace";
 pub const TOKEN_DIR: &str = "/var/run/secrets/sloppod";
@@ -136,12 +137,41 @@ fn err(e: impl std::fmt::Display) -> Error {
 /// that volume starts as a copy of another session's claim — `dataSource` makes the cluster clone it, which only a
 /// storage class that supports cloning can do (#478). Nothing here checks that: the session's supervisor is told the
 /// workspace was copied, and the runtime falls back to a fresh one when the clone never arrives.
-fn sandbox(spec: &PlacementSpec, service_account: &str, pull_policy: &str) -> serde_json::Value {
-    let env: Vec<_> = spec
+///
+/// With `store_claim`, the pod mounts the tool store read-only (ADR 12), and its supervisor is told where.
+fn sandbox(
+    spec: &PlacementSpec,
+    service_account: &str,
+    pull_policy: &str,
+    store_claim: Option<&str>,
+) -> serde_json::Value {
+    let mut env: Vec<_> = spec
         .env
         .iter()
         .map(|(k, v)| json!({"name": k, "value": v}))
         .collect();
+    let mut mounts = vec![
+        json!({"name": "workdir", "mountPath": WORKDIR}),
+        json!({"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true}),
+    ];
+    let mut volumes = vec![json!({
+        "name": "sloppod-token",
+        "projected": {"sources": [{"serviceAccountToken": {
+            "audience": "sloppod",
+            "expirationSeconds": 3600,
+            "path": "token",
+        }}]},
+    })];
+    if let Some(claim) = store_claim {
+        env.push(json!({"name": tool_store::SESSION_ENV, "value": tool_store::SESSION_MOUNT}));
+        mounts.push(
+            json!({"name": "tool-store", "mountPath": tool_store::SESSION_MOUNT, "readOnly": true}),
+        );
+        volumes.push(json!({
+            "name": "tool-store",
+            "persistentVolumeClaim": {"claimName": claim, "readOnly": true},
+        }));
+    }
     let mut limits = serde_json::Map::new();
     let mut requests = serde_json::Map::new();
     if let Some(memory) = &spec.memory {
@@ -198,23 +228,13 @@ fn sandbox(spec: &PlacementSpec, service_account: &str, pull_policy: &str) -> se
                             "periodSeconds": 30,
                             "failureThreshold": 3,
                         },
-                        "volumeMounts": [
-                            {"name": "workdir", "mountPath": WORKDIR},
-                            {"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true},
-                        ],
+                        "volumeMounts": mounts,
                         "securityContext": {
                             "allowPrivilegeEscalation": false,
                             "capabilities": {"drop": ["ALL"]},
                         },
                     }],
-                    "volumes": [{
-                        "name": "sloppod-token",
-                        "projected": {"sources": [{"serviceAccountToken": {
-                            "audience": "sloppod",
-                            "expirationSeconds": 3600,
-                            "path": "token",
-                        }}]},
-                    }],
+                    "volumes": volumes,
                 },
             },
             "volumeClaimTemplates": [{"metadata": {"name": "workdir"}, "spec": claim}],
@@ -236,7 +256,12 @@ impl PlacementBackend for AgentSandbox {
 
     async fn ensure(&self, spec: &PlacementSpec) -> Result<()> {
         let name = sandbox_name(&spec.session_id);
-        let sandbox = sandbox(spec, &self.service_account, &self.pull_policy);
+        let sandbox = sandbox(
+            spec,
+            &self.service_account,
+            &self.pull_policy,
+            self.tool_store.as_ref().map(|installer| installer.claim()),
+        );
         self.api
             .patch(
                 &name,
@@ -546,7 +571,7 @@ mod tests {
             clone_from: clone_from.map(str::to_owned),
         };
         let claim = |spec: &PlacementSpec| {
-            sandbox(spec, "session", "IfNotPresent")["spec"]["volumeClaimTemplates"][0]["spec"]
+            sandbox(spec, "session", "IfNotPresent", None)["spec"]["volumeClaimTemplates"][0]["spec"]
                 .clone()
         };
         let copied = claim(&spec(Some("0194f0a2-0000-7000-8000-0000000000aa")));
@@ -570,6 +595,68 @@ mod tests {
             })
             .get("storageClassName"),
             None
+        );
+    }
+
+    /// With a tool store (ADR 12), a session pod mounts it read-only and its supervisor is told where; without one,
+    /// neither.
+    #[test]
+    fn a_session_pod_mounts_the_tool_store_read_only() {
+        let spec = PlacementSpec {
+            session_id: "0194f0a2-0000-7000-8000-000000000000".into(),
+            image: "session:1".into(),
+            labels: Default::default(),
+            env: vec![("A".into(), "b".into())],
+            cpu: None,
+            memory: None,
+            storage_size: "30Gi".into(),
+            storage_class: None,
+            clone_from: None,
+        };
+        let pod = |store| {
+            sandbox(&spec, "session", "IfNotPresent", store)["spec"]["podTemplate"]["spec"].clone()
+        };
+
+        let with = pod(Some("sloppod-tool-store"));
+        let container = &with["containers"][0];
+        let mount = container["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "tool-store")
+            .unwrap();
+        assert_eq!(mount["mountPath"], json!(tool_store::SESSION_MOUNT));
+        assert_eq!(mount["readOnly"], json!(true));
+        let volume = with["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "tool-store")
+            .unwrap();
+        assert_eq!(
+            volume["persistentVolumeClaim"],
+            json!({"claimName": "sloppod-tool-store", "readOnly": true})
+        );
+        assert_eq!(
+            container["env"],
+            json!([
+                {"name": "A", "value": "b"},
+                {"name": tool_store::SESSION_ENV, "value": tool_store::SESSION_MOUNT},
+            ])
+        );
+
+        let without = pod(None);
+        assert!(!without.to_string().contains("tool-store"));
+        assert_eq!(
+            without["containers"][0]["env"],
+            json!([{"name": "A", "value": "b"}])
+        );
+        assert_eq!(
+            without["containers"][0]["volumeMounts"],
+            json!([
+                {"name": "workdir", "mountPath": WORKDIR},
+                {"name": "sloppod-token", "mountPath": TOKEN_DIR, "readOnly": true},
+            ])
         );
     }
 }

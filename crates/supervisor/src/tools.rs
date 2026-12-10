@@ -1,0 +1,701 @@
+//! A session's tools from the tool store (ADR 12): the store is mounted read-only, mise finds its versions through
+//! `MISE_SHARED_INSTALL_DIRS`, and at start the supervisor asks the runtime's installer for the repository's locked
+//! tools rather than installing them into the session's volume. Tools the installer refuses aren't installed at all:
+//! the session is told why, per tool.
+//!
+//! Rust can't use the store's `RUSTUP_HOME` as it is: rustup writes into it even for a toolchain it has. So the session
+//! has its own `RUSTUP_HOME` with links to the store's toolchains, and its own `CARGO_HOME` (at the path the installer
+//! used, where the store's `rust/<version>` links point) with rustup's proxies linked to the store's rustup. A version
+//! the store lacks then installs into the session's own `RUSTUP_HOME`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+use anyhow::Context;
+use sloppod_protocol::tool_store::{
+    InstallRequest, RUSTUP_BIN, RUSTUP_DIR, Refusal, SESSION_ENV, ToolOutcome, ToolResult,
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+/// The names rustup answers to as a proxy, which a session's `CARGO_HOME/bin` links to the store's rustup.
+const PROXIES: &[&str] = &[
+    "rustup",
+    "cargo",
+    "cargo-clippy",
+    "cargo-fmt",
+    "cargo-miri",
+    "clippy-driver",
+    "rls",
+    "rust-analyzer",
+    "rust-gdb",
+    "rust-gdbgui",
+    "rust-lldb",
+    "rustc",
+    "rustdoc",
+    "rustfmt",
+];
+
+/// The files a `mise.toml` can be, in the order mise reads them: a tool in a later one overrides an earlier one's.
+pub const MISE_CONFIGS: &[&str] = &[
+    ".mise/config.toml",
+    "mise/config.toml",
+    "mise.toml",
+    ".mise.toml",
+];
+
+/// Where the store is mounted, when the runtime gives the session one.
+pub fn mounted() -> Option<PathBuf> {
+    std::env::var_os(SESSION_ENV)
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+}
+
+/// The session's own rustup and cargo homes, in `home`.
+pub fn rustup_home(home: &Path) -> PathBuf {
+    home.join(".rustup")
+}
+
+pub fn cargo_home(home: &Path) -> PathBuf {
+    home.join(".cargo")
+}
+
+/// What mise is given as the store: a link to the session's view of it (see [`build_view`]).
+pub fn view_path(home: &Path) -> PathBuf {
+    home.join(".local/share/sloppod/tool-store")
+}
+
+/// What the session's environment needs to use the store.
+pub fn env(home: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "MISE_SHARED_INSTALL_DIRS".into(),
+            view_path(home).display().to_string(),
+        ),
+        (
+            "RUSTUP_HOME".into(),
+            rustup_home(home).display().to_string(),
+        ),
+        ("CARGO_HOME".into(), cargo_home(home).display().to_string()),
+    ]
+}
+
+/// Makes the session's view of the store: links to everything in it but the entries in `hidden` (`<tool dir>/<version>`,
+/// e.g. `jq/1.7.1`), which mise then doesn't see. That's how a store entry the installer refused (one upstream has since
+/// replaced) stays out of the session's reach rather than running from the store anyway. A tool directory with nothing
+/// hidden is one link, so versions installed into it later show; one with something hidden is a directory of links,
+/// without the hidden versions and the aliases (`latest`, `1`) that point at them. The view is replaced whole, through
+/// a link swapped in at once.
+pub fn build_view(store: &Path, home: &Path, hidden: &[PathBuf]) -> anyhow::Result<()> {
+    let link = view_path(home);
+    let parent = link.parent().expect("the view is in a directory");
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let name = format!("tool-store-{}", Uuid::new_v4().simple());
+    let view = parent.join(&name);
+    std::fs::create_dir(&view)?;
+    let symlink = |target: &Path, at: &Path| {
+        std::os::unix::fs::symlink(target, at).with_context(|| format!("linking {}", at.display()))
+    };
+    for entry in std::fs::read_dir(store).with_context(|| format!("reading {}", store.display()))? {
+        let entry = entry?;
+        let tool = PathBuf::from(entry.file_name());
+        let versions: Vec<_> = hidden
+            .iter()
+            .filter_map(|h| h.strip_prefix(&tool).ok())
+            .filter(|v| v.components().count() == 1)
+            .collect();
+        if versions.is_empty() || !entry.file_type()?.is_dir() {
+            symlink(&entry.path(), &view.join(&tool))?;
+            continue;
+        }
+        std::fs::create_dir(view.join(&tool))?;
+        for version in std::fs::read_dir(entry.path())? {
+            let version = version?;
+            let at = PathBuf::from(version.file_name());
+            // An alias is a link to `./<version>`.
+            let points_to = std::fs::read_link(version.path())
+                .ok()
+                .map(|t| t.strip_prefix(".").map(Path::to_owned).unwrap_or(t));
+            if versions.contains(&at.as_path())
+                || points_to.is_some_and(|t| versions.contains(&t.as_path()))
+            {
+                continue;
+            }
+            symlink(&version.path(), &view.join(&tool).join(&at))?;
+        }
+    }
+    let swap = parent.join(format!("{name}.link"));
+    symlink(Path::new(&name), &swap)?;
+    std::fs::rename(&swap, &link).with_context(|| format!("replacing {}", link.display()))?;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let old = entry.file_name();
+        if old.to_string_lossy() != name && generated(&old.to_string_lossy()) {
+            let path = entry.path();
+            let removed = if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(e) = removed {
+                tracing::warn!(path = %path.display(), error = %e, "removing an old view of the tool store");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is one [`build_view`] makes: a view (`tool-store-<uuid>`) or the link it swaps in (`<view>.link`).
+fn generated(name: &str) -> bool {
+    let name = name.strip_suffix(".link").unwrap_or(name);
+    name.strip_prefix("tool-store-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Links the store's rust toolchains into the session's own `RUSTUP_HOME`, and rustup's proxies in its `CARGO_HOME`
+/// to the store's rustup. What the session has of its own (a toolchain it installed, its own rustup) stays, and so do
+/// links that are already there; links to toolchains the store no longer has go. Run again after each install, as new
+/// toolchains land in the store while a session runs.
+pub fn link_rust(store: &Path, home: &Path) -> anyhow::Result<()> {
+    let rustup = store.join(RUSTUP_BIN);
+    let store_toolchains = store.join(RUSTUP_DIR).join("toolchains");
+    if !rustup.exists() || !store_toolchains.is_dir() {
+        return Ok(());
+    }
+    let own = rustup_home(home);
+    let toolchains = own.join("toolchains");
+    std::fs::create_dir_all(&toolchains)
+        .with_context(|| format!("creating {}", toolchains.display()))?;
+    for entry in std::fs::read_dir(&store_toolchains)? {
+        let entry = entry?;
+        let link = toolchains.join(entry.file_name());
+        if link.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(entry.path(), &link)
+                .with_context(|| format!("linking {}", link.display()))?;
+        }
+    }
+    for entry in std::fs::read_dir(&toolchains)? {
+        let path = entry?.path();
+        if let Ok(target) = std::fs::read_link(&path)
+            && target.starts_with(store)
+            && !target.exists()
+        {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    let settings = own.join("settings.toml");
+    let store_settings = store.join(RUSTUP_DIR).join("settings.toml");
+    if !settings.exists() && store_settings.exists() {
+        std::fs::copy(&store_settings, &settings)
+            .with_context(|| format!("copying {}", store_settings.display()))?;
+    }
+    let bin = cargo_home(home).join("bin");
+    std::fs::create_dir_all(&bin).with_context(|| format!("creating {}", bin.display()))?;
+    for name in PROXIES {
+        let link = bin.join(name);
+        if link.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(&rustup, &link)
+                .with_context(|| format!("linking {}", link.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The request for the tools of the repository checked out at `dir`, which has a `mise.lock`. Its `mise.toml` is the
+/// `[tools]` of every config file there, merged as mise reads them; the runtime reads nothing else of it.
+pub fn request(dir: &Path, platform: &str) -> anyhow::Result<InstallRequest> {
+    let read = |name: &str| {
+        std::fs::read_to_string(dir.join(name)).with_context(|| format!("reading {name}"))
+    };
+    // `.tool-versions` first: mise reads it before, and below, every `mise.toml`.
+    let mut tools = match std::fs::read_to_string(dir.join(".tool-versions")) {
+        Ok(file) => tool_versions(&file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(e).context("reading .tool-versions"),
+    };
+    for name in MISE_CONFIGS.iter().filter(|name| dir.join(name).is_file()) {
+        let config: toml::Table =
+            toml::from_str(&read(name)?).with_context(|| format!("{name} doesn't parse"))?;
+        match config.get("tools") {
+            Some(toml::Value::Table(more)) => tools.extend(more.clone()),
+            Some(_) => anyhow::bail!("{name}'s `tools` isn't a table"),
+            None => {}
+        }
+    }
+    let rust_toolchain = dir.join("rust-toolchain.toml");
+    Ok(InstallRequest {
+        mise_toml: toml::to_string(&toml::Table::from_iter([(
+            "tools".to_owned(),
+            toml::Value::Table(tools),
+        )]))?,
+        mise_lock: read("mise.lock")?,
+        platform: platform.to_owned(),
+        rust_toolchain: rust_toolchain
+            .is_file()
+            .then(|| read("rust-toolchain.toml"))
+            .transpose()?,
+    })
+}
+
+/// A `.tool-versions` file's tools as `[tools]` has them: `tool version...` per line, with `#` comments.
+fn tool_versions(file: &str) -> toml::Table {
+    let mut tools = toml::Table::new();
+    for line in file.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let Some(tool) = words.next() else {
+            continue;
+        };
+        let versions: Vec<toml::Value> = words.map(|v| toml::Value::String(v.to_owned())).collect();
+        let value = match <[_; 1]>::try_from(versions) {
+            Ok([one]) => one,
+            Err(versions) if versions.is_empty() => continue,
+            Err(versions) => toml::Value::Array(versions),
+        };
+        tools.insert(tool.to_owned(), value);
+    }
+    tools
+}
+
+/// What the session is told of an answer: nothing when every tool is there, else why each that isn't, isn't.
+pub fn report(tools: &[ToolOutcome], error: Option<&str>) -> Option<String> {
+    if let Some(error) = error {
+        return Some(format!(
+            "the tool store didn't install the repository's tools, so the session starts without them: {error}"
+        ));
+    }
+    let refused: Vec<_> = tools
+        .iter()
+        .filter_map(|outcome| match &outcome.result {
+            ToolResult::Refused { reason, detail } => {
+                let tool = match &outcome.version {
+                    Some(version) => format!("{}@{version}", outcome.tool),
+                    None => outcome.tool.clone(),
+                };
+                Some(format!("{tool}: {} ({detail})", reason_text(*reason)))
+            }
+            ToolResult::Installed | ToolResult::InStore => None,
+        })
+        .collect();
+    (!refused.is_empty()).then(|| {
+        format!(
+            "the tool store refused some of the repository's tools, so the session starts without them: {}",
+            refused.join("; ")
+        )
+    })
+}
+
+fn reason_text(reason: Refusal) -> &'static str {
+    match reason {
+        Refusal::NotLocked => "not locked",
+        Refusal::LockDisagrees => "its lock disagrees with upstream",
+        Refusal::StoreDiffers => "the store's copy differs from upstream",
+        Refusal::Unsupported => "the store doesn't take it",
+        Refusal::Failed => "installing it failed",
+    }
+}
+
+/// An answer from the runtime: each tool's outcome, or why there are none.
+pub type Answer = (Vec<ToolOutcome>, Option<String>);
+
+/// Requests sent and waiting for their answer, which the link's reader hands over by id.
+static WAITING: LazyLock<Mutex<HashMap<Uuid, oneshot::Sender<Answer>>>> =
+    LazyLock::new(Default::default);
+
+/// Waits for the answer to the request `id`, which is to be sent next.
+pub fn expect(id: Uuid) -> Waiting {
+    let (tx, rx) = oneshot::channel();
+    WAITING.lock().expect("waiting lock").insert(id, tx);
+    Waiting { id, rx }
+}
+
+/// Hands an answer to whoever waits for it; one nobody waits for (its wait ended) is dropped.
+pub fn answered(id: Uuid, tools: Vec<ToolOutcome>, error: Option<String>) {
+    if let Some(tx) = WAITING.lock().expect("waiting lock").remove(&id) {
+        let _ = tx.send((tools, error));
+    }
+}
+
+pub struct Waiting {
+    id: Uuid,
+    rx: oneshot::Receiver<Answer>,
+}
+
+impl Waiting {
+    /// The answer, or why there's none within `within`.
+    pub async fn answer(mut self, within: std::time::Duration) -> Answer {
+        match tokio::time::timeout(within, &mut self.rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => (Vec::new(), Some("the request was dropped".to_owned())),
+            Err(_) => (
+                Vec::new(),
+                Some(format!(
+                    "no answer from the runtime within {} minutes",
+                    within.as_secs() / 60
+                )),
+            ),
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.lock().expect("waiting lock").remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sloppod-tools-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A store as the installer leaves it: a toolchain, rustup's settings and the kept rustup.
+    fn store(root: &Path) -> PathBuf {
+        let store = root.join("store");
+        let toolchain = store
+            .join(RUSTUP_DIR)
+            .join("toolchains/1.90.0-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::write(
+            store.join(RUSTUP_DIR).join("settings.toml"),
+            "version = \"12\"\nprofile = \"minimal\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(store.join(RUSTUP_BIN).parent().unwrap()).unwrap();
+        std::fs::write(store.join(RUSTUP_BIN), "rustup").unwrap();
+        store
+    }
+
+    #[test]
+    fn the_sessions_rust_homes_link_to_the_stores_toolchains_and_rustup() {
+        let root = scratch();
+        let store = store(&root);
+        let home = root.join("home");
+        link_rust(&store, &home).unwrap();
+
+        let link = rustup_home(&home).join("toolchains/1.90.0-x86_64-unknown-linux-gnu");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            store
+                .join(RUSTUP_DIR)
+                .join("toolchains/1.90.0-x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            std::fs::read_to_string(rustup_home(&home).join("settings.toml")).unwrap(),
+            "version = \"12\"\nprofile = \"minimal\"\n",
+            "a copy, which the session's rustup may change"
+        );
+        assert!(
+            !rustup_home(&home)
+                .join("settings.toml")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        for proxy in ["cargo", "rustc", "rustup", "rustfmt", "cargo-clippy"] {
+            assert_eq!(
+                std::fs::read_link(cargo_home(&home).join("bin").join(proxy)).unwrap(),
+                store.join(RUSTUP_BIN),
+                "{proxy}"
+            );
+        }
+    }
+
+    #[test]
+    fn linking_again_adds_new_toolchains_and_keeps_the_sessions_own() {
+        let root = scratch();
+        let store = store(&root);
+        let home = root.join("home");
+        link_rust(&store, &home).unwrap();
+
+        // The session installed one the store lacked, and changed its settings.
+        let own = rustup_home(&home).join("toolchains/nightly-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(rustup_home(&home).join("settings.toml"), "mine").unwrap();
+        // The store got another, and lost the first.
+        let added = store
+            .join(RUSTUP_DIR)
+            .join("toolchains/1.91.0-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(&added).unwrap();
+        std::fs::remove_dir_all(
+            store
+                .join(RUSTUP_DIR)
+                .join("toolchains/1.90.0-x86_64-unknown-linux-gnu"),
+        )
+        .unwrap();
+        link_rust(&store, &home).unwrap();
+
+        let toolchains = rustup_home(&home).join("toolchains");
+        assert_eq!(
+            std::fs::read_link(toolchains.join("1.91.0-x86_64-unknown-linux-gnu")).unwrap(),
+            added
+        );
+        assert!(
+            toolchains
+                .join("1.90.0-x86_64-unknown-linux-gnu")
+                .symlink_metadata()
+                .is_err(),
+            "a link to a toolchain the store no longer has goes"
+        );
+        assert!(own.is_dir() && !own.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(rustup_home(&home).join("settings.toml")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[test]
+    fn a_store_without_rust_links_nothing() {
+        let root = scratch();
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let home = root.join("home");
+        link_rust(&store, &home).unwrap();
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn the_environment_points_mise_at_the_view_and_rust_at_the_sessions_homes() {
+        let env: HashMap<_, _> = env(Path::new("/workspace/home")).into_iter().collect();
+        assert_eq!(
+            env["MISE_SHARED_INSTALL_DIRS"],
+            "/workspace/home/.local/share/sloppod/tool-store"
+        );
+        assert_eq!(env["RUSTUP_HOME"], "/workspace/home/.rustup");
+        // Where the installer's was, so the store's `rust/<version>` links point into it.
+        assert_eq!(env["CARGO_HOME"], "/workspace/home/.cargo");
+    }
+
+    /// A store's tool directory as mise leaves it: versions, aliases to them and its backend file.
+    fn tool(store: &Path, dir: &str, versions: &[&str], aliases: &[(&str, &str)]) {
+        let dir = store.join(dir);
+        for version in versions {
+            std::fs::create_dir_all(dir.join(version)).unwrap();
+        }
+        std::fs::write(dir.join(".mise.backend.toml"), "short = \"x\"\n").unwrap();
+        for (alias, to) in aliases {
+            std::os::unix::fs::symlink(format!("./{to}"), dir.join(alias)).unwrap();
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_view_leaves_out_the_entries_the_installer_refused() {
+        let root = scratch();
+        let store = root.join("store");
+        tool(&store, "jq", &["1.7.1"], &[("latest", "1.7.1")]);
+        tool(
+            &store,
+            "github-burnt-sushi-ripgrep",
+            &["14.1.0", "14.1.1"],
+            &[("14", "14.1.1"), ("14.1", "14.1.1"), ("latest", "14.1.1")],
+        );
+        std::fs::write(store.join(".mise-installs.toml"), "").unwrap();
+        let home = root.join("home");
+
+        build_view(&store, &home, &[]).unwrap();
+        let view = view_path(&home);
+        assert_eq!(
+            names(&view),
+            [".mise-installs.toml", "github-burnt-sushi-ripgrep", "jq"]
+        );
+        assert_eq!(
+            std::fs::read_link(view.join("jq")).unwrap(),
+            store.join("jq")
+        );
+
+        build_view(
+            &store,
+            &home,
+            &[PathBuf::from("github-burnt-sushi-ripgrep/14.1.1")],
+        )
+        .unwrap();
+        let rg = view.join("github-burnt-sushi-ripgrep");
+        assert!(!rg.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(names(&rg), [".mise.backend.toml", "14.1.0"]);
+        assert_eq!(
+            std::fs::read_link(rg.join("14.1.0")).unwrap(),
+            store.join("github-burnt-sushi-ripgrep/14.1.0")
+        );
+        assert_eq!(
+            std::fs::read_link(view.join("jq")).unwrap(),
+            store.join("jq")
+        );
+        // The earlier view went when this one replaced it.
+        let views: Vec<_> = names(view.parent().unwrap())
+            .into_iter()
+            .filter(|n| n.starts_with("tool-store-"))
+            .collect();
+        assert_eq!(views.len(), 1, "{views:?}");
+    }
+
+    #[test]
+    fn only_the_views_it_made_are_cleared() {
+        let root = scratch();
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let home = root.join("home");
+        let parent = view_path(&home).parent().unwrap().to_owned();
+        std::fs::create_dir_all(parent.join("tool-store-mine")).unwrap();
+        build_view(&store, &home, &[]).unwrap();
+        build_view(&store, &home, &[]).unwrap();
+        let names = names(&parent);
+        assert!(names.contains(&"tool-store-mine".to_owned()), "{names:?}");
+        assert_eq!(
+            names.len(),
+            3,
+            "the link, the current view and what it didn't make: {names:?}"
+        );
+        assert!(!generated("tool-store-mine"));
+        assert!(generated(&format!(
+            "tool-store-{}",
+            Uuid::new_v4().simple()
+        )));
+        assert!(generated(&format!(
+            "tool-store-{}.link",
+            Uuid::new_v4().simple()
+        )));
+    }
+
+    #[test]
+    fn the_request_takes_tool_versions_below_every_mise_toml() {
+        let dir = scratch();
+        std::fs::write(dir.join("mise.lock"), "lockfile_version = 4\n").unwrap();
+        std::fs::write(
+            dir.join(".tool-versions"),
+            "# pinned\njq 1.6\nyq 4.44.1 4.40.0  # two\n\nshellcheck 0.10.0\n",
+        )
+        .unwrap();
+        let only = request(&dir, "linux-x64").unwrap();
+        assert_eq!(
+            toml::from_str::<toml::Table>(&only.mise_toml).unwrap(),
+            toml::from_str::<toml::Table>(
+                "[tools]\njq = \"1.6\"\nyq = [\"4.44.1\", \"4.40.0\"]\nshellcheck = \"0.10.0\"\n"
+            )
+            .unwrap()
+        );
+        std::fs::write(dir.join("mise.toml"), "[tools]\njq = \"1.7.1\"\n").unwrap();
+        let both = request(&dir, "linux-x64").unwrap();
+        let tools: toml::Table = toml::from_str(&both.mise_toml).unwrap();
+        assert_eq!(tools["tools"]["jq"].as_str(), Some("1.7.1"));
+        assert_eq!(tools["tools"]["shellcheck"].as_str(), Some("0.10.0"));
+    }
+    #[test]
+    fn the_request_merges_the_tools_of_every_config_as_mise_reads_them() {
+        let dir = scratch();
+        std::fs::write(dir.join("mise.toml"), "[tools]\njq = \"1.7\"\n").unwrap();
+        std::fs::write(dir.join("mise.lock"), "lockfile_version = 4\n").unwrap();
+        let request = request(&dir, "linux-x64").unwrap();
+        assert_eq!(
+            request,
+            InstallRequest {
+                mise_toml: "[tools]\njq = \"1.7\"\n".into(),
+                mise_lock: "lockfile_version = 4\n".into(),
+                platform: "linux-x64".into(),
+                rust_toolchain: None,
+            }
+        );
+
+        // `mise.toml` overrides `.mise/config.toml`'s jq, and `.mise.toml` overrides both (as `mise ls` shows).
+        std::fs::create_dir(dir.join(".mise")).unwrap();
+        std::fs::write(
+            dir.join(".mise/config.toml"),
+            "[settings]\nexperimental = true\n[tools]\njq = \"1.6\"\nyq = \"4.44.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".mise.toml"), "[tools]\nnode = \"26\"\n").unwrap();
+        std::fs::write(
+            dir.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.90.0\"\n",
+        )
+        .unwrap();
+        let request = super::request(&dir, "linux-x64").unwrap();
+        let tools: toml::Table = toml::from_str(&request.mise_toml).unwrap();
+        assert_eq!(
+            tools,
+            toml::from_str::<toml::Table>(
+                "[tools]\njq = \"1.7\"\nnode = \"26\"\nyq = \"4.44.1\"\n"
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            request.rust_toolchain.as_deref(),
+            Some("[toolchain]\nchannel = \"1.90.0\"\n")
+        );
+    }
+
+    #[test]
+    fn a_refused_tool_is_reported_with_why_and_installed_ones_are_not() {
+        let tools = vec![
+            ToolOutcome {
+                tool: "node".into(),
+                version: Some("26.15.0".into()),
+                result: ToolResult::InStore,
+            },
+            ToolOutcome {
+                tool: "jq".into(),
+                version: Some("1.7.1".into()),
+                result: ToolResult::Installed,
+            },
+        ];
+        assert_eq!(report(&tools, None), None);
+
+        let mut refused = tools.clone();
+        refused.push(ToolOutcome::refused(
+            "github:cli/cli",
+            Some("2.62.0"),
+            Refusal::LockDisagrees,
+            "checksum: the session's lock has sha256:a, upstream sha256:b",
+        ));
+        refused.push(ToolOutcome::refused(
+            "npm:prettier",
+            None,
+            Refusal::Unsupported,
+            "npm tools aren't in the store",
+        ));
+        assert_eq!(
+            report(&refused, None).unwrap(),
+            "the tool store refused some of the repository's tools, so the session starts without them: \
+             github:cli/cli@2.62.0: its lock disagrees with upstream (checksum: the session's lock has sha256:a, \
+             upstream sha256:b); npm:prettier: the store doesn't take it (npm tools aren't in the store)"
+        );
+        assert_eq!(
+            report(&[], Some("the tool installer gave no answer")).unwrap(),
+            "the tool store didn't install the repository's tools, so the session starts without them: the tool \
+             installer gave no answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_reaches_its_request_and_a_late_one_is_dropped() {
+        let id = Uuid::new_v4();
+        let waiting = expect(id);
+        answered(Uuid::new_v4(), Vec::new(), Some("someone else's".into()));
+        answered(id, Vec::new(), Some("mine".into()));
+        let (_, error) = waiting.answer(std::time::Duration::from_secs(5)).await;
+        assert_eq!(error.as_deref(), Some("mine"));
+
+        let id = Uuid::new_v4();
+        let (tools, error) = expect(id)
+            .answer(std::time::Duration::from_millis(10))
+            .await;
+        assert!(tools.is_empty());
+        assert!(error.unwrap().starts_with("no answer from the runtime"));
+        answered(id, Vec::new(), None);
+        assert!(!WAITING.lock().unwrap().contains_key(&id));
+    }
+}

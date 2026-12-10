@@ -27,6 +27,13 @@ pub const ANSWER_PREFIX: &str = "sloppod-tool-store-answer: ";
 pub const OWN_DIR: &str = ".sloppod";
 /// Where in the store rust's toolchains are: the installer's `RUSTUP_HOME`.
 pub const RUSTUP_DIR: &str = ".rustup";
+/// Where in the store the rustup binary is that sessions' proxies (`cargo`, `rustc`, ...) link to.
+pub const RUSTUP_BIN: &str = ".sloppod/bin/rustup";
+/// Where a session pod mounts the store, read-only.
+pub const SESSION_MOUNT: &str = "/opt/sloppod/tool-store";
+/// The environment variable that tells a session's supervisor where the store is mounted; unset where the runtime has
+/// no store.
+pub const SESSION_ENV: &str = "SLOPPOD_TOOL_STORE";
 
 /// A session's request: its files as they are, which the runtime reads only for the tools and locked versions it asks
 /// for, never for settings or tool options to install with.

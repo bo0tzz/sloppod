@@ -202,7 +202,7 @@ subjects:
 {{- end }}
 {{- if .Values.toolStore.enabled }}
 ---
-# The tool store (ADR 12): only the runtime's installer mounts it read-write; sessions will mount it read-only.
+# The tool store (ADR 12): only the runtime's installer mounts it read-write; sessions mount it read-only.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

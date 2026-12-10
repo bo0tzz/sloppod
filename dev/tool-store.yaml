@@ -1,0 +1,36 @@
+# The tool store's volumes (ADR 12) for the single-node kind cluster: hostPath PersistentVolumes, which Kubernetes lets
+# a claim mount ReadWriteMany, bound to the chart's claims by dev/values.yaml's `toolStore.storageClass`. deploy.sh makes
+# their directories, owned by the session pods' user.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sloppod-dev-tool-store
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: dev-tool-store
+  claimRef:
+    namespace: sloppod
+    name: sloppod-tool-store
+  hostPath:
+    path: /var/local/sloppod/tool-store
+    type: Directory
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sloppod-dev-tool-store-cache
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: dev-tool-store
+  claimRef:
+    namespace: sloppod
+    name: sloppod-tool-store-cache
+  hostPath:
+    path: /var/local/sloppod/tool-store-cache
+    type: Directory
