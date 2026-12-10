@@ -64,7 +64,7 @@ impl Reader {
 
     /// Up to `max` bytes of the file from `offset` on; empty at its end, or if there's no such file.
     pub async fn read(&mut self, offset: i64, max: i64) -> anyhow::Result<Vec<u8>> {
-        if let Some(bytes) = self.from_cached(offset, max) {
+        if let Some(bytes) = self.cached_piece(offset, max) {
             return Ok(bytes);
         }
         let segment = match transcripts::at(&self.db, self.session, &self.name, offset, max).await?
@@ -96,10 +96,10 @@ impl Reader {
             segment.len
         );
         self.cached = Some((segment, Arc::new(bytes)));
-        Ok(self.from_cached(offset, max).unwrap_or_default())
+        Ok(self.cached_piece(offset, max).unwrap_or_default())
     }
 
-    fn from_cached(&self, offset: i64, max: i64) -> Option<Vec<u8>> {
+    fn cached_piece(&self, offset: i64, max: i64) -> Option<Vec<u8>> {
         let (segment, bytes) = self.cached.as_ref()?;
         let from = offset.checked_sub(segment.start)?;
         (from < segment.len).then(|| {
