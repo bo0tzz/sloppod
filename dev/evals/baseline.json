@@ -12,6 +12,8 @@
     "highlight/answer-in-a-one-thing-session": 1,
     "highlight/control-user-must-act": 0.13,
     "highlight/control-serious-finding": 0.71,
+    "issues/placed-as-filed": 1,
+    "issues/control-left-out-when-asked": 1,
     "judge/reports-sub-session-moved-on": 1,
     "judge/reports-sub-session-next-step": 1,
     "judge/reports-what-others-must-do": 0.75,
