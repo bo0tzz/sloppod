@@ -369,9 +369,10 @@ async fn last_turn(state: &AppState, id: Uuid) -> Option<Turn> {
     let mut turn = Turn::of(&updates);
     if let Some(start) = Turn::start(&updates) {
         let since = events[start].1;
+        // Without them a turn that answered in one would be nudged for nothing, so none is judged.
         turn.highlights = db::list_highlights(&state.db, id)
             .await
-            .unwrap_or_default()
+            .ok()?
             .into_iter()
             .filter(|h| h.created_at >= since && h.retracted_at.is_none())
             .map(|h| h.text)
