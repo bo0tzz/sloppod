@@ -290,11 +290,13 @@ fn build(
                 }) {
                     return Err(format!("{found} is in the starting set twice"));
                 }
-                let mut params = crate::github::names::writable_repo_params(
-                    &found,
-                    session,
-                    want.params["branches"].as_str(),
-                )?;
+                let branches = match &want.params["branches"] {
+                    Value::Null => None,
+                    Value::String(branches) => Some(branches.as_str()),
+                    _ => return Err("`branches` is `session` or `named`".to_owned()),
+                };
+                let mut params =
+                    crate::github::names::writable_repo_params(&found, session, branches)?;
                 if let Some(token) = token {
                     params["credential"] = json!(token.id.to_string());
                     params["as"] = json!(token.config("login").unwrap_or_default());

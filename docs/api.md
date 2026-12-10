@@ -646,7 +646,7 @@ Kinds:
   One held without force can be asked for again with it, which raises it in place: the payload's `raises` is the id of the grant the session holds as it asks (`null` for a new grant), and approving fails if that grant was revoked, ran out or changed meanwhile.
   No standing approval covers `branch` (`400` for one naming it): each request waits for the user.
   A session holds one grant per branch.
-  Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session that isn't archived holds, other than its parent or child (when asked for, and again when carried out, under a lock on the branch); a session on its session branch there is refused one such a session holds, too.
+  Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session holds (unless it was deleted and purged: an archived one can be woken, so it still holds it), other than its parent or child (when asked for, and again when carried out, under a lock on the branch); a session on its session branch there is refused one such a session holds, too.
   There the runtime looks the branch up on GitHub: `params.exists` says whether it was there, and the description says "a new branch" or "a branch that exists already".
   A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile.
   A branch granted as new is what `head` defaults to (below), but like any granted branch it's set to merge with `propose_merge`, not `auto_merge`, since the user can push to it on GitHub.

@@ -2271,6 +2271,34 @@ async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(d
             .await
             .is_ok()
     );
+
+    // An archived session can be woken, so it still holds its branches; once deleted and purged, it doesn't.
+    let mine = ask(third, json!({"repo": "o/r", "branch": "feat/y"}))
+        .await
+        .unwrap();
+    kind.execute(&context(third).await, Uuid::now_v7(), &mine)
+        .await
+        .unwrap();
+    let fourth = session(&db, "dev").await;
+    let params = writable_repo_params("o/r", fourth, Some(NAMED_BRANCHES)).unwrap();
+    db::add_grant(&db, fourth, &Grant::new("repo", params))
+        .await
+        .unwrap();
+    for (step, update) in [
+        ("archived", "update sessions set archived_at = now() where id = $1"),
+        (
+            "purged",
+            "update sessions set deleted_at = now(), purged_at = now() where id = $1",
+        ),
+    ] {
+        sqlx::query(update)
+            .bind(third)
+            .execute(&db)
+            .await
+            .unwrap();
+        let asked = ask(fourth, json!({"repo": "o/r", "branch": "feat/y"})).await;
+        assert_eq!(asked.is_ok(), step == "purged", "{step}");
+    }
 }
 
 /// A session asks for a host no capability reaches (#95): approved for it alone, it's a grant of its own; approved for

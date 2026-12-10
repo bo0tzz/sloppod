@@ -148,7 +148,8 @@ fn nudge_text(unpushed: &[Checkout]) -> String {
     format!(
         "sloppod: your turn ended with work that's only in this session's workspace: {}. A session idle for a while is \
          parked, and one parked long enough is archived, which removes its workspace; what's pushed stays. Push what's \
-         worth keeping to your session branch now. If none of it is, carry on: this state won't be raised again.",
+         worth keeping now, to your session branch or one granted to you. If none of it is, carry on: this state won't \
+         be raised again.",
         what.join("; ")
     )
 }
