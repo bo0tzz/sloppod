@@ -1,5 +1,5 @@
-//! The records of files sessions show the user (ADR 34): one per session and path while it isn't retracted. Their
-//! copies are the runtime's `shown`, in the blob store.
+//! The records of files and ports sessions show the user (ADR 34): one per session and path (or port) while it isn't
+//! retracted. A file's copies are the runtime's `shown`, in the blob store.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -184,6 +184,85 @@ pub async fn delete_session(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     sqlx::query("delete from shown_files where session_id = $1")
         .bind(session)
         .execute(db)
+        .await?;
+    sqlx::query("delete from shown_ports where session_id = $1")
+        .bind(session)
+        .execute(db)
         .await
         .map(|_| ())
+}
+
+/// A port a session showed the user: opened on the preview domain, not read or kept.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ShownPort {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub port: i32,
+    pub title: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub retracted_at: Option<DateTime<Utc>>,
+    pub retraction_reason: Option<String>,
+}
+
+const PORT_COLUMNS: &str =
+    "id, session_id, port, title, created_at, retracted_at, retraction_reason";
+
+/// Records the session showing `port`, under the record it has (whose title a new one replaces), or a new one.
+pub async fn show_port(
+    db: &PgPool,
+    session: Uuid,
+    port: u16,
+    title: Option<&str>,
+) -> sqlx::Result<ShownPort> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into shown_ports (id, session_id, port, title) values ($1, $2, $3, $4) \
+         on conflict (session_id, port) where retracted_at is null do update set \
+           title = coalesce(excluded.title, shown_ports.title) \
+         returning {PORT_COLUMNS}"
+    )))
+    .bind(Uuid::new_v4())
+    .bind(session)
+    .bind(i32::from(port))
+    .bind(title)
+    .fetch_one(db)
+    .await
+}
+
+/// The session's shown ports, oldest first, retracted ones included.
+pub async fn list_ports(db: &PgPool, session: Uuid) -> sqlx::Result<Vec<ShownPort>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select {PORT_COLUMNS} from shown_ports where session_id = $1 order by created_at, id"
+    )))
+    .bind(session)
+    .fetch_all(db)
+    .await
+}
+
+/// Retracts one of the session's shown ports, as [`retract`] does a file.
+pub async fn retract_port(
+    db: &PgPool,
+    session: Uuid,
+    id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Option<bool>> {
+    let retracted = sqlx::query(
+        "update shown_ports set retracted_at = now(), retraction_reason = $3 \
+         where session_id = $1 and id = $2 and retracted_at is null",
+    )
+    .bind(session)
+    .bind(id)
+    .bind(reason)
+    .execute(db)
+    .await?;
+    if retracted.rows_affected() > 0 {
+        return Ok(Some(true));
+    }
+    let exists: bool = sqlx::query_scalar(
+        "select exists (select 1 from shown_ports where session_id = $1 and id = $2)",
+    )
+    .bind(session)
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(exists.then_some(false))
 }

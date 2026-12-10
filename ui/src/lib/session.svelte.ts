@@ -21,7 +21,7 @@ import {
   type Proposal,
   type SecretRequest,
   type Session,
-  type ShownFile,
+  type Shown,
   type WorkDone,
 } from './api.ts';
 import { loadUnconfirmed, saveAnswer, saveUnconfirmed, type Outgoing } from './drafts.ts';
@@ -165,7 +165,7 @@ export class SessionView {
   /** The secrets the agent asked for (ADR 36), oldest first, closed ones included. */
   secretRequests = $state<SecretRequest[]>([]);
   /** The files the agent showed (ADR 34), retracted ones included. */
-  shown = $state<ShownFile[]>([]);
+  shown = $state<Shown[]>([]);
   /** Shown-list requests started, and the latest one whose answer was taken: an older answer that comes back later is
    * dropped, or it could bring back a card retracted since. */
   #shownAsked = 0;
@@ -638,7 +638,7 @@ export class SessionView {
     }
   }
 
-  #takeShown(ask: number, shown: ShownFile[]) {
+  #takeShown(ask: number, shown: Shown[]) {
     if (ask < this.#shownTaken) return;
     this.#shownTaken = ask;
     this.shown = shown;

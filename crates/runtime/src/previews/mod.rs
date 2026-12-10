@@ -7,6 +7,7 @@
 //! request is checked against that login, then passed to the port in the session's pod over a stream (`proxy`).
 //! Paths under `/_sloppod/` are the runtime's.
 
+mod files;
 mod proxy;
 #[cfg(test)]
 mod tests;
@@ -55,14 +56,28 @@ const AUTH: &str = "/_sloppod/auth";
 const WAKE: &str = "/_sloppod/wake";
 /// How many hex digits of the session's id a host names.
 const PREFIX: usize = 12;
+/// The label after the prefix that names the files host rather than a port.
+const FILES: &str = "files";
 
 /// A port's host: `<first 12 hex digits of the session id>-<port>.<domain>`.
 pub fn host_for(domain: &str, session: Uuid, port: u16) -> String {
     format!("{}-{port}.{domain}", prefix(session))
 }
 
+/// The session's files host, `<first 12 hex digits of the session id>-files.<domain>`, which serves what it showed.
+pub fn files_host(domain: &str, session: Uuid) -> String {
+    format!("{}-{FILES}.{domain}", prefix(session))
+}
+
 fn prefix(session: Uuid) -> String {
     session.simple().to_string()[..PREFIX].to_owned()
+}
+
+/// What a preview host serves: one of the session's ports, or the files it showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Port(u16),
+    Files,
 }
 
 /// What a preview host names.
@@ -70,7 +85,7 @@ fn prefix(session: Uuid) -> String {
 pub struct Named {
     /// The first 12 hex digits of the session's id.
     pub prefix: String,
-    pub port: u16,
+    pub target: Target,
 }
 
 /// What `host` (as a request names it, a port after it or not) names under `domain`, if it's a preview host there.
@@ -81,16 +96,21 @@ pub fn parse_host(domain: &str, host: &str) -> Option<Named> {
         _ => &host,
     };
     let label = host.strip_suffix(domain)?.strip_suffix('.')?;
-    let (prefix, port) = label.split_once('-')?;
-    let numeral = port.parse::<u16>().ok().filter(|p| *p != 0)?;
-    let canonical = numeral.to_string() == port;
+    let (prefix, rest) = label.split_once('-')?;
+    let target = match rest {
+        FILES => Target::Files,
+        port => {
+            let numeral = port.parse::<u16>().ok().filter(|p| *p != 0)?;
+            (numeral.to_string() == port).then_some(Target::Port(numeral))?
+        }
+    };
     let hex = prefix.len() == PREFIX
         && prefix
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    (canonical && hex).then(|| Named {
+    hex.then(|| Named {
         prefix: prefix.to_owned(),
-        port: numeral,
+        target,
     })
 }
 
@@ -412,6 +432,8 @@ pub struct Shared {
     domain: String,
     db: PgPool,
     pods: Arc<dyn Pods>,
+    /// What sessions showed, which the files host serves.
+    shown: crate::shown::Shown,
     pool: proxy::Pool,
     /// How often a login that opened a WebSocket is checked again.
     recheck: Duration,
@@ -420,11 +442,17 @@ pub struct Shared {
 }
 
 impl Previews {
-    pub fn new(domain: String, db: PgPool, pods: Arc<dyn Pods>) -> Self {
+    pub fn new(
+        domain: String,
+        db: PgPool,
+        pods: Arc<dyn Pods>,
+        shown: crate::shown::Shown,
+    ) -> Self {
         Self::of(Shared {
             domain,
             db,
             pods,
+            shown,
             pool: proxy::Pool::default(),
             recheck: RECHECK,
             touched: Mutex::default(),
@@ -519,6 +547,10 @@ async fn serve(State(previews): State<Previews>, request: Request) -> Response {
         )
             .into_response();
     }
+    let port = match named.target {
+        Target::Port(port) => port,
+        Target::Files => return files::serve(&previews, &login, request).await,
+    };
     let back = request
         .uri()
         .path_and_query()
@@ -527,7 +559,7 @@ async fn serve(State(previews): State<Previews>, request: Request) -> Response {
         return parked(&login, &back);
     }
     previews.touch(session.id).await;
-    match proxy::forward(&previews, &login, named.port, &host, request).await {
+    match proxy::forward(&previews, &login, port, &host, request).await {
         Ok(response) => response,
         Err(Unreachable::Starting) => page(
             &login,
@@ -546,7 +578,7 @@ async fn serve(State(previews): State<Previews>, request: Request) -> Response {
         Err(Unreachable::NotListening(why)) => page(
             &login,
             StatusCode::BAD_GATEWAY,
-            &format!("Nothing is listening on port {} in the session", named.port),
+            &format!("Nothing is listening on port {port} in the session"),
             &format!(
                 "<p>{}</p><p>Reload once the server is up.</p>",
                 escape(&why)
@@ -767,12 +799,14 @@ fn escape(text: &str) -> String {
 
 #[derive(Deserialize)]
 pub struct MintBody {
-    port: u16,
+    port: Option<u16>,
+    #[serde(default)]
+    files: bool,
     path: Option<String>,
 }
 
-/// `POST /api/v1/sessions/{id}/previews`: a one-time login URL for one of the session's ports on the preview domain,
-/// for the UI to open within 30 seconds.
+/// `POST /api/v1/sessions/{id}/previews`: a one-time login URL for one of the session's ports (`{port}`), or for its
+/// files host (`{files: true}`), on the preview domain, for the UI to open within 30 seconds.
 pub async fn mint(
     State(state): State<AppState>,
     User(user): User,
@@ -785,9 +819,12 @@ pub async fn mint(
             "previews are off: the deployment has no preview domain",
         ));
     };
-    if body.port == 0 {
-        return Err(bad_request("port must be 1 to 65535"));
-    }
+    let target = match (body.port, body.files) {
+        (Some(0), _) => return Err(bad_request("port must be 1 to 65535")),
+        (Some(port), false) => Target::Port(port),
+        (None, true) => Target::Files,
+        _ => return Err(bad_request("give a `port`, or `files: true`")),
+    };
     let path = match body.path.as_deref() {
         None => "/".to_owned(),
         Some(path) => landing(path).ok_or_else(|| {
@@ -805,7 +842,10 @@ pub async fn mint(
     }
     let ui_origin = crate::origin::of_request(&headers)
         .ok_or_else(|| bad_request("the request names no origin a preview can be framed by"))?;
-    let host = host_for(domain, session.id, body.port);
+    let host = match target {
+        Target::Port(port) => host_for(domain, session.id, port),
+        Target::Files => files_host(domain, session.id),
+    };
     let token = mint_token(
         &state.db,
         Mint {

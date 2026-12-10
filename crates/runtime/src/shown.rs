@@ -1,5 +1,6 @@
-//! Files a session shows the user (ADR 34): `show_user` records one, `retract_shown` takes it back, and the API serves
-//! it to the owner, inline for a raster image and as a download for any kind.
+//! Files and ports a session shows the user (ADR 34): `show_user` records one, `retract_shown` takes it back, and the
+//! API serves a file to the owner, inline for a raster image and as a download for any kind; the preview origin's
+//! files host serves it in the pane (`previews`). A port is only recorded, for the UI to open on the preview domain.
 //!
 //! Reads are live but cached: each one goes to the session's pod while it's up (saying what copy the runtime has, so
 //! an unchanged file comes back as only that), and keeps the latest copy, up to [`MAX_COPY`], in the blob store. While
@@ -109,6 +110,9 @@ pub trait Pods: Send + Sync + 'static {
         path: &str,
         unless: Option<FileStamp>,
     ) -> Result<Live, Unread>;
+
+    /// Whether something listens on `port` in the session's pod: a stream to it opens. Why not, in words for the agent.
+    async fn listens(&self, session: Uuid, port: u16) -> Result<(), String>;
 }
 
 /// The runtime's own pods, through their supervisors' streams.
@@ -139,6 +143,16 @@ impl Pods for LivePods {
             ) => Err(Unread::Down(e.to_string())),
         }
     }
+
+    async fn listens(&self, session: Uuid, port: u16) -> Result<(), String> {
+        match crate::streams::open_port(&self.0, session, port).await {
+            Ok(_) => Ok(()),
+            Err(StreamError::Dialback(DialbackError::Failed(why))) => Err(format!(
+                "nothing is listening on port {port} in this session ({why}); start the server, then show it again"
+            )),
+            Err(e) => Err(format!("couldn't reach port {port}: {e}")),
+        }
+    }
 }
 
 /// Shown files: their records, their copies, and the pods they're read from.
@@ -148,6 +162,8 @@ pub struct Shown {
     blobs: Arc<dyn BlobStore>,
     pods: Arc<dyn Pods>,
     limits: Limits,
+    /// Whether the deployment has a preview domain: without one, a port can't be shown.
+    previews: bool,
 }
 
 /// How large a file a copy is kept of, and how much a session keeps of copies.
@@ -196,6 +212,8 @@ pub enum Serve {
     Inline,
     /// As a download: any kind.
     Download,
+    /// On the files host, in the pane or a tab: any kind, with its type where a browser shows it.
+    Pane,
 }
 
 impl Shown {
@@ -205,12 +223,19 @@ impl Shown {
             blobs,
             pods,
             limits: Limits::default(),
+            previews: false,
         }
     }
 
     #[cfg(test)]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// With previews on (a preview domain) or off, which decides whether a port can be shown.
+    pub fn with_previews(mut self, on: bool) -> Self {
+        self.previews = on;
         self
     }
 
@@ -221,6 +246,30 @@ impl Shown {
             state.blobs.clone(),
             Arc::new(LivePods(state.clone())),
         )
+        .with_previews(state.config.preview_domain.is_some())
+    }
+
+    /// `show_user {port, title?}`: checks that something listens there, and records it (or the record it has).
+    pub async fn show_port(
+        &self,
+        session: Uuid,
+        port: u16,
+        title: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.previews {
+            return Err("previews are off in this deployment (it has no preview domain), so a port can't be shown; show a file instead, such as a screenshot".into());
+        }
+        if port == 0 {
+            return Err("`port` is 1 to 65535".into());
+        }
+        self.pods.listens(session, port).await?;
+        let record = records::show_port(&self.db, session, port, title)
+            .await
+            .map_err(internal)?;
+        Ok(format!(
+            "Shown (shown {}). It's a card in the chat, and in the session's header, that opens port {port} beside the chat; nothing waits on it.",
+            record.id
+        ))
     }
 
     /// `show_user {path, title?}`: reads the file now, and records it (or the record the path has), answering the agent.
@@ -275,6 +324,15 @@ impl Shown {
 
     /// `retract_shown {id, reason}`: only one of the session's own records.
     pub async fn retract(&self, session: Uuid, id: Uuid, reason: &str) -> Result<String, String> {
+        if let Some(newly) = records::retract_port(&self.db, session, id, reason)
+            .await
+            .map_err(internal)?
+        {
+            if !newly {
+                return Err("it's retracted already".into());
+            }
+            return Ok("Retracted: its card stays in the chat, muted, with your reason, and the port leaves the session's header; the user can't open it from sloppod any more. Showing the port again makes a new card.".into());
+        }
         let newly = records::retract(&self.db, session, id, reason)
             .await
             .map_err(internal)?
@@ -286,7 +344,8 @@ impl Shown {
         Ok("Retracted: its card stays in the chat, muted, with your reason, and the file can't be opened from it. Showing the path again makes a new card.".into())
     }
 
-    /// The owner's list of a session's shown files.
+    /// The owner's list of a session's shown files alone, for the tests of files.
+    #[cfg(test)]
     pub async fn list(&self, owner: &str, session: Uuid) -> Result<Vec<api::ShownFile>, ApiError> {
         owned(&self.db, owner, session).await?;
         Ok(records::list(&self.db, session)
@@ -296,6 +355,23 @@ impl Shown {
             .collect())
     }
 
+    /// The owner's list of everything a session showed, files and ports, oldest first.
+    pub async fn list_all(&self, owner: &str, session: Uuid) -> Result<Vec<api::Shown>, ApiError> {
+        owned(&self.db, owner, session).await?;
+        let files = records::list(&self.db, session).await?;
+        let ports = records::list_ports(&self.db, session).await?;
+        let mut all: Vec<(chrono::DateTime<chrono::Utc>, api::Shown)> = files
+            .iter()
+            .map(|f| (f.created_at, api::Shown::File(to_api(f))))
+            .chain(
+                ports
+                    .iter()
+                    .map(|p| (p.created_at, api::Shown::Port(port_to_api(p)))),
+            )
+            .collect();
+        all.sort_by_key(|(at, _)| *at);
+        Ok(all.into_iter().map(|(_, shown)| shown).collect())
+    }
     /// A shown file for its session's owner: read live while the pod is up, from its copy while it's down.
     pub async fn open(
         &self,
@@ -570,6 +646,19 @@ pub fn to_api(record: &ShownFile) -> api::ShownFile {
         content_type: record.content_type.clone(),
         read_at: record.read_at.to_rfc3339(),
         kept: record.kept,
+        pane: pane_type(&record.content_type).is_some(),
+        created_at: record.created_at.to_rfc3339(),
+        retracted_at: record.retracted_at.map(|t| t.to_rfc3339()),
+        retraction_reason: record.retraction_reason.clone(),
+    }
+}
+
+pub fn port_to_api(record: &records::ShownPort) -> api::ShownPort {
+    api::ShownPort {
+        id: record.id,
+        session_id: record.session_id,
+        port: u16::try_from(record.port).unwrap_or_default(),
+        title: record.title.clone(),
         created_at: record.created_at.to_rfc3339(),
         retracted_at: record.retracted_at.map(|t| t.to_rfc3339()),
         retraction_reason: record.retraction_reason.clone(),
@@ -581,12 +670,38 @@ pub const COPY_HEADER: &str = "sloppod-copy-read-at";
 
 /// The response for a served file: inline with its own type, or as a download, never sniffed or run.
 pub fn respond(served: Served, serve: Serve) -> Response {
-    let (content_type, disposition) = match serve {
-        Serve::Inline => (served.content_type.clone(), "inline".to_owned()),
-        Serve::Download => (
+    respond_with(served, serve, CSP)
+}
+
+/// How the files host serves a type: as itself where a browser shows it (raster images, SVG, HTML, PDF, text), or
+/// `None` for anything else, which goes as an attachment.
+pub fn pane_type(content_type: &str) -> Option<&str> {
+    match content_type {
+        ty if inline(ty) => Some(ty),
+        "image/svg+xml" | "text/html" | "application/pdf" | "application/json" => {
+            Some(content_type)
+        }
+        ty if ty.starts_with("text/") => Some("text/plain; charset=utf-8"),
+        _ => None,
+    }
+}
+
+/// The response for a served file, with `policy` as its `Content-Security-Policy`: the sandbox policy on the UI's
+/// origin, the preview policy on the files host.
+pub fn respond_with(served: Served, serve: Serve, policy: &str) -> Response {
+    let download = || {
+        (
             "application/octet-stream".to_owned(),
             attachment(name(&served.record.path)),
-        ),
+        )
+    };
+    let (content_type, disposition) = match serve {
+        Serve::Inline => (served.content_type.clone(), "inline".to_owned()),
+        Serve::Download => download(),
+        Serve::Pane => match pane_type(&served.content_type) {
+            Some(ty) => (ty.to_owned(), "inline".to_owned()),
+            None => download(),
+        },
     };
     let mut response = served.body.into_response();
     let headers = response.headers_mut();
@@ -597,10 +712,7 @@ pub fn respond(served: Served, serve: Serve) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, value(policy));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Some(read_at) = served.copy_of {
         headers.insert(COPY_HEADER, value(&read_at.to_rfc3339()));
@@ -630,13 +742,13 @@ fn attachment(name: &str) -> String {
     )
 }
 
-/// `GET /api/v1/sessions/{id}/shown`: the session's shown files, oldest first, retracted ones included.
+/// `GET /api/v1/sessions/{id}/shown`: the files and ports the session showed, oldest first, retracted ones included.
 pub async fn list_api(
     State(state): State<AppState>,
     User(user): User,
     Path(id): Path<Uuid>,
-) -> Result<Json<Vec<api::ShownFile>>, ApiError> {
-    Ok(Json(Shown::of(&state).list(&user, id).await?))
+) -> Result<Json<Vec<api::Shown>>, ApiError> {
+    Ok(Json(Shown::of(&state).list_all(&user, id).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
