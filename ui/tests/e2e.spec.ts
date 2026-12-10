@@ -236,7 +236,12 @@ test('the calls of a response being written say how much of their input has come
   await expect(note.getByTestId('writing-call')).toHaveText('update work: add_item · Show calls being written');
   await expect(note).toContainText('It runs once the model has written its whole response.');
   const input = { action: 'add_item', title: 'Show calls being written', description: 'A long one.' };
+  // A rate limit heard of mid-response comes as a usage_update with the count unchanged: the response goes on.
+  await update({ sessionUpdate: 'usage_update', used: 1000, size: 200000, _meta: { '_claude/rateLimit': { status: 'allowed' } } });
   await update({ sessionUpdate: 'tool_call_update', toolCallId: 'w-1', rawInput: input });
+  // Text between two calls of one response, and a subagent's call, which isn't part of it.
+  await update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'And another.' } });
+  await update({ ...call('sub-1'), title: 'Read src/lib.rs', _meta: { claudeCode: { parentToolUseId: 'agent-1' } } });
   await update(call('w-2'));
   await expect(note).toHaveAttribute('data-count', '2');
   await expect(note.getByTestId('writing-calls-summary')).toContainText(

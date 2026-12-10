@@ -57,8 +57,10 @@ export type ToolItem = {
   kind: ToolKind;
   status: ToolCallStatus;
   /**
-   * The model is still writing the response the call is in: it came pending and no `usage_update` has come since.
-   * claude-agent-acp sends one as each of the session's own responses starts and ends, and none for a subagent's.
+   * The model is still writing the response the call is in: it came pending and no `usage_update` with a new count has
+   * come since. claude-agent-acp sends one as each of the session's own responses starts and ends, when the count of
+   * tokens changes, and none for a subagent's, so a subagent's call (`_meta.claudeCode.parentToolUseId`) never is.
+   * A rate limit it hears of mid-response comes in one too, with the count unchanged.
    */
   writing: boolean;
   content: ToolCallContent[];
@@ -166,6 +168,7 @@ export class Transcript {
   #compactions = new Map<string, CompactionItem>();
   #plan: PlanItem | null = null;
   #writing = new Set<ToolItem>();
+  #used: unknown = undefined;
 
   #at = 0;
   #time: string | null = null;
@@ -192,10 +195,14 @@ export class Transcript {
       case "plan":
         this.#planUpdate(update.entries);
         break;
-      case "usage_update":
+      case "usage_update": {
+        const used = (update as { used?: unknown }).used;
+        if (used === this.#used) break;
+        this.#used = used;
         for (const item of this.#writing) item.writing = false;
         this.#writing.clear();
         break;
+      }
       case "compaction_update":
         this.#compaction(update.compactionId, (item) => {
           item.status = update.status;
@@ -291,7 +298,7 @@ export class Transcript {
       title: call.title,
       kind: call.kind ?? "other",
       status: call.status ?? "pending",
-      writing: (call.status ?? "pending") === "pending",
+      writing: (call.status ?? "pending") === "pending" && !subagentCall(call._meta),
       content: call.content ?? [],
       locations: call.locations ?? [],
       rawInput: call.rawInput,
@@ -406,18 +413,17 @@ export function editableMessage(items: TranscriptItem[]): number | null {
   return item.parts.every((part) => part.type === "text") ? index : null;
 }
 
+/** Whether a tool call is a subagent's: claude-agent-acp says which call started the subagent. */
+function subagentCall(meta: Record<string, unknown> | null | undefined): boolean {
+  const claudeCode = meta?.claudeCode as { parentToolUseId?: unknown } | undefined;
+  return typeof claudeCode?.parentToolUseId === "string";
+}
+
 /**
- * The tool calls of the response the model is writing, at the end of a running turn, with the thoughts between them. A
- * response's calls run only once the model has written all of it (Claude Code, in the mode sessions run in), and until
- * then claude-agent-acp sends each field of a call's input once it's complete, nothing of the field being written.
+ * The tool calls of the response the model is writing. A response's calls run only once the model has written all of
+ * it (Claude Code, in the mode sessions run in), and until then claude-agent-acp sends each field of a call's input
+ * once it's complete, nothing of the field being written.
  */
 export function writingCalls(items: TranscriptItem[]): ToolItem[] {
-  const calls: ToolItem[] = [];
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index];
-    if (item.type === "thought") continue;
-    if (item.type !== "tool" || !item.writing) break;
-    calls.unshift(item);
-  }
-  return calls;
+  return items.filter((item): item is ToolItem => item.type === "tool" && item.writing);
 }
