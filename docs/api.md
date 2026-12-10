@@ -775,7 +775,7 @@ The web UI lists archived sessions under **Archived**, folded, and shows an arch
 
 **Unpushed work** ([ADR 25](adr/0025-session-lifecycle.md)): a session's supervisor reports the state of its checkouts (each repository directly under the workspace and its worktrees) every 5 minutes, as its pod stops, and when a work session's turn ends, and the runtime keeps it as the session's `unpushed_work`.
 When a turn ends with work there (changes not committed, commits on no remote, a local branch not checked out with commits on no remote, or a stash) and the session is still idle, the agent is told at once, while the prompt cache is still warm, to push what's worth keeping, naming each checkout and what's in it.
-Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit or its counts change.
+Each state is raised once: a session keeping changes local on purpose is asked again only when a checkout moves to another commit, its counts change, or the branches it names change.
 
 **News wakes a parked session** ([#539](https://github.com/bo0tzz/sloppod/issues/539)), so parking a session as soon as its pull request is up closes it out: it comes back only when there's something to do.
 Each notice either asks the agent to act or is information only.

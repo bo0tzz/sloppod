@@ -3149,6 +3149,25 @@ async fn a_long_parked_session_is_archived_only_when_its_work_is_known_to_be_pus
         due(db.clone(), later).await.is_empty(),
         "a commit on no remote"
     );
+    let branched = Checkout {
+        branches: vec!["side".to_owned()],
+        ..checkout(false, 0)
+    };
+    db::set_checkouts(&db, s, &[branched], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(
+        due(db.clone(), later).await.is_empty(),
+        "a branch not checked out with commits on no remote"
+    );
+    let stashed = Checkout {
+        stashes: 1,
+        ..checkout(false, 0)
+    };
+    db::set_checkouts(&db, s, &[stashed], true, true, Utc::now())
+        .await
+        .unwrap();
+    assert!(due(db.clone(), later).await.is_empty(), "a stash entry");
     db::set_checkouts(&db, s, &[checkout(false, 0)], false, true, Utc::now())
         .await
         .unwrap();

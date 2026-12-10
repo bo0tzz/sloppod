@@ -132,7 +132,11 @@ async fn branches(env: &[(String, String)], tree: &Path) -> Option<Vec<String>> 
         let (Some(full), Some(short)) = (fields.next(), fields.next()) else {
             continue;
         };
-        if fields.next().is_some_and(|worktree| !worktree.is_empty()) {
+        // A worktree removed without `git worktree remove` is still listed, but isn't reported: its branch counts here.
+        if fields
+            .next()
+            .is_some_and(|worktree| !worktree.is_empty() && Path::new(worktree).exists())
+        {
             continue;
         }
         let count: u32 = git(
@@ -379,6 +383,26 @@ mod tests {
                 ("wt".to_owned(), 1, none.clone(), 0)
             ]
         );
+
+        // A worktree deleted without `git worktree remove` is still registered: its branch is the only copy left.
+        let gone = workdir.join("gone");
+        run(
+            &repo,
+            &["worktree", "add", "-b", "lost", gone.to_str().unwrap()],
+        )
+        .await;
+        std::fs::write(gone.join("file"), "lost\n").unwrap();
+        run(&gone, &["commit", "-am", "lost"]).await;
+        std::fs::remove_dir_all(&gone).unwrap();
+        assert_eq!(
+            side().await,
+            [
+                ("repo".to_owned(), 0, vec!["lost".to_owned()], 1),
+                ("wt".to_owned(), 1, none.clone(), 0)
+            ]
+        );
+        run(&repo, &["worktree", "prune"]).await;
+        run(&repo, &["branch", "-D", "lost"]).await;
 
         // Pushed and dropped, nothing is left.
         run(&tree, &["push", "origin", "side"]).await;
