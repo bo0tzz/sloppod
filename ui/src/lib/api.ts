@@ -40,7 +40,7 @@ export type Session = {
   /** Whether the user pinned it (ADR 25): it's never archived by itself, and it's listed first. */
   pinned?: boolean;
   /** Its checkouts with work only in its workspace, as its supervisor last said (ADR 25); absent when it hasn't said. */
-  unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number }[];
+  unpushed_work?: { path: string; head?: string; uncommitted: boolean; unpushed: number; branches?: string[]; stashes?: number }[];
   /** When it was archived (ADR 25): its pod, volume and keys are gone, and it's read-only until it's resumed (woken). */
   archived_at?: string;
   /** The owner asked for it to be archived, which happens once its pod is gone. */

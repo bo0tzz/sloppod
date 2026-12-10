@@ -1405,6 +1405,8 @@ async fn a_long_parked_session_without_a_final_report_is_checked_once(db: PgPool
         head: Some("abc".to_owned()),
         uncommitted: false,
         unpushed: 0,
+        branches: Vec::new(),
+        stashes: 0,
     };
     let quiet = |db: PgPool, id: Uuid, days: i64| async move {
         sqlx::query(

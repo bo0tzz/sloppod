@@ -1466,9 +1466,12 @@ pub async fn unfinal_checkouts(db: &PgPool, id: Uuid) -> sqlx::Result<()> {
         .map(|_| ())
 }
 
-/// Whether a checkout report, a jsonb list of [`Checkout`]s, has work not pushed in it.
+/// Whether a checkout report, a jsonb list of [`Checkout`]s, has work not pushed in it: as
+/// [`Checkout::has_unpushed_work`] says.
 const HAS_UNPUSHED_WORK: &str = "exists (select 1 from jsonb_array_elements(checkouts) c \
-     where (c->>'uncommitted')::boolean or (c->>'unpushed')::int > 0)";
+     where (c->>'uncommitted')::boolean or (c->>'unpushed')::int > 0 \
+       or jsonb_array_length(coalesce(c->'branches', '[]')) > 0 \
+       or coalesce((c->>'stashes')::int, 0) > 0)";
 
 /// Which parked sessions are to be archived (ADR 25), with `$1` the time they have to have been quiet since (null
 /// when archiving by time is off): one whose archiving began and didn't finish, one the owner asked to have archived,
