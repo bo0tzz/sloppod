@@ -18,9 +18,10 @@ auth:
   defaultUser: dev
 memory:
   namespacePrefix: dev/
-# Preview hosts (ADR 34); dev/e2e.sh reaches them through a port-forward with a Host header, never by name.
+# Preview hosts (ADR 34); dev/e2e.sh reaches them through a port-forward: curl with a Host header, and Chromium by
+# name, which resolves `*.localhost` to loopback and counts it as a secure context.
 previews:
-  domain: preview.sloppod.test
+  domain: preview.localhost
 blobs:
   s3:
     endpoint: http://garage:3900
