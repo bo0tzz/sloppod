@@ -2168,7 +2168,7 @@ pub mod tests {
 
     /// A fake GitHub for a user's token: `github_pat_good` is octo's, expiring at the end of November, and
     /// reaches `repos` repositories, every other one of which it can push to; any other token is refused.
-    async fn user_github(repos: usize) -> String {
+    pub async fn user_github(repos: usize) -> String {
         async fn user(
             headers: axum::http::HeaderMap,
         ) -> Result<impl axum::response::IntoResponse, StatusCode> {

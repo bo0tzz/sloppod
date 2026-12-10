@@ -299,7 +299,7 @@ When the restart brings it servers it didn't have, it's told which and gets a tu
 A new server that doesn't answer within the two minutes the agent waits stays due, kept with the session through a reconnect or a runtime restart: the turn comes with the restart once it answers.
 An agent whose supervisor started it without servers or memory that didn't answer within two minutes is restarted the same way once they do.
 A session gains more repositories later through `POST /api/v1/sessions/{id}/repos`.
-Given a `credential`, the session acts on that repository with the user's own GitHub token instead of the GitHub App ([ADR 29](adr/0029-grants-name-their-credential.md)): the token has to reach it (one of the repositories it listed when it was added, or any when it listed more than a thousand), and the grant gains `credential` (its id) and `as` (whose it is).
+Given a `credential`, the session acts on that repository with the user's own GitHub token instead of the GitHub App ([ADR 29](adr/0029-grants-name-their-credential.md)): the token has to reach it (one of the repositories it listed when it was last read from GitHub, or any when it listed more than a thousand; one it doesn't list is read again first, unless it was read within the last minute, see Credentials below), and the grant gains `credential` (its id) and `as` (whose it is).
 The authorizer then attaches the token for git reads and pushes there and for API reads of `/repos/<that repository>/…`; the App's tokens never cover it, a token that's gone is refused rather than replaced by the App, and every request made with it is logged with the session and credential.
 Pushes are still limited to the session's branches and the branches granted it (`branch`, below).
 Only the user does this.
@@ -454,12 +454,15 @@ A `github-user` credential is the user's own GitHub identity, for acting as them
 Only fine-grained tokens (`github_pat_…`) are taken: a classic one (`ghp_…`) reaches everything its user can, so it's refused.
 When one is added, the runtime asks GitHub whose it is (`GET /user`), when it expires (the `github-authentication-token-expiration` header; `expires_at` is `null` for one that doesn't), and which repositories it reaches (`GET /user/repos`, the first thousand, with `more_repositories` when there are more) and which of those it can push to (`permissions.push`, kept as `writable`; `/user/repos` reports the user's role, so where a fine-grained token narrows further than that, it's an upper bound — a repository not in it can't be pushed to either way), and keeps that as its config.
 A token GitHub refuses gets `400`.
+It asks again, keeping the answer on the same credential with when it asked (`checked_at`), on `POST /credentials/{id}/refresh` (`400` if GitHub refuses the token now, which leaves it as it was; `404` for one that isn't one of the user's GitHub tokens), and when a repository is granted with a token that doesn't reach it as last read, unless that was within the last minute ([ADR 29](adr/0029-grants-name-their-credential.md)'s 2026-12-10 note).
+The web UI asks for a refresh when a token is picked to add a repository with, so its picker offers a repository given to the token on GitHub since.
 Like the other secrets, the token stays in the runtime, sealed (ADR 21).
 
 ```
 GET    /api/v1/credentials                -> Credential[]
 POST   /api/v1/credentials                -> Credential   body: NewCredential
 POST   /api/v1/credentials/{id}/default   -> Credential   makes it the default for its kind
+POST   /api/v1/credentials/{id}/refresh   -> Credential   reads a github-user token's reach again from GitHub (above)
 PUT    /api/v1/credentials/{id}/webhook-secret -> Credential   body: {secret: string | null}; sets a GitHub App's webhook secret, or clears it with null; 400 for an empty one, 404 for one that isn't one of the user's GitHub Apps
 DELETE /api/v1/credentials/{id}           -> 204
 ```
@@ -470,7 +473,7 @@ type CredentialKind =
   | "github-app"         // secret: the app's private key (PEM); config: {app_id: string, webhook: boolean} (webhook: whether its webhook secret is set; see GitHub's webhook, below)
   | "memini"             // secret: a memini admin key; config: {url: string, home?: string} (home: your personal namespace)
   | "chatgpt"            // secret: the auth.json of a `codex login` only sloppod uses; config: {account_id} (derived)
-  | "github-user"        // secret: a fine-grained GitHub personal access token; config: {login, expires_at, repositories, writable, more_repositories} (derived)
+  | "github-user"        // secret: a fine-grained GitHub personal access token; config: {login, expires_at, repositories, writable, more_repositories, checked_at?} (derived; checked_at: when it was last read from GitHub, absent on one not read since sloppod kept that)
   | "token"              // secret: a token an own capability's server takes; config: {header?: string} (sent as that header, else as a bearer token)
   | "oauth"              // a sign-in to one definition's server (below), made only by signing in, never by POST /credentials (400); config: {definition, resource, issuer, authorization_endpoint, token_endpoint, revocation_endpoint?, client_id, registration: "pre-registered" | "cimd" | "dcr", token_auth, scopes, signed_in_at, signed_out?: {at, reason}, challenged?: string[]}; secret: the tokens, and a client secret if it has one, never returned
   | "endpoint";          // secret: the key of an Anthropic-compatible endpoint (#461); config: {url: string, models: string[], context_windows?: {[model]: number}} (models given as a list, or one string of names separated by commas or spaces; context_windows, each of its models' window in tokens, at least 1000, as an object or one string of `model=tokens` pairs; 400 for one that names no model of its or isn't a number)

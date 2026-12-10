@@ -30,13 +30,13 @@ impl ActAsOwner {
     async fn token(&self, owner: &str, payload: &Value) -> Result<(CredentialRow, String)> {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let credential = payload["credential"].as_str().unwrap_or_default();
-        let token = self
+        let (token, reached) = self
             .credentials
-            .github_user(owner, credential)
+            .github_user_reaching(owner, credential, repo)
             .await
             .map_err(err)?
             .ok_or_else(|| Error::new("that isn't one of the user's GitHub tokens"))?;
-        let repo = token_reaches(&token, repo)
+        let repo = reached
             .ok_or_else(|| Error::new(format!("the token {} doesn't reach {repo}", token.name)))?;
         Ok((token, repo))
     }
@@ -127,11 +127,20 @@ impl ProposalKind for ActAsOwner {
                 "the user has no GitHub token in sloppod to act with; tell them, if acting as them is what you need",
             ));
         }
-        // The first token that reaches it; the user can pick another when approving.
-        let Some((token, repo)) = tokens
+        // The first token that reaches it as last read, else the first that does once read again from GitHub; the
+        // user can pick another when approving.
+        let mut found = tokens
             .iter()
-            .find_map(|token| token_reaches(token, wanted).map(|repo| (token, repo)))
-        else {
+            .find_map(|token| token_reaches(token, wanted).map(|repo| (token.clone(), repo)));
+        if found.is_none() {
+            for token in tokens {
+                if let (token, Some(repo)) = self.credentials.reaching(token, wanted).await {
+                    found = Some((token, repo));
+                    break;
+                }
+            }
+        }
+        let Some((token, repo)) = found else {
             return Err(Error::new(format!(
                 "none of the user's GitHub tokens reach {wanted}; tell them, if acting as them is what you need"
             )));

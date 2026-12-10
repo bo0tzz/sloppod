@@ -5,7 +5,7 @@
   import MenuButton from '#lib/components/MenuButton.svelte';
   import { mdiClose, mdiCogOutline, mdiSend } from '@mdi/js';
   import { onMount, tick } from 'svelte';
-  import { api, ApiError, type GitHubUserConfig, type StartingGrant, type StartingSet, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
+  import { api, ApiError, type StartingGrant, type StartingSet, type WorkCosts, type WorkGraph, type WorkItem } from '#lib/api.ts';
   import AimedRunOffer from '#lib/components/AimedRunOffer.svelte';
   import ChatHeader from '#lib/components/ChatHeader.svelte';
   import AttachmentList from '#lib/components/AttachmentList.svelte';
@@ -16,6 +16,7 @@
   import StartingCard, { type OwnCapability, type RepoRow, type TokenChoice } from '#lib/components/StartingCard.svelte';
   import { loadDraft, saveDraft } from '#lib/drafts.ts';
   import { grantableOffers } from '#lib/offered.ts';
+  import { reachedAs, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
   import { sessions } from '#lib/sessions.svelte.ts';
   import { costSentence, costShort, linkedRepositories } from '#lib/work.ts';
 
@@ -176,18 +177,7 @@
     );
     api.listCredentials().then(
       (list) =>
-        (tokens = list
-          .filter((credential) => credential.kind === 'github-user')
-          .map((credential) => {
-            const config = credential.config as unknown as GitHubUserConfig;
-            return {
-              id: credential.id,
-              label: `${config.login} (${credential.name})`,
-              repositories: config.repositories,
-              writable: config.writable,
-              more: config.more_repositories,
-            };
-          })),
+        (tokens = list.filter((credential) => credential.kind === 'github-user').map(tokenChoice)),
       () => {},
     );
     api.listWorkGraphs().then(
@@ -258,6 +248,16 @@
     item = null;
     itemRepo = null;
     suggestRepo(null);
+  }
+
+  /** A token read again: a repository picked with it before is spelled as it lists it, or unpicked if it no longer
+   * reaches it, rather than kept out of sight and asked for. */
+  function applyRefreshed(fresh: TokenChoice | null) {
+    if (!fresh) return;
+    tokens = withToken(tokens, fresh);
+    rows = rows.map((row) =>
+      row.credential === fresh.id && row.repo ? { ...row, repo: reachedAs(fresh, row.repo) ?? '' } : row,
+    );
   }
 
   function changeRow(id: number, change: Partial<RepoRow>) {
@@ -415,7 +415,11 @@
               rows = rows.filter((row) => row.id !== id);
             }}
             onRepo={(id, repo) => changeRow(id, { repo })}
-            onIdentity={(id, credential) => changeRow(id, { credential, repo: '' })}
+            onIdentity={(id, credential) => {
+              changeRow(id, { credential, repo: '' });
+              // It may reach repositories now that it didn't when it was last read.
+              if (credential) void refreshedToken(credential).then(applyRefreshed);
+            }}
             onNamed={(id, named) => changeRow(id, { named })}
             onCapability={toggle}
             onOwn={toggleOwn}

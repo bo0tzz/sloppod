@@ -3803,8 +3803,15 @@ function handleCapabilities(req, res, parts) {
   return json(res, 404, { error: 'not found' });
 }
 
+/** Each `github-user` credential's token, so it can be read again (`POST /credentials/{id}/refresh`). */
+const tokenSecrets = new Map();
+/** How many times each token has been read. */
+const tokenReads = new Map();
+
 /** What the runtime learns of a GitHub token from GitHub; a token with "soon" in it expires in three days. */
 function inspectUserToken(secret) {
+  const reads = (tokenReads.get(secret) ?? 0) + 1;
+  tokenReads.set(secret, reads);
   if (secret.startsWith('ghp_')) return { error: "that's a classic token, which can't be narrowed to repositories; make a fine-grained one instead" };
   if (!secret.startsWith('github_pat_')) return { error: 'expected a fine-grained personal access token, which starts with github_pat_' };
   const days = secret.includes('soon') ? 3 : 60;
@@ -3812,7 +3819,8 @@ function inspectUserToken(secret) {
     config: {
       login: secret.includes('work') ? 'bo0tzz-work' : 'bo0tzz',
       expires_at: new Date(Date.now() + days * 24 * 3600_000).toISOString(),
-      repositories: ['bo0tzz/sloppod', 'bo0tzz/dotfiles'],
+      // A token with "widened" in it is given bo0tzz/fresh on GitHub after it's first read.
+      repositories: ['bo0tzz/sloppod', 'bo0tzz/dotfiles', ...(secret.includes('widened') && reads > 1 ? ['bo0tzz/fresh'] : [])],
       // What the token can push to (#352). A token added before the runtime kept that (a secret with "older" in it)
       // has none, as the runtime's own credentials from before #352 do.
       ...(secret.includes('older') ? {} : { writable: ['bo0tzz/dotfiles'] }),
@@ -3864,12 +3872,21 @@ async function handleCredentials(req, res, parts) {
       if (inspected.error) return json(res, 400, { error: inspected.error });
       config = inspected.config;
     }
-    return json(res, 201, addCredential({ kind: body.kind, name: body.name.trim(), config }));
+    const added = addCredential({ kind: body.kind, name: body.name.trim(), config });
+    if (body.kind === 'github-user') tokenSecrets.set(added.id, body.secret.trim());
+    return json(res, 201, added);
   }
   const credential = credentials.find((c) => c.id === parts[1]);
   if (!credential) return json(res, 404, { error: 'credential not found' });
   if (parts.length === 3 && parts[2] === 'default' && method === 'POST') {
     for (const c of credentials) if (c.kind === credential.kind) c.default = c === credential;
+    return json(res, 200, credential);
+  }
+  if (parts.length === 3 && parts[2] === 'refresh' && method === 'POST') {
+    if (credential.kind !== 'github-user') return json(res, 404, { error: 'credential not found' });
+    const inspected = inspectUserToken(tokenSecrets.get(credential.id) ?? '');
+    if (inspected.error) return json(res, 400, { error: inspected.error });
+    credential.config = inspected.config;
     return json(res, 200, credential);
   }
   if (parts.length === 3 && parts[2] === 'webhook-secret' && method === 'PUT') {

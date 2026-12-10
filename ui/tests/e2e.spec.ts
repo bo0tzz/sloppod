@@ -3419,6 +3419,26 @@ test("adds a repository as one of the user's GitHub tokens", async ({ page }) =>
   await deleteGitHubTokens(page);
 });
 
+test('a GitHub token is read again when picked, so a repository given it since is offered', async ({ page }) => {
+  // Its first read, when it's added, is before bo0tzz/fresh was given it on GitHub.
+  await page.request.post('/api/v1/credentials', {
+    data: { kind: 'github-user', name: 'widened', secret: 'github_pat_widened_picker', config: {} },
+  });
+  try {
+    await createSession(page, 'Just chat for now');
+    const picker = page.getByTestId('add-repo');
+    await (await sessionDetails(page)).getByRole('button', { name: 'Add repository…' }).click();
+    await picker.getByRole('combobox', { name: 'Act as' }).click();
+    await page.getByRole('option', { name: 'bo0tzz (widened)' }).click();
+    await picker.getByRole('combobox', { name: 'Repository' }).click();
+    await page.getByRole('option', { name: 'bo0tzz/fresh' }).click();
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(page.getByTestId('session-subtitle')).toHaveText('bo0tzz/fresh');
+  } finally {
+    await deleteGitHubTokens(page);
+  }
+});
+
 test("a token's writable repositories come first, and the rest are marked", async ({ page }) => {
   await page.request.post('/api/v1/credentials', {
     data: { kind: 'github-user', name: 'mine', secret: 'github_pat_x', config: {} },
@@ -6911,6 +6931,24 @@ test('a GitHub account is checked when added, and shows whose it is, what it rea
     await row(name).getByRole('button', { name: `Delete ${name}` }).click();
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await expect(row(name)).toHaveCount(0);
+  }
+});
+
+test("a GitHub account's repositories can be read again from Settings, keeping the account", async ({ page }) => {
+  await page.request.post('/api/v1/credentials', {
+    data: { kind: 'github-user', name: 'Widened', secret: 'github_pat_widened_settings', config: {} },
+  });
+  try {
+    await page.goto('/settings');
+    const row = page.getByTestId('credentials-github-user').getByTestId('credential').filter({ hasText: 'Widened' });
+    const reach = row.getByTestId('token-repositories');
+    await expect(reach).toHaveText('Reaches 2 repositories');
+    await row.getByRole('button', { name: 'Refresh repositories' }).click();
+    await expect(reach).toHaveText('Reaches 3 repositories');
+    await expect(reach).toHaveAttribute('title', 'bo0tzz/sloppod\nbo0tzz/dotfiles\nbo0tzz/fresh');
+    await expect(row).toHaveCount(1);
+  } finally {
+    await deleteGitHubTokens(page);
   }
 });
 

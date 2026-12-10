@@ -79,6 +79,21 @@
     }
   }
 
+  let refreshing = $state<string | null>(null);
+
+  /** Reads a GitHub token's repositories again, as GitHub has them now. */
+  async function refresh(credential: Credential) {
+    refreshing = credential.id;
+    try {
+      await api.refreshCredential(credential.id);
+      await onChanged();
+    } catch (e) {
+      toastManager.danger({ title: `Couldn't refresh ${credential.name}`, description: errorMessage(e) });
+    } finally {
+      refreshing = null;
+    }
+  }
+
   let webhookFor = $state<string | null>(null);
   let webhookSecret = $state('');
   let webhookError = $state<string | null>(null);
@@ -166,6 +181,18 @@
             {#if spec.kind === 'github-app'}
               <Button size="small" shape="round" variant="ghost" color="secondary" onclick={() => (webhookFor = credential.id)}>
                 {credential.config.webhook ? 'Change webhook secret' : 'Set webhook secret'}
+              </Button>
+            {/if}
+            {#if spec.kind === 'github-user'}
+              <Button
+                size="small"
+                shape="round"
+                variant="ghost"
+                color="secondary"
+                loading={refreshing === credential.id}
+                onclick={() => refresh(credential)}
+              >
+                Refresh repositories
               </Button>
             {/if}
             {#if !credential.default}
