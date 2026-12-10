@@ -123,7 +123,7 @@
             variant="outline"
             color={action.color ?? 'secondary'}
             leadingIcon={action.icon}
-            onclick={(event: MouseEvent) => action.onAction({ action, event })}
+            onclick={(event: MouseEvent) => action.onAction?.({ action, event })}
           >
             {action.title}
           </Button>
