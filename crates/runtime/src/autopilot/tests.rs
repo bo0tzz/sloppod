@@ -225,6 +225,41 @@ async fn a_session_is_held_once_its_run_has_stopped_until_the_owner_wakes_it(db:
     assert!(!held(&db, id).await.unwrap());
 }
 
+/// The controller parks a held session that's up, but not one news about its own work woke while held: that one parks
+/// once it has dealt with the news, as any session woken for news (ADR 32's note of 2026-12-10).
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn the_controller_leaves_a_held_session_woken_for_its_own_work_up(db: PgPool) {
+    let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
+    let run = new_run(&db, graph, false).await;
+    let up = session(&db, "idle").await;
+    let woken = session(&db, "parked").await;
+    for id in [up, woken] {
+        adopt(&db, "dev", id, &start(&run), None).await.unwrap();
+    }
+    sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+        .bind(run.id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(held_up(&db).await.unwrap(), [up]);
+
+    // A conflict on its pull request wakes the parked one; starting, then in its turn, it's left alone.
+    assert!(
+        sloppod_db::autopilot::note_held_wake(&db, woken)
+            .await
+            .unwrap()
+    );
+    for phase in ["starting", "idle"] {
+        sqlx::query("update sessions set phase = $2 where id = $1")
+            .bind(woken)
+            .bind(phase)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(held_up(&db).await.unwrap(), [up]);
+    }
+}
+
 #[sqlx::test(migrator = "crate::db::MIGRATOR")]
 async fn a_parked_autopilot_session_keeps_its_item(db: PgPool) {
     let graph = work::create_graph(&db, "dev", "g").await.unwrap().id;
