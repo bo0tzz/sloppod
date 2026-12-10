@@ -10,6 +10,7 @@ mod retries;
 mod sealed;
 mod shutdown;
 mod streams;
+mod uploads;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -118,7 +119,7 @@ struct Agent {
     /// Whether the endpoints the agent started without, as they didn't answer, answer now.
     late: Option<tokio::sync::watch::Receiver<bool>>,
     /// Who commits are by, for the task that keeps git's config up to date with them.
-    git_identities: Option<tokio::sync::watch::Sender<sloppod_protocol::link::GitIdentities>>,
+    git_identities: Option<git_identity::Keeper>,
 }
 
 impl Agent {
@@ -343,8 +344,10 @@ async fn run(
             restart: true,
             restart_in_turn: true,
             git_identities: true,
+            late_git_identities: true,
             write_files: true,
             streams: true,
+            uploads: true,
         },
     )
     .await?;
@@ -381,6 +384,10 @@ async fn run(
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
                     stop(&mut old.child).await;
+                    // Before the new launch clears or writes the identities, so this one's can't come after.
+                    if let Some(keeper) = old.git_identities.take() {
+                        keeper.stop().await;
+                    }
                 }
                 // Terminating ends preparing, or waiting to prepare again, as nothing else would hear the signal.
                 let launched = tokio::select! {
@@ -445,6 +452,7 @@ async fn run(
             let _ = tx.send(checkouts::message(&env, &workdir, requested, false).await);
         });
     };
+    let mut uploads = uploads::Uploads::new(&home(args));
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(deadline);
     let event = loop {
@@ -525,11 +533,13 @@ async fn run(
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {
-                                keeper.send_replace(identities);
+                                keeper.set(identities);
                             }
-                            // An agent launched by a runtime that didn't send them: its environment names the
-                            // identity, which outranks the config.
-                            None => tracing::info!("not writing who commits are by for an agent started without"),
+                            // Launched before the runtime could read them: its git includes the file they go in.
+                            None => {
+                                a.git_identities =
+                                    Some(git_identity::keep(args.workdir.clone(), a.env.clone(), identities));
+                            }
                         },
                         Ok(ToSupervisor::WriteFile { id, dir, path, content }) => {
                             let (replaced, error) = match sealed::write(Path::new(&dir), &path, &content) {
@@ -568,6 +578,13 @@ async fn run(
                                     tracing::warn!(%id, error = format!("{e:#}"), "a stream failed");
                                 }
                             });
+                        }
+                        Ok(ToSupervisor::Upload { id, name, offset, content_b64, last }) => {
+                            if let Some(answer) = uploads.piece(id, &name, offset, &content_b64, last)
+                                && send(&mut sink, &answer).await.is_err()
+                            {
+                                break Event::LinkEnded;
+                            }
                         }
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. } | ToSupervisor::RetryLaunch) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
@@ -1153,6 +1170,13 @@ fn link_gh_extensions(home: &Path, extensions: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The agent's home, on the workspace volume.
+fn home(args: &Args) -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| args.workdir.join("home"))
+}
+
 /// Prepares the pod for the agent and returns its environment.
 async fn prepare(
     args: &Args,
@@ -1160,8 +1184,7 @@ async fn prepare(
     sink: &mut Sink,
     stages: &mut Stages,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let home =
-        std::env::var("HOME").unwrap_or_else(|_| args.workdir.join("home").display().to_string());
+    let home = home(args).display().to_string();
     std::fs::create_dir_all(&home)?;
     if let Ok(tmp) = std::env::var("TMPDIR") {
         std::fs::create_dir_all(tmp)?;
@@ -1183,13 +1206,26 @@ async fn prepare(
         ),
         ("push.default".to_owned(), "current".to_owned()),
     ];
+    // Without identities yet, the runtime sends them once it can read them (`late_git_identities`); until then git
+    // refuses to commit rather than make one up from the pod's user and host. A missing include is skipped.
     if let Some(identities) = &launch.git_identities {
         git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
-        git_config.push((
+    } else {
+        // An earlier launch's, which may name someone the session no longer acts as.
+        match std::fs::remove_file(git_identity::main_file(&args.workdir)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("removing the identities of an earlier launch");
+            }
+            _ => {}
+        }
+    }
+    git_config.extend([
+        (
             "include.path".to_owned(),
             git_identity::main_file(&args.workdir).display().to_string(),
-        ));
-    }
+        ),
+        ("user.useConfigOnly".to_owned(), "true".to_owned()),
+    ]);
     env.push(("GIT_CONFIG_COUNT".into(), git_config.len().to_string()));
     for (i, (key, value)) in git_config.into_iter().enumerate() {
         env.push((format!("GIT_CONFIG_KEY_{i}"), key));
