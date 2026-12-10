@@ -235,7 +235,8 @@ pub struct Sample {
 #[derive(Debug, Default)]
 pub struct Connections(HashMap<String, Instant>);
 
-/// More connections than a worker holds at once; past it, those idle for [`IDLE`] are forgotten, or all if none are.
+/// More connections than a worker holds at once; past it, those idle for [`IDLE`] are forgotten, then the least recently
+/// seen half if that isn't enough.
 const REMEMBERED: usize = 8192;
 
 /// Envoy's default idle timeout for an upstream HTTP connection, after which it has closed it.
@@ -249,7 +250,11 @@ impl Connections {
         if self.0.len() > REMEMBERED {
             self.0.retain(|_, at| now.duration_since(*at) < IDLE);
             if self.0.len() > REMEMBERED {
-                self.0.clear();
+                // Still too many: keep the half seen most recently.
+                let mut seen: Vec<Instant> = self.0.values().copied().collect();
+                seen.sort_unstable();
+                let oldest_kept = seen[seen.len() / 2];
+                self.0.retain(|_, at| *at >= oldest_kept);
             }
         }
         match seen {
@@ -568,6 +573,23 @@ pub(crate) mod tests {
             connections.on("a:1", "b:443", start + IDLE / 2 + IDLE),
             "new"
         );
+    }
+
+    #[test]
+    fn a_full_cache_keeps_the_connections_seen_most_recently() {
+        let mut connections = Connections::default();
+        let start = Instant::now();
+        for i in 0..=REMEMBERED {
+            let at = start + Duration::from_millis(i as u64);
+            connections.on(&format!("a:{i}"), "b:443", at);
+        }
+        assert!(connections.0.len() <= REMEMBERED);
+        let later = start + Duration::from_secs(60);
+        assert_eq!(
+            connections.on(&format!("a:{REMEMBERED}"), "b:443", later),
+            "reused"
+        );
+        assert_eq!(connections.on("a:0", "b:443", later), "new");
     }
 
     #[test]

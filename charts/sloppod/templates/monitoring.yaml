@@ -90,14 +90,18 @@ spec:
           annotations:
             summary: >-
               {{`{{ $value | humanizePercentage }}`}} of pull requests' checks passed only on retry over {{ .flaky.window }}
+        {{- /* Defaulted here too: an upgrade with --reuse-values keeps the values of a chart that had none. */}}
+        {{- $authzSlow := .authzSlow | default dict }}
+        {{- $authzWindow := $authzSlow.window | default "10m" }}
+        {{- $authzSeconds := $authzSlow.seconds | default 0.25 }}
         - alert: SloppodAuthorizerSlow
           expr: |-
-            histogram_quantile(0.99, sum by (le) (increase(sloppod.authz.duration_bucket[{{ .authzSlow.window }}]))) > {{ .authzSlow.seconds }}
-          for: {{ .authzSlow.window }}
+            histogram_quantile(0.99, sum by (le) (increase(sloppod.authz.duration_bucket[{{ $authzWindow }}]))) > {{ $authzSeconds }}
+          for: {{ $authzWindow }}
           labels:
             severity: warning
           annotations:
             summary: >-
-              The egress authorizer's p99 has been {{`{{ $value | humanizeDuration }}`}} over {{ .authzSlow.window }}, above {{ .authzSlow.seconds }}s
+              The egress authorizer's p99 has been {{`{{ $value | humanizeDuration }}`}} over {{ $authzWindow }}, above {{ $authzSeconds }}s
 {{- end }}
 {{- end }}
