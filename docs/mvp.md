@@ -1,8 +1,12 @@
 # MVP: dogfooding
 
-> **Done.** sloppod has been developed from inside sloppod since the end of October 2026. This page is the record of that first milestone and isn't kept up to date: its "MVP version" column is what the MVP built, and much of its "Later" column has been built since. What's built now is in each ADR's dated notes under More Information, and what's next is in sloppod's work graph ([practice](practice.md)).
+> **Done.**
+> sloppod has been developed from inside sloppod since the end of October 2026.
+> This page is the record of that first milestone and isn't kept up to date: its "MVP version" column is what the MVP built, and much of its "Later" column has been built since.
+> What's built now is in each ADR's dated notes under More Information, and what's next is in sloppod's work graph ([practice](practice.md)).
 
-The first milestone is moving sloppod's own development into sloppod. The MVP is whatever that takes, and nothing more: every later feature gets built from inside sloppod.
+The first milestone is moving sloppod's own development into sloppod.
+The MVP is whatever that takes, and nothing more: every later feature gets built from inside sloppod.
 
 ## Done when
 
@@ -11,7 +15,8 @@ A sloppod session can take a change to this repository from prompt to reviewed P
 1. Start a session from the UI by sending a first message that mentions `bo0tzz/sloppod`.
 2. Chat with the agent while it works, including sending messages mid-turn.
 3. The agent edits, builds and tests in its pod, using tools from the repository's `mise.toml`.
-4. The agent pushes to a session branch and proposes a PR. The PR is opened only after approval in the UI.
+4. The agent pushes to a session branch and proposes a PR.
+   The PR is opened only after approval in the UI.
 5. The session survives its pod being deleted, and can be resumed later from the UI.
 
 ## In scope
@@ -39,7 +44,8 @@ A sloppod session can take a change to this repository from prompt to reviewed P
 
 ## Milestones
 
-1. **Skeleton:** runtime binary, Postgres schema, the session image with supervisor and adapter, and the egress listener plus authorizer with the model-API request policy. A CLI test client creates a session and gets a reply from a prompt.
+1. **Skeleton:** runtime binary, Postgres schema, the session image with supervisor and adapter, and the egress listener plus authorizer with the model-API request policy.
+   A CLI test client creates a session and gets a reply from a prompt.
 2. **Chat:** the UI connects over `/acp`, with streaming, permission requests, steering, and resume after the pod is deleted.
 3. **Repository work:** checkout of the session branch, memini, mise tools, the GitHub request policy, pushing to the session branch, and the `github.pr.create` proposal with a review screen and an executor.
 4. **Switch:** develop sloppod in sloppod.
