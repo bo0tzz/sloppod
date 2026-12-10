@@ -6,9 +6,11 @@ mod endpoints;
 mod git_identity;
 mod guard;
 mod proxy;
+mod retries;
 mod sealed;
 mod shutdown;
 mod streams;
+mod uploads;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,8 @@ struct Args {
 enum Ending {
     /// The link dropped or the agent exited; reconnect.
     Reconnect,
+    /// The runtime asked for a fresh launch (`RetryLaunch`) while preparing waited to try again: relink at once.
+    Relaunch,
     /// The pod is being terminated.
     Terminate,
 }
@@ -115,7 +119,7 @@ struct Agent {
     /// Whether the endpoints the agent started without, as they didn't answer, answer now.
     late: Option<tokio::sync::watch::Receiver<bool>>,
     /// Who commits are by, for the task that keeps git's config up to date with them.
-    git_identities: Option<tokio::sync::watch::Sender<sloppod_protocol::link::GitIdentities>>,
+    git_identities: Option<git_identity::Keeper>,
 }
 
 impl Agent {
@@ -172,12 +176,18 @@ async fn main() -> anyhow::Result<()> {
     }
     let mut terminate = signal(SignalKind::terminate())?;
     let mut agent = None;
+    // Across links, so a link that drops while waiting to try preparing again doesn't make it sooner.
+    let mut retries = retries::Retries::default();
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = std::time::Instant::now();
-        match run(&args, &mut agent, &mut terminate).await {
+        match run(&args, &mut agent, &mut retries, &mut terminate).await {
             Ok(Ending::Terminate) => return Ok(()),
             Ok(Ending::Reconnect) => tracing::info!("link ended; reconnecting"),
+            Ok(Ending::Relaunch) => {
+                tracing::info!("relinking for a fresh launch");
+                continue;
+            }
             Err(e) => tracing::warn!(error = format!("{e:#}"), "link failed"),
         }
         if started.elapsed() > Duration::from_secs(60) {
@@ -232,12 +242,52 @@ async fn send(sink: &mut Sink, message: &FromSupervisor) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the link until it closes, for while the supervisor is busy with something else.
-async fn closed(stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>) {
-    while let Some(Ok(message)) = stream.next().await {
+/// Reads the link while the supervisor is busy preparing the pod, until the runtime asks for a fresh launch
+/// (`RetryLaunch`); fails once it closes. With `heard`, which it keeps, also once it's silent for [`LINK_TIMEOUT`]
+/// since then: while waiting to try again, when nothing would be cut off.
+async fn listen(
+    stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    mut heard: Option<&mut tokio::time::Instant>,
+) -> anyhow::Result<()> {
+    loop {
+        let message = match heard.as_deref_mut() {
+            Some(heard) => {
+                let message = tokio::time::timeout_at(*heard + LINK_TIMEOUT, stream.next())
+                    .await
+                    .context("no word from the runtime")?;
+                *heard = tokio::time::Instant::now();
+                message
+            }
+            None => stream.next().await,
+        };
         heartbeat();
-        if let Message::Close(_) = message {
-            return;
+        match message {
+            Some(Ok(Message::Text(text))) => {
+                if let Ok(ToSupervisor::RetryLaunch) = serde_json::from_str(&text) {
+                    return Ok(());
+                }
+            }
+            Some(Ok(Message::Close(_))) | None => bail!("the link closed"),
+            Some(Err(e)) => return Err(e.into()),
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+/// Does `work` while listening to the link, noting in `relaunch` that the runtime asked for a fresh launch.
+async fn listening<T>(
+    work: impl std::future::Future<Output = T>,
+    stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    relaunch: &mut bool,
+) -> anyhow::Result<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            asked = listen(stream, None) => {
+                asked?;
+                *relaunch = true;
+            }
         }
     }
 }
@@ -270,6 +320,7 @@ async fn connect(args: &Args, path: &str) -> anyhow::Result<Socket> {
 async fn run(
     args: &Args,
     agent: &mut Option<Agent>,
+    retries: &mut retries::Retries,
     terminate: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<Ending> {
     let socket = connect(args, PATH).await?;
@@ -291,13 +342,18 @@ async fn run(
             local_proxy: true,
             fetch_transcript: true,
             restart: true,
+            restart_in_turn: true,
             git_identities: true,
+            late_git_identities: true,
             write_files: true,
             streams: true,
+            uploads: true,
         },
     )
     .await?;
 
+    // The runtime asked for a fresh launch before sending this one.
+    let mut relaunch = false;
     loop {
         let message = tokio::time::timeout(LINK_TIMEOUT, stream.next())
             .await
@@ -328,10 +384,28 @@ async fn run(
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
                     stop(&mut old.child).await;
+                    // Before the new launch clears or writes the identities, so this one's can't come after.
+                    if let Some(keeper) = old.git_identities.take() {
+                        keeper.stop().await;
+                    }
                 }
-                *agent = Some(launch_agent(args, &launch, &mut sink, &mut stream).await?);
+                // Terminating ends preparing, or waiting to prepare again, as nothing else would hear the signal.
+                let launched = tokio::select! {
+                    launched = launch_agent(args, &launch, &mut sink, &mut stream, retries, relaunch) => match launched {
+                        Ok(agent) => agent,
+                        Err(e) if e.is::<Relaunch>() => return Ok(Ending::Relaunch),
+                        Err(e) => return Err(e),
+                    },
+                    _ = terminate.recv() => {
+                        tracing::info!("terminating before the agent started");
+                        return Ok(Ending::Terminate);
+                    }
+                };
+                *agent = Some(launched);
                 break;
             }
+            // Before the launch, which may have been built from the grants before they changed.
+            ToSupervisor::RetryLaunch => relaunch = true,
             _ => {}
         }
     }
@@ -378,6 +452,7 @@ async fn run(
             let _ = tx.send(checkouts::message(&env, &workdir, requested, false).await);
         });
     };
+    let mut uploads = uploads::Uploads::new(&home(args));
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(deadline);
     let event = loop {
@@ -438,14 +513,33 @@ async fn run(
                             });
                         }
                         Ok(ToSupervisor::Restart) => break Event::Restart,
+                        Ok(ToSupervisor::RestartInTurn) => {
+                            // Stopping the agent stops only its own process: a command it started since the runtime
+                            // last heard would run on beside the next agent. It stays, and the runtime hears why.
+                            let lines = match (a.child.id(), &a.helpers) {
+                                (Some(pid), Some(helpers)) => shutdown::command_lines(pid, helpers),
+                                _ => Vec::new(),
+                            };
+                            if lines.is_empty() {
+                                break Event::Restart;
+                            }
+                            tracing::info!(commands = lines.len(), "not restarting the agent: its commands are running");
+                            let told = FromSupervisor::RestartRefused { running: lines.len(), lines: lines.clone() };
+                            if send(&mut sink, &told).await.is_err() {
+                                break Event::LinkEnded;
+                            }
+                            commands_told = Some(lines);
+                        }
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {
-                                keeper.send_replace(identities);
+                                keeper.set(identities);
                             }
-                            // An agent launched by a runtime that didn't send them: its environment names the
-                            // identity, which outranks the config.
-                            None => tracing::info!("not writing who commits are by for an agent started without"),
+                            // Launched before the runtime could read them: its git includes the file they go in.
+                            None => {
+                                a.git_identities =
+                                    Some(git_identity::keep(args.workdir.clone(), a.env.clone(), identities));
+                            }
                         },
                         Ok(ToSupervisor::WriteFile { id, dir, path, content }) => {
                             let (replaced, error) = match sealed::write(Path::new(&dir), &path, &content) {
@@ -485,7 +579,14 @@ async fn run(
                                 }
                             });
                         }
-                        Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
+                        Ok(ToSupervisor::Upload { id, name, offset, content_b64, last }) => {
+                            if let Some(answer) = uploads.piece(id, &name, offset, &content_b64, last)
+                                && send(&mut sink, &answer).await.is_err()
+                            {
+                                break Event::LinkEnded;
+                            }
+                        }
+                        Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. } | ToSupervisor::RetryLaunch) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
                     },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break Event::LinkEnded,
@@ -584,18 +685,20 @@ async fn run(
                 let _ = send(&mut sink, &FromSupervisor::ShutdownReport { running }).await;
             }
             stop(&mut a.child).await;
-            sync_transcript(&a.transcript_dir, &mut a.synced, &mut sink).await;
             // A last measurement once the agent has stopped writing, so a parked session shows what it keeps (#455).
             // `df` reads the filesystem's counters, so it takes milliseconds, well inside the grace period.
             if let Some((used, size)) = disk_use(&args.workdir).await {
                 let _ = send(&mut sink, &FromSupervisor::Disk { used, size }).await;
             }
             // And of the checkouts, which the runtime keeps to decide whether the session can be archived (ADR 25).
+            // Before the transcript, whose sync can be long, so the report doesn't wait on it.
             let report = checkouts::message(&a.env, &args.workdir, false, true).await;
             let _ = send(&mut sink, &report).await;
+            sync_transcript(&a.transcript_dir, &mut a.synced, &mut sink).await;
             Ending::Terminate
         }
-        // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.
+        // The runtime asks when the agent is quiet, or when its owner restarts it mid-turn, having gone quiet. The next
+        // link launches it again.
         Event::Restart => {
             tracing::info!("restarting the agent");
             let mut a = agent.take().expect("an agent is running");
@@ -648,59 +751,90 @@ fn epoch_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Prepares the pod and starts the agent; the link stays read meanwhile, so the runtime sees it's alive.
+/// Prepares the pod and starts the agent; the link stays read meanwhile, so the runtime sees it's alive. Preparing that
+/// fails is tried again on the link, after the wait `retries` says.
 async fn launch_agent(
     args: &Args,
     launch: &Launch,
     sink: &mut Sink,
     stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    retries: &mut retries::Retries,
+    mut relaunch: bool,
 ) -> anyhow::Result<Agent> {
-    let mut stages = Stages::new();
-    let prepared = tokio::select! {
-        prepared = prepare(args, launch, sink, &mut stages) => prepared,
-        _ = closed(stream) => bail!("link closed while preparing the pod"),
-    };
-    let client = endpoints::client();
-    let missing = if prepared.is_ok() {
-        let missing = tokio::select! {
-            missing = wait_for_endpoints(&client, &launch.wait_for, sink) => missing,
-            _ = closed(stream) => bail!("link closed while waiting for the agent's endpoints"),
-        };
-        stages.done("endpoints");
-        missing
-    } else {
-        Vec::new()
-    };
-    let mut agent_env = Vec::new();
-    let spawned = prepared.and_then(|env| {
-        agent_env = env.clone();
-        let [program, args @ ..] = &launch.command[..] else {
-            bail!("the runtime sent no command to run");
-        };
-        Command::new(program)
-            .args(args)
-            .envs(env)
-            .current_dir(&launch.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("starting {:?} in {}", launch.command, launch.cwd))
-    });
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = send(
+    // Asked for a fresh launch before or while an attempt ran: if it fails, the next comes from the next link's
+    // launch, at once.
+    let (mut child, mut stages, missing, agent_env, client) = loop {
+        if let Some(due) = retries.due() {
+            if relaunch || wait_to_retry(due, sink, stream).await? {
+                // The next link's launch has what changed, e.g. the grants, and is tried at once.
+                retries.now();
+                return Err(Relaunch.into());
+            }
+            // Not every stage says what it does, and the countdown no longer holds.
+            send(
                 sink,
-                &FromSupervisor::Error {
-                    message: format!("preparing the pod: {e:#}"),
+                &FromSupervisor::Status {
+                    message: "preparing the pod again".into(),
                 },
             )
-            .await;
-            return Err(e);
+            .await?;
+        }
+        let mut stages = Stages::new();
+        let prepared = listening(
+            prepare(args, launch, sink, &mut stages),
+            stream,
+            &mut relaunch,
+        )
+        .await
+        .context("the link failed while preparing the pod")?;
+        let client = endpoints::client();
+        let missing = if prepared.is_ok() {
+            let missing = listening(
+                wait_for_endpoints(&client, &launch.wait_for, sink),
+                stream,
+                &mut relaunch,
+            )
+            .await
+            .context("the link failed while waiting for the agent's endpoints")?;
+            stages.done("endpoints");
+            missing
+        } else {
+            Vec::new()
+        };
+        let mut agent_env = Vec::new();
+        let spawned = prepared.and_then(|env| {
+            agent_env = env.clone();
+            let [program, args @ ..] = &launch.command[..] else {
+                bail!("the runtime sent no command to run");
+            };
+            Command::new(program)
+                .args(args)
+                .envs(env)
+                .current_dir(&launch.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+                .with_context(|| format!("starting {:?} in {}", launch.command, launch.cwd))
+        });
+        match spawned {
+            Ok(child) => break (child, stages, missing, agent_env, client),
+            Err(e) => {
+                let delay = retries.failed(stages.done.len(), tokio::time::Instant::now());
+                tracing::warn!(error = format!("{e:#}"), retry_in = ?delay, "preparing the pod failed");
+                send(
+                    sink,
+                    &FromSupervisor::Error {
+                        message: format!("preparing the pod: {e:#}"),
+                        retry_in_secs: Some(delay.as_secs()),
+                    },
+                )
+                .await?;
+            }
         }
     };
+    retries.succeeded();
     let stdin = child.stdin.take().context("agent stdin")?;
     let stdout = BufReader::new(child.stdout.take().context("agent stdout")?).lines();
     stages.done("spawn");
@@ -738,6 +872,50 @@ async fn launch_agent(
             .clone()
             .map(|identities| git_identity::keep(args.workdir.clone(), agent_env, identities)),
     })
+}
+
+/// The runtime asked for a fresh launch while preparing the pod waited to try again (`RetryLaunch`).
+#[derive(Debug)]
+struct Relaunch;
+
+impl std::fmt::Display for Relaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the runtime asked for a fresh launch")
+    }
+}
+
+impl std::error::Error for Relaunch {}
+
+/// Waits until `due` to prepare the pod again, saying how long in the session's status; whether the runtime asked for
+/// a fresh launch sooner (`RetryLaunch`), as the user sent a message or the grants changed. Fails if the link closes or
+/// is silent for [`LINK_TIMEOUT`] meanwhile.
+async fn wait_to_retry(
+    due: tokio::time::Instant,
+    sink: &mut Sink,
+    stream: &mut SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+) -> anyhow::Result<bool> {
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        let remaining = due.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        send(
+            sink,
+            &FromSupervisor::Status {
+                message: retries::waiting(remaining),
+            },
+        )
+        .await?;
+        tokio::select! {
+            _ = tokio::time::sleep(retries::until_told(remaining)) => {}
+            asked = listen(stream, Some(&mut heard)) => {
+                asked.context("the link failed while waiting to prepare the pod again")?;
+                tracing::info!("asked to prepare the pod again now");
+                return Ok(true);
+            }
+        }
+    }
 }
 
 /// Waits up to [`endpoints::WAIT`] for the agent's endpoints to answer, saying what it waits for; the ones that
@@ -992,6 +1170,13 @@ fn link_gh_extensions(home: &Path, extensions: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The agent's home, on the workspace volume.
+fn home(args: &Args) -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| args.workdir.join("home"))
+}
+
 /// Prepares the pod for the agent and returns its environment.
 async fn prepare(
     args: &Args,
@@ -999,8 +1184,7 @@ async fn prepare(
     sink: &mut Sink,
     stages: &mut Stages,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let home =
-        std::env::var("HOME").unwrap_or_else(|_| args.workdir.join("home").display().to_string());
+    let home = home(args).display().to_string();
     std::fs::create_dir_all(&home)?;
     if let Ok(tmp) = std::env::var("TMPDIR") {
         std::fs::create_dir_all(tmp)?;
@@ -1022,13 +1206,26 @@ async fn prepare(
         ),
         ("push.default".to_owned(), "current".to_owned()),
     ];
+    // Without identities yet, the runtime sends them once it can read them (`late_git_identities`); until then git
+    // refuses to commit rather than make one up from the pod's user and host. A missing include is skipped.
     if let Some(identities) = &launch.git_identities {
         git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
-        git_config.push((
+    } else {
+        // An earlier launch's, which may name someone the session no longer acts as.
+        match std::fs::remove_file(git_identity::main_file(&args.workdir)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("removing the identities of an earlier launch");
+            }
+            _ => {}
+        }
+    }
+    git_config.extend([
+        (
             "include.path".to_owned(),
             git_identity::main_file(&args.workdir).display().to_string(),
-        ));
-    }
+        ),
+        ("user.useConfigOnly".to_owned(), "true".to_owned()),
+    ]);
     env.push(("GIT_CONFIG_COUNT".into(), git_config.len().to_string()));
     for (i, (key, value)) in git_config.into_iter().enumerate() {
         env.push((format!("GIT_CONFIG_KEY_{i}"), key));
@@ -1149,7 +1346,10 @@ async fn prepare(
                 .await
                 .is_err()
             {
-                let remote_branch = format!("refs/heads/{}", repo.branch);
+                let Some(branch) = &repo.branch else {
+                    bail!("couldn't fetch {commit}, and there's no branch to fetch it with");
+                };
+                let remote_branch = format!("refs/heads/{branch}");
                 run_cmd(
                     &env,
                     &repo.path,
@@ -1292,29 +1492,39 @@ async fn is_whole(env: &[(String, String)], repo: &Repo) -> bool {
 
 /// Puts the checkout on the session's branch: the branch itself if the origin has it, else a new one from `from` if
 /// that's given and there, else from the origin's default branch. `copied` says the directory is a copy of another
-/// session's checkout, whose own branch `HEAD` is, so the default branch is fetched rather than assumed.
+/// session's checkout, whose own branch `HEAD` is, so the default branch is fetched rather than assumed. A session that
+/// names its own branches (ADR 2, 2026-12-10) has none yet: its checkout is left on `from`, detached, or the default
+/// branch, and it checks out a branch once one is granted.
 async fn check_out_session_branch(
     env: &[(String, String)],
     repo: &Repo,
     copied: bool,
 ) -> anyhow::Result<()> {
-    let remote_branch = format!("refs/heads/{}", repo.branch);
-    let exists = Command::new("git")
-        .envs(env.iter().cloned())
-        .current_dir(&repo.path)
-        .args([
-            "ls-remote",
-            "--exit-code",
-            "--heads",
-            "origin",
-            &remote_branch,
-        ])
-        .stdout(Stdio::null())
-        .status()
-        .await?
-        .success();
-    let start = if exists {
-        run_cmd(env, &repo.path, "git", &["fetch", "origin", &remote_branch]).await?;
+    let exists = match &repo.branch {
+        Some(branch) => Command::new("git")
+            .envs(env.iter().cloned())
+            .current_dir(&repo.path)
+            .args([
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                "origin",
+                &format!("refs/heads/{branch}"),
+            ])
+            .stdout(Stdio::null())
+            .status()
+            .await?
+            .success(),
+        None => false,
+    };
+    let start = if let (true, Some(branch)) = (exists, &repo.branch) {
+        run_cmd(
+            env,
+            &repo.path,
+            "git",
+            &["fetch", "origin", &format!("refs/heads/{branch}")],
+        )
+        .await?;
         "FETCH_HEAD"
     } else {
         let from = match &repo.from {
@@ -1337,13 +1547,28 @@ async fn check_out_session_branch(
             "HEAD"
         }
     };
-    run_cmd(
-        env,
-        &repo.path,
-        "git",
-        &["checkout", "-f", "-B", &repo.branch, start],
-    )
-    .await
+    match &repo.branch {
+        Some(branch) => {
+            run_cmd(
+                env,
+                &repo.path,
+                "git",
+                &["checkout", "-f", "-B", branch, start],
+            )
+            .await
+        }
+        // A fresh clone is on the default branch already.
+        None if start == "HEAD" => Ok(()),
+        None => {
+            run_cmd(
+                env,
+                &repo.path,
+                "git",
+                &["checkout", "-f", "--detach", start],
+            )
+            .await
+        }
+    }
 }
 
 /// Git's half-finished operations, which a forced checkout leaves in place.
@@ -1435,8 +1660,8 @@ async fn reset_copied_checkout(env: &[(String, String)], repo: &Repo) -> anyhow:
         &["for-each-ref", "--format=%(refname)", "refs/heads"],
     )
     .await?;
-    let own = format!("refs/heads/{}", repo.branch);
-    for branch in branches.lines().filter(|b| *b != own) {
+    let own = repo.branch.as_ref().map(|b| format!("refs/heads/{b}"));
+    for branch in branches.lines().filter(|b| own.as_deref() != Some(*b)) {
         run_cmd(env, &repo.path, "git", &["update-ref", "-d", branch]).await?;
     }
     run_cmd(
@@ -1950,7 +2175,7 @@ mod copied_workspace_tests {
     fn repo_for(origin: &Path, repo: &Path, branch: &str, from: Option<&str>) -> Repo {
         Repo {
             clone_url: origin.to_str().unwrap().to_owned(),
-            branch: branch.to_owned(),
+            branch: Some(branch.to_owned()),
             path: repo.to_str().unwrap().to_owned(),
             commit: None,
             from: from.map(str::to_owned),
@@ -2106,6 +2331,55 @@ mod copied_workspace_tests {
         assert_eq!(
             std::fs::read_to_string(repo.join("tracked")).unwrap(),
             "feature\n"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn where_the_session_names_its_branches_a_checkout_has_none_of_its_own() {
+        let root = scratch("copied-named");
+        let (origin, repo, env) = parent_checkout(&root).await;
+        git(&env, &origin, &["checkout", "feature"]).await;
+        std::fs::write(origin.join("tracked"), "feature\n").unwrap();
+        git(&env, &origin, &["commit", "-am", "feature"]).await;
+        let mut spec = repo_for(&origin, &repo, "unused", Some("feature"));
+        spec.branch = None;
+
+        reset_copied_checkout(&env, &spec).await.unwrap();
+
+        // On the parent's branch, detached: no `sloppod/*` branch, and none of the parent's.
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked")).unwrap(),
+            "feature\n"
+        );
+        assert_eq!(
+            out(&env, &repo, &["branch", "--show-current"]).await.trim(),
+            ""
+        );
+        assert_eq!(
+            out(
+                &env,
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"]
+            )
+            .await
+            .trim(),
+            ""
+        );
+
+        // A fresh clone stays on the default branch.
+        let fresh = root.join("fresh");
+        let mut spec = repo_for(&origin, &fresh, "unused", None);
+        spec.branch = None;
+        git(&env, &origin, &["checkout", "main"]).await;
+        clone_checkout(&env, root.to_str().unwrap(), &spec)
+            .await
+            .unwrap();
+        assert_eq!(
+            out(&env, &fresh, &["branch", "--show-current"])
+                .await
+                .trim(),
+            "main"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2351,5 +2625,98 @@ mod skills_tests {
         assert!(!dir.join("writing").exists());
         assert!(dir.join("own").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// A link to a fake runtime on loopback: the supervisor's ends, and the runtime's socket.
+    async fn link() -> (Sink, SplitStream<Socket>, WebSocketStream<TcpStream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (socket, _) =
+            tokio_tungstenite::client_async(format!("ws://{addr}/"), MaybeTlsStream::Plain(tcp))
+                .await
+                .unwrap();
+        let (sink, stream) = socket.split();
+        (sink, stream, accept.await.unwrap())
+    }
+
+    async fn status(runtime: &mut WebSocketStream<TcpStream>) -> String {
+        let next = tokio::time::timeout(Duration::from_secs(5), runtime.next()).await;
+        let Ok(Some(Ok(Message::Text(text)))) = next else {
+            panic!("the runtime was told nothing");
+        };
+        match serde_json::from_str(&text).unwrap() {
+            FromSupervisor::Status { message } => message,
+            other => panic!("not a status: {other:?}"),
+        }
+    }
+
+    async fn tell(runtime: &mut WebSocketStream<TcpStream>, message: &ToSupervisor) {
+        let text = serde_json::to_string(message).unwrap();
+        runtime.send(Message::Text(text.into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_says_when_and_ends_when_due_or_asked() {
+        let (mut sink, mut stream, mut runtime) = link().await;
+        let past = tokio::time::Instant::now();
+        assert!(!wait_to_retry(past, &mut sink, &mut stream).await.unwrap());
+
+        let due = tokio::time::Instant::now() + Duration::from_secs(300);
+        let waiting = tokio::spawn(async move { wait_to_retry(due, &mut sink, &mut stream).await });
+        assert_eq!(
+            status(&mut runtime).await,
+            "preparing the pod failed; trying again in 5 min"
+        );
+        // Other messages don't end it; the runtime asking for a fresh launch does.
+        tell(&mut runtime, &ToSupervisor::ReportCheckouts).await;
+        tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
+        let asked = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(asked.unwrap().unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_launch_asked_for_during_an_attempt_is_kept_for_after_it() {
+        let (_sink, mut stream, mut runtime) = link().await;
+        let mut relaunch = false;
+        let (told_tx, told) = tokio::sync::oneshot::channel::<()>();
+        let attempt = async move {
+            tell(&mut runtime, &ToSupervisor::RetryLaunch).await;
+            let _ = told_tx.send(());
+            // The attempt ends a little after the runtime asked, so the request is read meanwhile.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            runtime
+        };
+        let mut runtime = listening(attempt, &mut stream, &mut relaunch)
+            .await
+            .unwrap();
+        told.await.unwrap();
+        assert!(relaunch);
+
+        // Closing the link fails what's being done.
+        runtime.close(None).await.unwrap();
+        let failed = listening(std::future::pending::<()>(), &mut stream, &mut relaunch).await;
+        assert!(failed.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_silent_link_counts_as_dead() {
+        let (_sink, mut stream, _runtime) = link().await;
+        let mut heard = tokio::time::Instant::now() - LINK_TIMEOUT;
+        let silent = tokio::time::timeout(
+            Duration::from_secs(5),
+            listen(&mut stream, Some(&mut heard)),
+        )
+        .await;
+        assert!(silent.unwrap().is_err());
     }
 }

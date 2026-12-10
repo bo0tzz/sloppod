@@ -39,6 +39,23 @@ pub mod api {
         /// Images sent with the first message; with any, `prompt` may be empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub images: Vec<PromptImage>,
+        /// Files uploaded for the first message (`POST /api/v1/uploads`), by id; with any, `prompt` may be empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub uploads: Vec<Uuid>,
+    }
+
+    /// A file uploaded to a session, kept by the runtime until the session's supervisor has written it to `path` in
+    /// the pod. A prompt links to it with a `resource_link` block naming its id.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Upload {
+        pub id: Uuid,
+        /// The name it was uploaded with, for showing.
+        pub name: String,
+        /// Where it's written in the pod: the uploads directory, under a name made safe there.
+        pub path: String,
+        pub mime_type: String,
+        pub size: u64,
     }
 
     /// An image in a prompt, as an ACP `image` block carries it: base64 `data`, and the link it came from as `uri`.
@@ -962,6 +979,54 @@ pub mod link {
                 .all(|part| !part.is_empty() && part != "." && part != ".." && part.len() <= 255)
     }
 
+    /// The directory in the agent's home that files uploaded to the session are written to, each in a directory of its
+    /// own named by its upload id, so one never takes another's name: `uploads/<id>/<name>`.
+    pub const UPLOADS_DIR: &str = "uploads";
+    /// The longest name an uploaded file has, in bytes.
+    pub const MAX_UPLOAD_NAME: usize = 100;
+    /// How much of an uploaded file goes in one `Upload` piece, before base64.
+    pub const UPLOAD_PIECE: usize = 1 << 20;
+
+    /// The name an uploaded file called `raw` gets in [`UPLOADS_DIR`]: one plain path segment of ASCII letters,
+    /// digits, `.`, `-` and `_`, so it can't reach outside the directory, isn't hidden or taken for an option, and
+    /// needs no escaping in a `file://` URI. Anything else becomes `_`; a long name keeps its extension. The runtime
+    /// names uploads with it, and the supervisor writes only names it leaves as they are ([`is_upload_file_name`]).
+    pub fn upload_file_name(raw: &str) -> String {
+        let mut name = String::with_capacity(raw.len().min(MAX_UPLOAD_NAME));
+        for c in raw.chars() {
+            let c = if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            };
+            // Runs of `.` or `_` count as one, so there's no `..` anywhere.
+            if matches!(c, '.' | '_') && name.ends_with(c) {
+                continue;
+            }
+            name.push(c);
+        }
+        let name = name
+            .trim_start_matches(['.', '_', '-'])
+            .trim_end_matches(['.', '_']);
+        let name = if name.len() <= MAX_UPLOAD_NAME {
+            name.to_owned()
+        } else {
+            let ext = name
+                .rfind('.')
+                .map(|at| &name[at..])
+                .filter(|ext| ext.len() <= 16)
+                .unwrap_or("");
+            let stem = name[..MAX_UPLOAD_NAME - ext.len()].trim_end_matches(['.', '_']);
+            format!("{stem}{ext}")
+        };
+        if name.is_empty() { "file".into() } else { name }
+    }
+
+    /// Whether `name` is one [`upload_file_name`] would give: safe to write in [`UPLOADS_DIR`].
+    pub fn is_upload_file_name(name: &str) -> bool {
+        upload_file_name(name) == name
+    }
+
     /// Path of the supervisor link WebSocket on the runtime.
     pub const PATH: &str = "/link/v1";
     /// Where a supervisor fetches a transcript file the runtime has: `GET {TRANSCRIPT_PATH}/{name}`, with the pod's
@@ -1050,7 +1115,10 @@ pub mod link {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Repo {
         pub clone_url: String,
-        pub branch: String,
+        /// The session branch to check out; none where the session names its own branches (ADR 2, 2026-12-10), which
+        /// it checks out once one is granted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub branch: Option<String>,
         pub path: String,
         /// A commit to check out, detached, at every start, e.g. the one a review session reviews.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1108,16 +1176,20 @@ pub mod link {
         pub skills: Option<Skills>,
         /// Who the session's commits are by, for a supervisor that writes them into git's config
         /// (`Hello::git_identities`); the runtime sends them again as they change (`ToSupervisor::GitIdentities`).
-        /// Without them, the identity is in `env`.
+        /// Without them, the identity is in `env`, or, for a supervisor that takes them late
+        /// (`Hello::late_git_identities`), they come as `GitIdentities` once the runtime can read them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub git_identities: Option<GitIdentities>,
     }
 
     /// Who the session's commits are by (ADR 29): `default` on every repository but those in `repos`, which the
-    /// session acts on as someone else, e.g. the user with their own GitHub token.
+    /// session acts on as someone else, e.g. the user with their own GitHub token. Without a `default` (the App's
+    /// can't be read, or there's no App), commits elsewhere name no one, and git refuses them; only a supervisor that
+    /// takes identities late (`Hello::late_git_identities`) is sent identities without one.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct GitIdentities {
-        pub default: GitIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub default: Option<GitIdentity>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub repos: Vec<RepoIdentity>,
     }
@@ -1206,8 +1278,16 @@ pub mod link {
         },
         /// Stop the agent and end the link; the next link launches it again, e.g. to give it other MCP servers.
         Restart,
+        /// As `Restart`, in the middle of a turn, as its owner asks (`POST /sessions/{id}/restart`): only if none of the
+        /// agent's commands run by the supervisor's own look, since stopping the agent leaves them running; otherwise
+        /// it keeps the agent and says so (`RestartRefused`). Only to a supervisor that says `restart_in_turn`.
+        RestartInTurn,
         /// Report the checkouts' state now (`Checkouts`, with `requested`), e.g. as a turn ends (ADR 25).
         ReportCheckouts,
+        /// Preparing the pod failed and the supervisor waits to try again (`Error::retry_in_secs`): relink now for a
+        /// fresh launch, tried at once and from the shortest wait again; e.g. as the user sent a message or the grants
+        /// changed. Older supervisors ignore it.
+        RetryLaunch,
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.
         GitIdentities(GitIdentities),
@@ -1225,6 +1305,17 @@ pub mod link {
             id: Uuid,
             #[serde(flatten)]
             target: StreamTarget,
+        },
+        /// A piece of a file uploaded to the session, to write as `name` (an [`upload_file_name`]) in the directory named
+        /// by `id` in [`UPLOADS_DIR`]. Pieces come in order from offset 0, the last
+        /// says so, and the file is answered with `UploadWritten`. Only to supervisors that say they take them
+        /// (`uploads` in their hello).
+        Upload {
+            id: Uuid,
+            name: String,
+            offset: u64,
+            content_b64: String,
+            last: bool,
         },
     }
 
@@ -1247,16 +1338,27 @@ pub mod link {
             /// The supervisor restarts the agent when asked (`Restart`); older ones don't.
             #[serde(default)]
             restart: bool,
+            /// The supervisor takes `RestartInTurn`, looking for the agent's commands itself; older ones don't.
+            #[serde(default)]
+            restart_in_turn: bool,
             /// The supervisor writes who commits are by into git's config (`Launch::git_identities`, and
             /// `GitIdentities` as they change); older ones take one identity for everything from the environment.
             #[serde(default)]
             git_identities: bool,
+            /// The supervisor takes an agent launched without `Launch::git_identities` to have them sent later
+            /// (`GitIdentities`), and has git refuse to commit until they come. It also takes identities without a
+            /// `default`. Older ones ignore late ones and can't read those without a default.
+            #[serde(default)]
+            late_git_identities: bool,
             /// The supervisor writes sealed files into checkouts (`WriteFile`); older ones don't.
             #[serde(default)]
             write_files: bool,
             /// The supervisor opens streams to ports and files when asked (`OpenStream`); older ones don't.
             #[serde(default)]
             streams: bool,
+            /// The supervisor writes files uploaded to the session (`Upload`); older ones don't.
+            #[serde(default)]
+            uploads: bool,
         },
         Status {
             message: String,
@@ -1292,6 +1394,10 @@ pub mod link {
         },
         Error {
             message: String,
+            /// Preparing the pod failed, and the supervisor tries again on this link in this many seconds, waiting
+            /// longer each time an attempt gets no further than before; older supervisors drop the link instead.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            retry_in_secs: Option<u64>,
         },
         /// How much of the workspace volume is used, and its size, in bytes; sent every [`DISK_EVERY`] (#455).
         Disk {
@@ -1334,6 +1440,20 @@ pub mod link {
         /// them (ADR 10, 17).
         ShutdownReport {
             running: Vec<RunningProcess>,
+        },
+        /// An uploaded file is written (`Upload`): where, or why it couldn't be.
+        UploadWritten {
+            id: Uuid,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            path: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            error: Option<String>,
+        },
+        /// A `RestartInTurn` refused, as these of the agent's commands run: the agent goes on as it was.
+        RestartRefused {
+            running: usize,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            lines: Vec<String>,
         },
         /// The endpoints the agent was started without, since they didn't answer (`Launch::wait_for`), answer now.
         /// Sent on each link until the agent is restarted.
@@ -1403,6 +1523,48 @@ mod transcript_name_tests {
         ] {
             assert!(!is_transcript_file_name(refused), "{refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_name_tests {
+    use super::link::{MAX_UPLOAD_NAME, is_upload_file_name, upload_file_name};
+
+    #[test]
+    fn an_uploaded_files_name_stays_in_its_directory() {
+        for (raw, safe) in [
+            ("report.pdf", "report.pdf"),
+            ("../../x", "x"),
+            ("a/b", "a_b"),
+            ("a\\b.txt", "a_b.txt"),
+            ("..", "file"),
+            (".", "file"),
+            ("", "file"),
+            (".bashrc", "bashrc"),
+            ("-rf", "rf"),
+            ("a..b", "a.b"),
+            ("evil\0name.txt", "evil_name.txt"),
+            ("line\nbreak\u{1b}[31m.txt", "line_break_31m.txt"),
+            ("my report (final).xlsx", "my_report_final_.xlsx"),
+            ("Überblick.csv", "berblick.csv"),
+        ] {
+            assert_eq!(upload_file_name(raw), safe, "{raw:?}");
+            assert!(is_upload_file_name(safe), "{safe:?}");
+        }
+        for refused in ["../x", "a/b", "..", ".hidden", "", "a b", "x\0", "-x"] {
+            assert!(!is_upload_file_name(refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_keeps_its_extension() {
+        let long = format!("{}.pdf", "a".repeat(500));
+        let safe = upload_file_name(&long);
+        assert_eq!(safe.len(), MAX_UPLOAD_NAME);
+        assert!(safe.ends_with("a.pdf"));
+        assert_eq!(upload_file_name(&"é".repeat(300)), "file");
+        let mixed = upload_file_name(&"aé".repeat(300));
+        assert!(mixed.len() <= MAX_UPLOAD_NAME && is_upload_file_name(&mixed));
     }
 }
 

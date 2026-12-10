@@ -21,6 +21,14 @@ use crate::tls::Ca;
 const SHARED: &str = "sloppod-egress";
 const CERT: &str = "sloppod-egress-cert";
 
+/// The status Envoy refuses a request with when it couldn't ask the authorizer, before its listener rewrites that to a
+/// 503 that says so. The authorizer never decides with it, so the rewrite can't catch one of its own refusals.
+pub const AUTHZ_UNAVAILABLE: u16 = 502;
+
+/// What the agent reads when the authorizer couldn't be asked.
+const AUTHZ_UNAVAILABLE_BODY: &str = "sloppod: this request wasn't sent: sloppod's egress authorizer (the runtime) \
+didn't answer, so the upstream was never reached. The outage is sloppod's, not the upstream's; try again in a while.\n";
+
 /// A session's CiliumEnvoyConfig, and its one listener.
 pub fn listener_name(session_id: &str) -> String {
     format!("sloppod-egress-{session_id}")
@@ -139,9 +147,22 @@ impl Cilium {
     }
 }
 
+/// The runtime's gRPC services, the authorizer and the access log, through the shared cluster.
+fn authz_service(namespace: &str) -> Value {
+    // The authority must not contain the qualified name's slashes: HTTP/2 servers reject it.
+    json!({
+        "envoy_grpc": {
+            "cluster_name": shared(namespace, "sloppod-authz"),
+            "authority": "sloppod-authz",
+        },
+    })
+}
+
 /// The HTTP side of a session's listener: paths normalised, every request authorized by the runtime with the
 /// session named in `context_extensions`, then sent on to its original destination.
 fn connection_manager(namespace: &str, session_id: &str) -> Value {
+    let mut authz_check_service = authz_service(namespace);
+    authz_check_service["timeout"] = json!("10s");
     json!({
         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
         "stat_prefix": listener_name(session_id),
@@ -152,6 +173,20 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
         "merge_slashes": true,
         "stream_idle_timeout": "900s",
         "request_timeout": "0s",
+        // Each request's times and sizes, to the runtime's access-log service beside the authorizer, which reads the
+        // authorizer's decision back from the `ext_authz` dynamic metadata. One log name for every listener, so each
+        // Envoy worker keeps one stream for them all.
+        "access_log": [{
+            "name": "envoy.access_loggers.http_grpc",
+            "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                "common_config": {
+                    "log_name": "sloppod-egress",
+                    "transport_api_version": "V3",
+                    "grpc_service": authz_service(namespace),
+                },
+            },
+        }],
         "route_config": {
             "name": listener_name(session_id),
             "virtual_hosts": [{
@@ -171,6 +206,26 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
                 },
             }],
         },
+        // When the authorizer can't be asked (the outage of 2026-12-09), Envoy refuses with `AUTHZ_UNAVAILABLE`,
+        // which no decision of the authorizer's uses, and this turns it into a 503 that says whose fault it is: an
+        // empty 503 read as the upstream's.
+        "local_reply_config": {
+            "mappers": [{
+                "filter": {"and_filter": {"filters": [
+                    {"response_flag_filter": {"flags": ["UAEX"]}},
+                    {"status_code_filter": {"comparison": {
+                        "op": "EQ",
+                        "value": {"default_value": AUTHZ_UNAVAILABLE, "runtime_key": "sloppod.authz_unavailable"},
+                    }}},
+                ]}},
+                "status_code": 503,
+                "headers_to_add": [{
+                    "header": {"key": "retry-after", "value": "30"},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                }],
+                "body": {"inline_string": AUTHZ_UNAVAILABLE_BODY},
+            }],
+        },
         "http_filters": [
             {
                 "name": "envoy.filters.http.ext_authz",
@@ -178,20 +233,13 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
                     "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz",
                     "transport_api_version": "V3",
                     "failure_mode_allow": false,
-                    "status_on_error": {"code": 503},
+                    "status_on_error": {"code": AUTHZ_UNAVAILABLE},
                     "with_request_body": {
                         "max_request_bytes": 65536,
                         "allow_partial_message": true,
                         "pack_as_bytes": true,
                     },
-                    "grpc_service": {
-                        // The authority must not contain the qualified name's slashes: HTTP/2 servers reject it.
-                        "envoy_grpc": {
-                            "cluster_name": shared(namespace, "sloppod-authz"),
-                            "authority": "sloppod-authz",
-                        },
-                        "timeout": "10s",
-                    },
+                    "grpc_service": authz_check_service,
                 },
             },
             {
@@ -361,6 +409,24 @@ fn dns_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Marks a session's policy as a release's fence rather than what `apply` makes.
+const FENCE_LABEL: &str = "sloppod.dev/fence";
+
+/// A stopping session's fence: no egress but to the runtime, so the supervisor's last messages on the link it has
+/// open (the checkout report, the transcript's tail) still arrive; and no listener to redirect to. No DNS: the
+/// runtime refuses a stopping session's new link anyway.
+fn fence_policy(
+    session_id: &str,
+    pod_labels: &BTreeMap<String, String>,
+    runtime_labels: &[(String, String)],
+    runtime_port: u16,
+) -> Value {
+    let rules = vec![runtime_rule(runtime_labels, runtime_port)];
+    let mut policy = session_policy(session_id, pod_labels, "egress", rules);
+    policy["metadata"]["labels"][FENCE_LABEL] = json!("true");
+    policy
+}
+
 /// A delete's outcome: done, or already gone.
 fn gone_or_deleted<T>(result: kube::Result<T>) -> Result<()> {
     match result {
@@ -368,6 +434,18 @@ fn gone_or_deleted<T>(result: kube::Result<T>) -> Result<()> {
         Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
         Err(e) => Err(err(e)),
     }
+}
+
+/// Reaching the runtime: the supervisor's link and the streams it dials back.
+fn runtime_rule(runtime_labels: &[(String, String)], runtime_port: u16) -> Value {
+    let runtime: serde_json::Map<String, Value> = runtime_labels
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    json!({
+        "toEndpoints": [{"matchLabels": runtime}],
+        "toPorts": [{"ports": [{"port": runtime_port.to_string(), "protocol": "TCP"}]}],
+    })
 }
 
 impl Cilium {
@@ -458,20 +536,12 @@ impl Enforcer for Cilium {
         // The listener first, so the policy that redirects to it never points at nothing.
         self.patch_listener(id, &listener(owner.as_deref())).await?;
         let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
-        let runtime: serde_json::Map<String, Value> = self
-            .runtime_labels
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
         let mut rules = vec![
             json!({
                 "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
                 "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": dns_rules(egress, &self.cluster_domain)}}],
             }),
-            json!({
-                "toEndpoints": [{"matchLabels": runtime}],
-                "toPorts": [{"ports": [{"port": self.runtime_port.to_string(), "protocol": "TCP"}]}],
-            }),
+            runtime_rule(&self.runtime_labels, self.runtime_port),
             json!({
                 "toFQDNs": fqdns(&[egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat()),
                 "toPorts": [{
@@ -501,13 +571,15 @@ impl Enforcer for Cilium {
     }
 
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()> {
-        // The pod may run on for a while after it's told to stop, so it's fenced in before its listener goes.
-        let deny = vec![json!({"toEntities": ["all"]})];
-        self.patch_policy(
+        // The pod may run on for a while after it's told to stop, so it's fenced in before its listener goes. Its link
+        // stays open: the supervisor reports as it stops, and the runtime is no way out.
+        let fence = fence_policy(
             session_id,
-            session_policy(session_id, pod_labels, "egressDeny", deny),
-        )
-        .await?;
+            pod_labels,
+            &self.runtime_labels,
+            self.runtime_port,
+        );
+        self.patch_policy(session_id, fence).await?;
         gone_or_deleted(
             self.envoy_configs
                 .delete(&listener_name(session_id), &DeleteParams::default())
@@ -594,9 +666,17 @@ impl Enforcer for Cilium {
     }
 }
 
-/// Whether a session's policy is the one `apply` makes, not a release's fence, and isn't being deleted.
+/// Whether a session's policy is the one `apply` makes, not a release's fence, and isn't being deleted. Fences made
+/// before they let the link through denied all egress (`egressDeny`) instead of carrying the label.
 fn enforces(policy: &DynamicObject) -> bool {
-    policy.metadata.deletion_timestamp.is_none() && policy.data["spec"].get("egressDeny").is_none()
+    let fenced = policy
+        .metadata
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.contains_key(FENCE_LABEL));
+    policy.metadata.deletion_timestamp.is_none()
+        && !fenced
+        && policy.data["spec"].get("egressDeny").is_none()
 }
 
 /// The session a CiliumEnvoyConfig is the listener of, by its name; not the shared one.
@@ -668,6 +748,36 @@ mod tests {
             manager["http_filters"][0]["typed_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
             "slop/sloppod-egress/sloppod-authz"
         );
+        let logger = &manager["access_log"][0]["typed_config"]["common_config"];
+        assert_eq!(
+            logger["grpc_service"]["envoy_grpc"],
+            json!({"cluster_name": "slop/sloppod-egress/sloppod-authz", "authority": "sloppod-authz"})
+        );
+        assert_eq!(logger["log_name"], "sloppod-egress");
+    }
+
+    #[test]
+    fn an_authorizer_that_cant_be_asked_is_a_503_that_says_so() {
+        let config = session_config("slop", "s1", None);
+        let manager =
+            &config["spec"]["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"];
+        let authz = &manager["http_filters"][0]["typed_config"];
+        assert_eq!(authz["failure_mode_allow"], false);
+        assert_eq!(authz["status_on_error"]["code"], AUTHZ_UNAVAILABLE);
+        let mapper = &manager["local_reply_config"]["mappers"][0];
+        let filters = &mapper["filter"]["and_filter"]["filters"];
+        assert_eq!(filters[0]["response_flag_filter"]["flags"], json!(["UAEX"]));
+        assert_eq!(
+            filters[1]["status_code_filter"]["comparison"]["value"]["default_value"],
+            AUTHZ_UNAVAILABLE
+        );
+        assert_eq!(mapper["status_code"], 503);
+        assert!(
+            mapper["body"]["inline_string"]
+                .as_str()
+                .unwrap()
+                .contains("sloppod's egress authorizer")
+        );
     }
 
     #[test]
@@ -686,15 +796,15 @@ mod tests {
         );
     }
 
+    fn fence(session_id: &str) -> Value {
+        let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), session_id.to_owned())]);
+        let runtime = [("app.kubernetes.io/name".to_owned(), "sloppod".to_owned())];
+        fence_policy(session_id, &labels, &runtime, 8080)
+    }
+
     #[test]
-    fn a_released_session_is_denied_all_egress() {
-        let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), "s1".to_owned())]);
-        let policy = session_policy(
-            "s1",
-            &labels,
-            "egressDeny",
-            vec![json!({"toEntities": ["all"]})],
-        );
+    fn a_released_session_reaches_only_the_runtime() {
+        let policy = fence("s1");
         let spec = &policy["spec"];
         assert_eq!(policy["metadata"]["name"], policy_name("s1"));
         assert_eq!(
@@ -702,10 +812,19 @@ mod tests {
             "s1"
         );
         assert_eq!(spec["enableDefaultDeny"]["egress"], true);
-        assert_eq!(spec["egressDeny"], json!([{"toEntities": ["all"]}]));
-        // Nothing allowed, and no listener left to redirect to.
-        assert!(spec.get("egress").is_none());
+        // Its supervisor's link stays open, so its last report as it stops arrives.
+        assert_eq!(
+            spec["egress"],
+            json!([
+                {
+                    "toEndpoints": [{"matchLabels": {"app.kubernetes.io/name": "sloppod"}}],
+                    "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
+                },
+            ])
+        );
+        // Nothing else, and no listener left to redirect to.
         assert!(!policy.to_string().contains("listener"));
+        assert!(!policy.to_string().contains("toFQDNs"));
     }
 
     #[test]
@@ -713,14 +832,16 @@ mod tests {
         let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), "s1".to_owned())]);
         let object = |policy: Value| serde_json::from_value::<DynamicObject>(policy).unwrap();
         let applied = session_policy("s1", &labels, "egress", vec![]);
-        let fence = session_policy(
+        // As fences were before they let the link through.
+        let old_fence = session_policy(
             "s1",
             &labels,
             "egressDeny",
             vec![json!({"toEntities": ["all"]})],
         );
         assert!(enforces(&object(applied.clone())));
-        assert!(!enforces(&object(fence)));
+        assert!(!enforces(&object(fence("s1"))));
+        assert!(!enforces(&object(old_fence)));
         let mut deleting = applied;
         deleting["metadata"]["deletionTimestamp"] = json!("2026-12-08T16:00:00Z");
         assert!(!enforces(&object(deleting)));

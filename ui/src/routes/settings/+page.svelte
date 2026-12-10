@@ -10,6 +10,7 @@
   import TimezoneSetting from '#lib/components/TimezoneSetting.svelte';
   import InstructionsSetting from '#lib/components/InstructionsSetting.svelte';
   import SkillsSection from '#lib/components/SkillsSection.svelte';
+  import HostsSection from '#lib/components/HostsSection.svelte';
   import StandingApprovals from '#lib/components/StandingApprovals.svelte';
   import AutopilotSuggestionSetting from '#lib/components/AutopilotSuggestionSetting.svelte';
   import DeletedSessions from '#lib/components/DeletedSessions.svelte';
@@ -108,6 +109,7 @@
       {/if}
       <section id="sessions" class="flex flex-col gap-8" data-testid="settings-group-sessions">
         <Heading tag="h2" size="small" tabindex={-1} data-testid="settings-group-sessions-heading">Sessions</Heading>
+        <HostsSection />
         <TagsSection />
         <StorageSection />
         <DeletedSessions />

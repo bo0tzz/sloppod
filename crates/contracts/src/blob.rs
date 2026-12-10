@@ -1,7 +1,8 @@
-//! Blob stores (ADR 34): where the runtime keeps large bytes it can lose, such as the copies of files sessions show
-//! the user (`shown/<session>/<shown id>`), out of Postgres. The core reads and writes them through [`BlobStore`] and
-//! never knows which store it has. Whatever removes an object (the runtime, a lifecycle rule on the bucket, losing the
-//! bucket), reading it gives "none", which callers treat as "no copy kept".
+//! Blob stores (ADR 34): where the runtime keeps large bytes out of Postgres, such as the copies of files sessions show
+//! the user (`shown/<session>/<shown id>`) and the agents' raw transcript files (`transcripts/<session>/<segment>`).
+//! The core reads and writes them through [`BlobStore`] and never knows which store it has. Whatever removes an object
+//! (the runtime, a lifecycle rule on the bucket, losing the bucket), reading it gives "none": a shown file's copy is a
+//! cache, and treats that as "no copy kept"; a transcript's segment isn't, and reading the file fails.
 
 use std::fmt;
 
@@ -35,6 +36,26 @@ impl BlobKey {
     /// Every copy of a session's shown files, to list or delete them with the session.
     pub fn shown_by(session: Uuid) -> Self {
         Self(format!("shown/{session}"))
+    }
+
+    /// A file uploaded to a session, until its supervisor has written it to the pod (ADR 17).
+    pub fn upload(upload: Uuid) -> Self {
+        Self(format!("uploads/{upload}"))
+    }
+
+    /// Every uploaded file kept, to sweep those whose record has gone.
+    pub fn uploads() -> Self {
+        Self("uploads".to_owned())
+    }
+
+    /// The upload a key from [`BlobKey::uploads`] keeps, if it's one.
+    pub fn upload_id(&self) -> Option<Uuid> {
+        self.0.strip_prefix("uploads/")?.parse().ok()
+    }
+
+    /// A segment of one of a session's agent's transcript files (ADR 34, note of 2026-12-10).
+    pub fn transcript(session: Uuid, segment: Uuid) -> Self {
+        Self(format!("transcripts/{session}/{segment}"))
     }
 
     pub fn as_str(&self) -> &str {

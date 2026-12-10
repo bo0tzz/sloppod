@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Two images from one build: `--target runtime` and `--target session`.
 
-FROM rust:1.99.1-trixie AS chef
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS chef
 ARG CARGO_CHEF_VERSION=0.1.78
 RUN cargo install cargo-chef --locked --version ${CARGO_CHEF_VERSION}
 WORKDIR /src
@@ -60,13 +60,13 @@ FROM runtime-headless AS runtime
 COPY --from=ui /ui/build /usr/share/sloppod/ui
 
 FROM debian:trixie-slim AS memini
-ARG MEMINI_VERSION=v0.7.37
+ARG MEMINI_VERSION=v0.7.42
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
 FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS session
-ARG MISE_VERSION=2026.10.18
-ARG MISE_SHA256=e97c38973336aa2ff350fea50f47b412b266fe263b102b7200ff1e9b118c6942
+ARG MISE_VERSION=2026.12.4
+ARG MISE_SHA256=afd33f0ecd6682a1760541af388d3b3edb005b7b225193af87221cba0bc45128
 ARG ADAPTER_VERSION=0.115.1
 ARG CODEX_ADAPTER_VERSION=2.13.0
 RUN apt-get update && apt-get install -y --no-install-recommends \

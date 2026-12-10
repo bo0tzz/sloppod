@@ -238,6 +238,17 @@ impl Conn {
             .await;
             return;
         }
+        // Links to files uploaded to the session become the blocks the agent is sent, before anything keeps them.
+        let mut params = params;
+        if let ("session/prompt" | "_session/steering" | "_sloppod/edit_message", Some(session)) =
+            (method.as_str(), session)
+            && let Some(blocks) = params["prompt"].as_array_mut()
+            && let Err(e) =
+                crate::uploads::resolve(&self.state.db, &self.user, session, blocks).await
+        {
+            self.reply(id, Err(e.into_api().into())).await;
+            return;
+        }
         let result = match (method.as_str(), session) {
             ("initialize", _) => Ok(self.initialize()),
             ("authenticate", _) => Ok(json!({})),
