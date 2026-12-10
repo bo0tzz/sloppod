@@ -1142,16 +1142,18 @@ pub async fn land(
             &tip,
             pushes,
             since,
-            true,
+            false,
         )
         .await;
     match held {
-        Ok(Held::Enabled) | Ok(Held::Merged) => Ok(Landing::Merging {
+        Ok(Held::Enabled) => Ok(Landing::Merging {
             note,
             merged_in: tip != current,
         }),
         // A push to its head may still land, or did meanwhile: it's checked again later, as it then is.
         Ok(Held::Unsettled(_)) => Ok(Landing::Waiting),
+        // Not asked for (`merge_if_clean` is false), and merged either way: nothing left to do.
+        Ok(Held::Merged) => Ok(Landing::Gone),
         Err(e) => Ok(Landing::Off {
             note,
             why: format!("it couldn't be set to merge ({e:#})"),
