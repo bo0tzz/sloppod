@@ -697,13 +697,58 @@ pub async fn propose(
     // The session's policy covers every kind that can be reviewed; asking for a review of one that can't is an
     // error, as is asking when the owner has no login for the reviewer. Under the policy those just skip review.
     let asked = arguments["review"].as_bool() == Some(true) || kind.is_review();
-    let required = session.review == ReviewPolicy::Required;
     // A sub-session's passed report whose review this one carries over (#247).
     let from_sub_session = arguments["from_sub_session"].as_str().map(str::to_owned);
-    let context = session.context();
-    let payload = prepared(kind.as_ref(), &context, arguments)
+    let payload = prepared(kind.as_ref(), &session.context(), arguments)
         .await
         .map_err(|e| e.0)?;
+    file(
+        state,
+        &session,
+        kind,
+        payload,
+        asked,
+        from_sub_session,
+        trace_parent,
+    )
+    .await
+}
+
+/// Creates a proposal of `kind` from a payload the runtime prepared itself rather than from an agent's arguments.
+/// It isn't reviewed, and goes to the user or a standing approval like any other.
+pub async fn propose_prepared(
+    state: &AppState,
+    session_id: Uuid,
+    kind: &str,
+    payload: Value,
+    trace_parent: Option<String>,
+) -> std::result::Result<Proposal, String> {
+    let kind = state
+        .proposals
+        .get(kind)
+        .ok_or_else(|| format!("unknown proposal kind {kind}"))?
+        .clone();
+    let session = db::get_session(&state.db, session_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown session")?;
+    let payload = acting_as(kind.as_ref(), &session.context(), payload);
+    file(state, &session, kind, payload, false, None, trace_parent).await
+}
+
+/// Files a prepared proposal: into review when it's asked for or the session's policy requires one, else to settle.
+async fn file(
+    state: &AppState,
+    session: &db::SessionRow,
+    kind: Arc<dyn ProposalKind>,
+    payload: Value,
+    asked: bool,
+    from_sub_session: Option<String>,
+    trace_parent: Option<String>,
+) -> std::result::Result<Proposal, String> {
+    let session_id = session.id;
+    let required = session.review == ReviewPolicy::Required;
+    let context = session.context();
     may_propose(&context, kind.as_ref(), kind.target(&payload).as_deref()).map_err(|e| e.0)?;
     let mut subject = kind.review_subject(&payload).filter(|_| asked || required);
     if asked && subject.is_none() {

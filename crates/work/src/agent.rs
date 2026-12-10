@@ -226,7 +226,8 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
         json!({
             "name": UPDATE,
             "description": "Track work in the graph, applied at once and recorded in the item's history, which the \
-                user can undo: add an item (`add_item`, last among its siblings; an item's first part \
+                user can undo: add an item (`add_item`, last among its siblings; with `unattended: true` it also \
+                proposes marking it `unattended` as described, which the user decides; an item's first part \
                 needs `split: true`, since one with parts and no links of its own is done once they are), edit one (`edit_item`; changing \
                 the description clears the item's `unattended` mark), move it \
                 between open, active and done (`set_state`), say one blocks another (`block`, `unblock`; with a \
@@ -250,6 +251,7 @@ pub fn tools(session: &SessionContext) -> Vec<Value> {
                     "description": {"type": "string"},
                     "parent_id": {"type": "string", "description": "For add_item: the item it's part of"},
                     "split": {"type": "boolean", "description": "For add_item: the parent has no parts yet, and you're splitting all of its remaining work into parts"},
+                    "unattended": {"type": "boolean", "description": "For add_item: also propose marking it ready to run unattended; its description says what done looks like, and nothing in it waits on the user"},
                     "state": {"type": "string", "enum": ["open", "active", "done"]},
                     "blocks": {"type": "string", "description": "For block and unblock: the item that `item` blocks"},
                     "delay": {"type": "string", "description": "For block: how long `blocks` waits after `item` is done, e.g. \"7d\", \"12h\" or \"2w\"; given again it changes, and left out it clears"},
@@ -296,30 +298,11 @@ pub async fn call(
     let text = |key: &str| arguments[key].as_str().map(str::to_owned);
     let done = |item: super::Item| Ok(format!("Done: {}", text::line(&item, &Default::default())));
     match arguments["action"].as_str().unwrap_or_default() {
-        "add_item" => {
-            let parent_id = match arguments["parent_id"].as_str() {
-                Some(_) => {
-                    let parent =
-                        in_graph(db, owner, graph, uuid_arg(arguments, "parent_id")?).await?;
-                    if arguments["split"] != json!(true) && !has_parts(db, parent.id).await? {
-                        return Err(first_part_refused(&parent.title));
-                    }
-                    Some(parent.id)
-                }
-                None => None,
-            };
-            let new = NewItem {
-                title: text("title").ok_or("give the item a `title`")?,
-                description: text("description").unwrap_or_default(),
-                parent_id,
-                after: None,
-            };
-            done(
-                super::create_item(db, actor, graph, &new)
-                    .await
-                    .map_err(work_error)?,
-            )
+        // The runtime handles `unattended: true` (`add_unattended`), since it files a proposal.
+        "add_item" if adds_unattended(arguments) => {
+            Err("the runtime adds an item marked unattended, and it didn't here".into())
         }
+        "add_item" => done(add(db, actor, graph, arguments).await?),
         "edit_item" => {
             let item = in_graph(db, owner, graph, item()?).await?;
             let edit = ItemEdit {
@@ -440,6 +423,89 @@ pub async fn call(
         other => Err(format!("{other:?} isn't one of update_work's actions")),
     }
 }
+
+/// Adds the item `add_item` describes.
+async fn add(
+    db: &PgPool,
+    actor: Actor<'_>,
+    graph: Uuid,
+    arguments: &Value,
+) -> std::result::Result<super::Item, String> {
+    let owner = actor.user;
+    let parent_id = match arguments["parent_id"].as_str() {
+        Some(_) => {
+            let parent = in_graph(db, owner, graph, uuid_arg(arguments, "parent_id")?).await?;
+            if arguments["split"] != json!(true) && !has_parts(db, parent.id).await? {
+                return Err(first_part_refused(&parent.title));
+            }
+            Some(parent.id)
+        }
+        None => None,
+    };
+    let text = |key: &str| arguments[key].as_str().map(str::to_owned);
+    let new = NewItem {
+        title: text("title").ok_or("give the item a `title`")?,
+        description: text("description").unwrap_or_default(),
+        parent_id,
+        after: None,
+    };
+    super::create_item(db, actor, graph, &new)
+        .await
+        .map_err(work_error)
+}
+
+/// Whether an `update_work` call adds an item and asks for it to be marked unattended.
+pub fn adds_unattended(arguments: &Value) -> bool {
+    arguments["action"] == "add_item" && arguments["unattended"] == json!(true)
+}
+
+/// An item `add_item` added with `unattended: true`, and the payload of the plan proposal (`PLAN_KIND`) that marks it,
+/// for the runtime to file.
+pub struct AddedUnattended {
+    pub item: super::Item,
+    pub line: String,
+    pub mark: Value,
+}
+
+/// `add_item` with `unattended: true` (#542): adds the item unmarked, and prepares the proposal marking it with its
+/// description as written, which only the owner decides. Asking widens nothing, so `track` is enough for it; marking
+/// an item that already exists stays a `plan` change.
+pub async fn add_unattended(
+    db: &PgPool,
+    session: &SessionContext,
+    arguments: &Value,
+) -> std::result::Result<AddedUnattended, String> {
+    let (graph, level) = graph_for(session, arguments)?;
+    if level < Level::Track {
+        return Err("this session's work grant of that graph is read only".into());
+    }
+    let owner = session.owner.as_str();
+    let name = super::graph(db, owner, graph)
+        .await
+        .map_err(failure_message)?
+        .ok_or("that graph is gone")?
+        .name;
+    let actor = Actor {
+        user: owner,
+        session: session.session_id.parse().ok(),
+    };
+    let item = add(db, actor, graph, arguments).await?;
+    let mark = json!({
+        "graph": graph,
+        "graph_name": name,
+        "changes": [{
+            "item": item.id, "title": item.title, "action": "mark_unattended", "description": item.description,
+        }],
+        "reason": "Added to run unattended.",
+        ADDED: true,
+    });
+    let line = text::line(&item, &Default::default());
+    Ok(AddedUnattended { item, line, mark })
+}
+
+/// Set on a plan proposal the runtime filed for `add_item` with `unattended: true`, never from an agent's arguments:
+/// carrying out its mark then needs only `track`.
+const ADDED: &str = "added_unattended";
 
 /// A delay as agents write one: a whole number of minutes, hours, days or weeks, `30m`, `12h`, `7d` or `2w`.
 fn parse_delay(delay: &str) -> std::result::Result<chrono::Duration, String> {
@@ -859,13 +925,26 @@ impl ProposalKind for WorkPlan {
             .as_str()
             .and_then(|g| g.parse().ok())
             .ok_or_else(|| Error::new("the proposal names no graph"))?;
-        // The grant may have been revoked or narrowed while the proposal waited: it acts only with `plan` now.
+        // The grant may have been revoked or narrowed while the proposal waited: it acts only with `plan` now, or
+        // `track` for the mark on an item `add_item` added.
+        let marks_added = payload[ADDED] == json!(true)
+            && payload["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|change| change["action"] == "mark_unattended");
+        let needs = if marks_added {
+            Level::Track
+        } else {
+            Level::Plan
+        };
         match graph_for(session, &json!({"graph": graph})) {
-            Ok((_, Level::Plan)) => {}
+            Ok((_, level)) if level >= needs => {}
             _ => {
-                return Err(Error::new(
-                    "this session no longer holds a plan-level work grant of that graph, so nothing was changed",
-                ));
+                return Err(Error::new(format!(
+                    "this session no longer holds a {}-level work grant of that graph, so nothing was changed",
+                    needs.as_str()
+                )));
             }
         }
         let actor = Actor {
@@ -1363,6 +1442,93 @@ mod tests {
         );
         assert!(
             !super::super::item(&db, "dev", id)
+                .await
+                .unwrap()
+                .unwrap()
+                .unattended
+        );
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn adding_an_item_unattended_proposes_its_mark_even_at_track(db: PgPool) {
+        let graph = super::super::create_graph(&db, "dev", "g")
+            .await
+            .unwrap()
+            .id;
+        let tracker = granted_at(&db, graph, "track").await;
+        let arguments = json!({
+            "action": "add_item", "title": "follow-up", "description": "done when X", "unattended": true,
+        });
+        assert!(adds_unattended(&arguments));
+        // `call` leaves it to the runtime, which files the proposal.
+        assert!(call(&db, &tracker, UPDATE, &arguments).await.is_err());
+        let reader = granted_at(&db, graph, "read").await;
+        assert!(add_unattended(&db, &reader, &arguments).await.is_err());
+
+        let added = add_unattended(&db, &tracker, &arguments).await.unwrap();
+        let id = added.item.id;
+        let stored = || async { super::super::item(&db, "dev", id).await.unwrap().unwrap() };
+        assert!(!stored().await.unattended, "added unmarked");
+        let plan = WorkPlan::new(db.clone());
+        assert_eq!(plan.target(&added.mark), Some(graph.to_string()));
+        assert_eq!(added.mark["changes"][0]["item"], json!(id));
+        assert_eq!(added.mark["changes"][0]["description"], "done when X");
+        assert!(!plan.standing_approves(&added.mark));
+
+        // Marking an item that already exists stays a plan change: a tracker can't propose it.
+        assert!(
+            plan.prepare(
+                &tracker,
+                json!({"changes": [{"item": id, "action": "mark_unattended"}], "reason": "r"}),
+            )
+            .await
+            .is_err()
+        );
+        // Nor does a plan proposal pass for one filed for `add_item` by saying so.
+        let planner = granted_at(&db, graph, "plan").await;
+        let mut prepared = plan
+            .prepare(
+                &planner,
+                json!({"changes": [{"item": id, "action": "mark_unattended"}], "added_unattended": true, "reason": "r"}),
+            )
+            .await
+            .unwrap();
+        assert!(prepared.get(ADDED).is_none());
+        prepared["changes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"item": id, "action": "drop", "title": "follow-up"}));
+        prepared[ADDED] = json!(true);
+        assert!(
+            plan.execute(&tracker, Uuid::now_v7(), &prepared)
+                .await
+                .is_err()
+        );
+
+        // Approved, the mark is carried out with the tracker's grant.
+        plan.execute(&tracker, Uuid::now_v7(), &added.mark)
+            .await
+            .unwrap();
+        assert!(stored().await.unattended);
+
+        // A description changed before approval makes the mark fail, as any mark's does.
+        let second = add_unattended(&db, &tracker, &arguments).await.unwrap();
+        update(
+            &db,
+            &tracker,
+            json!({"action": "edit_item", "item": second.item.id.to_string(), "description": "which API?"}),
+        )
+        .await
+        .unwrap();
+        let stale = plan.execute(&tracker, Uuid::now_v7(), &second.mark).await;
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("description has changed")
+        );
+        assert!(
+            !super::super::item(&db, "dev", second.item.id)
                 .await
                 .unwrap()
                 .unwrap()

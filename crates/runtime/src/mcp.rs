@@ -1007,6 +1007,9 @@ async fn call(
         history::LIST | history::SEARCH | history::READ => {
             history::call(&state.db, state.semantic.as_deref(), &row, name, &arguments).await
         }
+        work::agent::UPDATE if work::agent::adds_unattended(&arguments) => {
+            add_unattended(state, session, agent, &row, &arguments).await
+        }
         work::agent::LIST | work::agent::UPDATE => {
             let result = work::agent::call(&state.db, &row.context(), name, &arguments).await;
             if result.is_ok()
@@ -1404,6 +1407,55 @@ async fn withdraw_proposal(
             "no undecided proposal of yours with that id; decided ones can't be withdrawn".into(),
         ),
         Err(e) => Err(format!("couldn't withdraw it: {}", failure_message(e))),
+    }
+}
+
+/// `update_work` `add_item` with `unattended: true`: adds the item and, in the same call, files the plan proposal
+/// marking it, which only the owner decides (#542).
+async fn add_unattended(
+    state: &AppState,
+    session: Uuid,
+    agent: Option<&SpanContext>,
+    row: &db::SessionRow,
+    arguments: &Value,
+) -> Result<String, String> {
+    let added = work::agent::add_unattended(&state.db, &row.context(), arguments).await?;
+    let mut span = state.traces.span(
+        "sloppod.proposal",
+        session,
+        agent,
+        vec![KeyValue::new(
+            "sloppod.proposal.tool",
+            work::agent::UPDATE.to_owned(),
+        )],
+    );
+    let filed = proposals::propose_prepared(
+        state,
+        session,
+        work::agent::PLAN_KIND,
+        added.mark,
+        span.traceparent(),
+    )
+    .await;
+    match filed {
+        Ok(proposal) => {
+            span.set_attribute(KeyValue::new(
+                "sloppod.proposal.id",
+                proposal.id.to_string(),
+            ));
+            Ok(format!(
+                "Done: {} (item {}). Proposal {} marks it unattended, with its description as written, once the user \
+                 approves it; changing the description before then makes the mark fail.",
+                added.line, added.item.id, proposal.id
+            ))
+        }
+        Err(e) => {
+            span.fail(e.clone());
+            Err(format!(
+                "Added: {} (item {}), but proposing to mark it unattended was refused: {e}",
+                added.line, added.item.id
+            ))
+        }
     }
 }
 
