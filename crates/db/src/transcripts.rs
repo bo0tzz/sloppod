@@ -230,16 +230,22 @@ pub async fn begin_seal(
 
 /// Once segment `id`'s blob holds `piece`: makes the segment live and cuts its bytes from the tail, in one step. Says
 /// whether it did: not if the file was replaced or another move took those bytes meanwhile, or the segment was
-/// swept as cut off; the segment is then left for the sweep.
+/// swept as cut off, or the job's `lease` was lost; the segment is then left for the sweep.
 pub async fn finish_seal(
     db: &PgPool,
     session: Uuid,
     name: &str,
     id: Uuid,
     piece: &Unsealed,
+    lease: Option<&crate::jobs::Lease>,
 ) -> sqlx::Result<bool> {
     let len = piece.bytes.len() as i64;
     let mut tx = db.begin().await?;
+    if let Some(lease) = lease
+        && !lease.fence(&mut tx).await?
+    {
+        return Ok(false);
+    }
     let cut = sqlx::query(
         "update transcripts set content = substring(content from $5::int + 1), sealed = sealed + $5 \
          where session_id = $1 and name = $2 and generation = $3 and sealed = $4 and octet_length(content) >= $5",

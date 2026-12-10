@@ -47,8 +47,10 @@ Each image records what it was built from, and the runtime reports it: a page's 
     These are not a cache: a session whose segment is gone can't be resumed with its agent's context.
     **Back the bucket up as you back up Postgres**, and put no lifecycle rule on `transcripts/`.
     Take the Postgres backup first and the bucket's after it: segments are never rewritten, and the runtime deletes one the database stopped counting (its file was replaced, or its move was cut off) only 7 days later, so a bucket copied after the database, within 7 days, has every segment that database counts on.
-    Bytes moved in between are still in the restored database's tails; their objects are left unused in the bucket, and the runtime moves those bytes again under new keys.
-    So after a restore, objects under `transcripts/<session>/` whose id isn't in `transcript_segments` are unused, and can be deleted once no older database backup you might still restore needs them; nothing deletes them by itself.
+    Bytes moved in between are still in the restored database's tails; their objects stay in the bucket, unused by the restored database, and the runtime moves those bytes again under new keys.
+    Nothing deletes those objects, and don't delete anything under `transcripts/` by hand: another backup or restore point may count on it.
+    A restored database also brings back moves that were under way when it was taken, and the runtime deletes their objects once they're 7 days old, though a later backup may have them as live segments.
+    So when you restore Postgres and you might still want a later backup or restore point after it, copy the bucket first and point the restored runtime at the copy, keeping the original for those.
     The same 7 days cover a point-in-time restore of Postgres against the bucket as it is: restoring to further back needs the bucket's objects as they were then too (from a bucket backup taken after that point, or versioning that keeps deleted objects that long).
     They stay as long as the session's row does, deleted and purged sessions included, as they did in Postgres.
     For size, expect what the `transcripts` table held before (`select pg_size_pretty(sum(octet_length(content))) from transcripts;`) and growing at its rate: a few MB for a short session, tens of MB for a long one.

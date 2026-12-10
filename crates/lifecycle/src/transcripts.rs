@@ -179,13 +179,15 @@ pub async fn files(
 }
 
 /// Moves up to `max` bytes from the start of a file's tail onto the blob store, as one segment; says how many it
-/// moved: none if the tail is empty, or the file changed under the move.
+/// moved: none if the tail is empty, the file changed under the move, or the job lost `lease` (fenced where the move is
+/// recorded, ADR 38).
 pub async fn seal(
     db: &PgPool,
     blobs: &dyn BlobStore,
     session: Uuid,
     name: &str,
     max: i64,
+    lease: Option<&Lease>,
 ) -> anyhow::Result<i64> {
     let Some(piece) = transcripts::unsealed(db, session, name, max).await? else {
         return Ok(0);
@@ -195,10 +197,11 @@ pub async fn seal(
         .put(&BlobKey::transcript(session, id), piece.bytes.clone())
         .await
         .context("writing a transcript segment")?;
-    if transcripts::finish_seal(db, session, name, id, &piece).await? {
+    if transcripts::finish_seal(db, session, name, id, &piece, lease).await? {
         return Ok(piece.bytes.len() as i64);
     }
-    // Replaced, or another replica moved it first: this one's segment goes now rather than after the grace.
+    // Replaced, another replica moved it first, or the lease was lost: this one's segment goes now rather than after
+    // the grace.
     if let Err(e) = discard(db, blobs, session, id).await {
         tracing::warn!(%session, file = name, error = %format!("{e:#}"), "deleting a transcript segment that lost its race");
     }
@@ -212,8 +215,9 @@ async fn seal_file(
     session: Uuid,
     name: &str,
     settings: &Settings,
+    lease: Option<&Lease>,
 ) -> anyhow::Result<()> {
-    while seal(db, blobs, session, name, settings.segment).await? == settings.segment {}
+    while seal(db, blobs, session, name, settings.segment, lease).await? == settings.segment {}
     Ok(())
 }
 
@@ -243,12 +247,22 @@ pub struct Pass {
 }
 
 /// One pass of the job: moves the tails of a batch of files that are due, and deletes a batch of dropped segments.
-pub async fn pass(db: &PgPool, blobs: &dyn BlobStore, settings: &Settings) -> anyhow::Result<Pass> {
+pub async fn pass(
+    db: &PgPool,
+    blobs: &dyn BlobStore,
+    settings: &Settings,
+    lease: Option<&Lease>,
+) -> anyhow::Result<Pass> {
     let mut done = Pass::default();
     for (session, name) in
         transcripts::due(db, settings.seal_at, settings.idle, settings.batch).await?
     {
-        match seal_file(db, blobs, session, &name, settings).await {
+        if let Some(lease) = lease
+            && !lease.current().await
+        {
+            return Ok(done);
+        }
+        match seal_file(db, blobs, session, &name, settings, lease).await {
             Ok(()) => done.sealed += 1,
             Err(e) => {
                 tracing::warn!(%session, file = name, error = %format!("{e:#}"), "moving a transcript onto the blob store");
@@ -275,7 +289,7 @@ pub async fn sweep(db: &PgPool, blobs: &dyn BlobStore, lease: &Lease) -> bool {
         if !lease.current().await {
             return true;
         }
-        match pass(db, blobs, &SETTINGS).await {
+        match pass(db, blobs, &SETTINGS, Some(lease)).await {
             Ok(done) if done.failed > 0 => return false,
             Ok(done) if done.sealed == 0 && done.discarded == 0 => return true,
             Ok(_) => {}

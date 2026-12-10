@@ -51,7 +51,7 @@ pub async fn load(
     let first = chosen.saturating_sub(TURNS_BEFORE);
     let end = turns.get(chosen + 1).map(|(seq, _, _)| *seq);
     let events = db::events_between(&state.db, session.id, turns[first].0, end).await?;
-    let transcripts = crate::transcripts::files(&state.db, &state.blobs, session.id).await?;
+    let transcripts = readable_transcripts(state, session.id).await?;
     let runtime = Runtime {
         version: state.config.version.as_deref(),
         build: state.config.build.as_deref(),
@@ -73,6 +73,25 @@ struct Bounds {
     to: Option<i64>,
     started: DateTime<Utc>,
     ended: Option<DateTime<Utc>>,
+}
+
+/// The session's transcript files that can be read now. One that can't (the bucket is down, or lost a segment) is left out
+/// and logged: the bundle is still worth having without it, as for an agent that keeps no transcript files.
+async fn readable_transcripts(
+    state: &AppState,
+    session: Uuid,
+) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for (name, _) in sloppod_db::transcripts::lens(&state.db, session).await? {
+        match crate::transcripts::read_all(&state.db, &state.blobs, session, &name).await {
+            Ok(Some(content)) => files.push((name, content)),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(%session, file = name, error = %format!("{e:#}"), "leaving a transcript file out of a debug bundle")
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// One line of an agent's transcript, as Claude Code writes it: JSON with a `timestamp`.

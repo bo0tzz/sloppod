@@ -71,7 +71,7 @@ async fn a_resumed_pod_gets_a_transcript_moved_onto_the_store(db: PgPool) {
     assert!(db::append(&db, s, "t.jsonl", 10, b"abc").await.unwrap());
     db::replace(&db, s, "other.jsonl", b"x").await.unwrap();
 
-    let done = pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    let done = pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     assert_eq!((done.sealed, done.failed), (2, 0));
     assert_eq!(
         tail(&db, s, "t.jsonl").await,
@@ -111,7 +111,7 @@ async fn a_resumed_pod_gets_a_transcript_moved_onto_the_store(db: PgPool) {
 
     // A pass with nothing due does nothing.
     assert_eq!(
-        pass(&db, blobs.as_ref(), &NOTHING_DUE).await.unwrap(),
+        pass(&db, blobs.as_ref(), &NOTHING_DUE, None).await.unwrap(),
         Pass::default()
     );
 }
@@ -131,7 +131,13 @@ async fn only_tails_that_are_large_or_idle_move(db: PgPool) {
         seal_at: 5,
         ..NOTHING_DUE
     };
-    assert_eq!(pass(&db, blobs.as_ref(), &by_size).await.unwrap().sealed, 1);
+    assert_eq!(
+        pass(&db, blobs.as_ref(), &by_size, None)
+            .await
+            .unwrap()
+            .sealed,
+        1
+    );
     assert_eq!(tail(&db, s, "large.jsonl").await, b"");
     assert_eq!(tail(&db, s, "small.jsonl").await, b"ab");
     assert_eq!(
@@ -148,7 +154,7 @@ async fn only_tails_that_are_large_or_idle_move(db: PgPool) {
         ..NOTHING_DUE
     };
     assert_eq!(
-        pass(&db, blobs.as_ref(), &by_idleness)
+        pass(&db, blobs.as_ref(), &by_idleness, None)
             .await
             .unwrap()
             .sealed,
@@ -176,10 +182,16 @@ async fn a_move_cut_off_midway_loses_nothing(db: PgPool) {
     assert!(db::append(&db, s, "t.jsonl", 10, b"ab").await.unwrap());
 
     // The sweep deletes what they left, and a move after them takes the whole file.
-    let done = pass(&db, blobs.as_ref(), &NOTHING_DUE).await.unwrap();
+    let done = pass(&db, blobs.as_ref(), &NOTHING_DUE, None).await.unwrap();
     assert_eq!((done.discarded, done.failed), (2, 0));
     assert_eq!(kept(blobs.as_ref(), s).await, []);
-    assert_eq!(pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap().sealed, 1);
+    assert_eq!(
+        pass(&db, blobs.as_ref(), &ALL_DUE, None)
+            .await
+            .unwrap()
+            .sealed,
+        1
+    );
     assert_eq!(fetched(&db, &blobs, s, "t.jsonl").await, b"0123456789ab");
     assert_eq!(tail(&db, s, "t.jsonl").await, b"");
 
@@ -187,9 +199,9 @@ async fn a_move_cut_off_midway_loses_nothing(db: PgPool) {
     db::replace(&db, s, "u.jsonl", b"xyz").await.unwrap();
     let piece = db::unsealed(&db, s, "u.jsonl", 4).await.unwrap().unwrap();
     let id = db::begin_seal(&db, s, "u.jsonl", &piece).await.unwrap();
-    pass(&db, blobs.as_ref(), &NOTHING_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &NOTHING_DUE, None).await.unwrap();
     assert!(
-        !db::finish_seal(&db, s, "u.jsonl", id, &piece)
+        !db::finish_seal(&db, s, "u.jsonl", id, &piece, None)
             .await
             .unwrap()
     );
@@ -223,7 +235,7 @@ async fn a_store_that_is_down_leaves_the_tail_whole(db: PgPool) {
     let s = session(&db, "dev").await;
     let down: Arc<dyn BlobStore> = Arc::new(Down(Memory::default()));
     db::replace(&db, s, "t.jsonl", b"0123456789").await.unwrap();
-    let done = pass(&db, down.as_ref(), &ALL_DUE).await.unwrap();
+    let done = pass(&db, down.as_ref(), &ALL_DUE, None).await.unwrap();
     assert_eq!((done.sealed, done.failed), (0, 1));
     assert_eq!(tail(&db, s, "t.jsonl").await, b"0123456789");
     assert_eq!(fetched(&db, &down, s, "t.jsonl").await, b"0123456789");
@@ -233,7 +245,7 @@ async fn a_store_that_is_down_leaves_the_tail_whole(db: PgPool) {
 async fn a_replacement_wins_over_a_move_and_drops_the_old_segments(db: PgPool) {
     let (s, blobs) = (session(&db, "dev").await, store());
     db::replace(&db, s, "t.jsonl", b"old copy").await.unwrap();
-    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     assert_eq!(kept(blobs.as_ref(), s).await.len(), 2);
 
     // A move reads the tail, the file is replaced, and the move ends: it cuts nothing from the new file.
@@ -242,14 +254,14 @@ async fn a_replacement_wins_over_a_move_and_drops_the_old_segments(db: PgPool) {
     let id = db::begin_seal(&db, s, "t.jsonl", &piece).await.unwrap();
     db::replace(&db, s, "t.jsonl", b"a new copy").await.unwrap();
     assert!(
-        !db::finish_seal(&db, s, "t.jsonl", id, &piece)
+        !db::finish_seal(&db, s, "t.jsonl", id, &piece, None)
             .await
             .unwrap()
     );
     assert_eq!(fetched(&db, &blobs, s, "t.jsonl").await, b"a new copy");
 
     // The same through a staged replacement.
-    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     db::replace(&db, s, &db::staged("t.jsonl"), b"newest")
         .await
         .unwrap();
@@ -257,9 +269,9 @@ async fn a_replacement_wins_over_a_move_and_drops_the_old_segments(db: PgPool) {
     assert_eq!(fetched(&db, &blobs, s, "t.jsonl").await, b"newest");
 
     // What the old copies had on the store goes.
-    pass(&db, blobs.as_ref(), &NOTHING_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &NOTHING_DUE, None).await.unwrap();
     assert_eq!(kept(blobs.as_ref(), s).await, []);
-    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     assert_eq!(whole(&db, &blobs, s, "t.jsonl").await, b"newest");
 }
 
@@ -269,9 +281,14 @@ async fn two_moves_of_the_same_bytes_record_one(db: PgPool) {
     db::replace(&db, s, "t.jsonl", b"0123").await.unwrap();
     let piece = db::unsealed(&db, s, "t.jsonl", 4).await.unwrap().unwrap();
     let late = db::begin_seal(&db, s, "t.jsonl", &piece).await.unwrap();
-    assert_eq!(seal(&db, blobs.as_ref(), s, "t.jsonl", 4).await.unwrap(), 4);
+    assert_eq!(
+        seal(&db, blobs.as_ref(), s, "t.jsonl", 4, None)
+            .await
+            .unwrap(),
+        4
+    );
     assert!(
-        !db::finish_seal(&db, s, "t.jsonl", late, &piece)
+        !db::finish_seal(&db, s, "t.jsonl", late, &piece, None)
             .await
             .unwrap()
     );
@@ -282,7 +299,7 @@ async fn two_moves_of_the_same_bytes_record_one(db: PgPool) {
 async fn a_lost_segment_fails_the_read(db: PgPool) {
     let (s, blobs) = (session(&db, "dev").await, store());
     db::replace(&db, s, "t.jsonl", b"0123").await.unwrap();
-    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     for entry in kept(blobs.as_ref(), s).await {
         blobs.delete(&entry.key).await.unwrap();
     }
@@ -293,7 +310,7 @@ async fn a_lost_segment_fails_the_read(db: PgPool) {
 async fn a_read_across_a_replacement_fails_rather_than_mixing_them(db: PgPool) {
     let (s, blobs) = (session(&db, "dev").await, store());
     db::replace(&db, s, "t.jsonl", b"0123456789").await.unwrap();
-    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     let mut reader = Reader::open(&db, &blobs, s, "t.jsonl")
         .await
         .unwrap()
@@ -323,7 +340,7 @@ async fn a_read_across_a_replacement_fails_rather_than_mixing_them(db: PgPool) {
 async fn a_read_can_go_back_to_an_earlier_segment(db: PgPool) {
     let (s, blobs) = (session(&db, "dev").await, store());
     db::replace(&db, s, "t.jsonl", b"0123456789").await.unwrap();
-    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE, None).await.unwrap();
     let mut reader = Reader::open(&db, &blobs, s, "t.jsonl")
         .await
         .unwrap()
