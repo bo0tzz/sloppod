@@ -37,7 +37,7 @@ pub async fn serve(
     state: AppState,
     meters: Option<SdkMeterProvider>,
 ) -> anyhow::Result<()> {
-    let telemetry = Telemetry::new(meters.as_ref());
+    let telemetry = Telemetry::new(meters.as_ref(), state.replica);
     tonic::transport::Server::builder()
         .add_service(AuthorizationServer::new(Authorizer {
             state,

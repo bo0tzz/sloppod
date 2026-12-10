@@ -581,6 +581,8 @@ Sessions' egress through their listeners ([ADR 11](adr/0011-enforcement-at-the-p
 - `sloppod.egress.request.bytes`: each request's headers and body, by `sloppod.egress.direction`, `sent` or `received`.
 
 The last two also carry `sloppod.egress.status` (the response's class, `2xx` to `5xx`, or `none`) and `sloppod.egress.upstream_connection` (`new`, `reused`, or `none` for a request refused before it went out).
+All three also carry `sloppod.runtime.replica`, as each replica records its own; the dashboards sum them after `rate` or `increase`.
+`sloppod.authz.duration` counts the checks the authorizer finished: one Envoy gave up on (its 10-second deadline) or couldn't send isn't in it, but its request is in `sloppod.egress.request.duration` as `error` (or `deny`) by `unknown`.
 Together they split a slow request into the authorizer, the upstream and the rest.
 Each listener sends its access log to the runtime's authorizer port (`envoy.service.accesslog.v3`), through the same cluster as `ext_authz`, and the authorizer stamps its decision on the request as `ext_authz` dynamic metadata, which the entry carries back; a request the authorizer never answered is `deny` or `error` by `unknown`.
 Envoy doesn't say whether a request's upstream connection was new, so the runtime tells by the connection's local and remote addresses, which it remembers for each of the log's streams (one per Envoy worker, as are its connections) and takes as new again after an hour unseen, Envoy's idle timeout: a connection closed and another opened on the same pair of addresses within the hour counts as reused, and after the runtime restarts, the first request on each connection still open counts as new.

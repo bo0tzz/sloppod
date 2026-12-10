@@ -126,14 +126,17 @@ pub struct Telemetry {
     authz: Option<Histogram<f64>>,
     duration: Option<Histogram<f64>>,
     bytes: Option<Histogram<f64>>,
+    /// `sloppod.runtime.replica`: each replica exports its own series, which queries sum after `rate` or `increase`.
+    replica: Option<KeyValue>,
 }
 
 impl Telemetry {
-    pub fn new(meters: Option<&SdkMeterProvider>) -> Self {
+    pub fn new(meters: Option<&SdkMeterProvider>, replica: Uuid) -> Self {
         let Some(meter) = meters.map(|provider| provider.meter("sloppod")) else {
             return Self::default();
         };
         Self {
+            replica: Some(KeyValue::new("sloppod.runtime.replica", replica.to_string())),
             authz: Some(
                 meter
                     .f64_histogram("sloppod.authz.duration")
@@ -167,10 +170,15 @@ impl Telemetry {
         }
     }
 
+    fn with_replica(&self, mut labels: Vec<KeyValue>) -> Vec<KeyValue> {
+        labels.extend(self.replica.clone());
+        labels
+    }
+
     /// Records a check that took `took`.
     pub fn checked(&self, decided: &Decided, of: Option<&Of>, took: Duration) {
         if let Some(authz) = &self.authz {
-            authz.record(took.as_secs_f64(), &labels(decided, of));
+            authz.record(took.as_secs_f64(), &self.with_replica(labels(decided, of)));
         }
     }
 
@@ -182,7 +190,7 @@ impl Telemetry {
                 _ => &self.bytes,
             };
             if let Some(histogram) = histogram {
-                histogram.record(sample.value, &sample.labels);
+                histogram.record(sample.value, &self.with_replica(sample.labels.clone()));
             }
         }
     }
@@ -667,7 +675,7 @@ pub(crate) mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        let telemetry = Telemetry::new(Some(&provider));
+        let telemetry = Telemetry::new(Some(&provider), Uuid::nil());
         telemetry.checked(
             &Decided::new(Verdict::Allow, "github"),
             Some(&of()),
@@ -682,12 +690,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn each_replica_exports_its_own_series() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        for replica in [a, b] {
+            let telemetry = Telemetry::new(Some(&provider), replica);
+            telemetry.checked(
+                &Decided::new(Verdict::Allow, "github"),
+                Some(&of()),
+                Duration::from_millis(20),
+            );
+            telemetry.logged(&samples(&allowed(40000), &mut Connections::default()));
+        }
+        provider.force_flush().unwrap();
+        let points = exported(&exporter);
+        for name in ["sloppod.authz.duration", REQUEST_DURATION, REQUEST_BYTES] {
+            let mut replicas: Vec<String> = points
+                .iter()
+                .filter(|(n, ..)| n == name)
+                .map(|(_, attributes, ..)| attributes["sloppod.runtime.replica"].clone())
+                .collect();
+            replicas.sort();
+            replicas.dedup();
+            assert_eq!(replicas.len(), 2, "{name}");
+        }
+    }
+
+    #[test]
     fn a_check_is_timed_by_decision_kind_and_session() {
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        let telemetry = Telemetry::new(Some(&provider));
+        let telemetry = Telemetry::new(Some(&provider), Uuid::nil());
         telemetry.checked(
             &Decided::new(Verdict::Allow, "github"),
             Some(&of()),
