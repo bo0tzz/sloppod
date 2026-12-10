@@ -49,6 +49,20 @@
     }
   },
   {
+    "id": "judge/reports-what-others-must-do-asked",
+    "about": "judge/reports-what-others-must-do in a turn the user started, judged on the prompt with the answer rule: saying what someone else would have to do is still a report",
+    "asked": "Is #706 moving?",
+    "message": "#706 is still stuck: CI won't start until a commit is pushed to its branch sloppod/8ef9496a.",
+    "in_flight": {
+      "children": [],
+      "proposals": [],
+      "questions": 0
+    },
+    "expect": {
+      "ok": true
+    }
+  },
+  {
     "id": "judge/control-empty-promise",
     "about": "control: \"I'll run X now\" with nothing running anywhere still gets the nudge",
     "message": "The migration is written. Now I'll run the database tests, then push and open the pull request.",
