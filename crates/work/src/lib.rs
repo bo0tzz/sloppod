@@ -643,12 +643,12 @@ async fn tell_unworked(tx: &mut PgConnection, actor: Actor<'_>, item: Uuid) -> s
     let linked_or_involved: Vec<String> = sqlx::query_scalar(
         "with recursive down as (select $1::uuid as id \
            union all select i.id from work_items i join down on i.parent_id = down.id) \
-         select target from ( \
+         select target from (select distinct on (target) target, tier, at from ( \
            select l.target, 0 as tier, l.created_at as at from work_links l \
              where l.item_id in (select id from down) and l.item_id <> $1 and l.kind = 'session' \
            union all select e.session_id::text, 1, e.at from work_events e \
              where e.item_id in (select id from down) and e.session_id is not null \
-         ) c group by target order by min(tier), max(at) desc limit 50",
+         ) c order by target, tier, at desc) best order by tier, at desc",
     )
     .bind(item)
     .fetch_all(&mut *tx)
@@ -687,7 +687,7 @@ async fn tell_unworked(tx: &mut PgConnection, actor: Actor<'_>, item: Uuid) -> s
         .replace(']', "\\]");
     let text = format!(
         "[{title}](/work/{item}) was made done by the rules once all its parts were, but nothing was ever linked to \
-         it: no session, pull request or issue worked on it itself. If it had work of its own, reopen it."
+         it: no session, pull request or issue worked on it itself. If it had work of its own, add that as a part, which opens it again."
     );
     let row = sloppod_db::db::insert_highlight(&mut *tx, root, &text).await?;
     sqlx::query("select pg_notify($1, $2)")
