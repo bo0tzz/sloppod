@@ -140,6 +140,7 @@ export function describeEvent(event: WorkEvent, titleOf: (id: unknown) => string
     case 'edit':
       return before.title !== after.title ? `renamed it from “${before.title}” to “${after.title}”` : 'edited its description';
     case 'state':
+      if (after.never_linked) return `${before.state} → ${after.state}, with its parts, though nothing was ever linked to it: reopen it if it had work of its own`;
       return `${before.state} → ${after.state}`;
     case 'move':
       return before.parent_id !== after.parent_id

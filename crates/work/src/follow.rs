@@ -361,8 +361,13 @@ pub async fn issues(
 
 /// Starts listening for sessions moving ([`SESSION_MOVED`]).
 pub async fn listen(db: &PgPool) -> sqlx::Result<PgListener> {
+    listen_to(db, SESSION_MOVED).await
+}
+
+/// Starts listening on one of the work graph's channels.
+pub async fn listen_to(db: &PgPool, channel: &str) -> sqlx::Result<PgListener> {
     let mut listener = PgListener::connect_with(db).await?;
-    listener.listen(SESSION_MOVED).await?;
+    listener.listen(channel).await?;
     Ok(listener)
 }
 

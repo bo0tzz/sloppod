@@ -29,6 +29,7 @@ pub async fn run(state: AppState) {
         };
         follow::sessions_moving(db, listener).await;
     });
+    tokio::spawn(highlights(state.clone()));
     let mut every = tokio::time::interval(POLL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut deliveries = state.github_events.listen();
@@ -64,5 +65,38 @@ pub async fn run(state: AppState) {
         }
         // Links that are no longer open aren't looked at again.
         polled.retain(|key, _| seen.contains(key));
+    }
+}
+
+/// Shows the owner's UIs the highlights the rules make as they change items (`HIGHLIGHTED`), once those changes commit.
+/// One made while the listener was away is still in the session's list, read the next time it's loaded.
+async fn highlights(state: AppState) {
+    let mut listener = loop {
+        match follow::listen_to(&state.db, crate::work::HIGHLIGHTED).await {
+            Ok(listener) => break listener,
+            Err(e) => {
+                tracing::warn!(error = %e, "listening for the work graph's highlights");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    };
+    loop {
+        let id = match listener.try_recv().await {
+            Ok(Some(notice)) => match notice.payload().parse::<uuid::Uuid>() {
+                Ok(id) => id,
+                Err(_) => continue,
+            },
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = ?e, "listening for the work graph's highlights");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        match crate::db::highlight(&state.db, id).await {
+            Ok(Some(row)) => state.hub.broadcast_highlight(&row.to_api()),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "reading a highlight of the work graph's"),
+        }
     }
 }

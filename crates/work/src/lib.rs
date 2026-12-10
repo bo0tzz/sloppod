@@ -590,7 +590,12 @@ async fn settle(
                 }
                 continue;
             }
+            let unworked = now == State::Done && never_linked(tx, id).await?;
             set_state(tx, id, now, true).await?;
+            let mut after = json!({"state": now});
+            if unworked {
+                after["never_linked"] = json!(true);
+            }
             record_as(
                 tx,
                 actor,
@@ -598,17 +603,82 @@ async fn settle(
                 Some(id),
                 "state",
                 Some(json!({"state": was})),
-                Some(json!({"state": now})),
+                Some(after),
                 None,
                 true,
             )
             .await?;
+            if unworked {
+                tell_unworked(tx, actor, id).await?;
+            }
             if let Some(item) = rules.items.get_mut(&id) {
                 (item.state, item.automatic) = (now, true);
             }
         }
     }
     clear_wrap_ups(tx, actor, graph, None).await
+}
+
+/// Where a highlight the rules made for the owner ([`tell_unworked`]) is announced, its id as the payload, once its
+/// change commits: the runtime shows it to the owner's UIs at once.
+pub const HIGHLIGHTED: &str = "work_highlighted";
+
+/// Whether nothing was ever linked to an item: it has no links, and its history no `link`.
+async fn never_linked(tx: &mut PgConnection, item: Uuid) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "select not exists(select 1 from work_links where item_id = $1) \
+           and not exists(select 1 from work_events where item_id = $1 and kind = 'link')",
+    )
+    .bind(item)
+    .fetch_one(&mut *tx)
+    .await
+}
+
+/// Tells the owner that the rules made `item` done when its parts were, though nothing was ever linked to it: the work
+/// of its own it may have had was never done ("Map the second tier", 2026-12-06). A highlight goes on the root of the
+/// tree of the session at hand: the one making the change, or else the one linked last to a part of it, whose finishing
+/// is what closed it. With neither, the owner made the change themselves, and the line in its history says it.
+async fn tell_unworked(tx: &mut PgConnection, actor: Actor<'_>, item: Uuid) -> sqlx::Result<()> {
+    let session = match actor.session {
+        Some(session) => Some(session),
+        None => sqlx::query_scalar::<_, String>(
+            "with recursive down as (select id from work_items where parent_id = $1 \
+               union all select i.id from work_items i join down on i.parent_id = down.id) \
+             select l.target from work_links l where l.item_id in (select id from down) and l.kind = 'session' \
+             order by l.created_at desc, l.id desc limit 1",
+        )
+        .bind(item)
+        .fetch_optional(&mut *tx)
+        .await?
+        .and_then(|target| target.parse().ok()),
+    };
+    let Some(session) = session else {
+        return Ok(());
+    };
+    let root = sloppod_db::db::root_of(&mut *tx, session).await?;
+    let title: Option<String> = sqlx::query_scalar(
+        "select i.title from work_items i join work_graphs g on g.id = i.graph_id join sessions s on s.owner = g.owner \
+         where i.id = $1 and s.id = $2 and s.deleted_at is null",
+    )
+    .bind(item)
+    .bind(root)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(title) = title else {
+        return Ok(());
+    };
+    let title = title.replace('[', "\\[").replace(']', "\\]");
+    let text = format!(
+        "[{title}](/work/{item}) was made done by the rules once all its parts were, but nothing was ever linked to \
+         it: no session, pull request or issue worked on it itself. If it had work of its own, reopen it."
+    );
+    let row = sloppod_db::db::insert_highlight(&mut *tx, root, &text).await?;
+    sqlx::query("select pg_notify($1, $2)")
+        .bind(HIGHLIGHTED)
+        .bind(row.id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }
 
 /// Clears the wrap-ups of a graph's done items, and of `linked`, an item a session has just linked (ADR 32): the work

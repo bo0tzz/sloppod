@@ -711,3 +711,107 @@ async fn a_wrapped_up_item_is_handed_back_with_its_note_and_mark(db: PgPool) {
     assert!(done.wrapped_up.is_none());
     assert!(done.unattended);
 }
+
+async fn highlights(db: &PgPool, session: Uuid) -> Vec<String> {
+    sloppod_db::db::list_highlights(db, session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.text)
+        .collect()
+}
+
+async fn never_linked_flags(db: &PgPool, item: Uuid) -> Vec<bool> {
+    item_history(db, "dev", item)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "state")
+        .map(|e| e.after.as_ref().unwrap()["never_linked"] == json!(true))
+        .collect()
+}
+
+#[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+async fn the_owner_hears_when_the_rules_finish_an_item_nothing_was_linked_to(db: PgPool) {
+    let graph = create_graph(&db, "dev", "g").await.unwrap().id;
+    // An item with work of its own, whose only part a session filed and worked on ("Map the second tier").
+    let tier = add(&db, graph, "Map the [second] tier", None).await;
+    let part = add(&db, graph, "a follow-up", Some(tier.id)).await;
+    let worker = session(&db).await;
+    let link = add_link(
+        &db,
+        DEV,
+        part.id,
+        &NewLink {
+            kind: LinkKind::Session,
+            target: worker.to_string(),
+            role: Role::Completes,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(highlights(&db, worker).await.is_empty());
+    // Its session settling finishes the part, as the runtime follows it, and so the item.
+    let runtime = Actor {
+        user: "dev",
+        session: None,
+    };
+    set_link_status(&db, runtime, link.id, LinkStatus::Finished)
+        .await
+        .unwrap();
+    assert_eq!(state(&db, tier.id).await, "done");
+    assert_eq!(never_linked_flags(&db, tier.id).await.last(), Some(&true));
+    let told = highlights(&db, worker).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].starts_with(&format!(
+            "[Map the \\[second\\] tier](/work/{}) was made done by the rules",
+            tier.id
+        )),
+        "{}",
+        told[0]
+    );
+    // The part was worked on, so its own closing says nothing.
+    assert!(never_linked_flags(&db, part.id).await.iter().all(|f| !f));
+
+    // An item that was linked once, even if the link is gone, isn't one nobody worked on.
+    let worked = add(&db, graph, "worked", None).await;
+    let pr = add_link(&db, DEV, worked.id, &pull("o/r#3")).await.unwrap();
+    remove_link(&db, DEV, pr.id).await.unwrap();
+    let its = add(&db, graph, "its part", Some(worked.id)).await;
+    move_state(&db, DEV, its.id, State::Done).await.unwrap();
+    assert_eq!(state(&db, worked.id).await, "done");
+    assert!(never_linked_flags(&db, worked.id).await.iter().all(|f| !f));
+    assert_eq!(highlights(&db, worker).await.len(), 1);
+
+    // The owner closing the last part by hand, with no session at hand: only the line in its history says it.
+    let mine = add(&db, graph, "mine", None).await;
+    let last = add(&db, graph, "last", Some(mine.id)).await;
+    move_state(&db, DEV, last.id, State::Done).await.unwrap();
+    assert_eq!(state(&db, mine.id).await, "done");
+    assert_eq!(never_linked_flags(&db, mine.id).await.last(), Some(&true));
+    assert_eq!(highlights(&db, worker).await.len(), 1);
+
+    // A session making the change is told, on the root of its tree.
+    let parent = session(&db).await;
+    let child = session(&db).await;
+    sqlx::query("update sessions set parent_id = $1 where id = $2")
+        .bind(parent)
+        .bind(child)
+        .execute(&db)
+        .await
+        .unwrap();
+    let theirs = add(&db, graph, "theirs", None).await;
+    let step = add(&db, graph, "step", Some(theirs.id)).await;
+    let by_child = Actor {
+        user: "dev",
+        session: Some(child),
+    };
+    move_state(&db, by_child, step.id, State::Done)
+        .await
+        .unwrap();
+    assert_eq!(state(&db, theirs.id).await, "done");
+    assert!(highlights(&db, child).await.is_empty());
+    assert_eq!(highlights(&db, parent).await.len(), 1);
+}

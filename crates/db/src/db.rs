@@ -661,7 +661,7 @@ pub async fn descendant_of(db: &PgPool, session: Uuid, ancestor: Uuid) -> sqlx::
 }
 
 /// The root of `session`'s tree: the session at the top of its line of parents, itself if it has none (or isn't there).
-pub async fn root_of(db: &PgPool, session: Uuid) -> sqlx::Result<Uuid> {
+pub async fn root_of(db: impl sqlx::PgExecutor<'_>, session: Uuid) -> sqlx::Result<Uuid> {
     let root: Option<Uuid> = sqlx::query_scalar(
         "with recursive up as (select id, parent_id from sessions where id = $1 \
            union all select s.id, s.parent_id from sessions s join up on s.id = up.parent_id) \
@@ -3649,6 +3649,16 @@ pub async fn insert_highlight(
     .bind(session)
     .bind(text)
     .fetch_one(db)
+    .await
+}
+
+/// One highlight, whichever session it's on.
+pub async fn highlight(db: &PgPool, id: Uuid) -> sqlx::Result<Option<HighlightRow>> {
+    sqlx::query_as(AssertSqlSafe(format!(
+        "select {HIGHLIGHT_COLUMNS} from highlights where id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(db)
     .await
 }
 

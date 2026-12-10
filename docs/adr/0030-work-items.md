@@ -151,3 +151,12 @@ Open questions:
 - **Proposals** follow on each change of status, as before.
 - **Issues and pull requests no watcher covers** are looked at when GitHub's webhook ([#204](https://github.com/bo0tzz/sloppod/issues/204)) tells of them (an `issues` delivery, a pull request's, or one about the whole repository), and otherwise polled as the PR watches are: every minute for a repository that sends no deliveries, every five minutes as a backstop once it does.
 - **A reconcile pass** at start and every 15 minutes follows every link to a session or a proposal and links what executed pull request and stack proposals opened where that was missed. It's what keeps stage 3's guarantee that a failure or a restart in between loses nothing, now that nothing else goes over them all.
+
+2026-12-10: the owner hears when the rules finish an item that nothing was ever linked to, the backstop for the first-part guard of 2026-12-06.
+That guard stops a session filing a follow-up as the first part of an item with work of its own, but an item can still end up done by its parts alone with its own work never done, as "Map the second tier" did, and nobody noticed for days.
+When the rules make an item done that has no links and whose history has no `link`, the change says so (`never_linked` on its `state` event, shown in its history with a hint to reopen it if it had work of its own), and the owner gets a highlight linking it, on the root of the tree of the session at hand: the one making the change, or else the one linked last to one of its parts, whose finishing is what closed it.
+Of the ways considered, a line in the history alone reaches nobody, and a notice to the session whose merge caused it (as #610's does) fires before that session's own link finishes the part, which is what closes the item, and could reopen it only at `plan`.
+A highlight reaches the owner, who can reopen it, in their "for you" list whatever became of the session, and keeps that session from settling as idle until they've seen it.
+With no session at hand, the owner made the change themselves, and the history's line is all there is.
+It's made in the change's transaction and announced on `work_highlighted` once that commits, so the runtime pushes it to the owner's UIs at once; one announced while the runtime isn't listening is still in the session's list.
+Each such closing is told, so an item reopened and closed this way again is told again.

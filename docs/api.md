@@ -967,7 +967,7 @@ type WorkEvent = {
   // unattended, wrap_up, rename
   kind: string;
   before: unknown | null;   // what it changed, as it was: e.g. {state}, {title, description}, {parent_id, rank}
-  after: unknown | null;    // and as it became
+  after: unknown | null;    // and as it became; a `state` event of the rules may add `never_linked: true` (State, below)
   automatic: boolean;       // a state change the rules made, following links and parts
   undoes: string | null;    // the change this one undoes
   at: string;
@@ -1034,6 +1034,10 @@ The rules move them as their links and parts change, and each such move is an `a
 - An item is `done` once every child is `done` or `dropped` and every completing link is `finished`.
   An abandoned completing link no longer counts.
   An item without completing links is done this way only if it has children.
+  When the rules make done an item that nothing was ever linked to (it has no links, and its history no `link`), its own work, if it had any, was never done ("Map the second tier", 2026-12-06), so the event says so with `after: {state: "done", never_linked: true}`.
+  The runtime also tells the owner with a highlight on the root of the tree of the session at hand: the one making the change, or else the one linked last to a part of the item.
+  It reads "[<title>](/work/<id>) was made done by the rules once all its parts were, but nothing was ever linked to it: …", and is pushed as `_sloppod/highlight` once the change commits.
+  With no session at hand (the owner made the change), only the history says it.
 - An item that the rules made done or active, and that nothing makes so any more, goes back to `open`: for instance when its completing link is removed or abandoned, its last part is moved away, or the session working on it ends.
   An item made done by hand goes back to `open` when it gains an unfinished part or a completing link.
 - An item is `active` while a linked session is open (working), or a completing pull request or proposal is open.
