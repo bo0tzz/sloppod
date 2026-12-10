@@ -274,11 +274,14 @@ export function proposalSummary(proposal: Proposal): { label: string; title: str
       const params = (payload.params ?? {}) as Record<string, unknown>;
       const graph = payloadText(params.name);
       const branch = payloadText(params.branch);
+      const host = payloadText(params.host);
       const on = graph
         ? ` on ${graph} at ${payloadText(params.level)}`
-        : branch
-          ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.exists === false ? ', a new branch' : params.exists === true && typeof params.pull !== 'number' ? ', a branch that exists already' : ''}${params.force === true ? ', with force-push' : ''}`
-          : '';
+        : host
+          ? ` to reach ${host}${payload.scope === 'owner' ? ' from all your sessions' : ''}`
+          : branch
+            ? ` to push ${branch} on ${payloadText(params.repo)}${typeof params.pull === 'number' ? ` (#${params.pull})` : ''}${params.exists === false ? ', a new branch' : params.exists === true && typeof params.pull !== 'number' ? ', a branch that exists already' : ''}${params.force === true ? ', with force-push' : ''}`
+            : '';
       return {
         label: 'Grant request',
         title: `Grant ${payloadText(payload.capability)}${on}`,
@@ -572,3 +575,26 @@ export const finishing = (session: Pick<Session, 'finished' | 'settled_at'>): st
 /** Whether the session has a reply from its agent the user hasn't scrolled past yet, in any of their UIs. */
 export const unread = (session: Pick<Session, 'reply_seq' | 'read_seq'>): boolean =>
   session.reply_seq !== undefined && session.reply_seq > (session.read_seq ?? 0);
+
+/** How much of a tool call's input has arrived, in characters of its JSON: what a call still being written shows. */
+export function inputLength(rawInput: unknown): number {
+  if (!hasInput(rawInput)) return 0;
+  return typeof rawInput === 'string' ? rawInput.length : (JSON.stringify(rawInput)?.length ?? 0);
+}
+
+/**
+ * A line of a tool call's input so far, for a call still being written: its text fields in the order they came, each
+ * cut short, e.g. "edit_item · 01a24a92… · Show calls being written". Empty before any field is complete.
+ */
+export function inputPreview(rawInput: unknown, max = 120): string {
+  if (typeof rawInput === 'string') return rawInput.length > max ? `${rawInput.slice(0, max - 1)}…` : rawInput;
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return '';
+  const fields = Object.values(rawInput)
+    .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+    .map((value) => {
+      const line = value.trim().split('\n')[0];
+      return line.length > 40 ? `${line.slice(0, 39)}…` : line;
+    });
+  const line = fields.join(' · ');
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}

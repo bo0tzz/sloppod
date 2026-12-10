@@ -728,6 +728,8 @@ export type ProposalEdits = {
   credential?: string;
   /** `sloppod.grant.request`: when the grant runs out, or `null` for never. */
   expires_at?: string | null;
+  /** `sloppod.grant.request` for a `host`: this session, or all the user's sessions. */
+  scope?: 'session' | 'owner';
 };
 
 export type Proposal = {
@@ -845,6 +847,18 @@ export type StandingApproval = {
 };
 
 export type NewStandingApproval = Omit<StandingApproval, 'id' | 'created_at'>;
+
+/** One of the hosts the user lets all their sessions reach directly (#95). */
+export type OwnerHost = {
+  host: string;
+  /** The grant request it was approved from, if it was. */
+  proposal_id: string | null;
+  added_at: string;
+};
+
+/** The hosts sessions reach directly besides their own `host` grants: the deployment's package hosts, which sessions
+ * with `packages` reach, and the user's own, which all their sessions reach. */
+export type DirectHosts = { packages: string[]; own: OwnerHost[] };
 
 /** A reviewer's finding; an id carried over from an earlier round marks the same finding. */
 export type ReviewFinding = {
@@ -1161,6 +1175,8 @@ export const api = {
   listDeletedSessions: () => call<Session[]>('GET', '/sessions/deleted'),
   restoreSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restore`, {}),
   parkSession: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/park`, {}),
+  /** Restarts the agent in its running turn, which has gone quiet; it's told, and carries on. */
+  restartAgent: (id: string) => call<Session>('POST', `/sessions/${encodeURIComponent(id)}/restart`, {}),
   /** Every session volume the cluster holds that the user should see (#455): their sessions', and unknown ones. */
   getStorage: () => call<Storage>('GET', '/storage'),
   /** The user's word that a session's history may be read by their other sessions on the same repositories (#506). */
@@ -1174,7 +1190,12 @@ export const api = {
   addSessionRepo: (id: string, repo: string, credential?: string) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/repos`, { repo, credential }),
   /** `params` for `work`: the graph and the level (ADR 30); for a server a source offers, its reference. */
-  grantSession: (id: string, capability: string, expires_at?: string, params?: { graph: string; level: WorkLevel } | { offered: string }) =>
+  grantSession: (
+    id: string,
+    capability: string,
+    expires_at?: string,
+    params?: { graph: string; level: WorkLevel } | { offered: string } | { host: string },
+  ) =>
     call<Session>('POST', `/sessions/${encodeURIComponent(id)}/grants`, { capability, expires_at, params }),
   /** The repositories whose boards have posts, with how many sessions each. */
   listBoards: () => call<{ repo: string; sessions: number }[]>('GET', '/boards'),
@@ -1275,6 +1296,9 @@ export const api = {
   createStandingApproval: (approval: NewStandingApproval) =>
     call<StandingApproval>('POST', '/standing-approvals', approval),
   revokeStandingApproval: (id: string) => call<void>('DELETE', `/standing-approvals/${encodeURIComponent(id)}`),
+  listHosts: () => call<DirectHosts>('GET', '/hosts'),
+  addHost: (host: string) => call<OwnerHost[]>('POST', '/hosts', { host }),
+  removeHost: (host: string) => call<void>('DELETE', `/hosts/${encodeURIComponent(host)}`),
   createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),

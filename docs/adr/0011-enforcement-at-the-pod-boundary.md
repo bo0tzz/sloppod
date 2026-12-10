@@ -177,3 +177,86 @@ What's left out: clients that ignore `HTTPS_PROXY` (Java, which also ignores the
 2026-12-09: the git proxy's push check takes branches granted to the session ([ADR 2](0002-capabilities.md), same date). A push may update the session's own branches or a branch a `branch` grant names on that repository; anything else is refused as before. A granted branch without `force` only moves forward: the proxy refuses a push that deletes it, or that moves it to a commit that doesn't have its current head in its history. Creating it is allowed, since there's no history to rewrite. To tell, the proxy reads the commits in the pushed pack. It parses the pack's entries, resolving deltas against objects earlier in the pack, and names each commit by its SHA-1, so a commit the walk trusts is the one GitHub will store. From the new head it walks those commits. If the walk reaches the old head, the push is a fast-forward. If it reaches commits that weren't pushed, it asks GitHub's compare API whether each of them has the old head in its history: at most 20 across the whole push, 5 at a time, and within 4 seconds, since Envoy gives up on the decision after 10; what isn't answered by then counts as unknown. When it can't tell, the push is refused with a message saying what to try: `--no-thin`, or fewer commits at a time. That happens with a commit stored as a delta of an object the pack doesn't carry, a commit GitHub doesn't know, or a pack cut short. The egress listener forwards only the first 64 KiB of a body, but pack-objects writes commits first, so this is rare. The session's own branches may still be force-pushed.
 
 2026-12-10: where a session names its own branches ([ADR 2](0002-capabilities.md), same date) it has no session branch, so the push check lets it update only the branches granted to it, never one under `sloppod/`, and its refusal says to ask for a branch with `request_grant`.
+
+2026-12-10: the direct hosts are no longer only the deployment's ([#95](https://github.com/bo0tzz/sloppod/issues/95)). On top of `SLOPPOD_DIRECT_HOSTS`, which a session reaches with `packages` as before, a session reaches directly the hosts its owner lets all their sessions reach (stored per owner in the database, added from Settings or by approving a request for all their sessions), and the host of each `host` grant it holds (a built-in capability with the host as its param, asked for with `request_grant`). There is no admin role ([ADR 23](0023-users-and-ownership.md)), so "all sessions" is all of one owner's: one user can't widen another's egress. A change to the owner's hosts applies every acting session's egress policy again at once, through the enforcer, without a deploy. A host is one exact name, so Cilium matches it with `matchName`; patterns stay the deployment's. A host a request policy handles (GitHub's, the model APIs') is refused when asked for and never applied as a direct one, so nothing reaches those hosts around the authorizer's credentials and rules. Names only the cluster or a local network answers are refused too. The checks a session waits on reach the same direct hosts its pod does.
+
+2026-12-10: a session reaches the Kubernetes API through a listener of its own, with the token attached outside the pod ([#585](https://github.com/bo0tzz/sloppod/issues/585)).
+The "Kubernetes" bullet above stays true in spirit, but its mechanism changes.
+#585 proposed a token in the pod, because it expected the listener to struggle with `exec`, `attach`, `port-forward` and long watches.
+A spike in kind with Cilium 1.20.4 found it carries them all ([findings](../findings/2026-12-10-kube-api-through-the-listener.md)).
+That covered kubectl's `exec` (`-i`, `-it`), `attach`, `port-forward`, `cp`, `logs -f`, `get -w`, a `helm upgrade --install --wait` and a `flux reconcile`.
+It added about 0.1 ms per request on a kept-alive connection, and about 68 KiB of Envoy memory per open watch.
+So credentials still never enter the pod.
+What the grant allows (levels, scopes, approval) is in [ADR 2](0002-capabilities.md)'s note of the same date; this is how it's enforced.
+
+- **An identity per session, outside the pod.** The first `kube` grant makes a ServiceAccount for the session, `sloppod-session-<id>`, in sloppod's own namespace, beside the runtime's (ADR 2's note says why there).
+  The pod never runs as it.
+  The grant's scope becomes RoleBindings (or a ClusterRoleBinding) of its level's ClusterRole to that ServiceAccount, labelled with the session.
+  They are deleted when the grant ends, and the ServiceAccount when the session's last `kube` grant does, which also invalidates every token minted for it.
+  The bindings live in other namespaces, so they can't be owned by the ServiceAccount: the runtime reconciles them against live grants at startup and on every grant change, as it does a session's egress (under the same lock).
+  The pod's own ServiceAccount stays the shared one with no permissions ([ADR 17](0017-in-pod-supervisor.md)).
+- **A second listener per session.** While the session holds a live `kube` grant, its policy redirects `toEntities: [kube-apiserver]` on the API server's ports (`443` and the endpoints' port, `6443` on most clusters) to `sloppod-kube-<session>`.
+  That listener is in a CiliumEnvoyConfig of its own, not a chain of the web listener, nor another listener in that one's config.
+  The API server can listen on 443, which the web listener's chains key on, and Cilium picks a listener per rule.
+  A config of its own can also be replaced without touching the web listener (Revocation, below).
+  The spike found no way around it by address: a connection to the node's own `6443` lands on the listener too.
+  The kube listener differs from the web one in five ways:
+  - it carries upgrades (`upgrade_configs`: `websocket` and `spdy/3.1`); without them Envoy refuses `exec` and `port-forward` with a `403`;
+  - its `stream_idle_timeout` is 3600 s, past the API server's own watch timeout (30 to 60 minutes by default), so the API server ends a watch, as it would for a client talking to it directly; at 900 s an idle `kubectl get -w` ended after 15 minutes and exited 0 without a word;
+  - `ext_authz` gets no request body;
+  - its upstream is a cluster of its own (`sloppod-kube-upstream` in the shared config): `ORIGINAL_DST`, with SNI `kubernetes.default.svc`, checked against the cluster's CA (`kube-root-ca.crt`) instead of the public roots;
+  - its certificate, from the runtime's CA, names the `kubernetes` Service's ClusterIP and its names under the cluster domain.
+- **The authorizer allows and attaches, and fails closed.** A request on the kube listener is allowed while the session holds a live `kube` grant.
+  It goes out with `Authorization` replaced by a token for the session's ServiceAccount.
+  The token comes from TokenRequest, with the API server's default audience, valid for 10 minutes, and is cached until two minutes before it expires.
+  The identity is shared by all of the session's `kube` grants, so RBAC alone would let an expired `write` go on writing beside a live `read` until its binding is deleted.
+  So each binding is recorded in Postgres, with its grant, before the runtime asks the API server to make it.
+  A binding whose creation didn't come back counts as made.
+  Its record is cleared only once the API server says the binding isn't there.
+  The authorizer refuses every one of the session's requests while any binding is still recorded for a grant that is expired, revoked, narrowed or suspended.
+  It compares expiry with the time of the request, so an expiry needs no event to take effect.
+  Every replica reads the same rows ([ADR 38](0038-several-runtime-replicas.md)), so a reconcile that's late, failing or running on another replica only refuses more, never allows more.
+  The authorizer decides each request itself, and RBAC is only the outer bound.
+  The session's bindings are the union of its grants, so RBAC alone would let a plain grant lend its permissions to a request another grant's `rules` were meant to narrow.
+  So the authorizer parses the request's path into its API group, resource, subresource, namespace and name, and its method into a verb (with `watch` and `list` told apart by the `watch` parameter).
+  It allows the request only if one live grant covers all of it: the grant's scope covers the namespace, its level's ClusterRole allows the verb on the resource, and its `rules`, where it has them, match.
+  The runtime reads the levels' rules already (ADR 2), and matches them as RBAC does.
+  Kubernetes' paths are regular enough for this, and the parse is one shared function, as request paths are elsewhere.
+  Discovery (`/api`, `/apis`, `/version`, `/openapi`) is always allowed, since clients need it before anything else and it reveals nothing a grant protects.
+  A refusal names what it would need, so the agent can ask for exactly that.
+  This note's Limits above said path rules can't judge what `exec` does; with the subresource parsed, they can at least allow or refuse it as a whole.
+  It logs each request's method and path with the session, which a token in the pod couldn't give; the API server's audit log names the session's ServiceAccount.
+- **The pod gets a kubeconfig, not in-cluster files.** The supervisor writes `~/.kube/config` with one context per cluster the session's grants reach.
+  For the runtime's own cluster, the server is `https://kubernetes.default.svc.<cluster domain>`, checked against the runtime's CA bundle the pod already trusts.
+  The token is a placeholder the listener replaces, and the namespace is the grant's first.
+  The runtime sends the file with the launch and again as `kube` grants change, as it does git identities.
+  A file rather than the in-cluster path because the spike's kubectl ignored in-cluster config when given `--request-timeout`.
+  A file also changes while the pod runs, where a pod's volumes can't.
+  For tools that only do in-cluster config, every session pod also mounts the in-cluster path with the runtime's CA as `ca.crt` and the same placeholder as `token`, as the spike's pods did.
+  Neither is a credential, so they're mounted whether or not the session has a grant.
+  Without a grant the connection is refused at the network, and with one it reaches the listener by the ClusterIP (`KUBERNETES_SERVICE_HOST` is set even with `enableServiceLinks: false`), which the certificate names.
+  With the supervisor's proxy (2026-12-05 above), `NO_PROXY` covers the cluster domain and the `kubernetes` Service's ClusterIP, so kube clients connect straight, by name or by `KUBERNETES_SERVICE_HOST`, and Cilium redirects them.
+- **Revocation, and every other loss of access.** Deleting a binding refuses new requests at once, and so does the authorizer.
+  Neither ends a stream that has already started: the spike's open watch kept receiving events after its RoleBinding was deleted, and again after the network policy's redirect was replaced by the release fence.
+  A token in the pod would behave the same, since the API server authorizes a request once, when it starts.
+  What did stop it was deleting the listener.
+  So whenever a `kube` grant gives up access, by revocation, expiry, narrowing or suspension (ADR 2), the runtime records a teardown for the session in Postgres, and then:
+  1. it deletes the session's kube listener config, which stops every open watch, `exec` and `port-forward` of the session's;
+  2. it deletes the bindings that no longer hold, and records their deletion;
+  3. if a grant is left, it writes the listener config again, under the same name.
+
+  Each step is attempted whether or not the one before it succeeded, and a step that fails is retried.
+  Any replica resumes a teardown that's still recorded, after a restart too.
+  The authorizer refuses all of the session's requests until every step is done and the teardown is cleared.
+  Clients see their stream stall rather than fail, and give up at their own timeouts.
+  Cutting the session's other streams too is the price of not tracking streams per grant, and these changes are rare.
+  The spike showed step 1 on one watch, with the release fence in place and the config deleted whole.
+  It didn't show these, which are the build's first end-to-end steps:
+  - replacing the kube config while the web listener carries traffic;
+  - an `exec` and a `port-forward` stopping, as well as a watch;
+  - none of them resuming once the config is written again for the grants left.
+- **Other clusters** are the same listener with another upstream.
+  The policy redirects the remote API server's address (`toFQDNs` or `toCIDR`) to the kube listener.
+  An upstream cluster per remote cluster carries its CA and, where it uses one, a client certificate.
+  The authorizer attaches the token of a `kubeconfig` credential the grant names ([ADR 29](0029-grants-name-their-credential.md)).
+  Not part of the first build.

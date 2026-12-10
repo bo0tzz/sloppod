@@ -51,6 +51,8 @@ pub enum Part {
     Memory,
     /// The deployment's package hosts, reached directly, uninspected.
     Egress,
+    /// The one host its grant names (`host`), reached directly and uninspected like the package hosts.
+    Host,
     /// One of the owner's work graphs, through sloppod's MCP tools (ADR 30).
     Work,
     /// Starting sub-sessions of its own (ADR 27, #495).
@@ -172,6 +174,16 @@ pub const BUILTINS: &[Builtin] = &[
         needs: None,
         // No parts, like `repo`: it widens what a repository grant pushes, and reaches nothing without one.
         parts: &[],
+    },
+    Builtin {
+        name: capability::HOST,
+        // With the host it names, asked for by the session (`request_grant`) or given from the API.
+        grantable: true,
+        start: Start::Not,
+        // Passed on like `packages`, unless the parent leaves it out.
+        always_inherited: false,
+        needs: None,
+        parts: &[Part::Host],
     },
     Builtin {
         name: capability::MEMORY,
@@ -341,6 +353,10 @@ pub fn describe(grant: &Grant) -> String {
             };
             format!("{repo}: push the branch `{branch}`{pull}{exists}, {force}.")
         }
+        capability::HOST => format!(
+            "{}, reached directly on ports 443 and 80: uninspected, and without credentials.",
+            grant.param("host").unwrap_or("?")
+        ),
         capability::WORK => format!(
             "The work graph {} ({}): {}.",
             grant.param("name").unwrap_or("?"),

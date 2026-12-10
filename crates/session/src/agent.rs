@@ -88,6 +88,8 @@ pub struct AgentConn {
     closed: std::sync::atomic::AtomicBool,
     /// The supervisor restarts the agent when asked; older ones don't.
     restarts: std::sync::atomic::AtomicBool,
+    /// It also restarts the agent in its turn, looking for the agent's commands first (`RestartInTurn`); older ones don't.
+    restarts_in_turn: std::sync::atomic::AtomicBool,
     /// The MCP servers of the session's grants the agent's session was started with, by name, once known.
     servers: Mutex<Option<Vec<String>>>,
     /// Those of them that didn't answer when it started, so it runs without them.
@@ -114,6 +116,7 @@ impl AgentConn {
             next_run: std::sync::atomic::AtomicU64::new(1),
             closed: std::sync::atomic::AtomicBool::new(false),
             restarts: std::sync::atomic::AtomicBool::new(false),
+            restarts_in_turn: std::sync::atomic::AtomicBool::new(false),
             servers: Mutex::default(),
             missing: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
@@ -182,6 +185,20 @@ impl AgentConn {
 
     pub fn allow_restart(&self) {
         self.restarts.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether its supervisor restarts the agent when asked (`restart`).
+    pub fn restarts(&self) -> bool {
+        self.restarts.load(Ordering::Relaxed)
+    }
+
+    pub fn allow_restart_in_turn(&self) {
+        self.restarts_in_turn.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether its supervisor restarts the agent in its turn, if none of its commands run (`restart_in_turn`).
+    pub fn restarts_in_turn(&self) -> bool {
+        self.restarts_in_turn.load(Ordering::Relaxed)
     }
 
     /// Notes the MCP servers the agent's session was started with, as its supervisor last heard them.
@@ -325,9 +342,22 @@ impl AgentConn {
                 .is_ok()
     }
 
+    /// Asks the supervisor to prepare the pod again now, if it's waiting to after it failed; until the agent is up.
+    pub fn retry_launch(&self) {
+        if !self.up.load(Ordering::SeqCst) {
+            let _ = self.tx.send(ToSupervisor::RetryLaunch);
+        }
+    }
+
     /// Asks the supervisor to stop the agent and end the link, so the next link launches it afresh.
-    pub fn restart(&self) {
-        let _ = self.tx.send(ToSupervisor::Restart);
+    /// Says whether it was asked: not once the link has gone.
+    pub fn restart(&self) -> bool {
+        self.tx.send(ToSupervisor::Restart).is_ok()
+    }
+
+    /// As [`AgentConn::restart`], unless the supervisor finds a command of the agent running (`RestartRefused`).
+    pub fn restart_in_turn(&self) -> bool {
+        self.tx.send(ToSupervisor::RestartInTurn).is_ok()
     }
 
     pub fn handle_response(&self, message: &Value) {
