@@ -1,10 +1,10 @@
 <script lang="ts">
   import { Button, Icon, IconButton, Select, toastManager } from '@immich/ui';
-  import { mdiClose, mdiPencilOutline, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
+  import { mdiClose, mdiPencilOutline, mdiRestart, mdiSend, mdiSteering, mdiStop } from '@mdi/js';
   import { configSelectOptions } from '#lib/presentation.ts';
   import { CONTEXT_FULL, tokens } from '#lib/format.ts';
   import { api } from '#lib/api.ts';
-  import { ConnectionClosedError } from '#lib/acp/connection.ts';
+  import { ConnectionClosedError, RpcError, UNAVAILABLE } from '#lib/acp/connection.ts';
   import { queuedText, quietMinutes, quietText, type QueuedMessage, type SessionView } from '#lib/session.svelte.ts';
   import { loadDraft, saveDraft, type Outgoing } from '#lib/drafts.ts';
   import { Attachments } from '#lib/attachments.svelte.ts';
@@ -107,6 +107,18 @@
     return error instanceof Error ? error.message : String(error);
   }
 
+  let restarting = $state(false);
+  async function restartAgent() {
+    restarting = true;
+    try {
+      await api.restartAgent(view.id);
+    } catch (error) {
+      toastManager.danger({ title: "Couldn't restart the agent", description: errorMessage(error) });
+    } finally {
+      restarting = false;
+    }
+  }
+
   /** Puts a message back in the box, after any draft there, e.g. one that didn't arrive. */
   function putBack(message: Outgoing) {
     if (message.text) text = text.trim() ? `${text.trimEnd()}\n\n${message.text}` : message.text;
@@ -207,6 +219,8 @@
       (error) => {
         // A dropped connection is the session view's to settle once it has reloaded.
         if (error instanceof ConnectionClosedError) return;
+        // The agent's link dropped (a restart) with the message in hand: the runtime keeps it for the agent's return.
+        if (error instanceof RpcError && error.code === UNAVAILABLE && view.received(id)) return;
         if (!view.received(id) && !text && attachments.images.length === 0) {
           text = content;
           attachments.images = sent;
@@ -308,8 +322,16 @@
       <span class="text-warning-700 min-w-0 grow">
         {quietText(quiet)}{view.session?.doing?.kind === 'tool' ? ` (last: ${view.session.doing.text})` : ''}.
       </span>
-      <Button size="tiny" shape="round" variant="outline" color="danger" leadingIcon={mdiStop} onclick={() => view.cancel()}>
-        Stop
+      <Button
+        size="tiny"
+        shape="round"
+        variant="outline"
+        leadingIcon={mdiRestart}
+        loading={restarting}
+        title="Restart the agent in its pod: it's told, and carries on where it left off"
+        onclick={restartAgent}
+      >
+        Restart the agent
       </Button>
     </div>
   </div>

@@ -51,6 +51,7 @@ const MODELS = [
 /** The user's defaults for new sessions. `models` fills in once a session has offered them. */
 const settings = { model: null, sub_session_model: null, models: [], review: 'off', timezone: null, instructions: null, session_budget: null, autopilot_suggest_hours: 24 };
 const CANCELLED = Symbol('cancelled');
+const LINK_DROPPED = Symbol('link dropped');
 
 /** @type {Map<string, MockSession>} */
 const sessions = new Map();
@@ -698,6 +699,9 @@ async function runTurn(session, text, { echo = true, messageId, images = [], edi
     }
     return 'end_turn';
   } catch (error) {
+    // Restarted (`/sessions/{id}/restart`): the runtime keeps the message for the next agent, and the prompt fails as
+    // its link dropped.
+    if (error === CANCELLED && turn.restarted) throw LINK_DROPPED;
     if (error === CANCELLED) {
       for (const params of [...session.log]) {
         const update = params.update;
@@ -2403,7 +2407,10 @@ function handleCall(conn, message) {
       const images = (params.prompt ?? []).filter((block) => block?.type === 'image');
       runTurn(session, promptText(params.prompt), { messageId, images }).then(
         (stopReason) => conn.respond(id, { stopReason }),
-        (error) => conn.error(id, -32603, String(error)),
+        (error) => 
+          error === LINK_DROPPED
+            ? conn.error(id, -32006, "the agent's link dropped; the message is kept, and runs once the agent is back if it didn't get it")
+            : conn.error(id, -32603, String(error)),
       );
       return;
     }
@@ -2944,6 +2951,23 @@ async function handleApi(req, res, url) {
         return json(res, 409, { error: 'the session is in a turn; stop it or let it finish before parking' });
       }
       session.setPhase('parked');
+      return json(res, 200, session.data);
+    }
+    // The agent restarts in its turn: its link goes, and the agent comes back and carries on, as the runtime tells it.
+    if (parts.length === 3 && parts[2] === 'restart' && method === 'POST') {
+      if (session.data.phase !== 'working' && session.data.phase !== 'waiting') {
+        return json(res, 409, { error: 'no turn is running' });
+      }
+      if ((session.data.commands ?? 0) > 0) return json(res, 409, { error: "the agent's commands are running" });
+      if (session.turn) {
+        session.turn.restarted = true;
+        cancelTurn(session);
+      }
+      session.setPhase('disconnected');
+      setTimeout(() => {
+        session.data.heard_at = now();
+        session.setPhase('working');
+      }, 200);
       return json(res, 200, session.data);
     }
     if (parts.length === 3 && parts[2] === 'archive' && method === 'POST') {

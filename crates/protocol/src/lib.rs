@@ -1226,6 +1226,10 @@ pub mod link {
         },
         /// Stop the agent and end the link; the next link launches it again, e.g. to give it other MCP servers.
         Restart,
+        /// As `Restart`, in the middle of a turn, as its owner asks (`POST /sessions/{id}/restart`): only if none of the
+        /// agent's commands run by the supervisor's own look, since stopping the agent leaves them running; otherwise
+        /// it keeps the agent and says so (`RestartRefused`). Only to a supervisor that says `restart_in_turn`.
+        RestartInTurn,
         /// Report the checkouts' state now (`Checkouts`, with `requested`), e.g. as a turn ends (ADR 25).
         ReportCheckouts,
         /// Preparing the pod failed and the supervisor waits to try again (`Error::retry_in_secs`): relink now for a
@@ -1271,6 +1275,9 @@ pub mod link {
             /// The supervisor restarts the agent when asked (`Restart`); older ones don't.
             #[serde(default)]
             restart: bool,
+            /// The supervisor takes `RestartInTurn`, looking for the agent's commands itself; older ones don't.
+            #[serde(default)]
+            restart_in_turn: bool,
             /// The supervisor writes who commits are by into git's config (`Launch::git_identities`, and
             /// `GitIdentities` as they change); older ones take one identity for everything from the environment.
             #[serde(default)]
@@ -1362,6 +1369,12 @@ pub mod link {
         /// them (ADR 10, 17).
         ShutdownReport {
             running: Vec<RunningProcess>,
+        },
+        /// A `RestartInTurn` refused, as these of the agent's commands run: the agent goes on as it was.
+        RestartRefused {
+            running: usize,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            lines: Vec<String>,
         },
         /// The endpoints the agent was started without, since they didn't answer (`Launch::wait_for`), answer now.
         /// Sent on each link until the agent is restarted.
