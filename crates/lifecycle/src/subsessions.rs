@@ -111,6 +111,9 @@ fn child_grants(
                     // Where branches are named, the child asks for its own (ADR 2, 2026-12-10), starting from the
                     // parent's own one if it has exactly one.
                     let repo = grant.param("repo").unwrap_or_default().to_owned();
+                    if let Some(params) = grant.params.as_object_mut() {
+                        params.remove("from");
+                    }
                     if let [only] = crate::github::names::own_branches(&held, &repo).as_slice() {
                         grant.params["from"] = json!(only);
                     }
@@ -751,6 +754,15 @@ mod tests {
         assert_eq!(kept[0].param("branch"), None);
         assert_eq!(kept[0].param("branches"), Some("named"));
         assert_eq!(kept[0].param("from"), Some("feat/x"));
+        // A child's own child starts from its parent's branch, not the one its parent started from.
+        let started = grant(
+            capability::REPO,
+            json!({"repo": "o/r", "access": "rw", "branches": "named", "from": "feat/grand"}),
+        );
+        assert_eq!(
+            child_grants(&[started], None, child, false)[0].param("from"),
+            None
+        );
         // With no branch of the parent's, or several, it starts from the default branch.
         let other = grant(
             capability::BRANCH,

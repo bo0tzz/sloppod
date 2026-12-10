@@ -623,7 +623,7 @@ Kinds:
   Its target is the graph's id, so a standing approval for the session and graph approves them, except one with a `mark_unattended` change: that approves running an item without the user, so it always waits for them; the detail adds `current: {id, title, state, parent_id, rank}[]`, the items as they are now.
   Carried out change by change, recorded as the session's; one that fails stops the rest, and the error says which applied.
 - `sloppod.repo.grant`: write access to a repository; payload `{repo, reason, branch, branches}`, `branch` the session branch it would push, and `branches` `"session"`, or `"named"` when the session is to name its own branches there instead (ADR 2's 2026-12-10 note), which the summary says; the detail adds nothing.
-  Edits: `{branches: "session" | "named"}`.
+  Edits: `{branches: "session" | "named"}`; the web UI shows the mode, and changing it is through the API for now.
   For a repository the session can push to already, `branches` (here, on `sloppod.repo.act_as_owner` and on `POST /sessions/{id}/repos`) has to be what it has: a grant keeps its setting.
 - `sloppod.repo.act_as_owner`: acting on a repository as the user, with one of their GitHub tokens ([ADR 29](adr/0029-grants-name-their-credential.md)), and write access to the session branch there; payload `{repo, reason, branch, branches, credential, login}` (`branches` as for `sloppod.repo.grant`: the mode it comes to, where the session can push already the one it has), `credential` the first of the user's tokens that reaches the repository and `login` whose it is.
   The detail adds `tokens: {id, name, login}[]`, the user's tokens to pick from.
@@ -645,7 +645,7 @@ Kinds:
   One held without force can be asked for again with it, which raises it in place: the payload's `raises` is the id of the grant the session holds as it asks (`null` for a new grant), and approving fails if that grant was revoked, ran out or changed meanwhile.
   No standing approval covers `branch` (`400` for one naming it): each request waits for the user.
   A session holds one grant per branch.
-  Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session that isn't archived holds, other than its parent or child (when asked for, and again when carried out, under a lock on the branch).
+  Where the session names its own branches (ADR 2's 2026-12-10 note), a branch under `sloppod/` is refused, as is one another session that isn't archived holds, other than its parent or child (when asked for, and again when carried out, under a lock on the branch); a session on its session branch there is refused one such a session holds, too.
   There the runtime looks the branch up on GitHub: `params.exists` says whether it was there, and the description says "a new branch" or "a branch that exists already".
   A raise keeps the `exists` of the grant it raises; one approved as new is looked up again when it's carried out, and fails if it was created meanwhile.
   A branch granted as new is what `head` defaults to (below), but like any granted branch it's set to merge with `propose_merge`, not `auto_merge`, since the user can push to it on GitHub.

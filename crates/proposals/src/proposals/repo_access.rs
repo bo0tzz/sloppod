@@ -197,7 +197,8 @@ impl ProposalKind for RepoAccess {
         payload: &Value,
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let branches = payload["branches"].as_str();
+        // Granted meanwhile, say by the user, it keeps the mode it has: one asked for differently is refused.
+        let branches = effective_branches(session, repo, payload["branches"].as_str())?;
         grant_repo(&self.db, session, repo, branches)
             .await
             .map_err(err)?;

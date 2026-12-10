@@ -3103,13 +3103,15 @@ pub async fn replace_branch_grant(
 }
 
 /// Another session that holds a live grant of `branch` on `repo` and isn't archived, if one does: where sessions name
-/// their own branches, a branch is one session's (ADR 2, 2026-12-10). A session's parent or child doesn't count, so a
-/// parent can be granted the branch its sub-session reports its work on.
+/// their own branches, a branch is one session's (ADR 2, 2026-12-10). With `named` (the asking session names its
+/// branches there) any holder counts; otherwise only one that names its branches there, whose branch it is. A
+/// session's parent or child doesn't count, so a parent can be granted the branch its sub-session reports its work on.
 pub async fn branch_holder(
     db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     repo: &str,
     branch: &str,
+    named: bool,
 ) -> sqlx::Result<Option<Uuid>> {
     sqlx::query_scalar(
         "select g.session_id from session_grants g join sessions s on s.id = g.session_id \
@@ -3117,11 +3119,14 @@ pub async fn branch_holder(
          and g.params->>'branch' = $3 and (g.expires_at is null or g.expires_at > now()) \
          and s.archived_at is null and s.parent_id is distinct from $1 \
          and s.id is distinct from (select parent_id from sessions where id = $1) \
+         and ($4 or exists (select 1 from session_grants r where r.session_id = g.session_id \
+           and r.capability = 'repo' and lower(r.params->>'repo') = lower($2) and r.params->>'branches' = 'named')) \
          order by g.session_id limit 1",
     )
     .bind(session)
     .bind(repo)
     .bind(branch)
+    .bind(named)
     .fetch_optional(db)
     .await
 }
@@ -3148,29 +3153,28 @@ pub async fn grant_branch(
     Ok(grant_branch_once(db, session, grant, expires_at, false).await? == BranchGranted::Granted)
 }
 
-/// [`grant_branch`], and with `exclusive` (where sessions name their branches, ADR 2, 2026-12-10), only if no other
-/// session holds the branch: the check and the grant are made under a transaction lock on the repository and branch.
+/// [`grant_branch`], only if no other session holds the branch as [`branch_holder`] counts them (`named`: the session
+/// names its branches there, ADR 2, 2026-12-10). The check and the grant are made under a transaction lock on the
+/// repository and branch, so two approvals can't both grant it.
 pub async fn grant_branch_once(
     db: &PgPool,
     session: Uuid,
     grant: &Grant,
     expires_at: Option<DateTime<Utc>>,
-    exclusive: bool,
+    named: bool,
 ) -> sqlx::Result<BranchGranted> {
     let (repo, branch) = (
         grant.param("repo").unwrap_or_default(),
         grant.param("branch").unwrap_or_default(),
     );
     let mut tx = db.begin().await?;
-    if exclusive {
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended(lower($1) || ' ' || $2, 0))")
-            .bind(repo)
-            .bind(branch)
-            .execute(&mut *tx)
-            .await?;
-        if let Some(holder) = branch_holder(&mut *tx, session, repo, branch).await? {
-            return Ok(BranchGranted::HeldElsewhere(holder));
-        }
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended(lower($1) || ' ' || $2, 0))")
+        .bind(repo)
+        .bind(branch)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(holder) = branch_holder(&mut *tx, session, repo, branch, named).await? {
+        return Ok(BranchGranted::HeldElsewhere(holder));
     }
     sqlx::query(
         "delete from session_grants where session_id = $1 and capability = 'branch' \

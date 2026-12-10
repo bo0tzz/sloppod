@@ -136,10 +136,11 @@ pub async fn to_give(
             grant.param("repo").unwrap_or_default(),
             grant.param("branch").unwrap_or_default(),
         );
-        // Where sessions name their branches, a branch is one session's: two pushing it would undo each other.
-        if session.names_branches(repo)
-            && let Ok(id) = session.session_id.parse()
-            && let Some(holder) = crate::db::branch_holder(db, id, repo, branch).await?
+        // Where sessions name their branches, a branch is one session's: two pushing it would undo each other. A session
+        // on its session branch there is kept off one too.
+        if let Ok(id) = session.session_id.parse()
+            && let Some(holder) =
+                crate::db::branch_holder(db, id, repo, branch, session.names_branches(repo)).await?
         {
             return Ok(Err(Refusal::Invalid(format!(
                 "`{branch}` on {repo} is held by another session ({holder}); pick another name"

@@ -2185,6 +2185,16 @@ async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(d
         .await
         .unwrap_err();
     assert!(held.0.contains("held by another session"), "{}", held.0);
+    // A session on its session branch there is kept off a branch one naming its branches holds.
+    let plain = session(&db, "dev").await;
+    let params = writable_repo_params("o/r", plain, None).unwrap();
+    db::add_grant(&db, plain, &Grant::new("repo", params))
+        .await
+        .unwrap();
+    let mixed = ask(plain, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap_err();
+    assert!(mixed.0.contains("held by another session"), "{}", mixed.0);
     assert!(
         ask(other, json!({"repo": "o/r", "branch": "feat/other"}))
             .await
