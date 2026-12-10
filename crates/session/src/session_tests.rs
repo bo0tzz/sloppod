@@ -6574,6 +6574,25 @@ async fn the_owner_restarts_an_agent_in_its_turn_and_it_carries_on_with_it_told_
         "the supervisor wasn't asked to restart the agent"
     );
 
+    // A command started since the count: the supervisor keeps the agent and reports it, and the notice is dropped.
+    h.hub.set_commands(h.id, &h.agent, 1, Vec::new()).await;
+    assert_eq!(h.hub.take_restart_notice(h.id).await, None);
+    h.hub
+        .set_restart_notice(h.id, "the runtime restarted".into())
+        .await;
+    h.hub.set_commands(h.id, &h.agent, 2, Vec::new()).await;
+    assert_eq!(
+        h.hub.take_restart_notice(h.id).await.as_deref(),
+        Some("the runtime restarted"),
+        "a runtime restart's notice isn't the owner's, which the supervisor refused"
+    );
+    h.hub.set_commands(h.id, &h.agent, 0, Vec::new()).await;
+    h.hub.set_now(
+        START.parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::TimeDelta::seconds(60),
+    );
+    assert_eq!(h.hub.restart_turn(h.id, "restarted".into()).await, Ok(()));
+    assert!(restarted(&mut h));
+
     // The supervisor ends the link; the next launches the agent afresh, which is told why (as the link does) and gets
     // the turn's message again.
     h.hub.detach_agent(h.id, &h.agent).await;

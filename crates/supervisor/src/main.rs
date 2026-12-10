@@ -503,7 +503,23 @@ async fn run(
                                 let _ = results.send((id, result));
                             });
                         }
-                        Ok(ToSupervisor::Restart) => break Event::Restart,
+                        Ok(ToSupervisor::Restart) => {
+                            // Stopping the agent stops only its own process: a command it started since the runtime
+                            // last heard would run on beside the next agent. It stays, and the runtime hears why.
+                            let lines = match (a.child.id(), &a.helpers) {
+                                (Some(pid), Some(helpers)) => shutdown::command_lines(pid, helpers),
+                                _ => Vec::new(),
+                            };
+                            if lines.is_empty() {
+                                break Event::Restart;
+                            }
+                            tracing::info!(commands = lines.len(), "not restarting the agent: its commands are running");
+                            let told = FromSupervisor::Commands { running: lines.len(), lines: lines.clone() };
+                            if send(&mut sink, &told).await.is_err() {
+                                break Event::LinkEnded;
+                            }
+                            commands_told = Some(lines);
+                        }
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {

@@ -386,8 +386,11 @@ struct LiveState {
     /// Prompts taken from the queue, and notices, on their way to the agent: kept in the stored queue until the
     /// request carrying them is answered, so a restart before then doesn't lose them (#237).
     in_flight: Vec<Held>,
-    /// For an agent a runtime restart cut off, if it has to be launched again rather than attached to.
+    /// For an agent a runtime restart cut off, or its owner restarted in its turn, if it has to be launched again
+    /// rather than attached to.
     restart_notice: Option<String>,
+    /// The notice is the owner's restart, which the supervisor refuses if a command of the agent runs by then.
+    restart_asked: bool,
     /// The session was stopped: nothing queued for it runs any more.
     stopped: bool,
     /// The last `seq` given to a queued prompt.
@@ -1688,6 +1691,12 @@ impl Hub {
             }
             if running == 0 {
                 *live.commands_asked.lock().expect("hub lock") = None;
+            } else {
+                // A restart asked for since won't happen: the supervisor keeps an agent whose commands run, and
+                // says so with this count.
+                if std::mem::take(&mut state.restart_asked) {
+                    state.restart_notice = None;
+                }
             }
             let now = Some(RunningCommands { running, lines });
             let mut commands = live.commands.lock().expect("hub lock");
@@ -1808,11 +1817,17 @@ impl Hub {
     }
 
     pub async fn set_restart_notice(&self, id: Uuid, notice: String) {
-        self.live(id).state.lock().await.restart_notice = Some(notice);
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.restart_notice = Some(notice);
+        state.restart_asked = false;
     }
 
     pub async fn take_restart_notice(&self, id: Uuid) -> Option<String> {
-        self.live(id).state.lock().await.restart_notice.take()
+        let live = self.live(id);
+        let mut state = live.state.lock().await;
+        state.restart_asked = false;
+        state.restart_notice.take()
     }
 
     /// Notes that the agent is told its pod's container ended `at`, and says whether that's news: a container end is
@@ -4895,6 +4910,7 @@ impl Hub {
         }
         tracing::info!(session = %id, "restarting the agent in its turn, as its owner asked");
         state.restart_notice = Some(notice);
+        state.restart_asked = true;
         Ok(())
     }
 

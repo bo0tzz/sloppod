@@ -89,7 +89,8 @@ Milestone 1, 2026-10-26: the session-scoped identity is the pod's projected Serv
 
 2026-12-09: the runtime also asks for a `Restart` in the middle of a turn, when the owner asks for one (`POST /sessions/{id}/restart`): a turn that has had no word from its agent for minutes (`heard_at`) is one whose agent may not take a cancel either, as on 2026-12-06, when a starved agent sat on a turn for a quarter of an hour and a Stop seemed to do nothing.
 The runtime asks only while none of the agent's commands run, by the supervisor's count, and not within a count's reach (22 s) of word from the agent or of its turn starting, since stopping the agent's process leaves a command it started running.
-The supervisor does as it does for a quiet one: it stops the agent, syncs the transcript and ends the link.
+The supervisor checks again as it gets the request, since a command can start between its last count and the request: if one of the agent's commands runs, it keeps the agent and sends its count, and the runtime drops the notice it would have given the next agent.
+Otherwise it does as it does for a quiet one: it stops the agent, syncs the transcript and ends the link.
 The runtime tells the agent at its next start that the user restarted it, as it does after a runtime restart cut off its turn, and the turn's messages go to it again.
 Only the owner asks this of a busy agent; the runtime's own restarts still wait for a quiet session.
 
