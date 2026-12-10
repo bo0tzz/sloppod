@@ -1297,6 +1297,11 @@ where
 
 /// The user wrote to the session: it's theirs again, not one woken for news (#539) to park once it's dealt with it.
 pub async fn user_spoke(state: &AppState, id: Uuid) {
+    // Nor held after its autopilot run (ADR 32), as waking it would have let it go: one up for news about its own work
+    // is written to without a wake.
+    if let Err(e) = sloppod_db::autopilot::release_held(&state.db, id).await {
+        tracing::warn!(session = %id, error = %e, "letting go of a held session the user wrote to");
+    }
     if let Err(e) = db::set_woken_for_news(&state.db, id, false).await {
         tracing::warn!(session = %id, error = %e, "noting the user wrote to a session");
     }
