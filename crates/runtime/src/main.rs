@@ -28,6 +28,7 @@ mod previews;
 mod reconcile;
 mod replicas;
 mod secrets;
+mod shown;
 mod streams;
 mod tags;
 mod texts;
@@ -462,6 +463,25 @@ async fn main() -> anyhow::Result<()> {
         jobs::Job::Leftovers,
         Duration::from_secs(3600),
         |state, lease| async move { storage::sweep_leftovers(&state, &lease).await },
+    );
+    jobs::every(
+        &state,
+        jobs::Job::ShownCopies,
+        Duration::from_secs(3600),
+        |state, _lease| async move {
+            match shown::Shown::of(&state).sweep().await {
+                Ok(removed) => {
+                    if removed > 0 {
+                        tracing::info!(removed, "swept shown files' copies whose record has gone");
+                    }
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "sweeping shown files' copies");
+                    false
+                }
+            }
+        },
     );
 
     tokio::spawn(rebases::run(

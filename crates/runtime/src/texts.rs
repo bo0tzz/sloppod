@@ -70,6 +70,8 @@ mod tests {
             "highlight",
             "copy_to_clipboard",
             "retract_clipboard",
+            "show_user",
+            "retract_shown",
             "name_session",
             "set_status",
             "add_tag",
@@ -98,7 +100,7 @@ mod tests {
     /// sloppod tools as the JSON they're listed in. A change that grows either past its figure raises the figure in
     /// the same change, so the growth is a decision in the diff; one that shrinks it well below lowers it.
     const PROMPT_BUDGET: usize = 16_955;
-    const TOOLS_BUDGET: usize = 52_136;
+    const TOOLS_BUDGET: usize = 53_384;
 
     #[tokio::test]
     async fn what_every_session_is_given_stays_within_its_budget() {

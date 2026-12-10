@@ -21,6 +21,10 @@ pub enum ErrorKind {
     NotFound,
     /// The request clashes with the state it acts on, e.g. a proposal that was already decided.
     Conflict,
+    /// What the request names was taken back for good, e.g. a retracted shown file.
+    Gone,
+    /// What the request names can't be served the way it asks, e.g. a shown file that isn't a raster image, inline.
+    UnsupportedType,
     /// What the request acts on can't take it now, e.g. a session whose agent isn't running yet; it may later.
     Unavailable,
     /// Something the runtime depends on (GitHub, the identity provider, a linked server) failed or refused.
@@ -30,12 +34,14 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub const ALL: [ErrorKind; 8] = [
+    pub const ALL: [ErrorKind; 10] = [
         ErrorKind::Invalid,
         ErrorKind::Unauthenticated,
         ErrorKind::Forbidden,
         ErrorKind::NotFound,
         ErrorKind::Conflict,
+        ErrorKind::Gone,
+        ErrorKind::UnsupportedType,
         ErrorKind::Unavailable,
         ErrorKind::Upstream,
         ErrorKind::Internal,
@@ -49,6 +55,8 @@ impl ErrorKind {
             ErrorKind::Forbidden => "forbidden",
             ErrorKind::NotFound => "not_found",
             ErrorKind::Conflict => "conflict",
+            ErrorKind::Gone => "gone",
+            ErrorKind::UnsupportedType => "unsupported_type",
             ErrorKind::Unavailable => "unavailable",
             ErrorKind::Upstream => "upstream",
             ErrorKind::Internal => "internal",
@@ -62,6 +70,8 @@ impl ErrorKind {
             ErrorKind::Forbidden => StatusCode::FORBIDDEN,
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
             ErrorKind::Conflict => StatusCode::CONFLICT,
+            ErrorKind::Gone => StatusCode::GONE,
+            ErrorKind::UnsupportedType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorKind::Upstream => StatusCode::BAD_GATEWAY,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -89,6 +99,8 @@ impl ErrorKind {
             ErrorKind::NotFound => -32002,
             ErrorKind::Forbidden => -32003,
             ErrorKind::Conflict => -32004,
+            ErrorKind::Gone => -32007,
+            ErrorKind::UnsupportedType => -32008,
             ErrorKind::Upstream => -32005,
             ErrorKind::Unavailable => -32006,
             ErrorKind::Internal => -32603,
@@ -260,6 +272,8 @@ mod tests {
             (ErrorKind::Forbidden, 403, "forbidden", -32003),
             (ErrorKind::NotFound, 404, "not_found", -32002),
             (ErrorKind::Conflict, 409, "conflict", -32004),
+            (ErrorKind::Gone, 410, "gone", -32007),
+            (ErrorKind::UnsupportedType, 415, "unsupported_type", -32008),
             (ErrorKind::Unavailable, 503, "unavailable", -32006),
             (ErrorKind::Upstream, 502, "upstream", -32005),
             (ErrorKind::Internal, 500, "internal", -32603),

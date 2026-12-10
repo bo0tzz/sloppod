@@ -22,18 +22,21 @@ pub enum Job {
     LitellmSpend,
     /// The quota and autopilot gauges, so their series aren't doubled.
     Gauges,
+    /// Sweeping the copies of shown files whose record has gone (`shown::Shown::sweep`).
+    ShownCopies,
     /// Moving transcript files' tails onto the blob store (`transcripts::sweep`).
     Transcripts,
 }
 
 impl Job {
-    pub const ALL: [Job; 7] = [
+    pub const ALL: [Job; 8] = [
         Job::Listener,
         Job::Leftovers,
         Job::Room,
         Job::ChatgptQuota,
         Job::LitellmSpend,
         Job::Gauges,
+        Job::ShownCopies,
         Job::Transcripts,
     ];
 
@@ -46,6 +49,7 @@ impl Job {
             Job::ChatgptQuota => "chatgpt_quota",
             Job::LitellmSpend => "litellm_spend",
             Job::Gauges => "gauges",
+            Job::ShownCopies => "shown_copies",
             Job::Transcripts => "transcripts",
         }
     }

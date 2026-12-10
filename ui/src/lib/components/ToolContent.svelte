@@ -13,7 +13,6 @@
     terminals = {},
     rawInput,
     wrap = false,
-    images = true,
   }: {
     content: ToolCallContent[];
     locations?: ToolCallLocation[];
@@ -21,8 +20,6 @@
     rawInput?: unknown;
     /** Wrap diff lines rather than scroll them sideways. */
     wrap?: boolean;
-    /** Show the output's inline images; false where they're shown outside it. */
-    images?: boolean;
   } = $props();
 
   // Adapters fence command output (```console … ```), but send descriptions and short results as plain text.
@@ -69,7 +66,7 @@
       {/if}
     {:else if block.content.type === 'image'}
       {@const src = imageBlockSrc(block.content)}
-      {#if src && images}
+      {#if src}
         <img {src} alt="" class="max-h-80 rounded-lg" />
       {:else if !src && block.content.uri}
         <a href={block.content.uri} target="_blank" rel="noopener noreferrer" class="text-primary text-sm underline">{block.content.uri}</a>
