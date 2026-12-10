@@ -27,6 +27,22 @@ pub async fn held(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
     .await
 }
 
+/// Counts an attempt to wake a held session for news about its own work (ADR 32's note of 2026-12-10) on its row of the
+/// run it's held to, one whose placement then fails included (it's parked again, which the controller doesn't look at).
+/// That tells the controller's parking of held sessions that are up to leave it to park as for news. A later
+/// run that holds it again has a row of its own. False for a session held without being one of the run's, its digest
+/// session, which isn't woken so.
+pub async fn note_held_wake(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
+    let noted = sqlx::query(
+        "update autopilot_run_sessions set held_wakes = held_wakes + 1 \
+         where session_id = $1 and run_id = (select autopilot_run from sessions where id = $1)",
+    )
+    .bind(session)
+    .execute(db)
+    .await?;
+    Ok(noted.rows_affected() == 1)
+}
+
 /// Lets go of a held session: the owner woke it, so it's theirs again.
 pub async fn release_held(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     sqlx::query(

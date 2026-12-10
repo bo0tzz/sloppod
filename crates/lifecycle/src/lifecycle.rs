@@ -1119,6 +1119,19 @@ pub async fn wake_for_news(
         .map(|_| ())
 }
 
+/// Wakes a parked session for news about its own work, as [`wake_for_news`] does: a pull request it opened or its
+/// proposal decided. Unlike other news, it wakes one held after its autopilot run, so the work the run left all but
+/// done can be seen through; the session stays held (ADR 32's note of 2026-12-10).
+pub async fn wake_for_own_work(
+    state: &AppState,
+    session: &db::SessionRow,
+    why: &str,
+) -> anyhow::Result<()> {
+    wake_as(state, session, why, By::OwnWork, None)
+        .await
+        .map(|_| ())
+}
+
 /// Wakes a parked session for its owner's press of Wake on a preview's parked page (ADR 34), unless, by the row read
 /// under the transition lock, it's deleted or archived or being archived, or, checked under that lock too, `login` no
 /// longer holds: a preview never resumes an archive, which ends its logins, nor wakes for a login ended while it
@@ -1142,7 +1155,27 @@ pub async fn wake_from_preview(
 enum By {
     Hand,
     News,
+    OwnWork,
     Preview,
+}
+
+/// Whether a wake `by` gets past autopilot's hold (ADR 32). Once its run has ended, only the owner or the next run wakes
+/// a session, and news waits for then; but news about its own work (a pull request it opened or set to merge, its
+/// proposal decided) wakes it anyway (the note of 2026-12-10), and the session stays held. Asked once the session is
+/// sure to wake otherwise, so only a wake that's attempted is counted.
+async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Result<bool> {
+    if !matches!(by, By::News | By::OwnWork) || !sloppod_db::autopilot::held(db, id).await? {
+        return Ok(true);
+    }
+    if by != By::OwnWork {
+        tracing::info!(session = %id, why, "not waking a session held after its autopilot run");
+        return Ok(false);
+    }
+    let noted = sloppod_db::autopilot::note_held_wake(db, id).await?;
+    if !noted {
+        tracing::info!(session = %id, why, "not waking a held session that isn't one of its run's");
+    }
+    Ok(noted)
 }
 
 async fn wake_as(
@@ -1152,13 +1185,8 @@ async fn wake_as(
     by: By,
     login: Option<&sloppod_db::previews::Login>,
 ) -> anyhow::Result<bool> {
-    let news = by == By::News;
+    let news = matches!(by, By::News | By::OwnWork);
     let requested = chrono::Utc::now();
-    // Once its autopilot run has ended, only the owner or the next run wakes it (ADR 32); the news waits for then.
-    if news && sloppod_db::autopilot::held(&state.db, session.id).await? {
-        tracing::info!(session = %session.id, why, "not waking a session held after its autopilot run");
-        return Ok(false);
-    }
     // An archived one is resumed by the owner or a message, not by news (ADR 25); the news waits for then. A preview
     // wakes none whose archiving was even asked for: archiving ends its logins. Decided
     // on the row under the transition lock, so an archive that begins after `session` was read holds it back too.
@@ -1167,7 +1195,7 @@ async fn wake_as(
         let archived = current.archived_for_news();
         let may = match by {
             By::Hand => true,
-            By::News => !archived,
+            By::News | By::OwnWork => !archived,
             By::Preview => {
                 !archived && current.archive_requested_at.is_none() && current.deleted_at.is_none()
             }
@@ -1180,7 +1208,7 @@ async fn wake_as(
     let check = || async {
         let holds = match login {
             Some(login) => sloppod_db::previews::holds(&state.db, login).await?,
-            None => true,
+            None => past_hold(&state.db, session.id, by, why).await?,
         };
         woke.store(holds, std::sync::atomic::Ordering::Relaxed);
         Ok(holds)
@@ -1245,13 +1273,17 @@ pub async fn wake_queued(state: &AppState, id: Uuid, why: WakeFor) -> anyhow::Re
     if session.phase() != sloppod_protocol::api::Phase::Parked || session.deleted_at.is_some() {
         return Ok(());
     }
+    let news = || async {
+        if why == WakeFor::OwnWork {
+            wake_for_own_work(state, &session, "news about its own work").await
+        } else {
+            wake_for_news(state, &session, "news it has to act on").await
+        }
+    };
     if session.parent_id.is_none() {
-        return wake_for_news(state, &session, "news it has to act on").await;
+        return news().await;
     }
-    let woke = within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, id, || {
-        wake_for_news(state, &session, "news it has to act on")
-    })
-    .await?;
+    let woke = within_tree_limit(&sloppod_base::locks::LOCKS, &state.db, id, news).await?;
     if !woke {
         tracing::info!(session = %id, "not waking a sub-session for news: its tree runs as many as it may");
     }
@@ -1281,6 +1313,11 @@ where
 
 /// The user wrote to the session: it's theirs again, not one woken for news (#539) to park once it's dealt with it.
 pub async fn user_spoke(state: &AppState, id: Uuid) {
+    // Nor held after its autopilot run (ADR 32), as waking it would have let it go: one up for news about its own work
+    // is written to without a wake.
+    if let Err(e) = sloppod_db::autopilot::release_held(&state.db, id).await {
+        tracing::warn!(session = %id, error = %e, "letting go of a held session the user wrote to");
+    }
     if let Err(e) = db::set_woken_for_news(&state.db, id, false).await {
         tracing::warn!(session = %id, error = %e, "noting the user wrote to a session");
     }
@@ -2609,5 +2646,68 @@ mod tests {
                 .await
         );
         assert!(fresh.deleted.lock().unwrap().is_empty());
+    }
+
+    /// A session held after its autopilot run is woken for news about its own work (a conflict on a pull request it
+    /// opened, its proposal decided), each time, but not for other news, and each such wake is counted on its row of
+    /// the run, which the controller reads (ADR 32's note of 2026-12-10).
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_held_session_wakes_for_its_own_work_but_not_other_news(db: sqlx::PgPool) {
+        use super::{By, past_hold};
+        use sloppod_db::autopilot::{RunStart, adopt, held};
+        let id = sloppod_db::test_util::session(&db, "dev").await;
+        let graph = uuid::Uuid::now_v7();
+        sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'g')")
+            .bind(graph)
+            .execute(&db)
+            .await
+            .unwrap();
+        let run = async || {
+            let run = uuid::Uuid::now_v7();
+            sqlx::query(
+                "insert into autopilot_runs (id, graph_id, owner, account, ends_at) \
+                 values ($1, $2, 'dev', $3, now() + interval '1 hour')",
+            )
+            .bind(run)
+            .bind(graph)
+            .bind(uuid::Uuid::now_v7())
+            .execute(&db)
+            .await
+            .unwrap();
+            let start = RunStart {
+                id: run,
+                excluded_paths: vec![],
+            };
+            adopt(&db, "dev", id, &start, None).await.unwrap();
+            sqlx::query("update autopilot_runs set stopped_at = now() where id = $1")
+                .bind(run)
+                .execute(&db)
+                .await
+                .unwrap();
+        };
+        let wakes = async || -> i32 {
+            sqlx::query_scalar(
+                "select held_wakes from autopilot_run_sessions where session_id = $1 order by added_at desc limit 1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        // While nothing holds it, news wakes it as any parked session.
+        assert!(past_hold(&db, id, By::News, "test").await.unwrap());
+
+        run().await;
+        assert!(held(&db, id).await.unwrap());
+        assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        for woken in 1..=5 {
+            assert!(past_hold(&db, id, By::OwnWork, "test").await.unwrap());
+            assert_eq!(wakes().await, woken);
+            // Woken for its own work, it stays held: other news still waits.
+            assert!(held(&db, id).await.unwrap());
+            assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        }
+        assert!(past_hold(&db, id, By::Hand, "test").await.unwrap());
+        assert_eq!(wakes().await, 5);
     }
 }
