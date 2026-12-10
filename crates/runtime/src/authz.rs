@@ -9,7 +9,7 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use sloppod_contracts::{Decision, HttpRequest, header_ops};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{AppState, db, sent_links};
+use crate::{AppState, db, events, sent_links};
 
 mod access_log;
 mod ext_authz;
@@ -329,8 +329,14 @@ async fn decide_by(
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow");
             Verdict::Allow
         }
-        Decision::Deny { status, .. } => {
+        Decision::Deny {
+            status, message, ..
+        } => {
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, "deny");
+            state.events.emit(
+                session.id,
+                events::egress_denied(host, &request.method, request.path_only(), *status, message),
+            );
             Verdict::Deny
         }
     };
