@@ -2,8 +2,8 @@
 # Spike for #585: can a session reach the API server through a per-session Envoy listener (ADR 11), with the token
 # attached there instead of mounted in the pod? Builds its own two-node kind cluster with the dev cluster's Cilium
 # (dev/cilium-values.yaml), runs kubectl, helm and flux in a pod fenced like a session, and prints a results table.
-# Nothing fails the script: every check's outcome and output are recorded, to be read.
-set -uo pipefail
+# Setup failing fails the script; after that nothing does: every check's outcome and output are recorded, to be read.
+set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 dev=$(cd "$here/../.." && pwd)
@@ -34,7 +34,7 @@ bin() { mise which "$1" 2> /dev/null || command -v "$1"; }
 note() { echo "$*" >> "$results"; }
 
 # --- The cluster ----------------------------------------------------------------------------------------------------
-if ! kind get clusters | grep -qx "$name"; then
+if ! grep -qx "$name" <<< "$(kind get clusters)"; then
   kind create cluster --name "$name" --config "$here/kind.yaml" --wait 0s
 fi
 for node in $(kind get nodes --name "$name"); do docker exec "$node" sysctl -qw net.ipv4.conf.all.src_valid_mark=0; done
@@ -72,7 +72,7 @@ openssl x509 -req -in "$certs/cert.csr" -CA "$certs/ca.pem" -CAkey "$certs/ca-ke
 k -n sessions get configmap kube-root-ca.crt -o jsonpath='{.data.ca\.crt}' > "$certs/cluster-ca.crt"
 k -n sessions create token session-a --duration 2h > "$certs/token"
 k -n sessions create configmap in-cluster --from-file=ca.crt="$certs/ca.pem" \
-  --from-literal=token=placeholder-the-listener-replaces --from-literal=namespace=app \
+  --from-file=cluster-ca.crt="$certs/cluster-ca.crt" --from-literal=token=placeholder-the-listener-replaces --from-literal=namespace=app \
   --dry-run=client -o yaml | k apply -f -
 
 listener() { "$here/envoy.sh" "$certs" "$1" "$2" | k apply -f -; }
@@ -95,6 +95,9 @@ done
 k apply -f "$here/policies.yaml"
 sleep 10
 
+# Setup is done: from here on, failures are results.
+set +e
+
 {
   echo "# Kube API through the egress listener: spike results"
   echo
@@ -107,6 +110,13 @@ sleep 10
 } > "$results"
 
 # --- Phase A: the listener as sloppod writes it today, without upgrades --------------------------------------------
+node_ip=$(k get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}')
+node_port=$(k get endpoints kubernetes -o jsonpath='{.subsets[0].ports[0].port}')
+# A WebSocket exec handshake by hand, so the protocol is known: kubectl falls back to SPDY when WebSocket fails.
+ws='curl -s -i --http1.1 --max-time 5 --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: c3Bpa2Utc3Bpa2Utc3Bpaw==" -H "Sec-WebSocket-Protocol: v5.channel.k8s.io" "https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/api/v1/namespaces/app/pods/ticker/exec?command=echo&command=hi&stdout=true" | head -c 400; true'
+ws_ok='grep -q "^HTTP/1.1 101" "$f" && grep -qi "^sec-websocket-protocol: v5.channel.k8s.io" "$f"'
+# Exec and port-forward with kubectl's verbose log, which names the executor that ran.
+exec_ok='grep -q exec-ok "$f"'
 note "| | **A: listener without \`upgrade_configs\`** | | | |"
 t a-whoami "auth whoami: the listener's token, not the placeholder" \
   'kubectl auth whoami -o jsonpath="{.status.userInfo.username}"; echo' \
@@ -115,58 +125,67 @@ t a-env "KUBERNETES_SERVICE_HOST set with enableServiceLinks false" 'env | grep 
 t a-get "get pods in app" 'kubectl get pods -n app'
 t a-forbidden "get pods in kube-system is refused by RBAC" \
   'kubectl get pods -n kube-system 2>&1; true' 'grep -q Forbidden "$f"'
-t a-node-port "a connection straight to the node's 6443 lands on the listener too" \
-  'node=$(kubectl get --raw /api/v1/namespaces/default/endpoints/kubernetes | grep -o "\"ip\":\"[0-9.]*\"" | head -1 | cut -d\" -f4); echo node $node; curl -skv --max-time 5 -o /dev/null https://$node:6443/version 2>&1 | grep -i -e issuer -e "^< HTTP"' \
+t a-node-port "a connection straight to the node's address ($node_ip:$node_port) lands on the listener too" \
+  "curl -skv --max-time 5 -o /dev/null https://$node_ip:$node_port/version 2>&1 | grep -i -e issuer -e '^< HTTP'" \
   'grep -q spike-ca "$f"'
 t a-logs-f "logs -f for 20s" 'timeout 20 kubectl logs -f ticker; [ $? = 124 ]' '[ $(wc -l < "$f") -ge 15 ]'
-t a-exec-ws "exec over WebSocket" 'kubectl exec ticker -- echo exec-ok' 'grep -q exec-ok "$f"'
-t a-exec-spdy "exec over SPDY" 'KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false kubectl exec ticker -- echo exec-ok' \
-  'grep -q exec-ok "$f"'
+t a-ws "WebSocket exec handshake (curl)" "$ws" "$ws_ok"
+t a-exec "kubectl exec (WebSocket, falling back to SPDY)" 'kubectl exec -v=4 ticker -- echo exec-ok' "$exec_ok"
+t a-exec-spdy "kubectl exec, SPDY only" 'KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false kubectl exec ticker -- echo exec-ok' \
+  "$exec_ok"
 t a-pf "port-forward" \
   'kubectl port-forward pod/ticker 18080:8080 & sleep 4; curl -s --max-time 5 localhost:18080/; kill %1' \
   'grep -q hello-from-ticker "$f"'
 
-# --- Phase B: upgrades carried -----------------------------------------------------------------------------------
-listener "websocket,spdy/3.1" 900s
+# --- Phase B1: WebSocket only, so nothing can fall back to SPDY ----------------------------------------------------
+listener "websocket" 900s
 sleep 10
-note "| | **B: \`upgrade_configs\` websocket and spdy/3.1** | | | |"
-t b-exec-ws "exec over WebSocket" 'kubectl exec ticker -- echo exec-ok' 'grep -q exec-ok "$f"'
-t b-exec-spdy "exec over SPDY" 'KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false kubectl exec ticker -- echo exec-ok' \
-  'grep -q exec-ok "$f"'
-t b-exec-stdin "exec -i, 1 MiB through stdin and back" \
+note "| | **B1: \`upgrade_configs\` websocket only** | | | |"
+t b1-ws "WebSocket exec handshake (curl)" "$ws" "$ws_ok"
+t b1-exec "kubectl exec" 'kubectl exec -v=4 ticker -- echo exec-ok' "$exec_ok"
+t b1-exec-spdy "kubectl exec, SPDY only (expected to fail)" \
+  'KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false kubectl exec ticker -- echo exec-ok' "$exec_ok"
+t b1-exec-stdin "exec -i, 1 MiB through stdin and back" \
   'head -c 1048576 /dev/urandom > /tmp/blob; sha256sum < /tmp/blob; kubectl exec -i ticker -- cat < /tmp/blob | sha256sum' \
   '[ $(sort -u "$f" | wc -l) = 1 ]'
-t b-exec-tty "exec -it, under a pty" \
+t b1-exec-tty "exec -it, under a pty" \
   'script -qec "kubectl exec -it ticker -- sh -c \"tty; stty size\"" /dev/null' 'grep -q /dev/pts "$f"'
-t b-attach "attach for 5s" 'timeout 5 kubectl attach ticker; true' 'grep -q UTC "$f"'
-t b-pf-ws "port-forward over WebSocket" \
-  'kubectl port-forward pod/ticker 18080:8080 & sleep 4; for i in 1 2 3; do curl -s --max-time 5 localhost:18080/; done; kill %1' \
+t b1-attach "attach for 5s" 'timeout 5 kubectl attach ticker; true' 'grep -q UTC "$f"'
+t b1-pf "port-forward" \
+  'kubectl port-forward -v=4 pod/ticker 18080:8080 & sleep 4; for i in 1 2 3; do curl -s --max-time 5 localhost:18080/; done; kill %1' \
   '[ $(grep -c hello-from-ticker "$f") = 3 ]'
-t b-pf-spdy "port-forward over SPDY" \
-  'KUBECTL_PORT_FORWARD_WEBSOCKETS=false kubectl port-forward pod/ticker 18081:8080 & sleep 4; curl -s --max-time 5 localhost:18081/; kill %1' \
-  'grep -q hello-from-ticker "$f"'
-t b-cp "cp 5 MiB in and out" \
+t b1-cp "cp 5 MiB in and out" \
   'head -c 5242880 /dev/urandom > /tmp/big; kubectl cp /tmp/big app/ticker:/tmp/big && kubectl cp app/ticker:/tmp/big /tmp/back && sha256sum /tmp/big /tmp/back | cut -d" " -f1' \
   '[ $(sort -u "$f" | wc -l) = 1 ]'
+
+# --- Phase B2: WebSocket and SPDY ----------------------------------------------------------------------------------
+listener "websocket,spdy/3.1" 900s
+sleep 10
+note "| | **B2: \`upgrade_configs\` websocket and spdy/3.1** | | | |"
+t b2-exec-spdy "kubectl exec, SPDY only" 'KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false kubectl exec ticker -- echo exec-ok' \
+  "$exec_ok"
+t b2-pf-spdy "port-forward, SPDY only" \
+  'KUBECTL_PORT_FORWARD_WEBSOCKETS=false kubectl port-forward pod/ticker 18081:8080 & sleep 4; curl -s --max-time 5 localhost:18081/; kill %1' \
+  'grep -q hello-from-ticker "$f"'
 (sleep 5; for i in 1 2 3; do k -n app create configmap "w$i" --from-literal=a=b; sleep 1; done) > /dev/null &
-t b-watch "get -w sees 3 configmaps made while it watches" \
-  'timeout 20 kubectl get configmaps -w --output-watch-events -o name; true' '[ $(grep -c "ADDED.*configmap/w" "$f") = 3 ]'
-t b-helm "helm upgrade --install a chart made in the pod, --wait" \
+t b2-watch "get -w sees 3 configmaps made while it watches" \
+  'timeout 20 kubectl get configmaps -w --watch-only -o name; true' '[ $(grep -c "^configmap/w[123]$" "$f") = 3 ]'
+t b2-helm "helm upgrade --install a chart made in the pod, --wait" \
   'cd /tmp && helm create demo > /dev/null && helm upgrade --install demo ./demo --wait --timeout 4m && helm status demo | grep STATUS && helm uninstall demo --wait'
 if command -v flux > /dev/null; then
-  k -n app apply -f - << 'EOF'
+  k -n app apply -f - << 'YAML'
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: HelmRepository
 metadata: {name: podinfo}
 spec: {interval: 1h, url: https://stefanprodan.github.io/podinfo}
-EOF
-  t b-flux "flux reconcile source helm" 'flux reconcile source helm podinfo -n app --timeout 3m'
-  t b-flux-get "flux get sources helm" 'flux get sources helm -n app'
+YAML
+  t b2-flux "flux reconcile source helm" 'flux reconcile source helm podinfo -n app --timeout 3m'
+  t b2-flux-get "flux get sources helm" 'flux get sources helm -n app'
 fi
 pod=proxied-cp
-t b-cp-node "from a pod on the control plane (the API server is its host): whoami and exec" \
+t b2-cp-node "from a pod on the control plane (the API server is its host): whoami and exec" \
   'kubectl auth whoami -o jsonpath="{.status.userInfo.username}"; echo; kubectl exec ticker -- echo exec-ok' \
-  'grep -q exec-ok "$f"'
+  "$exec_ok"
 pod=proxied
 
 # --- Phase C: timeouts and revocation ----------------------------------------------------------------------------
@@ -182,8 +201,22 @@ t c-idle-exec "an idle exec with stream_idle_timeout 15s ends" \
 listener "websocket,spdy/3.1" 900s
 sleep 10
 
-# A watch running across: the RoleBinding's deletion, then the policy's redirect going, then the listener going.
-k -n sessions exec proxied -- bash -c 'nohup kubectl get configmaps -w --output-watch-events -o name > /tmp/rw.log 2>&1 &'
+# Where a new connection to the API server goes: the listener (fails the cluster CA, passes the spike's), the API
+# server directly (passes the cluster CA), or nowhere (connect fails).
+reach() {
+  k -n sessions exec proxied -- bash -c '
+    sa=/var/run/secrets/kubernetes.io/serviceaccount url=https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/version
+    if curl -s -o /dev/null --max-time 5 --cacert $sa/ca.crt $url; then echo listener
+    elif curl -s -o /dev/null --max-time 5 --cacert $sa/cluster-ca.crt $url; then echo direct
+    else echo nowhere; fi'
+}
+until_reach() {
+  for _ in $(seq 30); do [ "$(reach)" = "$1" ] && return 0; sleep 2; done
+  echo "never reached: $1 (last: $(reach))"
+}
+# A watch running across: the RoleBinding's deletion, then a fence policy replacing the redirect, then the listener
+# going.
+k -n sessions exec proxied -- bash -c 'nohup kubectl get configmaps -w --watch-only -o name > /tmp/rw.log 2>&1 &'
 sleep 5
 k -n app create configmap r1 --from-literal=a=b
 sleep 3
@@ -193,14 +226,21 @@ k -n app create configmap r2 --from-literal=a=b
 sleep 3
 t c-revoked-new "a new request after the RoleBinding is deleted" 'kubectl get pods 2>&1; true' 'grep -q Forbidden "$f"'
 t c-revoked-watch "the watch started before still sees a configmap made after" 'cat /tmp/rw.log' 'grep -q configmap/r2 "$f"'
-k -n sessions patch cnp proxied --type=json -p '[{"op":"replace","path":"/spec/egress","value":[]}]'
-sleep 10
+# sloppod's release fence (crates/enforcer, `release`): default deny plus egressDeny of everything.
+k -n sessions apply -f - << 'YAML'
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: proxied, namespace: sessions}
+spec:
+  endpointSelector: {matchLabels: {role: proxied}}
+  enableDefaultDeny: {egress: true, ingress: true}
+  egressDeny: [{toEntities: [all]}]
+YAML
+note "| | fence applied: new connections go $(until_reach nowhere; reach) | | | |"
 k -n app create configmap r3 --from-literal=a=b
 sleep 5
-t c-unredirected-watch "after the policy's kube rule is removed, the watch still sees one made after" \
+t c-fenced-watch "after the fence replaces the redirect, the watch still sees one made after" \
   'cat /tmp/rw.log; pgrep -f "kubectl get configmaps -w" > /dev/null && echo still-running' 'grep -q configmap/r3 "$f"'
-t c-unredirected-new "after the policy's kube rule is removed, a new request fails" \
-  'timeout 15 kubectl get --raw /version 2>&1; echo exit $?' '! grep -q "^exit 0" "$f"'
 k -n sessions delete ciliumenvoyconfig spike-kube
 sleep 15
 k -n app create configmap r4 --from-literal=a=b
@@ -210,22 +250,34 @@ t c-unlistened-watch "after the listener is deleted too, the watch still sees on
 k -n sessions exec proxied -- pkill -f "kubectl get configmaps -w"
 grant
 listener "websocket,spdy/3.1" 900s
+k -n sessions delete cnp proxied
 k apply -f "$here/policies.yaml"
-sleep 10
+note "| | redirect restored: new connections go $(until_reach listener; reach) | | | |"
 
 # --- Phase D: latency ----------------------------------------------------------------------------------------------
-note "| | **D: latency (ms; median, p90 of 50)** | | | |"
-# curl's time_total for GET /version: each on a new connection, and 50 over one kept-alive connection.
+note "| | **D: latency, ms** | | | |"
+# Every sample has to be a 200 (or a kubectl that exited 0), and the kept-alive run has to have used one connection.
+pct() {
+  awk -v col="$2" -v scale="${3:-1000}" '{print $col * scale}' "$out/logs/$1.log" | sort -n |
+    awk '{a[NR]=$1} END {printf "median %.1f, p90 %.1f (n=%d)", a[int((NR+1)/2)], a[int(NR*0.9)], NR}'
+}
 lat() {
   local who=$1 args=$2
   local url="https://\$KUBERNETES_SERVICE_HOST:\$KUBERNETES_SERVICE_PORT/version"
   pod=$who
-  t "d-$who-new" "$who: GET /version on a new connection each" \
-    "for i in \$(seq 50); do curl -s -o /dev/null -w '%{time_total}\n' $args $url; done | sort -n | awk '{a[NR]=\$1*1000} END {printf \"median %.1f p90 %.1f\n\", a[int(NR/2)], a[int(NR*0.9)]}'"
-  t "d-$who-reuse" "$who: GET /version, 50 on one connection" \
-    "curl -s -o /dev/null -w '%{time_total}\n' $args \$(for i in \$(seq 50); do echo $url; done) | awk 'NR>1 {print \$1}' | sort -n | awk '{a[NR]=\$1*1000} END {printf \"median %.1f p90 %.1f\n\", a[int(NR/2)], a[int(NR*0.9)]}'"
+  t "d-$who-new" "$who: GET /version on a new connection each, 50" \
+    "for i in \$(seq 50); do curl -s -o /dev/null --max-time 5 -w '%{http_code} %{time_total}\n' $args $url; done" \
+    'awk '"'"'$1 != 200 {bad=1} END {exit bad || NR != 50}'"'"' "$f"'
+  note "| | $who, new connections: $(pct "d-$who-new" 2) | | | |"
+  t "d-$who-reuse" "$who: GET /version, 51 on one connection" \
+    "curl -s --max-time 30 -w '%{http_code} %{num_connects} %{time_total}\n' $args \$(for i in \$(seq 51); do echo -o /dev/null $url; done)" \
+    'awk '"'"'$1 != 200 {bad=1} {c += $2} END {exit bad || NR != 51 || c != 1}'"'"' "$f"'
+  sed -i 1d "$out/logs/d-$who-reuse.log"
+  note "| | $who, one connection (first left out): $(pct "d-$who-reuse" 3) | | | |"
   t "d-$who-kubectl" "$who: kubectl get pods, 20 runs" \
-    "for i in \$(seq 20); do s=\$(date +%s%N); kubectl get pods -n app > /dev/null; echo \$(( (\$(date +%s%N) - s) / 1000000 )); done | sort -n | awk '{a[NR]=\$1} END {printf \"median %d p90 %d\n\", a[int(NR/2)], a[int(NR*0.9)]}'"
+    "for i in \$(seq 20); do s=\$(date +%s%N); kubectl get pods -n app > /dev/null || exit 1; echo \"ok \$(( (\$(date +%s%N) - s) / 1000000 ))\"; done" \
+    '[ $(grep -c "^ok " "$f") = 20 ]'
+  note "| | $who, kubectl get pods: $(pct "d-$who-kubectl" 2 1) | | | |"
 }
 sa=/var/run/secrets/kubernetes.io/serviceaccount
 lat proxied "--cacert $sa/ca.crt"

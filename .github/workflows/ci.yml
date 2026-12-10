@@ -38,4 +38,6 @@ jobs:
         if: always()
         with:
           name: spike
-          path: ${{ runner.temp }}/spike
+          path: |
+            ${{ runner.temp }}/spike
+            !${{ runner.temp }}/spike/certs
