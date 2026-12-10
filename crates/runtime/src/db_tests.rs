@@ -2285,17 +2285,16 @@ async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(d
         .await
         .unwrap();
     for (step, update) in [
-        ("archived", "update sessions set archived_at = now() where id = $1"),
+        (
+            "archived",
+            "update sessions set archived_at = now() where id = $1",
+        ),
         (
             "purged",
             "update sessions set deleted_at = now(), purged_at = now() where id = $1",
         ),
     ] {
-        sqlx::query(update)
-            .bind(third)
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(update).bind(third).execute(&db).await.unwrap();
         let asked = ask(fourth, json!({"repo": "o/r", "branch": "feat/y"})).await;
         assert_eq!(asked.is_ok(), step == "purged", "{step}");
     }
