@@ -114,6 +114,17 @@ pub fn is_own_branch(session: &SessionContext, repo: &str, branch: &str) -> bool
     }
 }
 
+/// Whether `branch` of `repo` is the session's session branch there or one named after it: a branch pushed to through
+/// sloppod alone, so the push guard sees every push to it. Where the session names its branches it has none: a branch
+/// granted to it there can be pushed to on GitHub by the user too, so a pull request from it is watched for pushes,
+/// and set to merge with `propose_merge` rather than `auto_merge` (ADR 2, 2026-12-10).
+pub fn is_guarded_branch(session: &SessionContext, repo: &str, branch: &str) -> bool {
+    session
+        .writable_repo_for(repo)
+        .and_then(|g| g.branch)
+        .is_some_and(|own| is_session_branch(own, branch))
+}
+
 /// The branches of `repo` that are the session's own work ([`is_own_branch`]) and that it can name without being
 /// told: its session branch, or where it names its branches, the ones granted to it as new.
 pub fn own_branches<'a>(session: &'a SessionContext, repo: &str) -> Vec<&'a str> {

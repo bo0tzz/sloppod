@@ -17,10 +17,10 @@ use crate::github::{GitHubApp, Held, PushLog, StackMerge};
 /// reviewed change only for pushes through sloppod, and a branch granted to the session (ADR 2, 2026-12-09) takes
 /// pushes on GitHub too. `propose_merge` sets one to merge and watches its head for those.
 fn granted_head(session: &SessionContext, repo: &str, head: &str) -> Option<String> {
-    (!crate::github::names::is_own_branch(session, repo, head)).then(|| {
+    (!crate::github::names::is_guarded_branch(session, repo, head)).then(|| {
         format!(
-            "`{head}` is granted to you, not one of your own branches, so auto-merge isn't set with it: others push \
-             to it on GitHub. Once it's open, set it to merge with `propose_merge`"
+            "`{head}` is granted to you, not a session branch, so auto-merge isn't set with it: it can be pushed to \
+             on GitHub, where sloppod doesn't see the push. Once it's open, set it to merge with `propose_merge`"
         )
     })
 }

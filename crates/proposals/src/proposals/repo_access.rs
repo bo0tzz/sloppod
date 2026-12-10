@@ -244,3 +244,33 @@ pub fn branches_said(payload: &Value) -> &'static str {
         ", pushing its session branch"
     }
 }
+
+/// The `branches` a grant of `repo` comes to: the one asked for, or where the session can push to it already, the one
+/// it has. A grant held already keeps its way of naming branches, so asking for the other one is refused rather than
+/// promised and not done (ADR 2, 2026-12-10).
+pub fn effective_branches<'a>(
+    session: &SessionContext,
+    repo: &str,
+    asked: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    if session.writable_repo_for(repo).is_none() {
+        return Ok(asked);
+    }
+    let held = session.names_branches(repo);
+    if asked.is_some_and(|asked| (asked == NAMED_BRANCHES) != held) {
+        return Err(Error::new(format!(
+            "this session can push to {repo} already, {}, and that stays as it is: `branches` is chosen only when a \
+             repository is first granted",
+            if held {
+                "naming its own branches"
+            } else {
+                "on its session branch"
+            }
+        )));
+    }
+    Ok(Some(if held {
+        NAMED_BRANCHES
+    } else {
+        SESSION_BRANCHES
+    }))
+}

@@ -42,7 +42,9 @@ pub use merge::{MERGE, Merge, Reapproving};
 use pull_request::{Landing, stack_layers};
 pub use pull_request::{PullRequest, Stack};
 pub use pull_request_updates::PullRequestUpdates;
-pub use repo_access::{RepoAccess, grant_repo, grant_repo_as, repo_granted, repo_granted_as};
+pub use repo_access::{
+    RepoAccess, effective_branches, grant_repo, grant_repo_as, repo_granted, repo_granted_as,
+};
 pub use report::{REPORT, Report};
 pub use skill::ProposeSkill;
 pub use sloppod_session::proposal_kinds::ProposalKinds;

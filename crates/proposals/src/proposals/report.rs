@@ -183,11 +183,18 @@ impl ProposalKind for Report {
                 "this session has no branch of its own to report on; leave `head` out",
             ));
         }
-        // Where it names its branches and holds none of its own yet, there's no branch to report on unless it names one.
+        // Where it names its branches and holds none of its own yet, there's no branch to report on unless it names one;
+        // with several, it says which.
         let branch = match branch {
             Some((repo, from)) => match head_branch(session, repo, named) {
                 Ok(head) => Some((repo, head, from)),
-                Err(_) if named.is_none() && session.names_branches(repo) => None,
+                Err(_)
+                    if named.is_none()
+                        && session.names_branches(repo)
+                        && crate::github::names::own_branches(session, repo).is_empty() =>
+                {
+                    None
+                }
                 Err(e) => return Err(e),
             },
             None => None,

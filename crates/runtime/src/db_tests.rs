@@ -2190,4 +2190,35 @@ async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(d
             .await
             .is_ok()
     );
+
+    // Approved as new, a branch created meanwhile isn't granted: the approval didn't show existing work.
+    let late = ask(id, json!({"repo": "o/r", "branch": "feat/late"}))
+        .await
+        .unwrap();
+    assert_eq!(late["params"]["exists"], json!(false));
+    fake.set_head("feat/late", "0123abc");
+    let created = kind
+        .execute(&context(id).await, Uuid::now_v7(), &late)
+        .await
+        .unwrap_err();
+    assert!(created.0.contains("was created"), "{}", created.0);
+
+    // A session's parent can be granted the branch its sub-session holds, to propose the work reported on it.
+    sqlx::query("update sessions set parent_id = $1 where id = $2")
+        .bind(other)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let parent = ask(other, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap();
+    assert_eq!(parent["params"]["exists"], json!(true));
+    kind.execute(&context(other).await, Uuid::now_v7(), &parent)
+        .await
+        .unwrap();
+    assert_eq!(
+        may_push(&context(other).await, "o/r", "feat/x"),
+        Some(MayPush { force: false })
+    );
 }

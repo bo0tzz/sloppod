@@ -143,7 +143,9 @@ impl ProposalKind for ActAsOwner {
             "credential": token.id.to_string(),
             "login": token.config("login").unwrap_or_default(),
         });
-        super::repo_access::with_branches(&payload, &arguments)
+        let payload = super::repo_access::with_branches(&payload, &arguments)?;
+        super::repo_access::effective_branches(session, wanted, arguments["branches"].as_str())?;
+        Ok(payload)
     }
 
     async fn detail(&self, session: &SessionContext, _payload: &Value) -> Result<Value> {
@@ -182,7 +184,8 @@ impl ProposalKind for ActAsOwner {
         payload: &Value,
     ) -> Result<Value> {
         let (token, repo) = self.token(&session.owner, payload).await?;
-        let branches = payload["branches"].as_str();
+        let branches =
+            super::repo_access::effective_branches(session, &repo, payload["branches"].as_str())?;
         grant_repo_as(&self.db, session, &repo, &token, branches)
             .await
             .map_err(err)?;

@@ -84,9 +84,23 @@ fn child_grants(
         crate::capabilities::always_inherited(capability)
             || keep.is_none_or(|keep| keep.iter().any(|k| k == capability))
     };
+    let held = SessionContext {
+        session_id: String::new(),
+        owner: String::new(),
+        grants: parent.to_vec(),
+        role: Default::default(),
+    };
+    // Where branches are named, each is one session's, granted by a person: a child asks for its own even when its
+    // parent passes `branch` on (ADR 2, 2026-12-10).
+    let named_branch = |grant: &Grant| {
+        grant.capability == capability::BRANCH
+            && grant
+                .param("repo")
+                .is_some_and(|repo| held.names_branches(repo))
+    };
     parent
         .iter()
-        .filter(|grant| kept(&grant.capability))
+        .filter(|grant| kept(&grant.capability) && !named_branch(grant))
         .map(|grant| {
             let mut grant = grant.clone();
             if grant.capability == capability::WORK {
@@ -97,13 +111,7 @@ fn child_grants(
                     // Where branches are named, the child asks for its own (ADR 2, 2026-12-10), starting from the
                     // parent's own one if it has exactly one.
                     let repo = grant.param("repo").unwrap_or_default().to_owned();
-                    let parent = SessionContext {
-                        session_id: String::new(),
-                        owner: String::new(),
-                        grants: parent.to_vec(),
-                        role: Default::default(),
-                    };
-                    if let [only] = crate::github::names::own_branches(&parent, &repo).as_slice() {
+                    if let [only] = crate::github::names::own_branches(&held, &repo).as_slice() {
                         grant.params["from"] = json!(only);
                     }
                 } else if let Some(branch) = grant.param("branch").map(str::to_owned) {
@@ -747,6 +755,13 @@ mod tests {
         let other = grant(
             capability::BRANCH,
             json!({"repo": "o/r", "branch": "feat/y", "force": false, "exists": false}),
+        );
+        // A parent passing `branch` on doesn't pass on a named branch: the child asks for its own.
+        let keep = ["repo".to_owned(), "branch".to_owned()];
+        let passed = child_grants(&[repo.clone(), feat.clone()], Some(&keep), child, false);
+        assert!(
+            passed.iter().all(|g| g.capability != capability::BRANCH),
+            "{passed:?}"
         );
         for parent in [vec![repo.clone()], vec![repo, feat, other]] {
             assert_eq!(

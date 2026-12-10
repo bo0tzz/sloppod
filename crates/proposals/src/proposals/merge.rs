@@ -859,12 +859,12 @@ index 1111111..2222222 100644
     }
 }
 
-/// Whether a pull request set to merge from `head` is watched for pushes. Only the session's own branches
-/// ([`crate::github::names::is_own_branch`]) are pushed to through sloppod alone, so only their pushes all go through
-/// the push guard, which turns auto-merge off and rechecks them. A branch granted to it (ADR 2, 2026-12-09) that
-/// others push to, such as Renovate's, is pushed to on GitHub too, so it's watched like any other.
+/// Whether a pull request set to merge from `head` is watched for pushes. Only the session's session branch and those
+/// named after it ([`crate::github::names::is_guarded_branch`]) are pushed to through sloppod alone, so only their
+/// pushes all go through the push guard, which turns auto-merge off and rechecks them. A branch granted to it (ADR 2,
+/// 2026-12-09), such as Renovate's or one it named itself, is pushed to on GitHub too, so it's watched like any other.
 fn watches_head(session: &SessionContext, repo: &str, head: &str) -> bool {
-    !crate::github::names::is_own_branch(session, repo, head)
+    !crate::github::names::is_guarded_branch(session, repo, head)
 }
 
 #[cfg(test)]
@@ -898,7 +898,8 @@ mod watching {
         assert!(!super::watches_head(&s, "o/r", "sloppod/1234abcd-fix"));
         // A granted branch, such as Renovate's, is pushed to outside sloppod too.
         assert!(super::watches_head(&s, "o/r", "renovate/rust-1.x"));
-        // Where the session names its branches, one it asked for as new is its own; one that was there already isn't.
+        // Where the session names its branches, every branch is watched, even one it asked for as new: the user pushes
+        // to it on GitHub too.
         let s = session(vec![
             Grant::new(
                 "repo",
@@ -914,7 +915,7 @@ mod watching {
             ),
             renovate,
         ]);
-        assert!(!super::watches_head(&s, "o/r", "feat/x"));
+        assert!(super::watches_head(&s, "o/r", "feat/x"));
         assert!(super::watches_head(&s, "o/r", "feat/y"));
         assert!(super::watches_head(&s, "o/r", "renovate/rust-1.x"));
     }

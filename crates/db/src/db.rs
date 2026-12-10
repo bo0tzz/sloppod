@@ -3103,9 +3103,10 @@ pub async fn replace_branch_grant(
 }
 
 /// Another session that holds a live grant of `branch` on `repo` and isn't archived, if one does: where sessions name
-/// their own branches, a branch is one session's (ADR 2, 2026-12-10).
+/// their own branches, a branch is one session's (ADR 2, 2026-12-10). A session's parent or child doesn't count, so a
+/// parent can be granted the branch its sub-session reports its work on.
 pub async fn branch_holder(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     session: Uuid,
     repo: &str,
     branch: &str,
@@ -3114,13 +3115,26 @@ pub async fn branch_holder(
         "select g.session_id from session_grants g join sessions s on s.id = g.session_id \
          where g.session_id <> $1 and g.capability = 'branch' and lower(g.params->>'repo') = lower($2) \
          and g.params->>'branch' = $3 and (g.expires_at is null or g.expires_at > now()) \
-         and s.archived_at is null order by g.session_id limit 1",
+         and s.archived_at is null and s.parent_id is distinct from $1 \
+         and s.id is distinct from (select parent_id from sessions where id = $1) \
+         order by g.session_id limit 1",
     )
     .bind(session)
     .bind(repo)
     .bind(branch)
     .fetch_optional(db)
     .await
+}
+
+/// What granting a session a branch came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BranchGranted {
+    Granted,
+    /// The session holds that branch already, however the requests for it raced.
+    Held,
+    /// Another session holds it ([`branch_holder`]), checked under a lock on the branch so two approvals can't both
+    /// grant it.
+    HeldElsewhere(Uuid),
 }
 
 /// Grants the session a branch (ADR 2, 2026-12-09), once: false if it holds that branch already, however the requests
@@ -3131,24 +3145,50 @@ pub async fn grant_branch(
     grant: &Grant,
     expires_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<bool> {
+    Ok(grant_branch_once(db, session, grant, expires_at, false).await? == BranchGranted::Granted)
+}
+
+/// [`grant_branch`], and with `exclusive` (where sessions name their branches, ADR 2, 2026-12-10), only if no other
+/// session holds the branch: the check and the grant are made under a transaction lock on the repository and branch.
+pub async fn grant_branch_once(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+    exclusive: bool,
+) -> sqlx::Result<BranchGranted> {
+    let (repo, branch) = (
+        grant.param("repo").unwrap_or_default(),
+        grant.param("branch").unwrap_or_default(),
+    );
     let mut tx = db.begin().await?;
+    if exclusive {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended(lower($1) || ' ' || $2, 0))")
+            .bind(repo)
+            .bind(branch)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(holder) = branch_holder(&mut *tx, session, repo, branch).await? {
+            return Ok(BranchGranted::HeldElsewhere(holder));
+        }
+    }
     sqlx::query(
         "delete from session_grants where session_id = $1 and capability = 'branch' \
          and lower(params->>'repo') = lower($2) and params->>'branch' = $3 and expires_at <= now()",
     )
     .bind(session)
-    .bind(grant.param("repo"))
-    .bind(grant.param("branch"))
+    .bind(repo)
+    .bind(branch)
     .execute(&mut *tx)
     .await?;
     let expires_at = expires_at.map(|at| at.to_rfc3339());
     match insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await {
         Ok(_) => {}
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(false),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(BranchGranted::Held),
         Err(e) => return Err(e),
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(BranchGranted::Granted)
 }
 
 pub async fn add_grant(db: &PgPool, session: Uuid, grant: &Grant) -> sqlx::Result<()> {
