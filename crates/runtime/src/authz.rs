@@ -382,7 +382,9 @@ impl AccessLogService for AccessLogs {
                     entries += logs.log_entry.len();
                     for entry in &logs.log_entry {
                         let samples = telemetry::samples(entry, &mut connections);
-                        if let Some(entry) = telemetry::describe(&samples) {
+                        if tracing::enabled!(tracing::Level::DEBUG)
+                            && let Some(entry) = telemetry::describe(&samples)
+                        {
                             tracing::debug!(%entry, "an egress request");
                         }
                         self.telemetry.logged(&samples);
