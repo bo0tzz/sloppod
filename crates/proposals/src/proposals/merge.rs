@@ -137,11 +137,11 @@ impl ProposalKind for Merge {
         payload: &Value,
     ) -> Result<Value> {
         let repo = payload["repo"].as_str().unwrap_or_default();
-        let RepoGrant { branch, .. } = target_repo(session, Some(repo))?;
+        let RepoGrant { repo, .. } = target_repo(session, Some(repo))?;
         let app = self.app(session, repo).await?;
         let mut result = set_to_merge(&app, &*self.pushes, payload, SETTLING).await?;
         let head = payload["head"].as_str().unwrap_or_default();
-        result["watch_head"] = json!(result["merged"] != true && watches_head(branch, head));
+        result["watch_head"] = json!(result["merged"] != true && watches_head(session, repo, head));
         Ok(result)
     }
 }
@@ -870,24 +870,64 @@ index 1111111..2222222 100644
     }
 }
 
-/// Whether a pull request set to merge from `head` is watched for pushes, given the session's own branch. Only the
-/// session's own branches are pushed to through sloppod alone, so only their pushes all go through the push guard,
-/// which turns auto-merge off and rechecks them. A branch granted to it (ADR 2, 2026-12-09), such as Renovate's, is
-/// pushed to on GitHub too, so it's watched like any other.
-fn watches_head(session_branch: &str, head: &str) -> bool {
-    !crate::github::names::is_session_branch(session_branch, head)
+/// Whether a pull request set to merge from `head` is watched for pushes. Only the session's session branch and those
+/// named after it ([`crate::github::names::is_guarded_branch`]) are pushed to through sloppod alone, so only their
+/// pushes all go through the push guard, which turns auto-merge off and rechecks them. A branch granted to it (ADR 2,
+/// 2026-12-09), such as Renovate's or one it named itself, is pushed to on GitHub too, so it's watched like any other.
+fn watches_head(session: &SessionContext, repo: &str, head: &str) -> bool {
+    !crate::github::names::is_guarded_branch(session, repo, head)
 }
 
 #[cfg(test)]
 mod watching {
+    use serde_json::json;
+    use sloppod_contracts::{Grant, SessionContext};
+
+    fn session(grants: Vec<Grant>) -> SessionContext {
+        SessionContext {
+            session_id: "s".into(),
+            owner: "dev".into(),
+            grants,
+            role: Default::default(),
+        }
+    }
+
     #[test]
     fn only_the_sessions_own_branches_go_unwatched() {
-        assert!(!super::watches_head("sloppod/1234abcd", "sloppod/1234abcd"));
-        assert!(!super::watches_head(
-            "sloppod/1234abcd",
-            "sloppod/1234abcd-fix"
-        ));
+        let renovate = Grant::new(
+            "branch",
+            json!({"repo": "o/r", "branch": "renovate/rust-1.x", "force": false, "pull": 3}),
+        );
+        let s = session(vec![
+            Grant::new(
+                "repo",
+                json!({"repo": "o/r", "access": "rw", "branch": "sloppod/1234abcd"}),
+            ),
+            renovate.clone(),
+        ]);
+        assert!(!super::watches_head(&s, "o/r", "sloppod/1234abcd"));
+        assert!(!super::watches_head(&s, "o/r", "sloppod/1234abcd-fix"));
         // A granted branch, such as Renovate's, is pushed to outside sloppod too.
-        assert!(super::watches_head("sloppod/1234abcd", "renovate/rust-1.x"));
+        assert!(super::watches_head(&s, "o/r", "renovate/rust-1.x"));
+        // Where the session names its branches, every branch is watched, even one it asked for as new: the user pushes
+        // to it on GitHub too.
+        let s = session(vec![
+            Grant::new(
+                "repo",
+                json!({"repo": "o/r", "access": "rw", "branches": "named"}),
+            ),
+            Grant::new(
+                "branch",
+                json!({"repo": "o/r", "branch": "feat/x", "force": false, "exists": false}),
+            ),
+            Grant::new(
+                "branch",
+                json!({"repo": "o/r", "branch": "feat/y", "force": false, "exists": true}),
+            ),
+            renovate,
+        ]);
+        assert!(super::watches_head(&s, "o/r", "feat/x"));
+        assert!(super::watches_head(&s, "o/r", "feat/y"));
+        assert!(super::watches_head(&s, "o/r", "renovate/rust-1.x"));
     }
 }

@@ -54,6 +54,31 @@ mod migration_tests {
         }
     }
 
+    /// `crates/db/latest-migration` names the newest migration. Every pull request that adds one changes that line,
+    /// so two open at once conflict in git, and the second can't merge until it's rebased on the first and these
+    /// tests have run on both. Without it, two pull requests that each passed CI against an older main merged with
+    /// one version between them (#811 and #818, both `20261210120000`).
+    #[test]
+    fn latest_migration_names_the_newest_migration() {
+        let newest = MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .max_by_key(|m| m.version)
+            .expect("there are migrations");
+        let newest = format!(
+            "{}_{}",
+            newest.version,
+            newest.description.replace(' ', "_")
+        );
+        let recorded = include_str!("../latest-migration").trim();
+        assert_eq!(
+            recorded, newest,
+            "crates/db/latest-migration must name the newest migration, `{newest}`. If you added a migration and \
+             that isn't it, rename yours to a timestamp later than `{newest}` and write your migration's name into \
+             the file instead; a new migration is always the newest"
+        );
+    }
+
     /// The migration that made `branch` a built-in renames an owner's own `branch` to a name that's free for them, and
     /// moves its grants, the grant requests for it and their standing approvals with it. It's run again here on rows
     /// made the way they were before it.
@@ -421,7 +446,7 @@ impl SessionRow {
                 .as_ref()
                 .map(|r| r.repo.to_owned())
                 .or(self.repo.clone()),
-            branch: repo.as_ref().map(|r| r.branch.to_owned()),
+            branch: repo.as_ref().and_then(|r| r.branch).map(str::to_owned),
             grants: self
                 .grants
                 .as_array()
@@ -2986,6 +3011,48 @@ pub async fn replace_branch_grant(
         == 1)
 }
 
+/// Another session that holds a live grant of `branch` on `repo`, can still push there (a live writable grant of `repo`)
+/// and isn't purged, if one does (an archived session still holds it, since it can be woken): where sessions name
+/// their own branches, a branch is one session's (ADR 2, 2026-12-10). With `named` (the asking session names its
+/// branches there) any holder counts; otherwise only one that names its branches there, whose branch it is. A
+/// session's parent or child doesn't count, so a parent can be granted the branch its sub-session reports its work on.
+pub async fn branch_holder(
+    db: impl sqlx::PgExecutor<'_>,
+    session: Uuid,
+    repo: &str,
+    branch: &str,
+    named: bool,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "select g.session_id from session_grants g join sessions s on s.id = g.session_id \
+         where g.session_id <> $1 and g.capability = 'branch' and lower(g.params->>'repo') = lower($2) \
+         and g.params->>'branch' = $3 and (g.expires_at is null or g.expires_at > now()) \
+         and s.purged_at is null and s.parent_id is distinct from $1 \
+         and s.id is distinct from (select parent_id from sessions where id = $1) \
+         and exists (select 1 from session_grants r where r.session_id = g.session_id \
+           and r.capability = 'repo' and lower(r.params->>'repo') = lower($2) and r.params->>'access' = 'rw' \
+           and (r.expires_at is null or r.expires_at > now()) and ($4 or r.params->>'branches' = 'named')) \
+         order by g.session_id limit 1",
+    )
+    .bind(session)
+    .bind(repo)
+    .bind(branch)
+    .bind(named)
+    .fetch_optional(db)
+    .await
+}
+
+/// What granting a session a branch came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BranchGranted {
+    Granted,
+    /// The session holds that branch already, however the requests for it raced.
+    Held,
+    /// Another session holds it ([`branch_holder`]), checked under a lock on the branch so two approvals can't both
+    /// grant it.
+    HeldElsewhere(Uuid),
+}
+
 /// Grants the session a branch (ADR 2, 2026-12-09), once: false if it holds that branch already, however the requests
 /// for it raced. A grant of it that has run out but wasn't swept yet makes way.
 pub async fn grant_branch(
@@ -2994,24 +3061,49 @@ pub async fn grant_branch(
     grant: &Grant,
     expires_at: Option<DateTime<Utc>>,
 ) -> sqlx::Result<bool> {
+    Ok(grant_branch_once(db, session, grant, expires_at, false).await? == BranchGranted::Granted)
+}
+
+/// [`grant_branch`], only if no other session holds the branch as [`branch_holder`] counts them (`named`: the session
+/// names its branches there, ADR 2, 2026-12-10). The check and the grant are made under a transaction lock on the
+/// repository and branch, so two approvals can't both grant it.
+pub async fn grant_branch_once(
+    db: &PgPool,
+    session: Uuid,
+    grant: &Grant,
+    expires_at: Option<DateTime<Utc>>,
+    named: bool,
+) -> sqlx::Result<BranchGranted> {
+    let (repo, branch) = (
+        grant.param("repo").unwrap_or_default(),
+        grant.param("branch").unwrap_or_default(),
+    );
     let mut tx = db.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended(lower($1) || ' ' || $2, 0))")
+        .bind(repo)
+        .bind(branch)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(holder) = branch_holder(&mut *tx, session, repo, branch, named).await? {
+        return Ok(BranchGranted::HeldElsewhere(holder));
+    }
     sqlx::query(
         "delete from session_grants where session_id = $1 and capability = 'branch' \
          and lower(params->>'repo') = lower($2) and params->>'branch' = $3 and expires_at <= now()",
     )
     .bind(session)
-    .bind(grant.param("repo"))
-    .bind(grant.param("branch"))
+    .bind(repo)
+    .bind(branch)
     .execute(&mut *tx)
     .await?;
     let expires_at = expires_at.map(|at| at.to_rfc3339());
     match insert_grant(&mut *tx, session, grant, expires_at.as_deref()).await {
         Ok(_) => {}
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(false),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Ok(BranchGranted::Held),
         Err(e) => return Err(e),
     }
     tx.commit().await?;
-    Ok(true)
+    Ok(BranchGranted::Granted)
 }
 
 /// Grants a session one host it reaches directly (a `host` grant), unless it holds that host already; says whether it

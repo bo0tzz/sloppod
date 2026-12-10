@@ -274,6 +274,7 @@
           capability: 'repo',
           params: { repo: row.repo },
           ...(row.credential ? { credential: row.credential } : {}),
+          ...(row.named ? { params: { repo: row.repo, branches: 'named' as const } } : {}),
         })),
       ...builtIns.map((capability) => ({ capability })),
       ...ownChosen.map((capability): StartingGrant => {
@@ -415,6 +416,7 @@
             }}
             onRepo={(id, repo) => changeRow(id, { repo })}
             onIdentity={(id, credential) => changeRow(id, { credential, repo: '' })}
+            onNamed={(id, named) => changeRow(id, { named })}
             onCapability={toggle}
             onOwn={toggleOwn}
             onGraph={toggleGraph}

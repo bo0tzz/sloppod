@@ -435,7 +435,7 @@ async fn launch_for(
             })
             .map(|grant| Repo {
                 clone_url: format!("https://github.com/{}.git", grant.repo),
-                branch: grant.branch.to_owned(),
+                branch: grant.branch.map(str::to_owned),
                 path: REPO_DIR.to_owned(),
                 commit: context
                     .session

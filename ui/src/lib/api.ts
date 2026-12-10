@@ -336,9 +336,10 @@ export type NewSession = {
 /** One grant of a starting set: a built-in offered, `repo` with its repository, or one of the user's own capabilities by name. */
 export type StartingGrant = {
   capability: string;
-  /** For `repo`, which repository; for `work`, which of the user's graphs, by id, and at which level (`track` if not
-   * given); for a server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
-  params?: { repo?: string; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
+  /** For `repo`, which repository, and `branches: 'named'` to have the session name its own branches there (ADR 2,
+   * 2026-12-10); for `work`, which of the user's graphs, by id, and at which level (`track` if not given); for a
+   * server a source offers, its reference, added as the user's under `capability` if it isn't yet. */
+  params?: { repo?: string; branches?: 'named'; graph?: string; level?: 'read' | 'track' | 'plan'; offered?: string };
   /** For `repo` only: one of the user's `github-user` tokens that reaches it, to act as them there; else the GitHub App. */
   credential?: string;
 };
@@ -700,7 +701,8 @@ export type MergePayload = {
   head_sha: string;
   reviewed_sha?: string;
 };
-export type RepoGrantPayload = { repo: string; reason: string; branch: string };
+/** `branches: 'named'`: the session names its own branches there, each granted by a person (ADR 2, 2026-12-10). */
+export type RepoGrantPayload = { repo: string; reason: string; branch: string; branches?: 'session' | 'named' };
 export type IssueDraft = { title: string; body: string; labels: string[] };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
 /** An update to an issue, or to a pull request: a pull request's `close` is just `true`, and it can be marked `ready`. */
