@@ -646,6 +646,7 @@ pub fn to_api(record: &ShownFile) -> api::ShownFile {
         content_type: record.content_type.clone(),
         read_at: record.read_at.to_rfc3339(),
         kept: record.kept,
+        pane: pane_type(&record.content_type).is_some(),
         created_at: record.created_at.to_rfc3339(),
         retracted_at: record.retracted_at.map(|t| t.to_rfc3339()),
         retraction_reason: record.retraction_reason.clone(),

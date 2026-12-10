@@ -3829,7 +3829,7 @@ test('a shown file that is not a raster image is a card with its name, size, typ
   const card = page.getByTestId('shown-card');
   await expect(card).toHaveAttribute('data-kind', 'file');
   await expect(card.getByTestId('shown-name')).toHaveText('report.pdf');
-  await expect(card.getByTestId('shown-meta')).toHaveText('27 B · application/pdf');
+  await expect(card.getByTestId('shown-meta')).toHaveText('584 B · application/pdf');
   await expect(card.locator('img')).toHaveCount(0);
   await expect(card.getByTestId('shown-download')).toHaveAttribute('href', /\/shown\/[0-9a-f-]+\?download$/);
   const download = page.waitForEvent('download');
@@ -3879,7 +3879,7 @@ test('without previews a shown image opens full size in a dialog, and a port say
 });
 
 test('a shown port opens in a sandboxed pane beside the chat', async ({ page }) => {
-  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.setViewportSize({ width: 1800, height: 900 });
   const id = await createSession(page, 'Show: :5173 Dev server');
   const card = page.locator('[data-testid="shown-card"][data-kind="port"]');
   await expect(card.getByTestId('shown-name')).toHaveText('Dev server');
@@ -3964,12 +3964,15 @@ test('a shown SVG opens in the pane, and says how old it is once parked', async 
   await expect(card.getByTestId('shown-meta')).toContainText('image/svg+xml');
   await card.getByTestId('shown-open').click();
   await expect(paneFrame(page).locator('#shape')).toHaveAttribute('fill', 'teal');
+  const live = await page.getByTestId('pane-frame').getAttribute('src');
   await expect(page.getByTestId('pane-as-of')).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Session actions' }).click();
   await page.getByRole('menuitem', { name: 'Park' }).click();
   await expect(phase(page)).toHaveAttribute('data-phase', 'parked');
   await expect(page.getByTestId('pane-as-of')).toContainText('as of');
+  // What's framed is loaded again, as the copy the line says it is.
+  await expect(page.getByTestId('pane-frame')).not.toHaveAttribute('src', live!);
   await expect(paneFrame(page).locator('#shape')).toBeVisible();
 });
 
@@ -4004,6 +4007,31 @@ test('the pane covers the chat on a narrow screen, and closes back to it', async
   await pane.getByRole('button', { name: 'Close the pane' }).click();
   await expect(pane).toHaveCount(0);
   await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
+});
+
+test('a shown file the files host would only send as an attachment offers a download, not the pane', async ({ page }) => {
+  await createSession(page, 'Show: out/data.bin');
+  const card = page.locator('[data-testid="shown-card"][data-kind="file"]');
+  await expect(card.getByTestId('shown-download')).toBeVisible();
+  await expect(card.getByTestId('shown-open')).toHaveCount(0);
+});
+
+test('the docked pane keeps to the room beside the chat, whatever width was kept', async ({ page }) => {
+  await page.goto('/');
+  await page.evaluate(() => localStorage.setItem('sloppod.pane.width', '5000'));
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await createSession(page, 'Show: out/page.html');
+  await page.locator('[data-testid="shown-card"][data-kind="file"]').getByTestId('shown-open').click();
+  const pane = page.getByTestId('pane');
+  await expect(pane).toHaveAttribute('data-docked', 'true');
+  const screen = (await page.getByTestId('session-screen').boundingBox())!;
+  const box = (await pane.boundingBox())!;
+  expect(box.x + box.width).toBeLessThanOrEqual(screen.x + screen.width + 1);
+  expect(screen.width - box.width).toBeGreaterThanOrEqual(480 - 1);
+  // Nor past it from the keyboard.
+  await page.getByTestId('pane-resize').focus();
+  for (let i = 0; i < 10; i++) await page.keyboard.press('Shift+ArrowLeft');
+  expect(screen.width - (await pane.boundingBox())!.width).toBeGreaterThanOrEqual(480 - 1);
 });
 
 test('a shown PDF opens in the pane, or in a new tab where the browser can not show it framed @firefox', async ({ page, context, browserName }) => {

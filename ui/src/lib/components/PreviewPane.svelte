@@ -20,12 +20,15 @@
     target,
     copy = false,
     docked,
+    room,
     onClose,
   }: {
     sessionId: string;
     target: PaneTarget;
     /** The session isn't running, so a file is served from its copy, as of when it was read. */
     copy?: boolean;
+    /** How wide it may be beside the chat, leaving the chat and a docked sidebar their room. */
+    room: number;
     /** Wide enough to sit beside the chat; otherwise it covers it. */
     docked: boolean;
     onClose: () => void;
@@ -70,35 +73,47 @@
     }
   }
 
-  /** What it shows: a newer copy of the same record (read again, retitled) isn't something else to load. */
-  const key = $derived(target.kind === 'port' ? `port:${target.port.id}` : `file:${target.file.id}`);
+  /** What it shows: a newer copy of the same record (read again, retitled) isn't something else to load. The session
+   * going up or down is, so that what's framed is what the "as of" line says it is: live, or the copy. */
+  const key = $derived(`${target.kind === 'port' ? `port:${target.port.id}` : `file:${target.file.id}`}:${copy}`);
   // Loaded again whenever it's pointed at something else.
   $effect(() => {
     void key;
     untrack(() => void load());
   });
 
+  /**
+   * Opens what the pane shows in a new tab, with a login of its own. The tab is opened at once, while the click still
+   * counts as the user's (a popup blocker wants that), cut off from this page, and sent to the login once it's minted.
+   */
   async function openInTab() {
+    const tab = window.open('about:blank', '_blank');
+    if (tab) tab.opener = null;
     try {
-      window.open(await login(), '_blank', 'noopener,noreferrer');
+      const url = await login();
+      if (tab) tab.location.href = url;
+      else window.open(url, '_blank', 'noopener,noreferrer');
     } catch (e) {
+      tab?.close();
       error = e instanceof Error ? e.message : String(e);
     }
   }
+
+  /** How wide it is: what the user chose, within the room there is beside the chat now. */
+  const shownWidth = $derived(Math.round(Math.min(Math.max(width, MIN_WIDTH), Math.max(room, MIN_WIDTH))));
 
   function startResize(event: PointerEvent) {
     const handle = event.currentTarget as HTMLElement;
     handle.setPointerCapture(event.pointerId);
     const startX = event.clientX;
-    const startWidth = width;
+    const startWidth = shownWidth;
     const move = (e: PointerEvent) => {
-      const room = (handle.parentElement?.parentElement?.clientWidth ?? window.innerWidth) - MIN_WIDTH;
-      width = Math.round(Math.min(Math.max(startWidth + startX - e.clientX, MIN_WIDTH), Math.max(room, MIN_WIDTH)));
+      width = Math.min(Math.max(startWidth + startX - e.clientX, MIN_WIDTH), Math.max(room, MIN_WIDTH));
     };
     const up = () => {
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('pointerup', up);
-      writeStored(WIDTH_KEY, String(width));
+      writeStored(WIDTH_KEY, String(Math.round(width)));
     };
     handle.addEventListener('pointermove', move);
     handle.addEventListener('pointerup', up);
@@ -106,11 +121,11 @@
 
   function resizeByKey(event: KeyboardEvent) {
     const step = event.shiftKey ? 80 : 20;
-    if (event.key === 'ArrowLeft') width += step;
-    else if (event.key === 'ArrowRight') width = Math.max(MIN_WIDTH, width - step);
+    if (event.key === 'ArrowLeft') width = Math.min(shownWidth + step, Math.max(room, MIN_WIDTH));
+    else if (event.key === 'ArrowRight') width = Math.max(MIN_WIDTH, shownWidth - step);
     else return;
     event.preventDefault();
-    writeStored(WIDTH_KEY, String(width));
+    writeStored(WIDTH_KEY, String(Math.round(width)));
   }
 </script>
 
@@ -119,7 +134,7 @@
     'bg-light flex min-h-0 flex-col',
     docked ? 'border-light-200 relative shrink-0 border-s' : 'absolute inset-0 z-20',
   ]}
-  style:width={docked ? `${width}px` : undefined}
+  style:width={docked ? `${shownWidth}px` : undefined}
   aria-label="Pane: {title}"
   data-testid="pane"
   data-docked={docked ? 'true' : 'false'}
@@ -132,7 +147,7 @@
       role="separator"
       aria-orientation="vertical"
       aria-label="Resize the pane"
-      aria-valuenow={width}
+      aria-valuenow={shownWidth}
       tabindex="0"
       onpointerdown={startResize}
       onkeydown={resizeByKey}

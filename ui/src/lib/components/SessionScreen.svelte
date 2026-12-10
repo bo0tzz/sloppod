@@ -190,6 +190,8 @@
   const ports = $derived(shownPorts(view.shown));
   // Beside the chat when there's room for both, over it otherwise.
   const paneDocked = $derived(width >= 900);
+  /** What the pane may take beside the chat: all but 480 px for the chat, and the docked sidebar's 384 (`w-96`). */
+  const paneRoom = $derived(width - 480 - (sidebarOpen && docked ? 384 : 0));
   let foldChoice = $state<boolean | null>(null);
   $effect(() => {
     if (!waiting) foldChoice = null;
@@ -1150,7 +1152,7 @@
         {/if}
       </div>
       {#if paneTarget && openShown}
-        <PreviewPane sessionId={id} target={paneTarget} copy={copies} docked={paneDocked} onClose={() => (paneId = null)} />
+        <PreviewPane sessionId={id} target={paneTarget} copy={copies} docked={paneDocked} room={paneRoom} onClose={() => (paneId = null)} />
       {/if}
       {#if sidebarOpen}
         <SessionSidebar

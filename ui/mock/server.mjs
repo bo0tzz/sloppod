@@ -1876,6 +1876,28 @@ function publicProposal(proposal) {
 /** A one-pixel PNG: what the mock's shown images are. */
 const SHOWN_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
 
+/** A valid one-page PDF that says "Hello PDF", for the PDF viewer to render. */
+function onePagePdf() {
+  const text = 'BT /F1 24 Tf 40 100 Td (Hello PDF) Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, i) => {
+    const at = pdf.length;
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return at;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf);
+}
+
 /** What the mock's shown files hold, by extension: a page whose script says whether it reached the UI, an SVG, or text. */
 function shownContent(name) {
   if (name.endsWith('.png')) return { type: 'image/png', bytes: SHOWN_PNG };
@@ -1889,8 +1911,8 @@ catch (e) { document.getElementById('parent').textContent = 'blocked'; }</script
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect id="shape" width="120" height="60" fill="teal"/></svg>`;
     return { type: 'image/svg+xml', bytes: Buffer.from(svg) };
   }
-  const type = name.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream';
-  return { type, bytes: Buffer.from(`The contents of ${name}\n`) };
+  if (name.endsWith('.pdf')) return { type: 'application/pdf', bytes: onePagePdf() };
+  return { type: 'application/octet-stream', bytes: Buffer.from(`The contents of ${name}\n`) };
 }
 
 /** The agent's `show_user {port}`: a record per session and port while it isn't retracted. */
@@ -1913,6 +1935,8 @@ function createShown(session, path) {
     content_type: type,
     read_at: now(),
     kept: true,
+    // As the runtime decides: what the files host shows, rather than sending as an attachment.
+    pane: type !== 'application/octet-stream',
   });
   shownFiles.set(file.id, file);
   shownBytes.set(file.id, bytes);

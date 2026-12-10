@@ -21,6 +21,13 @@ pub async fn serve(previews: &Previews, login: &Login, request: Request) -> Resp
     let Some((id, name)) = named(request.uri().path()) else {
         return not_here(login);
     };
+    // The name is the record's own, checked before any read: a page's links to files beside it name its shown id, and
+    // each would otherwise read the page again.
+    match sloppod_db::shown::get(&previews.0.db, login.session_id, id).await {
+        Ok(Some(record)) if record.path.rsplit('/').next() == Some(name.as_str()) => {}
+        Ok(_) => return not_here(login),
+        Err(e) => return super::failed(e),
+    }
     let shown = &previews.0.shown;
     let served = match shown
         .open(&login.owner, login.session_id, id, Serve::Pane)
@@ -44,10 +51,6 @@ pub async fn serve(previews: &Previews, login: &Login, request: Request) -> Resp
             );
         }
     };
-    // The name is the record's own, so a page's links to files beside it don't come back as the page itself.
-    if served.record.path.rsplit('/').next() != Some(name.as_str()) {
-        return not_here(login);
-    }
     previews.touch(login.session_id).await;
     let mut response = respond_with(served, Serve::Pane, &proxy::policy(&login.ui_origin));
     response.headers_mut().insert(

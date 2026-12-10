@@ -40,6 +40,7 @@ impl Pods for FakePods {
 #[derive(Default)]
 struct FakeFiles {
     files: Mutex<HashMap<String, Vec<u8>>>,
+    reads: AtomicUsize,
 }
 
 #[async_trait]
@@ -50,6 +51,7 @@ impl crate::shown::Pods for FakeFiles {
         path: &str,
         _unless: Option<sloppod_protocol::link::FileStamp>,
     ) -> Result<crate::shown::Live, crate::shown::Unread> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         let Some(bytes) = self.lock().get(path).cloned() else {
             return Err(crate::shown::Unread::Failed(format!(
                 "{path} doesn't exist"
@@ -1080,8 +1082,11 @@ async fn the_files_host_serves_each_shown_file_with_its_type_and_the_preview_pol
     );
 
     // Only the file itself: a page's links to files beside it, or another name, find nothing.
+    let reads = s.files.reads.load(Ordering::SeqCst);
     let beside = s.get(&host, &format!("/{html}/style.css"), &cookie).await;
     assert_eq!(beside.status(), StatusCode::NOT_FOUND);
+    // Refused before the page is read again for it.
+    assert_eq!(s.files.reads.load(Ordering::SeqCst), reads);
     let unknown = s
         .get(&host, &format!("/{}/page.html", Uuid::new_v4()), &cookie)
         .await;

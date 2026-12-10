@@ -588,6 +588,10 @@ pub mod api {
         pub read_at: String,
         /// Whether a copy is kept to serve while the pod is down: not for a file over 25 MB, nor once retracted.
         pub kept: bool,
+        /// Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment:
+        /// only those open in the pane.
+        #[serde(default)]
+        pub pane: bool,
         pub created_at: String,
         /// When the agent took it back: its routes answer 410, and the card stays with the reason.
         #[serde(default, skip_serializing_if = "Option::is_none")]

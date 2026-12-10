@@ -97,7 +97,7 @@
       <p class="text-sm" data-testid="shown-unavailable">It can't be shown now.</p>
     {/if}
     <div class="flex flex-wrap gap-4">
-      {#if onOpen && !image}
+      {#if onOpen && !image && file.pane}
         <button
           type="button"
           class="text-primary flex items-center gap-1 text-sm"
