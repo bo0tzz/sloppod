@@ -1,0 +1,72 @@
+# The session pods: in-cluster config whose ca.crt is the spike's CA and whose token is a placeholder. `proxied` runs
+# on the worker, so the API server is a remote node to it; `proxied-cp` on the control plane, where it's the host.
+# `direct` has a real token and reaches the API server without the listener, for the baseline.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: proxied
+  namespace: sessions
+  labels: {role: proxied}
+spec:
+  nodeSelector: {kubernetes.io/hostname: kube-spike-worker}
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  containers:
+    - name: c
+      image: alpine:3.22
+      command: [sleep, infinity]
+      volumeMounts:
+        - {name: sa, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+  volumes:
+    - name: sa
+      configMap: {name: in-cluster}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: proxied-cp
+  namespace: sessions
+  labels: {role: proxied}
+spec:
+  nodeSelector: {kubernetes.io/hostname: kube-spike-control-plane}
+  tolerations: [{operator: Exists}]
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  containers:
+    - name: c
+      image: alpine:3.22
+      command: [sleep, infinity]
+      volumeMounts:
+        - {name: sa, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+  volumes:
+    - name: sa
+      configMap: {name: in-cluster}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: direct
+  namespace: sessions
+  labels: {role: direct}
+spec:
+  nodeSelector: {kubernetes.io/hostname: kube-spike-worker}
+  serviceAccountName: session-a
+  enableServiceLinks: false
+  containers:
+    - name: c
+      image: alpine:3.22
+      command: [sleep, infinity]
+---
+# What the session works on: logs every second, serves HTTP on 8080, reads stdin for attach.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ticker
+  namespace: app
+spec:
+  nodeSelector: {kubernetes.io/hostname: kube-spike-worker}
+  containers:
+    - name: ticker
+      image: busybox:1.37
+      stdin: true
+      command: [sh, -c, 'mkdir -p /www && echo hello-from-ticker > /www/index.html && httpd -p 8080 -h /www && while true; do date; sleep 1; done']

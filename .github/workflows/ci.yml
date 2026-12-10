@@ -1,275 +1,41 @@
+# Spike branch only (#585): CI runs nothing but the kube API spike. Never merged.
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
-# A new push to a PR cancels its previous run; every other run gets its own group, so none is cancelled or
-# dropped from the queue.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
-  # Decides which of the other jobs a change needs. Skipping per job, not with a top-level `paths` filter, keeps the
-  # required checks reporting: a skipped job counts as passing, a workflow that never starts waits forever. Pushes to
-  # main run everything. If this job fails the others run anyway (their conditions test for "false", not "true"), so a
-  # broken scope never lets a change through unchecked. The patterns list what each job depends on, so a path a job starts reading has to be added.
-  changes:
+  kube-spike:
     runs-on: ubuntu-latest
-    outputs:
-      rust: ${{ steps.scope.outputs.rust }}
-      ui: ${{ steps.scope.outputs.ui }}
-      images: ${{ steps.scope.outputs.images }}
-      e2e: ${{ steps.scope.outputs.e2e }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - id: scope
-        run: |
-          # On a pull request HEAD is its merge into the base, so the first parent is the base. Renames count as a
-          # delete and an add, so moving a file out of a directory still counts as touching it. The paths are read
-          # NUL-delimited and raw: without -z git quotes names with non-ASCII or special characters, which the
-          # anchored patterns would miss.
-          files="$RUNNER_TEMP/files"
-          everything=
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git diff -z --no-renames --name-only HEAD^1 HEAD > "$files"
-          else
-            everything=1
-          fi
-          scope() {
-            if [ -n "$everything" ] || grep -Ezq "$2" "$files"; then
-              echo "$1=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "$1=false" >> "$GITHUB_OUTPUT"
-            fi
-          }
-          common='mise\.(toml|lock)|\.github/workflows/ci\.yml'
-          rust='crates/|Cargo\.(toml|lock)|rust-toolchain\.toml'
-          scope rust "^($rust|dev/with-db\.sh|dev/pgvector\.sh|$common)"
-          scope ui "^(ui/|$common)"
-          scope images "^($rust|ui/|charts/|Containerfile|\.dockerignore|\.github/workflows/publish\.yml|dev/|$common)"
-          scope e2e "^($rust|charts/|Containerfile|\.dockerignore|dev/|$common)"
-
-  check:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
-    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: mise exec -- dev/pgvector.sh
-      - run: mise run check
+        with:
+          install_args: helm kind kubectl
+      - name: Install the flux CLI
         env:
-          SLOPPOD_TEST_PGVECTOR: "1"
-
-  ui-check:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ui
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
-        with:
-          install_args: node go sops
-      - run: npm ci
-      - run: npm run check
-      # The sops sealer's browser half (ADR 36), tested natively against the real sops.
-      - run: test -z "$(gofmt -l .)" && go vet ./... && go test ./...
-        working-directory: ui/sealers/sops
-
-  # The end-to-end tests are most of CI's wall-clock time, so they run in shards, each with four workers that have a
-  # mock runtime each (ui/tests/fixtures.ts).
-  e2e:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5]
-    defaults:
-      run:
-        working-directory: ui
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
-        with:
-          install_args: node go sops
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      # The scripts build the page the way the tests expect it — with a build of its own (`SLOPPOD_BUILD=e2e`) — so CI
-      # and a developer's run can't drift (#448).
-      - run: npm run test:e2e -- --shard=${{ matrix.shard }}/5
-
-  # The scrolling tests again in Firefox, which the chat is read in: its scroll and resize timing differ from Chromium's.
-  e2e-firefox:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.ui != 'false' }}
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ui
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
-        with:
-          install_args: node
-      - run: npm ci
-      - run: npx playwright install --with-deps firefox
-      - run: npm run test:e2e:firefox
-
-  # The one check to require for the UI: it keeps the name `ui`, and passes when the jobs above were skipped.
-  ui:
-    needs: [changes, ui-check, e2e, e2e-firefox]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
-          [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = false ]
-
-  # Catches a broken Containerfile before merge instead of in the publish after it. Both images in one job, as in
-  # publish.yml, from its cache. Nothing is written back: a pull request's cache entries are only visible to that pull
-  # request, and would crowd main's out of the cache.
-  # When the runtime, chart or images change, it then runs dev/e2e.sh on the images it built, in dev/up.sh's kind
-  # cluster against a scripted model (#477). The cluster comes up while the images build; building them again in a
-  # job of their own would take longer than that.
-  images:
-    needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.images != 'false' }}
-    runs-on: ubuntu-latest
-    # A pull request only reads main's build cache, so one that changes the cargo-chef recipe (a new crate or dependency)
-    # cooks every dependency cold: #740 took 29 minutes, #743 ran out at 30.
-    timeout-minutes: 40
-    env:
-      E2E: ${{ needs.changes.outputs.e2e != 'false' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
-        with:
-          install_args: helm kind kubectl node
-      - name: Start the kind cluster
-        if: env.E2E == 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/flux"
+          gh release download -R fluxcd/flux2 --pattern '*_linux_amd64.tar.gz' -O - | tar -xz -C "$RUNNER_TEMP/flux"
+          echo "$RUNNER_TEMP/flux" >> "$GITHUB_PATH"
+      - name: Spike
         env:
-          SLOPPOD_KIND_MEMORY: 10g
-        run: |
-          # In the background, with its output in a file: the step ends while it runs.
-          nohup sh -c 'dev/up.sh > "$RUNNER_TEMP/up.log" 2>&1; echo $? > "$RUNNER_TEMP/up.status"' > /dev/null 2>&1 &
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build the runtime image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Containerfile
-          target: runtime
-          # Loaded, so the next step can look inside it, and dev/deploy.sh load it into the cluster.
-          load: true
-          tags: |
-            sloppod:build-check
-            ghcr.io/bo0tzz/sloppod:dev
-          build-args: SLOPPOD_BUILD=build-check
-          cache-from: |
-            type=gha,scope=runtime
-            type=gha,scope=session
-      # The runtime reports the build its image carries, and the UI the image serves was baked with the same value, so a
-      # page can tell when the runtime behind it has moved on (#448). The chart sets neither: they come from one place.
-      - name: The runtime and the UI it serves name the same build
-        run: |
-          docker run --rm --entrypoint sh sloppod:build-check -c '[ "$SLOPPOD_BUILD" = build-check ]'
-          docker run --rm --entrypoint sh sloppod:build-check -c 'grep -rq build-check /usr/share/sloppod/ui'
-      # The chart leaves the runtime's build to its image (#448): an image tag or app version that differs from the
-      # image's build must not relabel it, or a page would show a dot that reloading never clears.
-      - name: The chart leaves the runtime's build to its image
-        run: |
-          out=$(helm template charts/sloppod --set image.tag=v0.0.0 --set session.image.tag=v0.0.0 \
-            --set database.existingSecret=db --set masterKey.existingSecret=key \
-            --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3)
-          if grep -q 'name: SLOPPOD_BUILD' <<< "$out"; then exit 1; fi
-      # A bucket is required, like the database (ADR 34): the chart doesn't render without either half of it.
-      - name: The chart requires a bucket
-        run: |
-          for half in blobs.s3.bucket=b blobs.s3.existingSecret=s3; do
-            if out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key \
-              --set "$half" 2>&1); then
-              echo "rendered with only $half"; exit 1
-            fi
-            grep -q "blobs.s3.bucket and blobs.s3.existingSecret are required" <<< "$out"
-          done
-      # The dashboards' JSON and the rules' names are checked by the runtime's tests (#563); this renders them.
-      - name: The chart renders its dashboards and alert rules
-        run: |
-          for kind in VMRule PrometheusRule; do
-            out=$(helm template charts/sloppod --set database.existingSecret=db --set masterKey.existingSecret=key \
-              --set blobs.s3.bucket=b --set blobs.s3.existingSecret=s3 \
-              --set telemetry.dashboards.enabled=true --set telemetry.alerts.enabled=true \
-              --set telemetry.alerts.kind=$kind)
-            [ "$(grep -c 'grafana_dashboard: "1"' <<< "$out")" = 3 ]
-            grep -q "^kind: $kind$" <<< "$out"
-          done
-      - name: Build the session image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Containerfile
-          target: session
-          load: ${{ env.E2E == 'true' }}
-          tags: ghcr.io/bo0tzz/sloppod-session:dev
-          cache-from: |
-            type=gha,scope=runtime
-            type=gha,scope=session
-      - name: Build sloppodctl
-        if: env.E2E == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Containerfile
-          target: cli
-          outputs: type=local,dest=${{ runner.temp }}/cli
-          cache-from: |
-            type=gha,scope=runtime
-            type=gha,scope=session
-      - name: Deploy to the kind cluster
-        if: env.E2E == 'true'
-        env:
-          SLOPPOD_DEV_BUILT: 1
-        run: |
-          while [ ! -f "$RUNNER_TEMP/up.status" ]; do sleep 5; done
-          cat "$RUNNER_TEMP/up.log"
-          [ "$(cat "$RUNNER_TEMP/up.status")" = 0 ]
-          dev/deploy.sh
-      # The preview step's browser half (dev/e2e-browser.mjs) runs the UI's Playwright.
-      - name: Install Playwright's Chromium
-        if: env.E2E == 'true'
-        working-directory: ui
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
-      - name: End-to-end tests
-        if: env.E2E == 'true'
-        env:
-          SLOPPODCTL: ${{ runner.temp }}/cli/sloppodctl
-          SLOPPOD_E2E_BROWSER: 1
-        run: dev/e2e.sh
+          SPIKE_OUT: ${{ runner.temp }}/spike
+        run: dev/spikes/kube-api/run.sh
       - name: What the cluster was doing
-        if: failure() && env.E2E == 'true'
+        if: always()
         run: |
-          k() { kubectl --context kind-sloppod "$@"; }
-          k get pods -A -o wide
-          k -n sloppod get events --sort-by=.lastTimestamp | tail -50
-          k -n sloppod logs deploy/sloppod --tail=300 --all-containers || true
-          k -n sloppod logs deploy/sloppod --tail=100 --previous || true
-          k -n sloppod logs deploy/mock-model --tail=200 || true
-          k -n sloppod get ciliumnetworkpolicies,ciliumenvoyconfigs -o yaml || true
-          for pod in $(k -n sloppod get pods -o name | grep -v -e mock-model -e postgres -e 'pod/sloppod-[a-z0-9]*-[a-z0-9]*$'); do
-            echo "== $pod"; k -n sloppod logs "$pod" --tail=200 --all-containers || true
-          done
+          k() { kubectl --context kind-kube-spike "$@"; }
+          k get pods -A -o wide || true
+          k -n sessions get cnp,cec -o yaml | grep -v inline_string || true
+          k -n kube-system logs ds/cilium -c cilium-agent --tail=200 | grep -i -e envoy -e error -e warn | tail -80 || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: spike
+          path: ${{ runner.temp }}/spike

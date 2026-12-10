@@ -1,0 +1,28 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: proxied
+  namespace: sessions
+spec:
+  endpointSelector: {matchLabels: {role: proxied}}
+  enableDefaultDeny: {egress: true, ingress: true}
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports: [{port: "6443", protocol: TCP}, {port: "443", protocol: TCP}]
+          listener:
+            envoyConfig: {kind: CiliumEnvoyConfig, name: spike-kube}
+            name: spike-kube
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: direct
+  namespace: sessions
+spec:
+  endpointSelector: {matchLabels: {role: direct}}
+  enableDefaultDeny: {egress: true, ingress: true}
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports: [{port: "6443", protocol: TCP}, {port: "443", protocol: TCP}]
