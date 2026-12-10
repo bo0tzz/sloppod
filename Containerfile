@@ -33,7 +33,7 @@ WORKDIR /src
 COPY ui/sealers ui/sealers
 RUN ui/sealers/sops/build.sh /out
 
-FROM node:24.22.1-trixie-slim AS ui
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS ui
 WORKDIR /ui
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci
@@ -64,7 +64,7 @@ ARG MEMINI_VERSION=v0.7.42
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
     && git clone --depth 1 --branch ${MEMINI_VERSION} https://github.com/eleboucher/memini /memini
 
-FROM node:24.22.1-trixie-slim AS session
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS session
 ARG MISE_VERSION=2026.12.4
 ARG MISE_SHA256=afd33f0ecd6682a1760541af388d3b3edb005b7b225193af87221cba0bc45128
 ARG ADAPTER_VERSION=0.115.1
