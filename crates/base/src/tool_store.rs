@@ -136,8 +136,11 @@ impl Installer {
         }
     }
 
-    /// Runs one installer on `job`, and gives its log once it has finished.
+    /// Runs one installer on `job`, and gives its log once it has finished. The caller holds the store's lock, but an
+    /// installer an earlier runtime started can outlive that runtime and its lock, so the installers left over are
+    /// waited out first; and this one's pod is gone before it returns, so the lock outlives it.
     pub async fn run(&self, job: &str) -> Result<String> {
+        self.settle().await?;
         let name = format!(
             "sloppod-tool-install-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -149,10 +152,46 @@ impl Installer {
             .await
             .map_err(err)?;
         let result = self.wait(&name).await;
-        if let Err(e) = self.jobs.delete(&name, &DeleteParams::background()).await {
-            tracing::warn!(job = %name, error = %e, "deleting a finished tool installer");
+        if let Err(e) = self.settle().await {
+            tracing::warn!(job = %name, error = %e, "waiting for a tool installer to stop");
         }
         result
+    }
+
+    /// Waits until no installer runs: deletes each installer Job that has finished (its deadline stops one that
+    /// doesn't), with its pod, and waits for their pods to be gone.
+    async fn settle(&self) -> Result<()> {
+        let selector =
+            ListParams::default().labels(&format!("app.kubernetes.io/component={COMPONENT}"));
+        let started = tokio::time::Instant::now();
+        loop {
+            let jobs = self.jobs.list(&selector).await.map_err(err)?;
+            let mut running = false;
+            for job in &jobs.items {
+                if !finished(job) {
+                    running = true;
+                    continue;
+                }
+                let Some(name) = &job.metadata.name else {
+                    continue;
+                };
+                if job.metadata.deletion_timestamp.is_none() {
+                    match self.jobs.delete(name, &DeleteParams::foreground()).await {
+                        Ok(_) => {}
+                        Err(kube::Error::Api(e)) if e.code == 404 => {}
+                        Err(e) => return Err(err(e)),
+                    }
+                }
+            }
+            let pods = self.pods.list(&selector).await.map_err(err)?;
+            if !running && pods.items.is_empty() {
+                return Ok(());
+            }
+            if started.elapsed() > DEADLINE + Duration::from_secs(5 * 60) {
+                return Err(err("an earlier tool installer is still running"));
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     async fn wait(&self, name: &str) -> Result<String> {
@@ -201,6 +240,18 @@ impl Installer {
     }
 }
 
+/// Whether an installer Job has finished, either way.
+fn finished(job: &Job) -> bool {
+    let status = job.status.clone().unwrap_or_default();
+    status.succeeded.unwrap_or(0) > 0
+        || status.failed.unwrap_or(0) > 0
+        || status
+            .conditions
+            .unwrap_or_default()
+            .iter()
+            .any(|c| (c.type_ == "Complete" || c.type_ == "Failed") && c.status == "True")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +264,19 @@ mod tests {
             pull_policy: "IfNotPresent".into(),
             service_account: "sloppod-session".into(),
         }
+    }
+
+    #[test]
+    fn a_job_has_finished_once_it_succeeded_failed_or_ran_out_of_time() {
+        let job = |status: serde_json::Value| -> Job {
+            serde_json::from_value(json!({"metadata": {"name": "j"}, "status": status})).unwrap()
+        };
+        assert!(!finished(&job(json!({"active": 1}))));
+        assert!(finished(&job(json!({"succeeded": 1}))));
+        assert!(finished(&job(json!({"failed": 1}))));
+        assert!(finished(&job(
+            json!({"conditions": [{"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}]})
+        )));
     }
 
     #[test]

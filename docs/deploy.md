@@ -492,7 +492,7 @@ toolStore:
     size: 20Gi                    # the installer's own download cache, on the same class
 ```
 
-The chart then makes both claims and grants the runtime `get`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
+The chart then makes both claims and grants the runtime `get`, `list`, `create` and `delete` on Jobs and `get` on `pods/log` in its namespace, where it reads each installer's answer.
 If the namespace has default-deny policies, allow the installer's pods (`app.kubernetes.io/component: sloppod-tool-installer`) egress to the internet over HTTPS: GitHub, the tools' download hosts (e.g. `nodejs.org`, `static.rust-lang.org`) and mise's aqua registry.
 
 ## What a session keeps

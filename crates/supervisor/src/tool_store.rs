@@ -324,6 +324,18 @@ async fn install_one(
         return Err((Refusal::LockDisagrees, differs.join("; ")));
     }
 
+    // The installer's own download is what a tool's checksum comes from where its release publishes none, so one
+    // without a checksum wasn't hashed at all; rustup checks rust's against its channel manifest.
+    if mine.backend != RUST && (mine.url.is_none() || mine.checksum.is_none()) {
+        return Err((
+            Refusal::Failed,
+            format!(
+                "the installer's own lock has no download and checksum for it on {}",
+                job.platform
+            ),
+        ));
+    }
+
     let record_path = store.record(&mine);
     let record = json!({"url": mine.url, "checksum": mine.checksum});
     let result = match std::fs::read(&record_path) {
@@ -347,8 +359,25 @@ async fn install_one(
             ToolResult::InStore
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Recorded first, so an install cut short is still known by what it was installed from.
-            write_record(&record_path, &record).map_err(|e| (Refusal::Failed, e))?;
+            // What an install is from is recorded as pending first, and as the entry's record only once mise has
+            // finished: a pending one left behind is an install cut short (a deadline, an eviction), whose leftovers
+            // go before it's installed again.
+            let pending = record_path.with_extension("pending");
+            if pending.exists() {
+                let spec = format!("{}@{}", mine.backend, mine.version);
+                if let Err(e) = runner
+                    .run(
+                        &store.work,
+                        Path::new("mise"),
+                        &["uninstall", &spec],
+                        &mise_env(&store.work, false),
+                    )
+                    .await
+                {
+                    eprintln!("removing what an earlier install of {spec} left: {e}");
+                }
+            }
+            write_record(&pending, &record).map_err(|e| (Refusal::Failed, e))?;
             let config = toml::to_string(&toml::Table::from_iter([(
                 "tools".to_owned(),
                 toml::Value::Table(toml::Table::from_iter([(
@@ -358,7 +387,7 @@ async fn install_one(
             )]))
             .map_err(|e| (Refusal::Failed, e.to_string()))?;
             write_work(store, &config, Some(&single)).map_err(|e| (Refusal::Failed, e))?;
-            if let Err(e) = runner
+            runner
                 .run(
                     &store.work,
                     Path::new("mise"),
@@ -366,10 +395,9 @@ async fn install_one(
                     &mise_env(&store.work, true),
                 )
                 .await
-            {
-                let _ = std::fs::remove_file(&record_path);
-                return Err((Refusal::Failed, e));
-            }
+                .map_err(|e| (Refusal::Failed, e))?;
+            std::fs::rename(&pending, &record_path)
+                .map_err(|e| (Refusal::Failed, format!("recording the store's entry: {e}")))?;
             ToolResult::Installed
         }
         Err(e) => return Err((Refusal::Failed, format!("reading the store's record: {e}"))),
@@ -674,17 +702,46 @@ backend = "core:rust"
     }
 
     #[tokio::test]
-    async fn a_failed_install_is_said_and_leaves_no_record() {
+    async fn an_install_cut_short_is_cleared_and_installed_again_not_served() {
         let store = store();
         let mut fake = Fake::new(OWN);
         fake.failing.push("aqua:jqlang/jq".into());
         let out = install(&job(vec![jq(), gh()]), &store, &fake, "linux-x64").await;
         assert_eq!(reason(&out[0]), Refusal::Failed);
         assert_eq!(out[1].result, ToolResult::Installed);
-        assert!(!store.record(&jq().entry).exists());
-        // Tried again once it downloads.
-        let out = install(&job(vec![jq()]), &store, &Fake::new(OWN), "linux-x64").await;
+        assert!(
+            !store.record(&jq().entry).exists(),
+            "not recorded as in the store"
+        );
+        // Tried again, as after a pod killed mid-install: what it left is uninstalled, and it's installed afresh.
+        let fake = Fake::new(OWN);
+        let out = install(&job(vec![jq()]), &store, &fake, "linux-x64").await;
         assert_eq!(out[0].result, ToolResult::Installed);
+        assert_eq!(
+            fake.ran(),
+            [
+                "mise lock --platform linux-x64",
+                "mise uninstall aqua:jqlang/jq@1.7.1",
+                "mise install"
+            ]
+        );
+        assert!(store.record(&jq().entry).exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_download_its_own_lock_has_no_checksum_for() {
+        let store = store();
+        let unhashed = OWN.replace("checksum = \"sha256:aaa\"\n", "");
+        let fake = Fake::new(&unhashed);
+        let mut session = jq();
+        session.entry.checksum = None;
+        let out = install(&job(vec![session]), &store, &fake, "linux-x64").await;
+        assert_eq!(reason(&out[0]), Refusal::Failed);
+        assert_eq!(
+            fake.ran(),
+            ["mise lock --platform linux-x64"],
+            "nothing installed"
+        );
     }
 
     #[tokio::test]

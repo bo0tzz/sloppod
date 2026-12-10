@@ -78,7 +78,7 @@ rules:
   # The tool store's installer runs as a Job of its own, whose log holds its answer (ADR 12).
   - apiGroups: [batch]
     resources: [jobs]
-    verbs: [get, create, delete]
+    verbs: [get, list, create, delete]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]

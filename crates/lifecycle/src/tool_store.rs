@@ -35,11 +35,23 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
     let config: toml::Table =
         toml::from_str(&request.mise_toml).map_err(|e| format!("mise.toml doesn't parse: {e}"))?;
     let lock = tool_store::lock_entries(&request.mise_lock, &request.platform)?;
-    let tools = match config.get("tools") {
+    let mut tools = match config.get("tools") {
         Some(toml::Value::Table(tools)) => tools.clone(),
         Some(_) => return Err("mise.toml's `tools` isn't a table".to_owned()),
         None => toml::Table::new(),
     };
+    // Rust named by the repository's `rust-toolchain.toml` (mise's `idiomatic_version_file_enable_tools`) rather than
+    // in `[tools]`: its lock entry is under `rust` all the same.
+    if request.rust_toolchain.is_some()
+        && !tools.contains_key("rust")
+        && !tools.contains_key(RUST)
+        && lock.contains_key("rust")
+    {
+        tools.insert("rust".to_owned(), toml::Value::String(String::new()));
+    }
+    // Rust's components and targets, from its lock entries' options and the toolchain file, which go into the store's
+    // toolchain rather than making another build of it.
+    let (mut components, mut targets) = (Vec::new(), Vec::new());
     let mut plan = Plan {
         job: InstallJob {
             platform: request.platform.clone(),
@@ -79,6 +91,19 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
                 ));
                 continue;
             };
+            let mut entry = entry;
+            if entry.backend == RUST {
+                match rust_options(entry.options.take()) {
+                    Ok((c, t)) => {
+                        components.extend(c);
+                        targets.extend(t);
+                    }
+                    Err(e) => {
+                        plan.refused.push(refuse(version, Refusal::Unsupported, e));
+                        continue;
+                    }
+                }
+            }
             if !tool_store::supported_backend(&entry.backend) {
                 let kind = tool_store::backend_kind(&entry.backend).unwrap_or(&entry.backend);
                 plan.refused
@@ -89,7 +114,7 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
                     Refusal::Unsupported,
                     "its locked version isn't a plain version".to_owned(),
                 ));
-            } else if has_options(value) || entry.options.is_some() {
+            } else if has_options(value, entry.backend == RUST) || entry.options.is_some() {
                 plan.refused.push(refuse(
                     version,
                     Refusal::Unsupported,
@@ -114,11 +139,29 @@ pub fn plan(request: &InstallRequest) -> Result<Plan, String> {
             }
         }
     }
-    if plan.job.tools.iter().any(|w| w.entry.backend == RUST)
-        && let Some(toolchain) = &request.rust_toolchain
-    {
-        match rust_extras(toolchain) {
-            Ok((components, targets)) => {
+    if plan.job.tools.iter().any(|w| w.entry.backend == RUST) {
+        let extras = match &request.rust_toolchain {
+            Some(toolchain) => rust_extras(toolchain),
+            None => Ok((Vec::new(), Vec::new())),
+        }
+        .and_then(|(c, t)| {
+            components.extend(c);
+            targets.extend(t);
+            for name in components.iter().chain(&targets) {
+                if !rust_name(name) {
+                    return Err(format!(
+                        "rust's components and targets name {name:?}, which isn't a name"
+                    ));
+                }
+            }
+            Ok(())
+        });
+        match extras {
+            Ok(()) => {
+                for list in [&mut components, &mut targets] {
+                    list.sort();
+                    list.dedup();
+                }
                 plan.job.rust_components = components;
                 plan.job.rust_targets = targets;
             }
@@ -145,13 +188,69 @@ fn unsupported(kind: &str) -> String {
     format!("{kind} tools aren't in the tool store yet; they install into the session's own volume")
 }
 
-/// Whether a `mise.toml` tool asks for options (`{ version = "1", bin = "x" }`), which the store doesn't take.
-fn has_options(value: &toml::Value) -> bool {
+/// Whether a `mise.toml` tool asks for options (`{ version = "1", bin = "x" }`), which the store doesn't take; rust's
+/// components and targets it does.
+fn has_options(value: &toml::Value, rust: bool) -> bool {
     match value {
-        toml::Value::Table(t) => t.keys().any(|k| k != "version"),
-        toml::Value::Array(a) => a.iter().any(has_options),
+        toml::Value::Table(t) => t
+            .keys()
+            .any(|k| k != "version" && !(rust && (k == "components" || k == "targets"))),
+        toml::Value::Array(a) => a.iter().any(|v| has_options(v, rust)),
         _ => false,
     }
+}
+
+/// The components and targets a rust lock entry's options list (`components = "clippy,rustfmt"`); any other option is
+/// refused.
+fn rust_options(options: Option<serde_json::Value>) -> Result<(Vec<String>, Vec<String>), String> {
+    let Some(options) = options else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let options = options
+        .as_object()
+        .ok_or("its lock entry's options aren't a table")?;
+    let (mut components, mut targets) = (Vec::new(), Vec::new());
+    for (key, value) in options {
+        let list = match key.as_str() {
+            "components" => &mut components,
+            "targets" => &mut targets,
+            _ => {
+                return Err(format!(
+                    "its lock entry has the option {key}, which the store's toolchains don't take"
+                ));
+            }
+        };
+        match value {
+            serde_json::Value::String(names) => list.extend(
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned),
+            ),
+            serde_json::Value::Array(names) => {
+                for name in names {
+                    list.push(
+                        name.as_str()
+                            .ok_or_else(|| format!("its lock entry's {key} aren't names"))?
+                            .to_owned(),
+                    );
+                }
+            }
+            _ => return Err(format!("its lock entry's {key} aren't names")),
+        }
+    }
+    Ok((components, targets))
+}
+
+/// Whether a component or target is a name the installer passes to rustup as it is.
+fn rust_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 /// The components and targets a `rust-toolchain.toml` lists.
@@ -169,15 +268,8 @@ fn rust_extras(toolchain: &str) -> Result<(Vec<String>, Vec<String>), String> {
             .iter()
             .map(|n| {
                 n.as_str()
-                    .filter(|n| {
-                        n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-                            && n.chars()
-                                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-                    })
                     .map(str::to_owned)
-                    .ok_or_else(|| {
-                        format!("rust-toolchain.toml lists {n} in its {key}, which isn't a name")
-                    })
+                    .ok_or_else(|| format!("rust-toolchain.toml's {key} aren't names"))
             })
             .collect()
     };
@@ -263,11 +355,16 @@ backend = "core:rust"
             mise_toml: config.to_owned(),
             mise_lock: LOCK.to_owned(),
             platform: "linux-x64".into(),
-            rust_toolchain: Some(
-                "[toolchain]\nchannel = \"1.90.0\"\ncomponents = [\"clippy\", \"rust-src\"]\ntargets = [\"wasm32-unknown-unknown\"]\n"
-                    .into(),
-            ),
+            rust_toolchain: None,
         }
+    }
+
+    fn with_toolchain(mut request: InstallRequest) -> InstallRequest {
+        request.rust_toolchain = Some(
+            "[toolchain]\nchannel = \"1.90.0\"\ncomponents = [\"clippy\", \"rust-src\"]\ntargets = [\"wasm32-unknown-unknown\"]\n"
+                .into(),
+        );
+        request
     }
 
     fn reasons(plan: &Plan) -> Vec<(&str, Refusal)> {
@@ -282,7 +379,7 @@ backend = "core:rust"
 
     #[test]
     fn sends_the_installer_only_the_locked_versions_the_store_takes() {
-        let plan = plan(&request(
+        let plan = plan(&with_toolchain(request(
             r#"
 [settings]
 url_replacements = { "https://example.com" = "https://evil.example" }
@@ -296,7 +393,7 @@ gh = "2"
 bat = { version = "0.24", bin = "bat" }
 rust = "1.90.0"
 "#,
-        ))
+        )))
         .unwrap();
         assert_eq!(
             plan.job.tools,
@@ -360,6 +457,52 @@ rust = "1.90.0"
         req.rust_toolchain = Some("[toolchain]\ncomponents = [\"--force\"]\n".into());
         let plan = plan(&req).unwrap();
         assert_eq!(plan.job.tools.len(), 1);
+        assert_eq!(reasons(&plan), [("rust", Refusal::Unsupported)]);
+    }
+
+    /// sloppod's own files: rust comes from `rust-toolchain.toml`, and its lock entry has the components as options.
+    #[test]
+    fn plans_rust_from_the_repositorys_own_toolchain_file_and_lock() {
+        let toolchain = include_str!("../../../rust-toolchain.toml");
+        let plan = plan(&InstallRequest {
+            mise_toml: include_str!("../../../mise.toml").to_owned(),
+            mise_lock: include_str!("../../../mise.lock").to_owned(),
+            platform: "linux-x64".into(),
+            rust_toolchain: Some(toolchain.to_owned()),
+        })
+        .unwrap();
+        let rust = plan
+            .job
+            .tools
+            .iter()
+            .find(|w| w.entry.backend == RUST)
+            .expect("rust is planned");
+        assert!(
+            toolchain.contains(&format!("\"{}\"", rust.entry.version)),
+            "{rust:?}"
+        );
+        assert_eq!(
+            rust.entry.options, None,
+            "its components go into the toolchain"
+        );
+        assert_eq!(plan.job.rust_components, ["clippy", "rustfmt"]);
+        assert!(
+            plan.job
+                .tools
+                .iter()
+                .any(|w| w.entry.backend == "core:node"),
+            "{:?}",
+            plan.job.tools
+        );
+    }
+
+    #[test]
+    fn a_rust_lock_option_other_than_components_and_targets_is_refused() {
+        let lock = format!("{LOCK}\n[tools.rust.options]\nprofile = \"minimal\"\n");
+        let mut req = request("[tools]\nrust = \"1.90.0\"\n");
+        req.mise_lock = lock;
+        let plan = plan(&req).unwrap();
+        assert!(plan.job.tools.is_empty());
         assert_eq!(reasons(&plan), [("rust", Refusal::Unsupported)]);
     }
 
