@@ -57,7 +57,7 @@ forward() {
 }
 restore_env() { :; }
 previews_forwarder=
-trap '[[ -n $forwarder ]] && kill $forwarder 2>/dev/null; [[ -n $previews_forwarder ]] && kill $previews_forwarder 2>/dev/null; restore_env' EXIT
+trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
 
 step "the scripted model"
 script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f -)
@@ -210,7 +210,13 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost
 # In a browser (ADR 34): an app's service worker can't register on the preview host, and a later login there still
 # lands. CI requires it (SLOPPOD_E2E_BROWSER=1); elsewhere it runs when the UI's Playwright and its Chromium are
 # installed, and skips otherwise.
-node "$here/e2e-browser.mjs" "$api/sessions/$id/previews" 18082 || fail "the preview host in a browser"
+if command -v node >/dev/null; then
+  node "$here/e2e-browser.mjs" "$api/sessions/$id/previews" 18082 || fail "the preview host in a browser"
+elif [[ ${SLOPPOD_E2E_BROWSER:-} == 1 ]]; then
+  fail "no node for the browser half, which SLOPPOD_E2E_BROWSER=1 requires"
+else
+  echo "skipped the browser half: no node"
+fi
 kill "$previews_forwarder" 2>/dev/null || true
 previews_forwarder=
 
