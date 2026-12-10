@@ -143,9 +143,13 @@ impl ProposalKind for ActAsOwner {
             "credential": token.id.to_string(),
             "login": token.config("login").unwrap_or_default(),
         });
-        let payload = super::repo_access::with_branches(&payload, &arguments)?;
-        super::repo_access::effective_branches(session, wanted, arguments["branches"].as_str())?;
-        Ok(payload)
+        // What it comes to, said in the approval: where the session can push already, the mode it has.
+        let effective = super::repo_access::effective_branches(
+            session,
+            wanted,
+            arguments["branches"].as_str(),
+        )?;
+        super::repo_access::with_branches(&payload, &json!({"branches": effective}))
     }
 
     async fn detail(&self, session: &SessionContext, _payload: &Value) -> Result<Value> {

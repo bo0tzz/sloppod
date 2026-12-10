@@ -215,24 +215,21 @@ pub static BRANCHES_PARAM: std::sync::LazyLock<Value> = std::sync::LazyLock::new
     })
 });
 
-/// `payload` with the `branches` that `asked` names, if it names one, so whoever approves sees it and can change it.
-/// Its `branch`, the session branch it would push otherwise, stays for when it's changed back.
+/// `payload` with its `branches`, always given, so whoever approves sees it and can change it: what `asked` names, or
+/// what the payload has, or `session`. Its `branch`, the session branch it would push otherwise, stays for when it's
+/// changed back.
 pub fn with_branches(payload: &Value, asked: &Value) -> Result<Value> {
     let mut payload = payload.clone();
-    match &asked["branches"] {
-        Value::Null => {}
-        Value::String(branches) => {
-            writable_repo_params("o/r", Uuid::nil(), Some(branches)).map_err(Error::new)?;
-            if let Some(fields) = payload.as_object_mut() {
-                if branches == NAMED_BRANCHES {
-                    fields.insert("branches".into(), json!(NAMED_BRANCHES));
-                } else {
-                    fields.remove("branches");
-                }
-            }
-        }
+    let branches = match &asked["branches"] {
+        Value::Null => payload["branches"]
+            .as_str()
+            .unwrap_or(SESSION_BRANCHES)
+            .to_owned(),
+        Value::String(branches) => branches.clone(),
         _ => return Err(Error::new("`branches` is \"session\" or \"named\"")),
-    }
+    };
+    writable_repo_params("o/r", Uuid::nil(), Some(&branches)).map_err(Error::new)?;
+    payload["branches"] = json!(branches);
     Ok(payload)
 }
 
@@ -273,4 +270,48 @@ pub fn effective_branches<'a>(
     } else {
         SESSION_BRANCHES
     }))
+}
+
+#[cfg(test)]
+mod branches_tests {
+    use super::*;
+
+    fn holding(params: Value) -> SessionContext {
+        SessionContext {
+            session_id: Uuid::nil().to_string(),
+            owner: "dev".into(),
+            grants: vec![Grant::new(capability::REPO, params)],
+            role: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_held_grant_keeps_its_mode_and_the_approval_says_which() {
+        let named = holding(json!({"repo": "o/r", "access": "rw", "branches": "named"}));
+        // Asked for without a mode, it comes to the one held, and the payload says so.
+        let effective = effective_branches(&named, "o/r", None).unwrap();
+        assert_eq!(effective, Some(NAMED_BRANCHES));
+        let payload =
+            with_branches(&json!({"repo": "o/r"}), &json!({"branches": effective})).unwrap();
+        assert_eq!(payload["branches"], NAMED_BRANCHES);
+        assert!(branches_said(&payload).contains("naming its own branches"));
+        // An approver's edit to the other mode is kept as given, and refused when it's carried out.
+        let edited = with_branches(&payload, &json!({"branches": "session"})).unwrap();
+        assert_eq!(edited["branches"], SESSION_BRANCHES);
+        assert!(effective_branches(&named, "o/r", edited["branches"].as_str()).is_err());
+        let session = holding(json!({"repo": "o/r", "access": "rw", "branch": "sloppod/00000000"}));
+        assert_eq!(
+            effective_branches(&session, "o/r", None).unwrap(),
+            Some(SESSION_BRANCHES)
+        );
+        assert!(effective_branches(&session, "o/r", Some(NAMED_BRANCHES)).is_err());
+        // Where it can't push yet, what's asked for stands; the default is `session`.
+        assert_eq!(
+            effective_branches(&session, "o/new", Some(NAMED_BRANCHES)).unwrap(),
+            Some(NAMED_BRANCHES)
+        );
+        let fresh = with_branches(&json!({"repo": "o/new"}), &Value::Null).unwrap();
+        assert_eq!(fresh["branches"], SESSION_BRANCHES);
+        assert!(with_branches(&fresh, &json!({"branches": "other"})).is_err());
+    }
 }
