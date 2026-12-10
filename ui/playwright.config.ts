@@ -24,11 +24,12 @@ export default defineConfig({
   projects: [
     { name: 'e2e', testMatch: 'e2e.spec.ts', use: { ...devices['Desktop Chrome'] } },
     // The scrolling tests again in Firefox, whose scroll and resize timing differ from Chromium's (the browser the
-    // user reads the chat in); only the tests tagged `@scroll`. Needs the browser's system libraries, so it runs in CI.
+    // user reads the chat in), tagged `@scroll`, and the tests of what differs in Firefox otherwise (its PDF viewer in
+    // the pane), tagged `@firefox`. Needs the browser's system libraries, so it runs in CI.
     {
       name: 'firefox',
       testMatch: 'e2e.spec.ts',
-      grep: /@scroll/,
+      grep: /@scroll|@firefox/,
       use: { ...devices['Desktop Firefox'], launchOptions: {} },
     },
     { name: 'screenshots', testMatch: 'screenshots.spec.ts' },

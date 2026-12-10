@@ -3,7 +3,9 @@
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on
 # it, and has the session go through what the mock scripts: answering, egress with and without a grant, a request the
 # authorizer decides (ext_authz, through the session's Envoy listener), a proposal
-# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34), waits (#72) for a time, for news, for a signed webhook delivery
+# decided, a sub-session's report, parking and waking, a port it serves opened through its preview host (ADR 34; in
+# Chromium too, by dev/e2e-browser.mjs: no service worker registers there), a file it shows served live and from its
+# copy once parked, waits (#72) for a time, for news, for a signed webhook delivery
 # and for a check (dev/checks), signing in to OAuth-only MCP servers (dev/mock-oauth.js: discovery, CIMD, dynamic
 # registration and a client given by hand, a refresh and a revoked refresh token), and a runtime restart in the middle
 # of a turn. CI runs it on pull requests. It adds an
@@ -55,7 +57,8 @@ forward() {
   until_ok 'get me' 60 || fail "the runtime isn't answering"
 }
 restore_env() { :; }
-trap '[[ -n $forwarder ]] && kill $forwarder 2>/dev/null; restore_env' EXIT
+previews_forwarder=
+trap '[[ -n $forwarder ]] && { kill $forwarder 2>/dev/null || true; }; [[ -n $previews_forwarder ]] && { kill $previews_forwarder 2>/dev/null || true; }; restore_env' EXIT
 
 step "the scripted model"
 script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f -)
@@ -183,14 +186,15 @@ grep -Eq 'awake after ([2-9]|[1-9][0-9])' <<<"$out" || fail "the session didn't 
 
 step "a port the session serves opens through its preview host, after a login"
 ctl wait "$id" --timeout 120
-# The session image has node, not python: a server on localhost only, as dev servers bind by default.
-server="nohup node -e \"require('http').createServer((q, s) => s.end('e2e preview from ' + q.headers.host)).listen(8765, '127.0.0.1')\" >/dev/null 2>&1 & sleep 1; echo started"
+# The session image has node, not python: a server on localhost only, as dev servers bind by default. It also serves a
+# valid service worker at /sw.js, so only the runtime's refusal keeps the browser half from registering one.
+server="nohup node -e \"require('http').createServer((q, s) => q.url == '/sw.js' ? (s.setHeader('content-type', 'text/javascript'), s.end('self.onfetch = () => {}')) : s.end('e2e preview from ' + q.headers.host)).listen(8765, '127.0.0.1')\" >/dev/null 2>&1 & sleep 1; echo started"
 out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'serving: {result}' "$(bash_tool "$server")")" --allow)
 echo "$out" | tail -2
 url=$(post "sessions/$id/previews" '{"port": 8765, "path": "/hello"}' | jq -r .url)
 host=${url#https://}
 host=${host%%/*}
-[[ $host == "$(tr -d - <<<"$id" | cut -c1-12)-8765.preview.sloppod.test" ]] || fail "unexpected preview host $host"
+[[ $host == "$(tr -d - <<<"$id" | cut -c1-12)-8765.preview.localhost" ]] || fail "unexpected preview host $host"
 k port-forward deploy/sloppod 18082:8082 >/dev/null 2>&1 &
 previews_forwarder=$!
 until_ok "curl -sS -o /dev/null http://localhost:18082/" 30 || fail "the previews port isn't answering"
@@ -204,7 +208,46 @@ csp=$(curl -fsS -o /dev/null -D - -H "Host: $host" -H "Cookie: $cookie" http://l
 grep -q "frame-ancestors http://localhost:$port" <<<"$csp" || fail "no preview policy: $csp"
 code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost:18082/hello)
 [[ $code == 403 ]] || fail "a request without the login got $code"
+# In a browser (ADR 34): an app's service worker can't register on the preview host, and a later login there still
+# lands. CI requires it (SLOPPOD_E2E_BROWSER=1); elsewhere it runs when the UI's Playwright and its Chromium are
+# installed, and skips otherwise.
+if command -v node >/dev/null; then
+  node "$here/e2e-browser.mjs" "$api/sessions/$id/previews" 18082 || fail "the preview host in a browser"
+elif [[ ${SLOPPOD_E2E_BROWSER:-} == 1 ]]; then
+  fail "no node for the browser half, which SLOPPOD_E2E_BROWSER=1 requires"
+else
+  echo "skipped the browser half: no node"
+fi
 kill "$previews_forwarder" 2>/dev/null || true
+previews_forwarder=
+
+step "a file the session shows is served live, and from its copy once parked"
+ctl wait "$id" --timeout 120
+# A one-pixel PNG the agent writes, then shows.
+pixel='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+tools=$(jq -nc --arg c "echo $pixel | base64 -d > e2e-shown.png && echo written" \
+  '[["Bash", {command: $c, description: "e2e"}], ["show_user", {path: "e2e-shown.png", title: "e2e shown"}]]')
+out=$(timeout 300 "$ctlbin" prompt "$id" "$(script 'shown: {result}' "$tools")" --allow)
+echo "$out" | tail -2
+shown=$(get "sessions/$id/shown" | jq -r '[.[] | select(.title == "e2e shown")][0].id // empty')
+[[ -n $shown ]] || fail "no shown record: $(get "sessions/$id/shown")"
+shown_file() { curl -fsS -D "$1" -o "$2" "$api/sessions/$id/shown/$shown${3:-}"; }
+shown_dir=$(mktemp -d)
+shown_file "$shown_dir/live.h" "$shown_dir/live.png" || fail "the shown image wasn't served"
+grep -qi '^content-type: image/png' "$shown_dir/live.h" || fail "not served as a PNG: $(cat "$shown_dir/live.h")"
+grep -qi "^content-security-policy: default-src 'none'; sandbox" "$shown_dir/live.h" || fail "no sandbox policy"
+[[ $(base64 -w0 <"$shown_dir/live.png") == "$pixel" ]] || fail "the shown image's bytes differ"
+! grep -qi '^sloppod-copy-read-at:' "$shown_dir/live.h" || fail "a live read was served as a copy"
+post "sessions/$id/park" >/dev/null
+until_ok "get sessions/$id | jq -e '.phase == \"parked\"'" 120 || fail "the session didn't park"
+shown_file "$shown_dir/copy.h" "$shown_dir/copy.png" '?download' || fail "the parked session's copy wasn't served"
+grep -qi '^sloppod-copy-read-at:' "$shown_dir/copy.h" || fail "the copy didn't say when it was read"
+grep -qi '^content-disposition: attachment' "$shown_dir/copy.h" || fail "the download isn't an attachment"
+[[ $(base64 -w0 <"$shown_dir/copy.png") == "$pixel" ]] || fail "the copy's bytes differ"
+rm -rf "$shown_dir"
+# Up again for the steps after, which wait for it to be idle.
+post "sessions/$id/wake" >/dev/null
+until_ok "get sessions/$id | jq -e '.phase != \"parked\"'" 120 || fail "the session didn't wake"
 
 
 # The id in a `wait_for` result, "Waiting (wait <id>) …".

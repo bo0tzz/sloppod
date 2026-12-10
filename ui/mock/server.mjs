@@ -15,6 +15,7 @@ import { parseArgs } from 'node:util';
 import { formatPatch, structuredPatch } from 'diff';
 import { WebSocketServer } from 'ws';
 import { handleBoards, setBoardPosts } from './boards.mjs';
+import { mintPreview, startPreviewHost } from './previews.mjs';
 import { handleSkills, proposedSkill, proposedSkillDetail, saveProposedSkill } from './skills.mjs';
 import { createTagOnSession, handleSessionTags, handleTags, tagSessionRepo } from './tags.mjs';
 import { autopilotGoing, autopilotNothingReady, autopilotPast, autopilotRun, autopilotSet, autopilotStopped, dashboardItems, groomersDone, handleWork, itemsOf, linkNewSession, setCosts, workGraphs, sessionWorkItem, workItem, wrapUp } from './work.mjs';
@@ -57,6 +58,13 @@ const sessions = new Map();
 const proposals = new Map();
 /** What agents highlighted for the user (#439), by id. */
 const highlights = new Map();
+/** The files agents showed (ADR 34), and their bytes. */
+const shownFiles = new Map();
+const shownBytes = new Map();
+/** The ports sessions showed (`show_user {port}`, ADR 34), by id. */
+const shownPorts = new Map();
+/** Set by `/_mock/previews?off=1`: the deployment has no preview domain, so ports and the pane don't open. */
+let previewsOff = false;
 /** Sessions' waits (`wait_for`, #72) by id; `/_mock/wait` sets one, as the agent would. */
 const waits = new Map();
 /** Secrets agents asked for with `request_secret` (ADR 36), by id. */
@@ -980,6 +988,39 @@ async function agentScript(session, turn, prompt) {
     return;
   }
 
+  // The agent shows files (ADR 34): `Show: <path>, <path>, …`, each a `show_user` call; a `.png` is an image, anything
+  // else a file to download. With `Show (retract): <path> | <reason>` it shows one, then takes it back (`retract_shown`).
+  if (/^show( \(retract\))?:/i.test(prompt)) {
+    const [list, reason] = prompt.replace(/^show( \(retract\))?:\s*/i, '').split('|').map((t) => t.trim());
+    let last;
+    for (const path of list.split(',').map((p) => p.trim())) {
+      await step(1);
+      const id = randomUUID();
+      // `:5173` is a port, with a title after it if one is given: `:5173 Dev server`.
+      const port = path.match(/^:(\d+)\s*(.*)$/);
+      const input = port ? { port: Number(port[1]), ...(port[2] ? { title: port[2] } : {}) } : { path };
+      tool({ toolCallId: id, title: 'mcp__sloppod__show_user', kind: 'other', status: 'pending', rawInput: input });
+      await step(1);
+      last = port ? createShownPort(session, Number(port[1]), port[2] || undefined) : createShown(session, path);
+      update(id, {
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: `Shown (shown ${last.id}). It's a card in the chat that the user can open or download; nothing waits on it.` } }],
+      });
+    }
+    if (reason !== undefined) {
+      await step(1);
+      const retractId = randomUUID();
+      tool({ toolCallId: retractId, title: 'mcp__sloppod__retract_shown', kind: 'other', status: 'pending', rawInput: { id: last.id, reason } });
+      await step(1);
+      Object.assign(last, { retracted_at: now(), retraction_reason: reason, kept: false });
+      update(retractId, { status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Retracted.' } }] });
+      await say('I took that file back.');
+      return;
+    }
+    await say('Those are the files.');
+    return;
+  }
+
   // The agent gives the user text to copy (#53): `Copy: <label> | <text>`, `\n` in the text standing for a line break.
   // With `Copy (retract): <label> | <text> | <reason>` it then takes it back (`retract_clipboard`).
   if (/^copy( \(retract\))?:/i.test(prompt)) {
@@ -1836,6 +1877,76 @@ function publicProposal(proposal) {
   return rest;
 }
 
+/** A one-pixel PNG: what the mock's shown images are. */
+const SHOWN_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64');
+
+/** A valid one-page PDF that says "Hello PDF", for the PDF viewer to render. */
+function onePagePdf() {
+  const text = 'BT /F1 24 Tf 40 100 Td (Hello PDF) Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, i) => {
+    const at = pdf.length;
+    pdf += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return at;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(pdf);
+}
+
+/** What the mock's shown files hold, by extension: a page whose script says whether it reached the UI, an SVG, or text. */
+function shownContent(name) {
+  if (name.endsWith('.png')) return { type: 'image/png', bytes: SHOWN_PNG };
+  if (name.endsWith('.html')) {
+    const page = `<!doctype html><html><body><h1 id="served">${name}</h1><p>Parent: <span id="parent">unknown</span></p>
+<script>try { void window.parent.document.body; document.getElementById('parent').textContent = 'reached'; }
+catch (e) { document.getElementById('parent').textContent = 'blocked'; }</script></body></html>`;
+    return { type: 'text/html', bytes: Buffer.from(page) };
+  }
+  if (name.endsWith('.svg')) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect id="shape" width="120" height="60" fill="teal"/></svg>`;
+    return { type: 'image/svg+xml', bytes: Buffer.from(svg) };
+  }
+  if (name.endsWith('.pdf')) return { type: 'application/pdf', bytes: onePagePdf() };
+  return { type: 'application/octet-stream', bytes: Buffer.from(`The contents of ${name}\n`) };
+}
+
+/** The agent's `show_user {port}`: a record per session and port while it isn't retracted. */
+function createShownPort(session, port, title) {
+  const existing = [...shownPorts.values()].find((p) => p.session_id === session.data.id && p.port === port && !p.retracted_at);
+  const record = existing ?? { id: randomUUID(), session_id: session.data.id, port, created_at: now() };
+  if (title) record.title = title;
+  shownPorts.set(record.id, record);
+  return record;
+}
+
+/** The agent's `show_user` tool (ADR 34): a record per session and path, with its bytes, as the runtime keeps. */
+function createShown(session, path) {
+  const name = path.split('/').pop();
+  const { type, bytes } = shownContent(name);
+  const existing = [...shownFiles.values()].find((f) => f.session_id === session.data.id && f.path === path && !f.retracted_at);
+  const file = existing ?? { id: randomUUID(), session_id: session.data.id, path, name, created_at: now() };
+  Object.assign(file, {
+    size: bytes.length,
+    content_type: type,
+    read_at: now(),
+    kept: true,
+    // As the runtime decides: what the files host shows, rather than sending as an attachment.
+    pane: type !== 'application/octet-stream',
+  });
+  shownFiles.set(file.id, file);
+  shownBytes.set(file.id, bytes);
+  return file;
+}
+
 /** The agent's `highlight` tool: kept with the session, the session's UIs told, and what it waits on changes. */
 function createHighlight(session, text) {
   const highlight = { id: randomUUID(), session_id: session.data.id, text, created_at: now() };
@@ -2449,7 +2560,7 @@ async function handleApi(req, res, url) {
 
   if (parts[0] === 'repos' && parts.length === 1 && method === 'GET') return json(res, 200, availableRepos());
   if (parts[0] === 'me' && parts.length === 1 && method === 'GET') {
-    return json(res, 200, { user: req.headers['x-forwarded-user'] ?? 'bo0tzz', ...runtimeBuild });
+    return json(res, 200, { user: req.headers['x-forwarded-user'] ?? 'bo0tzz', ...runtimeBuild, previews: !previewsOff });
   }
 
   if (parts[0] === 'me' && parts[1] === 'seen' && parts.length === 2 && method === 'POST') {
@@ -2699,6 +2810,31 @@ async function handleApi(req, res, url) {
       Object.assign(request, { state: 'declined', closed_at: now(), reason: reason || undefined });
       broadcastSecretRequest(request);
       return json(res, 200, request);
+    }
+    if (parts.length === 3 && parts[2] === 'shown' && method === 'GET') {
+      const mine = [...shownFiles.values(), ...shownPorts.values()].filter((f) => f.session_id === session.data.id);
+      return json(res, 200, mine.sort((a, b) => a.created_at.localeCompare(b.created_at)));
+    }
+    if (parts.length === 3 && parts[2] === 'previews' && method === 'POST') {
+      if (previewsOff) return json(res, 409, { error: { code: 'conflict', message: 'previews are off: the deployment has no preview domain' } });
+      const body = await readBody(req);
+      return json(res, 200, mintPreview(session.data.id, body, req.headers.origin ?? `http://${req.headers.host}`));
+    }
+    if (parts.length === 4 && parts[2] === 'shown' && method === 'GET') {
+      const file = shownFiles.get(parts[3]);
+      if (!file || file.session_id !== session.data.id) return json(res, 404, { error: { code: 'not_found', message: 'no such shown file' } });
+      if (file.retracted_at) return json(res, 410, { error: { code: 'gone', message: `the agent took it back: ${file.retraction_reason}` } });
+      const download = url.searchParams.has('download');
+      if (!download && file.content_type !== 'image/png') {
+        return json(res, 415, { error: { code: 'unsupported_type', message: 'only PNG, JPEG, GIF and WebP images show inline' } });
+      }
+      res.writeHead(200, {
+        'content-type': download ? 'application/octet-stream' : file.content_type,
+        'content-disposition': download ? `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}` : 'inline',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox",
+      });
+      return res.end(shownBytes.get(file.id));
     }
     if (parts.length === 3 && parts[2] === 'highlights' && method === 'GET') {
       return json(res, 200, [...highlights.values()].filter((h) => h.session_id === session.data.id));
@@ -3699,7 +3835,9 @@ function contentSecurityPolicy(root) {
     .join('');
   return (
     `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hashes}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; ` +
-    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; " +
+    // The preview stand-in, as `frame-src 'self' https://*.<domain>` allows the preview hosts (ADR 34).
+    `frame-src 'self' ${previewOrigin}`
   );
 }
 
@@ -3816,6 +3954,11 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (url.pathname === '/oauth/callback' && req.method === 'GET') return oauthCallback(res, url);
+    if (url.pathname === '/_mock/previews' && req.method === 'POST') {
+      // Whether the deployment has a preview domain: `?off=1` turns previews off, anything else on.
+      previewsOff = url.searchParams.get('off') === '1';
+      return json(res, 200, { previews: !previewsOff });
+    }
     if (url.pathname === '/_mock/sign-out' && req.method === 'POST') {
       // A sign-in lapsed, as a refused refresh token marks it: `{definition, reason}`.
       const body = await readBody(req);
@@ -4413,6 +4556,8 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 if (!args['no-seed']) await seed();
+/** The stand-in preview origin (`mock/previews.mjs`): another origin, as the preview domain's hosts are. */
+const previewOrigin = await startPreviewHost({ files: shownFiles, bytes: shownBytes });
 server.listen(Number(args.port), () => {
   // The port it got, which `--port 0` leaves to the system: the end-to-end tests read it from this line.
   console.log(`mock sloppod runtime on http://localhost:${server.address().port}${args.static ? ` serving ${args.static}` : ''}`);

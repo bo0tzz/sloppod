@@ -568,6 +568,63 @@ pub mod api {
         pub delivery_error: Option<String>,
     }
 
+    /// A file the agent showed the user with `show_user` (ADR 34): `GET /api/v1/sessions/{id}/shown/{shown}` serves it,
+    /// live while the session runs and from its copy otherwise.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct ShownFile {
+        pub id: Uuid,
+        pub session_id: Uuid,
+        /// Relative to the workspace root, e.g. `repo/out/chart.png`.
+        pub path: String,
+        /// The file's name, the path's last segment.
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        /// In bytes, as last read.
+        pub size: u64,
+        /// By its magic bytes for PNG, JPEG, GIF and WebP (which render inline), by its extension otherwise.
+        pub content_type: String,
+        /// When it was last read from the session's pod: what a copy served while the pod is down is as of.
+        pub read_at: String,
+        /// Whether a copy is kept to serve while the pod is down: not for a file over 25 MB, nor once retracted.
+        pub kept: bool,
+        /// Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment:
+        /// only those open in the pane.
+        #[serde(default)]
+        pub pane: bool,
+        pub created_at: String,
+        /// When the agent took it back: its routes answer 410, and the card stays with the reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retracted_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retraction_reason: Option<String>,
+    }
+
+    /// A port the agent showed the user with `show_user {port}` (ADR 34): the UI opens it on the preview domain, with a
+    /// token from `POST /api/v1/sessions/{id}/previews`.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct ShownPort {
+        pub id: Uuid,
+        pub session_id: Uuid,
+        pub port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub title: Option<String>,
+        pub created_at: String,
+        /// When the agent took it back: it leaves the header's list, and the UI mints no more tokens for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retracted_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retraction_reason: Option<String>,
+    }
+
+    /// One of the things `GET /api/v1/sessions/{id}/shown` lists: a file (it has a `path`) or a port (a `port`).
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(untagged)]
+    pub enum Shown {
+        File(ShownFile),
+        Port(ShownPort),
+    }
+
     /// Something the agent asked the user to see with its `highlight` tool: open until they mark it seen.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     pub struct Highlight {
