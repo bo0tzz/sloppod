@@ -44,8 +44,7 @@ helm upgrade --install cilium cilium --repo https://helm.cilium.io --version 1.2
 k wait --for=condition=Ready nodes --all --timeout 5m
 
 if command -v flux > /dev/null; then
-  flux install --context "$ctx" --components=source-controller,helm-controller > "$out/logs/flux-install.log" 2>&1 ||
-    echo "flux install failed"
+  flux install --context "$ctx" --components=source-controller,helm-controller
 fi
 
 k create namespace sessions --dry-run=client -o yaml | k apply -f -
@@ -201,18 +200,19 @@ t c-idle-exec "an idle exec with stream_idle_timeout 15s ends" \
 listener "websocket,spdy/3.1" 900s
 sleep 10
 
-# Where a new connection to the API server goes: the listener (fails the cluster CA, passes the spike's), the API
-# server directly (passes the cluster CA), or nowhere (connect fails).
+# Where a new connection to the API server goes: nowhere (TCP doesn't connect), the listener (passes the spike's CA),
+# the API server directly (passes the cluster CA), or somewhere else.
 reach() {
   k -n sessions exec proxied -- bash -c '
     sa=/var/run/secrets/kubernetes.io/serviceaccount url=https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/version
-    if curl -s -o /dev/null --max-time 5 --cacert $sa/ca.crt $url; then echo listener
+    if ! timeout 5 bash -c "< /dev/tcp/$KUBERNETES_SERVICE_HOST/$KUBERNETES_SERVICE_PORT" 2> /dev/null; then echo nowhere
+    elif curl -s -o /dev/null --max-time 5 --cacert $sa/ca.crt $url; then echo listener
     elif curl -s -o /dev/null --max-time 5 --cacert $sa/cluster-ca.crt $url; then echo direct
-    else echo nowhere; fi'
+    else echo unknown; fi'
 }
 until_reach() {
   for _ in $(seq 30); do [ "$(reach)" = "$1" ] && return 0; sleep 2; done
-  echo "never reached: $1 (last: $(reach))"
+  return 1
 }
 # A watch running across: the RoleBinding's deletion, then a fence policy replacing the redirect, then the listener
 # going.
@@ -227,7 +227,7 @@ sleep 3
 t c-revoked-new "a new request after the RoleBinding is deleted" 'kubectl get pods 2>&1; true' 'grep -q Forbidden "$f"'
 t c-revoked-watch "the watch started before still sees a configmap made after" 'cat /tmp/rw.log' 'grep -q configmap/r2 "$f"'
 # sloppod's release fence (crates/enforcer, `release`): default deny plus egressDeny of everything.
-k -n sessions apply -f - << 'YAML'
+if k -n sessions replace -f - << 'YAML' && until_reach nowhere; then
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata: {name: proxied, namespace: sessions}
@@ -236,11 +236,14 @@ spec:
   enableDefaultDeny: {egress: true, ingress: true}
   egressDeny: [{toEntities: [all]}]
 YAML
-note "| | fence applied: new connections go $(until_reach nowhere; reach) | | | |"
-k -n app create configmap r3 --from-literal=a=b
-sleep 5
-t c-fenced-watch "after the fence replaces the redirect, the watch still sees one made after" \
-  'cat /tmp/rw.log; pgrep -f "kubectl get configmaps -w" > /dev/null && echo still-running' 'grep -q configmap/r3 "$f"'
+  note "| | fence in force: new TCP connections to the API server fail | | | |"
+  k -n app create configmap r3 --from-literal=a=b
+  sleep 5
+  t c-fenced-watch "after the fence replaces the redirect, the watch still sees one made after" \
+    'cat /tmp/rw.log; pgrep -f "kubectl get configmaps -w" > /dev/null && echo still-running' 'grep -q configmap/r3 "$f"'
+else
+  note "| c-fenced-watch | after the fence replaces the redirect | inconclusive: the fence didn't take (new connections go $(reach)) | | |"
+fi
 k -n sessions delete ciliumenvoyconfig spike-kube
 sleep 15
 k -n app create configmap r4 --from-literal=a=b
@@ -261,6 +264,11 @@ pct() {
   awk -v col="$2" -v scale="${3:-1000}" '{print $col * scale}' "$out/logs/$1.log" | sort -n |
     awk '{a[NR]=$1} END {printf "median %.1f, p90 %.1f (n=%d)", a[int((NR+1)/2)], a[int(NR*0.9)], NR}'
 }
+# Percentiles only of samples that passed their check.
+valid() {
+  local what=$1; shift
+  if [ "$verdict" = pass ]; then note "| | $what: $(pct "$@") | | | |"; else note "| | $what: not reported, the samples failed their check | | | |"; fi
+}
 lat() {
   local who=$1 args=$2
   local url="https://\$KUBERNETES_SERVICE_HOST:\$KUBERNETES_SERVICE_PORT/version"
@@ -268,16 +276,16 @@ lat() {
   t "d-$who-new" "$who: GET /version on a new connection each, 50" \
     "for i in \$(seq 50); do curl -s -o /dev/null --max-time 5 -w '%{http_code} %{time_total}\n' $args $url; done" \
     'awk '"'"'$1 != 200 {bad=1} END {exit bad || NR != 50}'"'"' "$f"'
-  note "| | $who, new connections: $(pct "d-$who-new" 2) | | | |"
+  valid "$who, new connections" "d-$who-new" 2
   t "d-$who-reuse" "$who: GET /version, 51 on one connection" \
     "curl -s --max-time 30 -w '%{http_code} %{num_connects} %{time_total}\n' $args \$(for i in \$(seq 51); do echo -o /dev/null $url; done)" \
     'awk '"'"'$1 != 200 {bad=1} {c += $2} END {exit bad || NR != 51 || c != 1}'"'"' "$f"'
   sed -i 1d "$out/logs/d-$who-reuse.log"
-  note "| | $who, one connection (first left out): $(pct "d-$who-reuse" 3) | | | |"
+  valid "$who, one connection (first left out)" "d-$who-reuse" 3
   t "d-$who-kubectl" "$who: kubectl get pods, 20 runs" \
-    "for i in \$(seq 20); do s=\$(date +%s%N); kubectl get pods -n app > /dev/null || exit 1; echo \"ok \$(( (\$(date +%s%N) - s) / 1000000 ))\"; done" \
+    "for i in \$(seq 20); do s=\$(date +%s%N); kubectl get pods -n app --request-timeout=10s > /dev/null || exit 1; echo \"ok \$(( (\$(date +%s%N) - s) / 1000000 ))\"; done" \
     '[ $(grep -c "^ok " "$f") = 20 ]'
-  note "| | $who, kubectl get pods: $(pct "d-$who-kubectl" 2 1) | | | |"
+  valid "$who, kubectl get pods" "d-$who-kubectl" 2 1
 }
 sa=/var/run/secrets/kubernetes.io/serviceaccount
 lat proxied "--cacert $sa/ca.crt"
