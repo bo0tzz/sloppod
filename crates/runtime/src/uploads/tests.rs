@@ -258,13 +258,15 @@ async fn a_new_sessions_files_become_its_own(db: PgPool) {
             .await
             .unwrap()
     );
-    // A second session started from it can't have it too.
+    // A second session started from it can't have it too, and what else it brought stays waiting for a retry.
     let second = session(&db, "alice").await;
+    let other = keep(&db, &blobs, "alice", None, "notes.md", b"n").await;
     assert!(
-        !sloppod_db::uploads::attach(&db, "alice", second, &[draft.id])
+        !sloppod_db::uploads::attach(&db, "alice", second, &[other.id, draft.id])
             .await
             .unwrap()
     );
+    assert!(for_new_session(&db, "alice", &[other.id]).await.is_ok());
     assert!(stored(&db, id, draft.id).await.unwrap().is_some());
     // It's not waiting for a new session any more.
     assert!(for_new_session(&db, "alice", &[draft.id]).await.is_err());

@@ -180,17 +180,6 @@ async fn record_and_place(
     if !new.images.is_empty() {
         db::set_pending_images(&state.db, id, new.images).await?;
     }
-    // Claimed with the session, so two sessions started from one file can't both link it: the one that can't have
-    // them all isn't started.
-    if !new.uploads.is_empty()
-        && !sloppod_db::uploads::attach(&state.db, new.owner, id, new.uploads).await?
-    {
-        db::mark_deleted(&state.db, id).await?;
-        return Err(sloppod_base::api_error::ApiError::invalid(
-            "a file for the first message is another session's already, or was forgotten; upload it again",
-        )
-        .into());
-    }
     match new.parent {
         Some(parent) => db::set_parent(&state.db, id, parent).await?,
         // The first message is the user's own, not a parent's brief; placing the pod opens its links (#507).
@@ -215,6 +204,17 @@ async fn record_and_place(
             db::mark_deleted(&state.db, id).await?;
             return Err(ClaimFailed(e).into());
         }
+    }
+    // Claimed with the session, so two sessions started from one file can't both link it: the one that can't have
+    // them all isn't started.
+    if !new.uploads.is_empty()
+        && !sloppod_db::uploads::attach(&state.db, new.owner, id, new.uploads).await?
+    {
+        db::mark_deleted(&state.db, id).await?;
+        return Err(sloppod_base::api_error::ApiError::invalid(
+            "a file for the first message is another session's already, or was forgotten; upload it again",
+        )
+        .into());
     }
     if let Some(run) = &new.run {
         sloppod_db::autopilot::adopt(&state.db, new.owner, id, run, new.work_item).await?;

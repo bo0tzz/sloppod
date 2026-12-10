@@ -115,12 +115,13 @@ pub async fn waiting(db: &PgPool, owner: &str, id: Uuid) -> sqlx::Result<Option<
     Ok(row.map(|row| link_block(id, row)))
 }
 
-/// Makes files uploaded for a new session that session's, referred to by its first message. Whether it had them all:
-/// one may be another session's already, or swept, since it was checked.
+/// Makes files uploaded for a new session that session's, referred to by its first message, all or none. Whether it
+/// had them all: one may be another session's already, or swept, since it was checked; then the rest stay waiting.
 pub async fn attach(db: &PgPool, owner: &str, session: Uuid, ids: &[Uuid]) -> sqlx::Result<bool> {
     let mut unique = ids.to_vec();
     unique.sort();
     unique.dedup();
+    let mut tx = db.begin().await?;
     let done = sqlx::query(
         "update uploads set session_id = $3, referenced_at = now() \
          where id = any($1) and owner = $2 and session_id is null",
@@ -128,9 +129,14 @@ pub async fn attach(db: &PgPool, owner: &str, session: Uuid, ids: &[Uuid]) -> sq
     .bind(&unique)
     .bind(owner)
     .bind(session)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() == unique.len() as u64)
+    if done.rows_affected() != unique.len() as u64 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// An upload a prompt links to, as delivery needs it: its name in the uploads directory, where it is (or will be),
