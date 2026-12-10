@@ -762,6 +762,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     }
                 }
             }
+            FromSupervisor::Tools { problem } => {
+                keep_tools_problem(&state, session_id, problem).await;
+            }
             FromSupervisor::AgentStarted { missing, stages } => {
                 trace_pod_start(&state, session_id);
                 tell_of_container_end(&state, session_id);
@@ -1197,6 +1200,36 @@ async fn agent_failed(state: &AppState, session: Uuid, title: &str, error: &str)
         }
         Ok(false) => state.hub.broadcast_session(session).await,
         Err(e) => tracing::warn!(%session, error = %e, "storing the agent's error"),
+    }
+}
+
+/// Keeps how installing the repository's tools went as the pod started, which the session shows past the agent being
+/// ready, and tells the agent when that changed.
+async fn keep_tools_problem(state: &AppState, session: Uuid, problem: Option<String>) {
+    let before = match db::set_tools_problem(&state.db, session, problem.as_deref()).await {
+        Ok(before) => before,
+        Err(e) => {
+            tracing::warn!(%session, error = %e, "keeping the session's tools problem");
+            return;
+        }
+    };
+    state.hub.broadcast_session(session).await;
+    if let Some(news) = tools_news(before.as_deref(), problem.as_deref()) {
+        state.hub.notify_info(session, news).await;
+    }
+}
+
+/// What the agent is told of how installing the repository's tools went, when it differs from the start before.
+fn tools_news(before: Option<&str>, now: Option<&str>) -> Option<String> {
+    match (before, now) {
+        (_, Some(problem)) if before != now => Some(format!(
+            "sloppod: as your session's pod started, the repository's tools weren't all installed: {problem}. \
+             Commands that need them fail until they are; they're installed again each time the pod starts."
+        )),
+        (Some(_), None) => Some(
+            "sloppod: the repository's tools are installed now; the problem installing them before is gone.".to_owned(),
+        ),
+        _ => None,
     }
 }
 
@@ -1844,5 +1877,24 @@ mod tests {
         let mut running = pod(None, ended);
         running.container_ended = None;
         assert_eq!(container_end_notice(&running, now), None);
+    }
+
+    #[test]
+    fn the_agent_hears_of_a_tools_problem_once_and_when_it_clears() {
+        let problem = "mise install failed: node@22 wasn't found";
+        assert!(tools_news(None, Some(problem)).unwrap().contains(problem));
+        // The same problem on the next start was told already.
+        assert_eq!(tools_news(Some(problem), Some(problem)), None);
+        assert!(
+            tools_news(Some("another"), Some(problem))
+                .unwrap()
+                .contains(problem)
+        );
+        assert!(
+            tools_news(Some(problem), None)
+                .unwrap()
+                .contains("installed now")
+        );
+        assert_eq!(tools_news(None, None), None);
     }
 }

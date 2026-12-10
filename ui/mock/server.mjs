@@ -4475,6 +4475,17 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, {});
     }
+    if (url.pathname === '/_mock/tools-problem' && req.method === 'POST') {
+      // The session `?session=` started without its repository's tools, for `?problem=`; without one, a start
+      // installed them.
+      const session = sessions.get(url.searchParams.get('session'));
+      if (!session) return json(res, 404, { error: 'no such session' });
+      const problem = url.searchParams.get('problem');
+      if (problem) session.data.tools_problem = problem;
+      else delete session.data.tools_problem;
+      session.broadcast();
+      return json(res, 200, {});
+    }
     if (url.pathname === '/_mock/propose-on-load' && req.method === 'POST') {
       let served = () => {};
       const fetched = new Promise((resolve) => (served = resolve));

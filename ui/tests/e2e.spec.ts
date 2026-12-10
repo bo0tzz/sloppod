@@ -6967,6 +6967,18 @@ test('a session at its usage limit says when it carries on', async ({ page }) =>
   await expect(page.getByTestId('session-limited')).toBeHidden();
 });
 
+test("why the repository's tools weren't installed stays shown after the agent is up, until a start installs them", async ({ page }) => {
+  const id = await createSession(page, 'Missing tools');
+  await finishTurn(page);
+  const problem = "the tool store refused some of the repository's tools, so the session starts without them: node@22: not locked (no checksum)";
+  await page.request.post(`/_mock/tools-problem?session=${id}&problem=${encodeURIComponent(problem)}`);
+  const banner = page.getByTestId('tools-problem');
+  await expect(banner).toContainText('node@22: not locked');
+
+  await page.request.post(`/_mock/tools-problem?session=${id}`);
+  await expect(banner).toBeHidden();
+});
+
 /**
  * Picks a timezone in Settings, without saving it. The list holds every zone a browser knows, so it scrolls, and until
  * the user scrolls it the list keeps realigning to the selected zone as its scroll buttons come and go — which moves

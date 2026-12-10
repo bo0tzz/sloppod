@@ -199,6 +199,7 @@ type Session = {
   deleted_at?: string;   // when it was deleted; `GET /sessions` leaves deleted sessions out
   agent_status?: string; // what the pod is doing while the agent starts, e.g. "cloning https://github.com/…"
   agent_error?: string;  // why the agent last failed to start or exited; it's started again meanwhile. Both clear once it's ready
+  tools_problem?: string; // why the repository's tools weren't all installed as its pod last started (ADR 12), e.g. a tool the tool store refused; unlike the two above it stays once the agent is ready, and clears once a start installs them. The agent is told when it appears or changes, and when it clears
   parent_id?: string;    // the session that spawned it, for a sub-session (ADR 27)
   read_seq?: number;      // the seq of the last event the user has read in this session, if they have (see "Read position" below)
   reply_seq?: number;     // the seq of its agent's last message (tool calls, notices and the user's own messages aside), if it has one since this was kept; its first chunk while it streams in, its last once it ends; past `read_seq`, or with no `read_seq`, the user hasn't read its reply (see "Read position" below)

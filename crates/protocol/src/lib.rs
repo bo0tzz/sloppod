@@ -241,6 +241,10 @@ pub mod api {
         /// Why the agent last failed to start or exited; it's started again meanwhile.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub agent_error: Option<String>,
+        /// Why the repository's tools weren't installed as the session's pod last started (ADR 12). Unlike
+        /// `agent_status` it stays once the agent is ready, until a start installs them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tools_problem: Option<String>,
         /// The session that spawned this one, for a sub-session (ADR 27).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub parent_id: Option<Uuid>,
@@ -1393,6 +1397,13 @@ pub mod link {
         },
         Status {
             message: String,
+        },
+        /// How installing the repository's tools went as the pod was prepared: why they weren't all installed, or
+        /// `None` when they were or the repository has none. Sent besides the `Status` that says it, since the runtime
+        /// keeps this past the agent being ready; older supervisors don't send it.
+        Tools {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            problem: Option<String>,
         },
         AgentStarted {
             /// The endpoints of `Launch::wait_for`, by name, that didn't answer in time, which the agent started without;

@@ -21,6 +21,7 @@
     mdiSourcePull,
     mdiSourceRepository,
     mdiTimerSandComplete,
+    mdiToolboxOutline,
   } from '@mdi/js';
   import { onMount, tick } from 'svelte';
   import { ConnectionClosedError } from '#lib/acp/connection.ts';
@@ -1001,6 +1002,19 @@
             >{clockTime(session.limited_until, now)}</time
           >
           ({countdown(session.limited_until, now)}). Messages wait until then; steer one in to try now.
+        </span>
+      </div>
+    {/if}
+
+    {#if session?.tools_problem}
+      <div
+        class="bg-warning-100 text-warning-800 flex shrink-0 items-center justify-center gap-2 px-3 py-1 text-center text-xs"
+        role="status"
+        data-testid="tools-problem"
+      >
+        <Icon icon={mdiToolboxOutline} size="1.2em" class="shrink-0" aria-hidden />
+        <span class="line-clamp-3 min-w-0 break-words" title={session.tools_problem}>
+          Tools: {session.tools_problem}. They're installed again each time the session starts.
         </span>
       </div>
     {/if}
