@@ -288,7 +288,15 @@ async fn main() -> anyhow::Result<()> {
     let limited = state.clone();
     state.hub.set_limit_hit(Arc::new(move |id| {
         let state = limited.clone();
-        Box::pin(async move { limits::hit(&state, id).await })
+        Box::pin(async move {
+            let next = limits::hit(&state, id).await;
+            if let limits::Next::Wait(reset) = next
+                && let Err(e) = autopilot::digest::limited(&state.db, id, limits::wait_until(reset, chrono::Utc::now())).await
+            {
+                tracing::warn!(session = %id, error = %e, "recording that a digest session hit its usage limit");
+            }
+            next
+        })
     }));
     limits::follow_quotas(&state);
     quota::announce_resets(&state);
