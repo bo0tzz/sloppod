@@ -174,7 +174,8 @@ pub fn stamp(
                                     if totals {
                                         p.positive = None;
                                         p.negative = None;
-                                        p.zero_count = 0;
+                                        // One bucket holding the count, as OTLP needs the buckets to add up to it.
+                                        p.zero_count = p.count;
                                     }
                                     strip_point(
                                         &mut p.attributes,
