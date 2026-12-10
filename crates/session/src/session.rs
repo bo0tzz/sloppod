@@ -2105,10 +2105,11 @@ impl Hub {
             // meanwhile leaves it, and the rest of the batch, for the next agent rather than losing it.
             let (mut pending, mut queued) = (pending, queued);
             let originals: Vec<Vec<Value>> = queued.iter().map(|q| q.blocks.clone()).collect();
-            // A first message waiting on its files is the turn under way, which UIs offer to stop.
+            // A turn waiting on its files is under way, which UIs offer to stop.
             if pending
                 .iter()
                 .flatten()
+                .chain(queued.iter().flat_map(|q| q.blocks.iter()))
                 .any(|b| uploads::linked(b).is_some())
             {
                 // Under the lock a link's going takes, and only for the agent it was reserved on, so a link gone
