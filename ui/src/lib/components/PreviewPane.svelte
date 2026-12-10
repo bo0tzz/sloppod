@@ -22,6 +22,7 @@
     docked,
     room,
     onClose,
+    onLoaded,
   }: {
     sessionId: string;
     target: PaneTarget;
@@ -32,6 +33,8 @@
     /** Wide enough to sit beside the chat; otherwise it covers it. */
     docked: boolean;
     onClose: () => void;
+    /** A file has loaded in the frame: its record is read again, for the "as of" of the read that served it. */
+    onLoaded?: () => void;
   } = $props();
 
   const WIDTH_KEY = 'sloppod.pane.width';
@@ -73,9 +76,9 @@
     }
   }
 
-  /** What it shows: a newer copy of the same record (read again, retitled) isn't something else to load. The session
+  /** What it shows: a newer copy of the same record (read again, retitled) isn't something else to load. A file's session
    * going up or down is, so that what's framed is what the "as of" line says it is: live, or the copy. */
-  const key = $derived(`${target.kind === 'port' ? `port:${target.port.id}` : `file:${target.file.id}`}:${copy}`);
+  const key = $derived(target.kind === 'port' ? `port:${target.port.id}` : `file:${target.file.id}:${copy}`);
   // Loaded again whenever it's pointed at something else.
   $effect(() => {
     void key;
@@ -209,6 +212,7 @@
           sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
           referrerpolicy="no-referrer"
           data-testid="pane-frame"
+          onload={target.kind === 'file' ? onLoaded : undefined}
         ></iframe>
       {/key}
     {:else}

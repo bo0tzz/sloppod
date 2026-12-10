@@ -1152,7 +1152,7 @@
         {/if}
       </div>
       {#if paneTarget && openShown}
-        <PreviewPane sessionId={id} target={paneTarget} copy={copies} docked={paneDocked} room={paneRoom} onClose={() => (paneId = null)} />
+        <PreviewPane sessionId={id} target={paneTarget} copy={copies} docked={paneDocked} room={paneRoom} onClose={() => (paneId = null)} onLoaded={() => void view.refreshShown()} />
       {/if}
       {#if sidebarOpen}
         <SessionSidebar
