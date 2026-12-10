@@ -127,14 +127,31 @@ pub fn transcript_stream(
         Ok(Some((bytes::Bytes::from(chunk), (reader, next))))
     })
 }
-
+/// Who the session's commits are by (ADR 29): whoever it acts as on each repository. That's the owner's GitHub App,
 /// but on a repository its grant has it act on with one of the owner's GitHub tokens, the token's user. An identity
-/// that can't be read leaves that repository's commits to the App's; the App's own failing is an error, never a
-/// made-up identity, which would stay on the session's commits until the next change.
-pub async fn git_identities(
-    state: &AppState,
-    session: &db::SessionRow,
-) -> anyhow::Result<GitIdentities> {
+/// that can't be read leaves that repository's commits to the App's. The App's own is never made up, which would stay
+/// on the session's commits until the next change: without it, commits elsewhere name no one.
+pub struct IdentityLookup {
+    pub identities: GitIdentities,
+    /// Why the App's identity is missing when the owner has an App: it's worth trying again.
+    pub app_error: Option<anyhow::Error>,
+}
+
+impl IdentityLookup {
+    /// The identities for a supervisor that can't take them without a default.
+    fn with_default(self) -> anyhow::Result<GitIdentities> {
+        if let Some(e) = self.app_error {
+            return Err(e);
+        }
+        anyhow::ensure!(
+            self.identities.default.is_some(),
+            "no GitHub App to name commits by"
+        );
+        Ok(self.identities)
+    }
+}
+
+pub async fn git_identities(state: &AppState, session: &db::SessionRow) -> IdentityLookup {
     identities_for(
         &state.credentials,
         &session.owner,
@@ -149,8 +166,11 @@ async fn identities_for(
     owner: &str,
     session: Uuid,
     grants: &[sloppod_contracts::Grant],
-) -> anyhow::Result<GitIdentities> {
-    let default = git_identity(credentials, owner).await?;
+) -> IdentityLookup {
+    let (default, app_error) = match git_identity(credentials, owner).await {
+        Ok(default) => (default, None),
+        Err(e) => (None, Some(e)),
+    };
     let mut repos = Vec::new();
     for grant in grants {
         if grant.capability != capability::REPO {
@@ -181,7 +201,10 @@ async fn identities_for(
             }
         }
     }
-    Ok(GitIdentities { default, repos })
+    IdentityLookup {
+        identities: GitIdentities { default, repos },
+        app_error,
+    }
 }
 
 /// Tells a session's supervisor who its commits are by now, e.g. after its grants changed.
@@ -195,45 +218,56 @@ pub async fn refresh_git_identities(state: &AppState, id: Uuid) {
 const IDENTITY_RETRY: Duration = Duration::from_secs(5);
 const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(300);
 
-/// Sends the supervisor who the session's commits are by, from the session as it is then, once that can be read: until
-/// then the supervisor keeps what it has. Gives up when the link goes.
+/// Sends the supervisor who the session's commits are by, from the session as it is then, once the App's identity can
+/// be read: until then the supervisor keeps what it has. Gives up when the link goes or a later lookup starts.
 fn send_git_identities(state: &AppState, agent: &Arc<AgentConn>, id: Uuid) {
     if !agent.takes_git_identities() {
         return;
     }
+    let lookup = agent.git_identities_lookup();
     let (state, agent) = (state.clone(), agent.clone());
     tokio::spawn(async move {
-        let lookup = || async {
+        let read = || async {
             let session = db::get_session(&state.db, id)
                 .await?
                 .context("the session is gone")?;
-            git_identities(&state, &session).await
+            Ok(git_identities(&state, &session).await)
         };
-        deliver_git_identities(&agent, id, lookup, IDENTITY_RETRY).await;
+        deliver_git_identities(&agent, id, lookup, read, IDENTITY_RETRY).await;
     });
 }
 
 async fn deliver_git_identities<F, Fut>(
     agent: &AgentConn,
     session: Uuid,
-    mut lookup: F,
+    lookup: u64,
+    mut read: F,
     mut delay: Duration,
 ) where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<GitIdentities>>,
+    Fut: std::future::Future<Output = anyhow::Result<IdentityLookup>>,
 {
-    while !agent.is_closed() {
-        match lookup().await {
-            Ok(identities) => {
-                agent.set_git_identities(identities);
+    while !agent.is_closed() && agent.is_latest_git_identities_lookup(lookup) {
+        let error = match read().await {
+            Ok(IdentityLookup {
+                identities,
+                app_error: None,
+            }) => {
+                if identities.default.is_none() && !agent.takes_late_git_identities() {
+                    tracing::info!(%session, "no GitHub App to name commits by, for a supervisor that needs one");
+                } else {
+                    agent.set_git_identities(lookup, identities);
+                }
                 return;
             }
-            Err(e) => {
-                tracing::warn!(%session, error = format!("{e:#}"), retry_in = ?delay, "can't tell the supervisor who commits are by yet");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(IDENTITY_RETRY_MAX);
-            }
-        }
+            Ok(IdentityLookup {
+                app_error: Some(e), ..
+            })
+            | Err(e) => e,
+        };
+        tracing::warn!(%session, error = format!("{error:#}"), retry_in = ?delay, "can't tell the supervisor who commits are by yet");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(IDENTITY_RETRY_MAX);
     }
 }
 
@@ -259,17 +293,24 @@ where
         .context("reading who the session's commits are by")
 }
 
-/// Commits are by whoever pushes them: the owner's GitHub App.
+/// Commits are by whoever pushes them: the owner's GitHub App, if they have one.
 async fn git_identity(
     credentials: &crate::credentials::Credentials,
     owner: &str,
-) -> anyhow::Result<GitIdentity> {
-    credentials
+) -> anyhow::Result<Option<GitIdentity>> {
+    if !credentials
+        .has_default(owner, crate::credentials::GITHUB_APP)
+        .await?
+    {
+        return Ok(None);
+    }
+    let identity = credentials
         .github(owner)
         .await?
         .identity()
         .await
-        .context("no git identity from the GitHub App")
+        .context("no git identity from the GitHub App")?;
+    Ok(Some(identity))
 }
 
 async fn launch_for(
@@ -279,7 +320,7 @@ async fn launch_for(
     fetch_transcript: bool,
     takes_git_identities: bool,
     late_git_identities: bool,
-) -> anyhow::Result<(Launch, sloppod_contracts::AgentLaunch)> {
+) -> anyhow::Result<(Launch, sloppod_contracts::AgentLaunch, bool)> {
     let adapter = state
         .agents
         .get(&session.agent)
@@ -320,21 +361,28 @@ async fn launch_for(
         ("GITHUB_TOKEN".to_owned(), PLACEHOLDER.to_owned()),
     ]);
     // In the environment, an identity would override the config's, so it goes there only for a supervisor that
-    // doesn't write the config. A supervisor that takes them late is launched without them if they can't be read
-    // now, and has git refuse to commit until they come; any other has to have them.
+    // doesn't write the config. A supervisor that takes them late is launched with what can be read now, the App's
+    // identity sent once it can be; any other has to have the App's.
+    let mut identities_owed = false;
     let git_identities = if takes_git_identities && late_git_identities {
-        match git_identities(state, session).await {
-            Ok(identities) => Some(identities),
-            Err(e) => {
-                tracing::warn!(session = %session.id, error = format!("{e:#}"), "launching without git identities, to send once they can be read");
-                None
-            }
+        let found = git_identities(state, session).await;
+        if let Some(e) = &found.app_error {
+            tracing::warn!(session = %session.id, error = format!("{e:#}"), "launching without the App's git identity, to send once it can be read");
+            identities_owed = true;
         }
+        Some(found.identities)
     } else if takes_git_identities {
-        Some(identities_before_launch(session.id, || git_identities(state, session)).await?)
+        Some(
+            identities_before_launch(session.id, || async {
+                git_identities(state, session).await.with_default()
+            })
+            .await?,
+        )
     } else {
-        let identity = identities_before_launch(session.id, || {
+        let identity = identities_before_launch(session.id, || async {
             git_identity(&state.credentials, &session.owner)
+                .await?
+                .context("no GitHub App to name commits by")
         })
         .await?;
         env.extend([
@@ -412,7 +460,7 @@ async fn launch_for(
         skills,
         git_identities,
     };
-    Ok((launch, agent))
+    Ok((launch, agent, identities_owed))
 }
 
 /// What the agent connects to as it starts, and wouldn't try again if it were down then: the MCP servers of the
@@ -571,6 +619,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     if takes_identities {
         agent.allow_git_identities();
     }
+    if late_git_identities {
+        agent.allow_late_git_identities();
+    }
     if writes_files {
         agent.allow_write_files();
     }
@@ -622,9 +673,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             )
             .await
             {
-                Ok((launch, agent_launch)) => {
-                    let identities_owed =
-                        agent.takes_git_identities() && launch.git_identities.is_none();
+                Ok((launch, agent_launch, identities_owed)) => {
                     let _ = tx.send(ToSupervisor::Launch(Box::new(launch)));
                     state.traces.reached(session_id, StartStage::LaunchSent);
                     let servers = crate::definitions::server_names(&context.session.grants);
@@ -1436,9 +1485,11 @@ mod shutdown_tests {
 #[cfg(test)]
 mod git_identity_tests {
     use base64::Engine;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use serde_json::json;
     use sloppod_contracts::{Grant, capability};
-    use sloppod_protocol::link::{GitIdentities, GitIdentity, RepoIdentity};
+    use sloppod_protocol::link::{GitIdentities, GitIdentity, RepoIdentity, ToSupervisor};
     use uuid::Uuid;
 
     use crate::credentials::{Credentials, GITHUB_APP, GITHUB_USER};
@@ -1478,22 +1529,15 @@ mod git_identity_tests {
             repo("ada/gone", Some(&Uuid::new_v4().to_string())),
             Grant::new(capability::GITHUB, json!({})),
         ];
-        // An owner without a GitHub App has no identity, rather than a made-up one.
-        assert!(
-            super::identities_for(&credentials, "nobody", Uuid::new_v4(), &grants)
-                .await
-                .is_err()
-        );
-        let identities = super::identities_for(&credentials, "dev", Uuid::new_v4(), &grants)
-            .await
-            .unwrap();
+        let found = super::identities_for(&credentials, "dev", Uuid::new_v4(), &grants).await;
+        assert!(found.app_error.is_none());
         assert_eq!(
-            identities,
+            found.identities,
             GitIdentities {
-                default: GitIdentity {
+                default: Some(GitIdentity {
                     name: "sloppod-test[bot]".into(),
                     email: "3+sloppod-test[bot]@users.noreply.github.com".into(),
-                },
+                }),
                 repos: vec![RepoIdentity {
                     repo: "ada/mine".into(),
                     identity: GitIdentity {
@@ -1503,71 +1547,154 @@ mod git_identity_tests {
                 }],
             }
         );
+
+        // An owner without a GitHub App has no default, rather than a made-up one, and nothing to try again; the
+        // repositories it acts on with a token still name the token's user.
+        let solo = credentials
+            .add_github_client(
+                "solo",
+                GITHUB_USER,
+                json!({"login": "ada"}),
+                GitHubApp::for_user_with_api(&api, "github_pat_y".into(), "ada".into()).unwrap(),
+            )
+            .await
+            .to_string();
+        let found = super::identities_for(
+            &credentials,
+            "solo",
+            Uuid::new_v4(),
+            &[repo("ada/mine", Some(&solo))],
+        )
+        .await;
+        assert!(found.app_error.is_none());
+        assert_eq!(found.identities.default, None);
+        assert_eq!(found.identities.repos.len(), 1);
+        assert!(found.with_default().is_err());
     }
 
     fn identities(name: &str) -> GitIdentities {
         GitIdentities {
-            default: GitIdentity {
+            default: Some(GitIdentity {
                 name: name.into(),
                 email: format!("{name}@example.com"),
-            },
+            }),
             repos: Vec::new(),
         }
     }
 
+    fn found(name: &str) -> anyhow::Result<super::IdentityLookup> {
+        Ok(super::IdentityLookup {
+            identities: identities(name),
+            app_error: None,
+        })
+    }
+
+    fn app_down() -> anyhow::Result<super::IdentityLookup> {
+        Ok(super::IdentityLookup {
+            identities: GitIdentities {
+                default: None,
+                repos: Vec::new(),
+            },
+            app_error: Some(anyhow::anyhow!("GitHub is down")),
+        })
+    }
+
+    fn linked() -> (
+        std::sync::Arc<super::AgentConn>,
+        tokio::sync::mpsc::UnboundedReceiver<ToSupervisor>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = super::AgentConn::new(tx);
+        agent.allow_git_identities();
+        (std::sync::Arc::new(agent), rx)
+    }
+
+    fn sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ToSupervisor>) -> Vec<GitIdentities> {
+        let mut sent = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                ToSupervisor::GitIdentities(identities) => sent.push(identities),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        sent
+    }
+
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_lookup_sends_nothing_until_one_succeeds() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent = super::AgentConn::new(tx);
-        agent.allow_git_identities();
-        let tries = std::sync::atomic::AtomicU32::new(0);
-        let lookup = || async {
-            match tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
-                0 | 1 => Err(anyhow::anyhow!("GitHub is down")),
-                _ => Ok(identities("sl0pz[bot]")),
+        let (agent, mut rx) = linked();
+        let tries = AtomicU32::new(0);
+        let read = || async {
+            match tries.fetch_add(1, Ordering::Relaxed) {
+                0 => app_down(),
+                1 => Err(anyhow::anyhow!("the database is down")),
+                _ => found("sl0pz[bot]"),
             }
         };
-        super::deliver_git_identities(
-            &agent,
-            Uuid::new_v4(),
-            lookup,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
-        assert_eq!(tries.load(std::sync::atomic::Ordering::Relaxed), 3);
-        match rx.try_recv() {
-            Ok(sloppod_protocol::link::ToSupervisor::GitIdentities(sent)) => {
-                assert_eq!(sent, identities("sl0pz[bot]"))
-            }
-            other => panic!("expected the identities, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err(), "only the real identities are sent");
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert_eq!(tries.load(Ordering::Relaxed), 3);
+        assert_eq!(sent(&mut rx), [identities("sl0pz[bot]")]);
 
         // Once the link is gone it stops trying.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent = super::AgentConn::new(tx);
-        agent.allow_git_identities();
-        let agent = std::sync::Arc::new(agent);
+        let (agent, mut rx) = linked();
         let closing = agent.clone();
-        let lookup = move || {
+        let read = move || {
             closing.close();
-            async { Err(anyhow::anyhow!("GitHub is down")) }
+            async { app_down() }
         };
-        super::deliver_git_identities(
-            &agent,
-            Uuid::new_v4(),
-            lookup,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
-        assert!(rx.try_recv().is_err());
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, read, RETRY).await;
+        assert!(sent(&mut rx).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_lookup_that_ends_later_sends_nothing() {
+        let (agent, mut rx) = linked();
+        let older = agent.git_identities_lookup();
+        // A later lookup, after the grants changed again, starts and ends while the older one reads.
+        let newer = agent.clone();
+        let read = move || {
+            let newer = newer.clone();
+            async move {
+                let lookup = newer.git_identities_lookup();
+                assert!(newer.set_git_identities(lookup, identities("ada")));
+                found("sl0pz[bot]")
+            }
+        };
+        super::deliver_git_identities(&agent, Uuid::new_v4(), older, read, RETRY).await;
+        assert_eq!(sent(&mut rx), [identities("ada")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identities_without_a_default_go_only_to_a_supervisor_that_takes_them() {
+        let none = || async {
+            Ok(super::IdentityLookup {
+                identities: GitIdentities {
+                    default: None,
+                    repos: Vec::new(),
+                },
+                app_error: None,
+            })
+        };
+        let (agent, mut rx) = linked();
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, none, RETRY).await;
+        assert!(sent(&mut rx).is_empty());
+
+        agent.allow_late_git_identities();
+        let lookup = agent.git_identities_lookup();
+        super::deliver_git_identities(&agent, Uuid::new_v4(), lookup, none, RETRY).await;
+        assert_eq!(sent(&mut rx).len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_launch_that_needs_identities_tries_again_then_fails() {
-        let tries = std::sync::atomic::AtomicU32::new(0);
+        let tries = AtomicU32::new(0);
         let found = super::identities_before_launch(Uuid::new_v4(), || async {
-            match tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            match tries.fetch_add(1, Ordering::Relaxed) {
                 0 => Err(anyhow::anyhow!("GitHub is down")),
                 _ => Ok(identities("sl0pz[bot]")),
             }

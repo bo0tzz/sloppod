@@ -1115,10 +1115,13 @@ pub mod link {
     }
 
     /// Who the session's commits are by (ADR 29): `default` on every repository but those in `repos`, which the
-    /// session acts on as someone else, e.g. the user with their own GitHub token.
+    /// session acts on as someone else, e.g. the user with their own GitHub token. Without a `default` (the App's
+    /// can't be read, or there's no App), commits elsewhere name no one, and git refuses them; only a supervisor that
+    /// takes identities late (`Hello::late_git_identities`) is sent identities without one.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct GitIdentities {
-        pub default: GitIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub default: Option<GitIdentity>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub repos: Vec<RepoIdentity>,
     }
@@ -1257,7 +1260,8 @@ pub mod link {
             #[serde(default)]
             git_identities: bool,
             /// The supervisor takes an agent launched without `Launch::git_identities` to have them sent later
-            /// (`GitIdentities`), and has git refuse to commit until they come; older ones ignore them.
+            /// (`GitIdentities`), and has git refuse to commit until they come. It also takes identities without a
+            /// `default`. Older ones ignore late ones and can't read those without a default.
             #[serde(default)]
             late_git_identities: bool,
             /// The supervisor writes sealed files into checkouts (`WriteFile`); older ones don't.

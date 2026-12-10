@@ -118,7 +118,7 @@ struct Agent {
     /// Whether the endpoints the agent started without, as they didn't answer, answer now.
     late: Option<tokio::sync::watch::Receiver<bool>>,
     /// Who commits are by, for the task that keeps git's config up to date with them.
-    git_identities: Option<tokio::sync::watch::Sender<sloppod_protocol::link::GitIdentities>>,
+    git_identities: Option<git_identity::Keeper>,
 }
 
 impl Agent {
@@ -381,6 +381,10 @@ async fn run(
                 if let Some(mut old) = agent.take() {
                     tracing::info!("replacing the running agent");
                     stop(&mut old.child).await;
+                    // Before the new launch clears or writes the identities, so this one's can't come after.
+                    if let Some(keeper) = old.git_identities.take() {
+                        keeper.stop().await;
+                    }
                 }
                 // Terminating ends preparing, or waiting to prepare again, as nothing else would hear the signal.
                 let launched = tokio::select! {
@@ -508,7 +512,7 @@ async fn run(
                         Ok(ToSupervisor::ReportCheckouts) => report_checkouts(true),
                         Ok(ToSupervisor::GitIdentities(identities)) => match &a.git_identities {
                             Some(keeper) => {
-                                keeper.send_replace(identities);
+                                keeper.set(identities);
                             }
                             // Launched before the runtime could read them: its git includes the file they go in.
                             None => {
@@ -1172,7 +1176,12 @@ async fn prepare(
         git_identity::write(&args.workdir.join(git_identity::DIR), identities, &[])?;
     } else {
         // An earlier launch's, which may name someone the session no longer acts as.
-        let _ = std::fs::remove_file(git_identity::main_file(&args.workdir));
+        match std::fs::remove_file(git_identity::main_file(&args.workdir)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("removing the identities of an earlier launch");
+            }
+            _ => {}
+        }
     }
     git_config.extend([
         (
