@@ -208,10 +208,27 @@ export type ShownFile = {
   read_at: string;
   /** Whether a copy is kept for while the session is parked. */
   kept: boolean;
+  /** Whether the files host shows it (an image, SVG, HTML, PDF or text) rather than sending it as an attachment: only those open in the pane. */
+  pane: boolean;
   created_at: string;
   retracted_at?: string;
   retraction_reason?: string;
 };
+
+/** A port the agent showed the user with `show_user {port}` (ADR 34): it opens on the preview domain. */
+export type ShownPort = {
+  id: string;
+  session_id: string;
+  port: number;
+  title?: string;
+  created_at: string;
+  /** Taken back: it leaves the header's list, and the UI mints no more tokens for it. */
+  retracted_at?: string;
+  retraction_reason?: string;
+};
+
+/** What `GET /sessions/{id}/shown` lists: a file (with a `path`) or a port. */
+export type Shown = ShownFile | ShownPort;
 
 export type Highlight = {
   id: string;
@@ -1254,7 +1271,7 @@ export const api = {
     call<Session>('DELETE', `/sessions/${encodeURIComponent(id)}/tags/${encodeURIComponent(tag)}`),
   listRepos: () => call<string[]>('GET', '/repos'),
   /** Who we are, and the runtime's version and the commit or tag it was built from, if it knows them. */
-  me: () => call<{ user: string; version: string | null; build: string | null }>('GET', '/me'),
+  me: () => call<{ user: string; version: string | null; build: string | null; previews?: boolean }>('GET', '/me'),
   getSettings: () => call<Settings>('GET', '/settings'),
   updateSettings: (body: {
     model?: string | null;
@@ -1297,7 +1314,10 @@ export const api = {
   declineSecretRequest: (session: string, request: string, reason: string) =>
     call<SecretRequest>('POST', `/sessions/${encodeURIComponent(session)}/secret-requests/${encodeURIComponent(request)}/decline`, { reason }),
   listHighlights: (session: string) => call<Highlight[]>('GET', `/sessions/${encodeURIComponent(session)}/highlights`),
-  listShown: (session: string) => call<ShownFile[]>('GET', `/sessions/${encodeURIComponent(session)}/shown`),
+  listShown: (session: string) => call<Shown[]>('GET', `/sessions/${encodeURIComponent(session)}/shown`),
+  /** A one-time login on a preview host (ADR 34), to open within 30 seconds: one of the session's ports, or its files host. */
+  mintPreview: (session: string, body: { port: number; path?: string } | { files: true; path?: string }) =>
+    call<{ url: string }>('POST', `/sessions/${encodeURIComponent(session)}/previews`, body),
   markHighlightSeen: (session: string, highlight: string) =>
     call<Highlight>('POST', `/sessions/${encodeURIComponent(session)}/highlights/${encodeURIComponent(highlight)}/seen`, {}),
   snoozeHighlight: (session: string, highlight: string, until: string) =>
