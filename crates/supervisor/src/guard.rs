@@ -425,12 +425,17 @@ fn pgrep_wait(commands: &[Simple]) -> Option<String> {
 fn loop_wait(commands: &[Simple]) -> Option<String> {
     let mut depth = 0usize;
     let in_loop = commands.iter().any(|c| {
-        let first = c.words.first().map(String::as_str);
-        if matches!(first, Some("until" | "while")) {
+        // A loop can open after another keyword in the same simple command (`then while …`, `do for …`).
+        let opener = c
+            .words
+            .iter()
+            .find(|w| !matches!(w.as_str(), "then" | "do" | "else" | "{" | "!" | "time"))
+            .map(String::as_str);
+        if matches!(opener, Some("until" | "while" | "for" | "select")) {
             depth += 1;
         }
         let inside = depth > 0 && pgrep_f(&c.words);
-        if first == Some("done") {
+        if c.words.first().is_some_and(|w| w == "done") {
             depth = depth.saturating_sub(1);
         }
         inside
@@ -632,6 +637,12 @@ mod tests {
             ),
             bash("while true; do pgrep -f clippy >/dev/null || break; sleep 5; done"),
             bash("while sleep 5; do if ! pgrep -f x; then break; fi; done"),
+            bash(
+                "if test -f out; then while sleep 5; do pgrep -f clippy >/dev/null || break; done; fi",
+            ),
+            bash(
+                "while sleep 5; do for f in a b; do echo $f; done; pgrep -f clippy || break; done",
+            ),
         ] {
             assert!(refused.is_some_and(|r| r.contains("kill -0")));
         }
