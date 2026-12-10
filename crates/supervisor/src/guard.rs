@@ -420,16 +420,31 @@ fn pgrep_wait(commands: &[Simple]) -> Option<String> {
     })
 }
 
-/// `until`/`while` on `pgrep -f`, anywhere.
+/// `pgrep -f` anywhere in an `until`/`while` loop, anywhere: its condition (which `&&`, `||` and `!` split into
+/// several simple commands) or its body.
 fn loop_wait(commands: &[Simple]) -> Option<String> {
-    commands
-        .iter()
-        .any(|c| {
-            matches!(c.words.first().map(String::as_str), Some("until" | "while"))
-                && pgrep_f(&c.words)
-        })
-        .then(|| pgrep_wait(commands))
-        .flatten()
+    // The open loops, innermost last: whether each is an `until`/`while`. `for` and `select` are tracked only so
+    // their `done` closes them; they run a fixed list, so a lookup in one isn't a wait.
+    let mut open: Vec<bool> = Vec::new();
+    let in_loop = commands.iter().any(|c| {
+        // A loop can open after another keyword in the same simple command (`then while …`, `do for …`).
+        let opener = c
+            .words
+            .iter()
+            .find(|w| !matches!(w.as_str(), "then" | "do" | "else" | "{" | "!" | "time"))
+            .map(String::as_str);
+        match opener {
+            Some("until" | "while") => open.push(true),
+            Some("for" | "select") => open.push(false),
+            _ => {}
+        }
+        let inside = open.contains(&true) && pgrep_f(&c.words);
+        if c.words.first().is_some_and(|w| w == "done") {
+            open.pop();
+        }
+        inside
+    });
+    in_loop.then(|| pgrep_wait(commands)).flatten()
 }
 
 /// A watched command that detaches what it runs: the task ends at once, and nothing watches the real work.
@@ -620,11 +635,35 @@ mod tests {
             background("while pgrep -f playwright >/dev/null; do sleep 5; done; echo done"),
             bash("until ! pgrep -f 'cargo test'; do sleep 5; done"),
             monitor("pgrep -fa server || echo gone"),
+            // The condition's later parts, and the body.
+            bash(
+                "until [ -s out ] && ! pgrep -f \"cargo clippy\" >/dev/null; do sleep 5; done; cat out",
+            ),
+            bash("while true; do pgrep -f clippy >/dev/null || break; sleep 5; done"),
+            bash("while sleep 5; do if ! pgrep -f x; then break; fi; done"),
+            bash(
+                "if test -f out; then while sleep 5; do pgrep -f clippy >/dev/null || break; done; fi",
+            ),
+            bash(
+                "while sleep 5; do for f in a b; do echo $f; done; pgrep -f clippy || break; done",
+            ),
         ] {
             assert!(refused.is_some_and(|r| r.contains("kill -0")));
         }
-        // Looking once, in the foreground, is fine.
+        // Looking once, in the foreground, is fine, before or after a loop.
         assert_eq!(bash("pgrep -af server"), None);
+        assert_eq!(
+            bash("while read l; do echo $l; done < f; pgrep -af server"),
+            None
+        );
+        assert_eq!(
+            bash("for p in cargo rustc; do pgrep -af \"$p\"; done"),
+            None
+        );
+        assert_eq!(
+            bash("pgrep -af server; until [ -s out ]; do sleep 1; done"),
+            None
+        );
         assert_eq!(monitor("until grep -q done log; do sleep 5; done"), None);
     }
 
