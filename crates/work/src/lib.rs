@@ -842,13 +842,26 @@ pub async fn create_item(
     check_description(&new.description)?;
     let mut tx = db.begin().await?;
     lock_graph(&mut tx, actor.user, graph).await?;
-    let rules = snapshot(&mut tx, graph).await?;
+    let id = insert_item(&mut tx, actor, graph, new).await?;
+    settle(&mut tx, actor, graph, &[id]).await?;
+    tx.commit().await?;
+    item_after(db, actor.user, id).await
+}
+
+/// Adds an item to a graph locked for the change, and records it; settling it is the caller's.
+async fn insert_item(
+    tx: &mut PgConnection,
+    actor: Actor<'_>,
+    graph: Uuid,
+    new: &NewItem,
+) -> WorkResult<Uuid> {
+    let rules = snapshot(tx, graph).await?;
     if let Some(parent) = new.parent_id
         && !rules.items.contains_key(&parent)
     {
         return invalid("parent_id isn't an item in this graph");
     }
-    let rank = place(&mut tx, &rules, new.parent_id, None, new.after).await?;
+    let rank = place(tx, &rules, new.parent_id, None, new.after).await?;
     let id = Uuid::now_v7();
     sqlx::query(
         "insert into work_items (id, graph_id, parent_id, title, description, rank) \
@@ -863,7 +876,7 @@ pub async fn create_item(
     .execute(&mut *tx)
     .await?;
     record(
-        &mut tx,
+        tx,
         actor,
         graph,
         Some(id),
@@ -878,9 +891,7 @@ pub async fn create_item(
         None,
     )
     .await?;
-    settle(&mut tx, actor, graph, &[id]).await?;
-    tx.commit().await?;
-    item_after(db, actor.user, id).await
+    Ok(id)
 }
 
 pub async fn edit_item(
@@ -1338,34 +1349,13 @@ async fn link_item_to(
         }
     }
     let target = check_target(&mut tx, actor.user, new.kind, target).await?;
-    let link: Option<Link> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, $3, $4, $5) \
-         on conflict (item_id, kind, target) do nothing returning {LINK_COLUMNS}"
-    )))
-    .bind(Uuid::now_v7())
-    .bind(item)
-    .bind(kind_str(new.kind))
-    .bind(&target)
-    .bind(role_str(new.role))
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(link) = link else {
+    let Some(link) = insert_link(&mut tx, actor, graph, item, new.kind, &target, new.role).await?
+    else {
         return conflict(format!(
             "the item already links {} {target}",
             kind_str(new.kind)
         ));
     };
-    record(
-        &mut tx,
-        actor,
-        graph,
-        Some(item),
-        "link",
-        None,
-        Some(json!(link)),
-        None,
-    )
-    .await?;
     if new.kind == LinkKind::Session {
         clear_wrap_ups(&mut tx, actor, graph, Some(item)).await?;
     }
@@ -1389,6 +1379,44 @@ async fn link_item_to(
     .fetch_optional(db)
     .await?
     .unwrap_or(link))
+}
+
+/// Links an item in a graph locked for the change to a checked target, and records it; `None` if it links it already.
+/// Settling the item is the caller's.
+async fn insert_link(
+    tx: &mut PgConnection,
+    actor: Actor<'_>,
+    graph: Uuid,
+    item: Uuid,
+    kind: LinkKind,
+    target: &str,
+    role: Role,
+) -> sqlx::Result<Option<Link>> {
+    let link: Option<Link> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "insert into work_links (id, item_id, kind, target, role) values ($1, $2, $3, $4, $5) \
+         on conflict (item_id, kind, target) do nothing returning {LINK_COLUMNS}"
+    )))
+    .bind(Uuid::now_v7())
+    .bind(item)
+    .bind(kind_str(kind))
+    .bind(target)
+    .bind(role_str(role))
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(link) = &link {
+        record(
+            tx,
+            actor,
+            graph,
+            Some(item),
+            "link",
+            None,
+            Some(json!(link)),
+            None,
+        )
+        .await?;
+    }
+    Ok(link)
 }
 
 /// Hands an item back unfinished (ADR 32): records `wrap_up` on it, taking the place of an earlier one, and removes
@@ -1936,6 +1964,7 @@ pub async fn undo(db: &PgPool, actor: Actor<'_>, id: Uuid) -> WorkResult<Event> 
 }
 
 pub mod follow;
+pub mod issues;
 
 #[cfg(test)]
 mod tests;

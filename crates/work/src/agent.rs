@@ -102,7 +102,7 @@ pub fn inherited(grant: &mut Grant) {
 }
 
 /// The graph a call is about: the one it names, which the session must hold a grant of, or else its only one.
-fn graph_for(
+pub(crate) fn graph_for(
     session: &SessionContext,
     arguments: &Value,
 ) -> std::result::Result<(Uuid, Level), String> {
@@ -133,14 +133,14 @@ pub fn linked_itself(session: &SessionContext, arguments: &Value) -> Option<Uuid
         .flatten()
 }
 
-fn uuid_arg(arguments: &Value, key: &str) -> std::result::Result<Uuid, String> {
+pub(crate) fn uuid_arg(arguments: &Value, key: &str) -> std::result::Result<Uuid, String> {
     arguments[key]
         .as_str()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("give `{key}`, an id"))
 }
 
-fn work_error(e: WorkError) -> String {
+pub(crate) fn work_error(e: WorkError) -> String {
     match e {
         WorkError::NotFound => "no such item or link in this graph".into(),
         WorkError::Invalid(message) | WorkError::Conflict(message) => message,
@@ -149,7 +149,7 @@ fn work_error(e: WorkError) -> String {
 }
 
 /// Checks that `item` is in `graph`, so a grant of one graph reaches nothing in another.
-async fn in_graph(
+pub(crate) async fn in_graph(
     db: &PgPool,
     owner: &str,
     graph: Uuid,
@@ -164,7 +164,7 @@ async fn in_graph(
     }
 }
 
-async fn has_parts(db: &PgPool, item: Uuid) -> std::result::Result<bool, String> {
+pub(crate) async fn has_parts(db: &PgPool, item: Uuid) -> std::result::Result<bool, String> {
     sqlx::query_scalar("select exists (select 1 from work_items where parent_id = $1)")
         .bind(item)
         .fetch_one(db)
@@ -174,7 +174,7 @@ async fn has_parts(db: &PgPool, item: Uuid) -> std::result::Result<bool, String>
 
 /// An item with parts is done once they are, if nothing completing is linked to it: a first part added to an item
 /// with work of its own would finish it without that work (session 4e4af275, the second-tier map).
-fn first_part_refused(title: &str) -> String {
+pub(crate) fn first_part_refused(title: &str) -> String {
     format!(
         "\"{title}\" has no parts yet, and a first part makes it done once its parts are, if nothing completing is \
          linked to it. If you're splitting it, pass `split: true` and add all of its remaining work as parts. If \
@@ -536,6 +536,10 @@ const MENTIONING: &str = "To point the user at an item, write a Markdown link to
     `[Fix the login](/work/<id>)`: it shows as a link they can click. A link like that in their message is the item \
     they mean.\n";
 
+/// How a session keeps every issue it files in the graph (#611).
+const FILING: &str = "When you file issues with `propose_issues`, give each a `work`: the item it belongs to, or the \
+    parent of a new item for it.\n";
+
 /// How a session hands back an item the user cleared to run without them (#542) when it turns out to need them.
 const HANDING_BACK: &str = "An item marked `unattended` is one the user has cleared to run without them: its \
     description says what done looks like, and they may not be there to answer. If one you work on needs a decision \
@@ -665,6 +669,7 @@ pub fn prompt_for(
             .any(|(_, level)| *level >= Level::Track)
         {
             text.push_str(TAKING);
+            text.push_str(FILING);
             text.push_str(HANDING_BACK);
             if autopilot {
                 text.push_str(WRAPPING_UP);

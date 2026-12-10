@@ -10,6 +10,7 @@ It changes through pull requests like anything else, and the durable parts are m
   The parent session holds it at `plan`, sub-sessions at `track`.
   Read the frontier (`list_work`, `view: "frontier"`) before picking up work and after every compaction, and say so when switching away from it.
   New work gets an item linked to its issue; reordering is a plan proposal. (#255, the old Priorities issue, is closed.)
+  Every open issue is linked from some item, so none is forgotten: an issue a session files gets its place as it's filed (`propose_issues`' `work`, [#611](https://github.com/bo0tzz/sloppod/issues/611)), on the item it belongs to or as a new part of one.
 - **Standing rule:** work that speeds up development, in and on sloppod, comes first.
 - **A new idea becomes a labelled issue, not work.**
   Start on something at once only when it's called urgent ("first priority", "fix this now").

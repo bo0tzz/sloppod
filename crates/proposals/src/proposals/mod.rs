@@ -61,7 +61,7 @@ pub fn builtin(
     let mut proposals = ProposalKinds::default();
     proposals.register(Arc::new(PullRequest::new(credentials.clone())));
     proposals.register(Arc::new(Stack::new(credentials.clone(), pushes.clone())));
-    proposals.register(Arc::new(Issues::new(credentials.clone())));
+    proposals.register(Arc::new(Issues::new(db.clone(), credentials.clone())));
     proposals.register(Arc::new(IssueUpdates::new(credentials.clone())));
     proposals.register(Arc::new(PullRequestUpdates::new(credentials.clone())));
     proposals.register(Arc::new(Merge::new(credentials.clone(), pushes.clone())));

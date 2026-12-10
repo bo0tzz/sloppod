@@ -701,7 +701,8 @@ export type MergePayload = {
   reviewed_sha?: string;
 };
 export type RepoGrantPayload = { repo: string; reason: string; branch: string };
-export type IssueDraft = { title: string; body: string; labels: string[] };
+/** `work`, where it goes in a work graph once filed, is the session's and kept as it is through edits. */
+export type IssueDraft = { title: string; body: string; labels: string[]; work?: Record<string, unknown> };
 export type IssuesPayload = { repo: string; issues: IssueDraft[] };
 /** An update to an issue, or to a pull request: a pull request's `close` is just `true`, and it can be marked `ready`. */
 export type IssueUpdate = {

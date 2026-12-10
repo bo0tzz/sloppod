@@ -13,18 +13,20 @@ use crate::credentials::Credentials;
 use crate::github::GitHubApp;
 
 pub struct Issues {
+    db: sqlx::PgPool,
     credentials: Arc<Credentials>,
 }
 
 impl Issues {
-    pub fn new(credentials: Arc<Credentials>) -> Self {
-        Self { credentials }
+    pub fn new(db: sqlx::PgPool, credentials: Arc<Credentials>) -> Self {
+        Self { db, credentials }
     }
 }
 
 const MAX_ISSUES: usize = 50;
 
-/// Checks a list of issues from the agent or the reviewer, keeping only the fields GitHub gets.
+/// Checks a list of issues from the agent or the reviewer, keeping only the fields GitHub gets and `work`, where each
+/// goes in the work graph (#611).
 fn issue_list(issues: &Value) -> Result<Vec<Value>> {
     let Some(issues) = issues.as_array().filter(|i| !i.is_empty()) else {
         return Err(Error::new("give at least one issue"));
@@ -56,11 +58,17 @@ fn issue_list(issues: &Value) -> Result<Vec<Value>> {
                     )));
                 }
             };
-            Ok(json!({
+            let mut kept = json!({
                 "title": title,
                 "body": issue["body"].as_str().unwrap_or_default(),
                 "labels": labels,
-            }))
+            });
+            // Where it goes in the work graph is checked against the session's grants when it's proposed, and again
+            // when it's placed.
+            if let Some(work) = issue.get("work").filter(|w| !w.is_null()) {
+                kept["work"] = work.clone();
+            }
+            Ok(kept)
         })
         .collect()
 }
@@ -105,6 +113,16 @@ impl ProposalKind for Issues {
                                 "title": {"type": "string"},
                                 "body": {"type": "string", "description": "Markdown"},
                                 "labels": {"type": "array", "items": {"type": "string"}},
+                                "work": {
+                                    "type": "object",
+                                    "description": "Where the issue goes in the work graph once it's filed: `item` links it from an item (with `role`, completes by default); `parent_id` makes it a new item that's part of that one. `graph` if you have several",
+                                    "properties": {
+                                        "item": {"type": "string"},
+                                        "role": {"type": "string", "enum": ["completes", "related"]},
+                                        "parent_id": {"type": "string"},
+                                        "graph": {"type": "string"},
+                                    },
+                                },
                             },
                             "required": ["title"],
                         },
@@ -133,7 +151,15 @@ impl ProposalKind for Issues {
 
     async fn prepare(&self, session: &SessionContext, arguments: Value) -> Result<Value> {
         let RepoGrant { repo, .. } = target_repo(session, arguments["repo"].as_str())?;
-        Ok(json!({"repo": repo, "issues": issue_list(&arguments["issues"])?}))
+        let mut issues = issue_list(&arguments["issues"])?;
+        for (i, issue) in issues.iter_mut().enumerate() {
+            if let Some(work) = issue.get("work") {
+                issue["work"] = crate::work::issues::placement(&self.db, session, work)
+                    .await
+                    .map_err(|e| Error::new(format!("issue {}'s `work`: {e}", i + 1)))?;
+            }
+        }
+        Ok(json!({"repo": repo, "issues": issues}))
     }
 
     async fn detail(&self, _session: &SessionContext, _payload: &Value) -> Result<Value> {
@@ -176,7 +202,33 @@ impl Issues {
         let repo = payload["repo"].as_str().unwrap_or_default();
         let issues = issue_list(&payload["issues"])?;
         let app = super::github_for(&self.credentials, session, repo).await?;
-        file(&app, repo, proposal, &issues, attempt).await
+        let (mut result, filed) = file(&app, repo, proposal, &issues, attempt).await?;
+        // Placed in the same step it's filed: a cut-off attempt places what it finds filed, and one placed already is
+        // left where it is.
+        let mut placed = Vec::new();
+        for (index, number) in filed {
+            let issue = &issues[index];
+            let Some(work) = issue.get("work") else {
+                continue;
+            };
+            let title = issue["title"].as_str().unwrap_or_default();
+            placed.push(
+                match crate::work::issues::place(&self.db, session, work, repo, number, title).await
+                {
+                    Ok(sentence) => sentence,
+                    Err(e) => format!("#{number} wasn't placed in the work graph: {e}."),
+                },
+            );
+        }
+        if !placed.is_empty() {
+            let message = format!(
+                "{} {}",
+                result["message"].as_str().unwrap_or_default(),
+                placed.join(" ")
+            );
+            result["message"] = json!(message);
+        }
+        Ok(result)
     }
 }
 
@@ -189,8 +241,9 @@ async fn file(
     proposal: uuid::Uuid,
     issues: &[Value],
     attempt: Attempt,
-) -> Result<Value> {
+) -> Result<(Value, Vec<(usize, u64)>)> {
     let (mut filed, mut failed) = (Vec::new(), Vec::new());
+    let mut numbers = Vec::new();
     if attempt == Attempt::AfterUncertain {
         let earlier = app
             .issues_since(repo, super::made_since(proposal))
@@ -203,9 +256,12 @@ async fn file(
                     .as_str()
                     .is_some_and(|body| body.contains(&marker))
             }) {
-                Some(existing) => filed.push(
-                    json!({"title": issue["title"], "url": existing["url"], "number": existing["number"]}),
-                ),
+                Some(existing) => {
+                    numbers.extend(existing["number"].as_u64().map(|n| (item, n)));
+                    filed.push(
+                        json!({"title": issue["title"], "url": existing["url"], "number": existing["number"]}),
+                    )
+                }
                 None => failed.push(
                     json!({"title": issue["title"], "error": super::may_have_been("it may have been filed")}),
                 ),
@@ -222,16 +278,22 @@ async fn file(
         app.ensure_labels(repo, &labels).await.map_err(err)?;
         for (item, issue) in issues.iter().enumerate() {
             let mut marked = issue.clone();
+            if let Some(marked) = marked.as_object_mut() {
+                marked.remove("work");
+            }
             marked["body"] = json!(super::marked(
                 issue["body"].as_str().unwrap_or_default(),
                 &super::marker(proposal, item)
             ));
             match app.create_issue(repo, &marked).await {
-                Ok(result) => filed.push(json!({
-                    "title": issue["title"],
-                    "url": result["url"],
-                    "number": result["number"],
-                })),
+                Ok(result) => {
+                    numbers.extend(result["number"].as_u64().map(|n| (item, n)));
+                    filed.push(json!({
+                        "title": issue["title"],
+                        "url": result["url"],
+                        "number": result["number"],
+                    }))
+                }
                 Err(e) => failed.push(json!({"title": issue["title"], "error": e.to_string()})),
             }
         }
@@ -257,7 +319,10 @@ async fn file(
             failure["error"].as_str().unwrap_or_default()
         ));
     }
-    Ok(json!({"issues": filed, "failed": failed, "message": message}))
+    Ok((
+        json!({"issues": filed, "failed": failed, "message": message}),
+        numbers,
+    ))
 }
 
 #[cfg(test)]
@@ -394,7 +459,8 @@ mod tests {
         let proposal = proposal_at(chrono::Utc::now());
         let filed = file(&app, "o/r", proposal, &issues, Attempt::First)
             .await
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(numbers(&filed), [1]);
         let ours = fake.issues.lock().unwrap()[0]["body"].clone();
         assert_eq!(
@@ -416,7 +482,8 @@ mod tests {
         fake.add("One", &super::super::marker(proposal, 0), then);
         let again = file(&app, "o/r", proposal, &issues, Attempt::AfterUncertain)
             .await
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(numbers(&again), [2]);
         assert_eq!(again["failed"][0]["title"], "Two");
         assert!(
@@ -465,7 +532,7 @@ mod tests {
         credentials
             .add_github_client("dev", GITHUB_APP, json!({}), app)
             .await;
-        let issues = Issues::new(Arc::new(credentials));
+        let issues = Issues::new(db.clone(), Arc::new(credentials));
         let payload =
             json!({"repo": "o/r", "issues": issue_list(&json!([{"title": "One"}])).unwrap()});
         let id = approved(&db, "github.issue.create", payload).await;
@@ -494,5 +561,122 @@ mod tests {
         let error = finished.error.unwrap();
         assert!(error.contains("it may have been filed already"), "{error}");
         assert!(fake.issues.lock().unwrap().is_empty(), "nothing was filed");
+    }
+
+    /// An issue filed with `work` is placed under the parent it names as it's filed, and carrying the proposal out
+    /// again after an uncertain attempt doesn't place it twice.
+    #[sqlx::test(migrator = "crate::db::MIGRATOR")]
+    async fn a_filed_issue_is_placed_where_its_work_says(db: sqlx::PgPool) {
+        use sloppod_accounts::credentials::GITHUB_APP;
+        use sloppod_contracts::{Grant, capability};
+
+        let (_fake, app) = github().await;
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
+        let credentials = Credentials::new(
+            db.clone(),
+            sloppod_base::vault::Vault::from_base64(&key).unwrap(),
+        )
+        .await
+        .unwrap();
+        credentials
+            .add_github_client("dev", GITHUB_APP, json!({}), app)
+            .await;
+        let issues = Issues::new(db.clone(), Arc::new(credentials));
+
+        let dev = crate::work::Actor {
+            user: "dev",
+            session: None,
+        };
+        let graph = crate::work::create_graph(&db, "dev", "g").await.unwrap().id;
+        let new = |title: &str, parent| crate::work::NewItem {
+            title: title.into(),
+            description: String::new(),
+            parent_id: parent,
+            after: None,
+        };
+        let parent = crate::work::create_item(&db, dev, graph, &new("Parent", None))
+            .await
+            .unwrap()
+            .id;
+        crate::work::create_item(&db, dev, graph, &new("Part", Some(parent)))
+            .await
+            .unwrap();
+        let session = SessionContext {
+            session_id: uuid::Uuid::now_v7().to_string(),
+            owner: "dev".into(),
+            role: Default::default(),
+            grants: vec![
+                Grant::new(
+                    capability::REPO,
+                    json!({"repo": "o/r", "access": "rw", "branch": "sloppod/abcd1234"}),
+                ),
+                Grant::new(
+                    capability::WORK,
+                    json!({"graph": graph, "name": "g", "level": "track"}),
+                ),
+            ],
+        };
+
+        let refused = issues
+            .prepare(
+                &session,
+                json!({"issues": [{"title": "Lost", "work": {"item": uuid::Uuid::now_v7().to_string()}}]}),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.0.starts_with("issue 1's `work`"), "{}", refused.0);
+
+        let payload = issues
+            .prepare(
+                &session,
+                json!({"issues": [
+                    {"title": "Placed", "work": {"parent_id": parent.to_string()}},
+                    {"title": "Unplaced"},
+                ]}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            payload["issues"][0]["work"],
+            json!({"graph": graph, "parent_id": parent})
+        );
+        let proposal = proposal_at(chrono::Utc::now());
+        let filed = issues
+            .carry_out(&session, proposal, &payload, Attempt::First)
+            .await
+            .unwrap();
+        let message = filed["message"].as_str().unwrap();
+        assert!(message.contains("#1 is linked from item"), "{message}");
+        assert_eq!(message.matches("linked from").count(), 1, "{message}");
+        let again = issues
+            .carry_out(&session, proposal, &payload, Attempt::AfterUncertain)
+            .await
+            .unwrap();
+        assert!(
+            again["message"]
+                .as_str()
+                .unwrap()
+                .contains("#1 was linked already"),
+            "{again}"
+        );
+
+        let items = crate::work::graph_items(&db, "dev", graph)
+            .await
+            .unwrap()
+            .unwrap();
+        let placed: Vec<_> = items
+            .iter()
+            .filter(|i| i.links.iter().any(|l| l.target == "o/r#1"))
+            .collect();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(
+            (placed[0].title.as_str(), placed[0].parent_id),
+            ("Placed", Some(parent))
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| i.links.iter().any(|l| l.target == "o/r#2"))
+        );
     }
 }
