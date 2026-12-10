@@ -4,8 +4,8 @@
 //! truth; the digest sits at the top of the run's view and links into it.
 //!
 //! Like a run's groomer it isn't one of the run's sessions: it holds no slot and has no standing approval. Past the
-//! run's end it's held to the run as they are ([`hold_past_end`]), unless the usage limit stopped it: then
-//! the limit's reset carries it on, and the digest is written just after it.
+//! run's end it's held to the run as they are ([`hold_past_end`]), unless the usage limit stopped it until then or
+//! later: the limit's reset carries it on, and the digest is written just after it.
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -408,34 +408,33 @@ pub async fn write(db: &PgPool, session: Uuid, arguments: &Value) -> Result<Stri
     Ok("Kept: it shows at the top of the run's view. Call `finish_session` once what you propose is proposed.".into())
 }
 
-/// Records that the digest session `session` stopped at its account's usage limit, if it's one, so it isn't held at its
-/// run's end ([`hold_past_end`]) and the limit's reset carries it on. Recorded as the limit is hit, before the session
-/// waits, so no reset can come before it.
-pub async fn limited(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "update autopilot_runs set digest_limited_at = coalesce(digest_limited_at, now()) where digest_session = $1",
-    )
-    .bind(session)
-    .execute(db)
-    .await?;
+/// Records that the digest session `session` stopped at its account's usage limit and waits until `until`, if it's
+/// one: one that waits until its run's end or later isn't held at the end ([`hold_past_end`]), and the limit's reset
+/// carries it on. Recorded as the limit is hit, before the session waits, so no reset can come before it.
+pub async fn limited(db: &PgPool, session: Uuid, until: DateTime<Utc>) -> sqlx::Result<()> {
+    sqlx::query("update autopilot_runs set digest_limited_until = $2 where digest_session = $1")
+        .bind(session)
+        .bind(until)
+        .execute(db)
+        .await?;
     Ok(())
 }
 
 /// Holds the digest sessions of runs whose end has passed to their run, once each, as the run's own sessions are
 /// held (ADR 32): parked, and woken by nothing but the owner, so it spends nothing after the time picked. A digest the
-/// usage limit stopped ([`limited`]) isn't held: the owner wants that digest, so the reset carries it on, and it writes
-/// it then. Gives the sessions it held. One the owner wakes after is let go as any held session is, and isn't held
-/// again.
+/// usage limit last stopped until the end or later ([`limited`]) isn't held: the owner wants that digest, so the reset
+/// carries it on, and it writes it then. One the reset carried on before the end is held as any other. Gives the
+/// sessions it held. One the owner wakes after is let go as any held session is, and isn't held again.
 pub async fn hold_past_end(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "with due as ( \
            update autopilot_runs set digest_held_at = now() \
            where digest_session is not null and digest_held_at is null and stopped_at is not null \
              and ends_at <= now() \
-           returning id, digest_session, digest_limited_at) \
+           returning id, digest_session, ends_at, digest_limited_until) \
          update sessions s set autopilot_run = due.id from due \
-         where s.id = due.digest_session and due.digest_limited_at is null and s.deleted_at is null \
-           and s.settled_at is null \
+         where s.id = due.digest_session and not coalesce(due.digest_limited_until >= due.ends_at, false) \
+           and s.deleted_at is null and s.settled_at is null \
          returning s.id",
     )
     .fetch_all(db)

@@ -395,7 +395,7 @@ async fn a_digest_the_usage_limit_stopped_is_not_held_and_carries_on_at_the_rese
     // Both stop at the account's usage limit, which resets after the run's end; only the digest's is recorded on it.
     let reset = chrono::SubsecRound::trunc_subsecs(Utc::now() + Duration::hours(2), 0);
     for id in [worker, writer] {
-        digest::limited(&db, id).await.unwrap();
+        digest::limited(&db, id, reset).await.unwrap();
         db::set_limited_until(&db, id, Some(reset)).await.unwrap();
     }
 
@@ -425,4 +425,31 @@ async fn a_digest_the_usage_limit_stopped_is_not_held_and_carries_on_at_the_rese
         run_by_id(&db, run.id).await.digest.as_deref(),
         Some("Merge #12 first.")
     );
+}
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_digest_the_reset_carried_on_before_its_run_s_end_is_held_at_the_end(db: PgPool) {
+    let run = run_ending_in(&db, Duration::minutes(5)).await;
+    adopt_session(&db, &run, "parked").await;
+    let writer = session(&db, "working").await;
+    sqlx::query("update autopilot_runs set digest_session = $2 where id = $1")
+        .bind(run.id)
+        .bind(writer)
+        .execute(&db)
+        .await
+        .unwrap();
+    // Its wait ended before the run's end, and it's still at it when the end comes: held, as any digest is.
+    digest::limited(&db, writer, Utc::now() - Duration::minutes(10))
+        .await
+        .unwrap();
+    sqlx::query(
+        "update autopilot_runs set stopped_at = now(), stop_reason = 'spent', \
+           ends_at = now() - interval '1 minute' where id = $1",
+    )
+    .bind(run.id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(digest::hold_past_end(&db).await.unwrap(), [writer]);
+    assert!(held(&db, writer).await.unwrap());
 }

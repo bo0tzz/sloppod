@@ -285,8 +285,8 @@ async fn main() -> anyhow::Result<()> {
         let state = limited.clone();
         Box::pin(async move {
             let next = limits::hit(&state, id).await;
-            if matches!(next, limits::Next::Wait(_))
-                && let Err(e) = autopilot::digest::limited(&state.db, id).await
+            if let limits::Next::Wait(reset) = next
+                && let Err(e) = autopilot::digest::limited(&state.db, id, limits::wait_until(reset, chrono::Utc::now())).await
             {
                 tracing::warn!(session = %id, error = %e, "recording that a digest session hit its usage limit");
             }

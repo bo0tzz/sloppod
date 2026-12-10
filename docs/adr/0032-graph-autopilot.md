@@ -95,9 +95,10 @@ It's built in steps: settings, runs, slots and the standing approval first, with
 
 2026-12-08: the end picker shows the estimate too (bo0tzz, 2026-12-08: "When I go to the /work/ autopilot view I'd like a projection of % used there just like I get on the dashboard proposal"). The windows the autopilot API offers as ends carry a `projection`: for each boundary, the caps a suggested run ending there would have, worked out the same way from the account's past week, the graph's slots and its ready items; none past the weekly reset, where the week cap would be the wrong week's. Each option names its estimate, and beside the picker the week left, the picked end's estimate and its "Why" show as on the suggestion.
 
-2026-12-10: a run's sessions are held at its end with their wait for a usage limit's reset dropped, but a digest session the limit stopped isn't held, so the reset carries it on (bo0tzz, 2026-12-08).
+2026-12-10: a run's sessions are held at its end with their wait for a usage limit's reset dropped, but a digest session the limit stopped until then or later isn't held, so the reset carries it on (bo0tzz, 2026-12-08).
 On 2026-12-08 a run's digest started with the account at its weekly limit, stopped on it in its first turn, and was held at the run's end with its wait dropped, so nothing carried it on and the owner had no digest in the morning, which is what it's for.
-A digest is one short session, and the owner wants that spending: now a digest session that stopped at the usage limit, which is recorded on its run as it hits the limit, isn't held at the run's end, so it keeps its wait, and it writes the digest just after the reset and finishes.
+A digest is one short session, and the owner wants that spending: now when a digest session stops at the usage limit, its run records until when it waits, and one that waits until the run's end or later isn't held at the end, so it keeps its wait, and it writes the digest just after the reset and finishes.
+One whose reset came before the end is held at the end as before, so the cutoff still holds for a digest that could work before it.
 It isn't held rather than held with its wait kept: a reset that came between the run's end and the controller's hold would carry it on in a turn the hold then stopped, with no reset left to carry it on again.
 The run's own sessions are held as before, with their waits dropped.
 Showing on a session's own page that it's held was left out for now: it shows only in the run's table on the graph's page.
