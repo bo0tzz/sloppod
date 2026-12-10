@@ -917,9 +917,10 @@ pub async fn request_changes(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    // News about its own work: it wakes a session held after its autopilot run too (ADR 32).
     state
         .hub
-        .notify(
+        .notify_own_work(
             row.session_id,
             user_changes_notice(
                 &kind.summary(&row.payload),
