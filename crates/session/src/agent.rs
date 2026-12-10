@@ -98,6 +98,10 @@ pub struct AgentConn {
     late: std::sync::atomic::AtomicBool,
     /// The supervisor writes who commits are by into git's config, and rewrites it when told; older ones don't.
     git_identities: std::sync::atomic::AtomicBool,
+    /// It also takes an agent launched without them, and identities without a default (`late_git_identities`).
+    late_git_identities: std::sync::atomic::AtomicBool,
+    /// Which lookup of who commits are by is the latest: an earlier one that ends later doesn't send what it found.
+    identities_lookup: Mutex<u64>,
     /// The supervisor writes sealed files into checkouts (ADR 36); older ones don't.
     write_files: std::sync::atomic::AtomicBool,
     /// The supervisor opens streams to ports and files (ADR 34); older ones don't.
@@ -125,6 +129,8 @@ impl AgentConn {
             missing: Mutex::default(),
             late: std::sync::atomic::AtomicBool::new(false),
             git_identities: std::sync::atomic::AtomicBool::new(false),
+            late_git_identities: std::sync::atomic::AtomicBool::new(false),
+            identities_lookup: Mutex::new(0),
             write_files: std::sync::atomic::AtomicBool::new(false),
             streams: std::sync::atomic::AtomicBool::new(false),
             uploads: std::sync::atomic::AtomicBool::new(false),
@@ -292,11 +298,37 @@ impl AgentConn {
         self.git_identities.load(Ordering::Relaxed)
     }
 
-    /// Tells the supervisor who commits are by now, if it takes that.
-    pub fn set_git_identities(&self, identities: GitIdentities) {
-        if self.takes_git_identities() {
-            let _ = self.tx.send(ToSupervisor::GitIdentities(identities));
+    pub fn allow_late_git_identities(&self) {
+        self.late_git_identities.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the supervisor takes an agent launched without who commits are by, and identities without a default.
+    pub fn takes_late_git_identities(&self) -> bool {
+        self.late_git_identities.load(Ordering::Relaxed)
+    }
+
+    /// Starts a lookup of who commits are by, which [`Self::set_git_identities`] is given; any earlier one is stale.
+    pub fn git_identities_lookup(&self) -> u64 {
+        let mut latest = self.identities_lookup.lock().unwrap();
+        *latest += 1;
+        *latest
+    }
+
+    /// Whether `lookup` is still the latest.
+    pub fn is_latest_git_identities_lookup(&self, lookup: u64) -> bool {
+        *self.identities_lookup.lock().unwrap() == lookup
+    }
+
+    /// Tells the supervisor who commits are by now, as `lookup` found, if it takes that and no later lookup has started.
+    /// Says whether it was sent.
+    pub fn set_git_identities(&self, lookup: u64, identities: GitIdentities) -> bool {
+        let latest = self.identities_lookup.lock().unwrap();
+        if !self.takes_git_identities() || *latest != lookup {
+            return false;
         }
+        self.tx
+            .send(ToSupervisor::GitIdentities(identities))
+            .is_ok()
     }
 
     pub fn allow_write_files(&self) {
