@@ -597,6 +597,7 @@ async fn main() -> anyhow::Result<()> {
                 domain.clone(),
                 state.db.clone(),
                 Arc::new(previews::LivePods(state.clone())),
+                shown::Shown::of(&state),
             )
             .router();
             let listener = tokio::net::TcpListener::bind(config.previews_listen).await?;

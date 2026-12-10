@@ -3,22 +3,67 @@
 sloppod ships as an OCI Helm chart, `oci://ghcr.io/bo0tzz/charts/sloppod`, published from `main` together with two images:
 
 - `ghcr.io/bo0tzz/sloppod`: the runtime and UI
-- `ghcr.io/bo0tzz/sloppod-session`: the session image with the supervisor, the Claude Code adapter, mise and the memini plugin. A new session image reaches running sessions as they go quiet: a session idle for 15 minutes, with no turn, nothing queued, no open request and none of its agent's commands running, whose pod runs another image, gets a new pod, and its agent resumes the conversation. While any session pod can't be placed for lack of resources, no pod is replaced (#454). A session whose agent was asked to make room for the image (its pod over a day old) gets one once it has been quiet for a minute, checked every minute. A session whose supervisor predates reporting its commands waits for 2 hours of quiet instead
+- `ghcr.io/bo0tzz/sloppod-session`: the session image with the supervisor, the Claude Code adapter, mise and the memini plugin.
+  A new session image reaches running sessions as they go quiet: a session idle for 15 minutes, with no turn, nothing queued, no open request and none of its agent's commands running, whose pod runs another image, gets a new pod, and its agent resumes the conversation.
+  While any session pod can't be placed for lack of resources, no pod is replaced (#454).
+  A session whose agent was asked to make room for the image (its pod over a day old) gets one once it has been quiet for a minute, checked every minute.
+  A session whose supervisor predates reporting its commands waits for 2 hours of quiet instead
 
-Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` (and `latest`). Every commit on `main` also publishes, once CI has passed on it, chart `<last release, next patch>-main.<run>` (e.g. `0.1.1-main.12` after `v0.1.0`) on images tagged with the commit (and `main`); a commit whose CI fails or is cancelled publishes nothing, and neither does one whose CI finishes after a newer commit has landed (that one publishes once its own CI passes). Semver ranges without a prerelease part skip those. A release commit sets the version in `Chart.yaml` and `Cargo.toml`; the tag has to match both. Installing the chart from a checkout instead needs `image.tag` and `session.image.tag` set, because the in-repo `appVersion` isn't an image tag. Each image records what it was built from, and the runtime reports it: a page's version shows a dot when the runtime serving it is a different build, so a tab left open across a deploy can be reloaded into the new bundle ([#448](https://github.com/bo0tzz/sloppod/issues/448)).
+Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` (and `latest`).
+Every commit on `main` also publishes, once CI has passed on it, chart `<last release, next patch>-main.<run>` (e.g. `0.1.1-main.12` after `v0.1.0`) on images tagged with the commit (and `main`); a commit whose CI fails or is cancelled publishes nothing, and neither does one whose CI finishes after a newer commit has landed (that one publishes once its own CI passes).
+Semver ranges without a prerelease part skip those.
+A release commit sets the version in `Chart.yaml` and `Cargo.toml`; the tag has to match both.
+Installing the chart from a checkout instead needs `image.tag` and `session.image.tag` set, because the in-repo `appVersion` isn't an image tag.
+Each image records what it was built from, and the runtime reports it: a page's version shows a dot when the runtime serving it is a different build, so a tab left open across a deploy can be reloaded into the new bundle ([#448](https://github.com/bo0tzz/sloppod/issues/448)).
 
 ## Cluster prerequisites
 
-- **Cilium with CiliumEnvoyConfig support:** Cilium's own Helm value `envoyConfig.enabled=true` (not a sloppod value). `dev/cilium-values.yaml` is a known-good Cilium configuration. Nodes need `net.ipv4.conf.all.src_valid_mark=0`, or every L7 redirect is dropped ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)).
-- **Session DNS:** sessions may look up only the hosts they may reach and names under the cluster domain (`clusterDomain`, default `cluster.local`); Cilium's DNS proxy refuses the rest. Resolvers stop at a refused search-list expansion, so if nodes add search domains of their own to pods' `resolv.conf`, set Cilium's `dnsProxy.dnsRejectResponseCode=nameError`, or sessions can't resolve anything outside the cluster.
-- **Fast failure for refused connections (recommended):** Cilium's `policyDenyResponse=icmp` (experimental in 1.20) answers egress that policy refuses with an ICMP Destination Unreachable instead of dropping it. Session policies let that ICMP in. Without it, a connection to a host the session can resolve but not reach on that port, or to a bare IP, hangs until the client times out. Blocked names already fail fast, because they don't resolve.
-- **agent-sandbox v1.0.8:** `https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.8/sandbox.yaml`. Only the core `Sandbox` CRD and controller are needed.
-- **Postgres**, e.g. a CloudNativePG `Cluster`. The chart reads a connection URI from a Secret, such as CNPG's `<cluster>-app` Secret, key `uri`. Postgres 13 or later, with the `pg_trgm` extension available (it's one of Postgres' contrib modules, which the usual images, CNPG's included, ship): a migration creates it for session search, which the database's owner can do without being a superuser since it's a trusted extension (CNPG's app user owns its database). Where the runtime's user can't create it, an admin runs `create extension pg_trgm;` in the database first. Each runtime replica opens up to 24 connections: 16 in its pool, and up to 8 more that it holds for locks across replicas (ADR 38). Postgres' `max_connections` needs room for that per replica, plus whatever else uses the database.
-- **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below). Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`). The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise. The access key needs to read, write, list and delete objects in it. `dev/blobs.yaml` is a single-node Garage with its bucket and key, for the dev cluster. The bucket holds:
-  - **The agents' raw transcript files** (`transcripts/<session>/<segment>`): Claude Code's JSONL, which a resumed session's pod is given back ([ADR 1](adr/0001-sessions-decoupled-from-directories.md)). The supervisor's syncs go to Postgres first, and a job moves each file's tail onto the bucket in segments of up to 16 MiB once it passes 4 MiB or the file has been idle for 10 minutes. Rows from before this, kept whole in Postgres, move the same way, a batch at a time, after an upgrade. These are not a cache: a session whose segment is gone can't be resumed with its agent's context. **Back the bucket up as you back up Postgres**, and put no lifecycle rule on `transcripts/`. Take the Postgres backup first and the bucket's after it: segments are never rewritten, and the runtime deletes one the database stopped counting (its file was replaced, or its move was cut off) only 7 days later, so a bucket copied after the database, within 7 days, has every segment that database counts on. Bytes moved in between are still in the restored database's tails; their objects are left unused in the bucket. The same 7 days cover a point-in-time restore of Postgres against the bucket as it is: restoring to further back needs the bucket's objects as they were then too (from a bucket backup taken after that point, or versioning that keeps deleted objects that long). They stay as long as the session's row does, deleted and purged sessions included, as they did in Postgres. For size, expect what the `transcripts` table held before (`select pg_size_pretty(sum(octet_length(content))) from transcripts;`) and growing at its rate: a few MB for a short session, tens of MB for a long one. After the move, the table keeps only tails under about 4 MiB per active file, and Postgres frees the space as it vacuums.
-  - **Copies of the files sessions show the user** (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them. That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's copies when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup. A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
+- **Cilium with CiliumEnvoyConfig support:** Cilium's own Helm value `envoyConfig.enabled=true` (not a sloppod value).
+  `dev/cilium-values.yaml` is a known-good Cilium configuration.
+  Nodes need `net.ipv4.conf.all.src_valid_mark=0`, or every L7 redirect is dropped ([ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)).
+- **Session DNS:** sessions may look up only the hosts they may reach and names under the cluster domain (`clusterDomain`, default `cluster.local`); Cilium's DNS proxy refuses the rest.
+  Resolvers stop at a refused search-list expansion, so if nodes add search domains of their own to pods' `resolv.conf`, set Cilium's `dnsProxy.dnsRejectResponseCode=nameError`, or sessions can't resolve anything outside the cluster.
+- **Fast failure for refused connections (recommended):** Cilium's `policyDenyResponse=icmp` (experimental in 1.20) answers egress that policy refuses with an ICMP Destination Unreachable instead of dropping it.
+  Session policies let that ICMP in.
+  Without it, a connection to a host the session can resolve but not reach on that port, or to a bare IP, hangs until the client times out.
+  Blocked names already fail fast, because they don't resolve.
+- **agent-sandbox v1.0.8:** `https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.8/sandbox.yaml`.
+  Only the core `Sandbox` CRD and controller are needed.
+- **Postgres**, e.g. a CloudNativePG `Cluster`.
+  The chart reads a connection URI from a Secret, such as CNPG's `<cluster>-app` Secret, key `uri`.
+  Postgres 13 or later, with the `pg_trgm` extension available (it's one of Postgres' contrib modules, which the usual images, CNPG's included, ship): a migration creates it for session search, which the database's owner can do without being a superuser since it's a trusted extension (CNPG's app user owns its database).
+  Where the runtime's user can't create it, an admin runs `create extension pg_trgm;` in the database first.
+  Each runtime replica opens up to 24 connections: 16 in its pool, and up to 8 more that it holds for locks across replicas (ADR 38).
+  Postgres' `max_connections` needs room for that per replica, plus whatever else uses the database.
+- **An S3-compatible bucket** ([ADR 34](adr/0034-reaching-what-a-session-serves.md)), required like Postgres: Garage, MinIO or SeaweedFS in the cluster, or a cloud provider's bucket, set in `blobs.s3` (below).
+  Give sloppod a bucket of its own: it takes every object there as its own, and one under a name it didn't write can make a listing fail or show up as another key (a folder marker `a/` lists as `a`).
+  The runtime checks at startup that it can write to it (a blob of its own under `health/`, written, read back and deleted) and doesn't start otherwise.
+  The access key needs to read, write, list and delete objects in it.
+  `dev/blobs.yaml` is a single-node Garage with its bucket and key, for the dev cluster.
+  The bucket holds:
+  - **The agents' raw transcript files** (`transcripts/<session>/<segment>`): Claude Code's JSONL, which a resumed session's pod is given back ([ADR 1](adr/0001-sessions-decoupled-from-directories.md)).
+    The supervisor's syncs go to Postgres first, and a job moves each file's tail onto the bucket in segments of up to 16 MiB once it passes 4 MiB or the file has been idle for 10 minutes.
+    Rows from before this, kept whole in Postgres, move the same way, a batch at a time, after an upgrade.
+    These are not a cache: a session whose segment is gone can't be resumed with its agent's context.
+    **Back the bucket up as you back up Postgres**, and put no lifecycle rule on `transcripts/`.
+    Take the Postgres backup first and the bucket's after it: segments are never rewritten, and the runtime deletes one the database stopped counting (its file was replaced, or its move was cut off) only 7 days later, so a bucket copied after the database, within 7 days, has every segment that database counts on.
+    Bytes moved in between are still in the restored database's tails; their objects are left unused in the bucket, and the runtime moves those bytes again under new keys.
+    So after a restore, objects under `transcripts/<session>/` whose id isn't in `transcript_segments` are unused, and can be deleted once no older database backup you might still restore needs them; nothing deletes them by itself.
+    The same 7 days cover a point-in-time restore of Postgres against the bucket as it is: restoring to further back needs the bucket's objects as they were then too (from a bucket backup taken after that point, or versioning that keeps deleted objects that long).
+    They stay as long as the session's row does, deleted and purged sessions included, as they did in Postgres.
+    For size, expect what the `transcripts` table held before (`select pg_size_pretty(sum(octet_length(content))) from transcripts;`) and growing at its rate: a few MB for a short session, tens of MB for a long one.
+    After the move, the table keeps only tails under about 4 MiB per active file, and Postgres frees the space as it vacuums.
+    **Upgrade without overlap:** an older runtime reads a row as the whole file, so no runtime from before this release may run alongside one from it.
+    The chart's `Recreate` strategy does that; a deployment that rolls runtime pods has to stop the old ones first.
+  - **Copies of the files sessions show the user** (`show_user`, ADR 34), one object per shown file (`shown/<session>/<shown id>`, up to 25 MB each and 100 MB a session), so a parked session's chat can still show them.
+    That's a cache: the runtime reads a file again from its session while that runs, treats a missing object as "no copy kept" whatever removed it, deletes a session's objects when it's purged, and sweeps objects whose record has gone every hour, so the copies under `shown/` need no backup.
+    A lifecycle rule that expires objects under `shown/` after a while (30 days, say) is safe, and bounds what parked sessions keep.
 
-  Versioning can stay off: transcript segments are written once and never replaced, and everything else is a cache, so a backup of the bucket covers what versioning would. With versioning on, every deleted or replaced object stays behind as a noncurrent version. A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and copies of long-archived sessions (`shown/`, e.g. after 30 days). Never add one for `transcripts/`. S3, MinIO and Garage all take it through the S3 API:
+  Versioning can stay off: transcript segments are written once and never replaced, and everything else is a cache, so a backup of the bucket covers what versioning would.
+  With versioning on, every deleted or replaced object stays behind as a noncurrent version.
+  A lifecycle rule keeps what deleting missed from piling up: startup checks whose cleanup failed (`health/`, after a day) and copies of long-archived sessions (`shown/`, e.g. after 30 days).
+  Never add one for `transcripts/`.
+  S3, MinIO and Garage all take it through the S3 API:
 
   ```sh
   aws s3api put-bucket-lifecycle-configuration --endpoint-url "$S3_ENDPOINT" --bucket sloppod --lifecycle-configuration '{"Rules": [
@@ -26,15 +71,25 @@ Releases are `v<version>` tags: chart `<version>` on images tagged `v<version>` 
     {"ID": "shown", "Status": "Enabled", "Filter": {"Prefix": "shown/"}, "Expiration": {"Days": 30}}]}'
   ```
 
-  On a bucket that has to keep versioning on, give both rules `"NoncurrentVersionExpiration": {"NoncurrentDays": 1}`, and a rule with `"Expiration": {"ExpiredObjectDeleteMarker": true}` for the delete markers. Segments of transcripts that were replaced are deleted too, so `transcripts/` can have a rule with only `NoncurrentVersionExpiration`, never `Expiration`.
-- **A default StorageClass** with `ReadWriteOnce` volumes, or set `session.storage.storageClass`. Each session gets its own volume. Set `allowVolumeExpansion: true` on it so a session's volume can grow before it fills up (#479, below); without it, sessions that run out of room are told so and keep working until they're full. Have it support **cloning** (`PersistentVolumeClaim` volume data sources, `CloneVolume` on a CSI driver) so a sub-session can start from a copy of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478), below); where it doesn't, those children are placed with a fresh volume — which the parent is told when it spawns them — and install their own tools and caches.
+  On a bucket that has to keep versioning on, give both rules `"NoncurrentVersionExpiration": {"NoncurrentDays": 1}`, and a rule with `"Expiration": {"ExpiredObjectDeleteMarker": true}` for the delete markers.
+  Segments of transcripts that were replaced are deleted too, so `transcripts/` can have a rule with only `NoncurrentVersionExpiration`, never `Expiration`.
+- **A default StorageClass** with `ReadWriteOnce` volumes, or set `session.storage.storageClass`.
+  Each session gets its own volume.
+  Set `allowVolumeExpansion: true` on it so a session's volume can grow before it fills up (#479, below); without it, sessions that run out of room are told so and keep working until they're full.
+  Have it support **cloning** (`PersistentVolumeClaim` volume data sources, `CloneVolume` on a CSI driver) so a sub-session can start from a copy of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478), below); where it doesn't, those children are placed with a fresh volume — which the parent is told when it spawns them — and install their own tools and caches.
 - **Network policies:** if the namespace has default-deny policies, allow:
   - session pods → the runtime on port 8080
   - Cilium's Envoy → the runtime's pods on port 9001 (`ext_authz`, through the endpoints of the Service `<release>-authz`, which Cilium hands Envoy, so it reaches every replica; Envoy runs on the host network, so it shows up as `host`/`remote-node`), and the kubelet → port 8080 for probes
   - the runtime → the Kubernetes API, GitHub, Postgres and the bucket
 
   sloppod writes its own CiliumNetworkPolicy per session pod.
-- **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another. When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits. Size the nodes for the sessions you expect to have working at once; parked ones take no room. The runtime reads pods' `PodScheduled` condition, through its watch on session pods. Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4. A session container that goes over its memory is killed whole, not just its largest process (Kubernetes puts every process in it in one OOM group), and the kubelet starts it again: the agent and all its commands end. The agent starting again within 10 minutes of that is told so, and why (`OOMKilled` and the memory limit, or the reason and exit code the kubelet gives), from the container's last state in the runtime's watch on session pods.
+- **Room for session pods:** each session pod requests its `session.memory` (and CPU) at the same priority as the others, so Kubernetes doesn't preempt one for another.
+  When a session's pod can't be scheduled for lack of resources, the runtime parks quiet sessions to make room for it and holds back image rolls ([ADR 25](adr/0025-session-lifecycle.md)); the session shows why it waits.
+  Size the nodes for the sessions you expect to have working at once; parked ones take no room.
+  The runtime reads pods' `PodScheduled` condition, through its watch on session pods.
+  Cargo in a session runs one job per GiB of `session.memory` (at least 2; `CARGO_BUILD_JOBS` in the pod), rather than one per CPU of the node, so a fresh build of a large dependency tree fits the pod: sloppod's own peaked at about 4.9 GB with 20 jobs, 3.6 GB with 8 and 2 GB with 4.
+  A session container that goes over its memory is killed whole, not just its largest process (Kubernetes puts every process in it in one OOM group), and the kubelet starts it again: the agent and all its commands end.
+  The agent starting again within 10 minutes of that is told so, and why (`OOMKilled` and the memory limit, or the reason and exit code the kubelet gives), from the container's last state in the runtime's watch on session pods.
 
 ## Secrets
 
@@ -48,11 +103,25 @@ The chart needs three existing Secrets; it creates none.
 
 Everything else is added in the UI, under Settings, after the first login:
 
-- **A Claude account:** a long-lived token from `claude setup-token`. It stays in the runtime; session pods only see a placeholder.
-- **A GitHub App:** its app ID and private key (PEM). Sessions act through it, commit as its bot user (`<slug>[bot]`), and it opens approved pull requests and files approved issues, so it needs **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** and **Metadata: read**, installed on every repository sessions may work on. With **Workflows: read & write** as well, sessions can also push changes to `.github/workflows`; without it, GitHub refuses those pushes. The repositories a first message can pick from are its installations. (`sl0pz`, the app sloppod itself is developed with, has these on `bo0tzz/sloppod`.)
-- **The GitHub App's webhook, optionally** ([#204](https://github.com/bo0tzz/sloppod/issues/204)): without it, the runtime polls GitHub for what changes on the pull requests it opened, every minute (every 30 seconds for those waiting to merge). With it, it looks as GitHub tells it, and polls every five minutes as a backstop. In the App's settings, turn the webhook on, set its URL to `https://<sloppod's host>/webhooks/github` and a secret (`openssl rand -hex 32`), and subscribe to **Pull request**, **Pull request review**, **Pull request review comment**, **Pull request review thread**, **Issue comment**, **Check suite**, **Status**, **Push** and **Issues** (for the issues work items link to); Check suite and Status need the **Checks: read** and **Commit statuses: read** permissions, and without them checks finishing are only seen by the backstop. Then set the same secret on the App under Settings (**Set webhook secret**). The path has to reach the runtime without signing in (see [Exposing the UI](#exposing-the-ui)).
-- **A ChatGPT login, optionally:** for Codex reviews of proposals ([ADR 24](adr/0024-automated-review-before-human-review.md)). Log in with a fresh Codex home (`CODEX_HOME=$(mktemp -d) codex login`) and paste that directory's `auth.json`. The runtime keeps the tokens and refreshes them; refresh tokens are single-use, so don't use that login anywhere else. Sessions get a `codex` grant, and the authorizer attaches the token to Codex's API on `chatgpt.com`; session pods only see a placeholder.
-- **memini, optionally:** its URL, an admin key, and your personal namespace (e.g. `personal/bo0tzz`; sessions read it, and those without a repository write under it). Only the runtime talks to memini, sessions go through it, so prefer the in-cluster address (e.g. `http://memini.slop.svc.cluster.local:8080`). The runtime uses the admin key only to mint one key per session ([ADR 22](adr/0022-memini-keys-per-session.md)).
+- **A Claude account:** a long-lived token from `claude setup-token`.
+  It stays in the runtime; session pods only see a placeholder.
+- **A GitHub App:** its app ID and private key (PEM).
+  Sessions act through it, commit as its bot user (`<slug>[bot]`), and it opens approved pull requests and files approved issues, so it needs **Contents: read & write**, **Pull requests: read & write**, **Issues: read & write** and **Metadata: read**, installed on every repository sessions may work on.
+  With **Workflows: read & write** as well, sessions can also push changes to `.github/workflows`; without it, GitHub refuses those pushes.
+  The repositories a first message can pick from are its installations.
+  (`sl0pz`, the app sloppod itself is developed with, has these on `bo0tzz/sloppod`.)
+- **The GitHub App's webhook, optionally** ([#204](https://github.com/bo0tzz/sloppod/issues/204)): without it, the runtime polls GitHub for what changes on the pull requests it opened, every minute (every 30 seconds for those waiting to merge).
+  With it, it looks as GitHub tells it, and polls every five minutes as a backstop.
+  In the App's settings, turn the webhook on, set its URL to `https://<sloppod's host>/webhooks/github` and a secret (`openssl rand -hex 32`), and subscribe to **Pull request**, **Pull request review**, **Pull request review comment**, **Pull request review thread**, **Issue comment**, **Check suite**, **Status**, **Push** and **Issues** (for the issues work items link to); Check suite and Status need the **Checks: read** and **Commit statuses: read** permissions, and without them checks finishing are only seen by the backstop.
+  Then set the same secret on the App under Settings (**Set webhook secret**).
+  The path has to reach the runtime without signing in (see [Exposing the UI](#exposing-the-ui)).
+- **A ChatGPT login, optionally:** for Codex reviews of proposals ([ADR 24](adr/0024-automated-review-before-human-review.md)).
+  Log in with a fresh Codex home (`CODEX_HOME=$(mktemp -d) codex login`) and paste that directory's `auth.json`.
+  The runtime keeps the tokens and refreshes them; refresh tokens are single-use, so don't use that login anywhere else.
+  Sessions get a `codex` grant, and the authorizer attaches the token to Codex's API on `chatgpt.com`; session pods only see a placeholder.
+- **memini, optionally:** its URL, an admin key, and your personal namespace (e.g. `personal/bo0tzz`; sessions read it, and those without a repository write under it).
+  Only the runtime talks to memini, sessions go through it, so prefer the in-cluster address (e.g. `http://memini.slop.svc.cluster.local:8080`).
+  The runtime uses the admin key only to mint one key per session ([ADR 22](adr/0022-memini-keys-per-session.md)).
 
 ## HelmRelease (Flux)
 
@@ -92,44 +161,111 @@ spec:
       memory: 8Gi
 ```
 
-The release name decides resource names. With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
+The release name decides resource names.
+With release `sloppod`, the runtime Service is `sloppod`, port `http` (8080).
 
 ### Rolling back
 
-A rollback runs the previous runtime against what the newer one left behind: its database, the Cilium objects it wrote and the session pods it started. What happens to each (checked on 2026-12-10, against #755 and the migrations up to `20261209220000`):
+A rollback runs the previous runtime against what the newer one left behind: its database, the Cilium objects it wrote and the session pods it started.
+What happens to each (checked on 2026-12-10, against #755 and the migrations up to `20261209220000`):
 
-- **Migrations: a rollback after a release that adds one doesn't start.** The runtime runs sqlx's migrator at startup with its defaults. A database that has a migration the binary doesn't know fails with `VersionMissing` (sqlx 0.9's `ignore_missing` is off), and one whose applied migration was edited since fails with `VersionMismatch`. Both fail the start, so the old runtime crashloops. With the chart's `Recreate` strategy, nothing serves then: the UI, the API and the authorizer are all down. Rolling back #755 would have done this, because it added `20261209030000_push_admissions`. Until the runtime ignores migrations it doesn't know, the way back is forward: a fix on top of the bad release.
-- **The schema itself is mostly fine for the previous release.** Most migrations only add: tables, nullable columns, columns with defaults, indexes and triggers. The previous release ignores all of these. Two of the last 32 migrations broke the release before them. `20261206194119_drop_autopilot_suggest_left` (#685) dropped a column in the same release that stopped reading it, so the previous release fails every read of user settings. `20261209143429_branch_grants` (#771) renamed owners' `branch` capabilities and made `branch` a built-in name. The previous release still has the renamed definitions. A grant of the new built-in `branch` finds no definition of that name there (not tried). So a rollback needs ADR 38's expand-then-contract rule (drop, rename or tighten only a release after the code stopped using the old shape) and its `ignore_missing`, together, before rolling deploys need them.
-- **Rows the newer release wrote.** Enum-like columns are text, and most are read leniently. These ones aren't:
-  - `sessions.kind` and `sessions.review` are read strictly. A query fails whole when a row it returns has an unknown value. On an active session, that includes startup's reconcile: the runtime still serves, but it doesn't place pods, restore queues, questions or limits, or resume approved proposals and merge watches. The periodic reconcile fails the same way each time.
+- **Migrations: a rollback after a release that adds one doesn't start.**
+  The runtime runs sqlx's migrator at startup with its defaults.
+  A database that has a migration the binary doesn't know fails with `VersionMissing` (sqlx 0.9's `ignore_missing` is off), and one whose applied migration was edited since fails with `VersionMismatch`.
+  Both fail the start, so the old runtime crashloops.
+  With the chart's `Recreate` strategy, nothing serves then: the UI, the API and the authorizer are all down.
+  Rolling back #755 would have done this, because it added `20261209030000_push_admissions`.
+  Until the runtime ignores migrations it doesn't know, the way back is forward: a fix on top of the bad release.
+- **The schema itself is mostly fine for the previous release.**
+  Most migrations only add: tables, nullable columns, columns with defaults, indexes and triggers.
+  The previous release ignores all of these.
+  Two of the last 32 migrations broke the release before them.
+  `20261206194119_drop_autopilot_suggest_left` (#685) dropped a column in the same release that stopped reading it, so the previous release fails every read of user settings.
+  `20261209143429_branch_grants` (#771) renamed owners' `branch` capabilities and made `branch` a built-in name.
+  The previous release still has the renamed definitions.
+  A grant of the new built-in `branch` finds no definition of that name there (not tried).
+  So a rollback needs ADR 38's expand-then-contract rule (drop, rename or tighten only a release after the code stopped using the old shape) and its `ignore_missing`, together, before rolling deploys need them.
+- **Rows the newer release wrote.**
+  Enum-like columns are text, and most are read leniently.
+  These ones aren't:
+  - `sessions.kind` and `sessions.review` are read strictly.
+    A query fails whole when a row it returns has an unknown value.
+    On an active session, that includes startup's reconcile: the runtime still serves, but it doesn't place pods, restore queues, questions or limits, or resume approved proposals and merge watches.
+    The periodic reconcile fails the same way each time.
   - An unknown `sessions.phase` is read as `starting`, so startup places that session's pod.
-  - An unknown work-item state is read as `open`. A link with an unknown kind, role or status is dropped. So settling an item can overwrite a state the newer release set.
+  - An unknown work-item state is read as `open`.
+    A link with an unknown kind, role or status is dropped.
+    So settling an item can overwrite a state the newer release set.
   - `proposals.status`, `work_items.wrapped_up` and `push_rechecks.pulls` fail the list that reads them, but not startup.
   - A proposal of a kind the previous release doesn't know stays approved, and nothing carries it out.
   - Everything else is read as raw JSON, or falls back to a default.
 
   So the previous release survives rows written by the newer one only while the newer one adds no new values to these columns.
-- **Transcripts on the blob store** (`20261210020500_transcript_segments`). A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket. Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them. Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
-- **The shared CiliumEnvoyConfig is rewritten by the runtime that writes it.** A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped. A runtime from #755 on writes it only when it takes the listener's job (ADR 38). At startup it accepts the one that's there, and writes its own once the newer replica's lease lapses, within about 20 seconds. A release that changes the listener's shape and the chart's Services together depends on this. Per-session policies and listeners are re-applied in the previous release's shape at startup, when it places every active session, and then when a session's egress changes or reconcile finds them missing.
-- **Session pods.** At startup the runtime re-applies every active session's Sandbox with its own session image. Idle pods on another image are rolled back to it as they go quiet, the same way a new image reaches them. The supervisor link has no version check. Each side ignores message types and fields it doesn't know, and the runtime sends newer messages only when the supervisor's `Hello` says it can take them. So an old runtime works with a newer supervisor, and a new one with an older supervisor.
-- **Helm.** `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests. It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port. (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.) Nothing in the chart is `helm.sh/resource-policy: keep`. If the rolled-back runtime never gets ready, the rollback fails too, so Flux's remediation doesn't help with the migration problem above.
-- **Rolling forward again** after a rollback works: the newer release's migrations are already recorded, so nothing runs twice. The newer release's own tables (`session_live`, `push_rechecks`, …) keep what they held before the rollback. `session_live` counts only rows from live replicas, so that's safe.
+- **Transcripts on the blob store** (`20261210020500_transcript_segments`).
+  A release before it reads a transcript file's row as the whole file, while from this release on the row holds only the tail not yet moved onto the bucket.
+  Rolled back past it, a resumed session would get only that tail, and the older runtime's resync would replace the row without resetting `sealed`, so a roll forward again would read the bucket's segments and the whole file after them.
+  Before such a rollback, the files need to be put back together in Postgres; nothing does that yet.
+- **The shared CiliumEnvoyConfig is rewritten by the runtime that writes it.**
+  A runtime from before #755 writes it at every start (server-side apply as `sloppod`, forced), so its own shape replaces #755's: a `STATIC` cluster on the main Service's `authz` port, with `backendServices` dropped.
+  A runtime from #755 on writes it only when it takes the listener's job (ADR 38).
+  At startup it accepts the one that's there, and writes its own once the newer replica's lease lapses, within about 20 seconds.
+  A release that changes the listener's shape and the chart's Services together depends on this.
+  Per-session policies and listeners are re-applied in the previous release's shape at startup, when it places every active session, and then when a session's egress changes or reconcile finds them missing.
+- **Session pods.**
+  At startup the runtime re-applies every active session's Sandbox with its own session image.
+  Idle pods on another image are rolled back to it as they go quiet, the same way a new image reaches them.
+  The supervisor link has no version check.
+  Each side ignores message types and fields it doesn't know, and the runtime sends newer messages only when the supervisor's `Hello` says it can take them.
+  So an old runtime works with a newer supervisor, and a new one with an older supervisor.
+- **Helm.**
+  `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests.
+  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port. (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
+  Nothing in the chart is `helm.sh/resource-policy: keep`.
+  If the rolled-back runtime never gets ready, the rollback fails too, so Flux's remediation doesn't help with the migration problem above.
+- **Rolling forward again** after a rollback works: the newer release's migrations are already recorded, so nothing runs twice.
+  The newer release's own tables (`session_live`, `push_rechecks`, …) keep what they held before the rollback.
+  `session_live` counts only rows from live replicas, so that's safe.
 
-Nobody has tried a rollback on a cluster yet. It needs kind, so it can't run in a session pod. Each revision needs its own image tags: `dev/deploy.sh` loads both as `:dev`, so after a `helm rollback` the pods would still run the newer build.
+Nobody has tried a rollback on a cluster yet.
+It needs kind, so it can't run in a session pod.
+Each revision needs its own image tags: `dev/deploy.sh` loads both as `:dev`, so after a `helm rollback` the pods would still run the newer build.
 
 ## Model endpoints
 
-Sessions can run Claude Code on models of any Anthropic-compatible endpoint ([#461](https://github.com/bo0tzz/sloppod/issues/461)), such as a [LiteLLM](https://github.com/BerriAI/litellm) proxy in front of other providers or a model served in the cluster. Add one in Settings → Model endpoints: its base URL (e.g. `http://litellm.ai.svc.cluster.local:4000`), the model names it serves, and its key. Its models are then offered wherever a model is chosen. Sessions reach it through the runtime's sessions port, which adds the key, so the endpoint only has to be reachable from the runtime pod, by a cluster Service name or an internet host, over plain HTTP or HTTPS; nothing in the session's egress policy changes. The session image has to be one from this release or later: its supervisor serves the `/inference` route the agent is pointed at, and older pods are moved onto the new image as they go quiet (above).
+Sessions can run Claude Code on models of any Anthropic-compatible endpoint ([#461](https://github.com/bo0tzz/sloppod/issues/461)), such as a [LiteLLM](https://github.com/BerriAI/litellm) proxy in front of other providers or a model served in the cluster.
+Add one in Settings → Model endpoints: its base URL (e.g. `http://litellm.ai.svc.cluster.local:4000`), the model names it serves, and its key.
+Its models are then offered wherever a model is chosen.
+Sessions reach it through the runtime's sessions port, which adds the key, so the endpoint only has to be reachable from the runtime pod, by a cluster Service name or an internet host, over plain HTTP or HTTPS; nothing in the session's egress policy changes.
+The session image has to be one from this release or later: its supervisor serves the `/inference` route the agent is pointed at, and older pods are moved onto the new image as they go quiet (above).
 
-**A runtime restart during a turn on an endpoint model.** Model answers stream through the runtime, so stopping it would cut them. On `SIGTERM` the runtime stops taking new model requests (they get `503` with `retry-after`) and waits up to 60 seconds for answers in flight to finish before exiting; the chart sets `terminationGracePeriodSeconds: 75` to leave room for it. An answer still streaming after that is cut. Claude Code tries a cut answer again at once, and a refused or unreachable request again with backoff for about three minutes (checked against Claude Code 2.1.310), so a turn carries on once the next runtime is up: what it loses is the tokens spent on the cut answer, which the endpoint bills again. With the chart's `Recreate` strategy the next runtime starts only after this one exits, so a deploy takes up to a minute longer while answers finish. Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
+**A runtime restart during a turn on an endpoint model.**
+Model answers stream through the runtime, so stopping it would cut them.
+On `SIGTERM` the runtime stops taking new model requests (they get `503` with `retry-after`) and waits up to 60 seconds for answers in flight to finish before exiting; the chart sets `terminationGracePeriodSeconds: 75` to leave room for it.
+An answer still streaming after that is cut.
+Claude Code tries a cut answer again at once, and a refused or unreachable request again with backoff for about three minutes (checked against Claude Code 2.1.310), so a turn carries on once the next runtime is up: what it loses is the tokens spent on the cut answer, which the endpoint bills again.
+With the chart's `Recreate` strategy the next runtime starts only after this one exits, so a deploy takes up to a minute longer while answers finish.
+Sessions on Claude or Codex aren't affected: they reach their providers through the egress listener, not the runtime.
 
-**Context windows.** Claude Code doesn't know an endpoint's models, so without a window it assumes its default and compacts against that, often far too early. Give each model's window with the endpoint (Context windows, e.g. `deepseek-v4=1000000`); a LiteLLM operator model's comes from its `spec.info.maxInputTokens` (below). Sessions get it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, and Claude Code's auto-compaction follows it. A model without one keeps Claude Code's default and its warning about it. A manual endpoint that is a LiteLLM proxy isn't asked for its `/model/info`; give the windows by hand.
+**Context windows.**
+Claude Code doesn't know an endpoint's models, so without a window it assumes its default and compacts against that, often far too early.
+Give each model's window with the endpoint (Context windows, e.g. `deepseek-v4=1000000`); a LiteLLM operator model's comes from its `spec.info.maxInputTokens` (below).
+Sessions get it as `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, and Claude Code's auto-compaction follows it.
+A model without one keeps Claude Code's default and its warning about it.
+A manual endpoint that is a LiteLLM proxy isn't asked for its `/model/info`; give the windows by hand.
 
-**Auto mode on an endpoint model.** In auto mode Claude Code asks Anthropic's API to classify tool calls on the server, with the `auto-mode-classifier` beta (the change behind [auto-mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)). An endpoint that isn't Anthropic's answers without a verdict, so Claude Code would fall back to classifying with its own requests and warn that the session "isn't eligible because your requests go through 127.0.0.1:7811". There's nothing for the runtime's `/inference` route to implement there: the verdict comes from Anthropic's model, and the endpoint's model classifies anyway. So sessions on an endpoint model run with `CLAUDE_CODE_AUTO_MODE_SERVER=0`, which has Claude Code classify locally, on the endpoint's model, from the start, without the warning. Sessions on a Claude account reach Anthropic's API directly (through the egress proxy, not `/inference`), so the server classifier works for them and they don't see it.
+**Auto mode on an endpoint model.**
+In auto mode Claude Code asks Anthropic's API to classify tool calls on the server, with the `auto-mode-classifier` beta (the change behind [auto-mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)).
+An endpoint that isn't Anthropic's answers without a verdict, so Claude Code would fall back to classifying with its own requests and warn that the session "isn't eligible because your requests go through 127.0.0.1:7811".
+There's nothing for the runtime's `/inference` route to implement there: the verdict comes from Anthropic's model, and the endpoint's model classifies anyway.
+So sessions on an endpoint model run with `CLAUDE_CODE_AUTO_MODE_SERVER=0`, which has Claude Code classify locally, on the endpoint's model, from the start, without the warning.
+Sessions on a Claude account reach Anthropic's API directly (through the egress proxy, not `/inference`), so the server classifier works for them and they don't see it.
 
 ### With the LiteLLM operator
 
-With the [LiteLLM operator](https://github.com/home-operations/litellm-operator) installed, its proxies and models are found by themselves: by default in sloppod's own namespace, or in the namespaces listed under `litellm.namespaces` (`[]` turns it off), and every user is offered each proxy's models. Where the operator isn't installed, the runtime logs once, at info, that it found no LiteLLM operator CRDs, and looks again every 10 minutes, so installing the operator later needs no restart. A session on one gets a `LiteLLMVirtualKey` of its own in sloppod's namespace, limited to its model, and the key goes when the session stops or is purged. The chart then grants the runtime `get`, `list` and `watch` on `litellmproxies` and `litellmmodels` in those namespaces, and in its own namespace `get`, `list`, `create`, `patch` and `delete` on `litellmvirtualkeys` (an hourly sweep lists them to delete any no session holds) and `get` on Secrets, where the operator writes the keys it mints.
+With the [LiteLLM operator](https://github.com/home-operations/litellm-operator) installed, its proxies and models are found by themselves: by default in sloppod's own namespace, or in the namespaces listed under `litellm.namespaces` (`[]` turns it off), and every user is offered each proxy's models.
+Where the operator isn't installed, the runtime logs once, at info, that it found no LiteLLM operator CRDs, and looks again every 10 minutes, so installing the operator later needs no restart.
+A session on one gets a `LiteLLMVirtualKey` of its own in sloppod's namespace, limited to its model, and the key goes when the session stops or is purged.
+The chart then grants the runtime `get`, `list` and `watch` on `litellmproxies` and `litellmmodels` in those namespaces, and in its own namespace `get`, `list`, `create`, `patch` and `delete` on `litellmvirtualkeys` (an hourly sweep lists them to delete any no session holds) and `get` on Secrets, where the operator writes the keys it mints.
 
 ```yaml
 # The HelmRelease's values, when the proxies aren't in sloppod's own namespace (the default):
@@ -187,26 +323,40 @@ spec:
     supportsFunctionCalling: true
 ```
 
-Sessions reach the proxy's Service (`main.ai.svc.cluster.local:4000` here) through the runtime, so the runtime pod needs to reach it; a session's own egress doesn't change. A model is offered as soon as the operator would bind it to a proxy, and isn't any more once it wouldn't. Each session's spend, from its key's `/key/info`, shows next to the usage meters with the user's total, and a budget per session set in Settings (Defaults for new sessions) is set as each new key's `maxBudget`, which LiteLLM enforces.
+Sessions reach the proxy's Service (`main.ai.svc.cluster.local:4000` here) through the runtime, so the runtime pod needs to reach it; a session's own egress doesn't change.
+A model is offered as soon as the operator would bind it to a proxy, and isn't any more once it wouldn't.
+Each session's spend, from its key's `/key/info`, shows next to the usage meters with the user's total, and a budget per session set in Settings (Defaults for new sessions) is set as each new key's `maxBudget`, which LiteLLM enforces.
 
 ## MCP servers from the ToolHive operator
 
-With the [ToolHive operator](https://github.com/stacklok/toolhive) installed, the MCP servers it manages can be found by the runtime ([#405](https://github.com/bo0tzz/sloppod/issues/405), [ADR 2](adr/0002-capabilities.md)). It's off by default: list the namespaces the servers are in under `toolhive.namespaces`. The runtime then watches `MCPServer`, `MCPRemoteProxy`, `VirtualMCPServer` and `MCPServerEntry` (`toolhive.stacklok.dev/v1beta1`) there, and the chart grants it `get`, `list` and `watch` on those four in each namespace. Where the operator isn't installed, the runtime logs once, at info, that it found no ToolHive operator CRDs, and looks again every 10 minutes.
+With the [ToolHive operator](https://github.com/stacklok/toolhive) installed, the MCP servers it manages can be found by the runtime ([#405](https://github.com/bo0tzz/sloppod/issues/405), [ADR 2](adr/0002-capabilities.md)).
+It's off by default: list the namespaces the servers are in under `toolhive.namespaces`.
+The runtime then watches `MCPServer`, `MCPRemoteProxy`, `VirtualMCPServer` and `MCPServerEntry` (`toolhive.stacklok.dev/v1beta1`) there, and the chart grants it `get`, `list` and `watch` on those four in each namespace.
+Where the operator isn't installed, the runtime logs once, at info, that it found no ToolHive operator CRDs, and looks again every 10 minutes.
 
 ```yaml
 toolhive:
   namespaces: [toolhive]
 ```
 
-The first three run a proxy and give its in-cluster URL in `status.url`; each is available while its `status.phase` is `Ready`. An `MCPServerEntry` is a remote server nobody here runs (`spec.remoteUrl`) and is available while its phase is `Valid`. Entry headers that come from Secrets (`headerForward.addHeadersFromSecret`) are reported by name, since the runtime doesn't read the Secrets. Every user is offered every server; offering grants nothing.
+The first three run a proxy and give its in-cluster URL in `status.url`; each is available while its `status.phase` is `Ready`.
+An `MCPServerEntry` is a remote server nobody here runs (`spec.remoteUrl`) and is available while its phase is `Valid`.
+Entry headers that come from Secrets (`headerForward.addHeadersFromSecret`) are reported by name, since the runtime doesn't read the Secrets.
+Every user is offered every server; offering grants nothing.
 
-Settings lists what's offered under Capabilities → Offered servers. One that's available and needs no credential needn't be added there: a session's Grants and the new-session card offer it beside the user's own capabilities, and granting it adds it as theirs, under the object's name. Adding one in Settings takes a name (the object's, suggested), a description the agent sees with the grant, and, for an entry whose headers come from Secrets, a `token` credential naming one of those headers with the same value. The definition then follows its object: sessions granted it are sent to wherever the object's URL is at that moment, its URL can't be edited, and while the object isn't `Ready` (an entry `Valid`) or is gone, it shows as unavailable and sessions' requests to it get `503` (see `docs/api.md`).
+Settings lists what's offered under Capabilities → Offered servers.
+One that's available and needs no credential needn't be added there: a session's Grants and the new-session card offer it beside the user's own capabilities, and granting it adds it as theirs, under the object's name.
+Adding one in Settings takes a name (the object's, suggested), a description the agent sees with the grant, and, for an entry whose headers come from Secrets, a `token` credential naming one of those headers with the same value.
+The definition then follows its object: sessions granted it are sent to wherever the object's URL is at that moment, its URL can't be edited, and while the object isn't `Ready` (an entry `Valid`) or is gone, it shows as unavailable and sessions' requests to it get `503` (see `docs/api.md`).
 
-Sessions reach these servers through the runtime, so only the runtime pod has to reach them: the proxies' Services for the first three kinds, and an entry's `remoteUrl` itself. The runtime sends no identity of its own, only the owner's token credential when the definition has one, so a ToolHive proxy without an `oidcConfigRef` answers anyone who reaches it; a NetworkPolicy letting only the runtime (and ToolHive's own vMCP, if you run it) reach the proxy pods keeps it that way. An entry's `externalAuthConfigRef` and plaintext headers are applied by ToolHive's vMCP when it calls the entry, not by sloppod, which calls `remoteUrl` directly.
+Sessions reach these servers through the runtime, so only the runtime pod has to reach them: the proxies' Services for the first three kinds, and an entry's `remoteUrl` itself.
+The runtime sends no identity of its own, only the owner's token credential when the definition has one, so a ToolHive proxy without an `oidcConfigRef` answers anyone who reaches it; a NetworkPolicy letting only the runtime (and ToolHive's own vMCP, if you run it) reach the proxy pods keeps it that way.
+An entry's `externalAuthConfigRef` and plaintext headers are applied by ToolHive's vMCP when it calls the entry, not by sloppod, which calls `remoteUrl` directly.
 
 ### Traces of sessions: mcp-victoriatraces as an `MCPServer`
 
-[mcp-victoriatraces](https://github.com/VictoriaMetrics-Community/mcp-victoriatraces) lets an agent query VictoriaTraces, e.g. the traces of sessions' turns when the chart sends them there (Telemetry, below). ToolHive runs it from its image, over stdio behind its proxy:
+[mcp-victoriatraces](https://github.com/VictoriaMetrics-Community/mcp-victoriatraces) lets an agent query VictoriaTraces, e.g. the traces of sessions' turns when the chart sends them there (Telemetry, below).
+ToolHive runs it from its image, over stdio behind its proxy:
 
 ```yaml
 apiVersion: toolhive.stacklok.dev/v1beta1
@@ -227,7 +377,8 @@ Once it's `Ready`, Settings offers `victoriatraces` (`MCPServer toolhive/victori
 
 ### A remote server: kubesearch as an `MCPServerEntry`
 
-A server someone else hosts needs nothing running here. An entry belongs to an `MCPGroup`, which has to exist first:
+A server someone else hosts needs nothing running here.
+An entry belongs to an `MCPGroup`, which has to exist first:
 
 ```yaml
 apiVersion: toolhive.stacklok.dev/v1beta1
@@ -250,7 +401,8 @@ spec:
   transport: streamable-http
 ```
 
-The entry above sends no headers. For a server that takes an API key in a header, give the entry `headerForward.addHeadersFromSecret` (`headerName: X-API-Key`, with its `valueSecretRef`); Settings then shows that it takes that header, and adding it asks for a token credential with it (Settings → Credentials → Capability tokens) holding the same key.
+The entry above sends no headers.
+For a server that takes an API key in a header, give the entry `headerForward.addHeadersFromSecret` (`headerName: X-API-Key`, with its `valueSecretRef`); Settings then shows that it takes that header, and adding it asks for a token credential with it (Settings → Credentials → Capability tokens) holding the same key.
 
 ### A remote server through an `MCPRemoteProxy`
 
@@ -284,36 +436,85 @@ spec:
 
 Everyone offered it shares that credential, and anyone who can reach the proxy can use it, so this is where the NetworkPolicy above matters.
 
-**A server that takes only OAuth** (GitHub's, Linear's, Notion's) can't be reached this way yet. ToolHive's answer is an `MCPRemoteProxy` with its embedded authorization server (`authServerRef` to an `MCPExternalAuthConfig` of type `embeddedAuthServer`, and an `oidcConfigRef`): the proxy signs each user in to the remote server and keeps their tokens, but only for clients that sign in to the proxy first, in a browser, and present the token it issues. sloppod's runtime is the client here and holds no such token, so its requests are refused. Sloppod is the OAuth client for such servers instead: add the server's own URL as a capability and sign in to it from Settings (next section). A server that also takes a static token (a personal access token or API key) can still be added with that, directly or through a proxy as above.
+**A server that takes only OAuth** (GitHub's, Linear's, Notion's) can't be reached this way yet.
+ToolHive's answer is an `MCPRemoteProxy` with its embedded authorization server (`authServerRef` to an `MCPExternalAuthConfig` of type `embeddedAuthServer`, and an `oidcConfigRef`): the proxy signs each user in to the remote server and keeps their tokens, but only for clients that sign in to the proxy first, in a browser, and present the token it issues.
+sloppod's runtime is the client here and holds no such token, so its requests are refused.
+Sloppod is the OAuth client for such servers instead: add the server's own URL as a capability and sign in to it from Settings (next section).
+A server that also takes a static token (a personal access token or API key) can still be added with that, directly or through a proxy as above.
 
 ## MCP servers that take only OAuth
 
-Most hosted MCP servers take only OAuth. Sloppod signs in to them as the OAuth client ([ADR 21](adr/0021-credentials-live-in-the-runtime.md), 2026-12-08). Each owner signs in to a server once, from its capability in Settings (**Sign in**), and the runtime keeps that sign-in as an `oauth` credential. It attaches a fresh access token to every session request to the server, so no token enters a pod. It needs one setting:
+Most hosted MCP servers take only OAuth.
+Sloppod signs in to them as the OAuth client ([ADR 21](adr/0021-credentials-live-in-the-runtime.md), 2026-12-08).
+Each owner signs in to a server once, from its capability in Settings (**Sign in**), and the runtime keeps that sign-in as an `oauth` credential.
+It attaches a fresh access token to every session request to the server, so no token enters a pod.
+It needs one setting:
 
-- **`publicUrl`**: sloppod's address outside the cluster, `https`, e.g. `https://sloppod.example.com`. Authorization servers fetch sloppod's client ID metadata document at `<publicUrl>/oauth/client` and send the owner's browser back to `<publicUrl>/oauth/callback`. The document's URL is sloppod's client ID at every authorization server, so changing `publicUrl` later makes sloppod a new client to them, and every owner has to sign in again. Without it, signing in is off, and Settings says why. `oauth.clientName` (default `sloppod`) is the name consent screens show.
-- `GET /oauth/client` has to reach the runtime without signing in, as `/webhooks/github` does (see [Exposing the UI](#exposing-the-ui)). `/oauth/callback` stays behind the authenticating proxy: the owner's browser comes back to it signed in.
+- **`publicUrl`**: sloppod's address outside the cluster, `https`, e.g. `https://sloppod.example.com`.
+  Authorization servers fetch sloppod's client ID metadata document at `<publicUrl>/oauth/client` and send the owner's browser back to `<publicUrl>/oauth/callback`.
+  The document's URL is sloppod's client ID at every authorization server, so changing `publicUrl` later makes sloppod a new client to them, and every owner has to sign in again.
+  Without it, signing in is off, and Settings says why.
+  `oauth.clientName` (default `sloppod`) is the name consent screens show.
+- `GET /oauth/client` has to reach the runtime without signing in, as `/webhooks/github` does (see [Exposing the UI](#exposing-the-ui)).
+  `/oauth/callback` stays behind the authenticating proxy: the owner's browser comes back to it signed in.
 
-The runtime itself has to reach each server and its authorization server, since it signs in and refreshes from inside the cluster. It uses the same address checks as for sessions' requests. An authorization server that takes neither a client ID metadata document nor dynamic registration needs a client registered by hand: register one with the redirect URI `<publicUrl>/oauth/callback`, and give its ID (and secret, for a confidential client) on the sign-in form. Tokens are refreshed only when a session needs one. When a sign-in lapses (its refresh token was revoked or expired), the owner sees it in Settings and on the dashboard, and sessions are told to ask them to sign in again.
+The runtime itself has to reach each server and its authorization server, since it signs in and refreshes from inside the cluster.
+It uses the same address checks as for sessions' requests.
+An authorization server that takes neither a client ID metadata document nor dynamic registration needs a client registered by hand: register one with the redirect URI `<publicUrl>/oauth/callback`, and give its ID (and secret, for a confidential client) on the sign-in form.
+Tokens are refreshed only when a session needs one.
+When a sign-in lapses (its refresh token was revoked or expired), the owner sees it in Settings and on the dashboard, and sessions are told to ask them to sign in again.
 
 ## What a session keeps
 
 What each session holds in the cluster, by its phase ([ADR 25](adr/0025-session-lifecycle.md), #455):
 
 - **Running** (starting, idle, working, waiting): its Sandbox and pod, its workspace volume, its CiliumNetworkPolicy and CiliumEnvoyConfig listener, and its keys.
-- **Parked:** its Sandbox (suspended) and volume. A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself, a work session with nothing at stake (its last checkout report shows its work all pushed, no pull request open, nothing in review or waiting on the user) sooner, after `session.parkClearAfter` (default `30m`, `off` to leave it to `session.parkAfter`), and one waiting on a time or an event (`wait_for`, #72) once it has been quiet for a minute; a wait's timer is at least `session.waits.minimum` (default `10m`) and at most `session.waits.maximum` (`30d`) away, and `session.waits.default` (`7d`) when the agent gives none. A wait's check, a wasm module the runtime runs, is bounded by `session.waits.checks` (how often it may run, and the time, memory, requests and answer size of a run, and how many run at once; docs/api.md has the details): agent-written code runs in the runtime, so its requests go only through the session's egress decision. The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
-- **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed. A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned, its last report shows work not pushed, or it has a wait open (its quiet counts from when its last wait ended). One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report. The owner archives one by hand from its menu. Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
-- **Stopped** (it can't start again): its pod is ended, fenced in while it goes, and then its policy, listener and keys go. Its volume, with the suspended Sandbox that owns it, goes a week after it stopped, unless the user keeps it (Settings → Storage).
-- **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes. A review session that's done goes at once.
+- **Parked:** its Sandbox (suspended) and volume.
+  A session idle for `session.parkAfter` (default `4h`, `off` to turn it off) is parked by itself, a work session with nothing at stake (its last checkout report shows its work all pushed, no pull request open, nothing in review or waiting on the user) sooner, after `session.parkClearAfter` (default `30m`, `off` to leave it to `session.parkAfter`), and one waiting on a time or an event (`wait_for`, #72) once it has been quiet for a minute; a wait's timer is at least `session.waits.minimum` (default `10m`) and at most `session.waits.maximum` (`30d`) away, and `session.waits.default` (`7d`) when the agent gives none.
+  A wait's check, a wasm module the runtime runs, is bounded by `session.waits.checks` (how often it may run, and the time, memory, requests and answer size of a run, and how many run at once; docs/api.md has the details): agent-written code runs in the runtime, so its requests go only through the session's egress decision.
+  The policy fences the pod in while it stops and is removed once the pod is gone; waking applies it again, and mints its keys if they're gone.
+- **Archived:** nothing in the cluster: its Sandbox, volume, policy, listener and keys are removed.
+  A session parked and quiet for `session.archiveAfter` (default `14d`, `off` to turn it off) is archived by itself unless it's pinned, its last report shows work not pushed, or it has a wait open (its quiet counts from when its last wait ended).
+  One that has no report from as its pod last stopped (parked before archiving was built) is woken once, one at a time and without a model turn, and parked again to take that report.
+  The owner archives one by hand from its menu.
+  Resuming it places it afresh: a new volume, its repository cloned at its session branch, its keys minted again.
+- **Stopped** (it can't start again): its pod is ended, fenced in while it goes, and then its policy, listener and keys go.
+  Its volume, with the suspended Sandbox that owns it, goes a week after it stopped, unless the user keeps it (Settings → Storage).
+- **Deleted:** everything stays, parked, for the 7 days it can be restored, then goes.
+  A review session that's done goes at once.
 
-In every phase the transcript, proposals and branch stay: the searchable history and proposals live in the database, the agent's raw transcript files in the database and the bucket (a tail in Postgres, the rest moved onto the bucket), and branches on GitHub. Every 5 minutes the runtime also sets each session's pod and egress right against the database: an active session missing its Sandbox or its policy and listener gets them back, and a parked or stopped one whose pod runs again is suspended (logged as `putting back an active session's pod`, `putting back an active session's egress` and `suspending the pod of a session that's parked or stopped`). An hourly sweep removes Sandboxes, volume claims, policies and listeners whose session the database knows and has purged, such as ones whose removal failed, and logs each (`removed the objects of a purged session`). Objects of sessions the database doesn't know at all are left alone: started against an empty or restored database, a wrong `sloppod-db` Secret, or one shared with another install in the namespace, every session would look unknown, and removing them would lose their work. The sweep logs them instead, once an hour with a count and the ids (`objects of sessions the database doesn't know; left alone`). If they really are leftovers, remove them by hand: `kubectl delete sandbox sloppod-<id>`, `kubectl delete pvc workdir-sloppod-<id>`, `kubectl delete ciliumnetworkpolicy sloppod-session-<id>` and `kubectl delete ciliumenvoyconfig sloppod-egress-<id>`. Each session's supervisor reports its volume's use every 5 minutes and once more as its pod stops, so a parked session shows what it keeps; the session list, a session's header and Settings → Storage show it. Settings → Storage lists every volume the cluster holds for the user's sessions (`GET /storage`, from the placement backend's claims): reviewers' and deleted ones' too, one never measured (parked before sessions reported) as "not measured", and, in a group of their own, those of sessions the database doesn't know. Its count of volumes is that of `kubectl get pvc` for `workdir-sloppod-*` claims, for one user.
+In every phase the transcript, proposals and branch stay: the searchable history and proposals live in the database, the agent's raw transcript files in the database and the bucket (a tail in Postgres, the rest moved onto the bucket), and branches on GitHub.
+Every 5 minutes the runtime also sets each session's pod and egress right against the database: an active session missing its Sandbox or its policy and listener gets them back, and a parked or stopped one whose pod runs again is suspended (logged as `putting back an active session's pod`, `putting back an active session's egress` and `suspending the pod of a session that's parked or stopped`).
+An hourly sweep removes Sandboxes, volume claims, policies and listeners whose session the database knows and has purged, such as ones whose removal failed, and logs each (`removed the objects of a purged session`).
+Objects of sessions the database doesn't know at all are left alone: started against an empty or restored database, a wrong `sloppod-db` Secret, or one shared with another install in the namespace, every session would look unknown, and removing them would lose their work.
+The sweep logs them instead, once an hour with a count and the ids (`objects of sessions the database doesn't know; left alone`).
+If they really are leftovers, remove them by hand: `kubectl delete sandbox sloppod-<id>`, `kubectl delete pvc workdir-sloppod-<id>`, `kubectl delete ciliumnetworkpolicy sloppod-session-<id>` and `kubectl delete ciliumenvoyconfig sloppod-egress-<id>`.
+Each session's supervisor reports its volume's use every 5 minutes and once more as its pod stops, so a parked session shows what it keeps; the session list, a session's header and Settings → Storage show it.
+Settings → Storage lists every volume the cluster holds for the user's sessions (`GET /storage`, from the placement backend's claims): reviewers' and deleted ones' too, one never measured (parked before sessions reported) as "not measured", and, in a group of their own, those of sessions the database doesn't know.
+Its count of volumes is that of `kubectl get pvc` for `workdir-sloppod-*` claims, for one user.
 
-A session's volume also grows before it fills up (#479). When a report says 85% of it is used, the runtime patches the claim to half again more, at least 5Gi, up to `session.storage.maxSize` (default `100Gi`). More room is only asked for once the cluster has given what it last asked for: while the claim asks for more than it has, or a resize condition stands (`Resizing`, `FileSystemResizePending`), the report is left for the next one. The session is told when its volume grew. Where it can't grow any more — the storage class doesn't allow expansion, so the cluster refuses the patch, or the volume is at `maxSize` — the session is told once that its workspace is full and to clean build output or caches, not at every report; a workspace that's cleaned up below the threshold and fills up again is told again. While the cluster still owes the room it was asked for, the size the claim asks for isn't room the session can use yet, so what the pod's own filesystem reports is measured instead: one that's all but full is told once to clean up rather than left waiting for room that may need a new pod. A session that isn't acting — parked, stopped or deleted — is told in its transcript rather than through its agent, since a notice kept for an absent agent wakes the session when the queues are restored; one still full when it runs again is told then. The runtime needs `get`, `list`, `delete` and `patch` on `persistentvolumeclaims`, which the chart grants.
+A session's volume also grows before it fills up (#479).
+When a report says 85% of it is used, the runtime patches the claim to half again more, at least 5Gi, up to `session.storage.maxSize` (default `100Gi`).
+More room is only asked for once the cluster has given what it last asked for: while the claim asks for more than it has, or a resize condition stands (`Resizing`, `FileSystemResizePending`), the report is left for the next one.
+The session is told when its volume grew.
+Where it can't grow any more — the storage class doesn't allow expansion, so the cluster refuses the patch, or the volume is at `maxSize` — the session is told once that its workspace is full and to clean build output or caches, not at every report; a workspace that's cleaned up below the threshold and fills up again is told again.
+While the cluster still owes the room it was asked for, the size the claim asks for isn't room the session can use yet, so what the pod's own filesystem reports is measured instead: one that's all but full is told once to clean up rather than left waiting for room that may need a new pod.
+A session that isn't acting — parked, stopped or deleted — is told in its transcript rather than through its agent, since a notice kept for an absent agent wakes the session when the queues are restored; one still full when it runs again is told then.
+The runtime needs `get`, `list`, `delete` and `patch` on `persistentvolumeclaims`, which the chart grants.
 
-A sub-session's workspace can start as a **copy** of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478)). `spawn_session`'s `workspace: "copy"` has the child's claim cloned from the parent's (`dataSource: {kind: PersistentVolumeClaim, name: workdir-sloppod-<parent>}`, which the storage class has to support: `CloneVolume` on a CSI driver), at least as big as the one it copies; `"fresh"` gives it a volume of its own. It's the default for a child working on the parent's repository and fresh for one working elsewhere, and the parent's answer says which the child got — including when a copy it asked for couldn't be made, which is where a storage class with no clone support shows. The child gets the parent's checkout, tools, dependencies and caches, and nothing of the parent's identity or work: before its agent starts, its supervisor puts the checkout on the child's own branch from the parent's pushed head, without the parent's uncommitted, untracked or stashed changes, and clears what the parent left of its agent state, transcripts and keys. The clone is of what's on the parent's disk, so the runtime has a running parent's pod flush its workspace (`sync -f`) first; a copy that's still missing objects (the remote-tracking refs of a fetch that hadn't reached the disk) has those refs dropped and fetched again, or is cloned afresh if more is missing, and the child is told which ([#512](https://github.com/bo0tzz/sloppod/issues/512)). A clone that never provisions — the storage class refuses it, or it keeps failing — is replaced by a fresh volume a couple of minutes in, and the child is told; Settings → Storage shows the claim either way.
+A sub-session's workspace can start as a **copy** of its parent's volume ([#478](https://github.com/bo0tzz/sloppod/issues/478)).
+`spawn_session`'s `workspace: "copy"` has the child's claim cloned from the parent's (`dataSource: {kind: PersistentVolumeClaim, name: workdir-sloppod-<parent>}`, which the storage class has to support: `CloneVolume` on a CSI driver), at least as big as the one it copies; `"fresh"` gives it a volume of its own.
+It's the default for a child working on the parent's repository and fresh for one working elsewhere, and the parent's answer says which the child got — including when a copy it asked for couldn't be made, which is where a storage class with no clone support shows.
+The child gets the parent's checkout, tools, dependencies and caches, and nothing of the parent's identity or work: before its agent starts, its supervisor puts the checkout on the child's own branch from the parent's pushed head, without the parent's uncommitted, untracked or stashed changes, and clears what the parent left of its agent state, transcripts and keys.
+The clone is of what's on the parent's disk, so the runtime has a running parent's pod flush its workspace (`sync -f`) first; a copy that's still missing objects (the remote-tracking refs of a fetch that hadn't reached the disk) has those refs dropped and fetched again, or is cloned afresh if more is missing, and the child is told which ([#512](https://github.com/bo0tzz/sloppod/issues/512)).
+A clone that never provisions — the storage class refuses it, or it keeps failing — is replaced by a fresh volume a couple of minutes in, and the child is told; Settings → Storage shows the claim either way.
 
 ## Semantic search (optional)
 
-`sessions_search` matches text: stems, phrases, identifiers and typos. Give it an OpenAI-compatible embeddings endpoint and it also finds related wording, so a search for "authentication" finds a message about logging in (`docs/api.md` has how). One endpoint serves the whole install, set in the chart's values rather than per user, since vectors from different models can't be compared. Reuse the one memini runs on ([ADR 8](adr/0008-shared-memory-service.md)) if you have it:
+`sessions_search` matches text: stems, phrases, identifiers and typos.
+Give it an OpenAI-compatible embeddings endpoint and it also finds related wording, so a search for "authentication" finds a message about logging in (`docs/api.md` has how).
+One endpoint serves the whole install, set in the chart's values rather than per user, since vectors from different models can't be compared.
+Reuse the one memini runs on ([ADR 8](adr/0008-shared-memory-service.md)) if you have it:
 
 ```yaml
 embeddings:
@@ -325,14 +526,28 @@ embeddings:
     key: api-key
 ```
 
-- **It needs pgvector in the database.** The runtime creates the `vector` extension at startup (`create extension if not exists vector`) and a table of vectors next to the search index; neither is a migration, so a database without it runs fine and search stays text-only, which the runtime logs once (`semantic search is off`). VectorChord provides pgvector's `vector` type, so a Postgres set up for memini has it; stock `postgres` images don't, `pgvector/pgvector`'s do, and CloudNativePG's vary by flavour: check with `select * from pg_available_extensions where name = 'vector';`. pgvector isn't a trusted extension, so unless the runtime's user is a superuser, an admin runs `create extension vector;` in the database first. pgvector 0.8 or later is best: its iterative index scans keep a filtered search (`since`, `role`, a tag) from coming back short.
-- **The messages go to the endpoint.** A background worker sends the first 2,000 characters of every user and agent message in every history to it, and search sends each query. That's whatever came up in sessions, private repositories included, so use an endpoint you'd trust with them: one you run yourself, or a provider you already send that content to. The runtime needs egress to it if its namespace restricts that.
-- **Catching up.** After it's turned on, the worker embeds existing histories newest first, 32 messages a request with a short pause between, and retries with backoff when the endpoint fails (a message it refuses outright, with a 400, 413 or 422, is tried shortened, then left out); nothing waits on it, and a search says how many of the sessions searched aren't embedded yet. Changing the model or the dimensions embeds everything again.
-- **Work items too.** Once semantic search is on, the runtime also embeds the title and the start of the description of the work items in graphs it estimates costs for (ADR 37), and again when they change or the model or its dimensions do. Up to 256 texts are embedded a minute, one replica at a time, counted from those kept; a call the endpoint refuses is made again a text at a time, and its texts don't count. A text the endpoint rejects as input (400, 413, 422) is left out until it changes, or for a day. A model's estimate of an item then gets the finished items closest to it in meaning as its anchors, rather than those sharing its words.
+- **It needs pgvector in the database.**
+  The runtime creates the `vector` extension at startup (`create extension if not exists vector`) and a table of vectors next to the search index; neither is a migration, so a database without it runs fine and search stays text-only, which the runtime logs once (`semantic search is off`).
+  VectorChord provides pgvector's `vector` type, so a Postgres set up for memini has it; stock `postgres` images don't, `pgvector/pgvector`'s do, and CloudNativePG's vary by flavour: check with `select * from pg_available_extensions where name = 'vector';`.
+  pgvector isn't a trusted extension, so unless the runtime's user is a superuser, an admin runs `create extension vector;` in the database first.
+  pgvector 0.8 or later is best: its iterative index scans keep a filtered search (`since`, `role`, a tag) from coming back short.
+- **The messages go to the endpoint.**
+  A background worker sends the first 2,000 characters of every user and agent message in every history to it, and search sends each query.
+  That's whatever came up in sessions, private repositories included, so use an endpoint you'd trust with them: one you run yourself, or a provider you already send that content to.
+  The runtime needs egress to it if its namespace restricts that.
+- **Catching up.**
+  After it's turned on, the worker embeds existing histories newest first, 32 messages a request with a short pause between, and retries with backoff when the endpoint fails (a message it refuses outright, with a 400, 413 or 422, is tried shortened, then left out); nothing waits on it, and a search says how many of the sessions searched aren't embedded yet.
+  Changing the model or the dimensions embeds everything again.
+- **Work items too.**
+  Once semantic search is on, the runtime also embeds the title and the start of the description of the work items in graphs it estimates costs for (ADR 37), and again when they change or the model or its dimensions do.
+  Up to 256 texts are embedded a minute, one replica at a time, counted from those kept; a call the endpoint refuses is made again a text at a time, and its texts don't count.
+  A text the endpoint rejects as input (400, 413, 422) is left out until it changes, or for a day.
+  A model's estimate of an item then gets the finished items closest to it in meaning as its anchors, rather than those sharing its words.
 
 ## Telemetry
 
-Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too. Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
+Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too.
+Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
 
 ```yaml
 telemetry:
@@ -342,30 +557,49 @@ telemetry:
     traces: http://victoria-traces.monitoring.svc:10428/insert/opentelemetry/v1/traces
 ```
 
-A signal left empty isn't collected, and with none set the agents export nothing. Agents send to their supervisor's local proxy, which passes it to the runtime's sessions port (`/otlp/v1/<signal>`), and the runtime forwards it to these URLs, so only the runtime pod has to reach them; a session's egress doesn't change. The session image has to be one from this release or later for its supervisor to serve `/otlp`; older pods export into a `404` until they move onto the new image.
+A signal left empty isn't collected, and with none set the agents export nothing.
+Agents send to their supervisor's local proxy, which passes it to the runtime's sessions port (`/otlp/v1/<signal>`), and the runtime forwards it to these URLs, so only the runtime pod has to reach them; a session's egress doesn't change.
+The session image has to be one from this release or later for its supervisor to serve `/otlp`; older pods export into a `404` until they move onto the new image.
 
-Everything a session exports carries resource attributes naming it: `sloppod.session.id`, `.owner`, `.kind` (`work`, `sub-session`, `review` or `utility`), `.parent` for a sub-session, `sloppod.agent`, `sloppod.model` when the session names one, and `sloppod.work_items`, the work items linked to it, separated by `|`; its metrics also carry `sloppod.credential.id`, the usage-limited account it spends now, unless it's on an endpoint, and each point of a counter or histogram carries `sloppod.temporality`, `delta` or `cumulative`, as the agent sent it. It also names the version of what sloppod told it ([#564](https://github.com/bo0tzz/sloppod/issues/564)): `sloppod.prompt.session` and `sloppod.prompt.tools`, a 12-digit hash each of the session prompt and of the tools' descriptions and schemas, and `sloppod.version`, the runtime's, when it was released with one. Each hash is taken of its text rendered for fixed stand-in values, not of the session's own, so all sessions on one build share it, and it changes only when its own text does: outcomes grouped by it compare a change to one text without mixing in another made in the same release. The runtime stamps these attributes on each export as it forwards it, replacing whatever the agent said (any `sloppod.*` attribute, at any level and also as a key/value list that a store flattens to one, and `service.namespace`), drops metrics named `sloppod.*`, and gives an export whose `service.name` is `sloppod-runtime` the agent's name instead, so a session's data can't pass for another session's or the runtime's. That needs OTLP/HTTP's protobuf encoding, uncompressed, which is how the agents are set up; anything else gets `415`. Prompts, responses and tool input aren't exported: Claude Code's `OTEL_LOG_*` content switches stay at their defaults, which are off, and Codex exports neither logs nor traces.
+Everything a session exports carries resource attributes naming it: `sloppod.session.id`, `.owner`, `.kind` (`work`, `sub-session`, `review` or `utility`), `.parent` for a sub-session, `sloppod.agent`, `sloppod.model` when the session names one, and `sloppod.work_items`, the work items linked to it, separated by `|`; its metrics also carry `sloppod.credential.id`, the usage-limited account it spends now, unless it's on an endpoint, and each point of a counter or histogram carries `sloppod.temporality`, `delta` or `cumulative`, as the agent sent it.
+It also names the version of what sloppod told it ([#564](https://github.com/bo0tzz/sloppod/issues/564)): `sloppod.prompt.session` and `sloppod.prompt.tools`, a 12-digit hash each of the session prompt and of the tools' descriptions and schemas, and `sloppod.version`, the runtime's, when it was released with one.
+Each hash is taken of its text rendered for fixed stand-in values, not of the session's own, so all sessions on one build share it, and it changes only when its own text does: outcomes grouped by it compare a change to one text without mixing in another made in the same release.
+The runtime stamps these attributes on each export as it forwards it, replacing whatever the agent said (any `sloppod.*` attribute, at any level and also as a key/value list that a store flattens to one, and `service.namespace`), drops metrics named `sloppod.*`, and gives an export whose `service.name` is `sloppod-runtime` the agent's name instead, so a session's data can't pass for another session's or the runtime's.
+That needs OTLP/HTTP's protobuf encoding, uncompressed, which is how the agents are set up; anything else gets `415`.
+Prompts, responses and tool input aren't exported: Claude Code's `OTEL_LOG_*` content switches stay at their defaults, which are off, and Codex exports neither logs nor traces.
 
-The runtime exports metrics of its own to the same `metrics` URL, as `service.name` `sloppod-runtime`, every minute. Each account with usage limits (a Claude account, a ChatGPT login) whose quota has been reported has, with `sloppod.credential.id`, `.kind` and `.owner` as attributes:
+The runtime exports metrics of its own to the same `metrics` URL, as `service.name` `sloppod-runtime`, every minute.
+Each account with usage limits (a Claude account, a ChatGPT login) whose quota has been reported has, with `sloppod.credential.id`, `.kind` and `.owner` as attributes:
 
 - `sloppod.quota.utilization`: how much of each window it has used, from 0 to 1, by `sloppod.quota.window` (`five_hour`, `seven_day`, or whatever else its provider reports), as its provider last said;
 - `sloppod.quota.resets_at`: when each window starts over, in seconds since the epoch;
 - `sloppod.quota.limited`: `1` while its provider refuses it, `0` otherwise;
 - `sloppod.quota.sessions_in_turn`: how many sessions are in a turn on it;
 - `sloppod.autopilot.slots_taken`: while an autopilot run goes on it, how many sessions hold the run's slots.
-While a run on it is paced (`docs/api.md`, Pacing), each also has, with `sloppod.credential.id`, `.owner` and `sloppod.autopilot.run.id`, what the run's last pass decided by, as the run's `pace` shows it: `sloppod.autopilot.rate` (five-hour utilization per hour per session), `.others` (per hour, the account's other use as projected over the window, when the rate is by spend), `.target` (sessions the window has room for) and `.need` (utilization a session takes to see it through). They plot next to `sloppod.quota.utilization` and `.slots_taken`; the event below has what they were worked out from.
+While a run on it is paced (`docs/api.md`, Pacing), each also has, with `sloppod.credential.id`, `.owner` and `sloppod.autopilot.run.id`, what the run's last pass decided by, as the run's `pace` shows it: `sloppod.autopilot.rate` (five-hour utilization per hour per session), `.others` (per hour, the account's other use as projected over the window, when the rate is by spend), `.target` (sessions the window has room for) and `.need` (utilization a session takes to see it through).
+They plot next to `sloppod.quota.utilization` and `.slots_taken`; the event below has what they were worked out from.
 
-They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does. Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads them back to pace itself, with what each session spent by Claude Code's `claude_code.cost.usage` (`claude_code_cost_usage_USD_total` in Prometheus' naming), through `telemetry.metricsQuery`, a Prometheus-compatible query API such as VictoriaMetrics' own (`http://victoria-metrics.monitoring.svc:8428`). A run on a Claude account can't start without one, and starts nothing new while it fails (`docs/api.md`, Autopilot). It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none. Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none. A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost. The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
+They come from the same usage reports the usage meters show (Claude Code's in its sessions, ChatGPT's usage endpoint every 5 minutes), read again every 30 seconds; the runtime keeps no history of them, VictoriaMetrics does.
+Graph autopilot ([#543](https://github.com/bo0tzz/sloppod/issues/543)) reads them back to pace itself, with what each session spent by Claude Code's `claude_code.cost.usage` (`claude_code_cost_usage_USD_total` in Prometheus' naming), through `telemetry.metricsQuery`, a Prometheus-compatible query API such as VictoriaMetrics' own (`http://victoria-metrics.monitoring.svc:8428`).
+A run on a Claude account can't start without one, and starts nothing new while it fails (`docs/api.md`, Autopilot).
+It also reads a week of them to estimate what a run it suggests before an account's weekly reset could spend; without a query API it suggests none.
+Work items' costs and estimates ([ADR 37](adr/0037-cost-estimates.md)) come from the same counter: the runtime reads what each session linked to an item spent once it has gone quiet, a few sessions a minute, and keeps it, so it no longer depends on the store's retention; without a query API there are none.
+A session that started before the store's earliest data, or within 30 minutes of it, leaves its items without a cost.
+The runtime reads the gauges back by name either as exported (`sloppod.quota.utilization`, label `sloppod.credential.id`) or as converted to Prometheus' naming (`sloppod_quota_utilization_ratio`, `sloppod_credential_id`, as VictoriaMetrics' `-opentelemetry.usePrometheusNaming` has it), so either setting works.
 
 Each replica of the runtime ([ADR 38](adr/0038-several-runtime-replicas.md)) also has, with `sloppod.runtime.replica`, the id it registered under in `runtime_replicas` (new each time a process starts), what it holds:
 
-- `sloppod.runtime.hub_sessions`: how many sessions its hub keeps live state for. A session's entry is dropped once, for 5 minutes, it has no supervisor link and no UI following it and nothing queued or held for it (and, if its agent was told its container ended, once that end is more than 10 minutes old, so it isn't told twice), so this follows the sessions in use rather than growing until a restart;
+- `sloppod.runtime.hub_sessions`: how many sessions its hub keeps live state for.
+  A session's entry is dropped once, for 5 minutes, it has no supervisor link and no UI following it and nothing queued or held for it (and, if its agent was told its container ended, once that end is more than 10 minutes old, so it isn't told twice), so this follows the sessions in use rather than growing until a restart;
 - `sloppod.runtime.links`: how many supervisor links are open to it;
 - `sloppod.runtime.acp_connections`: how many UI connections (`/acp`) are open to it;
 - `sloppod.runtime.mcp_streams`: how many sessions' `/mcp` streams of tool changes are open to it;
 - `sloppod.runtime.pod_streams`: how many streams from session pods to their ports and files (ADR 34) are open to it.
 
-The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values. Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too. The judge's misfire rate under a version of its prompt is the share of its nudges answered by `nothing_started`. Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
+The runtime also records what only it knows, as it happens: an OTel log event to the `logs` URL, carrying the attributes of the session it's about (the same `sloppod.*` keys as above), and a count in `sloppod.events` to the `metrics` URL, by `event.name`, the session's owner, kind, agent and model, and the event's own attributes with few values.
+Events about the turn-end judge (`sloppod.turn_end.*`) carry `sloppod.prompt.judge`, the hash of its prompts and model, and those about reviews (`sloppod.proposal.reviewed`, `sloppod.sub_session.reported`) `sloppod.prompt.review`, of the reviewer's instructions and round prompts, both counted too.
+The judge's misfire rate under a version of its prompt is the share of its nudges answered by `nothing_started`.
+Those that end something that took a while also record it in `sloppod.event.duration` (seconds), and as `sloppod.event.seconds` on the event:
 
 | Event | Attributes |
 | --- | --- |
@@ -388,11 +622,14 @@ The runtime also records what only it knows, as it happens: an OTel log event to
 | `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …) |
 | `sloppod.quota.limited`, `.unlimited`: the provider started or stopped refusing an account, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.why` (`reported` by a usage report, `failed_turn` for a turn that failed on the limit, or `reset` when the limit's end passed), `.resets_at` |
 
-The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters. A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
+The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters.
+A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
 
 Postgres keeps proposals, reviews and sessions' searchable history already, and Postgres and the bucket the agents' raw transcripts; these aren't stored again.
 
-Autopilot records each pass of its controller (every minute) for each run going, so a pacing decision can be checked afterwards against what happened: a `sloppod.autopilot.paced` event, about the run rather than a session, counted in `sloppod.events` by `sloppod.credential.id`, `.owner`, `sloppod.pace.waiting_for` and `sloppod.pace.rate_by`. The runtime keeps only the last pace of each run, in memory; the events are the history. Each carries, where it has them:
+Autopilot records each pass of its controller (every minute) for each run going, so a pacing decision can be checked afterwards against what happened: a `sloppod.autopilot.paced` event, about the run rather than a session, counted in `sloppod.events` by `sloppod.credential.id`, `.owner`, `sloppod.pace.waiting_for` and `sloppod.pace.rate_by`.
+The runtime keeps only the last pace of each run, in memory; the events are the history.
+Each carries, where it has them:
 
 - the run: `sloppod.autopilot.run.id`, `.graph.id`, `.ends_at`;
 - what it measured, `sloppod.pace.*`: `measured_at`, `used` and `resets_at` (the five-hour window), `limited`; `rate_by` (`spend`; `blend` for the run's spend leaning on its finished sessions' while under 30 minutes of slot time is measured; `finished` for the finished sessions' rate alone and `last` for the run's last rate by spend, with too little slot time or spend to measure; `slots` for the account's whole rise over the time the run's slots were held; or `none`); the fit, `fit.per_dollar`, `fit.baseline`, `fit.intervals`, `fit.hours`, `fit.dollars` and `fit.at`, when it was fitted; over the last 30 minutes, `spent` (dollars, the run's sessions), `slot_hours` and `per_slot` (dollars per slot-hour); `finished_per_slot` (dollars per slot-hour the finished sessions spent, of those with both counted, which `blend` and `finished` lean on); `others_spent` (dollars the account's other sessions spent over the last 5 hours); `held_hours` (how long the sessions it goes by held a slot on average), `need_from` (`run_spend`, `earlier_spend` or `slot_time`), and `spend_error` when reading the spend failed;
@@ -400,22 +637,40 @@ Autopilot records each pass of its controller (every minute) for each run going,
 - what it did: `started` (`<session>:<item>` pairs, separated by `|`), `woken` (sessions), `ended` (it ended the run: its last window had nothing to start, or an aimed run was stuck for 12 hours), `waiting_on` when it had room and nothing it may start (`<item>:<owner|session>` pairs, separated by `|`; empty for a run until a time), `error` when the pass failed, a session it couldn't wake included; and, when it decided again after starting or waking one, `decisions`, `then_taken` and `then_waiting`;
 - `waiting_for`, why it started nothing more, as a code: `none`, `slots_full`, `limited`, `add_every`, `unmeasured_most`, `room`, `last_window`, `unmeasurable` (no query API, or it failed), `nothing_ready` (room, but nothing it may start; `docs/api.md`, Autopilot), `draining`, `unpaced` (a run on an endpoint) or `failed`.
 
-In VictoriaLogs, a run's passes are `_msg:="sloppod.autopilot.paced" "sloppod.autopilot.run.id":="<run>"`, e.g. piped to `| fields _time, sloppod.pace.rate, sloppod.pace.target, sloppod.pace.taken, sloppod.pace.waiting_for`. How long they're kept is VictoriaLogs' retention (`-retentionPeriod`, 7 days by default).
+In VictoriaLogs, a run's passes are `_msg:="sloppod.autopilot.paced" "sloppod.autopilot.run.id":="<run>"`, e.g. piped to `| fields _time, sloppod.pace.rate, sloppod.pace.target, sloppod.pace.taken, sloppod.pace.waiting_for`.
+How long they're kept is VictoriaLogs' retention (`-retentionPeriod`, 7 days by default).
 
-With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`. A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt. What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`. Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict. A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
+With a `traces` URL, the runtime traces each turn too, also as `sloppod-runtime`.
+A turn is a trace: a `sloppod.turn` span, ending with `sloppod.turn.end` (`ended`, `cancelled`, `limited`, `failed`, `disconnected`, `unsent`, or `stopped` for one still running when the runtime stopped), and under it `sloppod.prompt`, the agent working on the prompt.
+What the agent asks of the runtime meanwhile goes under that: `sloppod.proposal` for each proposal it makes, `sloppod.spawn` for each sub-session it starts, and `sloppod.inference` for each model request through `/inference`.
+Each proposal's review rounds are `sloppod.review_round` spans under its `sloppod.proposal`, written once the round has its verdict.
+A sub-session's turns, and a reviewer's, are traces of their own that link to the span they were started from.
 
-What lasts longer than the runtime stays up between deploys is written as a span once it ends, from its start as the database has it, so a restart loses nothing and nothing is left half-open; until it ends, it isn't in the traces. Each is the root of a trace of its own:
+What lasts longer than the runtime stays up between deploys is written as a span once it ends, from its start as the database has it, so a restart loses nothing and nothing is left half-open; until it ends, it isn't in the traces.
+Each is the root of a trace of its own:
 
-- `sloppod.autopilot.run`, from a run's start to its stop: `sloppod.autopilot.run.id`, `.graph.id`, `.owner`, `.target` (the item an aimed run is aimed at), `.ends_at`, `.released`, `.sessions` (how many it started or woke), `sloppod.credential.id`, and `sloppod.autopilot.end`, how it ended: `ended` at its time, `spent`, `stopped` by the owner, `done` or `dropped` (`docs/api.md`, Autopilot). Its events say when it added each session (`sloppod.autopilot.session`, with `sloppod.session.id`, `sloppod.work_item` and `sloppod.autopilot.woken`), told one to wrap up and saw it do so (`.told_to_wrap_up`, `.wrapped_up`), and when the owner asked it to stop (`.stop_requested`). Its context is worked out from the run's id, so the turns of each session it starts link to it while it goes.
-- `sloppod.question`, from an `ask_user` to its answer or withdrawal, with `sloppod.question.end` (`answered`, `declined`, `cancelled` or `withdrawn`): how long the session waited on the user. `sloppod.highlight` likewise, from a highlight to the user seeing it or the agent taking it back (`sloppod.highlight.end`: `seen`, `retracted`), with `sloppod.highlight.id`.
+- `sloppod.autopilot.run`, from a run's start to its stop: `sloppod.autopilot.run.id`, `.graph.id`, `.owner`, `.target` (the item an aimed run is aimed at), `.ends_at`, `.released`, `.sessions` (how many it started or woke), `sloppod.credential.id`, and `sloppod.autopilot.end`, how it ended: `ended` at its time, `spent`, `stopped` by the owner, `done` or `dropped` (`docs/api.md`, Autopilot).
+  Its events say when it added each session (`sloppod.autopilot.session`, with `sloppod.session.id`, `sloppod.work_item` and `sloppod.autopilot.woken`), told one to wrap up and saw it do so (`.told_to_wrap_up`, `.wrapped_up`), and when the owner asked it to stop (`.stop_requested`).
+  Its context is worked out from the run's id, so the turns of each session it starts link to it while it goes.
+- `sloppod.question`, from an `ask_user` to its answer or withdrawal, with `sloppod.question.end` (`answered`, `declined`, `cancelled` or `withdrawn`): how long the session waited on the user.
+  `sloppod.highlight` likewise, from a highlight to the user seeing it or the agent taking it back (`sloppod.highlight.end`: `seen`, `retracted`), with `sloppod.highlight.id`.
 - `sloppod.session.wait`, from a `wait_for` to the wait ending, with `sloppod.wait.id`, `sloppod.wait.end` (as `sloppod.wait.what` above), `sloppod.wait.events` (how many events it listened for), `sloppod.wait.check` (whether it had a check) and, for one an event ended, `sloppod.wait.event`.
-- `sloppod.session.active`, a stretch the session's pod ran, from its start or wake to its park or stop: `sloppod.wake.why` (`started`, the wake's reason as `sloppod.session.woken` has it, or `runtime_restarted` for one running when this was first deployed), `sloppod.session.end` (`parked` or `stopped`), and for a park, `sloppod.park.why` and `sloppod.session.finished`, whether it parked as done by `finish_session`. A session's whole life, mostly parked, would read badly as one span, so each stretch is one; a pod the runtime places again after a restart stays in the stretch it was in.
+- `sloppod.session.active`, a stretch the session's pod ran, from its start or wake to its park or stop: `sloppod.wake.why` (`started`, the wake's reason as `sloppod.session.woken` has it, or `runtime_restarted` for one running when this was first deployed), `sloppod.session.end` (`parked` or `stopped`), and for a park, `sloppod.park.why` and `sloppod.session.finished`, whether it parked as done by `finish_session`.
+  A session's whole life, mostly parked, would read badly as one span, so each stretch is one; a pod the runtime places again after a restart stays in the stretch it was in.
 
-A session's start or wake is timed too, to show where it spends its time: a `sloppod.session.start` span from it being asked for (the user's request to create it, or the runtime deciding to wake it) to its first turn being sent, or to its agent being ready when it has nothing to run. It's kept in memory until then, so one under way when the runtime restarts is lost, and a runtime restart that finds the agent still running isn't one. It has `sloppod.wake.why` (as `sloppod.session.active` has it), `sloppod.start.kind` (`new` or `wake`) and `sloppod.start.end` (`turn`, `ready`, `parked` or `stopped` before it was ready, `failed` when starting or waking it failed, or `placed_again`), and a `sloppod.start.stage` child for each stage, named by its `sloppod.start.stage` attribute after what ends it: `placing` (the runtime got to placing its pod: for a new session, checking the request and writing its rows; for one resumed from the archive, removing what archiving left; a placement nothing asked for, like one after a runtime restart, starts here), `placed` (the runtime applied the placement: memini key, egress policy, Sandbox), `pod_created`, `scheduled` (including provisioning a new volume), `pod_ready_to_start` (volume attached and mounted, network set up; on clusters with the `PodReadyToStartContainers` condition), `container_started` (including pulling the image), `supervisor_linked`, `launch_sent`, `agent_started` (the supervisor preparing the pod), `agent_ready` (the agent's `initialize` and `session/new` or `session/load`) and `turn_started`. Each runs from the end of the one before, so a stage whose end wasn't seen is counted in the next; the cluster's times are to the second. The supervisor's parts of preparing the pod are children too, with `sloppod.start.by` `supervisor` rather than `runtime`: `files`, `transcript`, `clone` or `copy`, `checkout`, `tools` (`mise install`), `endpoints` (waiting for the agent's endpoints) and `spawn`.
+A session's start or wake is timed too, to show where it spends its time: a `sloppod.session.start` span from it being asked for (the user's request to create it, or the runtime deciding to wake it) to its first turn being sent, or to its agent being ready when it has nothing to run.
+It's kept in memory until then, so one under way when the runtime restarts is lost, and a runtime restart that finds the agent still running isn't one.
+It has `sloppod.wake.why` (as `sloppod.session.active` has it), `sloppod.start.kind` (`new` or `wake`) and `sloppod.start.end` (`turn`, `ready`, `parked` or `stopped` before it was ready, `failed` when starting or waking it failed, or `placed_again`), and a `sloppod.start.stage` child for each stage, named by its `sloppod.start.stage` attribute after what ends it: `placing` (the runtime got to placing its pod: for a new session, checking the request and writing its rows; for one resumed from the archive, removing what archiving left; a placement nothing asked for, like one after a runtime restart, starts here), `placed` (the runtime applied the placement: memini key, egress policy, Sandbox), `pod_created`, `scheduled` (including provisioning a new volume), `pod_ready_to_start` (volume attached and mounted, network set up; on clusters with the `PodReadyToStartContainers` condition), `container_started` (including pulling the image), `supervisor_linked`, `launch_sent`, `agent_started` (the supervisor preparing the pod), `agent_ready` (the agent's `initialize` and `session/new` or `session/load`) and `turn_started`.
+Each runs from the end of the one before, so a stage whose end wasn't seen is counted in the next; the cluster's times are to the second.
+The supervisor's parts of preparing the pod are children too, with `sloppod.start.by` `supervisor` rather than `runtime`: `files`, `transcript`, `clone` or `copy`, `checkout`, `tools` (`mise install`), `endpoints` (waiting for the agent's endpoints) and `spawn`.
 
 These carry the attributes of the session they're about, as events do (`sloppod.session.id`, `.owner`, `.kind`, `sloppod.work_items`, …); a run's carry its own.
 
-An agent's own traces join through its requests. The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start. Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked. A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its [`otel` callback](https://docs.litellm.ai/docs/observability/opentelemetry_integration) land in the turn's trace. LiteLLM records prompts and responses on its spans by default; set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=NO_CONTENT` to keep them out.
+An agent's own traces join through its requests.
+The runtime sends the prompt span's context as `_meta.traceparent` on `session/prompt`, where ACP reserves it, but Claude Code runs many turns in one process and only takes a parent from `TRACEPARENT` in its environment, at its start.
+Instead, it's set to send its context on its MCP and model requests (`CLAUDE_CODE_PROPAGATE_TRACEPARENT`), and the runtime's prompt span links to each of the agent's traces it sees there, and its proposal, spawn and inference spans link to the agent's span that asked.
+A model request through `/inference` goes on with the context of its `sloppod.inference` span in place of the agent's, so the spans of a LiteLLM with its [`otel` callback](https://docs.litellm.ai/docs/observability/opentelemetry_integration) land in the turn's trace.
+LiteLLM records prompts and responses on its spans by default; set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=NO_CONTENT` to keep them out.
 
 ### Dashboards and alerts
 
@@ -437,13 +692,22 @@ telemetry:
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
 - **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes.
 
-Each marks the quota events on its graphs as annotations, so spend and pacing can be read against them: an account's limit starting and ending (red), a session falling back to another account (orange), and, off by default since a five-hour window starts over often, windows resetting (blue; turn it on in the dashboard's annotation toggles). They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
+Each marks the quota events on its graphs as annotations, so spend and pacing can be read against them: an account's limit starting and ending (red), a session falling back to another account (orange), and, off by default since a five-hour window starts over often, windows resetting (blue; turn it on in the dashboard's annotation toggles).
+They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
 
-Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces. Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then. Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
+Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces.
+Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then.
+Cost is Claude Code's own estimate at API prices, sessions on a subscription included; Codex reports none.
 
-The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off. Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points. Each delta carries the labels stamped on it when it was sent. Cumulative counters, as sessions exported before, came back as a new series whenever one of their labels changed (a deploy, a linked work item, another account), carrying their whole total, which `increase` counted again: the dashboards showed about two and a half times what was spent. That data is left out; autopilot still reads it as cumulative.
+The queries are MetricsQL on the names as sent (`sloppod.events{event.name="…"}`, `claude_code.cost.usage`), which is how VictoriaMetrics keeps OTLP metrics unless it's told otherwise: leave `-opentelemetry.usePrometheusNaming` and `-usePromCompatibleNaming` off.
+Claude Code exports its counters as deltas (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`, its default), which VictoriaMetrics (v1.132 or later) keeps as they come, so the dashboards add them up with `sum_over_time` over `sloppod.temporality="delta"`; don't turn on deduplication or downsampling for them, which loses points.
+Each delta carries the labels stamped on it when it was sent.
+Cumulative counters, as sessions exported before, came back as a new series whenever one of their labels changed (a deploy, a linked work item, another account), carrying their whole total, which `increase` counted again: the dashboards showed about two and a half times what was spent.
+That data is left out; autopilot still reads it as cumulative.
 
-The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: PrometheusRule` one for the Prometheus operator's CRD, which the VictoriaMetrics operator converts; either way vmalert evaluates them, the expressions being MetricsQL. `alerts.labels` adds labels a vmalert's rule selector might want. Their labels have plain names (`owner`, `session`, `window`), not the series' dotted ones:
+The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: PrometheusRule` one for the Prometheus operator's CRD, which the VictoriaMetrics operator converts; either way vmalert evaluates them, the expressions being MetricsQL.
+`alerts.labels` adds labels a vmalert's rule selector might want.
+Their labels have plain names (`owner`, `session`, `window`), not the series' dotted ones:
 
 | Alert | Fires when | Set by |
 | --- | --- | --- |
@@ -454,7 +718,11 @@ The alert rules are a `VMRule` for the VictoriaMetrics operator, or with `kind: 
 
 ## Exposing the UI
 
-Put sloppod behind an authenticating proxy that logs users in and forwards their OIDC ID token; the runtime checks the token itself ([ADR 23](adr/0023-users-and-ownership.md)): its signature against the issuer's published keys (asymmetric algorithms only), its issuer, that its audience contains `auth.oidc.audience`, and its expiry, with 60 seconds of leeway. The user is the claim `auth.oidc.userClaim` (`preferred_username` by default). A request without a valid token is `401` with the check that failed ("expired", "audience mismatch"), which the runtime also logs at `info` with the values it expected; one whose key it can't fetch from the provider is `503`. Users only see their own sessions and credentials. With Envoy Gateway, an OIDC `SecurityPolicy` on the route to the runtime forwards the ID token and renews it before it lapses:
+Put sloppod behind an authenticating proxy that logs users in and forwards their OIDC ID token; the runtime checks the token itself ([ADR 23](adr/0023-users-and-ownership.md)): its signature against the issuer's published keys (asymmetric algorithms only), its issuer, that its audience contains `auth.oidc.audience`, and its expiry, with 60 seconds of leeway.
+The user is the claim `auth.oidc.userClaim` (`preferred_username` by default).
+A request without a valid token is `401` with the check that failed ("expired", "audience mismatch"), which the runtime also logs at `info` with the values it expected; one whose key it can't fetch from the provider is `503`.
+Users only see their own sessions and credentials.
+With Envoy Gateway, an OIDC `SecurityPolicy` on the route to the runtime forwards the ID token and renews it before it lapses:
 
 ```yaml
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -485,22 +753,42 @@ auth:
     audience: sloppod # the SecurityPolicy's clientID
 ```
 
-On a gateway without `forwardIDToken`, pin the cookie names (`cookieNames.suffix: sloppod`) and set `auth.oidc.tokenCookie: IdToken-sloppod` instead. The runtime finds the keys at `{issuer}/.well-known/openid-configuration` (or `auth.oidc.jwksUrl`), fetches them again for a key id it doesn't know (at most every 30 seconds) and every hour, and keeps using the ones it has while the provider is down; it starts without them, and only the user API answers `503` until they arrive. `auth.oidc.issuer` without `audience`, or with `auth.defaultUser`, stops the runtime at startup. With an issuer set, `X-Forwarded-User` counts for nothing, and requests the runtime sends on for sessions drop the token's header or cookie with the other forwarding headers. A `401` in the UI reloads the page once, which takes the browser through the gateway's login. `sloppodctl` sends `SLOPPOD_TOKEN` as `Bearer`.
+On a gateway without `forwardIDToken`, pin the cookie names (`cookieNames.suffix: sloppod`) and set `auth.oidc.tokenCookie: IdToken-sloppod` instead.
+The runtime finds the keys at `{issuer}/.well-known/openid-configuration` (or `auth.oidc.jwksUrl`), fetches them again for a key id it doesn't know (at most every 30 seconds) and every hour, and keeps using the ones it has while the provider is down; it starts without them, and only the user API answers `503` until they arrive.
+`auth.oidc.issuer` without `audience`, or with `auth.defaultUser`, stops the runtime at startup.
+With an issuer set, `X-Forwarded-User` counts for nothing, and requests the runtime sends on for sessions drop the token's header or cookie with the other forwarding headers.
+A `401` in the UI reloads the page once, which takes the browser through the gateway's login.
+`sloppodctl` sends `SLOPPOD_TOKEN` as `Bearer`.
 
-Without an issuer, requests aren't authenticated, and the runtime says so at startup: they act as the user named in the `X-Forwarded-User` header (`auth.userHeader`), or as `auth.defaultUser`, which is for dev clusters (`dev/`). The header lasts one more release, while deployments move over:
+Without an issuer, requests aren't authenticated, and the runtime says so at startup: they act as the user named in the `X-Forwarded-User` header (`auth.userHeader`), or as `auth.defaultUser`, which is for dev clusters (`dev/`).
+The header lasts one more release, while deployments move over:
 
-1. Upgrade. With no issuer set, nothing changes but the startup warning.
+1. Upgrade.
+   With no issuer set, nothing changes but the startup warning.
 2. Add `forwardIDToken` to the `SecurityPolicy`, keeping its `jwt.claimToHeaders` for now, so requests carry both.
-3. Set `auth.oidc.issuer` and `audience` (and `userClaim`, if the header came from another claim) and `helm upgrade`. If the UI shows your sessions, the names match; if it shows none, the claim gives another name than the header did (the runtime logs, once per name, a user it has no sessions or credentials for), and setting `userClaim` right brings them back; if it's `401`, the log says which check failed.
+3. Set `auth.oidc.issuer` and `audience` (and `userClaim`, if the header came from another claim) and `helm upgrade`.
+   If the UI shows your sessions, the names match; if it shows none, the claim gives another name than the header did (the runtime logs, once per name, a user it has no sessions or credentials for), and setting `userClaim` right brings them back; if it's `401`, the log says which check failed.
 4. Remove `claimToHeaders`.
 
-To get back in when the gateway is broken: first remove every other route to port 8080 (the `HTTPRoute`), since what follows makes every request that reaches the runtime you. Then set `auth.oidc.issuer` empty and `auth.defaultUser` to your name, `helm upgrade`, and use `kubectl port-forward svc/sloppod`. When it's fixed, set the issuer again and clear `auth.defaultUser` before the route goes back.
+To get back in when the gateway is broken: first remove every other route to port 8080 (the `HTTPRoute`), since what follows makes every request that reaches the runtime you.
+Then set `auth.oidc.issuer` empty and `auth.defaultUser` to your name, `helm upgrade`, and use `kubectl port-forward svc/sloppod`.
+When it's fixed, set the issuer again and clear `auth.defaultUser` before the route goes back.
 
-The UI needs WebSockets (`/acp`), whose upgrade is checked like any other request. From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user. Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused. Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
+The UI needs WebSockets (`/acp`), whose upgrade is checked like any other request.
+From a browser, only sloppod's own pages can write through the API or open `/acp`: a request's `Origin` must be the scheme and host it was made to, as the proxy passes them on (`X-Forwarded-Proto` and `X-Forwarded-Host`, or `http` and `Host` without a proxy), so another site's page can't use the proxy's cookie to act as the user.
+Have the proxy set `X-Forwarded-Proto`, or HTTPS pages are refused.
+Serve the UI from another origin only by adding it to `auth.allowedOrigins`.
 
-The runtime serves the UI with a `Content-Security-Policy`: `default-src 'self'`, scripts only from itself and by hash (the page's inline scripts are hashed from the built `index.html` at startup, so there is no `'unsafe-inline'` for scripts), images only from itself and `data:`/`blob:`, `connect-src 'self'` (the `/acp` WebSocket), `form-action 'self'`, `frame-ancestors 'none'`, `base-uri 'self'` and `object-src 'none'`; styles allow `'unsafe-inline'`, which the component library needs. Markdown from agents and users is rendered as Markdown only: raw HTML shows as text, and an image that isn't inline (`data:`, `blob:`) is a link, not an image (even in the user's own message, and even on the runtime's origin; the policy would block another origin anyway, [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)). On top of Markdown, fenced code with a language hint is highlighted (highlight.js), `$…$`, `$$…$$`, `\(…\)` and `\[…\]` are maths (KaTeX, with `trust` off) and `mermaid` fences are diagrams (Mermaid, `securityLevel: 'strict'`), each loaded from its own chunk on first use. Mermaid draws into a document while it renders, before anything is sanitized, so it runs in a hidden frame whose own policy (`default-src 'none'`, its script from `'self'`, `img-src data:`) lets nothing a diagram contains, such as an image node or a style's `url()`, make a request, even to this site. The diagram then shows as a `data:` image of its SVG, sanitized again, so it fits `img-src` and nothing in it can run, load or style the page; the sanitizer keeps only the highlighter's classes, and other classes and inline styles only on KaTeX's own spans. A proxy in front must not replace or drop the header.
+The runtime serves the UI with a `Content-Security-Policy`: `default-src 'self'`, scripts only from itself and by hash (the page's inline scripts are hashed from the built `index.html` at startup, so there is no `'unsafe-inline'` for scripts), images only from itself and `data:`/`blob:`, `connect-src 'self'` (the `/acp` WebSocket), `form-action 'self'`, `frame-ancestors 'none'`, `base-uri 'self'` and `object-src 'none'`, and with previews on (`previews.domain`), `frame-src 'self' https://*.<domain>` for the pane beside the chat (ADR 34; `'self'` is for the Mermaid frame below); styles allow `'unsafe-inline'`, which the component library needs.
+Markdown from agents and users is rendered as Markdown only: raw HTML shows as text, and an image that isn't inline (`data:`, `blob:`) is a link, not an image (even in the user's own message, and even on the runtime's origin; the policy would block another origin anyway, [ADR 11](adr/0011-enforcement-at-the-pod-boundary.md)).
+On top of Markdown, fenced code with a language hint is highlighted (highlight.js), `$…$`, `$$…$$`, `\(…\)` and `\[…\]` are maths (KaTeX, with `trust` off) and `mermaid` fences are diagrams (Mermaid, `securityLevel: 'strict'`), each loaded from its own chunk on first use.
+Mermaid draws into a document while it renders, before anything is sanitized, so it runs in a hidden frame whose own policy (`default-src 'none'`, its script from `'self'`, `img-src data:`) lets nothing a diagram contains, such as an image node or a style's `url()`, make a request, even to this site.
+The diagram then shows as a `data:` image of its SVG, sanitized again, so it fits `img-src` and nothing in it can run, load or style the page; the sanitizer keeps only the highlighter's classes, and other classes and inline styles only on KaTeX's own spans.
+A proxy in front must not replace or drop the header.
 
-**GitHub's webhook** (`POST /webhooks/github`) is the one path that has to reach the runtime without a user: GitHub can't sign in. The runtime authenticates it itself, taking only deliveries signed with a GitHub App's webhook secret (`X-Hub-Signature-256`) and each only once (`X-GitHub-Delivery`; one sent again gets `409`), and a delivery only makes it look at GitHub sooner: what it says isn't acted on. With Envoy Gateway, give the path its own HTTPRoute that no `SecurityPolicy` targets, and have the OIDC one target sloppod's main HTTPRoute rather than the Gateway (a Gateway-wide policy covers every route on it):
+**GitHub's webhook** (`POST /webhooks/github`) is the one path that has to reach the runtime without a user: GitHub can't sign in.
+The runtime authenticates it itself, taking only deliveries signed with a GitHub App's webhook secret (`X-Hub-Signature-256`) and each only once (`X-GitHub-Delivery`; one sent again gets `409`), and a delivery only makes it look at GitHub sooner: what it says isn't acted on.
+With Envoy Gateway, give the path its own HTTPRoute that no `SecurityPolicy` targets, and have the OIDC one target sloppod's main HTTPRoute rather than the Gateway (a Gateway-wide policy covers every route on it):
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -522,24 +810,33 @@ spec:
           port: 8080
 ```
 
-For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a rule to that HTTPRoute matching `{type: Exact, value: /oauth/client}` with `method: GET`. It serves only sloppod's public client metadata document and acts as no user.
+For OAuth sign-ins (above), give `GET /oauth/client` the same treatment: add a rule to that HTTPRoute matching `{type: Exact, value: /oauth/client}` with `method: GET`.
+It serves only sloppod's public client metadata document and acts as no user.
 
-Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below). Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer. The chart's network policy enforces this inside the cluster.
+Route only port 8080 (`http`), and 8082 (`previews`) for the preview hosts (below).
+Port 8081 (`sessions`) serves the supervisor link and the MCP endpoint for session pods, which can reach nothing else on the runtime; port 9001 is Envoy's authorizer.
+The chart's network policy enforces this inside the cluster.
 
 ## Previews
 
-Previews let the user open what a session serves on a port, such as a dev server, from the session in the UI ([ADR 34](adr/0034-reaching-what-a-session-serves.md)). They're off until `previews.domain` is set. Each port gets a host of its own under that domain, `<first 12 hex digits of the session id>-<port>.<domain>`, e.g. `705ea9ba665f-5173.preview.sloppod.example`. The runtime serves those hosts on the Service's `previews` port (8082), which the chart adds to the Service and the network policy (from `networkPolicy.httpFrom`, like `http`) when the domain is set. It never serves the API or the UI there, nor preview content on 8080, whatever `Host` a request names.
+Previews let the user open what a session serves on a port, such as a dev server, from the session in the UI ([ADR 34](adr/0034-reaching-what-a-session-serves.md)).
+They're off until `previews.domain` is set.
+Each port gets a host of its own under that domain, `<first 12 hex digits of the session id>-<port>.<domain>`, e.g. `705ea9ba665f-5173.preview.sloppod.example`.
+The runtime serves those hosts on the Service's `previews` port (8082), which the chart adds to the Service and the network policy (from `networkPolicy.httpFrom`, like `http`) when the domain is set.
+It never serves the API or the UI there, nor preview content on 8080, whatever `Host` a request names.
 
 ```yaml
 previews:
   domain: preview.sloppod.example
 ```
 
-The domain must be under the UI's registrable domain (UI `sloppod.example`, previews `*.preview.sloppod.example`): the pane frames previews, and browsers that block third-party cookies would drop the preview's login otherwise. What the deployer adds:
+The domain must be under the UI's registrable domain (UI `sloppod.example`, previews `*.preview.sloppod.example`): the pane frames previews, and browsers that block third-party cookies would drop the preview's login otherwise.
+What the deployer adds:
 
 - **DNS:** a wildcard record, `*.preview.sloppod.example`, pointing at the gateway.
 - **A certificate** for `*.preview.sloppod.example` on the gateway's listener for those hosts (with cert-manager, a DNS-01 issuer: HTTP-01 can't issue wildcards).
-- **A route** for the wildcard hosts to the `previews` port, with WebSockets allowed (dev servers' hot reload), and **no** OIDC `SecurityPolicy` on it: the runtime logs the owner in on those hosts itself, with a one-time token the UI mints, and a host-only cookie. With Envoy Gateway, a Gateway-wide `SecurityPolicy` would cover this route too, so target the UI's HTTPRoute instead (as for the webhook above):
+- **A route** for the wildcard hosts to the `previews` port, with WebSockets allowed (dev servers' hot reload), and **no** OIDC `SecurityPolicy` on it: the runtime logs the owner in on those hosts itself, with a one-time token the UI mints, and a host-only cookie.
+  With Envoy Gateway, a Gateway-wide `SecurityPolicy` would cover this route too, so target the UI's HTTPRoute instead (as for the webhook above):
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -558,7 +855,12 @@ spec:
           port: 8082
 ```
 
-- **The gateway's cookies stay host-only, with `__Host-` names.** Preview hosts are same-site with the UI. A cookie the gateway sets for a parent domain (`cookieDomain`) would reach preview hosts, and with them the app a session serves, so leave `cookieDomain` unset. A preview can also set a cookie for the shared parent domain, which the browser then sends to the UI, so it could plant one named like the gateway's and disrupt or fix the user's login. Browsers refuse a `__Host-` cookie that names a domain, so a prefixed name can't be planted from a sibling host. With Envoy Gateway, name the OIDC cookies that hold the login that way:
+- **The gateway's cookies stay host-only, with `__Host-` names.**
+  Preview hosts are same-site with the UI.
+  A cookie the gateway sets for a parent domain (`cookieDomain`) would reach preview hosts, and with them the app a session serves, so leave `cookieDomain` unset.
+  A preview can also set a cookie for the shared parent domain, which the browser then sends to the UI, so it could plant one named like the gateway's and disrupt or fix the user's login.
+  Browsers refuse a `__Host-` cookie that names a domain, so a prefixed name can't be planted from a sibling host.
+  With Envoy Gateway, name the OIDC cookies that hold the login that way:
 
 ```yaml
   oidc:
@@ -570,15 +872,33 @@ spec:
       oauthExpires: __Host-OauthExpires-sloppod
 ```
 
-Leave out `oauthNonce` and `codeVerifier`, so they keep Envoy Gateway's default names. They can't be protected this way: Envoy sets them with `Path=/oauth2/callback`, and browsers drop a `__Host-` cookie whose path isn't `/`. With the prefix on them, every login fails at the callback: Envoy answers `401` "OAuth flow failed" and logs "CSRF token validation failed". They only carry the round trip to the provider, not the login itself. A bad cookie name isn't caught when the `SecurityPolicy` is applied, only at the next login, so log in once after changing them.
+Leave out `oauthNonce` and `codeVerifier`, so they keep Envoy Gateway's default names.
+They can't be protected this way: Envoy sets them with `Path=/oauth2/callback`, and browsers drop a `__Host-` cookie whose path isn't `/`.
+With the prefix on them, every login fails at the callback: Envoy answers `401` "OAuth flow failed" and logs "CSRF token validation failed".
+They only carry the round trip to the provider, not the login itself.
+A bad cookie name isn't caught when the `SecurityPolicy` is applied, only at the next login, so log in once after changing them.
 
-On a gateway without `forwardIDToken`, `auth.oidc.tokenCookie` is then `__Host-IdToken-sloppod`. Renaming the cookies logs everyone out once.
+On a gateway without `forwardIDToken`, `auth.oidc.tokenCookie` is then `__Host-IdToken-sloppod`.
+Renaming the cookies logs everyone out once.
 
-The web UI doesn't open previews yet: the pane beside the chat and a Settings action to end logins come with a later release. Until then a preview is opened with the API: `POST /api/v1/sessions/{id}/previews` gives a one-time login URL to open within 30 seconds, and `DELETE /api/v1/previews/logins` ends all of a user's logins (`docs/api.md`). The UI's policy already allows framing preview hosts (`frame-src https://*.<domain>`). Every preview response carries a `Content-Security-Policy` that keeps its fetches, loads and form posts on its own host, and lets only the UI frame it: a page that loads from a CDN breaks there until its assets are bundled. A proxy in front must not replace or drop that header either. The runtime refuses service workers on preview hosts. A login lasts 12 hours; logging out of sloppod doesn't end it, and a WebSocket it opened closes when it expires or is ended. Preview traffic counts as the session's activity for idle parking. A parked session's port shows a page with a Wake button and never wakes the session by itself. Every preview byte passes through the runtime.
+The web UI opens a port the agent showed, and a shown file that isn't a raster image, in a sandboxed pane beside the chat, from the preview host (the port's, or the session's files host, `<session>-files.<domain>`), and offers to open it in a new tab.
+Each opening mints a one-time login (`POST /api/v1/sessions/{id}/previews`, to open within 30 seconds).
+A Settings action to end logins comes with a later release; until then `DELETE /api/v1/previews/logins` ends all of a user's logins (`docs/api.md`).
+The UI's policy allows framing preview hosts (`frame-src 'self' https://*.<domain>`).
+Every preview response carries a `Content-Security-Policy` that keeps its fetches, loads and form posts on its own host, and lets only the UI frame it: a page that loads from a CDN breaks there until its assets are bundled.
+A proxy in front must not replace or drop that header either.
+The runtime refuses service workers on preview hosts.
+A login lasts 12 hours; logging out of sloppod doesn't end it, and a WebSocket it opened closes when it expires or is ended.
+Preview traffic counts as the session's activity for idle parking.
+A parked session's port shows a page with a Wake button and never wakes the session by itself.
+Every preview byte passes through the runtime.
 
 ## Checking it works
 
-1. The runtime logs `sloppod runtime up`. It creates the `<release>-egress-ca` Secret and the `sloppod-egress` CiliumEnvoyConfig on first start.
-2. In the UI, add a Claude account and a GitHub App under Settings, then start a session with a small first message that names a repository. Within a minute or two the session goes `starting` → `idle`/`working`. The first start of a repository with a `mise.toml` takes longer, while tools install into the session's volume.
+1. The runtime logs `sloppod runtime up`.
+   It creates the `<release>-egress-ca` Secret and the `sloppod-egress` CiliumEnvoyConfig on first start.
+2. In the UI, add a Claude account and a GitHub App under Settings, then start a session with a small first message that names a repository.
+   Within a minute or two the session goes `starting` → `idle`/`working`.
+   The first start of a repository with a `mise.toml` takes longer, while tools install into the session's volume.
 3. If it stays `starting`, the session pod's log (the `session` container) shows the supervisor: link errors, clone or mise failures, and the agent's stderr.
 4. Denied egress shows up in the runtime log as `deny` lines with the session, host and path.

@@ -318,3 +318,13 @@ async fn a_read_across_a_replacement_fails_rather_than_mixing_them(db: PgPool) {
     assert!(reader.read(4, 4).await.is_err());
     assert_eq!(whole(&db, &blobs, s, "t.jsonl").await, b"ab");
 }
+
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn a_read_can_go_back_to_an_earlier_segment(db: PgPool) {
+    let (s, blobs) = (session(&db, "dev").await, store());
+    db::replace(&db, s, "t.jsonl", b"0123456789").await.unwrap();
+    pass(&db, blobs.as_ref(), &ALL_DUE).await.unwrap();
+    let mut reader = Reader::open(&db, &blobs, s, "t.jsonl").await.unwrap().unwrap();
+    assert_eq!(reader.read(4, 4).await.unwrap(), b"4567");
+    assert_eq!(reader.read(1, 2).await.unwrap(), b"12");
+}

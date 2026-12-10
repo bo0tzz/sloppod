@@ -138,7 +138,7 @@ impl Reader {
     fn cached_piece(&self, offset: i64, max: i64) -> Option<Vec<u8>> {
         let (segment, bytes) = self.cached.as_ref()?;
         let from = offset.checked_sub(segment.start)?;
-        (from < segment.len).then(|| {
+        (0..segment.len).contains(&from).then(|| {
             let to = (from + max).min(segment.len);
             bytes[from as usize..to as usize].to_vec()
         })
