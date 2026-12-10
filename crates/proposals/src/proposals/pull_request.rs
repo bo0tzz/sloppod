@@ -11,7 +11,7 @@ use sloppod_contracts::{
 
 use super::{branch_detail, err, head_branch, target_repo};
 use crate::credentials::Credentials;
-use crate::github::{GitHubApp, Held, PushLog, StackMerge};
+use crate::github::{AutoMerge, GitHubApp, Held, PushLog, StackMerge};
 
 /// Why auto-merge isn't set with a pull request from `head`, if it isn't: the push guard keeps auto-merge to the
 /// reviewed change only for pushes through sloppod, and a branch granted to the session (ADR 2, 2026-12-09) takes
@@ -314,12 +314,18 @@ impl ProposalKind for PullRequest {
                 repo,
                 result["node_id"].as_str().unwrap_or_default(),
                 reviewed,
+                true,
             )
             .await
         {
-            Ok(()) => {
+            Ok(AutoMerge::Set) => {
                 result["auto_merge"] = json!(true);
                 format!("{url} is open and merges once its required checks pass.")
+            }
+            Ok(AutoMerge::Merged) => {
+                result["auto_merge"] = json!(false);
+                result["merged"] = json!(true);
+                format!("{url} was opened and merged: its required checks had already passed.")
             }
             Err(e) => {
                 result["auto_merge"] = json!(false);
@@ -1136,10 +1142,11 @@ pub async fn land(
             &tip,
             pushes,
             since,
+            true,
         )
         .await;
     match held {
-        Ok(Held::Enabled) => Ok(Landing::Merging {
+        Ok(Held::Enabled) | Ok(Held::Merged) => Ok(Landing::Merging {
             note,
             merged_in: tip != current,
         }),

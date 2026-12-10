@@ -121,11 +121,22 @@ where
 /// How long a push the authorizer let through may take to land, for work that needs branches to hold still.
 const PUSH_SETTLE: Duration = Duration::from_secs(10 * 60);
 
+/// What [`GitHubApp::enable_auto_merge`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoMerge {
+    /// Auto-merge is on: it merges once its required checks pass.
+    Set,
+    /// Its required checks had passed, so it was merged now.
+    Merged,
+}
+
 /// What [`GitHubApp::enable_auto_merge_held`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Held {
     /// Auto-merge is on.
     Enabled,
+    /// Its required checks had passed, so it was merged now, at the head given.
+    Merged,
     /// It isn't, for this reason: a push may still be landing or landed meanwhile, so it's for later.
     Unsettled(String),
 }
@@ -1515,14 +1526,17 @@ impl GitHubApp {
         Ok(json!({"url": body["html_url"], "number": body["number"], "node_id": body["node_id"]}))
     }
 
-    /// Has GitHub merge a pull request once its required checks pass, or now if they have, with a merge method the
-    /// repository allows.
+    /// Has GitHub merge a pull request once its required checks pass, with a merge method the repository allows.
+    /// GitHub won't set auto-merge on one that can merge already ("Pull request is in clean status"): with
+    /// `merge_if_clean`, that one is merged now instead, at the same head and with the same message, as auto-merge would
+    /// have. A stack's top leaves it out: merging the top alone would merge it into the layer below, not the stack.
     pub async fn enable_auto_merge(
         &self,
         repo: &str,
         pull_node_id: &str,
         expected_head: &str,
-    ) -> anyhow::Result<()> {
+        merge_if_clean: bool,
+    ) -> anyhow::Result<AutoMerge> {
         let info: Value = self
             .repo_get(repo, "", "application/vnd.github+json")
             .await?
@@ -1538,18 +1552,26 @@ impl GitHubApp {
         .find(|(setting, _)| info[*setting].as_bool() == Some(true))
         .map(|(_, method)| method)
         .context("the repository allows no merge method")?;
-        let pull = self
-            .graphql(
-                repo,
-                "query($id: ID!) { node(id: $id) { ... on PullRequest { number title body } } }",
-                json!({"id": pull_node_id}),
-            )
-            .await?;
-        let pull = &pull["data"]["node"];
+        let pull_info = || async {
+            let pull = self
+                .graphql(
+                    repo,
+                    "query($id: ID!) { node(id: $id) { ... on PullRequest { number title body } } }",
+                    json!({"id": pull_node_id}),
+                )
+                .await?;
+            anyhow::Ok(pull["data"]["node"].clone())
+        };
         // GitHub's own message for a squash lists every commit's author as a co-author, the bot among them, so the
         // message is given: the pull request's title and description, as a person merging by hand would see them. A
         // rebase keeps the commits' own messages.
-        let message = (method != "REBASE").then(|| merge_message(pull));
+        let (pull, message) = if method == "REBASE" {
+            (None, None)
+        } else {
+            let pull = pull_info().await?;
+            let message = merge_message(&pull);
+            (Some(pull), Some(message))
+        };
         let enabled = match &message {
             None => {
                 self.graphql(
@@ -1573,13 +1595,16 @@ impl GitHubApp {
             }
         };
         match enabled {
-            // GitHub won't set auto-merge on a pull request that can merge now ("Pull request is in clean status"):
-            // its required checks have passed, so there's nothing to wait for. It's merged now instead, at the same
-            // head, as auto-merge would have.
-            Err(e) if e.to_string().contains("clean status") => {
+            Ok(_) => Ok(AutoMerge::Set),
+            Err(e) if merge_if_clean && e.to_string().contains("clean status") => {
+                let pull = match pull {
+                    Some(pull) => pull,
+                    None => pull_info().await?,
+                };
                 let number = pull["number"]
                     .as_u64()
                     .context("GitHub didn't say the pull request's number")?;
+                // The merge API pins the head (`sha`), as auto-merge does; a push that landed meanwhile fails it.
                 let mut payload =
                     json!({"sha": expected_head, "merge_method": method.to_lowercase()});
                 if let Some((headline, body)) = message {
@@ -1592,10 +1617,10 @@ impl GitHubApp {
                     &format!("/pulls/{number}/merge"),
                     Some(&payload),
                 )
-                .await
-                .map(|_| ())
+                .await?;
+                Ok(AutoMerge::Merged)
             }
-            enabled => enabled.map(|_| ()),
+            Err(e) => Err(e),
         }
     }
 
@@ -1668,10 +1693,10 @@ impl GitHubApp {
             bail!("the stack has no layers");
         };
         match self
-            .enable_auto_merge_held(repo, top_node_id, layers, top_sha, pushes, since)
+            .enable_auto_merge_held(repo, top_node_id, layers, top_sha, pushes, since, false)
             .await?
         {
-            Held::Enabled => Ok(()),
+            Held::Enabled | Held::Merged => Ok(()),
             Held::Unsettled(why) => bail!("{why}"),
         }
     }
@@ -1681,6 +1706,7 @@ impl GitHubApp {
     /// on, so a push it let through lately may still land on a head unchecked: one let through within the last few
     /// minutes keeps it off, and one let through or landed while it went on turns it off again. GitHub can't merge
     /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
+    /// With `merge_if_clean`, one whose required checks have already passed is merged now instead ([`Held::Merged`]).
     pub async fn enable_auto_merge_held(
         &self,
         repo: &str,
@@ -1689,6 +1715,7 @@ impl GitHubApp {
         sha: &str,
         pushes: &dyn PushLog,
         since: DateTime<Utc>,
+        merge_if_clean: bool,
     ) -> anyhow::Result<Held> {
         let names: Vec<&str> = branches.iter().map(|(branch, _)| *branch).collect();
         // The authorizer sees a push start, not land, so a push it let through lately may still be on its way.
@@ -1705,7 +1732,14 @@ impl GitHubApp {
                 "`{branch}` moved since it was proposed"
             )));
         }
-        self.enable_auto_merge(repo, node_id, sha).await?;
+        // A merge made now is pinned to `sha`, so nothing landed on it since: there is nothing to turn off.
+        if self
+            .enable_auto_merge(repo, node_id, sha, merge_if_clean)
+            .await?
+            == AutoMerge::Merged
+        {
+            return Ok(Held::Merged);
+        }
         let doubt = match self.moved_layer(repo, branches).await {
             Ok(Some(branch)) => Some(format!("`{branch}` moved while it was being set to merge")),
             Ok(None) => match pushes
@@ -2789,7 +2823,12 @@ pub mod tests {
             ..unmerged()
         })
         .await;
-        app.enable_auto_merge("o/r", "PR3", "c").await.unwrap();
+        assert_eq!(
+            app.enable_auto_merge("o/r", "PR3", "c", true)
+                .await
+                .unwrap(),
+            AutoMerge::Merged
+        );
         let merged = fake.merged_now.lock().unwrap().clone();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].0, 3);
@@ -2798,9 +2837,26 @@ pub mod tests {
             json!({"sha": "c", "merge_method": "squash", "commit_title": "Pull 3 (#3)", "commit_message": "Does 3."})
         );
         // One that still waits on its checks is set to merge, not merged.
-        app.enable_auto_merge("o/r", "PR2", "b").await.unwrap();
+        assert_eq!(
+            app.enable_auto_merge("o/r", "PR2", "b", true)
+                .await
+                .unwrap(),
+            AutoMerge::Set
+        );
         assert_eq!(fake.merged_now.lock().unwrap().len(), 1);
         assert_eq!(fake.auto_merges.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stack_s_top_isn_t_merged_alone_when_its_checks_have_passed() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![3]),
+            ..unmerged()
+        })
+        .await;
+        let refused = app.enable_auto_merge("o/r", "PR3", "c", false).await;
+        assert!(refused.unwrap_err().to_string().contains("clean status"));
+        assert!(fake.merged_now.lock().unwrap().is_empty());
     }
 
     #[test]
