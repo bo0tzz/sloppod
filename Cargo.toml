@@ -54,7 +54,7 @@ diffy = "0.5.2"
 # of its own (a check's requests go through the session's egress decision) and reads no files or URLs for a manifest.
 # wasmparser checks a module before wasmtime takes it: the version wasmtime uses, so there's one.
 extism = { version = "1.42.0", default-features = false }
-wasmparser = { version = "0.261.0", default-features = false, features = ["std", "validate", "features"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "validate", "features"] }
 wat = "1.264.0"
 flate2 = "1.1.11"
 futures = "0.3.34"
