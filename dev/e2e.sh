@@ -1,5 +1,3 @@
-post "sessions/$id/wake" >/dev/null
-until_ok "get sessions/$id | jq -e '.phase != \"parked\"'" 120 || fail "the session didn't wake"
 #!/usr/bin/env bash
 # End-to-end tests on the kind cluster from up.sh + deploy.sh, against a scripted model (#477): no Claude account,
 # GitHub App or model calls needed. It runs dev/mock-model.js in the cluster as an endpoint, starts a real session on

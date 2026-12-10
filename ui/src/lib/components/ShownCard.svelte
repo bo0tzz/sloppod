@@ -26,6 +26,10 @@
   const broken = $derived(brokenAt === revision);
   /** Parked with no copy kept (over 25 MB, or its copy gone): nothing can be opened until the session runs. */
   const liveOnly = $derived(copy && !file.kept);
+  // Closed for good once there's nothing to show, not reopened when there is again.
+  $effect(() => {
+    if (retracted || liveOnly) open = false;
+  });
 </script>
 
 <div
@@ -76,7 +80,7 @@
   {/if}
 </div>
 
-{#if open && !retracted && !liveOnly}
+{#if open}
   <Dialog title={label} icon={mdiImageOutline} size="giant" onClose={() => (open = false)}>
     <ModalBody>
       <div class="flex justify-center pb-4" data-testid="shown-full">
