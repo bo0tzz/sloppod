@@ -723,6 +723,208 @@ pub fn changes_requested_notice(
     )
 }
 
+/// The most comments one request for changes takes.
+const MAX_COMMENTS: usize = 200;
+
+/// A user's note and line comments, checked, with an id for each comment (`c1`, `c2`, ...) the author's replies name.
+fn check_change_request(body: &Value) -> Result<(Option<String>, Value), String> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    };
+    let note = text(&body["note"]);
+    let comments = match &body["comments"] {
+        Value::Null => &Vec::new(),
+        Value::Array(comments) => comments,
+        _ => return Err("`comments` is a list".into()),
+    };
+    if comments.len() > MAX_COMMENTS {
+        return Err(format!("at most {MAX_COMMENTS} comments at once"));
+    }
+    let mut checked = Vec::new();
+    for (n, comment) in comments.iter().enumerate() {
+        let Some(path) = text(&comment["path"]) else {
+            return Err("every comment needs the `path` of its file".into());
+        };
+        let side = match comment["side"].as_str() {
+            None | Some("new") => "new",
+            Some("old") => "old",
+            Some(_) => return Err("a comment's `side` is `old` or `new`".into()),
+        };
+        let Some(line) = comment["line"].as_u64().filter(|line| *line > 0) else {
+            return Err("every comment needs the `line` it's on, from 1".into());
+        };
+        let end_line = match &comment["end_line"] {
+            Value::Null => None,
+            end => match end.as_u64() {
+                Some(end) if end >= line => Some(end).filter(|end| *end > line),
+                _ => return Err("a comment's `end_line` is a line at or after its `line`".into()),
+            },
+        };
+        let Some(text_of_comment) = text(&comment["body"]) else {
+            return Err("every comment needs a `body`".into());
+        };
+        let mut checked_comment = json!({
+            "id": format!("c{}", n + 1),
+            "path": path,
+            "side": side,
+            "line": line,
+            "body": text_of_comment,
+        });
+        if let Some(end) = end_line {
+            checked_comment["end_line"] = json!(end);
+        }
+        // A suggestion may be empty, to drop the lines: only its trailing newline is noise.
+        if let Some(suggestion) = comment["suggestion"].as_str() {
+            checked_comment["suggestion"] = json!(suggestion.trim_end_matches('\n'));
+        }
+        if let Some(head) = text(&comment["head"]) {
+            checked_comment["head"] = json!(head);
+        }
+        checked.push(checked_comment);
+    }
+    if note.is_none() && checked.is_empty() {
+        return Err("say what to change: a `note`, or `comments` on lines".into());
+    }
+    Ok((note, Value::Array(checked)))
+}
+
+/// The user's line comments as the author reads them, in the shape of a review's findings.
+fn comments_text(comments: &[Value]) -> String {
+    comments
+        .iter()
+        .map(|c| {
+            let lines = match c["end_line"].as_u64() {
+                Some(end) => format!("{}-{end}", c["line"]),
+                None => c["line"].to_string(),
+            };
+            let side = if c["side"] == "old" {
+                " (removed lines)"
+            } else {
+                ""
+            };
+            let head = c["head"]
+                .as_str()
+                .map(|head| format!(" on `{head}`"))
+                .unwrap_or_default();
+            let mut text = format!(
+                "- [{}] {}:{lines}{side}{head}:\n  {}",
+                c["id"].as_str().unwrap_or_default(),
+                c["path"].as_str().unwrap_or_default(),
+                c["body"].as_str().unwrap_or_default().replace('\n', "\n  ")
+            );
+            if let Some(suggestion) = c["suggestion"].as_str() {
+                text.push_str(&format!(
+                    "\n  Fix: replace those lines with\n  ```\n  {}\n  ```",
+                    suggestion.replace('\n', "\n  ")
+                ));
+            }
+            text
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the author is told when the user asks for changes to a proposal waiting for them (#52).
+pub fn user_changes_notice(
+    summary: &str,
+    id: Uuid,
+    note: Option<&str>,
+    comments: &[Value],
+) -> String {
+    let mut notice = format!(
+        "sloppod: the user asks for changes to your proposal {id} ({summary}). It's held from them until you send it \
+         back."
+    );
+    if let Some(note) = note {
+        notice.push_str(&format!("\n\nTheir note:\n\n{note}"));
+    }
+    if !comments.is_empty() {
+        notice.push_str(&format!(
+            "\n\nTheir comments on lines of the change as they saw it:\n\n{}",
+            comments_text(comments)
+        ));
+    }
+    notice.push_str(&format!(
+        "\n\nMeet them as you would a review's findings: change the code, narrow the change or what it claims, or, \
+         where you disagree, reply by comment id and say why. A suggested fix is what they'd write, for you to weigh. \
+         Then push what you changed, if anything, and call `request_review` with the proposal's id ({id}), an \
+         `update` if the title or description no longer fit, and your `replies`, which the user reads. Or withdraw \
+         it with `withdraw_proposal`."
+    ));
+    notice
+}
+
+/// Sends one of `owner`'s proposals that waits for them back to its author with their note and line comments (#52),
+/// if it's still the `version` (`seen`) they commented on.
+pub async fn request_changes(
+    state: &AppState,
+    id: Uuid,
+    owner: &str,
+    seen: Option<&str>,
+    body: &Value,
+) -> Result<Option<sloppod_protocol::api::Proposal>, proposals::DecideError> {
+    use proposals::DecideError;
+    let Some(row) = proposals::owned_proposal(state, id, owner).await? else {
+        return Ok(None);
+    };
+    let kind = state
+        .proposals
+        .get(&row.kind)
+        .ok_or_else(|| anyhow::anyhow!("no executor for {}", row.kind))?
+        .clone();
+    if !kind.outward() || kind.review_subject(&row.payload).is_none() {
+        return Err(DecideError::Invalid(
+            "only a change, like a pull request or a stack, can have changes requested; reject this one with a reason"
+                .into(),
+        ));
+    }
+    if row.status != ProposalStatus::Pending {
+        return Err(DecideError::Decided);
+    }
+    if seen.is_some_and(|seen| seen != db::proposal_version(&row.payload)) {
+        return Err(DecideError::Moved);
+    }
+    let (note, comments) = check_change_request(body).map_err(DecideError::Invalid)?;
+    let Some((row, request)) = db::request_changes(
+        &state.db,
+        id,
+        &row.payload,
+        note.as_deref(),
+        &comments,
+        owner,
+    )
+    .await?
+    else {
+        return Err(match db::get_proposal(&state.db, id).await? {
+            Some(now) if now.status == ProposalStatus::Pending => DecideError::Moved,
+            _ => DecideError::Decided,
+        });
+    };
+    state.hub.broadcast_proposal(&row.to_api());
+    let comments = request
+        .comments
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    state
+        .hub
+        .notify(
+            row.session_id,
+            user_changes_notice(
+                &kind.summary(&row.payload),
+                row.id,
+                request.note.as_deref(),
+                comments,
+            ),
+        )
+        .await;
+    Ok(Some(state.proposals.summarized(row.to_api())))
+}
+
 /// Findings as the author and the reviewer read them in notices and prompts.
 fn findings_text(findings: &[Value]) -> String {
     findings
@@ -1102,6 +1304,24 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
         .await
         .map_err(failure_message)?
         .pop();
+    // The user's request for changes it's held for, rather than a review's (#52).
+    let asked = match proposal.status {
+        ProposalStatus::ChangesRequested => db::open_change_request(&state.db, id)
+            .await
+            .map_err(failure_message)?,
+        _ => None,
+    };
+    // After the user's request, what changed is reviewed only if the proposal was and its reviewer's model is still
+    // there; otherwise it goes back to the user as it is.
+    let review_again = match &asked {
+        Some(_) => {
+            last.is_some()
+                && available(state, &author.owner)
+                    .await
+                    .map_err(failure_message)?
+        }
+        None => true,
+    };
     match proposal.status {
         ProposalStatus::ChangesRequested => {}
         ProposalStatus::InReview => {
@@ -1147,6 +1367,7 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let kind_ref = kind.as_ref();
     let was = proposal.status;
     let reviewed_at = reviewed_at.as_deref();
+    let asked_user = asked.is_some();
     // A base it moved onto that doesn't merge with it: it's withdrawn instead of reviewed (#535).
     let conflict = std::sync::Mutex::new(None);
     let conflict_ref = &conflict;
@@ -1189,16 +1410,32 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
             .review_subject(&payload)
             .ok_or_else(|| ApiError::invalid("this proposal can't be reviewed"))?;
         // What the last round reviewed, by its commit: one held after following a merged base already pins its new head.
-        let unchanged = payload == current.payload
-            && reviewed_at == Some(subject.head_sha.as_str())
-            && !edited_last;
+        // After the user's request, what they saw.
+        let unchanged = if asked_user {
+            payload == current.payload
+        } else {
+            payload == current.payload
+                && reviewed_at == Some(subject.head_sha.as_str())
+                && !edited_last
+        };
         if replies.is_none() && unchanged {
-            return Err(ApiError::invalid(
-                "nothing new: push your fixes or update the proposal first, or reply to the findings you think don't apply"
-            )
+            let what = if asked_user {
+                "the user's comments"
+            } else {
+                "the findings"
+            };
+            return Err(ApiError::invalid(format!(
+                "nothing new: push your fixes or update the proposal first, or reply to {what} you think don't apply"
+            ))
             .into());
         }
-        Ok(Some((ProposalStatus::InReview, payload, (subject, moved))))
+        // Only a change the user hasn't seen is reviewed before it goes back to them.
+        let to = if asked_user && (unchanged || !review_again) {
+            ProposalStatus::Pending
+        } else {
+            ProposalStatus::InReview
+        };
+        Ok(Some((to, payload, (subject, moved))))
     })
     .await
     .map_err(failure_message)?;
@@ -1213,7 +1450,19 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     let Some((mut row, _, (subject, moved))) = locked else {
         return Err("the proposal changed meanwhile".into());
     };
+    if let Some(asked) = &asked {
+        db::answer_change_request(&state.db, asked.id, replies)
+            .await
+            .map_err(failure_message)?;
+    }
     state.hub.broadcast_proposal(&row.to_api());
+    if row.status == ProposalStatus::Pending {
+        return Ok(match (moved, replies) {
+            (Some(moved), _) => format!("It's back with the user, and meanwhile {moved}."),
+            (None, Some(_)) => "It's back with the user, with your replies.".into(),
+            (None, None) => "It's back with the user.".into(),
+        });
+    }
     // A reviewer that ended with the review (a pass, or the cap) is replaced by one that reviews it whole.
     if let Some(reviewer) = row.review_session_id
         && !db::claim_reviewer(&state.db, row.id, reviewer)
@@ -1222,6 +1471,8 @@ pub async fn request(state: &AppState, session: Uuid, arguments: &Value) -> Resu
     {
         row.review_session_id = None;
     }
+    // Replies to the user's comments are for the user; the reviewer judges what changed.
+    let replies = if asked.is_some() { None } else { replies };
     start(state, &row, &subject, replies, None, moved.as_deref())
         .await
         .map_err(failure_message)?;
@@ -1621,6 +1872,74 @@ pub fn review_texts() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_users_request_for_changes_is_checked_and_its_comments_numbered() {
+        let (note, comments) = check_change_request(&json!({
+            "note": "  Tidy it  ",
+            "comments": [
+                {"path": "src/a.rs", "side": "new", "line": 3, "end_line": 5, "body": "Rename this", "suggestion": "let b = 1;\n"},
+                {"path": "src/b.rs", "side": "old", "line": 7, "end_line": 7, "body": "Keep this", "head": "sloppod/x-2"},
+                {"path": "src/c.rs", "line": 1, "body": "Why?", "suggestion": ""},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(note.as_deref(), Some("Tidy it"));
+        assert_eq!(
+            comments,
+            json!([
+                {"id": "c1", "path": "src/a.rs", "side": "new", "line": 3, "end_line": 5, "body": "Rename this", "suggestion": "let b = 1;"},
+                {"id": "c2", "path": "src/b.rs", "side": "old", "line": 7, "body": "Keep this", "head": "sloppod/x-2"},
+                {"id": "c3", "path": "src/c.rs", "side": "new", "line": 1, "body": "Why?", "suggestion": ""},
+            ])
+        );
+        // A note alone will do.
+        assert!(check_change_request(&json!({"note": "No"})).is_ok());
+        for bad in [
+            json!({}),
+            json!({"note": " ", "comments": []}),
+            json!({"comments": [{"path": "a", "line": 0, "body": "x"}]}),
+            json!({"comments": [{"path": "a", "line": 2, "end_line": 1, "body": "x"}]}),
+            json!({"comments": [{"path": "a", "line": 2, "side": "left", "body": "x"}]}),
+            json!({"comments": [{"path": "", "line": 2, "body": "x"}]}),
+            json!({"comments": [{"path": "a", "line": 2, "body": " "}]}),
+            json!({"comments": "x"}),
+        ] {
+            assert!(check_change_request(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_author_reads_the_users_comments_at_their_lines() {
+        let (note, comments) = check_change_request(&json!({
+            "note": "Tidy it",
+            "comments": [
+                {"path": "src/a.rs", "line": 3, "end_line": 5, "body": "Rename this\nand that", "suggestion": "let b = 1;\nlet c = 2;"},
+                {"path": "src/b.rs", "side": "old", "line": 7, "body": "Keep this", "head": "sloppod/x-2"},
+            ],
+        }))
+        .unwrap();
+        let id = Uuid::nil();
+        let notice = user_changes_notice(
+            "pull request \"Fix it\"",
+            id,
+            note.as_deref(),
+            comments.as_array().unwrap(),
+        );
+        assert!(notice.starts_with(&format!(
+            "sloppod: the user asks for changes to your proposal {id} (pull request \"Fix it\")."
+        )));
+        assert!(notice.contains("Their note:\n\nTidy it"));
+        assert!(notice.contains(
+            "- [c1] src/a.rs:3-5:\n  Rename this\n  and that\n  Fix: replace those lines with\n  ```\n  let b = 1;\n  let c = 2;\n  ```\n\
+             - [c2] src/b.rs:7 (removed lines) on `sloppod/x-2`:\n  Keep this"
+        ));
+        assert!(notice.contains(&format!(
+            "call `request_review` with the proposal's id ({id})"
+        )));
+        // Without comments, no list.
+        assert!(!user_changes_notice("x", id, Some("No"), &[]).contains("comments on lines"));
+    }
 
     #[test]
     fn a_reviewer_reads_with_the_token_its_author_reads_with() {

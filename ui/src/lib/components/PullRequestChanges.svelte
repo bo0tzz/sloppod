@@ -2,13 +2,24 @@
   import { Checkbox, Heading, Icon, Text } from '@immich/ui';
   import { mdiChevronRight, mdiSourceCommit } from '@mdi/js';
   import { diffStats, parseUnifiedDiff } from '#lib/diff.ts';
+  import type { LineComments } from '#lib/comments.svelte.ts';
   import DiffView from './DiffView.svelte';
 
   let {
     diff,
     commits,
     wrap = $bindable(),
-  }: { diff: string; commits: { sha: string; message: string }[]; wrap: boolean } = $props();
+    comments,
+    head,
+  }: {
+    diff: string;
+    commits: { sha: string; message: string }[];
+    wrap: boolean;
+    /** Line comments on the diff (#52). */
+    comments?: LineComments;
+    /** A stack's branch, which this diff is of. */
+    head?: string;
+  } = $props();
 
   const parsed = $derived(parseUnifiedDiff(diff));
   const files = $derived(parsed ?? []);
@@ -54,7 +65,7 @@
     <pre class="bg-light-100 mt-2 max-h-[60dvh] overflow-auto rounded-lg p-3 font-mono text-xs">{diff}</pre>
   {:else}
     {#each files as file, index (index)}
-      <div class="mt-2"><DiffView diff={file} {wrap} /></div>
+      <div class="mt-2"><DiffView diff={file} {wrap} {comments} {head} /></div>
     {:else}
       <Text color="muted" size="small">Empty diff.</Text>
     {/each}

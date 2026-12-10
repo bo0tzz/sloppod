@@ -116,6 +116,8 @@ pub fn routes() -> Router<AppState> {
         .route("/proposals/{id}/reviews", get(list_reviews))
         .route("/proposals/{id}/approve", post(approve))
         .route("/proposals/{id}/reject", post(reject))
+        .route("/proposals/{id}/request-changes", post(request_changes))
+        .route("/proposals/{id}/change-requests", get(list_change_requests))
         .merge(crate::dashboard::routes())
         .merge(crate::work::api::routes())
         .merge(crate::costs::routes())
@@ -1821,6 +1823,36 @@ async fn reject(
     }
 }
 
+/// `seen`: the proposal's `version` the user commented on, so the comments' lines are its.
+async fn request_changes(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+    Query(approval): Query<Approval>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<impl IntoResponse> {
+    match reviews::request_changes(&state, id, &user, approval.seen.as_deref(), &body).await {
+        Ok(Some(proposal)) => Ok(Json(proposal)),
+        Ok(None) => Err(not_found()),
+        Err(e) => Err(decide_error(e)),
+    }
+}
+
+async fn list_change_requests(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    proposals::owned_proposal(&state, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    let requests: Vec<_> = db::change_requests(&state.db, id)
+        .await?
+        .iter()
+        .map(db::ChangeRequestRow::to_api)
+        .collect();
+    Ok(Json(requests))
+}
 #[cfg(test)]
 mod tests {
     use sloppod_base::api_error::ErrorKind;

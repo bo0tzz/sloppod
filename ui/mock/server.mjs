@@ -76,6 +76,8 @@ const SOPS_RECIPIENT =
   'age1pq1e4vt5dkmgw2dxqcddfdnvrquqpqt208uw3ft2l2hzkjz56mvjrrspzakx25fxtlj4xstnhyxanvspwsjn28ez6a3kkm3535sr3cg9dznrkqtetrgeyyc5c78jdt9pxep8d4fyasdpqaal8q8ataq4gxqh9ua8vw2xftd4ay42yaf5y4nq9a59wkpgfw9g2y090j4gursr7uqzte3mwf309zk7yyvzu52vdj9x2nwvap74jnlxweg2dehfgdvy0y3yjjxf7jke062vzrp4rnx0rvwtdcgvyr848v2vrwpwnwt3vefkw6xe7txnunvrpafc2f903teu9fs9947wjtze2wp2xvk5thyq7qr8dztkd9vck9xh0fk4p5j7f0mppgtr92ehm2yw3xeyq4fefp9gq3lu7p293y4pzgm8r26x2y57yucpjgcdf6ppv0zvlev5ylhdw3jf49zyhvyc384rtl8tqmq60qjrqtzs2jsrre2w90mkppvex5dldjt689qplk5qvqny8y4cpex20mgaz2ve2nt33l5qnxusxp9p45su79p5pyeyvtcc9d0sgqs5zyxy6cy458jp3vyuveru5rg50dh2znrxecnff82sjqdg6qljhs3uc293tzjsudqntpzg7tstww80uk80fcszwkj8zw06dkxxl43zea4jfseq5uhavd2uenxq9auxhvxhee5hdtayygup5jkrx5243t62zufjs9mgccl55t8uh65kmpcgk7h5gdj72nhufrcuay4y6s6xg4trj9hscjhjjjw79t8u87thmczdpfxnf7h059rjw6gpgu8vkp48z78ycvwf95ef5u2ghnggvwkg5m9pjh8x7t95gekgmxnhgjm5c0832tlppq3j3mkpmcgcg7p88hmpfhw8hy6fvwvzdsyx7fpxaufrd9xz0pedkmh64g229qp4gu655udgugh4s2pgkh9ntzg98fwfvxymdyanxsyunq4dzmekavva3d8vhqqsm9rxzg5hkwlhqqnyefxhqgx06u34rg5kq7wcmg5ugm3jsu9a3zcjnnuh47pt2pukkjazqeyp85zwuwe9x9jfqjcwtqej27gnasqwwsukz75eg0uz5mrg6tjvszs6elmtttewhtmx5qlvdsdt9zn37hr0aq7hnj3k9fy04wrmadv2pdzptrxexsqpgdhu44ltku3f6ahckjyxzdr8n9j735xvlpcjegtp8njpy3hryh967cjl0qu2et5t2kxcwgan2p7pnz6evr8wwctwu8m4fz8exq6cpsyz5u3z46mtlsm2recm9pmn9t0tk590rz95jnyc3zpupz8ly2sygfqpv52jfmhrjtq6p2useaxa4fnvsns0kefz50wzzt4p5jejsa2rq3fhrhf25vfh9ahq7u7235jkevs54jdcxjnwwns9cj9w9ztfg5ycg9fch284y59cq7qqg2ncd9k0e27j64dx6zewlrtl7xppy94xqvr4njncwekaaaau0v6pvus4023y43ljwprhd3a58qhvm4m2gxlsarxfj4z6qs5nm2cf2n50c68qgjjmdfj5ggjyxyev4knrh0tgm2w27hs02my3tujdm0t8elpqp9ncp2uzlq6scqukzf8gkn2cf8vtju0wpkff73fdrtrhmu0n32e6j53a2cpwut4q6r60pcyhvvrjnyjxx2xqc2nluk5ft9488nskyh2a3chqpskdk3j2nvcnpmqgxlazqrt5r3hphz62pdjw7tysyhyujaawep6ptep8nfrcfhfpy0f89n93rncjzkkz9twq9rqgsdm9r9t8r7tnr2mdkcfgfggfj2jw0pum6kf0lszhlagfqkg6y22w7xdmf2qte9uznc4aqd5jcvg7upn4rmkjk0v7ak8lhqavm99djz6her0t8axqf5z40qwxk2j37ndwyzmk8gy';
 /** Review rounds by proposal id (ADR 24). */
 const reviews = new Map();
+/** The user's requests for changes by proposal id (#52), as `change_requests` keeps them. */
+const changeRequests = new Map();
 const connections = new Set();
 const credentials = [];
 /** The user's own capabilities, `{id, name, description, mcp_url, credential_id?, created_at, source?}`. */
@@ -3057,6 +3059,27 @@ async function handleApi(req, res, url) {
       return json(res, 200, { ...proposal, tokens });
     }
     if (parts.length === 3 && parts[2] === 'reviews' && method === 'GET') return json(res, 200, reviews.get(proposal.id) ?? []);
+    if (parts.length === 3 && parts[2] === 'change-requests' && method === 'GET') return json(res, 200, changeRequests.get(proposal.id) ?? []);
+    if (parts.length === 3 && parts[2] === 'request-changes' && method === 'POST') {
+      // As the runtime: a pull request or stack waiting for the user goes back to its agent with the note and comments.
+      if (proposal.kind !== 'github.pr.create' && proposal.kind !== 'github.stack.create') {
+        return json(res, 400, { error: 'only a change, like a pull request or a stack, can have changes requested' });
+      }
+      if (proposal.status !== 'pending') return json(res, 409, { error: `proposal is already ${proposal.status}` });
+      const body = await readBody(req);
+      const note = body.note?.trim() || undefined;
+      const comments = (body.comments ?? []).map((comment, index) => ({ id: `c${index + 1}`, ...comment, side: comment.side ?? 'new' }));
+      if (!note && comments.length === 0) return json(res, 400, { error: 'say what to change: a `note`, or `comments` on lines' });
+      const requests = changeRequests.get(proposal.id) ?? [];
+      requests.push({ id: randomUUID(), version: proposal.version ?? '', ...(note ? { note } : {}), comments, requested_by: 'dev', created_at: now() });
+      changeRequests.set(proposal.id, requests);
+      proposal.status = 'changes_requested';
+      broadcastProposal(proposal);
+      const session = sessions.get(proposal.session_id);
+      const listed = comments.map((c) => `- [${c.id}] ${c.path}:${c.line}${c.end_line ? `-${c.end_line}` : ''}: ${c.body}`).join('\n');
+      if (session) void notifyAgent(session, `The user asks for changes to your proposal.${note ? ` ${note}` : ''}${listed ? `\n\n${listed}` : ''}`, "I'll work on those changes.");
+      return json(res, 200, publicProposal(proposal));
+    }
     if (parts.length === 3 && method === 'POST' && (parts[2] === 'approve' || parts[2] === 'reject')) {
       if (proposal.status !== 'pending') return json(res, 409, { error: `proposal is already ${proposal.status}` });
       const body = await readBody(req);
@@ -3958,8 +3981,24 @@ const server = http.createServer(async (req, res) => {
       failures.push({ session_id: session.data.id, title: url.searchParams.get('title') ?? 'The turn failed', description, at: now() });
       return json(res, 200, {});
     }
+    if (url.pathname === '/_mock/changes-answered' && req.method === 'POST') {
+      // The agent sends a proposal it was asked to change back to the user, as `request_review` does: { proposal, replies? }.
+      const body = await readBody(req);
+      const proposal = proposals.get(body.proposal ?? '');
+      const open = changeRequests.get(proposal?.id)?.at(-1);
+      if (!proposal || proposal.status !== 'changes_requested' || !open || open.answered_at) {
+        return json(res, 409, { error: 'no request for changes waits on it' });
+      }
+      open.answered_at = now();
+      if (body.replies) open.replies = body.replies;
+      proposal.status = 'pending';
+      broadcastProposal(proposal);
+      sessions.get(proposal.session_id)?.broadcast();
+      return json(res, 200, publicProposal(proposal));
+    }
     if (url.pathname === '/_mock/proposal' && req.method === 'POST') {
-      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary} }.
+      // A proposal of a session in any state: { session, kind, status, payload, result?, error?, review?: {verdict, summary,
+      // head_sha?, findings?}, diff?, commits? }.
       const body = await readBody(req);
       const session = sessions.get(body.session ?? '');
       if (!session) return json(res, 404, { error: 'session not found' });
@@ -3974,6 +4013,7 @@ const server = http.createServer(async (req, res) => {
         ...(body.error ? { error: body.error } : {}),
         created_at: now(),
         ...(decided ? { decided_at: now(), decided_by: 'dev' } : {}),
+        ...(body.diff ? { diff: body.diff, commits: body.commits ?? [] } : {}),
       };
       if (body.review) reviews.set(proposal.id, [{ round: 1, head_sha: sha(), findings: [], resolved: [], created_at: now(), finished_at: now(), ...body.review }]);
       proposals.set(proposal.id, proposal);

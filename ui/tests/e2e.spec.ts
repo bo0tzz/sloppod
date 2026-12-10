@@ -9412,3 +9412,161 @@ test('a server whose authorization server takes no client sloppod can make asks 
     await page.request.delete(`/api/v1/capabilities/${made.id}`);
   }
 });
+
+test('comments on lines of a pull request and requests changes; the agent sends it back with replies (#52)', async ({ page }) => {
+  const id = await createSession(page, 'Propose a PR for sloppod');
+  await finishTurn(page);
+  const card = page.getByTestId('proposal-card');
+  const detail = page.getByTestId('proposal-detail');
+  await card.getByRole('button', { name: 'Review' }).click();
+  const code = detail.getByTestId('diff').filter({ hasText: 'ui/src/lib/acp/connection.ts' });
+  const composer = detail.getByTestId('comment-composer');
+
+  // One line, from the button beside it.
+  await code.getByRole('button', { name: 'Comment on line 1', exact: true }).click();
+  await expect(composer).toContainText('Line 1');
+  await expect(composer.getByRole('textbox', { name: 'Comment' })).toBeFocused();
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Say what the unit is');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+  await expect(composer).toBeHidden();
+  await expect(code.getByTestId('line-comment')).toHaveCount(1);
+  await expect(code.getByTestId('line-comment')).toContainText('Say what the unit is');
+
+  // A range by shift-click, with a suggestion that starts from its lines.
+  await code.getByRole('button', { name: 'Comment on line 4', exact: true }).click();
+  await code.getByRole('button', { name: 'Comment on line 5', exact: true }).click({ modifiers: ['Shift'] });
+  await expect(composer).toContainText('Lines 4–5');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('One field is enough');
+  await composer.getByRole('button', { name: 'Suggest a change' }).click();
+  const suggestion = composer.getByRole('textbox', { name: 'Suggested change' });
+  await expect(suggestion).toHaveValue('  #timer: ReturnType<typeof setTimeout> | undefined;\n  #attempt = 0;');
+  await suggestion.fill('  #attempt = 0;');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+
+  // A range by dragging across the gutter, in another file; Esc drops a comment being written, not the modal.
+  const test_ = detail.getByTestId('diff').filter({ hasText: 'ui/tests/reconnect.spec.ts' });
+  await test_.getByRole('button', { name: 'Comment on line 1', exact: true }).hover();
+  await page.mouse.down();
+  await test_.getByTestId('diff-row').filter({ hasText: "test('reconnects" }).hover();
+  await page.mouse.up();
+  await expect(composer).toContainText('Lines 1–3');
+  await page.keyboard.press('Escape');
+  await expect(composer).toBeHidden();
+  await expect(detail).toBeVisible();
+  await test_.getByRole('button', { name: 'Comment on line 2', exact: true }).hover();
+  await page.mouse.down();
+  await test_.getByTestId('diff-row').filter({ hasText: "test('reconnects" }).hover();
+  await page.mouse.up();
+  await expect(composer).toContainText('Lines 2–3');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Test the cap too');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+
+  // Drafts can be edited and deleted, and stay when the modal closes.
+  await code.getByTestId('line-comment').first().getByRole('button', { name: 'Edit' }).click();
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Say the unit in the name');
+  await composer.getByRole('button', { name: 'Save comment' }).click();
+  await expect(code.getByTestId('line-comment').first()).toContainText('Say the unit in the name');
+  await page.keyboard.press('Escape');
+  await expect(detail).toBeHidden();
+  await card.getByRole('button', { name: 'Review' }).click();
+  await expect(detail.getByTestId('line-comment')).toHaveCount(3);
+  await test_.getByTestId('line-comment').getByRole('button', { name: 'Delete' }).click();
+  await expect(detail.getByTestId('line-comment')).toHaveCount(2);
+
+  // Request changes, next to Reject, sends the comments and a note.
+  await page.getByRole('button', { name: 'Request changes (2)…' }).click();
+  const note = page.getByRole('textbox', { name: 'Note' });
+  await expect(note).toBeFocused();
+  await expect(page.getByTestId('request-changes-count')).toHaveText('2 comments on lines go with it.');
+  await note.fill('Tidy it before it goes out.');
+  await page.getByRole('button', { name: 'Request changes', exact: true }).click();
+  await expect(detail).toBeHidden();
+
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  expect(proposal.status).toBe('changes_requested');
+  const requests = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
+  expect(requests).toHaveLength(1);
+  expect(requests[0].note).toBe('Tidy it before it goes out.');
+  expect(requests[0].comments).toEqual([
+    { id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'new', line: 1, body: 'Say the unit in the name' },
+    {
+      id: 'c2',
+      path: 'ui/src/lib/acp/connection.ts',
+      side: 'new',
+      line: 4,
+      end_line: 5,
+      body: 'One field is enough',
+      suggestion: '  #attempt = 0;',
+    },
+  ]);
+  await expect(page.getByText('The user asks for changes to your proposal. Tidy it before it goes out.')).toBeVisible();
+
+  // The agent sends it back: the user sees their request with its replies, and no drafts are left.
+  await expect(agentMessages(page).filter({ hasText: "I'll work on those changes." })).toBeVisible();
+  await expect(phase(page)).toHaveAttribute('data-phase', 'idle');
+  const answered = await page.request.post('/_mock/changes-answered', { data: { proposal: proposal.id, replies: 'c1: renamed\nc2: dropped #timer' } });
+  expect(answered.status()).toBe(200);
+  await card.getByRole('button', { name: 'Review' }).click();
+  const asked = detail.getByTestId('change-requests');
+  await expect(asked).toContainText('Changes you asked for (1)');
+  await asked.getByText('Changes you asked for').click();
+  await expect(asked.getByTestId('change-request-replies')).toHaveText('c1: renamed\nc2: dropped #timer');
+  await expect(asked).toContainText('ui/src/lib/acp/connection.ts:4–5');
+  await expect(detail.getByTestId('line-comment')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Request changes…' })).toBeVisible();
+});
+
+test("a stack's line comments name their layer, and removed lines are on the old side (#52)", async ({ page }) => {
+  const id = await createSession(page, 'Propose a stack for sloppod');
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const detail = page.getByTestId('proposal-detail');
+  const layer = detail.getByTestId('stack-layer').first();
+  await layer.getByText('Back off when reconnecting').click();
+  await layer.getByRole('button', { name: 'Comment on removed line 1' }).click();
+  const composer = detail.getByTestId('comment-composer');
+  await expect(composer).toContainText('Line 1, removed');
+  await composer.getByRole('textbox', { name: 'Comment' }).fill('Keep the old name as an alias');
+  await composer.getByRole('button', { name: 'Add comment' }).click();
+  await page.getByRole('button', { name: 'Request changes (1)…' }).click();
+  await page.getByRole('button', { name: 'Request changes', exact: true }).click();
+  await expect(detail).toBeHidden();
+
+  const [proposal] = (await (await page.request.get(`/api/v1/proposals?session=${id}`)).json()) as Proposal[];
+  const [request] = await (await page.request.get(`/api/v1/proposals/${proposal.id}/change-requests`)).json();
+  const branch = (proposal.payload as { pull_requests: { head: string }[] }).pull_requests[0].head;
+  expect(request.comments).toEqual([
+    { id: 'c1', path: 'ui/src/lib/acp/connection.ts', side: 'old', line: 1, body: 'Keep the old name as an alias', head: branch },
+  ]);
+});
+
+test("the reviewer's findings on the version shown are at their lines in the diff (#52)", async ({ page }) => {
+  const id = await quietSession(page, 'findings at their lines');
+  const diff = 'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() { a() }\n fn c() {}\n';
+  const head = 'c'.repeat(40);
+  await mockProposal(page, {
+    session: id,
+    kind: 'github.pr.create',
+    status: 'pending',
+    payload: { repo: 'bo0tzz/sloppod', base: 'main', head: 'sloppod/x', head_sha: head, title: 'Add b', body: '', draft: false },
+    diff,
+    review: {
+      verdict: 'pass',
+      head_sha: head,
+      summary: 'Fine.',
+      findings: [
+        { id: '1.1', severity: 'p2', category: 'naming', title: 'b says nothing', explanation: 'Name it for what it does.', path: 'src/lib.rs', line: 2 },
+        { id: '1.2', severity: 'p2', category: 'tests', title: 'No test', explanation: 'Nothing covers b.' },
+      ],
+    },
+  });
+  await page.goto(`/sessions/${id}`);
+  await page.getByTestId('proposal-card').getByRole('button', { name: 'Review' }).click();
+  const finding = page.getByTestId('diff').getByTestId('diff-finding');
+  await expect(finding).toHaveCount(1);
+  await expect(finding).toContainText('p2');
+  await expect(finding).toContainText('b says nothing');
+  // Under the line it's about.
+  const rows = page.getByTestId('diff').locator('tr');
+  const at = await rows.evaluateAll((all) => all.findIndex((row) => row.querySelector('[data-testid="diff-finding"]')));
+  await expect(rows.nth(at - 1)).toContainText('fn b() { a() }');
+});

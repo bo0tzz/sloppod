@@ -863,6 +863,26 @@ pub mod api {
         pub finished_at: Option<String>,
     }
 
+    /// A user's request for changes to a proposal waiting for them (#52), which goes to its author.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ChangeRequest {
+        pub id: Uuid,
+        /// The proposal's `version` the comments are on.
+        pub version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub note: Option<String>,
+        /// `{id, path, side: old | new, line, end_line?, body, suggestion?, head?}`; `head` names a stack's branch.
+        pub comments: Value,
+        pub requested_by: String,
+        pub created_at: String,
+        /// When its author sent the proposal back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub answered_at: Option<String>,
+        /// The author's replies to the comments, by id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub replies: Option<String>,
+    }
+
     /// A pre-approved proposal pattern (ADR 3).
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct StandingApproval {
