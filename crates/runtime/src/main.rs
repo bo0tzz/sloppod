@@ -32,6 +32,7 @@ mod shown;
 mod streams;
 mod tags;
 mod texts;
+mod uploads;
 mod waits;
 mod webhooks;
 mod work;
@@ -256,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
     let waker = state.clone();
     state.hub.set_proposal_kinds(state.proposals.clone());
     state.hub.set_fanout(outbox.clone());
+    state.hub.set_blobs(state.blobs.clone());
     state.quotas.set_fanout(outbox.clone());
     state.spending.set_fanout(outbox.clone());
     state.github_events.set_fanout(outbox);
@@ -427,6 +429,7 @@ async fn main() -> anyhow::Result<()> {
                 storage::purge_stopped(&state).await;
                 lifecycle::sweep_endpoint_keys(&state).await;
                 webhooks::purge(&state).await;
+                uploads::sweep(&state.db, state.blobs.as_ref()).await;
                 replicas::forget_dead(&state.db).await;
             }
         });

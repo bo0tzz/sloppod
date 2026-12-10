@@ -1201,6 +1201,7 @@ async fn launch(
             // Its turns link to the run's span, written when the run stops.
             started_from: crate::traces::traceparent_of(&crate::traces::autopilot_run(run.id)),
             images: &[],
+            uploads: &[],
             requested_at: None,
         },
     )

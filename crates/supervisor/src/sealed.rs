@@ -12,7 +12,7 @@ use rustix::io::Errno;
 use sloppod_protocol::link::is_repo_file_path;
 
 /// Opens the directory `name` in `parent`, refusing a symlink.
-fn open_dir(parent: &OwnedFd, name: &str, shown: &Path) -> Result<OwnedFd, String> {
+pub(crate) fn open_dir(parent: &OwnedFd, name: &str, shown: &Path) -> Result<OwnedFd, String> {
     rustix::fs::openat(
         parent,
         name,
@@ -32,15 +32,8 @@ fn open_dir(parent: &OwnedFd, name: &str, shown: &Path) -> Result<OwnedFd, Strin
     })
 }
 
-/// Writes `content` at `path` under the checkout `dir`, making the directories on the way, and says whether it
-/// replaced a file that was there. Written beside it and renamed over it, so the file is never half there.
-pub fn write(dir: &Path, path: &str, content: &str) -> Result<bool, String> {
-    if !is_repo_file_path(path) {
-        return Err(format!("{path} isn't a path inside the checkout"));
-    }
-    if !dir.is_absolute() {
-        return Err("the checkout isn't an absolute path".into());
-    }
+/// Opens the absolute directory `dir` by handle, each step from the one before, refusing a symlink anywhere on the way.
+pub(crate) fn open_path(dir: &Path) -> Result<OwnedFd, String> {
     let mut at = rustix::fs::openat(
         rustix::fs::CWD,
         "/",
@@ -50,10 +43,26 @@ pub fn write(dir: &Path, path: &str, content: &str) -> Result<bool, String> {
     .map_err(|e| format!("opening /: {e}"))?;
     let mut shown = Path::new("/").to_path_buf();
     for part in dir.iter().skip(1) {
-        let part = part.to_str().ok_or("the checkout's path isn't UTF-8")?;
+        let part = part
+            .to_str()
+            .ok_or_else(|| format!("{} isn't UTF-8", dir.display()))?;
         shown.push(part);
         at = open_dir(&at, part, &shown)?;
     }
+    Ok(at)
+}
+
+/// Writes `content` at `path` under the checkout `dir`, making the directories on the way, and says whether it
+/// replaced a file that was there. Written beside it and renamed over it, so the file is never half there.
+pub fn write(dir: &Path, path: &str, content: &str) -> Result<bool, String> {
+    if !is_repo_file_path(path) {
+        return Err(format!("{path} isn't a path inside the checkout"));
+    }
+    if !dir.is_absolute() {
+        return Err("the checkout isn't an absolute path".into());
+    }
+    let mut at = open_path(dir)?;
+    let mut shown = dir.to_path_buf();
     match rustix::fs::statat(&at, ".git", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => {}
         Err(_) => return Err(format!("{} isn't a git checkout", dir.display())),

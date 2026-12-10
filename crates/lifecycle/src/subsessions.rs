@@ -325,6 +325,7 @@ pub async fn spawn(
             run: None,
             started_from: None,
             images: &[],
+            uploads: &[],
             requested_at: None,
         },
     )
