@@ -1515,7 +1515,8 @@ impl GitHubApp {
         Ok(json!({"url": body["html_url"], "number": body["number"], "node_id": body["node_id"]}))
     }
 
-    /// Has GitHub merge a pull request once its required checks pass, with a merge method the repository allows.
+    /// Has GitHub merge a pull request once its required checks pass, or now if they have, with a merge method the
+    /// repository allows.
     pub async fn enable_auto_merge(
         &self,
         repo: &str,
@@ -1537,21 +1538,6 @@ impl GitHubApp {
         .find(|(setting, _)| info[*setting].as_bool() == Some(true))
         .map(|(_, method)| method)
         .context("the repository allows no merge method")?;
-        // GitHub's own message for a squash lists every commit's author as a co-author, the bot among them, so the
-        // message is given: the pull request's title and description, as a person merging by hand would see them. A
-        // rebase keeps the commits' own messages.
-        if method == "REBASE" {
-            return self
-                .graphql(
-                    repo,
-                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { \
-                     enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
-                     expectedHeadOid: $head}) { clientMutationId } }",
-                    json!({"id": pull_node_id, "method": method, "head": expected_head}),
-                )
-                .await
-                .map(|_| ());
-        }
         let pull = self
             .graphql(
                 repo,
@@ -1559,16 +1545,58 @@ impl GitHubApp {
                 json!({"id": pull_node_id}),
             )
             .await?;
-        let (headline, body) = merge_message(&pull["data"]["node"]);
-        self.graphql(
-            repo,
-            "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!, $headline: String!, \
-             $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
-             expectedHeadOid: $head, commitHeadline: $headline, commitBody: $body}) { clientMutationId } }",
-            json!({"id": pull_node_id, "method": method, "head": expected_head, "headline": headline, "body": body}),
-        )
-        .await
-        .map(|_| ())
+        let pull = &pull["data"]["node"];
+        // GitHub's own message for a squash lists every commit's author as a co-author, the bot among them, so the
+        // message is given: the pull request's title and description, as a person merging by hand would see them. A
+        // rebase keeps the commits' own messages.
+        let message = (method != "REBASE").then(|| merge_message(pull));
+        let enabled = match &message {
+            None => {
+                self.graphql(
+                    repo,
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { \
+                     enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
+                     expectedHeadOid: $head}) { clientMutationId } }",
+                    json!({"id": pull_node_id, "method": method, "head": expected_head}),
+                )
+                .await
+            }
+            Some((headline, body)) => {
+                self.graphql(
+                    repo,
+                    "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!, $headline: String!, \
+                     $body: String!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method, \
+                     expectedHeadOid: $head, commitHeadline: $headline, commitBody: $body}) { clientMutationId } }",
+                    json!({"id": pull_node_id, "method": method, "head": expected_head, "headline": headline, "body": body}),
+                )
+                .await
+            }
+        };
+        match enabled {
+            // GitHub won't set auto-merge on a pull request that can merge now ("Pull request is in clean status"):
+            // its required checks have passed, so there's nothing to wait for. It's merged now instead, at the same
+            // head, as auto-merge would have.
+            Err(e) if e.to_string().contains("clean status") => {
+                let number = pull["number"]
+                    .as_u64()
+                    .context("GitHub didn't say the pull request's number")?;
+                let mut payload =
+                    json!({"sha": expected_head, "merge_method": method.to_lowercase()});
+                if let Some((headline, body)) = message {
+                    payload["commit_title"] = json!(headline);
+                    payload["commit_message"] = json!(body);
+                }
+                self.repo_send(
+                    reqwest::Method::PUT,
+                    repo,
+                    &format!("/pulls/{number}/merge"),
+                    Some(&payload),
+                )
+                .await
+                .map(|_| ())
+            }
+            enabled => enabled.map(|_| ()),
+        }
     }
 
     /// An open pull request from `head` into `base`, if there is one, in `create_pull`'s result shape.
@@ -2088,7 +2116,7 @@ pub mod tests {
 
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
-    use axum::routing::{get, post};
+    use axum::routing::{get, post, put};
     use axum::{Json, Router};
 
     use super::*;
@@ -2212,6 +2240,10 @@ pub mod tests {
         readied: Mutex<Vec<String>>,
         /// The variables of each mutation turning auto-merge on.
         auto_merges: Mutex<Vec<Value>>,
+        /// Pull requests whose required checks have passed, so GitHub refuses to set auto-merge on them.
+        clean: Mutex<Vec<u64>>,
+        /// Each pull request merged at once (its number) and what the merge asked for.
+        merged_now: Mutex<Vec<(u64, Value)>>,
         /// The current installation has no public repository; otherwise `o/site` is one.
         pub all_private: bool,
         /// How many more private repositories, `p<n>`, come between `o/r2` and `o/site`.
@@ -2467,6 +2499,20 @@ pub mod tests {
             }}}));
         }
         if query.contains("enablePullRequestAutoMerge") {
+            let id = body["variables"]["id"].as_str().unwrap_or_default();
+            if fake
+                .clean
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| format!("PR{n}") == id)
+            {
+                return Json(
+                    json!({"errors": [{"message": "Pull request Pull request is in clean status"}]}),
+                );
+            }
+        }
+        if query.contains("enablePullRequestAutoMerge") {
             fake.auto_merges
                 .lock()
                 .unwrap()
@@ -2494,6 +2540,16 @@ pub mod tests {
             }
         }
         Json(json!({"data": {}}))
+    }
+
+    /// Merges a pull request at once.
+    async fn merge_now(
+        State(fake): State<Arc<Fake>>,
+        Path((_, _, number)): Path<(String, String, u64)>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        fake.merged_now.lock().unwrap().push((number, body));
+        Json(json!({"merged": true}))
     }
 
     async fn installation(
@@ -2553,6 +2609,7 @@ pub mod tests {
             .route("/repos/{owner}/{name}", get(repository))
             .route("/repos/{owner}/{name}/pulls", get(pulls))
             .route("/repos/{owner}/{name}/pulls/{number}", get(pull))
+            .route("/repos/{owner}/{name}/pulls/{number}/merge", put(merge_now))
             .route("/repos/{owner}/{name}/stacks", get(stacks))
             .route("/repos/{owner}/{name}/stacks/{number}", get(stack))
             .route("/repos/{owner}/{name}/commits/{*reference}", get(commit))
@@ -2723,6 +2780,27 @@ pub mod tests {
         assert_eq!(merges[0]["headline"], "Pull 3 (#3)");
         assert_eq!(merges[0]["body"], "Does 3.");
         assert_eq!(merges[0]["method"], "SQUASH");
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_whose_checks_have_passed_merges_now_at_the_approved_head() {
+        let (fake, app) = serve(Fake {
+            clean: Mutex::new(vec![3]),
+            ..unmerged()
+        })
+        .await;
+        app.enable_auto_merge("o/r", "PR3", "c").await.unwrap();
+        let merged = fake.merged_now.lock().unwrap().clone();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0, 3);
+        assert_eq!(
+            merged[0].1,
+            json!({"sha": "c", "merge_method": "squash", "commit_title": "Pull 3 (#3)", "commit_message": "Does 3."})
+        );
+        // One that still waits on its checks is set to merge, not merged.
+        app.enable_auto_merge("o/r", "PR2", "b").await.unwrap();
+        assert_eq!(fake.merged_now.lock().unwrap().len(), 1);
+        assert_eq!(fake.auto_merges.lock().unwrap().len(), 1);
     }
 
     #[test]
