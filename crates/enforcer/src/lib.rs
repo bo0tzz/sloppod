@@ -385,8 +385,41 @@ fn dns_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
         .chain(&egress.direct_hosts)
         .chain(&egress.linked_hosts)
         .map(|h| fqdn_selector(h))
-        .chain([json!({"matchPattern": format!("**.{cluster_domain}")})])
+        .chain([cluster_names(cluster_domain)])
         .collect()
+}
+
+fn cluster_names(cluster_domain: &str) -> Value {
+    json!({"matchPattern": format!("**.{cluster_domain}")})
+}
+
+/// Looking up `names` through cluster DNS.
+fn dns_rule(names: Vec<Value>) -> Value {
+    json!({
+        "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
+        "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": names}}],
+    })
+}
+
+/// Marks a session's policy as a release's fence rather than what `apply` makes.
+const FENCE_LABEL: &str = "sloppod.dev/fence";
+
+/// A stopping session's fence: no egress but to the runtime and cluster DNS, so the supervisor's last messages (the
+/// checkout report, the transcript's tail) still arrive; and no listener to redirect to.
+fn fence_policy(
+    session_id: &str,
+    pod_labels: &BTreeMap<String, String>,
+    runtime_labels: &[(String, String)],
+    runtime_port: u16,
+    cluster_domain: &str,
+) -> Value {
+    let rules = vec![
+        dns_rule(vec![cluster_names(cluster_domain)]),
+        runtime_rule(runtime_labels, runtime_port),
+    ];
+    let mut policy = session_policy(session_id, pod_labels, "egress", rules);
+    policy["metadata"]["labels"][FENCE_LABEL] = json!("true");
+    policy
 }
 
 /// A delete's outcome: done, or already gone.
@@ -396,6 +429,18 @@ fn gone_or_deleted<T>(result: kube::Result<T>) -> Result<()> {
         Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
         Err(e) => Err(err(e)),
     }
+}
+
+/// Reaching the runtime: the supervisor's link and the streams it dials back.
+fn runtime_rule(runtime_labels: &[(String, String)], runtime_port: u16) -> Value {
+    let runtime: serde_json::Map<String, Value> = runtime_labels
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    json!({
+        "toEndpoints": [{"matchLabels": runtime}],
+        "toPorts": [{"ports": [{"port": runtime_port.to_string(), "protocol": "TCP"}]}],
+    })
 }
 
 impl Cilium {
@@ -486,20 +531,9 @@ impl Enforcer for Cilium {
         // The listener first, so the policy that redirects to it never points at nothing.
         self.patch_listener(id, &listener(owner.as_deref())).await?;
         let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
-        let runtime: serde_json::Map<String, Value> = self
-            .runtime_labels
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
         let mut rules = vec![
-            json!({
-                "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
-                "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": dns_rules(egress, &self.cluster_domain)}}],
-            }),
-            json!({
-                "toEndpoints": [{"matchLabels": runtime}],
-                "toPorts": [{"ports": [{"port": self.runtime_port.to_string(), "protocol": "TCP"}]}],
-            }),
+            dns_rule(dns_rules(egress, &self.cluster_domain)),
+            runtime_rule(&self.runtime_labels, self.runtime_port),
             json!({
                 "toFQDNs": fqdns(&[egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat()),
                 "toPorts": [{
@@ -529,13 +563,16 @@ impl Enforcer for Cilium {
     }
 
     async fn release(&self, session_id: &str, pod_labels: &BTreeMap<String, String>) -> Result<()> {
-        // The pod may run on for a while after it's told to stop, so it's fenced in before its listener goes.
-        let deny = vec![json!({"toEntities": ["all"]})];
-        self.patch_policy(
+        // The pod may run on for a while after it's told to stop, so it's fenced in before its listener goes. Its link
+        // stays open: the supervisor reports as it stops, and the runtime is no way out.
+        let fence = fence_policy(
             session_id,
-            session_policy(session_id, pod_labels, "egressDeny", deny),
-        )
-        .await?;
+            pod_labels,
+            &self.runtime_labels,
+            self.runtime_port,
+            &self.cluster_domain,
+        );
+        self.patch_policy(session_id, fence).await?;
         gone_or_deleted(
             self.envoy_configs
                 .delete(&listener_name(session_id), &DeleteParams::default())
@@ -622,9 +659,17 @@ impl Enforcer for Cilium {
     }
 }
 
-/// Whether a session's policy is the one `apply` makes, not a release's fence, and isn't being deleted.
+/// Whether a session's policy is the one `apply` makes, not a release's fence, and isn't being deleted. Fences made
+/// before they let the link through denied all egress (`egressDeny`) instead of carrying the label.
 fn enforces(policy: &DynamicObject) -> bool {
-    policy.metadata.deletion_timestamp.is_none() && policy.data["spec"].get("egressDeny").is_none()
+    let fenced = policy
+        .metadata
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.contains_key(FENCE_LABEL));
+    policy.metadata.deletion_timestamp.is_none()
+        && !fenced
+        && policy.data["spec"].get("egressDeny").is_none()
 }
 
 /// The session a CiliumEnvoyConfig is the listener of, by its name; not the shared one.
@@ -738,15 +783,15 @@ mod tests {
         );
     }
 
+    fn fence(session_id: &str) -> Value {
+        let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), session_id.to_owned())]);
+        let runtime = [("app.kubernetes.io/name".to_owned(), "sloppod".to_owned())];
+        fence_policy(session_id, &labels, &runtime, 8080, "cluster.local")
+    }
+
     #[test]
-    fn a_released_session_is_denied_all_egress() {
-        let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), "s1".to_owned())]);
-        let policy = session_policy(
-            "s1",
-            &labels,
-            "egressDeny",
-            vec![json!({"toEntities": ["all"]})],
-        );
+    fn a_released_session_reaches_only_the_runtime() {
+        let policy = fence("s1");
         let spec = &policy["spec"];
         assert_eq!(policy["metadata"]["name"], policy_name("s1"));
         assert_eq!(
@@ -754,10 +799,24 @@ mod tests {
             "s1"
         );
         assert_eq!(spec["enableDefaultDeny"]["egress"], true);
-        assert_eq!(spec["egressDeny"], json!([{"toEntities": ["all"]}]));
-        // Nothing allowed, and no listener left to redirect to.
-        assert!(spec.get("egress").is_none());
+        // Its supervisor's link stays open, so its last report as it stops arrives (and, if the link dropped, it can
+        // look the runtime's Service up again).
+        assert_eq!(
+            spec["egress"],
+            json!([
+                {
+                    "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
+                    "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": [{"matchPattern": "**.cluster.local"}]}}],
+                },
+                {
+                    "toEndpoints": [{"matchLabels": {"app.kubernetes.io/name": "sloppod"}}],
+                    "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
+                },
+            ])
+        );
+        // Nothing else, and no listener left to redirect to.
         assert!(!policy.to_string().contains("listener"));
+        assert!(!policy.to_string().contains("toFQDNs"));
     }
 
     #[test]
@@ -765,14 +824,16 @@ mod tests {
         let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), "s1".to_owned())]);
         let object = |policy: Value| serde_json::from_value::<DynamicObject>(policy).unwrap();
         let applied = session_policy("s1", &labels, "egress", vec![]);
-        let fence = session_policy(
+        // As fences were before they let the link through.
+        let old_fence = session_policy(
             "s1",
             &labels,
             "egressDeny",
             vec![json!({"toEntities": ["all"]})],
         );
         assert!(enforces(&object(applied.clone())));
-        assert!(!enforces(&object(fence)));
+        assert!(!enforces(&object(fence("s1"))));
+        assert!(!enforces(&object(old_fence)));
         let mut deleting = applied;
         deleting["metadata"]["deletionTimestamp"] = json!("2026-12-08T16:00:00Z");
         assert!(!enforces(&object(deleting)));

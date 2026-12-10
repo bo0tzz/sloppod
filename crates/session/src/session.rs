@@ -5087,7 +5087,8 @@ impl Hub {
         }
     }
 
-    /// Denies a stopping session's pod all egress, once any apply already under way has landed.
+    /// Denies a stopping session's pod all egress but its link to the runtime, once any apply already under way has
+    /// landed.
     pub async fn release_egress(&self, id: Uuid, enforcer: &dyn Enforcer) -> anyhow::Result<()> {
         let (_egress, _) = self.store.lock_egress(id).await?;
         let session = id.to_string();

@@ -650,15 +650,16 @@ async fn run(
                 let _ = send(&mut sink, &FromSupervisor::ShutdownReport { running }).await;
             }
             stop(&mut a.child).await;
-            sync_transcript(&a.transcript_dir, &mut a.synced, &mut sink).await;
             // A last measurement once the agent has stopped writing, so a parked session shows what it keeps (#455).
             // `df` reads the filesystem's counters, so it takes milliseconds, well inside the grace period.
             if let Some((used, size)) = disk_use(&args.workdir).await {
                 let _ = send(&mut sink, &FromSupervisor::Disk { used, size }).await;
             }
             // And of the checkouts, which the runtime keeps to decide whether the session can be archived (ADR 25).
+            // Before the transcript, whose sync can be long, so the grace period ending cuts off only that.
             let report = checkouts::message(&a.env, &args.workdir, false, true).await;
             let _ = send(&mut sink, &report).await;
+            sync_transcript(&a.transcript_dir, &mut a.synced, &mut sink).await;
             Ending::Terminate
         }
         // The runtime asks only when the agent is quiet, so nothing is cut off. The next link launches it again.
