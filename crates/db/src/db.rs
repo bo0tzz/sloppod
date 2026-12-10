@@ -3120,7 +3120,8 @@ pub async fn branch_holder(
          and s.archived_at is null and s.parent_id is distinct from $1 \
          and s.id is distinct from (select parent_id from sessions where id = $1) \
          and ($4 or exists (select 1 from session_grants r where r.session_id = g.session_id \
-           and r.capability = 'repo' and lower(r.params->>'repo') = lower($2) and r.params->>'branches' = 'named')) \
+           and r.capability = 'repo' and lower(r.params->>'repo') = lower($2) and r.params->>'branches' = 'named' \
+           and (r.expires_at is null or r.expires_at > now()))) \
          order by g.session_id limit 1",
     )
     .bind(session)
