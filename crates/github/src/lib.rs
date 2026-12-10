@@ -1604,7 +1604,17 @@ impl GitHubApp {
                 let number = pull["number"]
                     .as_u64()
                     .context("GitHub didn't say the pull request's number")?;
-                // The merge API pins the head (`sha`), as auto-merge does; a push that landed meanwhile fails it.
+                // The merge API pins the head (`sha`), as auto-merge does, so a push that landed meanwhile fails it; but
+                // not the base, so that is read again just before. Every caller sets to merge only pull requests onto
+                // the default branch. A retarget between this read and the merge isn't caught.
+                let now = self.pull(repo, number).await?;
+                let default = info["default_branch"].as_str().unwrap_or_default();
+                if now["base"]["ref"].as_str() != Some(default) {
+                    bail!(
+                        "#{number} is onto `{}` now, not `{default}`, so it wasn't merged",
+                        now["base"]["ref"].as_str().unwrap_or_default()
+                    );
+                }
                 let mut payload =
                     json!({"sha": expected_head, "merge_method": method.to_lowercase()});
                 if let Some((headline, body)) = message {
@@ -2402,6 +2412,7 @@ pub mod tests {
             "state": "open",
             "node_id": format!("PR{number}"),
             "head": {"ref": head, "repo": {"full_name": "o/r"}},
+            "base": {"ref": "main"},
             "title": format!("Pull request {number}"),
             "user": {"login": "renovate[bot]"},
             "html_url": format!("https://github.com/o/r/pull/{number}"),
@@ -2526,7 +2537,7 @@ pub mod tests {
     }
 
     async fn repository() -> Json<Value> {
-        Json(json!({"allow_squash_merge": true}))
+        Json(json!({"allow_squash_merge": true, "default_branch": "main"}))
     }
 
     /// Turns auto-merge on or off for the pull request whose node id the mutation names.
