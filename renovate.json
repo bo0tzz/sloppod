@@ -5,8 +5,7 @@
     ":configMigration",
     "abandonments:recommended",
     "helpers:pinGitHubActionDigestsToSemver",
-    ":maintainLockFilesWeekly",
-    ":rebaseStalePrs"
+    ":maintainLockFilesWeekly"
   ],
   "labels": [
     "dependencies"
