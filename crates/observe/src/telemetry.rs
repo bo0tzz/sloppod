@@ -77,6 +77,16 @@ pub fn context(
         .then_some(context)
 }
 
+/// The session's kind as its telemetry names it: `work`, `sub-session`, `review` or `utility`.
+pub fn session_kind(session: &db::SessionRow) -> &'static str {
+    match session.role() {
+        SessionRole::Work => "work",
+        SessionRole::SubSession { .. } => "sub-session",
+        SessionRole::Review => "review",
+        SessionRole::Utility => "utility",
+    }
+}
+
 /// The attributes every signal from the session carries, so its tokens, time and tools can be summed by session,
 /// owner, kind, model, work item, or the version of the session prompt and tools it was given (#564). The agent is
 /// told the work items linked when it started; the runtime stamps each export with those linked when it's sent
@@ -86,12 +96,7 @@ pub fn resource(
     work_items: &[Uuid],
     texts: &Texts,
 ) -> Vec<(String, String)> {
-    let kind = match session.role() {
-        SessionRole::Work => "work",
-        SessionRole::SubSession { .. } => "sub-session",
-        SessionRole::Review => "review",
-        SessionRole::Utility => "utility",
-    };
+    let kind = session_kind(session);
     let mut resource = vec![
         ("service.namespace", "sloppod".to_owned()),
         ("sloppod.session.id", session.id.to_string()),

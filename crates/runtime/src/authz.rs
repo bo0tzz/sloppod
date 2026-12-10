@@ -1,28 +1,49 @@
-//! The per-request authorizer: Envoy's `ext_authz` gRPC API (ADR 11).
+//! The per-request authorizer: Envoy's `ext_authz` gRPC API (ADR 11), and the listeners' access log, which says what
+//! each request cost in time and bytes.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
 
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use sloppod_contracts::{Decision, HttpRequest, header_ops};
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::{AppState, db, events, sent_links};
 
+mod access_log;
 mod ext_authz;
+pub mod telemetry;
 
+use access_log::{
+    AccessLogService, AccessLogServiceServer, LogEntries, StreamAccessLogsMessage,
+    StreamAccessLogsResponse,
+};
 use ext_authz::{
     APPEND_IF_EXISTS_OR_ADD, Authorization, AuthorizationServer, CheckRequest, CheckResponse,
     DeniedHttpResponse, HeaderValueOption, HttpResponse, HttpStatus, OVERWRITE_IF_EXISTS_OR_ADD,
     OkHttpResponse,
 };
+use telemetry::{Decided, Of, Telemetry, Verdict};
 
 pub struct Authorizer {
     state: AppState,
+    telemetry: Telemetry,
 }
 
-pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
+/// Serves the authorizer and the access-log service on `addr`, recording their metrics on `meters`.
+pub async fn serve(
+    addr: SocketAddr,
+    state: AppState,
+    meters: Option<SdkMeterProvider>,
+) -> anyhow::Result<()> {
+    let telemetry = Telemetry::new(meters.as_ref(), state.replica);
     tonic::transport::Server::builder()
-        .add_service(AuthorizationServer::new(Authorizer { state }))
+        .add_service(AuthorizationServer::new(Authorizer {
+            state,
+            telemetry: telemetry.clone(),
+        }))
+        .add_service(AccessLogServiceServer::new(AccessLogs { telemetry }))
         .serve(addr)
         .await?;
     Ok(())
@@ -40,6 +61,7 @@ fn allow(set_headers: Vec<(String, String)>, remove_headers: Vec<String>) -> Che
                 .collect(),
             headers_to_remove: remove_headers,
         })),
+        dynamic_metadata: None,
     }
 }
 
@@ -63,11 +85,45 @@ fn deny_with(status: u16, message: &str, content_type: Option<&str>) -> CheckRes
             )],
             body: message.into(),
         })),
+        dynamic_metadata: None,
     }
 }
 
+/// A check's answer, with what decided it and for which session, for its telemetry.
+struct Checked {
+    response: CheckResponse,
+    decided: Decided,
+    session: Option<uuid::Uuid>,
+    of: Option<Of>,
+    host: String,
+}
+
 impl Authorizer {
+    /// Decides `check`, timing it: the time goes to `sloppod.authz.duration`, the decision onto the request as
+    /// dynamic metadata for the access log, and a span under the session's running turn for a refusal or a slow
+    /// check.
     async fn decide(&self, check: CheckRequest) -> CheckResponse {
+        let started = chrono::Utc::now();
+        let clock = Instant::now();
+        let Checked {
+            mut response,
+            decided,
+            session,
+            of,
+            host,
+        } = self.checked(check).await;
+        let took = clock.elapsed();
+        self.telemetry.checked(&decided, of.as_ref(), took);
+        if let Some(session) = session
+            && telemetry::spanned(&decided, took)
+        {
+            telemetry::span(&self.state.traces, session, &decided, &host, started, took);
+        }
+        response.dynamic_metadata = Some(telemetry::metadata(&decided, of.as_ref()));
+        response
+    }
+
+    async fn checked(&self, check: CheckRequest) -> Checked {
         // Which session's listener the request came through, stamped by the listener itself (#196); Cilium chooses
         // the listener from the session's own policy, so the pod can't name another.
         let session_id = check
@@ -75,13 +131,20 @@ impl Authorizer {
             .as_ref()
             .and_then(|a| a.context_extensions.get("session"))
             .and_then(|s| s.parse::<uuid::Uuid>().ok());
+        let refused = |response, verdict, host: &str| Checked {
+            response,
+            decided: Decided::new(verdict, "session"),
+            session: session_id,
+            of: None,
+            host: host.to_owned(),
+        };
         let Some(http) = check
             .attributes
             .as_ref()
             .and_then(|a| a.request.as_ref())
             .and_then(|r| r.http.as_ref())
         else {
-            return deny("sloppod: not an HTTP request.\n");
+            return refused(deny("sloppod: not an HTTP request.\n"), Verdict::Deny, "");
         };
         let host = http
             .host
@@ -91,26 +154,43 @@ impl Authorizer {
             .to_ascii_lowercase();
         let Some(session_id) = session_id else {
             tracing::warn!(%host, "request through a listener that names no session");
-            return deny("sloppod: request through a listener that names no session.\n");
+            return refused(
+                deny("sloppod: request through a listener that names no session.\n"),
+                Verdict::Deny,
+                &host,
+            );
         };
         let session = match db::get_session(&self.state.db, session_id).await {
             Ok(Some(session)) => match session.not_acting() {
                 None => session,
                 Some(why) => {
                     tracing::warn!(session = %session_id, %host, why, "request from a session that can't act");
-                    return deny(&format!(
-                        "sloppod: this session is {why}, so nothing goes out in its name.\n"
-                    ));
+                    return Checked {
+                        of: Some(of(&session)),
+                        ..refused(
+                            deny(&format!(
+                                "sloppod: this session is {why}, so nothing goes out in its name.\n"
+                            )),
+                            Verdict::Deny,
+                            &host,
+                        )
+                    };
                 }
             },
-            Ok(None) => return deny("sloppod: unknown session.\n"),
+            Ok(None) => {
+                return refused(deny("sloppod: unknown session.\n"), Verdict::Deny, &host);
+            }
             // Ours, not the request's: say so, so the agent tries again rather than giving up.
             Err(e) => {
                 tracing::error!(session = %session_id, %host, error = %e, "loading the session to authorize a request");
-                return deny_with(
-                    503,
-                    "sloppod: couldn't load the session; try again.\n",
-                    None,
+                return refused(
+                    deny_with(
+                        503,
+                        "sloppod: couldn't load the session; try again.\n",
+                        None,
+                    ),
+                    Verdict::Error,
+                    &host,
                 );
             }
         };
@@ -129,13 +209,15 @@ impl Authorizer {
         };
         let request = HttpRequest {
             method: http.method.clone(),
-            host,
+            host: host.clone(),
             path: http.path.clone(),
             headers,
             body,
             body_truncated,
         };
-        match decide(&self.state, &session, &request, destination(&check)).await {
+        let (decision, decided) =
+            decide_by(&self.state, &session, &request, destination(&check)).await;
+        let response = match decision {
             Decision::Allow {
                 set_headers,
                 remove_headers,
@@ -148,7 +230,22 @@ impl Authorizer {
                 message,
                 content_type,
             } => deny_with(status, &message, content_type.as_deref()),
+        };
+        Checked {
+            response,
+            decided,
+            session: Some(session_id),
+            of: Some(of(&session)),
+            host,
         }
+    }
+}
+
+/// The few-valued attributes of `session`, which its checks are labelled by.
+fn of(session: &db::SessionRow) -> Of {
+    Of {
+        owner: session.owner.clone(),
+        kind: sloppod_observe::telemetry::session_kind(session),
     }
 }
 
@@ -163,6 +260,16 @@ pub async fn decide(
     request: &HttpRequest,
     destination: Option<IpAddr>,
 ) -> Decision {
+    decide_by(state, session, request, destination).await.0
+}
+
+/// [`decide`], with what decided it.
+async fn decide_by(
+    state: &AppState,
+    session: &db::SessionRow,
+    request: &HttpRequest,
+    destination: Option<IpAddr>,
+) -> (Decision, Decided) {
     let host = &request.host;
     let context = session.context();
     // A link the user sent is fetched as sent (#507), unless the session reaches its host through a policy anyway.
@@ -182,31 +289,45 @@ pub async fn decide(
             .collect::<Vec<_>>(),
         Err(e) => {
             tracing::error!(session = %session.id, %host, error = %e, "loading the links the user sent");
-            return unavailable("sloppod: couldn't load the session's links; try again.\n");
+            return (
+                unavailable("sloppod: couldn't load the session's links; try again.\n"),
+                Decided::new(Verdict::Error, "link"),
+            );
         }
     };
-    let decision = if let Some(decision) = sent_links::decide(&links, request, destination) {
-        decision
+    let (decision, by) = if let Some(decision) = sent_links::decide(&links, request, destination) {
+        (decision, "link".to_owned())
     } else if let Some(policy) = state.policies.for_host(host).filter(|_| held) {
+        let name = policy.manifest().name;
         match policy.decide(&context, request).await {
-            Ok(decision) => decision,
+            Ok(decision) => (decision, name),
             Err(e) => {
                 tracing::error!(session = %session.id, %host, error = %e, "request policy failed");
-                return unavailable(format!("sloppod: the {host} policy failed: {e}\n"));
+                return (
+                    unavailable(format!("sloppod: the {host} policy failed: {e}\n")),
+                    Decided::new(Verdict::Error, name),
+                );
             }
         }
     } else if !links.is_empty() {
-        sent_links::refusal(request)
+        (sent_links::refusal(request), "link".to_owned())
     } else if state.policies.for_host(host).is_some() {
-        Decision::deny(format!(
-            "sloppod: this session holds no grant that reaches {host}.\n"
-        ))
+        (
+            Decision::deny(format!(
+                "sloppod: this session holds no grant that reaches {host}.\n"
+            )),
+            "no_grant".to_owned(),
+        )
     } else {
-        Decision::deny(format!("sloppod: no request policy for {host}.\n"))
+        (
+            Decision::deny(format!("sloppod: no request policy for {host}.\n")),
+            "no_policy".to_owned(),
+        )
     };
-    match &decision {
+    let verdict = match &decision {
         Decision::Allow { .. } => {
-            tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow")
+            tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow");
+            Verdict::Allow
         }
         Decision::Deny {
             status, message, ..
@@ -216,9 +337,10 @@ pub async fn decide(
                 session.id,
                 events::egress_denied(host, &request.method, request.path_only(), *status, message),
             );
+            Verdict::Deny
         }
-    }
-    decision
+    };
+    (decision, Decided::new(verdict, by))
 }
 
 /// A refusal that's ours, not the request's: the agent should try again rather than give up.
@@ -239,6 +361,53 @@ impl Authorization for Authorizer {
         let response = self.decide(request.into_inner()).await;
         crate::metrics::decided(matches!(response.http_response, Some(HttpResponse::Ok(_))));
         Ok(Response::new(response))
+    }
+}
+
+/// The listeners' access log: each entry's times and sizes go to the egress metrics.
+pub struct AccessLogs {
+    telemetry: Telemetry,
+}
+
+#[tonic::async_trait]
+impl AccessLogService for AccessLogs {
+    async fn stream_access_logs(
+        &self,
+        request: Request<Streaming<StreamAccessLogsMessage>>,
+    ) -> Result<Response<StreamAccessLogsResponse>, Status> {
+        let mut stream = request.into_inner();
+        let mut connections = telemetry::Connections::default();
+        let mut entries = 0usize;
+        loop {
+            match stream.message().await {
+                Ok(Some(message)) => {
+                    let Some(LogEntries::HttpLogs(logs)) = message.log_entries else {
+                        continue;
+                    };
+                    if entries == 0 {
+                        tracing::info!("a listener access-log stream opened");
+                    }
+                    entries += logs.log_entry.len();
+                    for entry in &logs.log_entry {
+                        let samples = telemetry::samples(entry, &mut connections);
+                        if tracing::enabled!(tracing::Level::DEBUG)
+                            && let Some(entry) = telemetry::describe(&samples)
+                        {
+                            tracing::debug!(%entry, "an egress request");
+                        }
+                        self.telemetry.logged(&samples);
+                    }
+                }
+                Ok(None) => {
+                    tracing::info!(entries, "a listener access-log stream ended");
+                    return Ok(Response::new(StreamAccessLogsResponse {}));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, entries, "reading the listeners' access log");
+                    return Err(e);
+                }
+            }
+        }
     }
 }
 

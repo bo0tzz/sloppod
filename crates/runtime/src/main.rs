@@ -509,7 +509,7 @@ async fn main() -> anyhow::Result<()> {
         .semantic
         .clone()
         .map(|semantic| tokio::spawn(semantic.run(state.db.clone(), state.replica)));
-    metrics::start(&state, meters);
+    metrics::start(&state, meters.clone());
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -548,7 +548,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone()));
+    let authz = tokio::spawn(authz::serve(config.authz_listen, state.clone(), meters));
     let ui = csp::ui(&config.ui_dir, config.preview_domain.as_deref());
     let app = Router::new()
         .nest("/api/v1", api::routes())
