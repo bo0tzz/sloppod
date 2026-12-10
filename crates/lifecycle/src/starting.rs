@@ -165,7 +165,24 @@ pub async fn from_grants(
 ) -> anyhow::Result<Result<Starting, String>> {
     let offered = offered(state, owner).await?;
     let app_repos = accessible_repos(state, owner).await;
-    let tokens = state.credentials.github_users(owner).await?;
+    let mut tokens = state.credentials.github_users(owner).await?;
+    // A token that doesn't reach a repository it's named for, as last read, is read again: it may have been
+    // widened on GitHub since.
+    for want in wanted {
+        let (Some(id), Some(asked)) = (&want.credential, want.params["repo"].as_str()) else {
+            continue;
+        };
+        if want.capability.trim() != capability::REPO {
+            continue;
+        }
+        if let Some(token) = tokens.iter_mut().find(|t| t.id.to_string() == *id) {
+            *token = state
+                .credentials
+                .reaching(token.clone(), asked.trim())
+                .await
+                .0;
+        }
+    }
     // A server a source offers (`{offered}`) is granted as the owner's definition following it, added if need be.
     let mut wanted = wanted.to_vec();
     let mut adoptions: Vec<Adoption> = Vec::new();

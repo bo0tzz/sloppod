@@ -270,6 +270,17 @@ pub fn token_reaches(row: &CredentialRow, wanted: &str) -> Option<String> {
     }
 }
 
+/// How long after a `github-user` token's reach was read [`Credentials::reaching`] trusts it on a miss.
+pub const REACH_FRESH_FOR: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
+/// When a `github-user` token's reach was last read from GitHub: when it was refreshed, or else added.
+fn reach_read_at(token: &CredentialRow) -> DateTime<Utc> {
+    token
+        .config("checked_at")
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map_or(token.created_at, |at| at.with_timezone(&Utc))
+}
+
 /// Whether a token is one a `github-user` credential can hold: a fine-grained one, which can be narrowed to
 /// repositories, and not a classic one, which reaches everything its user can.
 fn user_token_shape(token: &str) -> Result<(), &'static str> {
@@ -400,23 +411,10 @@ impl Credentials {
                 if let Err(why) = user_token_shape(&secret) {
                     return Ok(Err(Invalid(why.into())));
                 }
-                let token = match sloppod_github::inspect_user_token(
-                    &self.http,
-                    sloppod_github::API,
-                    &secret,
-                )
-                .await?
-                {
-                    Ok(token) => token,
-                    Err(why) => return Ok(Err(Invalid(why))),
-                };
-                serde_json::json!({
-                    "login": token.login,
-                    "expires_at": token.expires_at.map(|at| at.to_rfc3339()),
-                    "repositories": token.repositories,
-                    "writable": token.writable,
-                    "more_repositories": token.more_repositories,
-                })
+                match self.inspect_user_token(&secret).await? {
+                    Ok(config) => config,
+                    Err(why) => return Ok(Err(why)),
+                }
             }
             ENDPOINT => {
                 let url = config("url").trim_end_matches('/');
@@ -975,6 +973,99 @@ impl Credentials {
         self.owned(owner, GITHUB_USER, id).await
     }
 
+    /// Asks GitHub whose a `github-user` token is, when it expires and what it reaches, as the credential's config.
+    async fn inspect_user_token(&self, token: &str) -> anyhow::Result<Result<Value, Invalid>> {
+        Ok(
+            match sloppod_github::inspect_user_token(&self.http, &self.github_api, token).await? {
+                Ok(token) => Ok(serde_json::json!({
+                    "login": token.login,
+                    "expires_at": token.expires_at.map(|at| at.to_rfc3339()),
+                    "repositories": token.repositories,
+                    "writable": token.writable,
+                    "more_repositories": token.more_repositories,
+                    "checked_at": Utc::now().to_rfc3339(),
+                })),
+                Err(why) => Err(Invalid(why)),
+            },
+        )
+    }
+
+    /// Reads again from GitHub what one of the owner's GitHub tokens reaches, and keeps it on the same credential, so
+    /// the grants naming it see it. `None` if it isn't one of theirs; `Some(Err(_))` if GitHub refuses the token, which
+    /// leaves the credential as it was.
+    pub async fn refresh_github_user(
+        &self,
+        owner: &str,
+        id: Uuid,
+    ) -> anyhow::Result<Option<Result<CredentialRow, Invalid>>> {
+        let Some(row) = self.github_user(owner, &id.to_string()).await? else {
+            return Ok(None);
+        };
+        let secret = self.vault.decrypt_string(&row.secret)?;
+        let config = match self.inspect_user_token(&secret).await? {
+            Ok(config) => config,
+            Err(why) => return Ok(Some(Err(why))),
+        };
+        let row: Option<CredentialRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "update credentials set config = $3 where id = $1 and owner = $2 and kind = $4 returning {COLUMNS}"
+        )))
+        .bind(id)
+        .bind(owner)
+        .bind(&config)
+        .bind(GITHUB_USER)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row.map(Ok))
+    }
+
+    /// One of the owner's GitHub tokens, by id, with the repository it reaches that's `wanted`, if it does (see
+    /// [`Credentials::reaching`]).
+    pub async fn github_user_reaching(
+        &self,
+        owner: &str,
+        id: &str,
+        wanted: &str,
+    ) -> sqlx::Result<Option<(CredentialRow, Option<String>)>> {
+        let Some(token) = self.github_user(owner, id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.reaching(token, wanted).await))
+    }
+
+    /// `token`, with the repository it reaches that's `wanted` ([`token_reaches`]), if it does. One it doesn't is read
+    /// again from GitHub first, since it may have been widened there since it was read, unless it was read within
+    /// [`REACH_FRESH_FOR`]: a session naming a repository the token doesn't reach can't have GitHub asked at every try.
+    /// A failed read leaves the token as it was.
+    pub async fn reaching(
+        &self,
+        token: CredentialRow,
+        wanted: &str,
+    ) -> (CredentialRow, Option<String>) {
+        if let Some(repo) = token_reaches(&token, wanted) {
+            return (token, Some(repo));
+        }
+        if !sloppod_contracts::is_repo_name(wanted)
+            || reach_read_at(&token) > Utc::now() - REACH_FRESH_FOR
+        {
+            return (token, None);
+        }
+        match self.refresh_github_user(&token.owner, token.id).await {
+            Ok(Some(Ok(fresh))) => {
+                let repo = token_reaches(&fresh, wanted);
+                (fresh, repo)
+            }
+            Ok(Some(Err(why))) => {
+                tracing::info!(credential = %token.id, "GitHub refused a token on reading its reach again: {why}");
+                (token, None)
+            }
+            Ok(None) => (token, None),
+            Err(e) => {
+                tracing::warn!(credential = %token.id, "reading a token's reach again: {e:#}");
+                (token, None)
+            }
+        }
+    }
+
     pub async fn memini(
         &self,
         owner: &str,
@@ -1388,6 +1479,110 @@ mod tests {
             .filter(|r| r.is_default)
             .map(|r| r.name)
             .collect()
+    }
+
+    #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]
+    async fn a_github_token_s_reach_is_read_again_when_it_misses(db: PgPool) {
+        let api = sloppod_github::tests::user_github(3).await;
+        let credentials = credentials(db.clone()).await.with_github_api(Some(api));
+        let token = credentials
+            .create(
+                "dev",
+                NewCredential {
+                    kind: GITHUB_USER.into(),
+                    name: "mine".into(),
+                    config: Default::default(),
+                    secret: "github_pat_good".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token.config["repositories"].as_array().unwrap().len(), 3);
+        // As if it was read before octo/r1 and octo/r2 were added to it on GitHub.
+        let narrow = async |read_ago: chrono::TimeDelta| {
+            sqlx::query(
+                "update credentials set config = config || jsonb_build_object('repositories', \
+                 jsonb_build_array('octo/r0'), 'checked_at', $2::text) where id = $1",
+            )
+            .bind(token.id)
+            .bind((Utc::now() - read_ago).to_rfc3339())
+            .execute(&db)
+            .await
+            .unwrap();
+        };
+        let id = token.id.to_string();
+
+        narrow(chrono::TimeDelta::minutes(5)).await;
+        let (fresh, reached) = credentials
+            .github_user_reaching("dev", &id, "octo/R2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reached.as_deref(), Some("octo/r2"));
+        assert_eq!(
+            fresh.id, token.id,
+            "kept in place, so its grants still name it"
+        );
+        assert_eq!(fresh.config["repositories"].as_array().unwrap().len(), 3);
+        assert_eq!(fresh.config["login"], "octo");
+
+        // Read within the last minute: a miss is trusted, rather than GitHub asked at every try.
+        narrow(chrono::TimeDelta::seconds(10)).await;
+        let (_, reached) = credentials
+            .github_user_reaching("dev", &id, "octo/r2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reached, None);
+
+        narrow(chrono::TimeDelta::minutes(5)).await;
+        let (_, reached) = credentials
+            .github_user_reaching("dev", &id, "octo/r9")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reached, None, "read again, and still not reached");
+
+        assert!(
+            credentials
+                .refresh_github_user("other", token.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "not another owner's"
+        );
+        let refreshed = credentials
+            .refresh_github_user("dev", token.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refreshed.config["repositories"].as_array().unwrap().len(),
+            3
+        );
+
+        // A token GitHub refuses now is left as it was.
+        sqlx::query("update credentials set secret = $2 where id = $1")
+            .bind(token.id)
+            .bind(credentials.vault.encrypt(b"github_pat_revoked").unwrap())
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            credentials
+                .refresh_github_user("dev", token.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        let kept = credentials.get("dev", token.id).await.unwrap().unwrap();
+        assert_eq!(
+            kept.config["repositories"],
+            refreshed.config["repositories"]
+        );
     }
 
     #[sqlx::test(migrator = "sloppod_db::db::MIGRATOR")]

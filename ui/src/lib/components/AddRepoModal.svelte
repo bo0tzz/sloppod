@@ -2,10 +2,11 @@
   import { Alert, Button, Field, Input, LoadingSpinner, ModalBody, ModalFooter, Select, Text } from '@immich/ui';
   import Dialog from './Dialog.svelte';
   import RepoPicker from './RepoPicker.svelte';
-  import { offeredRepositories } from '#lib/repos.ts';
+  import type { TokenChoice } from './StartingCard.svelte';
+  import { offeredRepositories, refreshedToken, tokenChoice, withToken } from '#lib/repos.ts';
   import { mdiSourceRepository } from '@mdi/js';
   import { onMount } from 'svelte';
-  import { api, type GitHubUserConfig, type Session } from '#lib/api.ts';
+  import { api, type Session } from '#lib/api.ts';
 
   let {
     session,
@@ -18,7 +19,7 @@
   const form = 'add-repository';
 
   let repos = $state<string[] | null>(null);
-  let tokens = $state<{ id: string; label: string; repositories: string[]; writable?: string[]; more: boolean }[]>([]);
+  let tokens = $state<TokenChoice[]>([]);
   let actAs = $state(APP);
   let repo = $state<string>();
   let typed = $state('');
@@ -55,18 +56,7 @@
     api
       .listCredentials()
       .then((credentials) => {
-        tokens = credentials
-          .filter((credential) => credential.kind === 'github-user')
-          .map((credential) => {
-            const config = credential.config as unknown as GitHubUserConfig;
-            return {
-              id: credential.id,
-              label: `${config.login} (${credential.name})`,
-              repositories: config.repositories,
-              writable: config.writable,
-              more: config.more_repositories,
-            };
-          });
+        tokens = credentials.filter((credential) => credential.kind === 'github-user').map(tokenChoice);
       })
       .catch(() => {});
     try {
@@ -106,9 +96,11 @@
       <Text color="muted" size="small">The session gets write access to its own branch in the repository.</Text>
       {#if tokens.length > 0}
         <Field label="Act as">
-          <Select options={identities} bind:value={actAs} onChange={() => {
+          <Select options={identities} bind:value={actAs} onChange={(value) => {
               repo = undefined;
               typed = '';
+              // It may reach repositories now that it didn't when it was last read.
+              if (value !== APP) void refreshedToken(value).then((fresh) => (tokens = withToken(tokens, fresh)));
             }} />
         </Field>
         {#if token}

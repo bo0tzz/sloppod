@@ -954,7 +954,7 @@ export type Credential = {
   created_at: string;
 };
 
-/** What the runtime learned of a GitHub token when it was added. */
+/** What the runtime learned of a GitHub token when it was added, or last read it again. */
 export type GitHubUserConfig = {
   login: string;
   expires_at: string | null;
@@ -1329,6 +1329,8 @@ export const api = {
   createCredential: (body: NewCredential) => call<Credential>('POST', '/credentials', body),
   makeDefaultCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/default`, {}),
   deleteCredential: (id: string) => call<void>('DELETE', `/credentials/${encodeURIComponent(id)}`),
+  /** Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential. */
+  refreshCredential: (id: string) => call<Credential>('POST', `/credentials/${encodeURIComponent(id)}/refresh`, {}),
   setWebhookSecret: (id: string, secret: string | null) =>
     call<Credential>('PUT', `/credentials/${encodeURIComponent(id)}/webhook-secret`, { secret }),
   setRead: (session: string, seq: number) =>

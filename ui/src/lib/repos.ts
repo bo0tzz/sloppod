@@ -1,4 +1,6 @@
 import type { RepoOption } from './components/RepoPicker.svelte';
+import type { TokenChoice } from './components/StartingCard.svelte';
+import { api, type Credential, type GitHubUserConfig } from './api.ts';
 
 /**
  * What a token's repositories come to in a picker (#352): the ones it can push to first, then the rest, each in name
@@ -26,4 +28,29 @@ export function boardHref(repo: string): string {
 export function branchHref(repo: string, branch: string): string {
   const path = (value: string) => value.split('/').map(encodeURIComponent).join('/');
   return `https://github.com/${path(repo)}/tree/${path(branch)}`;
+}
+
+/** One of the user's GitHub tokens (`github-user`) as a repository picker offers it. */
+export function tokenChoice(credential: Credential): TokenChoice {
+  const config = credential.config as unknown as GitHubUserConfig;
+  return {
+    id: credential.id,
+    label: `${config.login} (${credential.name})`,
+    repositories: config.repositories,
+    writable: config.writable,
+    more: config.more_repositories,
+  };
+}
+
+/**
+ * One of the user's GitHub tokens read again from GitHub, which may have given it repositories since it was last read;
+ * null if that fails, when what was read before stands.
+ */
+export async function refreshedToken(id: string): Promise<TokenChoice | null> {
+  return api.refreshCredential(id).then(tokenChoice, () => null);
+}
+
+/** `tokens` with `fresh` in place of the one it's a newer read of. */
+export function withToken(tokens: TokenChoice[], fresh: TokenChoice | null): TokenChoice[] {
+  return fresh ? tokens.map((token) => (token.id === fresh.id ? fresh : token)) : tokens;
 }

@@ -343,9 +343,12 @@ pub async fn reach_warning(
     }
     let repo = grant.param("repo")?;
     match grant.param("credential") {
-        Some(credential) => match credentials.github_user(owner, credential).await {
-            Ok(Some(token)) if crate::credentials::token_reaches(&token, repo).is_some() => None,
-            Ok(Some(token)) => Some(format!(
+        Some(credential) => match credentials
+            .github_user_reaching(owner, credential, repo)
+            .await
+        {
+            Ok(Some((_, Some(_)))) => None,
+            Ok(Some((token, None))) => Some(format!(
                 "the GitHub token {} it acts with on {repo} doesn't reach it, so git and GitHub's API there will be \
                  refused",
                 token.name

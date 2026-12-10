@@ -105,6 +105,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/credentials/{id}/default", post(default_credential))
         .route("/credentials/{id}/webhook-secret", put(set_webhook_secret))
+        .route("/credentials/{id}/refresh", post(refresh_credential))
         .route("/quotas", get(list_quotas))
         .route("/spend", get(get_spend))
         .route(
@@ -567,13 +568,13 @@ async fn add_repo_as(
     branches: Option<&str>,
 ) -> ApiResult<Json<sloppod_protocol::api::Session>> {
     crate::github::names::writable_repo_params(wanted, id, branches).map_err(bad_request)?;
-    let row = state
+    let (row, repo) = state
         .credentials
-        .github_user(user, credential)
+        .github_user_reaching(user, credential, wanted)
         .await?
         .ok_or_else(|| bad_request("that isn't one of your GitHub tokens"))?;
-    let repo = crate::credentials::token_reaches(&row, wanted)
-        .ok_or_else(|| bad_request(format!("the token {} doesn't reach {wanted}", row.name)))?;
+    let repo =
+        repo.ok_or_else(|| bad_request(format!("the token {} doesn't reach {wanted}", row.name)))?;
     let session = db::get_session(&state.db, id)
         .await?
         .ok_or_else(not_found)?;
@@ -1816,6 +1817,20 @@ async fn default_credential(
         .await?
         .ok_or_else(not_found)?;
     Ok(Json(row.to_api()))
+}
+
+/// Reads again from GitHub what one of the user's GitHub tokens reaches, keeping the credential, so a repository it
+/// was given since can be granted with it.
+async fn refresh_credential(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    match state.credentials.refresh_github_user(&user, id).await? {
+        Some(Ok(row)) => Ok(Json(row.to_api())),
+        Some(Err(invalid)) => Err(bad_request(invalid.0)),
+        None => Err(not_found()),
+    }
 }
 
 #[derive(Deserialize)]
