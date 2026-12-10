@@ -423,7 +423,9 @@ fn pgrep_wait(commands: &[Simple]) -> Option<String> {
 /// `pgrep -f` anywhere in an `until`/`while` loop, anywhere: its condition (which `&&`, `||` and `!` split into
 /// several simple commands) or its body.
 fn loop_wait(commands: &[Simple]) -> Option<String> {
-    let mut depth = 0usize;
+    // The open loops, innermost last: whether each is an `until`/`while`. `for` and `select` are tracked only so
+    // their `done` closes them; they run a fixed list, so a lookup in one isn't a wait.
+    let mut open: Vec<bool> = Vec::new();
     let in_loop = commands.iter().any(|c| {
         // A loop can open after another keyword in the same simple command (`then while …`, `do for …`).
         let opener = c
@@ -431,12 +433,14 @@ fn loop_wait(commands: &[Simple]) -> Option<String> {
             .iter()
             .find(|w| !matches!(w.as_str(), "then" | "do" | "else" | "{" | "!" | "time"))
             .map(String::as_str);
-        if matches!(opener, Some("until" | "while" | "for" | "select")) {
-            depth += 1;
+        match opener {
+            Some("until" | "while") => open.push(true),
+            Some("for" | "select") => open.push(false),
+            _ => {}
         }
-        let inside = depth > 0 && pgrep_f(&c.words);
+        let inside = open.contains(&true) && pgrep_f(&c.words);
         if c.words.first().is_some_and(|w| w == "done") {
-            depth = depth.saturating_sub(1);
+            open.pop();
         }
         inside
     });
@@ -650,6 +654,10 @@ mod tests {
         assert_eq!(bash("pgrep -af server"), None);
         assert_eq!(
             bash("while read l; do echo $l; done < f; pgrep -af server"),
+            None
+        );
+        assert_eq!(
+            bash("for p in cargo rustc; do pgrep -af \"$p\"; done"),
             None
         );
         assert_eq!(
