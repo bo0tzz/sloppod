@@ -2131,7 +2131,7 @@ async fn a_session_asks_for_a_host_for_itself_or_all_its_owners_sessions(db: PgP
             .into_iter()
             .map(|h| h.host)
             .collect();
-        crate::grants::direct_hosts(&context, &["crates.io".to_owned()], &owner, &reserved)
+        crate::grants::direct_hosts(&context, &["crates.io".to_owned()], &owner, reserved)
     };
     let ask = |host: &str| {
         let args = json!({"capability": "host", "params": {"host": host}, "reason": "cloning"});

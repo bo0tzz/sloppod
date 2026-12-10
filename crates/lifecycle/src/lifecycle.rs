@@ -2256,7 +2256,7 @@ mod tests {
             let spec = super::egress_spec(
                 &session,
                 policies.hosts_for(&context),
-                crate::grants::direct_hosts(&context, &direct, &owner, &policies.hosts()),
+                crate::grants::direct_hosts(&context, &direct, owner, &policies.hosts()),
                 Vec::new(),
             );
             (spec.intercepted_hosts, spec.direct_hosts)
