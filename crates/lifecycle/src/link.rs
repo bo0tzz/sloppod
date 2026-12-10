@@ -536,6 +536,12 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             if let Some(notice) = restart_notice {
                 state.hub.notify(session_id, notice).await;
             }
+            // Read again now the link is attached: a change of grants before it isn't in the row read above, and one
+            // after it asks the supervisor for a fresh launch (`RetryLaunch`).
+            let session = match db::get_session(&state.db, session_id).await {
+                Ok(Some(fresh)) => fresh,
+                _ => session.clone(),
+            };
             let context = agent_context(&state, &session).await;
             match launch_for(
                 &state,
@@ -733,15 +739,18 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
                     );
                 }
             }
-            FromSupervisor::Error { message } => {
-                tracing::error!(session = %session_id, %message, "supervisor error");
-                agent_failed(
-                    &state,
-                    session_id,
-                    "The session's pod couldn't start the agent",
-                    &message,
-                )
-                .await;
+            FromSupervisor::Error {
+                message,
+                retry_in_secs,
+            } => {
+                tracing::error!(session = %session_id, %message, ?retry_in_secs, "supervisor error");
+                // The supervisor's status that follows says when it tries next; the notice is only news once.
+                let title = if retry_in_secs.is_some() {
+                    "The session's pod couldn't start the agent yet; it keeps trying"
+                } else {
+                    "The session's pod couldn't start the agent"
+                };
+                agent_failed(&state, session_id, title, &message).await;
             }
             FromSupervisor::Commands { running, lines } => {
                 state

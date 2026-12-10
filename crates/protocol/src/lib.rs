@@ -1208,6 +1208,10 @@ pub mod link {
         Restart,
         /// Report the checkouts' state now (`Checkouts`, with `requested`), e.g. as a turn ends (ADR 25).
         ReportCheckouts,
+        /// Preparing the pod failed and the supervisor waits to try again (`Error::retry_in_secs`): relink now for a
+        /// fresh launch, tried at once and from the shortest wait again; e.g. as the user sent a message or the grants
+        /// changed. Older supervisors ignore it.
+        RetryLaunch,
         /// Who the session's commits are by now, e.g. after its grants changed; for a supervisor that said
         /// `git_identities`.
         GitIdentities(GitIdentities),
@@ -1292,6 +1296,10 @@ pub mod link {
         },
         Error {
             message: String,
+            /// Preparing the pod failed, and the supervisor tries again on this link in this many seconds, waiting
+            /// longer each time an attempt gets no further than before; older supervisors drop the link instead.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            retry_in_secs: Option<u64>,
         },
         /// How much of the workspace volume is used, and its size, in bytes; sent every [`DISK_EVERY`] (#455).
         Disk {
