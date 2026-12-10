@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use sloppod_contracts::{
-    AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, NeededCredential, RepoGrant,
-    SessionRole, TelemetryContext, capability,
+    AgentAdapter, AgentContext, AgentFile, AgentLaunch, Manifest, MetricExport, NeededCredential,
+    RepoGrant, SessionRole, TelemetryContext, capability,
 };
 use sloppod_protocol::link::RUNTIME_INFO;
 
@@ -726,6 +726,24 @@ fn toml_string(s: &str) -> String {
     Value::String(s.to_owned()).to_string()
 }
 
+/// The metrics of Codex's that the runtime passes on: what its turns cost in tokens and time, and its model, tool and
+/// MCP calls. It exports some 170 more about its own workings, mostly histograms whose many buckets each became a
+/// series of every session's: 12,000 series a review session, half the store's.
+const CODEX_METRICS: &[&str] = &[
+    "codex.api_request",
+    "codex.api_request.duration_ms",
+    "codex.conversation.turn.count",
+    "codex.mcp.call",
+    "codex.mcp.call.duration_ms",
+    "codex.tool.call",
+    "codex.tool.call.duration_ms",
+    "codex.turn.e2e_duration_ms",
+    "codex.turn.token_usage",
+    "codex.turn.tool.call",
+    "codex.turn.ttfm.duration_ms",
+    "codex.turn.ttft.duration_ms",
+];
+
 /// No sandbox or approvals inside the pod: like Claude Code's auto mode, the pod and its grants are the boundary.
 const CODEX_MODE: &str = "agent-full-access";
 
@@ -755,6 +773,15 @@ impl AgentAdapter for Codex {
             "{}/.agents/skills",
             crate::placement::home_dir(workdir)
         ))
+    }
+
+    /// Their histograms' sums and counts are enough to read averages and totals by.
+    fn exported_metric(&self, name: &str) -> MetricExport {
+        if CODEX_METRICS.contains(&name) {
+            MetricExport::Totals
+        } else {
+            MetricExport::Dropped
+        }
     }
 
     fn launch(&self, context: &AgentContext) -> AgentLaunch {

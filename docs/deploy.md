@@ -197,7 +197,8 @@ What happens to each (checked on 2026-12-10, against #755 and the migrations up 
   So an old runtime works with a newer supervisor, and a new one with an older supervisor.
 - **Helm.**
   `helm rollback` (and Flux's `rollback` remediation, which uses it) applies the earlier revision's manifests.
-  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port. (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
+  It deletes resources that only the newer revision has, such as #755's headless `-peers` Service, and puts back removed fields, such as the main Service's `authz` port.
+  (#757 replaced `-peers` with the ClusterIP Service `<release>-authz`, so a rollback across #757 swaps those two.)
   Nothing in the chart is `helm.sh/resource-policy: keep`.
   If the rolled-back runtime never gets ready, the rollback fails too, so Flux's remediation doesn't help with the migration problem above.
 - **Rolling forward again** after a rollback works: the newer release's migrations are already recorded, so nothing runs twice.
@@ -525,6 +526,7 @@ embeddings:
 ## Telemetry
 
 Sessions' agents can export their own OpenTelemetry ([#487](https://github.com/bo0tzz/sloppod/issues/487)): Claude Code's metrics (`claude_code.token.usage`, `cost.usage`, `active_time.total` and others), its events as logs (`api_request`, `tool_result` and others) and, in its beta, traces; Codex's metrics only, since its log events (`codex.tool_result`) carry tool arguments and output whatever its settings say, and its spans may too.
+Of Codex's metrics the runtime passes on only those about its turns, model requests and tool and MCP calls (`codex.turn.token_usage`, `codex.api_request`, `codex.tool.call` and a few more), and of its histograms only their sums and counts: it exports some 170 more about its own workings, mostly histograms with many buckets, which came to 12,000 series a review session.
 Give the chart an OTLP/HTTP URL for each signal to collect, e.g. the Victoria stack's, each of which takes OTLP directly:
 
 ```yaml
@@ -599,6 +601,8 @@ Those that end something that took a while also record it in `sloppod.event.dura
 | `sloppod.quota.fell_back`: a session moved to another account because its own hit the usage limit | `sloppod.credential.kind`, `.from`, `.to` (the accounts' ids) |
 | `sloppod.quota.reset`: one of an account's quota windows started over, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.window` (`five_hour`, `seven_day`, …) |
 | `sloppod.quota.limited`, `.unlimited`: the provider started or stopped refusing an account, about the account rather than a session | `sloppod.credential.id`, `.kind`, `.owner`, `.name`, `sloppod.quota.why` (`reported` by a usage report, `failed_turn` for a turn that failed on the limit, or `reset` when the limit's end passed), `.resets_at` |
+| `sloppod.runtime.started`: the runtime started, about no session; the dashboards mark it as a deploy | `sloppod.replica.id` (new at each start, so each start is counted on its own), `sloppod.version` (when the build has one), `sloppod.prompt.session`, `.tools`, `.judge`, `.review` (the hashes of the texts it gives agents) |
+| `sloppod.egress.denied`: a request from a session that the authorizer refused by its decision (a grant, a policy, a link the user sent); not one from a session that is stopped, parked or unknown, nor one answered 503 because the decision failed | `sloppod.egress.host`, `.method`, `.status`, and on the event only `.path` and `.reason` (what the agent was told) |
 
 The quota events are seen where the runtime already looks: a limit starting or ending when a report of it is kept, and a reset when it passes, which the runtime wakes for to update the usage meters.
 A reset that passes while the runtime is down isn't recorded, nor is one of a window no report has told the runtime of; a limit nobody said the end of ends, as far as the runtime knows, when it tries the account again ([#252](https://github.com/bo0tzz/sloppod/issues/252)).
@@ -668,10 +672,12 @@ telemetry:
 
 - **sloppod: Spend**: Claude Code's estimated cost and tokens by owner, model and session kind, the sessions that spent most, cost per merged pull request, and each account's quota windows, sessions in a turn and refusals, and each autopilot run's pace over time (rate, others, need, target, slots taken).
 - **sloppod: Work**: cost, tokens and sessions by work item, next to its review rounds, checks and merges; one item followed by its id; the pull requests merged, with the session that proposed them; models compared on real work (cost per merge, share of proposals merged, review rounds per proposal, first rounds passed, sub-sessions' reviews passed, nudges per judged turn, and review findings by severity), by `sloppod.model` and session kind; a session's turns and the questions it asked the user (how long it waited on them) as traces; and autopilot runs that stopped.
-- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes.
+- **sloppod: Health**: the turn-end judge's verdicts, nudges and misfires by its version, review rounds and findings by the reviewer's version, proposals made, decided and carried out and how long that took, pull requests' checks (passed, failed, flaky) and merges, and sessions parking, waking, restarting, waiting for room and growing their volumes, and the requests sessions were denied, by host.
 
 Each marks the quota events on its graphs as annotations, so spend and pacing can be read against them: an account's limit starting and ending (red), a session falling back to another account (orange), and, off by default since a five-hour window starts over often, windows resetting (blue; turn it on in the dashboard's annotation toggles).
 They're read from the counts in `sloppod.events`, a minute at a time, with the account and window in the text.
+Each also marks the runtime starting (purple), titled with its version and listing the prompts' hashes, so a change in what agents are told can be read as before and after.
+Denied egress is a panel on the health dashboard, by host, rather than an annotation, since denials come in bursts.
 
 Each is a ConfigMap for the sidecar, with data sources picked in the dashboard: a Prometheus one on VictoriaMetrics, a VictoriaLogs one (the `victoriametrics-logs-datasource` plugin) for the tables read from events, and a Jaeger one on VictoriaTraces (`http://victoria-traces.monitoring.svc:10428/select/jaeger`) for traces.
 Spend by work item counts a session under the items linked when its agent started, so an item linked later misses that session's spend before then.
