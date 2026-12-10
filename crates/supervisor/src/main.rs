@@ -674,7 +674,7 @@ async fn run(
                 let _ = send(&mut sink, &FromSupervisor::Disk { used, size }).await;
             }
             // And of the checkouts, which the runtime keeps to decide whether the session can be archived (ADR 25).
-            // Before the transcript, whose sync can be long, so the grace period ending cuts off only that.
+            // Before the transcript, whose sync can be long, so the report doesn't wait on it.
             let report = checkouts::message(&a.env, &args.workdir, false, true).await;
             let _ = send(&mut sink, &report).await;
             sync_transcript(&a.transcript_dir, &mut a.synced, &mut sink).await;

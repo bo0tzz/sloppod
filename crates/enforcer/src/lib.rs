@@ -385,38 +385,23 @@ fn dns_rules(egress: &EgressSpec, cluster_domain: &str) -> Vec<Value> {
         .chain(&egress.direct_hosts)
         .chain(&egress.linked_hosts)
         .map(|h| fqdn_selector(h))
-        .chain([cluster_names(cluster_domain)])
+        .chain([json!({"matchPattern": format!("**.{cluster_domain}")})])
         .collect()
-}
-
-fn cluster_names(cluster_domain: &str) -> Value {
-    json!({"matchPattern": format!("**.{cluster_domain}")})
-}
-
-/// Looking up `names` through cluster DNS.
-fn dns_rule(names: Vec<Value>) -> Value {
-    json!({
-        "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
-        "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": names}}],
-    })
 }
 
 /// Marks a session's policy as a release's fence rather than what `apply` makes.
 const FENCE_LABEL: &str = "sloppod.dev/fence";
 
-/// A stopping session's fence: no egress but to the runtime and cluster DNS, so the supervisor's last messages (the
-/// checkout report, the transcript's tail) still arrive; and no listener to redirect to.
+/// A stopping session's fence: no egress but to the runtime, so the supervisor's last messages on the link it has
+/// open (the checkout report, the transcript's tail) still arrive; and no listener to redirect to. No DNS: the
+/// runtime refuses a stopping session's new link anyway.
 fn fence_policy(
     session_id: &str,
     pod_labels: &BTreeMap<String, String>,
     runtime_labels: &[(String, String)],
     runtime_port: u16,
-    cluster_domain: &str,
 ) -> Value {
-    let rules = vec![
-        dns_rule(vec![cluster_names(cluster_domain)]),
-        runtime_rule(runtime_labels, runtime_port),
-    ];
+    let rules = vec![runtime_rule(runtime_labels, runtime_port)];
     let mut policy = session_policy(session_id, pod_labels, "egress", rules);
     policy["metadata"]["labels"][FENCE_LABEL] = json!("true");
     policy
@@ -532,7 +517,10 @@ impl Enforcer for Cilium {
         self.patch_listener(id, &listener(owner.as_deref())).await?;
         let fqdns = |hosts: &[String]| hosts.iter().map(|h| fqdn_selector(h)).collect::<Vec<_>>();
         let mut rules = vec![
-            dns_rule(dns_rules(egress, &self.cluster_domain)),
+            json!({
+                "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
+                "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": dns_rules(egress, &self.cluster_domain)}}],
+            }),
             runtime_rule(&self.runtime_labels, self.runtime_port),
             json!({
                 "toFQDNs": fqdns(&[egress.intercepted_hosts.as_slice(), &egress.linked_hosts].concat()),
@@ -570,7 +558,6 @@ impl Enforcer for Cilium {
             pod_labels,
             &self.runtime_labels,
             self.runtime_port,
-            &self.cluster_domain,
         );
         self.patch_policy(session_id, fence).await?;
         gone_or_deleted(
@@ -786,7 +773,7 @@ mod tests {
     fn fence(session_id: &str) -> Value {
         let labels = BTreeMap::from([("sloppod.dev/session".to_owned(), session_id.to_owned())]);
         let runtime = [("app.kubernetes.io/name".to_owned(), "sloppod".to_owned())];
-        fence_policy(session_id, &labels, &runtime, 8080, "cluster.local")
+        fence_policy(session_id, &labels, &runtime, 8080)
     }
 
     #[test]
@@ -799,15 +786,10 @@ mod tests {
             "s1"
         );
         assert_eq!(spec["enableDefaultDeny"]["egress"], true);
-        // Its supervisor's link stays open, so its last report as it stops arrives (and, if the link dropped, it can
-        // look the runtime's Service up again).
+        // Its supervisor's link stays open, so its last report as it stops arrives.
         assert_eq!(
             spec["egress"],
             json!([
-                {
-                    "toEndpoints": [{"matchLabels": {"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s-app": "kube-dns"}}],
-                    "toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}], "rules": {"dns": [{"matchPattern": "**.cluster.local"}]}}],
-                },
                 {
                     "toEndpoints": [{"matchLabels": {"app.kubernetes.io/name": "sloppod"}}],
                     "toPorts": [{"ports": [{"port": "8080", "protocol": "TCP"}]}],
