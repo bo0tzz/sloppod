@@ -3102,7 +3102,8 @@ pub async fn replace_branch_grant(
         == 1)
 }
 
-/// Another session that holds a live grant of `branch` on `repo` and isn't archived, if one does: where sessions name
+/// Another session that holds a live grant of `branch` on `repo`, can still push there (a live writable grant of `repo`)
+/// and isn't archived, if one does: where sessions name
 /// their own branches, a branch is one session's (ADR 2, 2026-12-10). With `named` (the asking session names its
 /// branches there) any holder counts; otherwise only one that names its branches there, whose branch it is. A
 /// session's parent or child doesn't count, so a parent can be granted the branch its sub-session reports its work on.
@@ -3119,9 +3120,9 @@ pub async fn branch_holder(
          and g.params->>'branch' = $3 and (g.expires_at is null or g.expires_at > now()) \
          and s.archived_at is null and s.parent_id is distinct from $1 \
          and s.id is distinct from (select parent_id from sessions where id = $1) \
-         and ($4 or exists (select 1 from session_grants r where r.session_id = g.session_id \
-           and r.capability = 'repo' and lower(r.params->>'repo') = lower($2) and r.params->>'branches' = 'named' \
-           and (r.expires_at is null or r.expires_at > now()))) \
+         and exists (select 1 from session_grants r where r.session_id = g.session_id \
+           and r.capability = 'repo' and lower(r.params->>'repo') = lower($2) and r.params->>'access' = 'rw' \
+           and (r.expires_at is null or r.expires_at > now()) and ($4 or r.params->>'branches' = 'named')) \
          order by g.session_id limit 1",
     )
     .bind(session)

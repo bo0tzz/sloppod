@@ -293,6 +293,20 @@ mod tests {
         let s = session(vec![named.clone(), alongside, feat, stray]);
         assert!(s.names_branches("O/R"));
         assert!(!s.names_branches("o/mine"));
+        // The mode is the writable grant's, not that of an older read-only one, either way round.
+        let narrowed = |branches: Option<&str>| {
+            let mut params = writable_repo_params("o/r", id, branches).unwrap();
+            params["access"] = json!("ro");
+            Grant::new(capability::REPO, params)
+        };
+        let s2 = session(vec![narrowed(None), named.clone()]);
+        assert!(s2.names_branches("o/r"));
+        let plain = Grant::new(
+            capability::REPO,
+            writable_repo_params("o/r", id, None).unwrap(),
+        );
+        assert!(!session(vec![narrowed(Some(NAMED_BRANCHES)), plain]).names_branches("o/r"));
+        assert!(!session(vec![narrowed(Some(NAMED_BRANCHES))]).names_branches("o/r"));
         assert_eq!(
             may_push(&s, "o/r", "feat/x"),
             Some(MayPush { force: false })

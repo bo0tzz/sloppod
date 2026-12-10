@@ -1991,6 +1991,7 @@ The agent reaches them through its supervisor, which serves them on localhost an
     The `subsessions` grant, which lets a session start sub-sessions of its own, is the exception: a child doesn't get it unless the parent names it in `grants` or passes `may_spawn: true` (#495), so a tree's fan-out stays the parent's to coordinate.
     The `history` grant (below) is the same: a child gets it only when the parent names it in `grants`.
     So is `branch`: the branches granted to the parent, such as someone else's pull request, reach a child only when the parent names `branch`.
+    On a repository where the session names its own branches, none of the parent's branches reach the child, `branch` named or not: the child asks for its own with `request_grant`.
     Without it, the child is told to ask its parent with `message_session` if its work should be split; with it, to use it rarely, only when a split clearly pays for itself, and to name a `model`.
     The tool is offered only to a session holding the grant, which every top-level session starts with and the user can grant or revoke like any other.
     Its model is `model` if given, else the user's `sub_session_model` setting (above): by default the agent's cheaper model, Sonnet for Claude Code; the answer names it.
@@ -1998,6 +1999,7 @@ The agent reaches them through its supervisor, which serves them on localhost an
     Either way the copy carries nothing of the parent's: before its agent starts, the child's supervisor puts the checkout on the child's own branch from the parent's pushed head, without the parent's uncommitted or untracked files or its stashes, and clears what the parent left of its agent state, transcripts and keys; a running parent's workspace is flushed to disk before it's cloned, and a copy missing objects anyway is mended or cloned afresh (#512).
     A clone that never provisions is replaced by a fresh volume a couple of minutes in, and the child is told.
     It works in `repo`, one the session can push to (by default the session's), on `<session branch>-<first 8 of its id>`, which starts from the session branch as pushed (from the default branch if it isn't pushed yet).
+    Where the session names its own branches there, the child has no branch of its own to start with: its checkout is detached at the parent's own branch as pushed, if the parent holds exactly one granted to it as new, or else at the default branch, and it creates the branch it's granted itself.
     A tree of sessions has at most 5 sub-sessions running at once (the tool's description says the same, from the same constant).
     A repository the session acts on as the user, the child acts on as them only to read it and push its own branches (above), and the branches granted to the parent only if it names `branch`.
     The answer warns of any repository grant whose identity can't reach it: the GitHub App not installed there, or a token that doesn't list it.

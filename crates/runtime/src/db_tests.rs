@@ -2231,4 +2231,34 @@ async fn where_a_session_names_its_branches_each_is_asked_for_and_one_sessions(d
         may_push(&context(other).await, "o/r", "feat/x"),
         Some(MayPush { force: false })
     );
+
+    // A branch is held only while its holder can push there: narrowed to read-only, or its repository grant removed,
+    // the branch is free for another session.
+    let third = session(&db, "dev").await;
+    let params = writable_repo_params("o/r", third, Some(NAMED_BRANCHES)).unwrap();
+    db::add_grant(&db, third, &Grant::new("repo", params))
+        .await
+        .unwrap();
+    sqlx::query("delete from session_grants where session_id = $1 and capability = 'repo'")
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+    let still = ask(third, json!({"repo": "o/r", "branch": "feat/x"}))
+        .await
+        .unwrap_err();
+    assert!(still.0.contains("held by another session"), "{}", still.0);
+    sqlx::query(
+        "update session_grants set params = jsonb_set(params, '{access}', '\"ro\"') \
+         where session_id = $1 and capability = 'repo'",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(
+        ask(third, json!({"repo": "o/r", "branch": "feat/x"}))
+            .await
+            .is_ok()
+    );
 }

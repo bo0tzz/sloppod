@@ -167,10 +167,10 @@ impl SessionContext {
             })
     }
 
-    /// Whether the session names its own branches on `repo` ([`NAMED_BRANCHES`]).
+    /// Whether the session names its own branches on `repo` ([`NAMED_BRANCHES`]), by the grant that lets it push there.
     pub fn names_branches(&self, repo: &str) -> bool {
-        self.repo_grant(repo)
-            .is_some_and(|g| g.param("branches") == Some(NAMED_BRANCHES))
+        self.writable_repo_for(repo)
+            .is_some_and(|g| g.branch.is_none())
     }
 
     /// Repositories the session may push to, each with its session branch.
