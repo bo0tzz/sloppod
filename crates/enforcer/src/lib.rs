@@ -21,6 +21,14 @@ use crate::tls::Ca;
 const SHARED: &str = "sloppod-egress";
 const CERT: &str = "sloppod-egress-cert";
 
+/// The status Envoy refuses a request with when it couldn't ask the authorizer, before its listener rewrites that to a
+/// 503 that says so. The authorizer never decides with it, so the rewrite can't catch one of its own refusals.
+pub const AUTHZ_UNAVAILABLE: u16 = 502;
+
+/// What the agent reads when the authorizer couldn't be asked.
+const AUTHZ_UNAVAILABLE_BODY: &str = "sloppod: this request wasn't sent: sloppod's egress authorizer (the runtime) \
+didn't answer, so the upstream was never reached. The outage is sloppod's, not the upstream's; try again in a while.\n";
+
 /// A session's CiliumEnvoyConfig, and its one listener.
 pub fn listener_name(session_id: &str) -> String {
     format!("sloppod-egress-{session_id}")
@@ -139,9 +147,22 @@ impl Cilium {
     }
 }
 
+/// The runtime's gRPC services, the authorizer and the access log, through the shared cluster.
+fn authz_service(namespace: &str) -> Value {
+    // The authority must not contain the qualified name's slashes: HTTP/2 servers reject it.
+    json!({
+        "envoy_grpc": {
+            "cluster_name": shared(namespace, "sloppod-authz"),
+            "authority": "sloppod-authz",
+        },
+    })
+}
+
 /// The HTTP side of a session's listener: paths normalised, every request authorized by the runtime with the
 /// session named in `context_extensions`, then sent on to its original destination.
 fn connection_manager(namespace: &str, session_id: &str) -> Value {
+    let mut authz_check_service = authz_service(namespace);
+    authz_check_service["timeout"] = json!("10s");
     json!({
         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
         "stat_prefix": listener_name(session_id),
@@ -152,6 +173,20 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
         "merge_slashes": true,
         "stream_idle_timeout": "900s",
         "request_timeout": "0s",
+        // Each request's times and sizes, to the runtime's access-log service beside the authorizer, which reads the
+        // authorizer's decision back from the `ext_authz` dynamic metadata. One log name for every listener, so each
+        // Envoy worker keeps one stream for them all.
+        "access_log": [{
+            "name": "envoy.access_loggers.http_grpc",
+            "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig",
+                "common_config": {
+                    "log_name": "sloppod-egress",
+                    "transport_api_version": "V3",
+                    "grpc_service": authz_service(namespace),
+                },
+            },
+        }],
         "route_config": {
             "name": listener_name(session_id),
             "virtual_hosts": [{
@@ -171,6 +206,26 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
                 },
             }],
         },
+        // When the authorizer can't be asked (the outage of 2026-12-09), Envoy refuses with `AUTHZ_UNAVAILABLE`,
+        // which no decision of the authorizer's uses, and this turns it into a 503 that says whose fault it is: an
+        // empty 503 read as the upstream's.
+        "local_reply_config": {
+            "mappers": [{
+                "filter": {"and_filter": {"filters": [
+                    {"response_flag_filter": {"flags": ["UAEX"]}},
+                    {"status_code_filter": {"comparison": {
+                        "op": "EQ",
+                        "value": {"default_value": AUTHZ_UNAVAILABLE, "runtime_key": "sloppod.authz_unavailable"},
+                    }}},
+                ]}},
+                "status_code": 503,
+                "headers_to_add": [{
+                    "header": {"key": "retry-after", "value": "30"},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                }],
+                "body": {"inline_string": AUTHZ_UNAVAILABLE_BODY},
+            }],
+        },
         "http_filters": [
             {
                 "name": "envoy.filters.http.ext_authz",
@@ -178,20 +233,13 @@ fn connection_manager(namespace: &str, session_id: &str) -> Value {
                     "@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz",
                     "transport_api_version": "V3",
                     "failure_mode_allow": false,
-                    "status_on_error": {"code": 503},
+                    "status_on_error": {"code": AUTHZ_UNAVAILABLE},
                     "with_request_body": {
                         "max_request_bytes": 65536,
                         "allow_partial_message": true,
                         "pack_as_bytes": true,
                     },
-                    "grpc_service": {
-                        // The authority must not contain the qualified name's slashes: HTTP/2 servers reject it.
-                        "envoy_grpc": {
-                            "cluster_name": shared(namespace, "sloppod-authz"),
-                            "authority": "sloppod-authz",
-                        },
-                        "timeout": "10s",
-                    },
+                    "grpc_service": authz_check_service,
                 },
             },
             {
@@ -667,6 +715,36 @@ mod tests {
         assert_eq!(
             manager["http_filters"][0]["typed_config"]["grpc_service"]["envoy_grpc"]["cluster_name"],
             "slop/sloppod-egress/sloppod-authz"
+        );
+        let logger = &manager["access_log"][0]["typed_config"]["common_config"];
+        assert_eq!(
+            logger["grpc_service"]["envoy_grpc"],
+            json!({"cluster_name": "slop/sloppod-egress/sloppod-authz", "authority": "sloppod-authz"})
+        );
+        assert_eq!(logger["log_name"], "sloppod-egress");
+    }
+
+    #[test]
+    fn an_authorizer_that_cant_be_asked_is_a_503_that_says_so() {
+        let config = session_config("slop", "s1", None);
+        let manager =
+            &config["spec"]["resources"][0]["filter_chains"][0]["filters"][0]["typed_config"];
+        let authz = &manager["http_filters"][0]["typed_config"];
+        assert_eq!(authz["failure_mode_allow"], false);
+        assert_eq!(authz["status_on_error"]["code"], AUTHZ_UNAVAILABLE);
+        let mapper = &manager["local_reply_config"]["mappers"][0];
+        let filters = &mapper["filter"]["and_filter"]["filters"];
+        assert_eq!(filters[0]["response_flag_filter"]["flags"], json!(["UAEX"]));
+        assert_eq!(
+            filters[1]["status_code_filter"]["comparison"]["value"]["default_value"],
+            AUTHZ_UNAVAILABLE
+        );
+        assert_eq!(mapper["status_code"], 503);
+        assert!(
+            mapper["body"]["inline_string"]
+                .as_str()
+                .unwrap()
+                .contains("sloppod's egress authorizer")
         );
     }
 

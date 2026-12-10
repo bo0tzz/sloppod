@@ -8,6 +8,7 @@ use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
+use sloppod_contracts::MetricExport;
 pub use sloppod_observe::telemetry::*;
 use uuid::Uuid;
 
@@ -120,7 +121,16 @@ pub async fn proxy(
                 .into_response();
         }
     };
-    let body = match stamp::stamp(signal, &body, &resource) {
+    let adapter = resource
+        .iter()
+        .find(|(key, _)| key == "sloppod.agent")
+        .and_then(|(_, agent)| state.agents.get(agent));
+    let exported = |name: &str| {
+        adapter
+            .as_ref()
+            .map_or(MetricExport::Whole, |a| a.exported_metric(name))
+    };
+    let body = match stamp::stamp(signal, &body, &resource, exported) {
         Ok(body) => body,
         Err(e) => {
             return (

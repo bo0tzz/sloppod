@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sessions/{id}/restore", post(restore_session))
         .route("/sessions/{id}/park", post(park_session))
         .route("/sessions/{id}/wake", post(wake_session))
+        .route("/sessions/{id}/restart", post(restart_session))
         .route("/sessions/{id}/previews", post(crate::previews::mint))
         .route("/previews/logins", delete(crate::previews::end_logins))
         .route("/sessions/{id}/archive", post(archive_session))
@@ -111,6 +112,8 @@ pub fn routes() -> Router<AppState> {
             get(list_standing_approvals).post(create_standing_approval),
         )
         .route("/standing-approvals/{id}", delete(revoke_standing_approval))
+        .route("/hosts", get(list_hosts).post(add_host))
+        .route("/hosts/{host}", delete(remove_host))
         .route("/proposals", get(list_proposals))
         .route("/proposals/{id}", get(get_proposal))
         .route("/proposals/{id}/reviews", get(list_reviews))
@@ -600,6 +603,7 @@ async fn add_grant(
         capability,
         &body.params,
         defined,
+        &lifecycle::reserved_hosts(&state),
     )
     .await?
     {
@@ -626,6 +630,10 @@ async fn add_grant(
     if grant.capability == sloppod_contracts::capability::BRANCH {
         if !db::grant_branch(&state.db, id, &grant, body.expires_at).await? {
             return Err(ApiError::conflict("the session already has that branch"));
+        }
+    } else if grant.capability == sloppod_contracts::capability::HOST {
+        if !db::grant_host(&state.db, id, &grant, body.expires_at).await? {
+            return Err(ApiError::conflict("the session already reaches that host"));
         }
     } else {
         db::grant(&state.db, id, &grant, body.expires_at).await?;
@@ -1146,6 +1154,35 @@ async fn park_session(
     Ok(Json(state.hub.session_api(&session).await))
 }
 
+/// The owner restarts the agent in its running turn, as one that has gone quiet (`Session::heard_at`) and may not
+/// take a cancel either.
+async fn restart_session(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(id): Path<Uuid>,
+) -> ApiResult<impl IntoResponse> {
+    let session = db::owned_session(&state.db, id, &user)
+        .await?
+        .ok_or_else(not_found)?;
+    state
+        .hub
+        .restart_turn(session.id, RESTARTED_BY_USER.to_owned())
+        .await
+        .map_err(ApiError::conflict)?;
+    state
+        .events
+        .emit(id, crate::events::restarted("agent", "user"));
+    let session = db::get_session(&state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(state.hub.session_api(&session).await))
+}
+
+/// What an agent its owner restarted in its turn is told, so it can carry on.
+const RESTARTED_BY_USER: &str = "sloppod: the user restarted you in the middle of your turn, which ended it. The tool \
+    call that was running and any background tasks you started are gone; your working tree and files are intact. \
+    Check what had finished, then carry on where you left off.";
+
 async fn wake_session(
     State(state): State<AppState>,
     User(user): User,
@@ -1655,6 +1692,58 @@ async fn revoke_standing_approval(
     } else {
         Err(not_found())
     }
+}
+
+/// The hosts the user's sessions reach directly besides their grants (#95): the deployment's package hosts, which
+/// sessions with `packages` reach, and the user's own, which all their sessions reach.
+async fn list_hosts(
+    State(state): State<AppState>,
+    User(user): User,
+) -> ApiResult<impl IntoResponse> {
+    let own = db::owner_hosts(&state.db, &user).await?;
+    Ok(Json(json!({
+        "packages": state.config.direct_hosts,
+        "own": own,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct NewHost {
+    host: String,
+}
+
+/// Adds a host all the user's sessions reach directly; their egress follows at once.
+async fn add_host(
+    State(state): State<AppState>,
+    User(user): User,
+    Json(body): Json<NewHost>,
+) -> ApiResult<impl IntoResponse> {
+    let host = crate::grants::direct_host(&body.host, &lifecycle::reserved_hosts(&state))
+        .map_err(bad_request)?;
+    if !db::add_owner_host(&state.db, &user, &host, None).await? {
+        return Err(ApiError::conflict(format!(
+            "your sessions reach {host} already"
+        )));
+    }
+    lifecycle::owner_hosts_changed(&state, &user);
+    Ok((
+        StatusCode::CREATED,
+        Json(db::owner_hosts(&state.db, &user).await?),
+    ))
+}
+
+/// Removes one of the user's hosts; their sessions' egress follows at once, and a session that reaches it by a grant
+/// of its own keeps it.
+async fn remove_host(
+    State(state): State<AppState>,
+    User(user): User,
+    Path(host): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    if !db::remove_owner_host(&state.db, &user, &host.to_ascii_lowercase()).await? {
+        return Err(not_found());
+    }
+    lifecycle::owner_hosts_changed(&state, &user);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete_credential(

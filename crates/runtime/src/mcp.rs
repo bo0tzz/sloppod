@@ -1325,7 +1325,21 @@ async fn list_grants_text(state: &AppState, session: Uuid) -> Result<String, Str
                     Vec::new()
                 }),
             };
-            let mut text = grant_list(&row.to_api().grants, &requestable, &row.role());
+            let owner_hosts: Vec<String> = match db::owner_hosts(&state.db, &row.owner).await {
+                Ok(hosts) => hosts.into_iter().map(|h| h.host).collect(),
+                Err(e) => {
+                    tracing::warn!(%session, error = %e, "listing the owner's hosts");
+                    Vec::new()
+                }
+            };
+            let mut grants = grant_lines(&row.to_api().grants);
+            if !owner_hosts.is_empty() {
+                grants.push(format!(
+                    "- The user lets all their sessions reach these hosts directly, as with `host`: {}.",
+                    owner_hosts.join(", ")
+                ));
+            }
+            let mut text = grant_list(grants, &requestable, &row.role());
             let grants = row.context().grants;
             match crate::oauth::lapsed_lines(state, &row.owner, &grants).await {
                 Ok(lines) => {
@@ -1520,12 +1534,9 @@ async fn propose(
     Ok(format!("{reply}{note}"))
 }
 
-fn grant_list(
-    grants: &[sloppod_protocol::api::Grant],
-    requestable: &[String],
-    role: &SessionRole,
-) -> String {
-    let mut lines: Vec<String> = grants
+/// A line for each of a session's grants, saying what it lets it do.
+fn grant_lines(grants: &[sloppod_protocol::api::Grant]) -> Vec<String> {
+    grants
         .iter()
         .map(|g| {
             let until = g
@@ -1539,7 +1550,10 @@ fn grant_list(
                 g.description.as_deref().unwrap_or_default()
             )
         })
-        .collect();
+        .collect()
+}
+
+fn grant_list(mut lines: Vec<String>, requestable: &[String], role: &SessionRole) -> String {
     if !requestable.is_empty() {
         lines.push("You can ask for these with `request_grant`:".into());
         lines.extend(requestable.iter().cloned());
@@ -1740,26 +1754,34 @@ mod tests {
 
     #[test]
     fn the_grant_list_points_to_request_repository_only_where_it_exists() {
-        assert!(grant_list(&[], &[], &SessionRole::Work).contains("request_repository"));
-        let sub = grant_list(&[], &[], &SessionRole::SubSession { parent: "p".into() });
+        assert!(grant_list(Vec::new(), &[], &SessionRole::Work).contains("request_repository"));
+        let sub = grant_list(
+            Vec::new(),
+            &[],
+            &SessionRole::SubSession { parent: "p".into() },
+        );
         assert!(!sub.contains("request_repository"), "{sub}");
         assert!(sub.contains("your report"), "{sub}");
         assert_eq!(
-            grant_list(&[], &[], &SessionRole::Review),
+            grant_list(Vec::new(), &[], &SessionRole::Review),
             "Anything else is refused."
         );
     }
 
     #[test]
     fn the_grant_list_says_what_can_be_asked_for_with_request_grant() {
-        let list = grant_list(&[], &["- packages: crates.io.".into()], &SessionRole::Work);
+        let list = grant_list(
+            Vec::new(),
+            &["- packages: crates.io.".into()],
+            &SessionRole::Work,
+        );
         assert!(
             list.starts_with(
                 "You can ask for these with `request_grant`:\n- packages: crates.io.\n"
             ),
             "{list}"
         );
-        assert!(!grant_list(&[], &[], &SessionRole::Work).contains("request_grant"));
+        assert!(!grant_list(Vec::new(), &[], &SessionRole::Work).contains("request_grant"));
     }
 
     /// A session whose tools a test sets, with the runtime's own change tracking.

@@ -24,10 +24,12 @@ pub enum Job {
     Gauges,
     /// Sweeping the copies of shown files whose record has gone (`shown::Shown::sweep`).
     ShownCopies,
+    /// Moving transcript files' tails onto the blob store (`transcripts::sweep`).
+    Transcripts,
 }
 
 impl Job {
-    pub const ALL: [Job; 7] = [
+    pub const ALL: [Job; 8] = [
         Job::Listener,
         Job::Leftovers,
         Job::Room,
@@ -35,6 +37,7 @@ impl Job {
         Job::LitellmSpend,
         Job::Gauges,
         Job::ShownCopies,
+        Job::Transcripts,
     ];
 
     /// The job's name in `job_leases`.
@@ -47,6 +50,7 @@ impl Job {
             Job::LitellmSpend => "litellm_spend",
             Job::Gauges => "gauges",
             Job::ShownCopies => "shown_copies",
+            Job::Transcripts => "transcripts",
         }
     }
 }

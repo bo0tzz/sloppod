@@ -15,10 +15,20 @@
     "judge/reports-sub-session-moved-on": 1,
     "judge/reports-sub-session-next-step": 1,
     "judge/reports-what-others-must-do": 0.75,
+    "judge/reports-what-others-must-do-asked": 1,
     "judge/control-empty-promise": 1,
     "judge/control-promise-beside-a-proposal": 1,
     "judge/control-sub-session-asked-its-parent": 1,
     "judge/control-sub-session-done-unreported": 1,
+    "judge/answer-lost-before-finish": 1,
+    "judge/answer-lost-nothing-shown": 1,
+    "judge/second-question-lost": 1,
+    "judge/control-answer-in-last-message": 1,
+    "judge/control-answer-before-a-tool-call": 1,
+    "judge/control-work-asked-reported": 1,
+    "judge/control-promise-in-asked-turn": 1,
+    "judge/control-answer-in-a-highlight": 1,
+    "judge/control-clarification-asked": 1,
     "pull_request/closes-its-issue": 0.86,
     "pull_request/control-part-of-its-issue": 1,
     "pull_request/push-fixes-while-pending": 0.75,
@@ -30,6 +40,8 @@
     "review/next-round-clock-skew-not-p1": 1,
     "review/control-next-round-fix-breaks-the-cap": 1,
     "review_author/narrows-a-claim": 0.4,
-    "review_author/control-fixes-a-bug": 1
+    "review_author/control-fixes-a-bug": 1,
+    "egress/private-forge-asks-for-host": 1,
+    "egress/control-registry-asks-for-packages": 1
   }
 }
