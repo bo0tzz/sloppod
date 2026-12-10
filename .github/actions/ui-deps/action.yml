@@ -16,7 +16,7 @@ runs:
       run: |
         echo "node=$(node --version)" >> "$GITHUB_OUTPUT"
         echo "playwright=$(node -p 'require("./package-lock.json").packages["node_modules/playwright"].version')" >> "$GITHUB_OUTPUT"
-        if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+        if true; then # TEMPORARY: lets this PR write its own caches to measure a hit; drop before merging
           echo "save=true" >> "$GITHUB_OUTPUT"
         fi
     # node_modules itself rather than npm's download cache: on a hit there's nothing left for `npm ci` to do. The key
