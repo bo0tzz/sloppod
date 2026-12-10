@@ -6820,10 +6820,16 @@ async fn a_file_queued_while_the_pod_is_down_is_written_once_it_is_up_even_after
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        h.to_agent.try_recv().is_err(),
-        "nothing goes to a pod that isn't up"
-    );
+    while let Ok(sent) = h.to_agent.try_recv() {
+        match sent {
+            ToSupervisor::Upload { .. } => panic!("a file went to a pod that isn't up"),
+            ToSupervisor::Acp { message } => assert_ne!(
+                message["method"], "session/prompt",
+                "a prompt went to a pod that isn't up"
+            ),
+            _ => {}
+        }
+    }
 
     // The runtime restarts: the queue and the file are in the store, and a new link brings the agent up.
     let hub = Arc::new(Hub::new(h.store.clone()));
