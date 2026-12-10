@@ -1707,6 +1707,7 @@ impl GitHubApp {
     /// minutes keeps it off, and one let through or landed while it went on turns it off again. GitHub can't merge
     /// commits before their required checks pass, so turning it off in time is enough. Any doubt turns it off.
     /// With `merge_if_clean`, one whose required checks have already passed is merged now instead ([`Held::Merged`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn enable_auto_merge_held(
         &self,
         repo: &str,
