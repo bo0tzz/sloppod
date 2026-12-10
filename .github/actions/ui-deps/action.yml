@@ -20,12 +20,13 @@ runs:
           echo "save=true" >> "$GITHUB_OUTPUT"
         fi
     # node_modules itself rather than npm's download cache: on a hit there's nothing left for `npm ci` to do. The key
-    # has what its native packages (esbuild's binaries) depend on besides the lock file.
+    # has what its native packages (esbuild's binaries) depend on besides the manifest and lock file, so a change to
+    # either runs `npm ci` and its check that they agree.
     - id: modules
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ui/node_modules
-        key: ui-modules-${{ runner.os }}-${{ runner.arch }}-node${{ steps.keys.outputs.node }}-${{ hashFiles('ui/package-lock.json') }}
+        key: ui-modules-${{ runner.os }}-${{ runner.arch }}-node${{ steps.keys.outputs.node }}-${{ hashFiles('ui/package.json', 'ui/package-lock.json') }}
     - if: steps.modules.outputs.cache-hit != 'true'
       shell: bash
       working-directory: ui
