@@ -9163,3 +9163,59 @@ test('a server whose authorization server takes no client sloppod can make asks 
     await page.request.delete(`/api/v1/capabilities/${made.id}`);
   }
 });
+
+test('approves a request for a host for all the user\'s sessions, which Settings then lists', async ({ page }) => {
+  await createSession(page, 'Please ask for a host');
+  const card = page.getByTestId('proposal-card');
+  await expect(card).toHaveAttribute('data-kind', 'sloppod.grant.request');
+  await expect(card.getByTestId('proposal-card-title')).toHaveText('Grant host to reach git.example.com');
+  await expect(card.getByTestId('proposal-reason')).toContainText("git.example.com fails: it doesn't resolve");
+  await card.getByTestId('proposal-host-scope').getByRole('checkbox').check();
+  await expect(card).toContainText('remove it under Hosts in Settings');
+  const approving = page.waitForRequest((request) => request.url().endsWith('/approve'));
+  await card.getByRole('button', { name: 'Approve' }).click();
+  expect((await approving).postDataJSON()).toMatchObject({ scope: 'owner' });
+  await expect(card).toBeHidden();
+  await expect(page.getByTestId('system-notice')).toContainText('All your sessions now reach git.example.com directly');
+
+  await page.goto('/settings');
+  const hosts = page.getByTestId('hosts-section');
+  const listed = hosts.getByTestId('owner-host').filter({ hasText: 'git.example.com' });
+  await expect(listed).toHaveCount(1);
+  await listed.getByRole('button', { name: 'Remove git.example.com' }).click();
+  await expect(listed).toHaveCount(0);
+});
+
+test('adds and removes a host for all sessions in Settings', async ({ page }) => {
+  await page.goto('/settings');
+  const hosts = page.getByTestId('hosts-section');
+  await hosts.getByRole('textbox', { name: 'Host' }).fill('charts.example.net');
+  await hosts.getByRole('button', { name: 'Add host' }).click();
+  const listed = hosts.getByTestId('owner-host').filter({ hasText: 'charts.example.net' });
+  await expect(listed).toHaveCount(1);
+  // The same host again is refused, and says why.
+  await hosts.getByRole('textbox', { name: 'Host' }).fill('charts.example.net');
+  await hosts.getByRole('button', { name: 'Add host' }).click();
+  await expect(hosts).toContainText('reach charts.example.net already');
+  await hosts.getByRole('button', { name: /Show the \d+ package hosts/ }).click();
+  await expect(hosts.getByTestId('package-hosts')).toContainText('crates.io');
+  await listed.getByRole('button', { name: 'Remove charts.example.net' }).click();
+  await expect(listed).toHaveCount(0);
+});
+
+test('grants a running session one host, and revokes it', async ({ page }) => {
+  await createSession(page, 'Fix the build in bo0tzz/sloppod');
+  const grants = await openGrants(page);
+  const add = grants.getByTestId('add-grant');
+  await add.getByRole('combobox', { name: 'Grant' }).click();
+  await page.getByRole('option', { name: 'host', exact: true }).click();
+  await expect(add.getByRole('button', { name: 'Grant' })).toBeDisabled();
+  await add.getByRole('textbox', { name: 'Host' }).fill('forgejo.example.org');
+  const granting = page.waitForRequest((request) => request.url().endsWith('/grants') && request.method() === 'POST');
+  await add.getByRole('button', { name: 'Grant' }).click();
+  expect((await granting).postDataJSON()).toMatchObject({ capability: 'host', params: { host: 'forgejo.example.org' } });
+  const host = grants.getByTestId('grant-host');
+  await expect(host).toContainText('forgejo.example.org');
+  await host.getByRole('button', { name: 'Revoke' }).click();
+  await expect(host).toHaveCount(0);
+});

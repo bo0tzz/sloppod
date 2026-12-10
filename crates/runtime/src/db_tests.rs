@@ -1617,7 +1617,8 @@ async fn an_offered_server_granted_from_the_offer_is_added_only_with_the_grant(d
 async fn a_session_asks_for_a_capability_it_lacks_and_gets_it_once_approved(db: PgPool) {
     use sloppod_contracts::ProposalKind;
 
-    let kind = crate::proposals::GrantRequest::new(db.clone(), grant_credentials(&db).await);
+    let kind =
+        crate::proposals::GrantRequest::new(db.clone(), grant_credentials(&db).await, Vec::new());
     let id = session(&db, "dev").await;
     let context = || async { db::get_session(&db, id).await.unwrap().unwrap().context() };
     let ask = |args: Value| async { kind.prepare(&context().await, args).await };
@@ -1853,7 +1854,7 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
     credentials
         .add_github_client("dev", crate::credentials::GITHUB_APP, json!({}), app)
         .await;
-    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials.clone());
+    let kind = crate::proposals::GrantRequest::new(db.clone(), credentials.clone(), Vec::new());
     let id = session(&db, "dev").await;
     db::add_grant(
         &db,
@@ -2097,4 +2098,143 @@ async fn a_session_asks_for_a_branch_or_a_pull_requests_head(db: PgPool) {
         let refusal = refused(params.clone()).await;
         assert!(refusal.contains(why), "{params}: {refusal}");
     }
+}
+
+/// A session asks for a host no capability reaches (#95): approved for it alone, it's a grant of its own; approved for
+/// all the owner's sessions, it reaches each of theirs and no one else's; removed, it's refused again. The sessions
+/// whose egress follows the owner's hosts are their acting ones.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_session_asks_for_a_host_for_itself_or_all_its_owners_sessions(db: PgPool) {
+    use sloppod_contracts::ProposalKind;
+
+    let reserved = vec!["api.github.com".to_owned(), "github.com".to_owned()];
+    let kind = crate::proposals::GrantRequest::new(
+        db.clone(),
+        grant_credentials(&db).await,
+        reserved.clone(),
+    );
+    let asking = session(&db, "dev").await;
+    let sibling = session(&db, "dev").await;
+    let parked = session(&db, "dev").await;
+    db::set_phase(&db, parked, Phase::Parked).await.unwrap();
+    let stranger = session(&db, "other").await;
+    let (db, kind, reserved) = (&db, &kind, &reserved);
+    let context =
+        |id: Uuid| async move { db::get_session(db, id).await.unwrap().unwrap().context() };
+    // What each session's pod reaches directly, as the runtime works it out (`lifecycle::direct_hosts`), with
+    // crates.io as the deployment's package host.
+    let reaches = |id: Uuid| async move {
+        let context = context(id).await;
+        let owner: Vec<String> = db::owner_hosts(db, &context.owner)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.host)
+            .collect();
+        crate::grants::direct_hosts(&context, &["crates.io".to_owned()], &owner, &reserved)
+    };
+    let ask = |host: &str| {
+        let args = json!({"capability": "host", "params": {"host": host}, "reason": "cloning"});
+        async move { kind.prepare(&context(asking).await, args).await }
+    };
+
+    // What isn't a host, or is one the authorizer handles.
+    for (host, says) in [
+        ("https://git.example.com/x", "not a URL"),
+        ("*.example.com", "not a URL, port or pattern"),
+        ("10.0.0.1", "an address"),
+        ("sloppod.sloppod.svc.cluster.local", "the cluster"),
+        ("GitHub.com", "capability of its own"),
+        ("", "name the `host`"),
+    ] {
+        let refusal = ask(host).await.unwrap_err().0;
+        assert!(refusal.contains(says), "{host}: {refusal}");
+    }
+
+    // For this session, as asked.
+    let payload = ask("Git.Example.com.").await.unwrap();
+    assert_eq!(payload["params"]["host"], "git.example.com");
+    assert_eq!(payload["scope"], "session");
+    assert_eq!(kind.target(&payload).as_deref(), Some("host"));
+    assert_eq!(
+        kind.summary(&payload),
+        "the grant of host git.example.com for this session"
+    );
+    let done = kind
+        .execute(&context(asking).await, Uuid::now_v7(), &payload)
+        .await
+        .unwrap();
+    assert_eq!(done["grants_changed"], true);
+    assert!(done["owner_hosts_changed"].is_null());
+    assert_eq!(reaches(asking).await, ["git.example.com"]);
+    assert!(reaches(sibling).await.is_empty());
+    let held = ask("git.example.com").await.unwrap_err().0;
+    assert!(held.contains("already reaches git.example.com"), "{held}");
+
+    // For all the owner's sessions, as the owner chose when approving: no expiry, and only `session` or `owner`.
+    let payload = kind
+        .prepare(
+            &context(asking).await,
+            json!({"capability": "host", "params": {"host": "forgejo.example.org"}, "reason": "r", "expires_in": 2}),
+        )
+        .await
+        .unwrap();
+    assert!(payload["expires_at"].is_string());
+    assert!(kind.edit(&payload, &json!({"scope": "everyone"})).is_err());
+    let everywhere = kind.edit(&payload, &json!({"scope": "owner"})).unwrap();
+    assert!(everywhere["expires_at"].is_null());
+    assert_eq!(
+        kind.summary(&everywhere),
+        "the grant of host forgejo.example.org for all the user's sessions"
+    );
+    let request = Uuid::now_v7();
+    let done = kind
+        .execute(&context(asking).await, request, &everywhere)
+        .await
+        .unwrap();
+    assert_eq!(done["owner_hosts_changed"], true);
+    assert_eq!(
+        db::owner_hosts(db, "dev").await.unwrap()[0].proposal_id,
+        Some(request)
+    );
+    assert_eq!(
+        reaches(asking).await,
+        ["forgejo.example.org", "git.example.com"]
+    );
+    assert_eq!(reaches(sibling).await, ["forgejo.example.org"]);
+    assert!(reaches(stranger).await.is_empty());
+    // Carried out again, it's there already, and that's as good as added.
+    kind.execute(&context(asking).await, request, &everywhere)
+        .await
+        .unwrap();
+    // Asked for again by any of the owner's sessions, it's refused: they reach it.
+    let again = kind
+        .prepare(
+            &context(sibling).await,
+            json!({"capability": "host", "params": {"host": "forgejo.example.org"}, "reason": "r"}),
+        )
+        .await
+        .unwrap_err()
+        .0;
+    assert!(again.contains("all their sessions reach"), "{again}");
+    // Their acting sessions' egress follows the owner's hosts: not the parked one's, nor anyone else's.
+    let mut acting = db::owner_acting_session_ids(db, "dev").await.unwrap();
+    acting.sort();
+    let mut expected = vec![asking, sibling];
+    expected.sort();
+    assert_eq!(acting, expected);
+
+    // Removed, it's refused again, but for the session that holds a grant of its own.
+    assert!(
+        db::remove_owner_host(db, "dev", "forgejo.example.org")
+            .await
+            .unwrap()
+    );
+    assert!(reaches(sibling).await.is_empty());
+    assert_eq!(reaches(asking).await, ["git.example.com"]);
+    assert!(
+        !db::remove_owner_host(db, "dev", "forgejo.example.org")
+            .await
+            .unwrap()
+    );
 }
