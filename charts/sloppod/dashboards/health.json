@@ -1799,7 +1799,7 @@
         "x": 0,
         "y": 65
       },
-      "description": "Requests from sessions the authorizer refused (sloppod.egress.denied). A host that keeps coming back is one a session tries without the grant for it."
+      "description": "Requests from sessions that the authorizer's decision refused (sloppod.egress.denied), by host. Why each was refused is sloppod.egress.reason on the event in the logs."
     }
   ]
 }

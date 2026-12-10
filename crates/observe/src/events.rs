@@ -333,9 +333,11 @@ pub fn fell_back(kind: &str, from: Uuid, to: Uuid) -> Event {
 }
 
 /// The runtime started: a deploy marker, about no session, labelled by its version and the versions of the texts it
-/// gives agents.
-pub fn runtime_started(texts: &Texts) -> Event {
+/// gives agents. Each start is a replica of its own (ADR 38), so its count is a series of its own, which a start of the same
+/// build beside another replica, or soon after the last, still shows as an increase.
+pub fn runtime_started(replica: Uuid, texts: &Texts) -> Event {
     let mut event = Event::new("sloppod.runtime.started")
+        .label("sloppod.replica.id", replica.to_string())
         .label("sloppod.prompt.judge", texts.judge.clone())
         .label("sloppod.prompt.review", texts.review.clone());
     for (key, value) in texts.resource() {
@@ -344,13 +346,15 @@ pub fn runtime_started(texts: &Texts) -> Event {
     event
 }
 
-/// A request from a session that the authorizer refused, with the status it answered. The path stays off the count.
-pub fn egress_denied(host: &str, method: &str, path: &str, status: u16) -> Event {
+/// A request from a session that the authorizer refused, with the status it answered and why. The path and the reason
+/// stay off the count.
+pub fn egress_denied(host: &str, method: &str, path: &str, status: u16, reason: &str) -> Event {
     Event::new("sloppod.egress.denied")
         .label("sloppod.egress.host", host.to_owned())
         .label("sloppod.egress.method", method.to_owned())
         .label("sloppod.egress.status", i64::from(status))
         .detail("sloppod.egress.path", path.to_owned())
+        .detail("sloppod.egress.reason", reason.trim().to_owned())
 }
 
 /// Where events go: nowhere when the deployment collects neither logs nor metrics. Cheap to clone.
@@ -642,7 +646,7 @@ mod tests {
             review: "2b2b".into(),
             version: Some("v1.0.0".into()),
         };
-        let started = runtime_started(&texts);
+        let started = runtime_started(Uuid::nil(), &texts);
         let labels: HashMap<String, String> = started
             .labels
             .iter()
@@ -652,6 +656,7 @@ mod tests {
             labels,
             HashMap::from(
                 [
+                    ("sloppod.replica.id", "00000000-0000-0000-0000-000000000000"),
                     ("sloppod.version", "v1.0.0"),
                     ("sloppod.prompt.session", "5e55"),
                     ("sloppod.prompt.tools", "7001"),
@@ -661,10 +666,10 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
             )
         );
-        let unversioned = runtime_started(&Texts::default()).attributes();
+        let unversioned = runtime_started(Uuid::nil(), &Texts::default()).attributes();
         assert!(!unversioned.contains_key("sloppod.version"));
 
-        let denied = egress_denied("example.com", "POST", "/a/b", 403);
+        let denied = egress_denied("example.com", "POST", "/a/b", 403, "no grant\n");
         let labels: Vec<_> = denied.labels.iter().map(|kv| kv.key.as_str()).collect();
         assert_eq!(
             labels,
@@ -681,6 +686,10 @@ mod tests {
         assert_eq!(
             denied.attributes()["sloppod.egress.status"],
             Value::I64(403)
+        );
+        assert_eq!(
+            denied.attributes()["sloppod.egress.reason"],
+            Value::from("no grant")
         );
     }
 }
@@ -797,7 +806,7 @@ pub mod test_util {
             review: "2b2b".into(),
             version: Some("v1.0.0".into()),
         });
-        let started = runtime_started(&texts);
+        let started = runtime_started(Uuid::nil(), &texts);
         let events = Events::with(
             db,
             texts,
@@ -828,7 +837,7 @@ pub mod test_util {
             unschedulable(&["cpu".to_owned()], "short of cpu".to_owned()),
             volume_grown(1, 2),
             fell_back("claude", id, id),
-            egress_denied("example.com", "GET", "/x", 403),
+            egress_denied("example.com", "GET", "/x", 403, "no grant"),
         ] {
             events.record(session, event).await;
         }

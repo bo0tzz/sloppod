@@ -208,11 +208,13 @@ pub async fn decide(
         Decision::Allow { .. } => {
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), "allow")
         }
-        Decision::Deny { status, .. } => {
+        Decision::Deny {
+            status, message, ..
+        } => {
             tracing::info!(session = %session.id, method = %request.method, %host, path = %request.path_only(), status, "deny");
             state.events.emit(
                 session.id,
-                events::egress_denied(host, &request.method, request.path_only(), *status),
+                events::egress_denied(host, &request.method, request.path_only(), *status, message),
             );
         }
     }
