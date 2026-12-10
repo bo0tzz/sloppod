@@ -141,11 +141,11 @@ async fn upload_for_new_session(
     Ok((StatusCode::CREATED, Json(upload)))
 }
 
-/// Refuses a session that isn't the owner's, as one that doesn't exist.
+/// Refuses a session that isn't the owner's, or is deleted (purged included), as one that doesn't exist.
 async fn check_session(db: &PgPool, owner: &str, id: Uuid) -> Result<(), UploadError> {
     match db::owned_session(db, id, owner).await? {
-        Some(_) => Ok(()),
-        None => Err(UploadError::NotFound),
+        Some(session) if session.deleted_at.is_none() => Ok(()),
+        _ => Err(UploadError::NotFound),
     }
 }
 

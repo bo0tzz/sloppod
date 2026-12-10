@@ -42,6 +42,11 @@ async fn only_the_owner_uploads_to_a_session_or_links_its_files(db: PgPool) {
         .unwrap_err();
     assert_eq!(status(missing), StatusCode::NOT_FOUND);
     check_session(&db, "alice", alices).await.unwrap();
+    // A deleted session, purged or not, takes no files.
+    let deleted = session(&db, "alice").await;
+    db::mark_deleted(&db, deleted).await.unwrap();
+    let e = check_session(&db, "alice", deleted).await.unwrap_err();
+    assert_eq!(status(e), StatusCode::NOT_FOUND);
 
     let upload = keep(&db, &blobs, "alice", Some(alices), "x.txt", b"hi").await;
     // Bob can't link Alice's file, not even from a session of his own.
