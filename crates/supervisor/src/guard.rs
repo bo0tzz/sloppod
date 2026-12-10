@@ -420,16 +420,22 @@ fn pgrep_wait(commands: &[Simple]) -> Option<String> {
     })
 }
 
-/// `until`/`while` on `pgrep -f`, anywhere.
+/// `pgrep -f` anywhere in an `until`/`while` loop, anywhere: its condition (which `&&`, `||` and `!` split into
+/// several simple commands) or its body.
 fn loop_wait(commands: &[Simple]) -> Option<String> {
-    commands
-        .iter()
-        .any(|c| {
-            matches!(c.words.first().map(String::as_str), Some("until" | "while"))
-                && pgrep_f(&c.words)
-        })
-        .then(|| pgrep_wait(commands))
-        .flatten()
+    let mut depth = 0usize;
+    let in_loop = commands.iter().any(|c| {
+        let first = c.words.first().map(String::as_str);
+        if matches!(first, Some("until" | "while")) {
+            depth += 1;
+        }
+        let inside = depth > 0 && pgrep_f(&c.words);
+        if first == Some("done") {
+            depth = depth.saturating_sub(1);
+        }
+        inside
+    });
+    in_loop.then(|| pgrep_wait(commands)).flatten()
 }
 
 /// A watched command that detaches what it runs: the task ends at once, and nothing watches the real work.
@@ -620,11 +626,25 @@ mod tests {
             background("while pgrep -f playwright >/dev/null; do sleep 5; done; echo done"),
             bash("until ! pgrep -f 'cargo test'; do sleep 5; done"),
             monitor("pgrep -fa server || echo gone"),
+            // The condition's later parts, and the body.
+            bash(
+                "until [ -s out ] && ! pgrep -f \"cargo clippy\" >/dev/null; do sleep 5; done; cat out",
+            ),
+            bash("while true; do pgrep -f clippy >/dev/null || break; sleep 5; done"),
+            bash("while sleep 5; do if ! pgrep -f x; then break; fi; done"),
         ] {
             assert!(refused.is_some_and(|r| r.contains("kill -0")));
         }
-        // Looking once, in the foreground, is fine.
+        // Looking once, in the foreground, is fine, before or after a loop.
         assert_eq!(bash("pgrep -af server"), None);
+        assert_eq!(
+            bash("while read l; do echo $l; done < f; pgrep -af server"),
+            None
+        );
+        assert_eq!(
+            bash("pgrep -af server; until [ -s out ]; do sleep 1; done"),
+            None
+        );
         assert_eq!(monitor("until grep -q done log; do sleep 5; done"), None);
     }
 
