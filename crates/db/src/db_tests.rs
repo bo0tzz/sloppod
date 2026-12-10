@@ -3809,3 +3809,69 @@ async fn an_update_during_a_round_replaces_only_what_it_read(db: PgPool) {
     assert!(db::reviews(&db, p).await.unwrap()[0].edited);
     assert!(!db::running_round_edited(&db, p).await.unwrap());
 }
+
+/// A user's request for changes (#52) holds a proposal only while it waits for them as they saw it, and is open until
+/// its author answers it while it's held.
+#[sqlx::test(migrator = "db::MIGRATOR")]
+async fn a_request_for_changes_holds_only_the_version_the_user_saw(db: PgPool) {
+    let s = session(&db, "dev").await;
+    let seen = json!({"head_sha": "a"});
+    let comments = json!([{"id": "c1", "path": "a.rs", "side": "new", "line": 1, "body": "x"}]);
+    let id = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
+        .await
+        .unwrap()
+        .id;
+    // It moved since the user saw it.
+    let moved = json!({"head_sha": "b"});
+    assert!(
+        db::request_changes(&db, id, &moved, None, &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(db::change_requests(&db, id).await.unwrap().is_empty());
+
+    let (row, request) = db::request_changes(&db, id, &seen, Some("tidy"), &comments, "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, ProposalStatus::ChangesRequested);
+    assert_eq!(request.version, db::proposal_version(&seen));
+    assert_eq!(
+        (request.note.as_deref(), &request.comments),
+        (Some("tidy"), &comments)
+    );
+    // Not twice: it isn't pending any more.
+    assert!(
+        db::request_changes(&db, id, &seen, None, &comments, "dev")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let open = db::open_change_request(&db, id).await.unwrap().unwrap();
+    assert_eq!(open.id, request.id);
+
+    db::answer_change_request(&db, open.id, Some("c1: done"))
+        .await
+        .unwrap();
+    assert!(db::open_change_request(&db, id).await.unwrap().is_none());
+    let answered = db::change_requests(&db, id).await.unwrap();
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].replies.as_deref(), Some("c1: done"));
+    assert!(answered[0].answered_at.is_some());
+
+    // One withdrawn while held leaves its request unanswered, but nothing waits on it.
+    let other = db::insert_proposal(&db, s, "github.pr.create", ProposalStatus::Pending, &seen)
+        .await
+        .unwrap()
+        .id;
+    db::request_changes(&db, other, &seen, Some("no"), &json!([]), "dev")
+        .await
+        .unwrap()
+        .unwrap();
+    db::withdraw_proposal(&db, other, s, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db::open_change_request(&db, other).await.unwrap().is_none());
+}

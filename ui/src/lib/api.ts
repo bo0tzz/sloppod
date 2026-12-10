@@ -681,6 +681,8 @@ export type PullRequestPayload = {
   repo: string;
   base: string;
   head: string;
+  /** The commit proposed. */
+  head_sha?: string;
   title: string;
   body: string;
   draft: boolean;
@@ -889,6 +891,31 @@ export type Review = {
   finished_at?: string;
 };
 
+
+/** A user's comment on lines of a proposal's diff (#52): `side` is `old` for removed lines; `head` names a stack's branch. */
+export type LineComment = {
+  path: string;
+  side: 'old' | 'new';
+  line: number;
+  end_line?: number;
+  body: string;
+  /** Code to replace the lines with, for the agent to weigh. */
+  suggestion?: string;
+  head?: string;
+};
+
+/** A user's request for changes to a proposal that waited for them, and how its agent answered. */
+export type ChangeRequest = {
+  id: string;
+  /** The proposal's `version` the comments are on. */
+  version: string;
+  note?: string;
+  comments: (LineComment & { id: string })[];
+  requested_by: string;
+  created_at: string;
+  answered_at?: string;
+  replies?: string;
+};
 /** Pull requests add their diff and commits, issue and pull request updates the current text of what they rewrite. */
 export type ProposalDetail = Proposal & {
   diff?: string;
@@ -1342,6 +1369,13 @@ export const api = {
     ),
   rejectProposal: (id: string, reason?: string) =>
     call<Proposal>('POST', `/proposals/${encodeURIComponent(id)}/reject`, reason ? { reason } : {}),
+  requestChanges: (id: string, request: { note?: string; comments: LineComment[] }, seen?: string) =>
+    call<Proposal>(
+      'POST',
+      `/proposals/${encodeURIComponent(id)}/request-changes${seen ? `?seen=${encodeURIComponent(seen)}` : ''}`,
+      request,
+    ),
+  listChangeRequests: (id: string) => call<ChangeRequest[]>('GET', `/proposals/${encodeURIComponent(id)}/change-requests`),
 };
 
 /** Keeps whichever copy of a session is newer, so a slow REST response can't undo a live update. */
@@ -1354,7 +1388,8 @@ export function newerSession(current: Session | null | undefined, incoming: Sess
 
 /**
  * How far along a proposal is; it only ever moves forward, apart from going back and forth between review rounds, and
- * from waiting for a decision back to review when its change moved by itself (#141).
+ * from waiting for a decision back to review when its change moved by itself (#141) or to its agent when the user asks
+ * for changes (#52).
  */
 const proposalStage: Record<ProposalStatus, number> = {
   in_review: 0,

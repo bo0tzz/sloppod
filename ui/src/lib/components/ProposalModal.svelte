@@ -27,6 +27,7 @@
     type IssueUpdatesPayload,
     type MergePayload,
     type Proposal,
+    type ChangeRequest,
     type ProposalDetail,
     type ProposalEdits,
     type PullRequestPayload,
@@ -51,6 +52,8 @@
   import Markdown from './Markdown.svelte';
   import PullRequestChanges from './PullRequestChanges.svelte';
   import ReviewHistory from './ReviewHistory.svelte';
+  import ChangeRequests from './ChangeRequests.svelte';
+  import { LineComments } from '#lib/comments.svelte.ts';
   import SkillChanges from './SkillChanges.svelte';
 
   let {
@@ -88,7 +91,7 @@
   });
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
-  let busy = $state<'approve' | 'reject' | null>(null);
+  let busy = $state<'approve' | 'reject' | 'changes' | null>(null);
 
   let editing = $state(false);
   // Off by default would hide most of a docs change, whose paragraphs are single long lines.
@@ -101,6 +104,10 @@
   let rejecting = $state(false);
   let autoMerge = $state(false);
   let reason = $state('');
+  let requesting = $state(false);
+  let note = $state('');
+  /** The user's earlier requests for changes to this proposal (#52). */
+  let changeRequests = $state<ChangeRequest[]>([]);
   let drafts = $state<(IssueDraft & { file: boolean })[]>([]);
 
   const pr = $derived(shown.kind === 'github.pr.create' ? (shown.payload as PullRequestPayload) : null);
@@ -151,6 +158,28 @@
   });
   const pending = $derived(shown.status === 'pending');
 
+  // Line comments on a change waiting for the user (#52), kept per proposal and version: a push moves the lines.
+  const commentsOn = $derived(pending && (pr || stack) ? `${shown.id}\n${shown.version ?? ''}` : '');
+  const comments = $derived.by(() => {
+    if (!commentsOn) return undefined;
+    const [id, version] = commentsOn.split('\n');
+    return new LineComments(id, version);
+  });
+  const drafted = $derived(comments?.drafts.length ?? 0);
+  // The reviewer's findings on this version, at their lines: the last finished round's, if it reviewed this commit.
+  $effect(() => {
+    const lines = comments;
+    const head = pr?.head_sha;
+    if (!lines || !head) return;
+    api
+      .listReviews(lines.proposal)
+      .then((rounds) => {
+        const last = rounds.filter((round) => round.verdict).at(-1);
+        if (last?.head_sha === head) lines.findings = last.findings.filter((finding) => finding.path && finding.line);
+      })
+      .catch(() => {});
+  });
+
   // The proposal changes while the modal is open: it's decided in another tab, passes review, or a review round
   // re-pins it to a new head. Fetch the detail (with its diff) again then, and put the form back to the new payload.
   // Another proposal in its place (the next one waiting, after a decision) starts the modal over, in the same frame.
@@ -181,6 +210,9 @@
     busy = null;
     rejecting = false;
     reason = '';
+    requesting = false;
+    note = '';
+    changeRequests = [];
     planTitles = new Map();
   }
 
@@ -198,6 +230,10 @@
       if (load !== loads) return;
       detail = fetched;
       loadError = null;
+      if (fetched.kind === 'github.pr.create' || fetched.kind === 'github.stack.create') {
+        const requests = await api.listChangeRequests(fetched.id).catch(() => null);
+        if (requests && load === loads) changeRequests = requests;
+      }
     } catch (error) {
       if (load === loads) loadError = error instanceof Error ? error.message : String(error);
     }
@@ -218,6 +254,7 @@
 
   /** Records the decision; the modal only stays on this proposal to show a failure. */
   function applyResult(proposal: Proposal) {
+    if (proposal.status !== 'pending' && proposal.status !== 'failed') comments?.clear();
     if (detail) detail = { ...detail, ...proposal };
     onChange(proposal);
     if (proposal.status !== 'failed') onDecided(proposal);
@@ -255,6 +292,32 @@
     } finally {
       busy = null;
     }
+  }
+
+  /** Sends the proposal back to its agent with the note and the drafted line comments (#52). */
+  async function requestChanges() {
+    if (!detail) return;
+    busy = 'changes';
+    actionError = null;
+    try {
+      const sent = comments?.comments() ?? [];
+      applyResult(await api.requestChanges(detail.id, { note: note.trim() || undefined, comments: sent }, detail.version));
+      requesting = false;
+    } catch (error) {
+      actionError = error instanceof Error ? error.message : String(error);
+    } finally {
+      busy = null;
+    }
+  }
+
+  function startRequesting() {
+    requesting = true;
+    void tick().then(() => document.querySelector<HTMLTextAreaElement>('textarea[name="note"]')?.focus());
+  }
+
+  function cancelRequesting() {
+    requesting = false;
+    void tick().then(() => document.querySelector<HTMLButtonElement>('[data-testid="proposal-request-changes"]')?.focus());
   }
 
   function startEditing() {
@@ -311,10 +374,13 @@
     void tick().then(() => document.querySelector<HTMLButtonElement>('[data-testid="proposal-reject"]')?.focus());
   }
 
-  // Esc undoes one step before it closes anything: it cancels a rejection, then leaves editing, then closes (#366).
+  // Esc undoes one step before it closes anything: it cancels a line comment being written, a rejection or a request
+  // for changes, then leaves editing, then closes (#366).
   function onEscape(event: KeyboardEvent) {
     event.preventDefault();
-    if (rejecting) cancelRejecting();
+    if (comments?.composing) comments.cancel();
+    else if (rejecting) cancelRejecting();
+    else if (requesting) cancelRequesting();
     else if (editing) void leaveEditing();
     else void requestClose();
   }
@@ -432,6 +498,9 @@
 
         {#if shown.review_session_id}
           <ReviewHistory proposalId={shown.id} reviewSessionId={shown.review_session_id} />
+        {/if}
+        {#if changeRequests.length > 0}
+          <ChangeRequests requests={changeRequests} />
         {/if}
 
         {#if pr}
@@ -597,6 +666,29 @@
         <div class="flex justify-end">
           <Button color="secondary" shape="round" onclick={onClose}>Done</Button>
         </div>
+      {:else if requesting}
+        <Field label="Note">
+          <Textarea bind:value={note} rows={2} name="note" placeholder="What should change, beyond the comments on lines" />
+        </Field>
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <Text size="small" color="muted" class="mr-auto" data-testid="request-changes-count">
+            {#if drafted === 0}
+              No comments on lines: add some with the + beside a line.
+            {:else}
+              {drafted} {drafted === 1 ? 'comment' : 'comments'} on lines go with it.
+            {/if}
+          </Text>
+          <Button color="secondary" variant="ghost" shape="round" onclick={cancelRequesting}>Cancel</Button>
+          <Button
+            color="warning"
+            shape="round"
+            loading={busy === 'changes'}
+            disabled={!detail || (drafted === 0 && !note.trim())}
+            onclick={requestChanges}
+          >
+            Request changes
+          </Button>
+        </div>
       {:else if rejecting}
         <Field label="Reason (optional)">
           <Textarea bind:value={reason} rows={2} name="reason" placeholder="Tell the agent why" />
@@ -623,6 +715,18 @@
           >
             Reject…
           </Button>
+          {#if comments}
+            <Button
+              color="warning"
+              variant="outline"
+              shape="round"
+              disabled={busy !== null}
+              onclick={startRequesting}
+              data-testid="proposal-request-changes"
+            >
+              Request changes{drafted ? ` (${drafted})` : ''}…
+            </Button>
+          {/if}
           {#if editing}
             <Button color="secondary" variant="ghost" shape="round" onclick={discardEdits}>Discard edits</Button>
           {:else if pr || issues || issueUpdates}
@@ -632,7 +736,7 @@
             color="success"
             shape="round"
             loading={busy === 'approve'}
-            disabled={!detail || busy === 'reject' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
+            disabled={!detail || busy === 'reject' || busy === 'changes' || (issues !== null && filing === 0) || (issueUpdates !== null && making === 0)}
             onclick={approve}
           >
             {#if issues}
@@ -749,7 +853,7 @@
           </div>
         {/if}
         {#if changes}
-          <PullRequestChanges diff={changes.diff} commits={changes.commits} bind:wrap={wrapLines} />
+          <PullRequestChanges diff={changes.diff} commits={changes.commits} bind:wrap={wrapLines} {comments} head={layer.head} />
         {:else if !detail}
           {@render loadingChanges()}
         {/if}
@@ -782,7 +886,7 @@
   {/if}
 
   {#if detail}
-    <PullRequestChanges diff={detail.diff ?? ''} commits={detail.commits ?? []} bind:wrap={wrapLines} />
+    <PullRequestChanges diff={detail.diff ?? ''} commits={detail.commits ?? []} bind:wrap={wrapLines} {comments} />
   {:else}
     {@render loadingChanges()}
   {/if}
