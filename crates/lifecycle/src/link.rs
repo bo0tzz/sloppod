@@ -471,6 +471,7 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
         git_identities: takes_identities,
         write_files: writes_files,
         streams,
+        uploads,
     }) = hello(&mut stream).await
     else {
         tracing::warn!(session = %session_id, "supervisor connected without a hello");
@@ -502,6 +503,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
     }
     if streams {
         agent.allow_streams();
+    }
+    if uploads {
+        agent.allow_uploads();
     }
     state.hub.attach_agent(session_id, agent.clone()).await;
     let restart_notice = state.hub.take_restart_notice(session_id).await;
@@ -784,6 +788,9 @@ async fn run(state: AppState, session_id: Uuid, socket: WebSocket) {
             }
             FromSupervisor::RunResult { id, output, error } => {
                 agent.run_result(id, output, error);
+            }
+            FromSupervisor::UploadWritten { id, path, error } => {
+                agent.upload_written(id, path, error);
             }
             FromSupervisor::FileWritten {
                 id,

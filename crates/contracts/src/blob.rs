@@ -37,6 +37,21 @@ impl BlobKey {
         Self(format!("shown/{session}"))
     }
 
+    /// A file uploaded to a session, until its supervisor has written it to the pod (ADR 17).
+    pub fn upload(upload: Uuid) -> Self {
+        Self(format!("uploads/{upload}"))
+    }
+
+    /// Every uploaded file kept, to sweep those whose record has gone.
+    pub fn uploads() -> Self {
+        Self("uploads".to_owned())
+    }
+
+    /// The upload a key from [`BlobKey::uploads`] keeps, if it's one.
+    pub fn upload_id(&self) -> Option<Uuid> {
+        self.0.strip_prefix("uploads/")?.parse().ok()
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

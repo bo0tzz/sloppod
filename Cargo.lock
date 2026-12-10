@@ -4520,6 +4520,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "opentelemetry",
@@ -4587,6 +4588,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

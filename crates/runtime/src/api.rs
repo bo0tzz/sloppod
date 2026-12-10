@@ -120,6 +120,7 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::autopilot::api::routes())
         .merge(crate::board::routes())
         .merge(crate::tags::routes())
+        .merge(crate::uploads::routes())
         .merge(crate::skills::routes())
         .layer(axum::middleware::map_response(
             sloppod_base::api_error::typed_rejections,
@@ -820,10 +821,13 @@ async fn create_session(
 ) -> ApiResult<impl IntoResponse> {
     let requested_at = chrono::Utc::now();
     let prompt = new.prompt.trim();
-    if prompt.is_empty() && new.images.is_empty() {
+    if prompt.is_empty() && new.images.is_empty() && new.uploads.is_empty() {
         return Err(bad_request("a session starts from a message"));
     }
-    let images = image_blocks(&new.images).map_err(bad_request)?;
+    let mut images = image_blocks(&new.images).map_err(bad_request)?;
+    let files = crate::uploads::for_new_session(&state.db, &user, &new.uploads)
+        .await
+        .map_err(crate::uploads::UploadError::into_api)?;
     let agent = new.agent.as_deref().unwrap_or("claude-code");
     let Some(adapter) = state.agents.get(agent) else {
         return Err(bad_request(format!("there's no agent called {agent}")));
@@ -932,8 +936,11 @@ async fn create_session(
             Some(image) if prompt.is_empty() => {
                 default_title(image.uri.as_deref().unwrap_or("Image"))
             }
+            // A file alone, for the file.
+            None if prompt.is_empty() => default_title(files[0]["name"].as_str().unwrap_or("File")),
             _ => default_title(prompt),
         });
+    images.extend(files);
     // Added for good: a session whose pod fails to start is kept, stopped, with grants of them.
     crate::definitions::add_adopted(&state.db, &user, &adoptions)
         .await?
@@ -958,6 +965,7 @@ async fn create_session(
             run: None,
             started_from: None,
             images: &images,
+            uploads: &new.uploads,
             requested_at: Some(requested_at),
         },
     )

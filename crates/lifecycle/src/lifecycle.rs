@@ -105,8 +105,10 @@ pub struct NewSession<'a> {
     pub run: Option<sloppod_db::autopilot::RunStart>,
     /// The span its turns link to, as a traceparent, kept before its pod is placed so its first turn links to it too.
     pub started_from: Option<String>,
-    /// Images sent with the first message, as ACP image blocks.
+    /// The first message's blocks after its text, as ACP blocks: its images, and links to files uploaded for it.
     pub images: &'a [Value],
+    /// The files uploaded for the first message, which become the session's.
+    pub uploads: &'a [Uuid],
     /// When it was asked for, if before it's started: the user's request, for the trace of its start.
     pub requested_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -177,6 +179,9 @@ async fn record_and_place(
     .await?;
     if !new.images.is_empty() {
         db::set_pending_images(&state.db, id, new.images).await?;
+    }
+    if !new.uploads.is_empty() {
+        sloppod_db::uploads::attach(&state.db, new.owner, id, new.uploads).await?;
     }
     match new.parent {
         Some(parent) => db::set_parent(&state.db, id, parent).await?,

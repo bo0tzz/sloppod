@@ -8,13 +8,14 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sloppod_contracts::blob::{BlobKey, BlobStore};
 use sloppod_contracts::{EgressSpec, Enforcer};
 use sloppod_protocol::api::{DoingKind, Phase, Proposal};
 use sloppod_protocol::link::{COMMANDS_EVERY, RunningAgent};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot};
 use uuid::Uuid;
 
-use crate::agent::{AgentConn, RpcError};
+use crate::agent::{AgentConn, RpcError, UploadFailed};
 use crate::background::Background;
 use crate::db::SessionRow;
 use crate::limits;
@@ -22,6 +23,7 @@ use crate::store::SessionStore;
 use sloppod_base::api_error::ErrorKind;
 use sloppod_db::fanout::{Outbox, Signal};
 use sloppod_db::notices::{Receipt, Saved};
+use sloppod_db::uploads;
 
 #[derive(Clone, Debug)]
 pub enum UiEvent {
@@ -552,6 +554,8 @@ pub struct Live {
     recording: Mutex<bool>,
     /// The session's workspace-volume reports, one at a time and in the order they came in (#479).
     reports: Mutex<Reports>,
+    /// Held while files a prompt links to are written to the pod, so two prompts linking one file write it once.
+    delivering: Mutex<()>,
     /// Notified when something a steer waits for ends: a compaction, a tool call, a permission request, the turn.
     boundary: Notify,
     /// When the agent was last heard from, for telling it the time after a gap; `None` until this runtime knows.
@@ -915,6 +919,8 @@ pub struct Hub {
     /// The time the tests say it is, instead of the clock's.
     now: StdMutex<Option<DateTime<Utc>>>,
     limit_hit: StdMutex<Option<LimitHit>>,
+    /// Where uploaded files wait until the session's supervisor has written them (ADR 34); none in some tests.
+    pub(crate) blobs: StdMutex<Option<Arc<dyn BlobStore>>>,
     /// The runtime's traces (#487): each turn is one.
     traces: StdMutex<crate::traces::Traces>,
     /// Sessions whose `waiting`, phase or the like changed, for the owner's UIs: each connection reads the session
@@ -1011,6 +1017,7 @@ impl Hub {
             sessions: StdMutex::default(),
             agent_capabilities: StdMutex::default(),
             limit_hit: StdMutex::default(),
+            blobs: StdMutex::default(),
             traces: StdMutex::default(),
             touched: broadcast::channel(256).0,
             fanout: StdMutex::default(),
@@ -1195,6 +1202,10 @@ impl Hub {
         self.traces.lock().unwrap().clone()
     }
 
+    pub fn set_blobs(&self, blobs: Arc<dyn BlobStore>) {
+        *self.blobs.lock().expect("hub lock") = Some(blobs);
+    }
+
     pub fn set_limit_hit(&self, limit_hit: LimitHit) {
         *self.limit_hit.lock().unwrap() = Some(limit_hit);
     }
@@ -1246,6 +1257,7 @@ impl Hub {
                     switching: Mutex::default(),
                     recording: Mutex::default(),
                     reports: Mutex::default(),
+                    delivering: Mutex::default(),
                     boundary: Notify::new(),
                     heard_at: StdMutex::default(),
                     heard_shown: StdMutex::default(),
@@ -2018,6 +2030,19 @@ impl Hub {
             if was_steer {
                 self.broadcast_queue(id).await;
             }
+            // Every file the turn links to is written while the first message is still stored, so a link that goes
+            // meanwhile leaves it, and the rest of the batch, for the next agent rather than losing it.
+            let (mut pending, mut queued) = (pending, queued);
+            let mut delivered = true;
+            for blocks in pending
+                .iter_mut()
+                .chain(queued.iter_mut().map(|q| &mut q.blocks))
+            {
+                if self.deliver_uploads(id, &taken_for, blocks).await.is_err() {
+                    delivered = false;
+                    break;
+                }
+            }
             // The notes about seen highlights come first, whatever order they joined the queue in (#462): a note leads
             // the user's message, which is what the prompt's guidance about them tells the agent to expect.
             let mut blocks: Vec<Value> = queued
@@ -2041,6 +2066,7 @@ impl Hub {
                     .agent
                     .as_ref()
                     .is_some_and(|a| Arc::ptr_eq(a, &taken_for));
+                let current = current && delivered;
                 match (&state.agent_session_id, current) {
                     (Some(agent_session_id), true) => {
                         let agent_session_id = agent_session_id.clone();
@@ -3059,7 +3085,13 @@ impl Hub {
         let mut trace = self.traces().turn(id);
         let riding = self.take_riding_notes(id).await;
         self.unfinish(id).await;
-        let prompt = self.with_time(id, blocks, notice, riding.clone()).await;
+        let mut prompt = self.with_time(id, blocks, notice, riding.clone()).await;
+        // The files it links to are in the pod before the agent reads it; a link that goes meanwhile leaves it unsent.
+        if self.deliver_uploads(id, agent, &mut prompt).await.is_err() {
+            trace.end("unsent", None);
+            self.return_riding_notes(id, riding).await;
+            return Err(self.unsent(id, held).await);
+        }
         #[cfg(test)]
         self.send_gate.pass().await;
         // Sent and noted under the lock a link's going takes, so that either finds the other done: a turn sent on a
@@ -3660,6 +3692,91 @@ impl Hub {
         kept
     }
 
+    /// Has the session's supervisor write the files a prompt links to into the pod, before the agent reads it: one
+    /// written already isn't sent again, and its link names where it went. Once written, its content leaves the blob
+    /// store. A file the pod can't take is named in the prompt as one that didn't arrive, and the log shows why. `Err`
+    /// when the link goes meanwhile, for the prompt to wait for the next one.
+    async fn deliver_uploads(
+        &self,
+        id: Uuid,
+        agent: &Arc<AgentConn>,
+        prompt: &mut [Value],
+    ) -> Result<(), RpcError> {
+        if !prompt.iter().any(|b| uploads::linked(b).is_some()) {
+            return Ok(());
+        }
+        let live = self.live(id);
+        let _delivering = live.delivering.lock().await;
+        for block in prompt.iter_mut() {
+            let Some(upload) = uploads::linked(block) else {
+                continue;
+            };
+            let name = block["name"].as_str().unwrap_or("a file").to_owned();
+            let written = match self.store.upload(id, upload).await {
+                Ok(Some(stored)) if stored.written => Ok(stored.path),
+                Ok(Some(stored)) => match self.upload_content(upload).await {
+                    Ok(Some(data)) => {
+                        match agent.write_upload(upload, &stored.file_name, &data).await {
+                            Ok(path) => {
+                                self.upload_delivered(id, upload, &path).await;
+                                Ok(path)
+                            }
+                            Err(UploadFailed::Gone) => return Err(RpcError::disconnected()),
+                            Err(UploadFailed::Refused(why)) => Err(why),
+                        }
+                    }
+                    Ok(None) => Err("it isn't kept any more".to_owned()),
+                    Err(e) => {
+                        tracing::error!(session = %id, %upload, error = %e, "reading an upload's content");
+                        Err("the runtime couldn't read it".to_owned())
+                    }
+                },
+                Ok(None) => Err("it isn't kept any more".to_owned()),
+                Err(e) => {
+                    tracing::error!(session = %id, %upload, error = %e, "reading an upload");
+                    Err("the runtime couldn't read it".to_owned())
+                }
+            };
+            match written {
+                Ok(path) => block["uri"] = json!(format!("file://{path}")),
+                Err(why) => {
+                    tracing::warn!(session = %id, %upload, %why, "an upload didn't reach the pod");
+                    let text = format!(
+                        "sloppod: the user attached {name}, but it couldn't be put in your workspace: {why}."
+                    );
+                    *block = json!({"type": "text", "text": text});
+                    let summary = format!("{name} didn't reach the session's workspace");
+                    self.record_notice(id, block, Some(&summary), None).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An uploaded file's content, from the blob store; `None` when it isn't there.
+    async fn upload_content(&self, upload: Uuid) -> sloppod_contracts::Result<Option<Vec<u8>>> {
+        let blobs = self.blobs.lock().expect("hub lock").clone();
+        match blobs {
+            Some(blobs) => blobs.get(&BlobKey::upload(upload)).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Notes that the supervisor wrote an uploaded file to `path`, and lets its content go.
+    async fn upload_delivered(&self, id: Uuid, upload: Uuid, path: &str) {
+        if let Err(e) = self.store.upload_written(upload, path).await {
+            tracing::warn!(session = %id, %upload, error = %e, "noting an upload written");
+            return;
+        }
+        let blobs = self.blobs.lock().expect("hub lock").clone();
+        if let Some(blobs) = blobs
+            && let Err(e) = blobs.delete(&BlobKey::upload(upload)).await
+        {
+            // The sweep takes it later: its record says it's written.
+            tracing::warn!(session = %id, %upload, error = %e, "deleting a written upload's content");
+        }
+    }
+
     /// Shows a notice in the session's log as a message to the agent; `notice_id` for one that must land once, so a
     /// later copy can tell whether it was logged.
     async fn record_notice(
@@ -3750,9 +3867,13 @@ impl Hub {
                 }
             };
             self.unfinish(id).await;
-            let prompt = self
+            let mut prompt = self
                 .with_time(id, blocks.clone(), notice, riding.clone())
                 .await;
+            if self.deliver_uploads(id, &agent, &mut prompt).await.is_err() {
+                self.return_riding_notes(id, riding).await;
+                return Err(RpcError::disconnected());
+            }
             // New work for the running turn: its silence ends with the steer, under the lock the settling of a silent
             // turn decides under (#633), and the agent's next model call's end starts another.
             let (request, answer) = {

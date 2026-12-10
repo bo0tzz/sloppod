@@ -9,6 +9,7 @@ mod proxy;
 mod sealed;
 mod shutdown;
 mod streams;
+mod uploads;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -294,6 +295,7 @@ async fn run(
             git_identities: true,
             write_files: true,
             streams: true,
+            uploads: true,
         },
     )
     .await?;
@@ -378,6 +380,7 @@ async fn run(
             let _ = tx.send(checkouts::message(&env, &workdir, requested, false).await);
         });
     };
+    let mut uploads = uploads::Uploads::new(&home(args));
     let deadline = tokio::time::sleep(LINK_TIMEOUT);
     tokio::pin!(deadline);
     let event = loop {
@@ -484,6 +487,13 @@ async fn run(
                                     tracing::warn!(%id, error = format!("{e:#}"), "a stream failed");
                                 }
                             });
+                        }
+                        Ok(ToSupervisor::Upload { id, name, offset, content_b64, last }) => {
+                            if let Some(answer) = uploads.piece(id, &name, offset, &content_b64, last)
+                                && send(&mut sink, &answer).await.is_err()
+                            {
+                                break Event::LinkEnded;
+                            }
                         }
                         Ok(ToSupervisor::Launch(_) | ToSupervisor::Attach { .. }) => {}
                         Err(e) => tracing::warn!(error = %e, "bad message from runtime"),
@@ -992,6 +1002,13 @@ fn link_gh_extensions(home: &Path, extensions: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The agent's home, on the workspace volume.
+fn home(args: &Args) -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| args.workdir.join("home"))
+}
+
 /// Prepares the pod for the agent and returns its environment.
 async fn prepare(
     args: &Args,
@@ -999,8 +1016,7 @@ async fn prepare(
     sink: &mut Sink,
     stages: &mut Stages,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    let home =
-        std::env::var("HOME").unwrap_or_else(|_| args.workdir.join("home").display().to_string());
+    let home = home(args).display().to_string();
     std::fs::create_dir_all(&home)?;
     if let Ok(tmp) = std::env::var("TMPDIR") {
         std::fs::create_dir_all(tmp)?;
