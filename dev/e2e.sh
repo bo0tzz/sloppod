@@ -56,7 +56,8 @@ forward() {
   until_ok 'get me' 60 || fail "the runtime isn't answering"
 }
 restore_env() { :; }
-trap '[[ -n $forwarder ]] && kill $forwarder 2>/dev/null; restore_env' EXIT
+previews_forwarder=
+trap '[[ -n $forwarder ]] && kill $forwarder 2>/dev/null; [[ -n $previews_forwarder ]] && kill $previews_forwarder 2>/dev/null; restore_env' EXIT
 
 step "the scripted model"
 script_changed=$(k create configmap mock-model --from-file="$here/mock-model.js" --dry-run=client -o yaml | k apply -f -)
@@ -207,15 +208,11 @@ grep -q "frame-ancestors http://localhost:$port" <<<"$csp" || fail "no preview p
 code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost:18082/hello)
 [[ $code == 403 ]] || fail "a request without the login got $code"
 # In a browser (ADR 34): an app's service worker can't register on the preview host, and a later login there still
-# lands. CI requires it (SLOPPOD_E2E_BROWSER=1); elsewhere it runs when the UI's Playwright and Chromium are installed.
-if [[ ${SLOPPOD_E2E_BROWSER:-} == 1 ]] || [[ -d $root/ui/node_modules/@playwright/test ]]; then
-  again=$(post "sessions/$id/previews" '{"port": 8765, "path": "/again"}' | jq -r .url)
-  node "$here/e2e-browser.mjs" "$(post "sessions/$id/previews" '{"port": 8765, "path": "/hello"}' | jq -r .url)" \
-    "$again" 18082 || fail "the preview host in a browser"
-else
-  echo "skipped the browser half: no Playwright in ui/node_modules (cd ui && npm ci && npx playwright install chromium)"
-fi
+# lands. CI requires it (SLOPPOD_E2E_BROWSER=1); elsewhere it runs when the UI's Playwright and its Chromium are
+# installed, and skips otherwise.
+node "$here/e2e-browser.mjs" "$api/sessions/$id/previews" 18082 || fail "the preview host in a browser"
 kill "$previews_forwarder" 2>/dev/null || true
+previews_forwarder=
 
 
 # The id in a `wait_for` result, "Waiting (wait <id>) …".
