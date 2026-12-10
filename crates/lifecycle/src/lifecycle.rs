@@ -1148,7 +1148,14 @@ enum By {
 /// a session, and news waits for then; but news about its own work (a pull request it opened, its proposal decided)
 /// wakes it anyway, taking one of [`sloppod_db::autopilot::HELD_WAKES`] a hold (the note of 2026-12-10), so the session
 /// stays held. Asked once the session is sure to wake otherwise, so a wake that wouldn't happen takes none.
-async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Result<bool> {
+/// Sets `took` when it took one, for a wake that then fails to give back.
+async fn past_hold(
+    db: &sqlx::PgPool,
+    id: Uuid,
+    by: By,
+    why: &str,
+    took: &std::sync::atomic::AtomicBool,
+) -> sqlx::Result<bool> {
     if !matches!(by, By::News | By::OwnWork) || !sloppod_db::autopilot::held(db, id).await? {
         return Ok(true);
     }
@@ -1156,11 +1163,12 @@ async fn past_hold(db: &sqlx::PgPool, id: Uuid, by: By, why: &str) -> sqlx::Resu
         tracing::info!(session = %id, why, "not waking a session held after its autopilot run");
         return Ok(false);
     }
-    let took = sloppod_db::autopilot::take_held_wake(db, id).await?;
-    if !took {
+    let taken = sloppod_db::autopilot::take_held_wake(db, id).await?;
+    took.store(taken, std::sync::atomic::Ordering::Relaxed);
+    if !taken {
         tracing::info!(session = %id, why, "not waking a held session: news of its own work woke it as often as a hold allows");
     }
-    Ok(took)
+    Ok(taken)
 }
 
 async fn wake_as(
@@ -1190,15 +1198,16 @@ async fn wake_as(
         }
         may
     };
+    let took_held = std::sync::atomic::AtomicBool::new(false);
     let check = || async {
         let holds = match login {
             Some(login) => sloppod_db::previews::holds(&state.db, login).await?,
-            None => past_hold(&state.db, session.id, by, why).await?,
+            None => past_hold(&state.db, session.id, by, why, &took_held).await?,
         };
         woke.store(holds, std::sync::atomic::Ordering::Relaxed);
         Ok(holds)
     };
-    state
+    let woken = state
         .hub
         .wake_if_checked(session.id, may, check, || async {
             tracing::info!(session = %session.id, why, "waking a parked session");
@@ -1241,8 +1250,17 @@ async fn wake_as(
                 .emit(session.id, crate::events::woken(why, news));
             Ok(())
         })
-        .await
-        .inspect_err(|_| state.traces.start_ended(session.id, "failed"))?;
+        .await;
+    if woken.is_err() {
+        state.traces.start_ended(session.id, "failed");
+        // It's back to parked, so a held one woken for its own work hasn't used the wake up.
+        if took_held.load(std::sync::atomic::Ordering::Relaxed)
+            && let Err(e) = sloppod_db::autopilot::give_back_held_wake(&state.db, session.id).await
+        {
+            tracing::warn!(session = %session.id, error = %e, "giving back a held session's wake");
+        }
+    }
+    woken?;
     Ok(woke.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -2633,7 +2651,8 @@ mod tests {
     #[sqlx::test(migrator = "crate::db::MIGRATOR")]
     async fn a_held_session_wakes_for_its_own_work_but_not_other_news(db: sqlx::PgPool) {
         use super::{By, past_hold};
-        use sloppod_db::autopilot::{HELD_WAKES, RunStart, adopt, held};
+        use sloppod_db::autopilot::{HELD_WAKES, RunStart, adopt, give_back_held_wake, held};
+        let took = std::sync::atomic::AtomicBool::new(false);
         let id = sloppod_db::test_util::session(&db, "dev").await;
         let graph = uuid::Uuid::now_v7();
         sqlx::query("insert into work_graphs (id, owner, name) values ($1, 'dev', 'g')")
@@ -2665,24 +2684,44 @@ mod tests {
                 .unwrap();
         };
         // While nothing holds it, news wakes it as any parked session.
-        assert!(past_hold(&db, id, By::News, "test").await.unwrap());
+        assert!(past_hold(&db, id, By::News, "test", &took).await.unwrap());
 
         run().await;
         assert!(held(&db, id).await.unwrap());
-        assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        assert!(!past_hold(&db, id, By::News, "test", &took).await.unwrap());
         for _ in 0..HELD_WAKES {
-            assert!(past_hold(&db, id, By::OwnWork, "test").await.unwrap());
+            assert!(
+                past_hold(&db, id, By::OwnWork, "test", &took)
+                    .await
+                    .unwrap()
+            );
             // Woken for its own work, it stays held: other news still waits.
             assert!(held(&db, id).await.unwrap());
-            assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+            assert!(!past_hold(&db, id, By::News, "test", &took).await.unwrap());
         }
+        assert!(took.load(std::sync::atomic::Ordering::Relaxed));
+        // A wake that failed to place it gives its turn back.
+        give_back_held_wake(&db, id).await.unwrap();
+        assert!(
+            past_hold(&db, id, By::OwnWork, "test", &took)
+                .await
+                .unwrap()
+        );
         // That's as often as a hold allows; the owner still wakes it.
-        assert!(!past_hold(&db, id, By::OwnWork, "test").await.unwrap());
-        assert!(past_hold(&db, id, By::Hand, "test").await.unwrap());
+        assert!(
+            !past_hold(&db, id, By::OwnWork, "test", &took)
+                .await
+                .unwrap()
+        );
+        assert!(past_hold(&db, id, By::Hand, "test", &took).await.unwrap());
 
         // Held again by a later run, it may be woken for its own work afresh.
         run().await;
-        assert!(past_hold(&db, id, By::OwnWork, "test").await.unwrap());
-        assert!(!past_hold(&db, id, By::News, "test").await.unwrap());
+        assert!(
+            past_hold(&db, id, By::OwnWork, "test", &took)
+                .await
+                .unwrap()
+        );
+        assert!(!past_hold(&db, id, By::News, "test", &took).await.unwrap());
     }
 }

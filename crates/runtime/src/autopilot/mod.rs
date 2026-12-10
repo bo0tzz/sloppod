@@ -1491,17 +1491,25 @@ async fn tell_to_wrap_up(state: &AppState, run: &Run) {
     }
 }
 
-/// Parks the sessions held after their run ended that are still up, stopping a turn first: the run ended at its time
-/// or was stopped, and nothing it started spends the account after that. One whose turn hasn't stopped yet is parked
-/// at the next pass.
-async fn park_held(state: &AppState) {
-    let up: Vec<Uuid> = match sqlx::query_scalar(
+/// The sessions held after their run ended that are still up, for [`park_held`] to park. Not those news about their own
+/// work woke while held (ADR 32's note of 2026-12-10): they're woken as for news, and park again once they've dealt
+/// with it, as any session woken for news does.
+pub(crate) async fn held_up(db: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
         "select s.id from sessions s join autopilot_runs r on r.id = s.autopilot_run \
-         where r.stopped_at is not null and s.deleted_at is null and s.phase not in ('parked', 'stopped')",
+         where r.stopped_at is not null and s.deleted_at is null and s.phase not in ('parked', 'stopped') \
+         and not exists (select 1 from autopilot_run_sessions rs \
+           where rs.run_id = r.id and rs.session_id = s.id and rs.held_wakes > 0)",
     )
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await
-    {
+}
+
+/// Parks the sessions held after their run ended that are still up ([`held_up`]), stopping a turn first: the run ended
+/// at its time or was stopped, and nothing it started spends the account after that. One whose turn hasn't stopped yet
+/// is parked at the next pass.
+async fn park_held(state: &AppState) {
+    let up: Vec<Uuid> = match held_up(&state.db).await {
         Ok(up) => up,
         Err(e) => {
             tracing::warn!(error = %e, "listing held sessions to park");

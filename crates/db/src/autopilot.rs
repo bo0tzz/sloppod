@@ -47,6 +47,18 @@ pub async fn take_held_wake(db: &PgPool, session: Uuid) -> sqlx::Result<bool> {
     Ok(taken.rows_affected() == 1)
 }
 
+/// Gives back a wake [`take_held_wake`] took, when waking the session failed, so a placement error doesn't use one up.
+pub async fn give_back_held_wake(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "update autopilot_run_sessions set held_wakes = held_wakes - 1 \
+         where session_id = $1 and run_id = (select autopilot_run from sessions where id = $1) and held_wakes > 0",
+    )
+    .bind(session)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Lets go of a held session: the owner woke it, so it's theirs again.
 pub async fn release_held(db: &PgPool, session: Uuid) -> sqlx::Result<()> {
     sqlx::query(
