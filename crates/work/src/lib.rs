@@ -648,7 +648,7 @@ async fn tell_unworked(tx: &mut PgConnection, actor: Actor<'_>, item: Uuid) -> s
              where l.item_id in (select id from down) and l.item_id <> $1 and l.kind = 'session' \
            union all select e.session_id::text, 1, e.at from work_events e \
              where e.item_id in (select id from down) and e.session_id is not null \
-         ) c order by tier, at desc limit 50",
+         ) c group by target order by min(tier), max(at) desc limit 50",
     )
     .bind(item)
     .fetch_all(&mut *tx)
